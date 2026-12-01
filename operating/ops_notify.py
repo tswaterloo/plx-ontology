@@ -16,12 +16,25 @@ dependency drift). The daily mail coming is the proof the alarms run: when it do
 come, they do not. The host alarm (system python, root disk) mails on its own when the
 in-app pass has stopped or /data is gone.
 
+Storms (12-01): a key that recovers and opens again within ``flap_hours`` (6) is a flap:
+the reopening is not mailed (nor its next recovery) and the daily mail lists it with its
+count; a flap that then stays open is mailed again at the resend interval like any other.
+At most ``max_mails_per_hour`` (10) mails go out in any hour (the daily mail aside): past
+that, one pass's mails go as one combined mail while one is left, and none once none is;
+what was held back is said in the log and stays in the daily mail while open.
+
 Config: ``/etc/plx/ops-notify.json`` (``PLX_OPS_NOTIFY_CONFIG``), on the root disk:
 
     {"enabled": false, "sender": "", "owner_address": "", "recipients": ["owner"],
      "credentials_file": "~/.config/plx/plx.env", "credentials_prefix": "AZURE",
      "heartbeat_hour_et": 8, "resend_hours": 4, "max_mails_per_pass": 4,
+     "max_mails_per_hour": 10, "flap_hours": 6,
      "state_file": "/var/lib/plx-ops/notify.json", "ops_url": ""}
+
+``owner_address`` is who receives the alarms: the ops owner's one mailbox (handover: set it
+to the new owner's mailbox, or to a shared ops mailbox). ``sender`` is the mailbox Graph
+sends from: it must be inside the app's Mail.Send application access policy (Graph answers
+403 otherwise); the mail is not saved to its Sent Items.
 
 Nothing is sent unless ``enabled`` is true and a ``sender`` (one fixed ops mailbox) and at
 least one recipient are set; until then every mail is recorded in the state file's log as
@@ -71,8 +84,10 @@ DEFAULTS: dict[str, Any] = {
     "enabled": False, "sender": "", "owner_address": "", "recipients": ["owner"],
     "credentials_file": "~/.config/plx/plx.env", "credentials_prefix": "AZURE",
     "heartbeat_hour_et": 8, "resend_hours": 4, "max_mails_per_pass": 4,
+    "max_mails_per_hour": 10, "flap_hours": 6,
     "state_file": "/var/lib/plx-ops/notify.json", "ops_url": "",
 }
+FUTURE_SLACK = timedelta(hours=1)   # an opened_at further ahead than this is not a real time
 
 # Levels by check key (the first matching prefix wins); a check may carry its own "level".
 CRITICAL_UNITS = ("plx-api.service", "plx-app.service", "plx-caddy.service",
@@ -92,6 +107,17 @@ KEY_LEVELS: tuple[tuple[str, str], ...] = (
     ("search_follow_last_pass", "high"), ("credential_expiry", "high"),
     ("disk_forecast:", "high"), ("pg_wraparound", "high"), ("load_high", "high"),
 )
+
+
+def unit_key(unit: str, scope: str = "system") -> str:
+    """The incident key of a unit (one definition: the in-app pass and the host alarm).
+    Every instance of a template unit (``name@instance.service``) shares the template's
+    key (``name@.service``): sixteen tunnels to one Spark dropping together are one
+    incident, not sixteen."""
+    name, at, rest = unit.partition("@")
+    if at:
+        unit = f"{name}@{rest[rest.rfind('.'):] if '.' in rest else ''}"
+    return ("unit:user:" if scope == "user" else "unit:") + unit
 
 
 def level_for(key: str, check: Optional[Mapping[str, Any]] = None) -> int:
@@ -259,7 +285,18 @@ class GraphMail:
             raise SendError("recipient refused: alarm mail goes to the owner's mailbox only")
         sender = str(self.cfg["sender"])
         # an alarm quoting a log or a record never mails a card number or a credential
-        from operating.card_text import mask_served
+        try:
+            from operating.card_text import mask_served
+        except ImportError:
+            # the host copy (stdlib only, /usr/local/lib/plx-ops) has no masker: it sends
+            # only the mails it built from its own lines (unit names, states, counts);
+            # anything else waits for the in-app pass, which masks
+            if mail.get("origin") != "host":
+                raise SendError("no card masker on this host: left for the in-app pass") \
+                    from None
+
+            def mask_served(text: str) -> str:
+                return text
         message = {"message": {
             "subject": mask_served(str(mail["subject"])),
             "body": {"contentType": "Text", "content": mask_served(str(mail["body"]))},
@@ -447,6 +484,15 @@ def heartbeat_mail(held: Mapping[str, Any], cfg: Mapping[str, Any], now: datetim
             body.append(f"- [{NAMES.get(int(v.get('level') or 0), '?')}] {v.get('line')}"
                         f" (open {span(age) if age is not None else '?'}"
                         + ("; open 3+ days: fix it or pause it" if stale else "") + ")")
+    counts: dict[str, int] = {}
+    for k, v in list(keys.items()) + list((held.get("recent") or {}).items()):
+        counts[k] = max(counts.get(k, 0), int(v.get("flaps") or 0))
+    flapping = sorted(((k, n) for k, n in counts.items() if n > 0),
+                      key=lambda kv: (-kv[1], kv[0]))
+    if flapping:
+        body += ["", f"Flapping: opened again within {float(cfg.get('flap_hours') or 6):g} h of "
+                 f"recovering, not mailed each time ({len(flapping)}):"]
+        body += [f"- {k}: {n} reopenings" for k, n in flapping]
     infos = [v for v in keys.values() if int(v.get("level") or 0) < LEVELS["warning"]]
     if infos:
         body += ["", f"Notes ({len(infos)}):"] + [f"- {v.get('line')}" for v in infos]
@@ -475,6 +521,12 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
     on mails every incident then open (one combined mail when there are several)."""
     keys: dict[str, dict[str, Any]] = held.setdefault("keys", {})
     resend = timedelta(hours=float(cfg.get("resend_hours") or 4))
+    flap = timedelta(hours=float(cfg.get("flap_hours") or 6))
+    recent: dict[str, dict[str, Any]] = held.setdefault("recent", {})
+    for key, seen in list(recent.items()):   # recoveries older than the flap window
+        when = _parse(seen.get("recovered_at"))
+        if when is None or now - when > flap:
+            recent.pop(key)
     live = why_off(cfg) is None
     stamp, out = _iso(now), []
     for key, inc in current.items():
@@ -485,6 +537,10 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
             entry = keys[key] = {"level": level, "mailed_level": 0, "line": line, "by": by,
                                  "opened_at": inc.get("opened_at") or stamp,
                                  "last_mailed_at": None}
+            if key in recent:   # reopened within the flap window: counted, not mailed
+                entry["flaps"] = int(recent[key].get("flaps") or 0) + 1
+                if level >= LEVELS["warning"]:
+                    entry.update(mailed_level=level, last_mailed_at=stamp, quiet=True)
         entry.update(level=level, line=line, by=by)
         mailed = int(entry.get("mailed_level") or 0)
         last = _parse(entry.get("last_mailed_at"))
@@ -499,12 +555,15 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
         out.append({"kind": kind, "key": key, "level": level, "line": line, "was": mailed,
                     "opened_at": entry.get("opened_at")})
         if live:
-            entry.update(mailed_level=level, last_mailed_at=stamp)
+            entry.update(mailed_level=level, last_mailed_at=stamp, quiet=False)
     for key, entry in list(keys.items()):
         if key in current or not owned(key, entry):
             continue
         keys.pop(key)
-        if int(entry.get("mailed_level") or 0) >= LEVELS["warning"]:
+        recent[key] = {"recovered_at": stamp, "flaps": int(entry.get("flaps") or 0),
+                       "line": str(entry.get("line"))}
+        if int(entry.get("mailed_level") or 0) >= LEVELS["warning"] \
+                and not entry.get("quiet"):
             out.append({"kind": "recover", "key": key, "line": str(entry.get("line")),
                         "level": int(entry.get("mailed_level") or 0),
                         "opened_at": entry.get("opened_at")})
@@ -538,7 +597,7 @@ def _deliver(held: dict[str, Any], mails: list[dict[str, Any]], cfg: Mapping[str
         return out
     keep = [m for m in held.get("pending") or []
             if (_parse(m.get("first_at")) or now) > now - timedelta(hours=PENDING_HOURS)]
-    queue = (keep if retry else []) + mails
+    queue = _within_hour_limit(log, (keep if retry else []) + mails, cfg, now)
     held["pending"] = [] if retry else keep
     send = transport if transport is not None else GraphMail(cfg)
     started, failed, out = clock(), None, []
@@ -551,7 +610,8 @@ def _deliver(held: dict[str, Any], mails: list[dict[str, Any]], cfg: Mapping[str
             why = failed
         else:
             try:
-                send({"subject": mail["subject"], "body": mail["body"], "to": to})
+                send({"subject": mail["subject"], "body": mail["body"], "to": to,
+                      "origin": mail.get("origin")})
                 record.update(sent=True, to=len(to))
                 why = None
             except SendError as exc:
@@ -568,6 +628,41 @@ def _deliver(held: dict[str, Any], mails: list[dict[str, Any]], cfg: Mapping[str
     held["pending"] = held["pending"][-KEEP_PENDING:]
     del log[KEEP_LOG:]
     return out
+
+
+def _within_hour_limit(log: list[dict[str, Any]], queue: list[dict[str, Any]],
+                       cfg: Mapping[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """``queue`` cut to the hour's mail budget (``max_mails_per_hour``; the daily mail is
+    never held back). Over budget with one mail left: the alarm mails go as one combined
+    mail; none left: they are logged as held back (not kept pending, so a storm never
+    drains into the next hours) and their incidents stay in the daily mail while open."""
+    cap = int(cfg.get("max_mails_per_hour") or DEFAULTS["max_mails_per_hour"])
+    hour_ago = now - timedelta(hours=1)
+    sent = sum(1 for m in log if m.get("sent") and m.get("kind") != "heartbeat"
+               and (_parse(m.get("at")) or hour_ago) > hour_ago)
+    daily = [m for m in queue if m.get("kind") == "heartbeat"]
+    alarms = [m for m in queue if m.get("kind") != "heartbeat"]
+    left = cap - sent
+    if len(alarms) <= left:
+        return queue
+    if left >= 1:
+        subjects = [str(m.get("subject")) for m in alarms]
+        held = {"subject": f"[PLX ops] {len(alarms)} alarm mails in one (hourly limit of "
+                f"{cap} reached)"[:SUBJECT_MAX],
+                "body": "\n".join(["More alarm mails than the hourly limit allows; their "
+                                   "subjects:"] + [f"- {x}" for x in subjects]
+                                  + _footer(cfg)),
+                "keys": [k for m in alarms for k in m.get("keys") or []],
+                "kind": "combined",
+                "origin": "host" if all(m.get("origin") == "host" for m in alarms)
+                else None}
+        return [held] + daily
+    stamp = _iso(now)
+    for m in alarms:
+        log.insert(0, {"at": stamp, "kind": m.get("kind"), "subject": m["subject"],
+                       "keys": list(m.get("keys") or []), "sent": False,
+                       "why": f"hourly limit of {cap} mails reached: in the daily mail"})
+    return daily
 
 
 def _mails(events: Sequence[Mapping[str, Any]], cfg: Mapping[str, Any], now: datetime
@@ -608,7 +703,10 @@ def run_alarms(incidents: Mapping[str, Mapping[str, Any]], now: datetime, *,
             return False
         if entry.get("by") == "host":
             opened = _parse(entry.get("opened_at"))
-            return opened is None or now - opened >= timedelta(minutes=HOST_GRACE_MINUTES)
+            # opened in the future: not a real time (a test clock that reached the live
+            # state); it would never age past the grace and stay open for good
+            return opened is None or now - opened >= timedelta(minutes=HOST_GRACE_MINUTES) \
+                or opened - now > FUTURE_SLACK
         return True
     with _Held(state_path(cfg, fallback_dir), wait=False) as held:
         if held is None:
@@ -637,7 +735,9 @@ def run_host(conditions: Optional[Mapping[str, Mapping[str, Any]]], now: datetim
         keys = held.setdefault("keys", {})
         fresh = {k: v for k, v in (notices or {}).items() if k not in keys}
         events += _events(held, fresh, lambda k, e: False, now, cfg, "host")
-        sent = _deliver(held, _mails(events, cfg, now), cfg, now, transport)
+        mails = [dict(m, origin="host") for m in _mails(events, cfg, now)]
+        # the in-app pass's pending mails are retried by the in-app pass (it masks them)
+        sent = _deliver(held, mails, cfg, now, transport, retry=False)
         return {"mails": sent, "off": why_off(cfg)}
 
 

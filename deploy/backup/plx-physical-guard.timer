@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX physical backup guard, hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -230,3 +230,107 @@ whose snapshot is byte-identical to the held copy (the 6.5 GB blob pack, unchang
 is confirmed current without a new copy when the root disk has no room for one. The restore
 test unpacks a store into /data only when /data keeps 20 GB free beside it; otherwise it
 checks the unpacked bytes against the digest of the snapshot that passed integrity_check.
+
+## Physical backup: base backups and the WAL archive on sb4ec (1 Dec 2026)
+
+The nightly set above holds only part of Postgres (the large schemas as DDL). The whole
+database is kept as a **physical backup** on the Spark sb4ec, in `~/plx-backup`:
+
+- `base-<YYYYmmddTHHMMZ>/base.tar.zst`: a base backup (a full copy) of the hot standby on
+  s7d3d, with its log `base-<ts>.log` (`done`, `start_wal`, `verified`, `restore_ok`, ...);
+- `wal-1122/`: every WAL segment since 22 Nov, written by `plx-wal-archive.service` (an sb4ec
+  user unit, `pg_receivewal` on the box's slot `plx_sb4ec_archive`).
+
+A base plus every WAL segment after its start restores the database up to the newest segment.
+
+### Why it broke (found 1 Dec 2026)
+
+Nothing was automatic. The three 22 Nov bases were taken by hand; no timer ever took another,
+and nothing removed old WAL, so `wal-1122` grew to 776 GB (~90-160 GB a day) and sb4ec's disk
+reached 96%. The full disk then also failed the off-box copy (`plx-offbox-copy`: "spark_space
+sb4ec", it keeps a 200 GB floor there). `box-daily` was a hand copy of the nightly sets (last
+on 24 Nov); its job is done automatically by the off-box copy (`~/plx-offbox`, encrypted,
+checked, alarmed), so `box-daily` is no longer written. Nothing paged on any of it.
+
+### What runs by itself now
+
+| Unit (box, system) | When | What |
+|---|---|---|
+| `plx-physical-guard.timer` | hourly | reads sb4ec, s7d3d and this box; prunes by the policy; writes the status the alarms read |
+| `plx-physical-backup.timer` | daily 11:30 PM ET | when a base is due: takes it, checks it, prunes, restore-tests it; otherwise only the guard |
+
+The code is `deploy/backup/physical_backup.py` (box side) and `deploy/backup/spark/phys_remote.py`
+(sent to sb4ec over ssh on each run: nothing to install there). The base itself is
+`deploy/backup/spark/standby_base.sh`, sent to s7d3d the same way.
+
+**Retention policy:**
+1. A base counts once its transfer finished and its check passed: every file in the tar
+   matches the backup manifest's SHA256, and the WAL from its start to the newest segment is
+   all there and readable. A passed restore test also counts.
+2. Keep the newest 2 bases that count (`PLX_PHYS_KEEP`). Remove older ones, bases whose check
+   failed, unfinished bases older than 24 h, and unchecked bases older than the newest good one.
+   A base whose restore test failed is kept (and paged) until a newer base counts. With no
+   good base, nothing but dead bases is removed.
+3. Remove WAL older than the oldest kept base's start (the same rule as `pg_archivecleanup`).
+   This happens only after a newer base has passed its check, and only when the archive holds
+   one timeline.
+4. Disk: if sb4ec would stay over 85% used (`host_disk_used_pct` in `operating/ops_health.py`,
+   counting room for the next base or restore test), the older kept base and its WAL go. The
+   newest one is never removed this way. If the disk is still over 85%, a new base is taken
+   early (at most one a day), because it frees the WAL before it.
+5. A new base is due every 7 days (`physical_base_days`), or when none counts.
+
+At about 100-160 GB of WAL a day and ~2 TB of other data on sb4ec, the 85% bound usually
+leaves one base plus its WAL, not two. Keeping two needs about 1 TB more room on sb4ec.
+
+Each deletion goes to `~/.local/state/plx-physbackup/deletions.jsonl` (path, bytes, why,
+Eastern time), and the status goes to `status.json` beside it. Before deleting, sb4ec checks
+the plan again: it refuses a WAL cut past a kept base's start and refuses to keep a base it
+does not see as checked.
+
+**Source:** the base is read from the s7d3d standby. It is never read from the box: that took
+~8 h over the tunnel. `pg_basebackup` runs with client-side zstd at nice 19 / ionice idle,
+`--max-rate=150M`, and streams straight into sb4ec's forced command (`receive_base.sh`), so no
+copy lands on s7d3d. Before it starts, the cycle waits up to 6 h while s7d3d's 5-minute load is
+above its core count, or while the lock in `PLX_PHYS_SOURCE_LOCK` is held. If neither clears,
+it gives up for the day and the age alarm takes over.
+
+### Alarms (owner-only mail, through `operating.ops_alarms`, every 5 minutes, never paused)
+
+- `backup_physical`: the guard has not reported for 26 h or reports a problem (no good base,
+  a WAL gap, a refused prune, disk over the bound after pruning); the WAL receiver is not
+  active; the newest WAL is older than 26 h; the newest good base is older than 7 days + 26 h;
+  or the last cycle failed.
+- `backup_physical_restore`: the last restore test failed, had no room, or could not run; or
+  the newest good base has no passed restore test 26 h after it was taken.
+- `disk_used:<host>:<mount>`: any disk of the box, sb4ec or s7d3d over 85% used, or a Spark
+  whose disks were not read for 3 h.
+
+### Install (as for the other units)
+
+    python3 $PLX_RELEASES/current/deploy/render.py --out /tmp/plx-units
+    sudo install -m 644 /tmp/plx-units/plx-physical-{guard,backup}.{service,timer} /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now plx-physical-guard.timer plx-physical-backup.timer
+
+Optional settings in `~/.config/plx/backup.env`: `PLX_PHYS_KEEP` (2), `PLX_PHYS_WAL_DIRS`
+(`plx-backup/wal-1122`), `PLX_PHYS_SOURCE_LOCK` (a flock file shared with other heavy Spark
+jobs), `PLX_PHYS_SOURCE_WAIT_MIN` (360). sb4ec needs `~/.ssh/authorized_keys` to carry
+s7d3d's push key with `command="~/plx-backup/tools/receive_base.sh"` (installed 22 Nov;
+update that file from `deploy/backup/spark/receive_base.sh`).
+
+### By hand
+
+    cd $PLX_RELEASES/current
+    python3 deploy/backup/physical_backup.py plan            # what the policy would delete, nothing deleted
+    python3 deploy/backup/physical_backup.py guard           # prune by policy now
+    python3 deploy/backup/physical_backup.py cycle --force   # a new base now (add --keep 1 to keep only it)
+    python3 deploy/backup/physical_backup.py status
+
+### Restore from it
+
+Do it on sb4ec, or any machine with ~1.1x the database size free. Run `BASE=base-<ts>
+WAL_DIR=plx-backup/wal-1122 KEEP=1 RESTORE_DIR=plx-restore deploy/backup/physical_restore_test.sh`
+from the box. It unpacks the base into `~/plx-restore/pg` on sb4ec, replays the WAL to the
+newest segment, promotes the copy, and leaves it running on a socket in `~/plx-restore/run`
+(port 55700). From there, `pg_dump` it or copy the directory to the new server.

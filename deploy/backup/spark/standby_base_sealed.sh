@@ -26,8 +26,10 @@ if ! grep -q "^local_done" $L 2>/dev/null; then
     || { log FAILED_tablespace_count; exit 1; }
   if [ "$spc" = 0 ]; then
     # the manifest goes to a side file; the tar streams into the sealer
-    $BIN/pg_basebackup -h $HOME/plx-ai/standby-run -U plx_standby -D - -Ft -X none \
-        --compress=server-zstd:level=3,workers=4 --max-rate=150M -c fast 2>>$L \
+    # client-side zstd: with -D - the server cannot compress ("cannot inject manifest into a
+    # compressed tar file", checked 1 Dec 2026 on PG 17); the client compresses at nice 19
+    nice -n 19 ionice -c 3 $BIN/pg_basebackup -h $HOME/plx-ai/standby-run -U plx_standby -D - -Ft -X none \
+        --manifest-checksums=SHA256 --compress=client-zstd:level=3,workers=4 --max-rate=150M -c fast 2>>$L </dev/null \
       | $FS seal --recipient "$R" --label "$TS/base.tar.zst" --out $D/base.tar.zst.plxf 2>>$L
     rc=("${PIPESTATUS[@]}")
     [ "${rc[0]}" = 0 ] && [ "${rc[1]}" = 0 ] || { rm -f $D/base.tar.zst.plxf; log "FAILED_base ${rc[*]}"; exit 1; }
@@ -48,10 +50,10 @@ fi
 for p in $D/*.plxf $D/backup_manifest; do
   [ -f "$p" ] || continue
   f=$(basename $p); want=$(sha256sum $p | cut -d' ' -f1)
-  have=$($K "sha $TS/$f" 2>/dev/null || true)
+  have=$($K "sha $TS/$f" 2>/dev/null </dev/null || true)
   [ "$have" = "$want" ] && continue
   t=$(date +%s); $K "put $TS/$f" < $p || { log FAILED_push_$f; exit 1; }
-  have=$($K "sha $TS/$f"); [ "$have" = "$want" ] || { log FAILED_sha_$f; exit 1; }
+  have=$($K "sha $TS/$f" </dev/null); [ "$have" = "$want" ] || { log FAILED_sha_$f; exit 1; }
   log "pushed $f $(( $(date +%s)-t ))s"
 done
-$K "done $TS" && log done && rm -rf $D
+$K "done $TS" </dev/null && log done && rm -rf $D

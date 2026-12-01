@@ -1,0 +1,459 @@
+{
+ "schema": "plx-expected-intervals/v1",
+ "about": [
+  "Every timer on the box and the Sparks, with the longest time it may go without a real success (late_h, hours) and how long every run may be skipped before a warning (skip_h; default late_h).",
+  "Read by operating/ops_alarms_timers.py every 5 minutes. A timer with no row raises timer_unlisted: give it a row, or {\"watch\": false, \"why\": ...}.",
+  "Hosts: box, s7d3d, sb4ec; \"*\" applies to every host. See docs/ops-alarms.md."
+ ],
+ "timers": {
+  "*": {
+   "system": {
+    "apt-daily.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "apt-daily-upgrade.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "anacron.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "dpkg-db-backup.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "e2scrub_all.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "fstrim.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "fwupd-refresh.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "logrotate.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "man-db.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "motd-news.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "snapd.snap-repair.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "sysstat-collect.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "sysstat-summary.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "systemd-tmpfiles-clean.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "ua-timer.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "update-notifier-download.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "update-notifier-motd.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "apport-autoreport.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    }
+   },
+   "user": {
+    "launchpadlib-cache-clean.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "snap.firmware-updater.firmware-notifier.timer": {
+     "watch": false,
+     "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    }
+   }
+  },
+  "box": {
+   "system": {
+    "plx-assist-job.timer": {
+     "late_h": 1,
+     "why": "every 5 s after the last run"
+    },
+    "plx-assist-worker.timer": {
+     "late_h": 1,
+     "why": "every 15 s after the last run"
+    },
+    "pg-oom-protect.timer": {
+     "late_h": 1,
+     "why": "every 15 s: keeps Postgres out of the OOM killer's way"
+    },
+    "plx-liveness.timer": {
+     "late_h": 1,
+     "why": "every minute"
+    },
+    "plx-ops-memory.timer": {
+     "late_h": 1,
+     "why": "every minute: the alarms' memory pass"
+    },
+    "plx-ops-health.timer": {
+     "watch": false,
+     "why": "the alarm pass itself: when it stops, ops-watch mails host:alarms_not_running"
+    },
+    "ops-watch.timer": {
+     "late_h": 1,
+     "why": "every 10 min: the host's watch on the alarm pass"
+    },
+    "plx-ingest-keeper.timer": {
+     "late_h": 1,
+     "why": "every 5 min"
+    },
+    "plx-standby2-slot-check.timer": {
+     "late_h": 1,
+     "why": "every 2 min"
+    },
+    "plx-spark-cred-sync.timer": {
+     "late_h": 1,
+     "why": "every 5 min"
+    },
+    "plx-claude-cred-sync.timer": {
+     "late_h": 1,
+     "why": "every 5 min: the app's model token"
+    },
+    "plx-spark-health.timer": {
+     "late_h": 1,
+     "why": "every 10 min: also the Sparks' unit reading for these alarms"
+    },
+    "plx-graph-subscriptions.timer": {
+     "late_h": 1,
+     "why": "every 10 min: renews mail and Teams push"
+    },
+    "plx-people-excluded.timer": {
+     "late_h": 1,
+     "why": "every 10 min: the people exclusion"
+    },
+    "plx-ontology-pg-follow.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 2 min"
+    },
+    "plx-comm-text.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 5 min"
+    },
+    "plx-proactive-inc.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "every 5 min; skipped while load >= 11.5"
+    },
+    "plx-delta.timer": {
+     "late_h": 6,
+     "skip_h": 2,
+     "why": "5 min after the last cycle; a cycle may run for hours"
+    },
+    "plx-assist-plan.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "5 min after the last run"
+    },
+    "plx-assist-readings.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 15 min and 1 min after the last run"
+    },
+    "plx-autopilot-follow.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 10 min"
+    },
+    "plx-reply-drafts.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 15 min"
+    },
+    "plx-alerts.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "every 15 min"
+    },
+    "plx-write-readiness.timer": {
+     "late_h": 2,
+     "why": "every 15 min"
+    },
+    "plx-search-follow.timer": {
+     "late_h": 2,
+     "skip_h": 1,
+     "why": "10 min after the last run"
+    },
+    "plx-ask-canary.timer": {
+     "late_h": 2,
+     "why": "every 20 min"
+    },
+    "plx-own-issued.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "every 15 min"
+    },
+    "plx-answer-bank.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "10 min after the last run"
+    },
+    "plx-assist-precedents.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "15 min after the last run"
+    },
+    "plx-assist-prepared.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "15 min after the last run"
+    },
+    "plx-business-views.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "every 30 min; skipped while load > 12 or /data < 50 GB"
+    },
+    "plx-exclusion-leak.timer": {
+     "late_h": 3,
+     "why": "hourly"
+    },
+    "ops-daily-summary.timer": {
+     "late_h": 3,
+     "why": "hourly"
+    },
+    "plx-learning.timer": {
+     "late_h": 4,
+     "skip_h": 2,
+     "why": "hourly; skipped while load >= 11.5"
+    },
+    "plx-team-activity.timer": {
+     "late_h": 4,
+     "why": "hourly"
+    },
+    "plx-ai-watcher.timer": {
+     "late_h": 4,
+     "why": "hourly"
+    },
+    "plx-delta-compact.timer": {
+     "late_h": 6,
+     "skip_h": 2,
+     "why": "30 min after the last run"
+    },
+    "plx-link-marks.timer": {
+     "late_h": 24,
+     "skip_h": 6,
+     "why": "10 min after the last run; a full build when the delta allows; exit 75 = not started"
+    },
+    "plx-truth-check.timer": {
+     "late_h": 10,
+     "why": "every 4 h"
+    },
+    "plx-proactive-whole.timer": {
+     "late_h": 10,
+     "why": "every 4 h"
+    },
+    "plx-entra-jwks.timer": {
+     "late_h": 14,
+     "why": "every 6 h: the sign-in keys"
+    },
+    "plx-source-coverage.timer": {
+     "late_h": 14,
+     "why": "every 6 h"
+    },
+    "plx-offbox-restore-test.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-business-comms-recheck.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-expiry.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-capture-backup.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-suite.timer": {
+     "late_h": 28,
+     "why": "daily 2 AM ET: the nightly test suite on origin/main"
+    },
+    "plx-search-dedup.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-assist-routines.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-qbank-refresh.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-sheet-readings.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-system-activity.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-backup.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-mail-exclusion-purge.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-restore-test.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-bare-mentions.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-doc-style.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-assist-score.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-org-capture.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-labour.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-capture-restore-test.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "ops-expiry.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-offbox-copy.timer": {
+     "late_h": 28,
+     "why": "daily"
+    },
+    "plx-work-graph.timer": {
+     "late_h": 176,
+     "why": "weekly (Sunday)"
+    }
+   },
+   "user": {
+    "claude-watchdog.timer": {
+     "late_h": 1,
+     "why": ""
+    },
+    "plx-autopilot-staff-access.timer": {
+     "late_h": 2,
+     "why": "every 10 min"
+    },
+    "plx-disk-alert.timer": {
+     "late_h": 2,
+     "why": "15 min after the last run"
+    },
+    "plx-master-roll.timer": {
+     "late_h": 2,
+     "why": "every 10 min (agent tooling; disable at handover)"
+    },
+    "plx-claude-token-refresh.timer": {
+     "late_h": 3,
+     "why": "every 30 min: the app's model login; expires 12-20 without it"
+    },
+    "plx-rishi-queue-check.timer": {
+     "late_h": 3,
+     "why": "hourly: fails when landings wait over 8 h for the product push"
+    },
+    "plx-self-check.timer": {
+     "late_h": 3,
+     "why": "hourly (agent tooling; disable at handover)"
+    },
+    "plx-autopilot-watch.timer": {
+     "late_h": 4,
+     "why": "hourly"
+    },
+    "plx-rishi-push.timer": {
+     "late_h": 26,
+     "why": "several times a day: the product repo push"
+    },
+    "plx-capability-pass.timer": {
+     "late_h": 28,
+     "why": "daily (agent tooling; disable at handover)"
+    },
+    "plx-owner-access-refresh.timer": {
+     "late_h": 28,
+     "why": "daily: the Portal access snapshots"
+    },
+    "plx-usage-review.timer": {
+     "late_h": 28,
+     "why": "daily (agent tooling; disable at handover)"
+    }
+   }
+  },
+  "s7d3d": {
+   "system": {
+    "plx-spark-refresh.timer": {
+     "late_h": 2,
+     "why": "every 20 min"
+    }
+   }
+  },
+  "sb4ec": {
+   "system": {
+    "plx-spark-refresh.timer": {
+     "late_h": 2,
+     "why": "every 20 min"
+    },
+    "uat-ops-digest-page.timer": {
+     "late_h": 2,
+     "why": "every 15 min"
+    }
+   },
+   "user": {
+    "oldmail-watch.timer": {
+     "late_h": 1,
+     "why": "every 5 min: the old-mail store's watch"
+    }
+   }
+  }
+ },
+ "failed_not_watched": {
+  "*": {
+   "user": {
+    "xdg-desktop-portal.service": "desktop session service of the Spark's GNOME login, not part of the Workbench",
+    "xdg-desktop-portal-gtk.service": "desktop session service of the Spark's GNOME login, not part of the Workbench",
+    "snap.firmware-updater.firmware-notifier.service": "desktop firmware notifier (snap), not part of the Workbench"
+   }
+  }
+ }
+}

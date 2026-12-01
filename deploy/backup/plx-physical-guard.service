@@ -1,0 +1,30 @@
+# PLX physical backup guard (deploy/backup/physical_backup.py guard; owner 1 Dec 2026: backups
+# that look after themselves): reads the backup Spark's base backups and WAL archive and the
+# disks of this box and both Sparks, prunes by the retention policy (newest verified bases,
+# WAL before the oldest kept base, partial and failed bases, the disk bound) and writes
+# ~/.local/state/plx-physbackup/status.json, which operating.ops_alarms pages from
+# (backup_physical, disk_used:<host>:<mount>). Every deletion: deletions.jsonl beside it.
+# Install: deploy/backup/README.md "Physical backup".
+[Unit]
+Description=PLX physical backup guard (retention, WAL prune, host disks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+# Settings only (PLX_PHYS_*); never the credentials file plx.env.
+EnvironmentFile=-@PLX_HOME@/.config/plx/backup.env
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PLX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
+Environment=PLX_PHYS_BACKUP_HOST=sb4ec
+Environment=PLX_PHYS_SOURCE_HOST=s7d3d
+ExecStart=/data/venv/bin/python3 @PLX_CURRENT@/deploy/backup/physical_backup.py guard
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=1G
+TimeoutStartSec=2h
+UMask=0077

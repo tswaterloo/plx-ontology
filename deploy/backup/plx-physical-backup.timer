@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX physical backup cycle, daily at 11:30 PM ET (acts only when a base is due)
+
+[Timer]
+OnCalendar=*-*-* 23:30:00 America/New_York
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

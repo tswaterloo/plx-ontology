@@ -1,0 +1,31 @@
+# PLX physical backup cycle (deploy/backup/physical_backup.py cycle): when a base is due (none
+# verified, or the newest is physical_base_days old, or the disk stays over its bound) a base
+# backup of the s7d3d hot standby streams to sb4ec (deploy/backup/spark/standby_base.sh, nice
+# 19 / ionice idle, --max-rate), is checked file by file against its manifest with the WAL
+# after it, the policy prunes, and the restore test (physical_restore_test.sh) restores it
+# on sb4ec when the disk has room. Not due: it only runs the guard. A failure exits 1 (the
+# plx- OnFailure alarm) and backup_physical / backup_physical_restore page from the status.
+# Install: deploy/backup/README.md "Physical backup".
+[Unit]
+Description=PLX physical backup cycle (base backup of the standby, verify, prune, restore test)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=-@PLX_HOME@/.config/plx/backup.env
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PLX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
+Environment=PLX_PHYS_BACKUP_HOST=sb4ec
+Environment=PLX_PHYS_SOURCE_HOST=s7d3d
+ExecStart=/data/venv/bin/python3 @PLX_CURRENT@/deploy/backup/physical_backup.py cycle
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=1G
+# base ~1-2 h, its check ~20 min, the restore test up to ~4 h; a source busy waits up to 6 h
+TimeoutStartSec=14h
+UMask=0077

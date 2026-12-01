@@ -178,6 +178,13 @@ DEFAULT_TARGETS: dict[str, float] = {
     "backup_age_hours": 26,         # the newest complete backup set (nightly; 26 h: no night missed)
     "restore_test_age_hours": 30,   # the last restore test (nightly)
     "backup_store_hours": 26,       # every capture piece and the off-box copy (ops_alarms_backup)
+    # the physical backup (deploy/backup/physical_backup.py, ops_alarms_backup.physical_checks):
+    # a new base of the standby every 7 days; every host disk (box, both Sparks) pages and
+    # the backup Spark is pruned by policy above 85% used; a Spark's reading older than 3 h
+    # (the guard runs hourly) is itself a page
+    "physical_base_days": 7,
+    "host_disk_used_pct": 85,
+    "host_disk_reading_hours": 3,
     # a credential that expires sooner, and nothing renews itself: warning at 14 days,
     # high at 7, critical at 2 (ops_alarms.EXPIRY_TIERS)
     "credential_expiry_days": 14,

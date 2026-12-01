@@ -34,7 +34,8 @@ until ``/etc/plx/ops-notify.json`` names a sender, 11-14: nobody may have to wat
 * backups: the newest complete backup set's age and the last restore test's
   (``<PLX_BACKUP_DIR>/restore-test.json``), read from the backups themselves so they fire
   while the timers are stopped or after a reboot, and a failed last run; a partial set, the
-  capture backup and the off-box copy (``operating.ops_alarms_backup``);
+  capture backup, the off-box copy, the physical backup (base + WAL archive) and the disks of
+  the box and both Sparks (``operating.ops_alarms_backup``);
 * credentials: one incident per credential expiring within 14 days (warning, high at 7,
   critical at 2), from the host's expiry list;
 * slow checks (``main`` only): days to full of /data, / and the Postgres database at the
@@ -108,6 +109,7 @@ from . import ops_health, ops_notify
 from . import ops_alarms_backup as _backup_stores
 from . import ops_alarms_delta as _delta_steps
 from . import ops_alarms_coverage as _coverage
+from . import ops_alarms_timers as _timers
 from .ops_health import Check, _check, _minutes, targets
 
 ALARM_DIR, STATE_FILE, STATUS_FILE, LOCK_FILE = ("ops-alarms", "state.json", "status.json",
@@ -170,13 +172,14 @@ _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out o
                  "oom-kill": "it ran out of memory", "start-limit-hit": "it kept failing at start",
                  "resources": "the machine had no room to start it"}
 PREFIX_LABELS = (("credential_expiry:", "Credential expiry"),
+                 (_backup_stores.DISK_PREFIX, "Host disk"),
                  ("disk_forecast:", "Disk forecast"),
                  ("exclusion_unavailable:", "People exclusion"),
                  ("capture_newest:", "Newest record"),
                  ("served_lag:", "Captured but not served"),
                  ("applied_lag", "Captured but not in the ontology"),
                  ("alarm_check_error:", "Alarm check failed"),
-                 (_delta_steps.PREFIX, _delta_steps.LABEL))
+                 (_delta_steps.PREFIX, _delta_steps.LABEL), *_timers.LABELS)
 
 
 # ---- probes (injected in tests) ----------------------------------------------------------
@@ -284,6 +287,13 @@ class Probes:
     search_notes: Callable[[str], list[list[str]]] = field(
         default=lambda dsn: search_notes(dsn))
     notify: Optional[Callable[[Mapping[str, Any]], None]] = None   # the mail transport
+    # the box's timers and failed units (ops_alarms_timers.PROBE_SHELL), the Sparks' from
+    # spark_worker's health file, the box's replication slots
+    unit_snapshot: Callable[[], str] = field(default=lambda: _timers.local_snapshot())
+    spark_health: Callable[[Path, datetime], Optional[Mapping[str, Any]]] = field(
+        default=lambda state, now: _spark_health(state, now))
+    standby: Callable[[str], dict[str, Any]] = field(
+        default=lambda dsn: _timers.standby_read(dsn))
     slow: bool = False   # the forecast, Postgres health and drift checks (main: on)
     # the backup directory the backup ages are read from (main: PLX_BACKUP_DIR or
     # /data/backups); None: from systemd alone
@@ -291,6 +301,11 @@ class Probes:
 
 
 # ---- checks ------------------------------------------------------------------------------
+
+def _spark_health(state: Path, now: datetime) -> Optional[Mapping[str, Any]]:
+    from operating import spark_worker
+    return spark_worker.load_health(state, now)
+
 
 def _hours(now: datetime, stamp: str) -> Optional[float]:
     """Hours since a ``--timestamp=unix`` value (``@1794329939``); None when unset."""
@@ -380,8 +395,21 @@ def unit_checks(scope: str, units: Sequence[Mapping[str, str]], now: datetime,
                     served.get("ActiveState") not in RUNNING:
                 detail = "stopped: no next run" if state != "active" else "no next run"
         if detail:
-            out.append(_check(prefix + uid, since, 0, True, "h", detail))
-    return out
+            out.append(_check(ops_notify.unit_key(uid, scope), since, 0, True, "h",
+                              detail, ) | {"_unit": uid})
+    # instances of one template (sixteen tunnels to one Spark) are one incident
+    grouped: dict[str, list[Check]] = {}
+    for c in out:
+        grouped.setdefault(c["name"], []).append(c)
+    merged = []
+    for name, members in grouped.items():
+        first = dict(members[0])
+        if "@" in first.pop("_unit"):
+            first["detail"] = "; ".join(f"{m['_unit']}: {m['detail']}" for m in members)
+            first["value"] = max((m["value"] for m in members if m["value"] is not None),
+                                 default=None)
+        merged.append(first)
+    return merged
 
 
 BACKUP_DIR_ENV = "PLX_BACKUP_DIR"
@@ -1499,6 +1527,9 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     if backup_root is not None:   # capture and off-box copies, partial sets (main only)
         checks += guarded("backup_stores", lambda: _backup_stores.backup_store_checks(
             now, t, backup_root, environ))
+        # base backups + WAL archive on the backup Spark, and every host's disks
+        checks += guarded("backup_physical", lambda: _backup_stores.physical_checks(
+            now, t, environ))
     checks += guarded("postgres", lambda: pg_checks(dsn, t, probes))
     if dsn and probes.pg_follow:   # each business view: failing, quarantined or behind
         from operating.pg import view_state
@@ -1514,6 +1545,10 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     checks += guarded("graph_subscriptions", lambda: graph_subscription_checks(state, now))
     checks += guarded("outcomes", lambda: outcome_checks(state, now, t, probes, dsn, held,
                                                          system_units))
+    checks += guarded("timers", lambda: _timers.all_checks(
+        state, now, environ, probes.unit_snapshot, held, probes.spark_health))
+    if dsn:
+        checks += guarded("standby", lambda: _timers.standby_checks(probes.standby(dsn)))
     if held is not None and probes.slow:
         checks += guarded("slow", lambda: slow_checks(held, now, t, probes, environ, dsn))
     if held is not None:
@@ -1585,6 +1620,9 @@ def line(check: Mapping[str, Any]) -> str:
 
 def _covered(key: str, by_name: Mapping[str, Check]) -> bool:
     """A check absent this pass recovers only where what would report it was read."""
+    mine = _timers.covered(key, by_name)
+    if mine is not None:
+        return mine
     if key.startswith("unit:user:"):
         return by_name.get("units:user", {}).get("state") == "ok"
     if key.startswith("unit:"):
@@ -1669,7 +1707,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
 
 
 SLOW_KEYS = ("growth", "pg_health", "drift", "load_samples",
-             "truth_checked")
+             "truth_checked", "timer_runs")
 
 
 def notify(held: Mapping[str, Any], checks: Sequence[Check], now: datetime,

@@ -162,9 +162,29 @@ def health(hosts: Sequence[str], config: str, run: Runner = subprocess.run
         except (OSError, subprocess.TimeoutExpired):
             probe = None
         out[host] = judge(probe)
+        if probe is not None:
+            out[host].update(read_units(host, config, run))
     return {"schema": SCHEMA,
             "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "hosts": out}
+
+
+def read_units(host: str, config: str, run: Runner = subprocess.run) -> dict[str, Any]:
+    """The host's timers and failed units (``ops_alarms_timers.PROBE_SHELL``, read-only):
+    ``{"units": {scope: [properties]}}``, or ``{"units_error": why}`` (the alarm pass says
+    the units were not read; never an empty reading taken for a healthy host)."""
+    from operating import ops_alarms_timers as timers
+    try:
+        done = run([*_ssh(config), host, timers.PROBE_SHELL], capture_output=True,
+                   text=True, timeout=PROBE_SECONDS, env=clean_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"units_error": f"probe failed ({type(exc).__name__})"}
+    if done.returncode != 0:
+        return {"units_error": f"probe exit {done.returncode}"}
+    try:
+        return {"units": timers.parse_snapshot(done.stdout)}
+    except ValueError as exc:
+        return {"units_error": str(exc)[:120]}
 
 
 def write_health(state: Path, found: Mapping[str, Any]) -> Path:

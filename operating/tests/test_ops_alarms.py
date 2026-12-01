@@ -54,6 +54,9 @@ class Fake:
         self.load = 3.0   # the 1-minute load average on a 16-core host
         self.notes: list = []   # search.query_log notes, newest first
         self.journal_text: dict = {}
+        self.snapshot = "@scope system\n\n@scope user\n\n@end\n"   # no timers, none failed
+        self.spark = None                                          # no Spark health file
+        self.standby = {"recovery": False, "slots": [], "missing": []}
 
     def systemctl(self, scope, args):
         if self.units[scope] is None:
@@ -77,7 +80,9 @@ class Fake:
             meminfo=lambda: f"MemTotal: 1 kB\nMemAvailable: {int(self.mem_gb * 1024 ** 2)} kB\n",
             disk_free=lambda path: int(self.disk_gb * GB), pg_follow=False,
             consumers=self.consumers, loadavg=lambda: (self.load, self.load, self.load),
-            cpus=lambda: 16, search_notes=lambda dsn: list(self.notes))
+            cpus=lambda: 16, search_notes=lambda dsn: list(self.notes),
+            unit_snapshot=lambda: self.snapshot, spark_health=lambda s, n: self.spark,
+            standby=lambda dsn: self.standby)
 
     def consumers(self):
         self.consumer_reads = getattr(self, "consumer_reads", 0) + 1

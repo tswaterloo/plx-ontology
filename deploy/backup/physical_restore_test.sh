@@ -32,7 +32,11 @@ t0=$(date +%s)
 # a server in recovery refuses to replay with these below the primary's: read them from it
 prim=$(psql -X -d "$DSN" -Atc "select string_agg(name || ' = ' || setting, E'\n') from pg_settings where name in ('max_connections', 'max_worker_processes', 'max_wal_senders', 'max_prepared_transactions', 'max_locks_per_transaction')")
 [ -n "$prim" ] || { echo '{"restorable": false, "error": "primary_settings_unread"}'; exit 3; }
-base=$(rs 'for d in $(ls -d $HOME/plx-backup/base-* 2>/dev/null | grep -v "\.log$" | sort -r); do grep -qx done $d.log 2>/dev/null && { [ -f $d/backup_manifest ] || [ -f $d/base.tar.zst.plxf ]; } && { echo $d; break; }; done')
+# BASE (a base-<ts> name; deploy/backup/physical_backup.py passes the one it just verified):
+# that base; else the newest complete one (its manifest beside the tar or inside it)
+BASE=${BASE:-}
+[ -z "$BASE" ] || [[ "$BASE" =~ ^base-[0-9]{8}T[0-9]{4}Z$ ]] || { echo '{"restorable": false, "error": "bad BASE"}'; exit 3; }
+base=$(rs 'for d in $(ls -d $HOME/plx-backup/'"${BASE:-base-*}"' 2>/dev/null | grep -v "\.log$" | sort -r); do grep -qx done $d.log 2>/dev/null && { [ -f $d/base.tar.zst ] || [ -f $d/base.tar.zst.plxf ]; } && { echo $d; break; }; done')
 [ -n "$base" ] || { echo '{"restorable": false, "error": "no_complete_base_backup"}'; exit 2; }
 rs "set -e; rm -rf $T; mkdir -p -m 700 $T/run; mkdir -m 700 $T/pg; cd $T/pg
     if [ -f $base/base.tar.zst.plxf ]; then

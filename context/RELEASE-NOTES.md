@@ -248,6 +248,10 @@ Changed:
 - Ui(polish): wrap Assist Switches, Templates, and Help in crisp studio cards
 - Add AI-prompted custom switches with timing, trigger, and autonomy controls
 
+## Update 2026-12-01
+Changed:
+- Physical backup fixes: the base script runs to the end and must report done, and one failed check can no longer remove the only base backup
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.
