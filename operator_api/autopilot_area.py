@@ -51,6 +51,7 @@ from . import models as m
 from .assist_switch_area import AssistSwitchMixin, own_conditions as _own_conditions
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world, refuse_walk
 
 DECISIONS_FILE = "autopilot-writes/decisions.jsonl"
 # an alert passed to a colleague (item, to, by, when): the last row of an item holds
@@ -1219,6 +1220,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             # goes through the write path
             row.update({"outcome": "done", "closed": "person_done", "steps": []})
         elif body.decision == "accept":
+            # an accept runs the item's actions through the write path: never the walk's
+            # (``service_login``), whichever route (an item's or its matter's) called it
+            refuse_walk(reader)
             if self._apa_off(env, state)[0]:
                 raise UserFacing("action_refused", "The autopilot is switched off.", 409)
             item = found
@@ -1944,6 +1948,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             held.append({"event": "switch", "at": _iso(datetime.now(timezone.utc)),
                          "by": sorted(self._apa_me(reader))[0], **fields})
 
+    @outside_world
     def autopilot_global(self, reader: Reader, body: m.AutopilotSwitchRequest
                          ) -> m.AutopilotSwitches:
         """The owner sets the write path's global kill switch."""
@@ -2019,6 +2024,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         return state, aw.WriteGate(state / aw.WRITE_GATE_FILE, rules), self._apa_journal(state)
 
+    @outside_world
     def autopilot_opt_in(self, reader: Reader, body: m.AutopilotOptInRequest
                          ) -> m.AutopilotArea:
         """The reader switches one of their own workflows on (only while it passes its gate
@@ -2059,6 +2065,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 aw.set_drafts(journal, oid, flow, body.on, oid, now)
         return self._area_read(reader)
 
+    @outside_world
     def autopilot_mode(self, reader: Reader, body: m.AutopilotChoiceModeRequest
                        ) -> m.AutopilotArea:
         """The reader sets one category of their own work to off, confirm (prepared, one
@@ -2080,6 +2087,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             raise UserFacing("action_refused", NOT_ELIGIBLE, 409) from None
         return self._area_read(reader)
 
+    @outside_world
     def autopilot_pause(self, reader: Reader, body: m.AutopilotPauseRequest
                         ) -> m.AutopilotArea:
         """The reader pauses (or resumes) everything they switched on, at once."""
@@ -2189,6 +2197,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                    and r.get("status") == "done")
         return m.AutopilotAudit(rows=out, live=live)
 
+    @outside_world
     def autopilot_undo(self, reader: Reader, key: str) -> m.AutopilotAudit:
         """The owner undoes a live action once, through the write path's recorded inverse."""
         state = self._apa_owner_only(reader)

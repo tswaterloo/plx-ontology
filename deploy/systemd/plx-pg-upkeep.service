@@ -1,0 +1,37 @@
+# PLX Workbench weekly Postgres index upkeep: `REINDEX INDEX
+# CONCURRENTLY` of every plain btree index grown well past what its rows need (measured with
+# pgstatindex before each), one at a time, lightest first (operating.pg.maintenance:reindex
+# through the chunked runner). Churned tables leave their keys bloated and nothing rebuilt
+# them: ontology.reader_key_sets_pkey held 2.9 GB for 148k rows (95% deleted pages). Readers and
+# writers go on during a rebuild; each waits for the box's load under 12 and the standby's
+# WAL lag under the WAL budget, declares its copy's size to the one disk floor (the runner
+# stops before a slice would take /data under it), and yields to any window lock (a
+# migration or a train). Exit 3 (stopped resumable: budget, floor, window) is not a
+# failure; a failed rebuild (exit 1) alarms through OnFailure and names any invalid copy it
+# could not drop (the next run drops it first).
+[Unit]
+Description=PLX weekly Postgres index upkeep (bloated btree indexes rebuilt concurrently)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
+# Reads no business system: the credentials that can send, write or reach one are dropped
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PLX_ONTOLOGY_PG=only
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+SuccessExitStatus=3
+ExecStart=/data/venv/bin/python3 -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 300
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=idle
+MemoryHigh=2G
+MemoryMax=3G
+TimeoutStartSec=6h
+UMask=0077

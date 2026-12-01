@@ -4,7 +4,7 @@ import { AuthProvider } from "@/components/auth";
 import { StyleNonce } from "@/components/nonce";
 import { ThemeProvider } from "@/components/theme";
 import { EARLY_READS_SCRIPT, OS_BOOT_SCRIPT, TICKET_BOOT_SCRIPT } from "@/lib/ticket-boot";
-import "glisse/styles.css";
+import "@zakisheriff/liquid-glass/styles.css";
 import "./globals.css";
 
 export const metadata: Metadata = {

@@ -69,9 +69,15 @@ class Registry(unittest.TestCase):
         self.assertFalse(ak.home("no_such_type"))
         self.assertIsNone(ak.kind_of("no_such_type"))
         # a retired type stays closed even if named in reader_on
-        for name in ("chase_escalating", "party_chase_unanswered", "vendor_no_reply"):
+        for name in ("chase_escalating", "party_chase_unanswered"):
             self.assertTrue(ak.retired(name), name)
             self.assertFalse(ak.shown(name, reader_on=[name]), name)
+            self.assertFalse(ak.home(name), name)
+        # restored active-off types may be switched on in Watching, never on My work
+        for name in ("po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"):
+            self.assertFalse(ak.retired(name), name)
+            self.assertFalse(ak.default_on(name), name)
+            self.assertTrue(ak.shown(name, reader_on=[name]), name)
             self.assertFalse(ak.home(name), name)
         # a reader may switch a non-retired off type on for Watching, never for My work
         sample = copy.deepcopy(dict(ak._types()["party_chase_unanswered"]))
@@ -82,9 +88,10 @@ class Registry(unittest.TestCase):
             self.assertTrue(ak.shown("party_chase_unanswered", reader_on=["party_chase_unanswered"]))
             self.assertFalse(ak.home("party_chase_unanswered"))
 
-    def test_retired_legacy_suggestion_kinds_stay_off_suggestion_cards(self):
-        """All 4 remaining legacy unverified suggestion kinds (po_due, eta_slipped,
-        vendor_no_reply, customer_order_at_risk) are now retired and never leak onto cards."""
+    def test_restored_alert_kinds_are_active_and_not_leaked_to_home(self):
+        """The 4 restored operational alert kinds (po_due, eta_slipped, vendor_no_reply,
+        customer_order_at_risk) are active (non-retired) and available in Watching, while
+        remaining off by default until post-fix live precision is hand-verified."""
         from operator_api import page_sql
         four = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"}
         self.assertEqual({t["type"] for t in ak.registry()["types"] if ak.suggested(t["type"])},
@@ -95,15 +102,18 @@ class Registry(unittest.TestCase):
         self.assertFalse(four & set(plain))
         self.assertFalse(four & set(cards))
         for name in four:
-            self.assertTrue(ak.retired(name), name)
+            self.assertFalse(ak.retired(name), name)
             self.assertFalse(ak.default_on(name) or ak.home(name), name)
+            self.assertTrue(ak.shown(name, reader_on=[name]), name)
 
-    def test_every_active_non_retired_type_is_on(self):
-        """Every kept (non-retired) alert type in the registry is hand-verified and ON."""
+    def test_every_active_non_retired_type_is_on_or_restored_pending_recheck(self):
+        """Every kept (non-retired) alert type in the registry is either hand-verified ON
+        or one of the 4 restored operational types pending post-fix live re-check."""
+        restored_off = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"}
         active = [t for t in ak.registry()["types"] if not t.get("retired")]
-        off = [t["type"] for t in active if t["default"] != "on"]
-        self.assertEqual(off, [], f"unexpected active OFF types: {off}")
-        self.assertGreaterEqual(len(active), 39)
+        off = {t["type"] for t in active if t["default"] != "on"}
+        self.assertEqual(off, restored_off, f"unexpected active OFF types: {off - restored_off}")
+        self.assertGreaterEqual(len(active), 43)
 
     def test_the_design_decisions_hold(self):
         for name in ("needs_my_reply", "po_late", "lot_on_hold", "lot_near_expiry",
@@ -119,8 +129,7 @@ class Registry(unittest.TestCase):
                      "labour_overtime_spike", "promise_date_slip", "mc_task_stuck",
                      "mc_approval_pending"):
             self.assertTrue(ak.default_on(name) and not ak.home(name), name)
-        for name in ("po_undated", "po_due", "eta_slipped", "vendor_no_reply",
-                     "customer_order_at_risk", "reorder_soon", "slow_moving_stock",
+        for name in ("po_undated", "reorder_soon", "slow_moving_stock",
                      "party_chase_unanswered", "commitment_missed", "expedite_unanswered",
                      "approval_waiting", "chase_escalating", "watcher_attention",
                      "commitment_due", "priority_order_unfilled",
@@ -321,6 +330,136 @@ class PrecisionSample(unittest.TestCase):
                 self.assertEqual(self._main("apply", "--judged", str(path), "--source", "t",
                                             "--registry", str(self.reg_path)), 2)
                 self.assertEqual(self.reg_path.read_text(), before)
+
+
+class VendorNoReplyPrecision(unittest.TestCase):
+    """vendor_no_reply suppresses sibling/re-subjected vendor replies and skips draft POs."""
+
+    def _make_store(self):
+        import sqlite3
+        from types import SimpleNamespace
+
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE TABLE objects (
+                object_id TEXT PRIMARY KEY,
+                object_type TEXT,
+                audience_key TEXT
+            );
+            CREATE TABLE object_values (
+                object_id TEXT,
+                property TEXT,
+                value TEXT,
+                superseded_at TEXT
+            );
+            """
+        )
+        links = []
+
+        def add_po(oid: str, po_number: str, status: str = "open"):
+            conn.execute("INSERT INTO objects VALUES (?, 'PurchaseOrder', 'erp:bc')", (oid,))
+            conn.execute("INSERT INTO object_values VALUES (?, 'po_number', ?, NULL)", (oid, po_number))
+            conn.execute("INSERT INTO object_values VALUES (?, 'status', ?, NULL)", (oid, status))
+
+        def add_mail(oid: str, conv: str, sender: str, to_addrs: list[str], sent_at: str,
+                     subject: str, preview: str, po_links: list[str] | None = None):
+            import json
+            conn.execute("INSERT INTO objects VALUES (?, 'Email', 'mail:buyer')", (oid,))
+            for prop, val in (
+                ("conversation_id", conv),
+                ("sender", sender),
+                ("to_addresses", json.dumps(to_addrs)),
+                ("sent_at", sent_at),
+                ("subject", subject),
+                ("body_preview", preview),
+            ):
+                conn.execute("INSERT INTO object_values VALUES (?, ?, ?, NULL)", (oid, prop, val))
+            for po in po_links or ():
+                links.append({"from_object": oid, "to_object": po, "tier": "verified"})
+
+        st = SimpleNamespace(
+            conn=conn,
+            links=lambda _types, held=False: list(links),
+            versions=lambda objects: [{"object_id": o, "source_id": o} for o in objects],
+        )
+        return st, add_po, add_mail
+
+    def test_sibling_thread_reply_and_draft_po_collisions_are_suppressed(self):
+        from datetime import date
+        from types import SimpleNamespace
+        from operating import proactive_events as ev
+
+        st, add_po, add_mail = self._make_store()
+        # PO-100: genuine unanswered request -> should fire
+        add_po("PurchaseOrder:open1", "PO-100", "open")
+        add_mail(
+            "Email:m1", "conv-1", "buyer@company.com", ["sales@vendor-a.com"],
+            "2026-11-01T10:00:00Z", "PO-100 ETA request",
+            "Please confirm the delivery date for PO-100.", ["PurchaseOrder:open1"],
+        )
+        # PO-200: vendor replied on a re-subjected sibling thread -> should be suppressed
+        add_po("PurchaseOrder:open2", "PO-200", "open")
+        add_mail(
+            "Email:m2a", "conv-2a", "buyer@company.com", ["orders@chemsynergy.example"],
+            "2026-11-01T10:00:00Z", "PO-200 delivery?",
+            "Can you confirm the ETA for PO-200?", ["PurchaseOrder:open2"],
+        )
+        add_mail(
+            "Email:m2b", "conv-2b", "shipping@chemsynergy.example", ["buyer@company.com"],
+            "2026-11-03T14:00:00Z", "Shipment confirmation - PO-200",
+            "PO-200 ships Friday.", ["PurchaseOrder:open2"],
+        )
+        # PO-300: open PO whose po_number collides with a draft PO -> should be skipped
+        add_po("PurchaseOrder:open3", "PO-300", "open")
+        add_po("PurchaseOrder:draft3", "PO-300", "draft")
+        add_mail(
+            "Email:m3", "conv-3", "buyer@company.com", ["sales@vendor-c.com"],
+            "2026-11-01T10:00:00Z", "PO-300 status",
+            "Please confirm delivery date for PO-300.", ["PurchaseOrder:open3"],
+        )
+        # DRAFT-400: draft-prefixed PO number -> should be skipped
+        add_po("PurchaseOrder:open4", "DRAFT-400", "open")
+        add_mail(
+            "Email:m4", "conv-4", "buyer@company.com", ["sales@vendor-d.com"],
+            "2026-11-01T10:00:00Z", "DRAFT-400 status",
+            "Please confirm delivery date for DRAFT-400.", ["PurchaseOrder:open4"],
+        )
+
+        people = SimpleNamespace(
+            unavailable=None,
+            internal=("company.com",),
+            unit_clear=lambda _k: True,
+            identity_clear=lambda _a: True,
+        )
+        orders = {
+            "PurchaseOrder:open1": ("order:1", "open"),
+            "PurchaseOrder:open2": ("order:2", "open"),
+            "PurchaseOrder:open3": ("order:3", "open"),
+            "PurchaseOrder:draft3": ("order:3d", "draft"),
+            "PurchaseOrder:open4": ("order:4", "open"),
+        }
+
+        def make_gap(kind, detector, obj_id, obj_type, basis, **kw):
+            return {"kind": kind, "detector": detector, "object_id": obj_id,
+                    "object_type": obj_type, "basis": basis, "follow_up": {}, **kw}
+
+        from unittest import mock
+        with mock.patch.object(ev.ostore, "removed_at_sql", return_value="0"):
+            out = ev.vendor_no_reply(
+                st, date(2026, 11, 20),
+                gap=make_gap,
+                cites=lambda rows: rows,
+                result=lambda gaps, not_evaluated=None, **kw: {
+                    "gaps": gaps, "not_evaluated": dict(not_evaluated or {}), **kw,
+                },
+                people=people,
+                orders=orders,
+            )
+        fired = [g["object_id"] for g in out["gaps"]]
+        self.assertEqual(fired, ["PurchaseOrder:open1"])
+        self.assertEqual(out["coverage"]["conversations"].get("answered_sibling_thread"), 1)
+        self.assertEqual(out["not_evaluated"].get("draft_po_number"), 2)
 
 
 if __name__ == "__main__":

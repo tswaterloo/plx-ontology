@@ -58,7 +58,7 @@ ALLOWED lists (path, qualified enclosing function) pairs verified by reading the
       objects only; DELETE is refused by the sender itself.
   operating/canary_sender.py canary_request  the live Ask canary (11-15:
       the live Ask must be checked by its outcome): GET http://127.0.0.1:8780/api/me and
-      POST .../api/auth/dev-login and .../api/ask on this host's own Workbench API (any
+      POST .../api/auth/service-login and .../api/ask on this host's own Workbench API (any
       other method or route raises before the request), redirects refused. It reaches no
       business system; an Ask confirms and sends nothing.
   operating/crypto/kms_sender.py send_aws  the data-protection library's AWS sender (11-30):

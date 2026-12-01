@@ -170,6 +170,8 @@ def _now() -> str:
 
 
 from ontology.delta_io import _chunks, _ro  # noqa: E402,F401
+from ontology.delta_awaited import AwaitedMixin, awaited_arrivals, projects_as, waits_of  # noqa
+from ontology.delta_reproject import reproject_requests  # noqa: E402,F401
 
 
 # --------------------------------------------------------------------------- records
@@ -507,7 +509,7 @@ def pg_base_enabled(environ: Mapping[str, str]) -> bool:
 OPEN, DONE, HELD = 0, 1, 2
 
 
-class State:
+class State(AwaitedMixin):
     """``<delta dir>/state.sqlite``: the served generation the changes are counted from,
     each capture's scan position and every changed record since that generation; beside
     it ``held.sqlite``, the files each held record waits on."""
@@ -579,6 +581,7 @@ class State:
         self.conn.execute("DELETE FROM context")
         self.conn.execute("DELETE FROM owned")
         self.conn.execute("DELETE FROM slow")
+        self.conn.execute("DELETE FROM awaited")
         self.conn.execute("DELETE FROM meta")
         self.held_files().execute("DELETE FROM files")
         self.put("base_digest", digest)
@@ -1630,13 +1633,19 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
     named: set[str] = set()
     idkeys: set[tuple[str, str]] = set()
     wanted: dict[str, set[tuple[str, str]]] = {}
+    # per record the forms of each object it names by key, and what the records project as:
+    # a record read before such an object waits for it (``ontology.delta_awaited``)
+    keyed: dict[str, dict[Any, list[set[str]]]] = {}
+    arriving: set[str] = set()
     for source in SOURCES:
         for key in changed.get(source, ()):
             relation = _relation_of(source, key)
             bids = plan.by_relation.get((source, relation), [])
             rows = captures.rows(source, key) if bids else []
+            hops = keyed.setdefault(source, {}).setdefault(key, [])
             for bid in bids:
                 for row in rows:
+                    arriving |= projects_as(plan.bindings[bid], row)
                     for lid, lb in plan.link_bindings.get(bid, ()):
                         for target, pairs in _hops(lb, bid):
                             if target not in plan.bindings:
@@ -1652,8 +1661,10 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
                                     if isinstance(value, str) and value.strip().lstrip(
                                             "-").isdigit():
                                         forms.add(int(value))
-                                    named.update(object_id_of(ttid, target, {theirs: f})
-                                                 for f in forms)
+                                    ids = {object_id_of(ttid, target, {theirs: f})
+                                           for f in forms}
+                                    named.update(ids)
+                                    hops.append(ids)
                                 kind = pair.get("identifier_kind")
                                 if kind:
                                     try:
@@ -1674,6 +1685,9 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
     for _oid, (source, key) in earlier.items():
         records[source].add(key)
     named = base.exists(sorted(named)) if named else set()
+    report["_awaits"] = waits_of(keyed, named | set(earlier))
+    report["_arriving"] = arriving
+    counts["awaiting_records"] = sum(1 for k in report["_awaits"].values() for w in k.values() if w)
     timed("named")
 
     # 3. every object holding one of their identifiers (ambiguity stays ambiguous)
@@ -1980,6 +1994,7 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
             added = discover(mirror, state_dir, base, state, plan, stores, exclusion,
                              unavailable, report)
             reproject_requests(state, base, environ, report, excluded)
+            awaited_arrivals(state, base, report)
             # held records come back from their queue a batch a cycle, never all at once
             taken = take_held(state, environ, report,
                               skip=("graph_mail",) if unavailable is not None else ())
@@ -2051,6 +2066,10 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
             """The closure of ``part`` (records of ``fresh``) with its back-links; a
             back-linked record is opened and joins ``fresh``."""
             got = closure(plan, base, captures, part, counts, state)
+            awaits = [counts.pop("_awaits", {})]
+            # records waiting on an object these project as: projected with it (a back-link)
+            waiting = state.waiting_on(counts.pop("_arriving", set()))
+            counts["closure"]["awaited_met"] = sum(len(v) for v in waiting.values())
             # Back-links: a served object a changed record now links to is projected again
             # with all its partners and owned, so it lists the new link (up to BACKLINK_CAP
             # links: a hub's page keeps the served links until the next generation).
@@ -2065,8 +2084,13 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                 hit = record_of_handle(handle)
                 if hit is not None and hit[1] not in following[hit[0]]:
                     extra.setdefault(hit[0], []).append(hit[1])
+            for source, keys in waiting.items():
+                extra.setdefault(source, []).extend(sorted(
+                    set(keys) - following[source] - set(extra[source]), key=_order))
             if extra:
-                more = closure(plan, base, captures, extra, {}, state)
+                again: dict[str, Any] = {}
+                more = closure(plan, base, captures, extra, again, state)
+                awaits.append(again.pop("_awaits", {}))
                 for source in SOURCES:
                     got[source] |= more[source]
                     if extra.get(source):
@@ -2078,6 +2102,8 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                         fresh[source] = sorted(following[source] | set(keys), key=_order)
                         if changed is not None and source in changed:
                             changed[source] = sorted(set(changed[source]) | set(keys), key=_order)
+            for found_waits in (awaits if publish and not force_changed else ()):
+                state.await_targets(found_waits)
             return got
 
         # the records whose mentions this cycle reads: all it follows, or on a resume
@@ -2307,6 +2333,7 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                 if not force_changed and not compact_only:
                     state.close_over(found, fresh, opened_as)
                 state.remember_owned(owned_ids)
+                state.settle_awaited(owned_ids)
                 # a record holding a file not read yet is queued (a fold re-projecting a
                 # queued one keeps it there): a later cycle takes it back with its reading
                 state.hold(held, mine)
@@ -3197,76 +3224,6 @@ def _locked(path: Path, *, wait: bool = True) -> Iterator[bool]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def reproject_requests(state: State, base: Base, environ: Mapping[str, str],
-                       report: dict[str, Any],
-                       excluded: Callable[[str], bool] | None = None) -> int:
-    """Open again the records of the objects a schema migration queued in the Postgres
-    ontology (``ontology.reproject``: changed since its snapshot, or held out of a layer
-    of the schema it moved from, or a version its text index has no fields of yet,
-    ``text_index.reprojected``): this cycle projects them under its schema, and the
-    queue entry goes when a layer of the served schema replaces the object
-    (``operating.pg.ontology_delta``). Nothing without Postgres; a failure to read the
-    queue is reported and changes nothing.
-
-    An object a delta cycle projected is found in the state (``owned``). Every other one
-    (projected only by the generation build or a migration: REPROJ-1115, 181,541 of
-    188,603 queued on 11-15) is found by its versions' L1 handles in Postgres
-    (:func:`record_of_handle`). An object whose handles name no record the delta reads (a
-    person of the people directory, an object gone) stays queued and is counted
-    (``no_record``). A mail record is opened only when ``excluded`` says its mailbox is
-    not left out (the people exclusion, decided as ``discover`` decides changed mail):
-    with no guard every mail record stays queued (fail closed)."""
-    if not (environ.get("PLX_DELTA_PG") == "1" or base.postgres):
-        return 0
-    try:
-        import psycopg
-        from operating.pg import config as pg_config
-        with psycopg.connect(pg_config.dsn(environ), connect_timeout=5) as pg:
-            if not pg.execute("SELECT to_regclass('ontology.reproject') IS NOT NULL"
-                              ).fetchone()[0]:
-                return 0
-            ids = [r[0] for r in pg.execute("SELECT object_id FROM ontology.reproject")]
-            records = state.owned_records(ids)
-            unknown = sorted(set(ids) - set(records))
-            handles: dict[str, set[str]] = {}
-            for part in _chunks(unknown, 10_000):
-                for oid, handle in pg.execute(
-                        "SELECT object_id, l1_handle FROM ontology.object_versions WHERE "
-                        "object_id = ANY(%s)", (list(part),)):
-                    handles.setdefault(oid, set()).add(handle)
-    except Exception as exc:  # noqa: BLE001 - reported; the queue stays for the next cycle
-        report["reproject"] = {"error": type(exc).__name__}
-        return 0
-    if not ids:
-        return 0
-    wanted: set[tuple[str, Any]] = {(source, key) for source, key in records.values()}
-    resolved = no_record = 0
-    for oid in unknown:
-        found = {hit for hit in map(record_of_handle, sorted(handles.get(oid, ())))
-                 if hit is not None and hit[0] in SOURCES}
-        if found:
-            resolved += 1
-            wanted.update((source, _tuple(key)) for source, key in found)
-        else:
-            no_record += 1
-    by_source: dict[str, set[Any]] = {}
-    withheld = 0
-    for source, key in wanted:
-        if source == "graph_mail" and (excluded is None or excluded(key[0])):
-            withheld += 1      # left out, undecided or no guard: stays queued, unread
-            continue
-        by_source.setdefault(source, set()).add(key)
-    for source, keys in by_source.items():   # asked again each cycle: keeps its place
-        state.add(source, sorted(keys, key=_order), keep_place=True)
-    opened = sum(len(keys) for keys in by_source.values())
-    report["reproject"] = {"queued": len(ids), "owned": len(records),
-                           "resolved": resolved, "no_record": no_record,
-                           "unknown": no_record, "records": opened,
-                           "mail_withheld": withheld,
-                           "by_source": {s: len(k) for s, k in sorted(by_source.items())}}
-    return opened
-
-
 def publish_pointer(delta_dir: Path, layers: Sequence[Mapping[str, Any]], base: Base,
                     report: Mapping[str, Any], *, partial: bool = False) -> None:
     """``layers``: newest first; an object is read from the newest layer owning it.
@@ -3693,7 +3650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "projected", "seconds", "mail_skipped", "closure", "postgres", "bare_mentions",
                         "documents", "swept", "status", "resumed", "resumed_since",
                         "preflight", "followed", "deferred", "held_queue", "released",
-                        "workers_memory_bound", "pruned", "reproject")}
+                        "workers_memory_bound", "pruned", "reproject", "awaited")}
                     line["command"] = args.command
                     purged = exclusion_journal(state_dir, os.environ)
                     if purged is not None:

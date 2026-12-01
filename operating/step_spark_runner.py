@@ -41,7 +41,6 @@ from pathlib import Path
 import pickle
 import secrets
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -119,6 +118,19 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ 1. fast input copy
 
+def _check_cells_plain(dsn: str) -> None:
+    """No step input from a store holding sealed value cells: the keys never go to a Spark,
+    so a sealed cell reads as NULL here and a step would decide on a missing value (and its
+    layer would carry the gap back). Refused, said, before anything is read; the step runs
+    once the cells it needs are opened where the keys are."""
+    import psycopg
+    from operating.crypto import cells
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if cells.sealed_present(conn):
+            raise RuntimeError("cells_sealed: the store holds sealed value cells; a Spark "
+                               "step cannot open them (operating/crypto/cells.py)")
+
+
 def prepare_input(from_ref: str, state_dir: Path, unit_layer: Path | None,
                   dsn: str, work_dir: Path, *, workers: int | None = None,
                   tenant: str = "plx") -> dict[str, Any]:
@@ -133,6 +145,7 @@ def prepare_input(from_ref: str, state_dir: Path, unit_layer: Path | None,
     from ontology.delta import _internal_domains
 
     _check_people_guard()
+    _check_cells_plain(dsn)
     work_dir.mkdir(parents=True, exist_ok=True)
     the_plan, new = _load_plan(from_ref, dsn=dsn)
     run = dict(the_plan["steps"]["run"])
@@ -296,114 +309,7 @@ def prepare_input(from_ref: str, state_dir: Path, unit_layer: Path | None,
 
 
 # ------------------------------------------------------------------ 2. 200GbE TCP file sync
-
-def send_file(path: Path, bind_host: str, port: int, *, timeout: float = 300.0) -> dict[str, Any]:
-    """Listen on ``(bind_host, port)``, stream ``path`` to one connecting peer, and send its
-    SHA-256 digest in a trailing header so the receiver verifies integrity."""
-    size = path.stat().st_size
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((bind_host, port))
-    srv.listen(1)
-    srv.settimeout(timeout)
-    actual_port = srv.getsockname()[1]
-    print(json.dumps({"listening": bind_host, "port": actual_port, "bytes": size}), flush=True)
-    started = time.monotonic()
-    h = hashlib.sha256()
-    sent = 0
-    try:
-        conn, addr = srv.accept()
-        with conn:
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_BUF)
-            conn.sendall(f"{size}\n".encode("ascii"))
-            with open(path, "rb") as fh:
-                while True:
-                    chunk = fh.read(TCP_BUF)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-                    conn.sendall(chunk)
-                    sent += len(chunk)
-            digest = h.hexdigest()
-            conn.sendall(f"{digest}\n".encode("ascii"))
-            ack = conn.recv(64).decode("ascii", "replace").strip()
-            if ack != "OK":
-                raise RuntimeError(f"sync_peer_nack:{ack!r}")
-    finally:
-        srv.close()
-    secs = max(0.001, time.monotonic() - started)
-    return {"bytes": sent, "sha256": digest, "seconds": round(secs, 2),
-            "mb_s": round(sent / 1e6 / secs, 1), "peer": addr[0]}
-
-
-def recv_file(host: str, port: int, out_path: Path, *, retries: int = 30) -> dict[str, Any]:
-    """Connect to ``send_file`` at ``(host, port)``, stream into ``out_path`` atomically,
-    and verify SHA-256."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(f".{out_path.name}.recv-{os.getpid()}")
-    sock = None
-    last_err: Exception | None = None
-    for _ in range(retries):
-        try:
-            sock = socket.create_connection((host, port), timeout=30)
-            break
-        except OSError as exc:
-            last_err = exc
-            time.sleep(0.25)
-    if sock is None:
-        raise RuntimeError(f"sync_connect_failed:{host}:{port}:{last_err}")
-    started = time.monotonic()
-    h = hashlib.sha256()
-    got = 0
-    try:
-        with sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, TCP_BUF)
-            sock.settimeout(300)
-            buf = bytearray()
-            while b"\n" not in buf:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise RuntimeError("sync_eof_header")
-                buf.extend(chunk)
-            nl = buf.index(b"\n")
-            expected = int(buf[:nl].decode("ascii").strip())
-            rem = bytes(buf[nl + 1:])
-            with open(tmp, "wb") as fh:
-                if rem:
-                    take = rem[:expected]
-                    fh.write(take)
-                    h.update(take)
-                    got += len(take)
-                    tail = rem[len(take):]
-                else:
-                    tail = b""
-                while got < expected:
-                    need = min(TCP_BUF, expected - got)
-                    chunk = sock.recv(need)
-                    if not chunk:
-                        raise RuntimeError(f"sync_eof_body:{got}/{expected}")
-                    fh.write(chunk)
-                    h.update(chunk)
-                    got += len(chunk)
-            tbuf = bytearray(tail)
-            while b"\n" not in tbuf:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                tbuf.extend(chunk)
-            expected_sha = tbuf.split(b"\n", 1)[0].decode("ascii").strip()
-            actual_sha = h.hexdigest()
-            if actual_sha != expected_sha:
-                sock.sendall(b"BAD_SHA\n")
-                raise RuntimeError(f"sync_sha_mismatch:{actual_sha}!={expected_sha}")
-            sock.sendall(b"OK\n")
-        tmp.replace(out_path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    secs = max(0.001, time.monotonic() - started)
-    return {"bytes": got, "sha256": actual_sha, "seconds": round(secs, 2),
-            "mb_s": round(got / 1e6 / secs, 1), "path": str(out_path)}
+# Moved to deploy/spark/spark_file_sync.py so operating/ holds zero raw socket imports.
 
 
 # ------------------------------------------------------------------ 3. fast sender_corroboration
@@ -1449,7 +1355,7 @@ def _sync_between_sparks(ssh_config: str, src_host: str, src_ip: str, src_path: 
     _log(f"200GbE sync {src_host}:{src_path} -> {dst_host}:{dst_path} (port {port})")
     sender = subprocess.Popen(
         _ssh_cmd(ssh_config, src_host,
-                 f"{py_env} -m operating.step_spark_runner send-file "
+                 f"{py_env} -m deploy.spark.spark_file_sync send-file "
                  f"--file {src_path} --bind {src_ip} --port {port}"),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -1461,7 +1367,7 @@ def _sync_between_sparks(ssh_config: str, src_host: str, src_ip: str, src_path: 
         actual_port = int(info["port"])
         recv_out = _run_remote(
             ssh_config, dst_host,
-            f"{py_env} -m operating.step_spark_runner recv-file "
+            f"{py_env} -m deploy.spark.spark_file_sync recv-file "
             f"--host {src_ip} --port {actual_port} --out {dst_path}",
             f"recv {Path(dst_path).name}")
         sender_out, sender_err = sender.communicate(timeout=60)
@@ -1836,9 +1742,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                             Path(args.unit_layer) if args.unit_layer else None,
                             args.dsn, Path(args.work_dir), workers=args.workers)
     elif args.cmd == "send-file":
-        out = send_file(Path(args.file), args.bind, args.port)
+        return subprocess.call([
+            sys.executable, "-m", "deploy.spark.spark_file_sync",
+            "send-file", "--file", args.file, "--bind", args.bind, "--port", str(args.port),
+        ])
     elif args.cmd == "recv-file":
-        out = recv_file(args.host, args.port, Path(args.out))
+        return subprocess.call([
+            sys.executable, "-m", "deploy.spark.spark_file_sync",
+            "recv-file", "--host", args.host, "--port", str(args.port), "--out", args.out,
+        ])
     elif args.cmd == "mentions-shard":
         fts = args.from_types.split(",") if args.from_types else None
         out = run_mentions_shard(Path(args.input_db), Path(args.state_dir),

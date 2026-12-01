@@ -59,15 +59,16 @@ _OFF, _READ, _ON = ("", "off", "0"), ("read",), ("on", "1")
 # So ``read`` and ``on`` need that process (``WORD_SERVICE``): refused while it is off.
 PENDING_READERS: tuple[str, ...] = ()
 # Writers that copy or rewrite cells without value_enc or the declared fields' sealing (a
-# sealed value would be dropped, or a new personal cell written plain).
-PENDING_WRITERS: tuple[str, ...] = (
-    "operating.pg.value_cells_compact (rewrites the table beside itself: value_enc not carried)",
-    "operating.pg.ontology_migrate (copies a migration's cells: not sealed)",
-    "operating.step_spark_runner (copies cells to a Spark build: value_enc and keys never go)",
-    "operating.pg.identifier_reparse, operating.pg.timestamp_rezone (rewrite identifier and "
-    "timestamp cells: none declared; to verify before on)",
-    "operating.pg.ontology_load, operating.pg.ontology_swap (whole-table loads and swaps)",
-)
+# sealed value would be dropped, or a new personal cell written plain). Empty since the
+# data-protection train (12-01): ``value_cells_compact`` carries ``value_enc`` in every copy
+# (fill, catch-up, compare); ``ontology_migrate`` seals a migration's cells with the delta's
+# ``Writer``; ``identifier_reparse`` and ``timestamp_rezone`` refuse a staged declared field
+# while the switch is not off (``refuse_declared``); a whole load (``ontology_load``) refuses
+# while it is not off (``refuse_whole``) and a generation swap (``ontology_swap``) refuses a
+# served column the next generation lacks; ``step_spark_runner`` refuses to prepare a Spark
+# input from a store holding sealed cells (``sealed_present``: no keys on a Spark, a sealed
+# value would read as NULL there).
+PENDING_WRITERS: tuple[str, ...] = ()
 
 
 class CellsConfigError(CryptoError):
@@ -119,9 +120,48 @@ def ready(environ: Optional[Mapping[str, str]] = None) -> str:
     return got
 
 
+def refuse_declared(cur: Any, fields: Sequence[int], who: str,
+                    environ: Optional[Mapping[str, str]] = None) -> None:
+    """A writer that writes ``value`` plaintext (``who``) about to write cells of ``fields``:
+    refused (``CellsWriteError``, nothing written) when the switch is not off and one of them
+    is declared personal. Off: today's write, no query."""
+    if mode(environ) == "off" or not fields:
+        return
+    hit = sorted(set(int(f) for f in fields) & set(field_ids(cur)))
+    if hit:
+        raise CellsWriteError(f"{who} would write {len(hit)} declared personal field(s) "
+                              f"plaintext ({SWITCH} is not off): fields {hit}")
+
+
+def refuse_whole(who: str, environ: Optional[Mapping[str, str]] = None) -> None:
+    """A whole-table load writes every cell plaintext: refused while the switch is not off
+    (seal again by the backfill after a load made with it off)."""
+    got = mode(environ)
+    if got != "off":
+        raise CellsWriteError(f"{who} writes every cell plaintext: refused while {SWITCH}="
+                              f"{got} (load with it off, then seal by the backfill)")
+
+
+def sealed_present(cur: Any) -> bool:
+    """Whether the store holds a sealed cell (the column there and a declared field's cell
+    with its value in ``value_enc``), read through the (field, value) index: no scan."""
+    has = cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = "
+                      "'ontology' AND table_name = 'value_cells' AND column_name = %s",
+                      (TARGET,)).fetchone()
+    if not has:
+        return False
+    ids = sorted(field_ids(cur))
+    return bool(ids) and cur.execute(
+        f"SELECT 1 FROM {TABLE} WHERE field = ANY(%s) AND {SOURCE} IS NULL AND {TARGET} IS "
+        "NOT NULL LIMIT 1", (ids,)).fetchone() is not None
+
+
 def census() -> list[str]:
-    """What still keeps the switch from on: the pending readers and writers."""
-    return [*PENDING_READERS, *PENDING_WRITERS]
+    """What still keeps the switch from on: the pending readers and writers, and what the
+    sealed search process (the only reader of sealed cells' words) still waits on."""
+    from operating import sealed_search
+    return [*PENDING_READERS, *PENDING_WRITERS,
+            *(f"sealed search process: {p}" for p in sealed_search.PENDING)]
 
 
 def declared() -> tuple[tuple[str, str, str], ...]:

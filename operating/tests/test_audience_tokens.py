@@ -90,8 +90,17 @@ class SwitchTests(Case):
             with mock.patch.dict(os.environ, {audience.SWITCH: value}):
                 with self.assertRaises(audience.AudienceConfigError):
                     audience.stored("mail:a")
-        with mock.patch.dict(os.environ, {audience.SWITCH: "on"}):
-            with self.assertRaises(audience.AudienceConfigError):   # pending consumers
+        # the census is empty (10.2 d built, 10.2 c with the vault);
+        # on without the identity vault configured is refused, never half on
+        self.assertEqual(audience.PENDING_AUDIENCE_CONSUMERS, ())
+        from operating.crypto import identity
+        env = {k: v for k, v in os.environ.items() if k != identity.DSN_ENV}
+        with mock.patch.dict(os.environ, {**env, audience.SWITCH: "on"}, clear=True):
+            with self.assertRaisesRegex(audience.AudienceConfigError, "vault"):
+                audience.stored_many(["mail:a"])
+        with mock.patch.object(audience, "PENDING_AUDIENCE_CONSUMERS", ("a writer",)), \
+                mock.patch.dict(os.environ, {audience.SWITCH: "on"}):
+            with self.assertRaisesRegex(audience.AudienceConfigError, "PENDING"):
                 audience.stored_many(["mail:a"])
 
     def test_every_declared_column_has_a_known_kind_and_shape(self):
@@ -221,6 +230,47 @@ class DoorTests(Case):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LayerPolicyTests(Case):
+    """10.2 d: the delta overlay's SQLite layers keep WRITTEN keys; a layer is read under the
+    written form of the host's stored policy (``audience.written_policy``), which decides
+    every written key exactly as the stored policy decides its token, for every reader."""
+
+    def test_written_form_decides_as_the_stored_policy_at_1_10_60(self):
+        for n in (1, 10, 60):
+            keys = keys_like_the_store(random.Random(n), n_mail=max(n, 3), n_teams=n)
+            readers = policies(keys, random.Random(len(keys)))
+            audience_names.reset()
+            plain = {name: reader_grants(object(), p, a, tuple(keys))
+                     for name, p, a in readers}
+            stored = self.tokenised(keys)
+            for name, written, actor in readers:
+                st = audience.token_policy(written)
+                layer = audience.written_policy(st)
+                self.assertIs(audience.written_policy(st), layer)   # once per policy
+                got = reader_grants(object(), layer, actor, tuple(keys))
+                self.assertEqual(got[0], plain[name][0], (n, name))
+                self.assertEqual(got[1:], plain[name][1:], (n, name))
+                for k in keys:   # each written key as the stored policy decides its token
+                    self.assertEqual(layer.may_read(actor, k), st.may_read(actor, stored[k]),
+                                     (n, name, k))
+                self.assertFalse(any(audience_names.is_token(p) for p in layer.audiences))
+
+    def test_an_unnamed_token_grants_no_written_key_and_off_is_the_same_object(self):
+        keys = ["mail:0f0e0d0c-0000-4000-8000-000000000001", "bc:PLX/items"]
+        written = ReadPolicy(TENANT, {keys[0]: frozenset({"s"}), "bc:*": frozenset({"s"})})
+        self.assertIs(audience.written_policy(written), written)   # tokens off
+        stranger = self.tok.key("mail:11111111-0000-4000-8000-000000000002")
+        self.tokenised(keys)
+        st = audience.token_policy(written)
+        st = audience.dataclasses.replace(st, audiences={**st.audiences,
+                                                          stranger: frozenset({"s"})})
+        layer = audience.written_policy(st)
+        actor = Actor(TENANT, frozenset({"s"}))
+        self.assertTrue(layer.may_read(actor, keys[0]))
+        self.assertFalse(layer.may_read(actor, "mail:11111111-0000-4000-8000-000000000002"))
+        self.assertNotIn(stranger, layer.audiences)
 
 
 class PolicyBuilderTests(Case):

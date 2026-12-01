@@ -369,10 +369,15 @@ def search(understanding: Any, actor: Any, *, k: int = 20,
             notes.append("no_granted_unit")
         from operating import sealed_search
         fallbacks = sealed_search.fallback_count()
+        behind = sealed_search.behind_count()
         lists, hidden_lists = _run(jobs, target, timings, notes)
         if sealed_search.fallback_count() != fallbacks:
             # process-wide count: a concurrent search's fallback may also be named here
             notes.append("sealed_search_fallback:sql")
+        if sealed_search.behind_count() != behind:
+            # the search process could not catch up (its delta segments): rows written since
+            # its cut-off may be missing from these lists (same process-wide caveat)
+            notes.append("sealed_search_behind")
         if embedding is not None:
             # As if embedded before the retrievers ran: its failure is a note ahead of
             # theirs, and without vectors no dense list was asked for.

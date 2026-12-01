@@ -103,6 +103,62 @@ class FreeSpaceRun(unittest.TestCase):
         self.assertIn("stopping", out)
         self.assertLess(time.monotonic() - began, 30)
 
+    def floor_guard(self, start, stop, *cmd, floor="60", timeout=60):
+        # the guard runs ``python3 -m operating.disk_budget floor`` from its working directory
+        # (the release); here the repo, with the floor set the way a host overrides it
+        env = dict(self.env)
+        if floor is None:
+            env["PLX_PYTHON"] = "false"           # the floor cannot be read
+        else:
+            env["PLX_DISK_FLOOR_GB_DATA"] = floor
+        return subprocess.run([str(GUARD), start, stop, "/data", "--", *cmd], env=env,
+                              cwd=GUARD.parents[3], capture_output=True, text=True,
+                              timeout=timeout)
+
+    def test_lines_relative_to_the_one_floor(self):
+        mark = self.dir / "ran"
+        self.gb.write_text("74")                  # floor 60 + 15 = 75: not started
+        got = self.floor_guard("floor+15", "floor", "touch", str(mark))
+        self.assertEqual(got.returncode, 75)
+        self.assertIn("under 75 GB", got.stdout)
+        self.assertFalse(mark.exists())
+        self.gb.write_text("75")
+        self.assertEqual(self.floor_guard("floor+15", "floor", "touch", str(mark)).returncode, 0)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        self.gb.write_text("54")                  # a host floor of 40: 55 needed
+        got = self.floor_guard("floor+15", "floor", "touch", str(mark), floor="40")
+        self.assertEqual(got.returncode, 75)
+        self.assertIn("under 55 GB", got.stdout)
+        self.assertFalse(mark.exists())
+
+    def test_an_unreadable_floor_or_line_starts_nothing(self):
+        self.gb.write_text("500")
+        mark = self.dir / "ran"
+        for start, stop, floor in (("floor+15", "floor", None), ("floor+x", "floor", "60"),
+                                   ("floor-5", "floor", "60"), ("85", "", "60"),
+                                   ("eighty", "75", "60")):
+            with self.subTest(start=start, stop=stop, floor=floor):
+                got = self.floor_guard(start, stop, "touch", str(mark), floor=floor)
+                self.assertEqual(got.returncode, 75)
+                self.assertIn("unreadable", got.stdout)
+                self.assertFalse(mark.exists())
+
+    def test_falling_under_the_floor_stops_the_command(self):
+        self.gb.write_text("90")
+        env = dict(self.env, PLX_DISK_FLOOR_GB_DATA="60")
+        proc = subprocess.Popen([str(GUARD), "floor+15", "floor", "/data", "--", "sleep", "300"],
+                                env=env, cwd=GUARD.parents[3], stdout=subprocess.PIPE,
+                                text=True)
+        time.sleep(1)
+        self.gb.write_text("61")
+        time.sleep(12)
+        self.assertIsNone(proc.poll())            # above the floor: still running
+        self.gb.write_text("59")
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 75)
+        self.assertIn("59 GB free, under 60 GB: stopping", out)
+
 
 if __name__ == "__main__":
     unittest.main()

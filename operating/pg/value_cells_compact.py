@@ -579,8 +579,20 @@ def _prepare_txn(s: Session, planned: Mapping[str, Any], reserve: int) -> dict[s
     return {"prepared": True, "pages": pages, "ranges": len(ranges), **planned}
 
 
-def _cols(alias: str = "") -> str:
-    return ", ".join(f"{alias}{c}" for c in COLUMNS)
+def _cols(alias: str = "", cur: Any = None) -> str:
+    """The columns every copy carries: ``COLUMNS``, and the sealed value (``cells.TARGET``)
+    where the table has it (a sealed cell's ``value`` is NULL: a copy without its envelope
+    would drop the value)."""
+    return ", ".join(f"{alias}{c}" for c in (*COLUMNS, *_sealed(cur)))
+
+
+def _sealed(cur: Any) -> tuple[str, ...]:
+    if cur is None:
+        return ()
+    from operating.crypto import cells
+    cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND "
+                "table_name = %s AND column_name = %s", (SCHEMA, TABLE, cells.TARGET))
+    return (cells.TARGET,) if cur.fetchone() else ()
 
 
 def _ctid(lo: int, hi: int | None) -> str:
@@ -616,7 +628,8 @@ def fill(s: Session) -> dict[str, Any]:
         with s.connect(autocommit=False) as conn, conn.cursor() as cur:
             _disk_left(s, cur, reserve)
             s.wait_for_delta(conn)
-            cur.execute(f"INSERT INTO {t(NEW)} ({_cols()}) SELECT {_cols()} FROM {t(TABLE)} "
+            cols = _cols(cur=cur)
+            cur.execute(f"INSERT INTO {t(NEW)} ({cols}) SELECT {cols} FROM {t(TABLE)} "
                         f"WHERE {_ctid(lo, hi)}")
             n = cur.rowcount
             cur.execute(f"INSERT INTO {t(MARKS)} (lo, hi, rows) VALUES (%s, %s, %s)",
@@ -654,7 +667,8 @@ def catch_up(cur: Any, source: str, target: str, log: str) -> int:
     n = cur.rowcount
     cur.execute("ANALYZE compact_srcs")
     cur.execute(f"DELETE FROM {t(target)} c USING compact_srcs g WHERE c.src = g.src")
-    cur.execute(f"INSERT INTO {t(target)} ({_cols()}) SELECT {_cols('c.')} FROM {t(source)} c "
+    cols = _cols(cur=cur)
+    cur.execute(f"INSERT INTO {t(target)} ({cols}) SELECT {_cols('c.', cur)} FROM {t(source)} c "
                 "JOIN compact_srcs g ON g.src = c.src")
     cur.execute(f"DELETE FROM {t(log)} l USING compact_ids i WHERE l.id = i.id")
     return n
@@ -759,7 +773,7 @@ def compare(s: Session, a: str, b: str, log: str) -> dict[str, Any]:
                 wc.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 wc.execute("SET TRANSACTION SNAPSHOT %s" % _lit(snap))
                 wc.execute("SET LOCAL max_parallel_workers_per_gather = 0")
-                wc.execute(_HASH.format(b=BUCKETS, cols=_cols("c."), table=t(name),
+                wc.execute(_HASH.format(b=BUCKETS, cols=_cols("c.", wc), table=t(name),
                                         where=_ctid(lo, hi), log=t(log)))
                 return name, wc.fetchall()
 

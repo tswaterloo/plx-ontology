@@ -128,8 +128,8 @@ def build_cell_words(dsn: str, pack: bytes) -> Any:
     of every scope: ``comms_keys.runtime().reader_pack()``), sent only as a bind parameter."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("SELECT plx_crypto_set_keys(%s)", (pack,))
-        return cell_words_mod.CellWords.build_from(conn)
+        tag = cell_words_mod.load_pack(conn, pack)
+        return cell_words_mod.CellWords.build_from(conn, tag)
 
 
 def main(argv=None) -> int:

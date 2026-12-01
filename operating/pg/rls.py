@@ -91,10 +91,23 @@ SEARCH = ("search.chunks", "search.entities")
 # views (``dates_views``), never under the reader's policy.
 NOT_ENFORCED = (TEXT_FIELDS, TEXT_CHUNKS, CHUNK_WORDS)
 NOT_ENFORCED_BIZ = (COMM_TEXT,)
+# Once the data-protection train gave them their own ``unit`` column (``text_units``), these
+# tables' rule is the comms tables' one operator on the row (``comms_rule``: no join, no
+# estimate change), and they are enforced like the comms tables, but only where the column is
+# there: a database without it keeps them out (``enforced(table, read)``). Empty while the
+# owner's no-slowdown measurement of the unit rule on these tables is not in
+# (docs/data-protection-train.md, rehearsal): a table moves here with that evidence.
+UNIT_ENFORCED: tuple[str, ...] = ()
 
 
-def enforced(table: str) -> bool:
-    return table not in NOT_ENFORCED and table.split(".", 1)[1] not in NOT_ENFORCED_BIZ
+def enforced(table: str, read: Any = None) -> bool:
+    """Whether ``enable`` turns RLS on for ``table``. A text table only with its unit column
+    there (``read`` given) and listed in ``UNIT_ENFORCED``."""
+    if table not in NOT_ENFORCED and table.split(".", 1)[1] not in NOT_ENFORCED_BIZ:
+        return True
+    unit_name = table if table in NOT_ENFORCED else COMM_TEXT
+    return (read is not None and unit_name in UNIT_ENFORCED and _exists(read, table)
+            and _has(read, table, "unit"))
 
 
 def comms_enforced(schema: str | None = None) -> bool:
@@ -280,6 +293,8 @@ def rule_for(read: Any, biz: str, name: str) -> str | None:
     if name in COMMS:
         return comms_rule(biz, name) if _has(read, table, "unit") else "false"
     if name == COMM_TEXT:
+        if _has(read, table, "unit"):   # the train's column (``text_units``): no join
+            return comms_rule(biz, name)
         return comm_text_rule(biz, [v for v in COMMS if _exists(read, f"{biz}.{v}")])
     return class_rule(name) if door.is_class_guarded(read, biz, name) else None
 
@@ -300,7 +315,9 @@ def covered(read: Any, schema: str | None = None) -> dict[str, str]:
     for table, rule in ((TEXT_FIELDS, text_fields_rule), (TEXT_CHUNKS, text_chunks_rule),
                         (CHUNK_WORDS, chunk_words_rule)):
         if _exists(read, table):
-            out[table] = rule()
+            # with the train's unit column (``text_units``) the row's own unit, as a comms row
+            out[table] = (comms_rule("ontology", table.split(".", 1)[1])
+                          if _has(read, table, "unit") else rule())
     for table in SEARCH:
         if _exists(read, table):
             out[table] = search_rule(table.split(".", 1)[1])
@@ -588,7 +605,8 @@ def apply(write: Any, schema: str | None = None, **members: Any) -> dict[str, An
     out: dict[str, Any] = {"roles": _short(write, lambda w: ensure_roles(w, **members),
                                            "roles")}
     tables = covered(write, schema)
-    out["granted"] = _short(write, lambda w: _mirror(w, [t for t in tables if enforced(t)]),
+    out["granted"] = _short(write, lambda w: _mirror(w, [t for t in tables
+                                                         if enforced(t, write)]),
                             "reader grants")
     _short(write, _put_ops, "the unit operator")   # the comms rules name it
     out["policies"] = [t for t in tables
@@ -605,7 +623,7 @@ def enable(write: Any, schema: str | None = None, **members: Any) -> dict[str, A
     no session switches to the reader role before every table is under its policy).
     Each table is its own short transaction (``sql_views.short``)."""
     out = apply(write, schema, **members)
-    tables = [t for t in covered(write, schema) if enforced(t)]
+    tables = [t for t in covered(write, schema) if enforced(t, write)]
     if any(_worded(t) for t in tables):
         for fn in LEAKPROOF:   # only a word index under RLS needs it
             write.execute(f"ALTER FUNCTION {fn} LEAKPROOF")
@@ -675,7 +693,7 @@ def follow(write: Any, schema: str, name: str) -> bool:
     rule = rule_for(write, schema, name)
     if rule is None:
         return False
-    if not enforced(f"{schema}.{name}"):
+    if not enforced(f"{schema}.{name}", write):
         _put_policies(write, f"{schema}.{name}", rule)
         return False
     table = f"{schema}.{name}"
@@ -691,7 +709,7 @@ def follow(write: Any, schema: str, name: str) -> bool:
         # the text sidecar's rule reads the comms tables: made again over the new one
         _put_policies(write, f"{schema}.{COMM_TEXT}", rule_for(write, schema, COMM_TEXT),
                       force=True)
-        if enforced(f"{schema}.{COMM_TEXT}"):
+        if enforced(f"{schema}.{COMM_TEXT}", write):
             _enable_table(write, f"{schema}.{COMM_TEXT}")
     return True
 
@@ -730,8 +748,8 @@ def status(read: Any, schema: str | None = None) -> dict[str, Any]:
             (READER_ROLE, t)).fetchone()[0]
         current = _policies_current(read, t, rule)
         per[t] = {"rls": bool(rls), "forced": bool(forced), "policies": current,
-                  "reader_grant": bool(grant), "enforced": enforced(t)}
-        if not enforced(t):
+                  "reader_grant": bool(grant), "enforced": enforced(t, read)}
+        if not enforced(t, read):
             if rls:
                 problems.append(f"{t}: RLS on, but it is not enforced (it costs readers time)")
             continue
@@ -756,7 +774,7 @@ def status(read: Any, schema: str | None = None) -> dict[str, Any]:
     lacking = full_lacking(read)
     if lacking and (on or per and any(v["rls"] for v in per.values())):
         problems.append(f"{', '.join(lacking)} hold no full access: RLS shows them no row")
-    gaps = mirror_gaps(read, [t for t in tables if enforced(t)]) if roles[READER_ROLE] and _role_exists(
+    gaps = mirror_gaps(read, [t for t in tables if enforced(t, read)]) if roles[READER_ROLE] and _role_exists(
         read, MIRROR_OF) else {}
     if on and any(gaps.values()):
         problems.append(f"the reader role lacks {sum(len(v) for v in gaps.values())} grants "

@@ -275,3 +275,58 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
     expect(bodyRows[0].textContent).toContain("Foxtrot");
   });
 });
+
+describe("Genie One UX Unification: Command Strip, Workspace Tabs & 1-Click Tile Actions", () => {
+  it("renders the Genie One command strip with Ask Genie / Deep Research Agent mode toggle and 1-click workspace tabs", async () => {
+    const list: InsightList = {
+      scope: "everyone",
+      saving: true,
+      items: [measureItem],
+      measures: [
+        {
+          id: "revenue",
+          name: "Revenue invoiced",
+          definition: "Net line revenue on posted sales invoices.",
+          owner: "Finance",
+          version: "v2",
+          unit: "money",
+          source: "sales_invoice_lines",
+          dimensions: ["customer", "month"],
+          period: "last 30 days",
+          ask: "Why did revenue change last month?",
+        },
+      ],
+    };
+
+    render(
+      <InsightsDashboard
+        list={list}
+        onChanged={vi.fn()}
+        feed={{ measure_revenue: { result: sampleResult } }}
+        streaming={false}
+      />,
+    );
+
+    // Genie One Command Strip + mode toggle + smart chips
+    expect(screen.getByTestId("genie-one-command-strip")).toBeTruthy();
+    expect(screen.getByTestId("genie-mode-ask")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("Show Revenue invoiced by month");
+
+    // Switch to Deep Research Agent mode
+    fireEvent.click(screen.getByTestId("genie-mode-agent"));
+    expect(screen.getByTestId("genie-mode-agent")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("Forecast Revenue invoiced next 3 months");
+
+    // 1-click tile actions: Verified badge + version, SQL, and Deep Research
+    expect(screen.getByTestId("verified-pill-measure_revenue")).toHaveTextContent("Verified · v2");
+    expect(screen.getByTestId("tile-quick-sql-measure_revenue")).toHaveTextContent("SQL");
+    expect(screen.getByTestId("tile-quick-research-measure_revenue")).toHaveTextContent("Research");
+
+    // 1-click Benchmarks and Genie Agent workspace tabs
+    fireEvent.click(screen.getByTestId("tab-benchmarks"));
+    expect(await screen.findByTestId("benchmarks-workspace")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("tab-genie-agent"));
+    expect(await screen.findByTestId("genie-agent-workspace")).toBeTruthy();
+  });
+});

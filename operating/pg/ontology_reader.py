@@ -882,7 +882,9 @@ class WordWindows:
         got = self.facts.setdefault("sealed", {}).get(query)
         if got is None:
             from operating.sealed_search import cell_words
-            got = _sealed_pool().submit(cell_words.ask, query)
+            # the data version this reader reads: a process holding another catches up
+            # first (its delta segments), so the answer is current and the read the fast one
+            got = _sealed_pool().submit(cell_words.ask, query, None, self.version)
         return got
 
     def _resolve(self, query: str, sealed: Any) -> Any:
@@ -963,11 +965,15 @@ class WordWindows:
                     part, more, rest = cell_words.rows_part(query, sealed, version=self.version,
                                                             **where)
                     cur.execute(f"{sql_plain} UNION ALL {part}", [*params_plain, *more])
-                    return cur.fetchall() + rest
-                part, more = cell_words.part_sql(query, as_of,
-                                                 cell_words.window(sealed, **where)[0], **where)
+                    return cell_words.settle(cur.fetchall(), rest)
+                # behind (the process holds another data version even after catching up: a
+                # delta landed meanwhile): what the cells log names since its cut-off is read
+                # again in this statement and dropped from its answer (``rows_part``); a
+                # cut-off without the log: every key checked on the live table
+                part, more, rest = cell_words.rows_part(query, sealed, version=self.version,
+                                                        **where)
                 cur.execute(f"{sql} UNION ALL {part}", [*params, *more])
-                return cur.fetchall()
+                return cell_words.settle(cur.fetchall(), rest)
             except Exception as exc:
                 import psycopg
                 if sealed is not None:

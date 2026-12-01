@@ -37,11 +37,11 @@ class SealedSearchUnavailable(RuntimeError):
 # What must land before the switch may route live reads here (review fb6fd1f5d5): until then
 # a static build would miss chunks written after it. Only a Spark-copy rehearsal
 # (PLX_SEALED_SEARCH_REHEARSAL=1) may route reads while this is not empty.
+# Since the data-protection train: the write stamps and logs are the
+# train's (``operating.pg.dp_train stamp-search``, the comms builds), and the process follows
+# its database by them (``delta``; the server refuses to start without ``--follow-dsn``
+# outside a static copy, and its first catch-up fails when a stamp or log is missing).
 PENDING: tuple[str, ...] = (
-    "write stamp (written_xid) on the biz comms tables and search.chunks (comms train)",
-    "delta segments that serve rows past the build cut-off (chunks; and the sealed value "
-    "cells' words, cell_words: until then every cell sealed past its cut-off is opened and "
-    "matched per query)",
     "content hash conversion of stored rows before keyed hashing goes live",
 )
 REHEARSAL = "PLX_SEALED_SEARCH_REHEARSAL"
@@ -110,3 +110,22 @@ def note_fallback(retriever: str, error: Exception) -> None:
 def fallback_count() -> int:
     with _LOCK:
         return _FALLBACKS
+
+
+_BEHIND = 0
+
+
+def note_behind(op: Any, behind: Any) -> None:
+    """A chunk answer the process gave while it could not catch up with the database (its
+    delta segments: rows written since may be missing): logged and counted, and the search
+    that saw the count move says ``sealed_search_behind``."""
+    global _BEHIND
+    import logging
+    logging.getLogger("plx.sealed_search").warning("sealed_search_behind op=%s %s", op, behind)
+    with _LOCK:
+        _BEHIND += 1
+
+
+def behind_count() -> int:
+    with _LOCK:
+        return _BEHIND

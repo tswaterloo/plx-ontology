@@ -15,6 +15,7 @@ from operating import card_actions as ca
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world
 
 
 class ActionsMixin:
@@ -196,6 +197,7 @@ class ActionsMixin:
             raise UserFacing("action_refused", " ".join(refused.problems), refused.status)
         return m.ActionPreview(**{k: v for k, v in found.items() if k != "message_id"})
 
+    @outside_world
     def action_confirm(self, reader: Reader, request: m.ActionConfirm) -> m.ActionResult:
         card = self._card(reader, request.card_id)
         try:

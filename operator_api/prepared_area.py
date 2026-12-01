@@ -34,6 +34,7 @@ from . import models as m
 from .auth import Reader
 from .errors import UserFacing
 from .teams_connect import TeamsConnectMixin
+from .service_login import outside_world
 
 
 # the spec is the desk's (an autopilot job proposes edits with the same one)
@@ -745,6 +746,7 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
         desk, person = self._pw_desk(reader), self._pw_person(reader)
         return self._pw_card(self._pw_do(lambda: desk.preview(person, pid)))
 
+    @outside_world
     def prepared_confirm(self, reader: Reader, pid: str,
                          body: m.PreparedConfirmRequest) -> m.PreparedWrite:
         desk, person = self._pw_desk(reader), self._pw_person(reader)
@@ -760,12 +762,14 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
         self._apa_job_decided(reader, pid)  # type: ignore[attr-defined]
         return card
 
+    @outside_world
     def prepared_undo(self, reader: Reader, pid: str) -> m.PreparedWrite:
         desk, person = self._pw_desk(reader), self._pw_person(reader)
         card = self._pw_card(self._pw_do(lambda: desk.undo(person, pid)))
         self._apa_job_decided(reader, pid)  # type: ignore[attr-defined]
         return card
 
+    @outside_world
     def prepared_retry(self, reader: Reader, pid: str) -> m.PreparedWrite:
         """Prepare again a change that was dismissed, expired, failed or recorded as a
         dry run: a new item, every check run anew (``Desk.retry``)."""

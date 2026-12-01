@@ -15,6 +15,7 @@ import { GLASS_PRESETS, useGlass } from "@/app/(w)/glass";
 import { Switch } from "glisse";
 import { AskCommandBar, type AskOptionalityState, type AskScopeOption } from "./ask-command-bar";
 import { SystemCode } from "./ui/glyphs";
+import { VoiceMicButton } from "./voice-mic-button";
 
 export interface Pin {
   object_id: string;
@@ -291,6 +292,7 @@ export function AskBox({
   const [, setSearching] = useState(false);
   const [files, setFiles] = useState<Attachment[]>([]);
   const [fileNote, setFileNote] = useState("");
+  const [voiceInterim, setVoiceInterim] = useState("");
   // reads in flight (a slow file): a question waits for them, and a read that finishes after
   // the box was sent or cleared is dropped, never attached to the next question
   const [reading, setReading] = useState(0);
@@ -540,12 +542,24 @@ export function AskBox({
     generation.current += 1;
     filesRef.current = [];
     setValue("");
+    setVoiceInterim("");
     if (draftKey) forget(draftKey);
     setPins([]);
     setFiles([]);
     setFileNote("");
     close();
   }
+
+  const appendVoiceTranscript = useCallback((chunk: string) => {
+    const clean = chunk.trim();
+    if (!clean) return;
+    setValue((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed} ${clean}` : clean;
+    });
+    setVoiceInterim("");
+    requestAnimationFrame(() => ref.current?.focus());
+  }, []);
 
   const hasCommandBar = Boolean(optionality && onOptionalityChange);
   const effectiveDeep = hasCommandBar ? optionality!.mode === "deep" : deep;
@@ -889,6 +903,14 @@ export function AskBox({
                   </button>
                 </>
               )}
+              <VoiceMicButton
+                onTranscript={appendVoiceTranscript}
+                onInterim={setVoiceInterim}
+                disabled={disabled}
+                size="sm"
+                className="m-0.5"
+                data-testid="ask-voice-mic"
+              />
               {actionControls}
             </>
           ) : (
@@ -996,10 +1018,27 @@ export function AskBox({
               <span className="hidden select-none whitespace-nowrap text-[11px] text-faint sm:inline" data-testid="composer-shortcut-hint">
                 {busy ? `Enter to queue · ${shortcut("↵")} to steer` : "Enter to send"}
               </span>
+              <VoiceMicButton
+                onTranscript={appendVoiceTranscript}
+                onInterim={setVoiceInterim}
+                disabled={disabled}
+                size="md"
+                data-testid="ask-voice-mic"
+              />
               {actionControls}
             </div>
           )}
         </div>
+        {voiceInterim && (
+          <p
+            role="status"
+            aria-live="polite"
+            data-testid="ask-voice-interim"
+            className="mt-1 truncate px-1 text-[12px] italic text-muted"
+          >
+            Listening: “{voiceInterim}”
+          </p>
+        )}
       </form>
       <ul
         id={slashListId}

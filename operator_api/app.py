@@ -57,6 +57,8 @@ from operating.crypto import identity
 from . import models as m
 from .briefing_view import HOME_GROUP_PAGE_ROWS, home_group_pages
 from .auth import SESSION_COOKIE, AuthRequired, DevAuth, Reader
+from . import service_login as sl
+from operating.session_identity import SessionIdentityRefused
 from .errors import BUSY, RecordNotFound, UserFacing, source_refused
 
 log = logging.getLogger("operator_api")
@@ -120,6 +122,7 @@ def service_route(session: Any, method: str, path: str) -> bool:
 # single-use state it returns binds the sign-in to the person who started it
 # (``integrations.teams_delegated.finish``)
 PUBLIC_ROUTES = frozenset({("GET", "/api/auth/config"), ("POST", "/api/auth/dev-login"),
+                           ("POST", "/api/auth/service-login"),
                            ("GET", "/api/health"), ("GET", "/api/ready"),
                            ("GET", "/api/teams/callback"), ("POST", "/graph/notify")})
 # the loopback addresses a deploy's probe of /api/ready comes from (never through Caddy,
@@ -129,6 +132,12 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 MESSAGES = {
     "sign_in_required": "Please sign in with your PLX Microsoft account.",
     "canary_route_refused": "This service session is served its own routes only.",
+    "ops_walk_outside_refused": "This walk session never sends, approves or writes outside "
+                                "the Workbench.",
+    "ops_walk_route_unclassified": "This walk session is not served this change.",
+    "service_off": "This service session is switched off on this server.",
+    "service_ticket_required": "Only a service session signs in here; people sign in with "
+                               "Microsoft.",
     "no_workbench_access": "Your account is signed in but has no Workbench access yet. "
                            "Ask your manager or IT to grant it.",
     "insufficient_scope": "Your sign-in does not include Workbench access. Sign out and "
@@ -1504,7 +1513,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
     app = FastAPI(title="PLX Workbench app API", version=m.API_VERSION,
                   description="Workbench API for the web app. Every route but "
-                              "auth/config, auth/dev-login and health needs a signed-in "
+                              "auth/config, auth/dev-login, auth/service-login and health "
+                              "needs a signed-in "
                               "reader. Errors are {error:{code,message}}. Generated from "
                               "operator_api/models.py by `python3 -m operator_api openapi "
                               "--write`; never edit openapi.json by hand.",
@@ -1622,7 +1632,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     async def _auth(request: Request, error: AuthRequired) -> JSONResponse:
         response = problem(error.code, error.status)
         if (request.headers.get("authorization") or request.cookies.get(SESSION_COOKIE)) \
-                and error.code != "canary_route_refused":
+                and error.code not in ("canary_route_refused", "ops_walk_outside_refused",
+                                       "ops_walk_route_unclassified"):
             # credentials were sent and refused (expired, revoked, no access): the desktop app
             # forgets what it kept. A request with none (Microsoft mode's first read, before
             # the token is attached) says nothing about the person. A route-scoped refusal on
@@ -1723,6 +1734,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             line = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "method": request.method, "route": path, "status": response.status_code,
                     "ms": ms}
+            service = getattr(request.state, "plx_service", None)
+            if service is not None:   # a service session's request (``service_login``)
+                line["service"] = service
             src = getattr(request.state, "plx_src", None)
             if src is not None:   # where a served page came from (``served.SRC``)
                 line["src"] = src
@@ -1764,6 +1778,21 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             raise AuthRequired("sign_in_required")
         if getattr(who.session, "view_as", False):   # only ever made below, per request
             raise AuthRequired("sign_in_required")
+        service = getattr(who.session, "service", None)
+        if service is not None:
+            # every request of a service session is logged with its service (the request
+            # log's line), the refused ones too
+            request.state.plx_service = service
+            login = getattr(auth, "service_login", None)
+            if login is not None and not login.allowed(service):
+                raise AuthRequired("service_off", 403)   # the kill switch, per request
+            if service == sl.SERVICE_WALK:
+                # the walk's one block: nothing that reaches the outside world, nor a write
+                # route nobody classified (``service_login.WALK_OUTSIDE``/``WALK_INSIDE``)
+                refused = sl.walk_refusal(request.method,
+                                          getattr(request.scope.get("route"), "path", None))
+                if refused is not None:
+                    raise AuthRequired(refused, 403)
         if getattr(who.session, "canary", False) and (
                 not service_route(who.session, request.method, request.url.path)
                 or request.headers.get(va.HEADER) is not None):
@@ -1984,12 +2013,63 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             warmer_box[0].warm_reader(who)
         return m.DevLoginResponse(ok=True, me=me_val)
 
+    @app.post("/api/auth/service-login", response_model=m.DevLoginResponse, tags=["auth"],
+              responses={400: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
+                         404: {"model": m.ErrorResponse}})
+    def service_login_route(response: Response,
+                            body: m.DevLoginRequest = Body(default_factory=m.DevLoginRequest)
+                            ) -> m.DevLoginResponse:
+        """A service session's sign-in (``operator_api.service_login``; docs/ops-walk.md):
+        a ticket the host minted for a service (the Ask canary, the page measure, an
+        operator's walk) opens an HttpOnly session cookie, in every mode. A person's ticket
+        is refused (403 ``service_ticket_required``) and not used up; a service switched off
+        is refused (403 ``service_off``). Audited, never the ticket."""
+        login = getattr(auth, "service_login", None)
+        if login is None or login.login_auth is None:
+            raise AuthRequired("service_login_not_served", 404)
+        if not body.ticket:
+            raise AuthRequired("dev_ticket_required", 400)
+        try:
+            service = login.check(body.ticket)
+        except SessionIdentityRefused as refused:
+            reason = getattr(refused, "reason", "") or "refused"
+            sl.audit("service_login", service=None, ok=False, reason=reason)
+            if reason in ("service_ticket_required", "service_off"):
+                raise AuthRequired(reason, 403) from None
+            raise AuthRequired("access_link_refused", 403) from None
+        try:
+            token, who = login.login_auth.login(body.ticket)
+        except AuthRequired as refused:
+            sl.audit("service_login", service=service, ok=False, reason=refused.code)
+            raise
+        sl.audit("service_login", service=service, ok=True,
+                 session_ref=getattr(who.session, "session_ref", None))
+        if isinstance(auth, DevAuth):
+            mode_who = who
+        else:   # served as the API's own mode, as every later request is (``EntraAuth``)
+            mode_who = Reader(who.session, auth.mode, who.display_name, who.email)
+        doors = getattr(backend, "doors", None)
+        if doors is not None:
+            doors.decide(mode_who)
+        expires = getattr(who.session, "expires_at", None)
+        left = 24 * 60 * 60 if expires is None else max(0, int(expires) - int(time.time()))
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict",
+                            secure=secure_cookie, path="/api", max_age=min(left, 24 * 60 * 60))
+        me_val = backend.me(mode_who)
+        if warmer_box[0] is not None and not getattr(who.session, "canary", False):
+            warmer_box[0].warm_reader(mode_who)
+        return m.DevLoginResponse(ok=True, me=me_val)
+
     @app.post("/api/auth/logout", response_model=m.LogoutResponse, tags=["auth"])
     def logout(request: Request, response: Response,
                who: Reader = Depends(reader)) -> m.LogoutResponse:
         """Ends a dev session (Entra sign-out is the front end's MSAL logout)."""
         if isinstance(auth, DevAuth):
             auth.logout(request.cookies.get(SESSION_COOKIE))
+            response.delete_cookie(SESSION_COOKIE, path="/api")
+        elif getattr(auth, "service_auth", None) is not None \
+                and getattr(who.session, "service", None) is not None:
+            auth.service_auth.logout(request.cookies.get(SESSION_COOKIE))   # a service session
             response.delete_cookie(SESSION_COOKIE, path="/api")
         if hot_cache is not None:
             hot_cache.invalidate_reader(who.key)

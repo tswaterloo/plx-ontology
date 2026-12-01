@@ -211,6 +211,17 @@ class CanonicalSystemWriteTests(unittest.TestCase):
                 self.assertEqual(got.get("adapter_operation", ""), exp_adapter)
                 for k, v in exp_meta.items():
                     self.assertEqual(got.get(k), v)
+        # Arbitrary/unknown operations must not be substring-guessed into destructive/unrelated writes
+        unknown_sp = asw.canonicalize_system_write(
+            {"system": "SharePoint", "operation": "overwrite_archive_file"},
+            about="Replace existing file in SharePoint",
+        )
+        self.assertEqual(unknown_sp["operation"], "overwrite_archive_file")
+        unknown_bc = asw.canonicalize_system_write(
+            {"system": "BC", "operation": "cancel_everything_now"},
+            about="Delete purchase order PO-9999",
+        )
+        self.assertEqual(unknown_bc["operation"], "cancel_everything_now")
 
     def test_build_write_intent_accepts_noisy_planner_system_and_operation(self):
         owner = pw.Person(ids=(OWNER_EMAIL,), full=False)

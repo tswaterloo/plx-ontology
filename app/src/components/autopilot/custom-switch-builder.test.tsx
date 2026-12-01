@@ -186,8 +186,8 @@ describe("CustomSwitchesSection", () => {
     await userEvent.click(screen.getByRole("radio", { name: "Off" }));
     await waitFor(() => expect(calls.some((c) => c.path === "/api/assist/workflows/wf_1/pause")).toBe(true));
 
-    // Toggle Auto
-    await userEvent.click(screen.getByRole("radio", { name: "Auto" }));
+    // Toggle Confirm
+    await userEvent.click(screen.getByRole("radio", { name: "Confirm" }));
     await waitFor(() => expect(calls.some((c) => c.path === "/api/assist/workflows/wf_1/resume")).toBe(true));
 
     // Expand Timing & triggers panel and save

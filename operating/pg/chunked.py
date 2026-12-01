@@ -235,7 +235,7 @@ def _factories() -> dict[str, Callable[..., Any]]:
     from operating.pg import maintenance
     return {f"operating.pg.maintenance:{f.__name__}": f
             for f in (maintenance.vacuum, maintenance.repack, maintenance.drop_indexes,
-                      maintenance.copy_sample)}
+                      maintenance.copy_sample, maintenance.reindex)}
 
 
 def _resolve(fn: Any) -> Callable[..., Any]:

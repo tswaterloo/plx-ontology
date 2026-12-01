@@ -49,11 +49,16 @@ def values(n: int) -> list[str]:
 class Fake:
     """The search process's socket client, answering from a ``CellWords`` (counts its calls)."""
 
-    def __init__(self, words: cw.CellWords):
-        self.words, self.calls = words, 0
+    def __init__(self, words: cw.CellWords, follower=None):
+        self.words, self.calls, self.follower = words, 0, follower
 
-    def value_words(self, query: str) -> dict:
+    def value_words(self, query: str, version=None) -> dict:
+        """As the server answers: a reader of another data version makes the process catch
+        up first (when it follows the database)."""
         self.calls += 1
+        if self.follower is not None and version is not None and \
+                str(version) != self.words.as_of["version"]:
+            self.follower.ensure()
         return self.words.answer({"op": "value_words", "query": query})
 
 
@@ -266,6 +271,24 @@ class SealedReaderTest(unittest.TestCase):
             out += [r.dek_id + keys[r.dek_id]._raw + r.scope.encode() for r in recs]
         return b"".join(out)
 
+    @staticmethod
+    def key_host(c):
+        """A session that may hold keys as the box's primary may (its conf.d there): key host,
+        bind parameters never logged (comms-fix-1201)."""
+        c.execute("SELECT plx_crypto_loaded()")
+        c.execute("SET plx_aead.key_host = on; SET log_parameter_max_length = 0; "
+                  "SET log_parameter_max_length_on_error = 0")
+        return c
+
+    def attach(self, c, pack: bytes) -> str:
+        """The reader pack loaded as the door loads it; its reader named for the session (the
+        reads here are autocommit statements)."""
+        from operating.crypto import comms
+        self.key_host(c)
+        tag = cw.load_pack(c, pack, "test:reader")
+        c.execute("SELECT set_config(%s, %s, false)", (comms.READER_SETTING, tag))
+        return tag
+
     def reader(self, c):
         from operating.pg.ontology_reader import WordWindows
         ww = WordWindows(types.SimpleNamespace(_lock=threading.Lock(), _pg=c))
@@ -304,7 +327,7 @@ class SealedReaderTest(unittest.TestCase):
                 self.assertEqual(c.execute("SELECT count(*) FROM ontology.value_cells WHERE "
                                            "value_enc IS NOT NULL").fetchone()[0], 2 * n)
                 pack = self.pack()
-                c.execute("SELECT plx_crypto_set_keys(%s)", (pack,))
+                self.attach(c, pack)
                 fake = Fake(cw.CellWords.build_from(c))
                 with mock.patch("operating.sealed_search.service", return_value=fake):
                     # the index current with the data version read, and behind it: the same
@@ -334,19 +357,19 @@ class SealedReaderTest(unittest.TestCase):
                     # a source sealed after the build: found through the cut-off's recheck
                     late = [(n + 1, 7, 1, "late.comer@example.com", None)]
                     self.load(c, late, seal=True)
-                    c.execute("SELECT plx_crypto_set_keys(%s)", (self.pack(),))
+                    self.attach(c, self.pack())
                     ww = self.reader(c)
                     got = ww._read("value_text", "'comer':*", 1, n + 1, 1, n + 1, False, None,
                                    None)
                     self.assertEqual(got, [(n + 1, 7, 1)])
                     # a reader whose key pack cannot open that cell: refused, never dropped
                     rings, self.rings = self.rings, self.rings[:-1]
-                    c.execute("SELECT plx_crypto_set_keys(%s)", (self.pack(),))
+                    self.attach(c, self.pack())
                     self.rings = rings
                     with self.assertRaises(psycopg.Error):
                         self.reader(c)._read("value_text", "'comer':*", 1, n + 1, 1, n + 1,
                                              False, None, None)
-                    c.execute("SELECT plx_crypto_set_keys(%s)", (self.pack(),))
+                    self.attach(c, self.pack())
                     # the compatibility layer's fenced read: the same objects' cells
                     self.compat(c, n)
                     # an index built on another table is refused, never read as current
@@ -354,6 +377,116 @@ class SealedReaderTest(unittest.TestCase):
                     ww = self.reader(c)
                     with self.assertRaises(cw.CellWordsError):
                         ww._read("value_text", "'anna'", 1, n + 1, 1, n + 1, False, None, None)
+
+    def truth(self, c, q: str, n: int) -> list:
+        """The oracle: every cell opened on the live table, matched by the index's function."""
+        return sorted(c.execute(
+            "SELECT c.src, c.field, c.kind FROM ontology.value_cells c WHERE c.value_num IS NULL "
+            "AND c.kind IN (SELECT kind FROM ontology.value_kinds WHERE value_type IN ('text', "
+            "'identifier', 'enum')) AND NOT EXISTS (SELECT 1 FROM ontology.packed_sources p "
+            "WHERE p.src = c.src) AND c.src >= 1 AND c.src <= %s AND ontology.sq_words("
+            "coalesce(c.value, " + cells.opened("c", opened_now=True) + ")) @@ %s::tsquery",
+            (n, q)).fetchall())
+
+    def test_delta_segments_keep_the_index_current_at_1_10_60(self):
+        """With the cells log (the train's ``write_stamp.cells_log_sql``) the process follows
+        the database (``delta.Follower``): after a delta that deletes a source, rewrites a
+        sealed cell under its own key and seals a new source, a reader of the new data version
+        makes the process catch up once and reads the current path (nothing opened in its
+        statement), with exactly the oracle's rows; a process that did not catch up is read
+        through the log (``rows_part`` marks) with the same rows; a restricted reader on the
+        current path is not refused; a reader of the old version after the catch-up is exact
+        too (the process ahead of it)."""
+        from operating.pg import write_stamp
+        from operating.sealed_search import delta
+        decl = (("email", "row.email", "email"), ("name", "row.name", "person_name"))
+        for n in (1, 10, 60):
+            self.rings = []
+            with self.subTest(n=n), self.env(), \
+                    mock.patch.object(cells, "declared", return_value=decl), \
+                    psycopg.connect(self.dsn, autocommit=True) as c:
+                self.schema(c)
+                for sql in write_stamp.cells_log_sql():
+                    c.execute(sql)
+                self.load(c, self.rows(n), seal=True)
+                self.attach(c, self.pack())
+                base = cw.CellWords.build_from(c)
+                self.assertIn("snapshot", base.as_of)
+                live = cw.LiveCellWords(base)
+                index = types.SimpleNamespace(cell_words=live)
+                follower = delta.Follower(
+                    index, lambda: self.key_host(psycopg.connect(self.dsn, autocommit=True)),
+                    pack=self.pack)
+                self.addCleanup(lambda f=follower: f._conn is not None and f._conn.close())
+                fake = Fake(live, follower)
+                # the delta: source 1 replaced (its cells deleted), source 2's name rewritten
+                # under its own key (a writer that keeps the source), source n+1 sealed new
+                c.execute("DELETE FROM ontology.value_cells WHERE src = 1")
+                c.execute("DELETE FROM ontology.value_sources WHERE src = 1")
+                if n >= 2:
+                    c.execute("DELETE FROM ontology.value_cells WHERE src = 2 AND field = 8")
+                    with c.cursor() as cur:
+                        w = cells.writer(cur)
+                        self.rings.append(w.envelope.keyring)
+                        cols = ("src", "field", "kind", "value", "value_num")
+                        out = list(w.rows(cols, [(2, 8, 1, "rewritten zoë anna", None)]))
+                        with cur.copy(f"COPY ontology.value_cells ({', '.join(w.columns(cols))})"
+                                      " FROM STDIN") as cp:   # sealed first: no query in a COPY
+                            for r in out:
+                                cp.write_row(r)
+                self.load(c, [(n + 1, 7, 1, "late.comer@example.com anna", None)], seal=True)
+                c.execute("UPDATE ontology.dv SET v = 2")
+                self.attach(c, self.pack())
+                qs = ("'anna':*", "'comer'", "'zoe'", "'example' & 'com'", "'smith' | 'zoe'",
+                      "'anna':* & !'annabel'")
+                truth = {q: self.truth(c, q, n + 1) for q in qs}
+                self.assertTrue(truth["'comer'"])
+                # 1. a process that did not follow (another process's answer, frozen): the
+                # log names what changed, read again in the reader's statement
+                frozen = Fake(cw.LiveCellWords(base))
+                with mock.patch("operating.sealed_search.service", return_value=frozen):
+                    for q in qs:
+                        ww = self.reader(c)
+                        ww.version = 2
+                        self.assertEqual(sorted(ww._read("value_text", q, 1, n + 1, 1, n + 1,
+                                                         False, None, None)), truth[q],
+                                         ("behind", q))
+                # 2. the following process: one catch-up, then the current path
+                with mock.patch("operating.sealed_search.service", return_value=fake), \
+                        mock.patch.object(cw, "part_sql", wraps=cw.part_sql) as part:
+                    for q in qs:
+                        ww = self.reader(c)
+                        ww.version = 2
+                        ww.refresh = lambda ww=ww: ww.facts   # the version set above
+                        self.assertEqual(sorted(ww._read("value_text", q, 1, n + 1, 1, n + 1,
+                                                         False, None, None)), truth[q],
+                                         ("current", q))
+                    self.assertEqual(part.call_count, 0)   # current: nothing opened in SQL
+                self.assertEqual(follower.status["catch_ups"], 1)
+                self.assertEqual(live.as_of["version"], "2")
+                self.assertEqual(live.parts, 2 if n >= 1 else 1)
+                # 3. a restricted reader (its pack lacks the late cell's keys) on the current
+                # path: the process holds the words, nothing of that cell is opened here
+                rings, self.rings = self.rings, self.rings[:-1]
+                self.attach(c, self.pack())
+                self.rings = rings
+                with mock.patch("operating.sealed_search.service", return_value=fake):
+                    ww = self.reader(c)
+                    ww.version = 2
+                    self.assertEqual(sorted(ww._read("value_text", "'comer'", 1, n + 1, 1,
+                                                     n + 1, False, None, None)), truth["'comer'"])
+                self.attach(c, self.pack())
+                # 4. a reader still on the old version (the process ahead of it): exact too
+                with mock.patch("operating.sealed_search.service", return_value=fake):
+                    ww = self.reader(c)
+                    ww.version = 1
+                    ww.refresh = lambda ww=ww: ww.facts
+                    for q in qs:
+                        self.assertEqual(sorted(ww._read("value_text", q, 1, n + 1, 1, n + 1,
+                                                         False, None, None)), truth[q],
+                                         ("old reader", q))
+                follower._conn.close()
+                follower._conn = None
 
     def compat(self, c, n: int) -> None:
         from operating.pg import sqlite_compat as sc

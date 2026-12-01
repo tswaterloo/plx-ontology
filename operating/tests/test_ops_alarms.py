@@ -571,6 +571,20 @@ class DeltaCycleAlarmsTest(unittest.TestCase):
         status = self.run_at(Fake(), 15)
         self.assertNotIn("delta_apply_cost", {i["key"] for i in status["open"]})
 
+    def test_waiting_records_past_their_bound_open_an_incident_through_the_pass(self) -> None:
+        # the delta's cycle line carries ``awaited`` (ontology.delta keeps it, 12-01)
+        from operating import ops_alarms_delta as od
+        record = self.run_record(1, 10, 5.0, {})
+        record["awaited"] = {"records": od.AWAITED_RECORDS_MAX + 1, "targets": 9,
+                             "checked": 9, "arrived": 0,
+                             "oldest": (NOW - timedelta(hours=3)).isoformat(),
+                             "expired": {"records": 4, "waits": 4, "by_type": {"Product": 4}}}
+        self.cycles(record)
+        lines = self.opened(Fake())
+        self.assertIn("delta_awaited:records", lines)
+        self.assertIn("Records waiting on a missing object", lines["delta_awaited:records"])
+        self.assertNotIn("delta_awaited:oldest", lines)
+
     def test_the_cycles_bare_mentions_refresh_counts_in_the_apply_cost(self) -> None:
         r = self.run_record
         best = [r(30, 700_000, 1400.0, {}), r(20, 100_000, 300.0, {})]   # 2 ms, 3 ms
@@ -887,6 +901,96 @@ class JobQueueAlarmTest(unittest.TestCase):
             (root / jobq_status.SNAPSHOT_DIR / jobq_status.SNAPSHOT_FILE).write_text("{")
             self.assertEqual(ops_alarms.jobq_checks(root, NOW)[0]["state"], "breach")
 
+
+
+class InvoiceLinesAlarmTest(unittest.TestCase):
+    """``invoice_lines_reconcile``: an invoice whose lines do not sum to its subtotal (the
+    11-25 November revenue gap) opens a high incident once it outlasts a delta cycle."""
+
+    def row(self, number, subtotal, revenue, lines=1, currency="CAD", pilot=False):
+        from decimal import Decimal
+        return {"handle": f"h-{number}", "invoice_number": number, "pilot": pilot,
+                "subtotal": Decimal(subtotal), "currency": currency, "lines": lines,
+                "priced": lines, "currencies": 1 if lines else None,
+                "revenue": None if revenue is None else Decimal(revenue),
+                "lines_currency": currency if lines else None}
+
+    def test_a_short_invoice_alarms_after_the_grace_and_unreadable_is_never_ok(self):
+        from operating import ops_alarms_invoices as inv
+        t = ops_health.targets({})
+        short = [self.row("IN1", "155314.74", None, lines=0),
+                 self.row("IN2", "8541.00", "2340.00", currency="USD"),
+                 self.row("IN3", "2175.00", "1875.00")]
+        held: dict = {}
+        first = inv.invoice_line_checks("x", NOW, t, held, reader=lambda _d: (100, short))[0]
+        self.assertEqual((first["state"], first["value"]), ("ok", 0))
+        self.assertIn("3 disagreeing for under 30 min", first["detail"])
+        later = inv.invoice_line_checks("x", NOW + timedelta(minutes=31), t, held,
+                                        reader=lambda _d: (100, short))[0]
+        self.assertEqual((later["state"], later["value"], later["level"]),
+                         ("breach", 3, "high"))
+        # the gap per currency, to the cent: CAD 155,314.74 + 300.00, USD 6,201.00
+        self.assertIn("CAD 155,614.74, USD 6,201.00 not in the lines: IN1, IN2, IN3",
+                      later["detail"])
+        self.assertIn("2 lines short, 1 no lines", later["detail"])
+        # through the pass: the persisted state keeps when each was first seen
+        self.assertIn(inv.HELD_KEY, ops_alarms.SLOW_KEYS)
+        fixed = inv.invoice_line_checks("x", NOW + timedelta(minutes=40), t, held,
+                                        reader=lambda _d: (100, []))[0]
+        self.assertEqual(fixed["state"], "ok")
+        self.assertEqual(held[inv.HELD_KEY], {})
+        for reader, said in ((lambda _d: (0, []), "no invoice readable"),
+                             (lambda _d: 1 / 0, "not checked: ZeroDivisionError")):
+            got = inv.invoice_line_checks("x", NOW, t, held, reader=reader)[0]
+            self.assertEqual(got["state"], "unknown")
+            self.assertIn(said, got["detail"])
+
+
+    def test_an_invoice_of_unknown_subtotal_is_said_not_compared_never_alarmed(self):
+        # a BC invoice can carry no subtotal (NULL): its lines have nothing to agree with
+        from operating import ops_alarms_invoices as inv
+        t = ops_health.targets({})
+        unknown = dict(self.row("BC-7", "0", "120.00", pilot=True), subtotal=None)
+        held: dict = {}
+        rows = [unknown, self.row("IN3", "2175.00", "1875.00")]
+        inv.invoice_line_checks("x", NOW, t, held, reader=lambda _d: (100, rows))
+        got = inv.invoice_line_checks("x", NOW + timedelta(minutes=31), t, held,
+                                      reader=lambda _d: (100, rows))[0]
+        self.assertEqual((got["state"], got["value"]), ("breach", 1))   # IN3 only
+        self.assertIn("1 of unknown subtotal, not compared: BC-7 (BC)", got["detail"])
+        self.assertNotIn("h-BC-7", held[inv.HELD_KEY])
+        alone = inv.invoice_line_checks("x", NOW + timedelta(minutes=40), t, held,
+                                        reader=lambda _d: (100, [unknown]))[0]
+        self.assertEqual(alone["state"], "ok")
+        self.assertIn("all 99 invoices' lines sum to their subtotal", alone["detail"])
+
+
+class DeltaAwaitedAlarmTest(unittest.TestCase):
+    """``delta_awaited``: the delta's waiting records past their bound or not expiring
+    alarm, from the newest cycle that reported them; none reported is unknown."""
+
+    def test_records_and_oldest_past_their_bounds(self):
+        from operating import ops_alarms_delta as od
+        from ontology.delta_awaited import AWAIT_DAYS
+        quiet = {"records": 3, "targets": 4, "checked": 4, "arrived": 0,
+                 "oldest": (NOW - timedelta(hours=2)).isoformat(),
+                 "expired": {"records": 2, "waits": 2, "by_type": {"Product": 2}}}
+        got = {c["name"]: c for c in od.awaited_checks(
+            [{"awaited": {"records": 99}}, {"other": 1}, {"awaited": quiet}], NOW)}
+        self.assertEqual({n: c["state"] for n, c in got.items()},
+                         {"delta_awaited:records": "ok", "delta_awaited:oldest": "ok"})
+        self.assertIn("expired this cycle: 2 records {'Product': 2}",
+                      got["delta_awaited:records"]["detail"])
+        stuck = dict(quiet, records=od.AWAITED_RECORDS_MAX + 1, oldest=(
+            NOW - timedelta(days=AWAIT_DAYS, hours=od.AWAITED_GRACE_HOURS + 1)).isoformat())
+        got = {c["name"]: c for c in od.awaited_checks([{"awaited": stuck}], NOW)}
+        self.assertEqual({n: c["state"] for n, c in got.items()},
+                         {"delta_awaited:records": "breach", "delta_awaited:oldest": "breach"})
+        none = od.awaited_checks([{"command": "run"}], NOW)
+        self.assertEqual([c["state"] for c in none], ["unknown"])
+        odd = {c["name"]: c for c in od.awaited_checks(
+            [{"awaited": dict(quiet, oldest="yesterday")}], NOW)}
+        self.assertEqual(odd["delta_awaited:oldest"]["state"], "unknown")
 
 
 class CredentialExpiryTest(unittest.TestCase):

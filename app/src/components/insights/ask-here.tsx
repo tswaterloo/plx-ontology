@@ -23,6 +23,15 @@ const ASK_FOLLOWUP_CHIPS = [
   "Forecast next 3 months",
 ] as const;
 
+const AGENT_FOLLOWUP_CHIPS = [
+  "Decompose root-cause drivers",
+  "Forecast next 3 months",
+  "Detect statistical anomalies",
+  "Compare vs prior period",
+  "Break down by customer",
+  "Show SQL & source lineage",
+] as const;
+
 interface Last {
   question: string;
   answer: Answer;
@@ -36,10 +45,12 @@ export function InsightsAsk({
   onPinned,
   queuedPrompt,
   onConsumedPrompt,
+  mode = "ask",
 }: {
   onPinned: () => void;
   queuedPrompt?: { id: number; text: string } | null;
   onConsumedPrompt?: () => void;
+  mode?: "ask" | "agent";
 }) {
   const { turns, run, retry, followUp, stop, reset, busy, seed } = useThread("insights");
   const last = turns[turns.length - 1];
@@ -72,13 +83,28 @@ export function InsightsAsk({
     }
   };
 
+  const chips = mode === "agent" ? AGENT_FOLLOWUP_CHIPS : ASK_FOLLOWUP_CHIPS;
+
   return (
-    <section className="space-y-3" aria-label="Ask about your numbers" data-testid="insights-ask">
+    <section className="space-y-3" aria-label={mode === "agent" ? "Genie Deep Research Agent" : "Ask about your numbers"} data-testid="insights-ask">
+      {mode === "agent" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]" data-testid="genie-agent-banner">
+          <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+            <Sparkles className="size-3.5 text-accent" strokeWidth={2} aria-hidden />
+            Genie Deep Research Agent
+          </span>
+          <span className="text-muted">Multi-step driver analysis, anomaly detection, and 3-month forecasting over verified SQL</span>
+        </div>
+      )}
       <AskBox
         size="sm"
         draftKey={DRAFT_KEY}
-        label="Ask about your numbers"
-        placeholder="Ask about a number or ask for a chart; add it to your charts from the answer"
+        label={mode === "agent" ? "Genie Deep Research Agent" : "Ask about your numbers"}
+        placeholder={
+          mode === "agent"
+            ? "Ask Genie Agent to investigate a metric change, detect anomalies, or forecast next quarter"
+            : "Ask about a number or ask for a chart; add it to your charts from the answer"
+        }
         onSubmit={(question, pins) => {
           if (last && last.phase === "done" && pins.length === 0) {
             followUp(question, last);
@@ -95,9 +121,9 @@ export function InsightsAsk({
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick follow-up prompts">
           <span className="inline-flex items-center gap-1 text-[11.5px] text-faint">
             <Sparkles className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-            Refine:
+            {mode === "agent" ? "Next step:" : "Refine:"}
           </span>
-          {ASK_FOLLOWUP_CHIPS.map((chip) => (
+          {chips.map((chip) => (
             <button
               key={chip}
               type="button"

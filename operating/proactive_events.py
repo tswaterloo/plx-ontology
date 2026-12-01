@@ -1015,6 +1015,8 @@ def vendor_mail(st: Any, as_of: date, call: Callable | None, *, gap: Callable,
 
 NO_REPLY_WINDOW_DAYS = 90   # our request is looked at when sent within this many days
 MAX_NAMED_RECORDS = 4       # a message naming more purchase order records is a report
+# Draft / temporary PO numbers that collide with unissued records and must not fire vendor_no_reply.
+_DRAFT_PO_NUMBER = re.compile(r"^(?:draft|tmp|temp)\b", re.I)
 # What a message of ours asks a vendor beyond a quote or price: when it ships or arrives.
 _ETA_WORDS = re.compile(r"\b(?:eta|etas|delivery|deliver(?:ed|ing)?|ship(?:s|ping|ment|ped)?|"
                         r"dispatch(?:ed)?|arriv(?:e|al|ing)|tracking|status|update)\b", re.I)
@@ -1132,12 +1134,43 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     if not domains:
         return result([], status="blocked", reasons=["tenant_domains_unknown"])
 
+    def email_domain(address: str) -> str:
+        return address.rsplit("@", 1)[1].strip().casefold() if "@" in address else ""
+
     def internal(address: str) -> bool:
-        domain = address.rsplit("@", 1)[1] if "@" in address else ""
+        domain = email_domain(address)
         return bool(domain) and any(domain == d or domain.endswith("." + d) for d in domains)
 
-    open_order: dict[str, str] = {m: order for m, (order, cls) in orders.items()
-                                  if cls == "open"}
+    # Read po_number/status for all orders so draft PO numbers and draft-number collisions
+    # are skipped before judging vendor_no_reply.
+    po_meta: dict[str, dict[str, str]] = defaultdict(dict)
+    all_order_ids = sorted(orders)
+    for start in range(0, len(all_order_ids), 500):
+        for oid, prop, value in st.conn.execute(
+                "SELECT object_id, property, value FROM object_values WHERE superseded_at IS "
+                "NULL AND property IN ('po_number', 'status') AND object_id IN (SELECT value "
+                "FROM json_each(?))", (json.dumps(all_order_ids[start:start + 500]),)):
+            if value not in (None, ""):
+                po_meta[oid][prop] = str(value).strip()
+    draft_po_numbers: set[str] = set()
+    for rec_id, (_ord, cls) in orders.items():
+        meta = po_meta.get(rec_id, {})
+        num = meta.get("po_number", "").casefold()
+        if num and (cls == "draft" or meta.get("status", "").casefold() == "draft"
+                    or _DRAFT_PO_NUMBER.match(num)):
+            draft_po_numbers.add(num)
+
+    skipped: Counter = Counter()
+    open_order: dict[str, str] = {}
+    for m, (order, cls) in orders.items():
+        if cls != "open":
+            continue
+        meta = po_meta.get(m, {})
+        num = meta.get("po_number", "").casefold()
+        if num and (_DRAFT_PO_NUMBER.match(num) or num in draft_po_numbers):
+            skipped["draft_po_number"] += 1
+            continue
+        open_order[m] = order
     open_orders = set(open_order.values())
     members: dict[str, list[str]] = defaultdict(list)
     for record, order in sorted(open_order.items()):
@@ -1226,7 +1259,6 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             if _instant(row.get("sent_at")) is not None:
                 threads[row["conversation_id"]].append(oid)
     since = as_of - timedelta(days=NO_REPLY_WINDOW_DAYS)
-    skipped: Counter = Counter()
     if reused:
         skipped["mention_of_reused_number"] += reused
     judged: set[str] = set()
@@ -1239,7 +1271,10 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         moment = _instant(values[oid]["sent_at"])
         return any(_instant(values[o]["sent_at"]) < moment for o in outside)
 
-    waiting: dict[str, tuple[int, str, str, bool, list[str]]] = {}
+    # First pass: collect cleared (order, conversation) pairs and all outside messages per order
+    # so vendor replies on sibling/re-subjected threads for the same PO & vendor domain are matched.
+    order_conversations: list[tuple[str, str, list[str], dict[str, str], dict[str, list[str] | None | bool]]] = []
+    order_outside: dict[str, list[tuple[datetime, str, str]]] = defaultdict(list)
     seen: set[tuple[str, str]] = set()
     for mail, pos in named.items():
         if len(pos) > MAX_NAMED_RECORDS:
@@ -1267,6 +1302,15 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 uncleared.add(order)   # someone of ours not cleared (or no sender): unjudged
                 continue
             judged.add(order)
+            order_conversations.append((order, conversation, thread, senders, told))
+            for o in thread:
+                if not internal(senders[o]):
+                    sent_t = _instant(values[o]["sent_at"])
+                    if sent_t is not None:
+                        order_outside[order].append((sent_t, email_domain(senders[o]), conversation))
+
+    waiting: dict[str, tuple[int, str, str, bool, list[str]]] = {}
+    for order, conversation, thread, senders, told in order_conversations:
             ours = [o for o in thread if internal(senders[o])]
             outside = [o for o in thread if not internal(senders[o])]
             if not ours:
@@ -1283,6 +1327,16 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             sent = _instant(values[last]["sent_at"])
             if any(_instant(values[o]["sent_at"]) > sent for o in outside):
                 outcomes["answered"] += 1
+                continue
+            req_domains = {email_domain(a) for a in (told[last] or ()) if not internal(a)}
+            if not req_domains:
+                req_domains = {email_domain(senders[o]) for o in outside if email_domain(senders[o])}
+            if any(
+                o_conv != conversation and o_sent > sent
+                and (not req_domains or o_dom in req_domains)
+                for o_sent, o_dom, o_conv in order_outside.get(order, ())
+            ):
+                outcomes["answered_sibling_thread"] += 1
                 continue
             waited = (as_of - sent.date()).days
             if waited < NO_REPLY_DAYS:

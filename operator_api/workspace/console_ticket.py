@@ -418,10 +418,12 @@ def main(argv: Sequence[str] | None = None, *,
                          help="variable holding the employee's JSON identity claims")
     minting.add_argument("--service", choices=sorted(session_identity.SERVICE_JTI_PREFIX),
                          default=None,
-                         help="a service session, never a person's own, writing and "
-                              "remembering nothing: the Ask canary (ops_canary: served "
-                              "/api/me and /api/ask only) or the page measure (ops_measure: "
-                              "the screens' GET reads only)")
+                         help="a service session, never a person's own: the Ask canary "
+                              "(ops_canary: served /api/me and /api/ask only) or the page "
+                              "measure (ops_measure: the screens' GET reads only), both "
+                              "writing and remembering nothing, or an operator's walk "
+                              "(ops_walk: the app as its reader uses it, never a send or "
+                              "outside write; docs/ops-walk.md)")
     minting.add_argument("--ttl-minutes", type=_ttl, default=480)
     minting.add_argument("--port", type=_port, default=8765,
                          help="the console's loopback port, for the URL")

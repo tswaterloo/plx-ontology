@@ -38,19 +38,7 @@ COLUMNS = ("biz.emails.subject", "biz.emails.said", "biz.teams_messages.subject"
 # captured late with an old date, a body filled in later by teams_text.apply_fields or
 # ontology_delta, a transaction that committed after the build began). Item time missed the
 # first; the record version ``ver`` misses the second (a rewrite of the text keeps the version).
-WRITE_STAMP = "written_xid"
-
-
-def write_stamp_sql(table: str) -> list[str]:
-    """The stamp column and its trigger for one indexed table (one definition: the migration
-    that adds them to biz runs these statements)."""
-    schema = table.split(".")[0]
-    return [f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {WRITE_STAMP} xid8",
-            f"CREATE OR REPLACE FUNCTION {schema}.stamp_written() RETURNS trigger "
-            f"LANGUAGE plpgsql AS $$ BEGIN NEW.{WRITE_STAMP} := pg_current_xact_id(); "
-            "RETURN NEW; END $$",
-            f"CREATE OR REPLACE TRIGGER stamp_written BEFORE INSERT OR UPDATE ON {table} "
-            f"FOR EACH ROW EXECUTE FUNCTION {schema}.stamp_written()"]
+from operating.pg.write_stamp import WRITE_STAMP, write_stamp_sql  # noqa: E402,F401 (one definition)
 
 
 def recheck_sql(as_of: dict[str, Any], alias: str = "") -> str:
@@ -65,6 +53,20 @@ def recheck_sql(as_of: dict[str, Any], alias: str = "") -> str:
     col = f"{alias}.{WRITE_STAMP}" if alias else WRITE_STAMP
     return (f"({col} IS NOT NULL AND NOT pg_visible_in_snapshot({col}, "
             f"'{snap}'::pg_snapshot))")
+
+
+def cutoff(snapshot: str) -> dict[str, Any]:
+    """The cut-off of an index built in ``snapshot`` (``pg_current_snapshot()`` text):
+    ``snapshot`` for ``recheck_sql`` (exact), and ``value`` for a caller that can only say
+    ``column > value`` (plx_aead's planner hook): the snapshot's xmin less one. Every
+    transaction below xmin had ended when the snapshot was taken, so a row stamped below it
+    was seen (or rolled back); ``written_xid > xmin - 1`` is a superset of the exact rule (it
+    also rechecks the rows of transactions between xmin and xmax the snapshot did see), never
+    a row fewer."""
+    if not re.fullmatch(r"\d+:\d+:[\d,]*", snapshot or ""):
+        raise ValueError(f"not a pg_snapshot: {snapshot!r}")
+    xmin = int(snapshot.split(":", 1)[0])
+    return {"column": WRITE_STAMP, "snapshot": snapshot, "value": str(max(xmin - 1, 0))}
 
 
 # a candidate set past this share of the column's rows is answered "all": opening every row
@@ -192,30 +194,71 @@ class ColumnIndex:
             return self.post.get(k)
         return np.zeros(0, np.int64)
 
-    def candidates(self, pattern: str, escape: Optional[str] = "\\") -> dict[str, Any]:
-        t = time.perf_counter()
-        needed = set()
-        for run in literal_runs(pattern, escape):
-            needed |= grams(norm(run))
-        base = {"index_column": self.name, "as_of": self.watermark}
-        if not needed:
-            return {**base, "status": "all", "reason": "no literal run of 3 characters",
-                    "elapsed_ms": round((time.perf_counter() - t) * 1000, 2)}
+    def rows(self, needed: set[str]) -> np.ndarray:
+        """The rows holding every 3-gram of ``needed`` (non-empty)."""
         lists = sorted((self._gram_rows(g) for g in needed), key=len)
         rows = lists[0]
         for other in lists[1:]:
             if not len(rows):
                 break
             rows = np.intersect1d(rows, other, assume_unique=True)
-        if not len(rows):
-            status, handles = "none", []
-        elif len(rows) > ALL_SHARE * len(self.handles):
-            return {**base, "status": "all", "reason": f"{len(rows)} candidate rows",
-                    "elapsed_ms": round((time.perf_counter() - t) * 1000, 2)}
-        else:
-            status, handles = "some", self.handles.get(int(r) for r in rows)
-        return {**base, "status": status, "handles": handles,
+        return rows
+
+    def candidates(self, pattern: str, escape: Optional[str] = "\\") -> dict[str, Any]:
+        return _answer(self.name, [self], pattern, escape)
+
+
+def _answer(name: str, parts: Sequence["ColumnIndex"], pattern: str,
+            escape: Optional[str]) -> dict[str, Any]:
+    """The candidates of ``pattern`` over a column's parts (the build's, then each delta's:
+    ``LiveColumn``), as of the newest part's cut-off: one row's handle may come from two parts
+    (rewritten since: still a superset), counted once."""
+    t = time.perf_counter()
+    needed = set()
+    for run in literal_runs(pattern, escape):
+        needed |= grams(norm(run))
+    base = {"index_column": name, "as_of": parts[-1].watermark}
+    if not needed:
+        return {**base, "status": "all", "reason": "no literal run of 3 characters",
                 "elapsed_ms": round((time.perf_counter() - t) * 1000, 2)}
+    got = [(part, part.rows(needed)) for part in parts]
+    n = sum(len(r) for _p, r in got)
+    total = sum(len(part.handles) for part in parts)
+    if not n:
+        status, handles = "none", []
+    elif n > ALL_SHARE * total:
+        return {**base, "status": "all", "reason": f"{n} candidate rows",
+                "elapsed_ms": round((time.perf_counter() - t) * 1000, 2)}
+    else:
+        status = "some"
+        handles = list(dict.fromkeys(h for part, r in got for h in part.handles.get(
+            int(x) for x in r)))
+    return {**base, "status": status, "handles": handles,
+            "elapsed_ms": round((time.perf_counter() - t) * 1000, 2)}
+
+
+class LiveColumn:
+    """A column's candidate index kept current (``delta``): the build's ``ColumnIndex`` and one
+    per catch-up holding the rows written past the previous cut-off (new or rewritten: their
+    grams as they are now). A deleted row's handle may still be a candidate: a superset, as the
+    contract allows. One tuple, replaced whole by ``add``."""
+
+    def __init__(self, base: "ColumnIndex"):
+        self.name = base.name
+        self.parts: tuple[ColumnIndex, ...] = (base,)
+
+    @property
+    def watermark(self) -> Any:
+        return self.parts[-1].watermark
+
+    def add(self, part: "ColumnIndex") -> None:
+        self.parts = (*self.parts, part)
+
+    def candidates(self, pattern: str, escape: Optional[str] = "\\") -> dict[str, Any]:
+        return _answer(self.name, self.parts, pattern, escape)
+
+    def nbytes(self, with_handles: bool = True) -> int:
+        return sum(p.nbytes(with_handles) for p in self.parts)
 
 
 class CandidateIndex:
@@ -232,8 +275,10 @@ class CandidateIndex:
         return self.columns[name].candidates(pattern, escape)
 
     def nbytes(self) -> int:
-        tables = {id(c.handles): c.handles.nbytes() for c in self.columns.values()}
-        return sum(c.nbytes(False) for c in self.columns.values()) + sum(tables.values())
+        parts = [p for c in self.columns.values()
+                 for p in (c.parts if isinstance(c, LiveColumn) else (c,))]
+        tables = {id(p.handles): p.handles.nbytes() for p in parts}
+        return sum(p.nbytes(False) for p in parts) + sum(tables.values())
 
     @classmethod
     def build_from(cls, conn: Any, names: Sequence[str] = COLUMNS, log=print
@@ -260,7 +305,7 @@ class CandidateIndex:
         with conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             snap = conn.execute("SELECT pg_current_snapshot()::text").fetchone()[0]
-            as_of = {"column": WRITE_STAMP, "snapshot": snap}
+            as_of = cutoff(snap)
             for qual, cols in tables.items():
                 t = time.perf_counter()
                 sel = ", ".join(f'"{c}"' for c in cols)

@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
-import { BarChart3, Check, Copy, SlidersHorizontal } from "@/lib/icons";
+import { BarChart3, Check, Copy, SlidersHorizontal, Square } from "@/lib/icons";
 import { answerToMarkdown, portToAssist, portToInsights } from "@/lib/ask-port";
+import { isSpeechSynthesisSupported, speakText, stopSpeaking } from "@/lib/voice";
 import type { Answer } from "@/lib/types";
 import type { AskChart } from "./answer-chart";
 
@@ -154,5 +155,82 @@ export function PortToSwitchButton({
       <SlidersHorizontal className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
       <span>Create switch</span>
     </Link>
+  );
+}
+
+function SpeakerGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+    </svg>
+  );
+}
+
+export function ReadAloudButton({
+  answer,
+  question,
+  text,
+  className,
+}: {
+  answer?: Partial<Answer>;
+  question?: string | null;
+  text?: string | null;
+  className: string;
+}) {
+  const [supported, setSupported] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+
+  useEffect(() => {
+    setSupported(isSpeechSynthesisSupported());
+    return () => {
+      stopSpeaking();
+    };
+  }, []);
+
+  const rawText = (text ?? answer?.direct_answer ?? (answer ? answerToMarkdown(answer, question) : "") ?? "").trim();
+  if (!supported || !rawText) return null;
+
+  const toggle = () => {
+    if (speaking) {
+      stopSpeaking();
+      setSpeaking(false);
+      return;
+    }
+    const ok = speakText(rawText, {
+      onStart: () => setSpeaking(true),
+      onEnd: () => setSpeaking(false),
+      onError: () => setSpeaking(false),
+    });
+    if (ok) setSpeaking(true);
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-pressed={speaking}
+      data-testid="answer-read-aloud"
+      title={speaking ? "Stop reading answer aloud" : "Read this answer aloud"}
+      className={className}
+    >
+      {speaking ? (
+        <Square className="size-3 shrink-0 fill-current text-accent" aria-hidden />
+      ) : (
+        <SpeakerGlyph className="size-3.5 shrink-0" />
+      )}
+      <span>{speaking ? "Stop speaking" : "Read aloud"}</span>
+    </button>
   );
 }

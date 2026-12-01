@@ -25,6 +25,7 @@ from . import assist_jobs as aj_api
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import refuse_walk
 
 LOG = logging.getLogger(__name__)
 _ERR = {401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
@@ -238,6 +239,8 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     def workflow_create(body: m.AssistWorkflowCreate, who: Reader = Depends(reader)) -> m.AssistWorkflow:
         """Create a workflow from plain language, a mined routine, a template, or explicit fields."""
         from operating import assist_workflows as aw
+        if body.autonomy_mode == "auto":
+            refuse_walk(who)   # a walk never arms work that would run by itself
         pool = _pool(backend)
         if pool is None:
             raise UserFacing("action_refused", "Workflows are not available here.", 409)
@@ -367,6 +370,8 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     def workflow_update(workflow_id: str, body: m.AssistWorkflowUpdate, who: Reader = Depends(reader)) -> m.AssistWorkflow:
         """Edit a workflow's name, instruction, trigger, or autonomy mode."""
         from operating import assist_workflows as aw
+        if body.autonomy_mode == "auto":
+            refuse_walk(who)   # a walk never arms work that would run by itself
         wf, _ids = _mine(backend, who, workflow_id)
         if wf["status"] == "stopped":
             raise UserFacing("action_refused", "A stopped workflow cannot be edited.", 409)

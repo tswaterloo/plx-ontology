@@ -126,6 +126,7 @@ def _primary_key(cur: Any, table: str, keys: dict[str, list[str]] | None) -> lis
 
 
 CELLS_SWITCH = "PLX_CELLS_CRYPTO"   # operating.crypto.cells.SWITCH (a test keeps them equal)
+AUDIENCE_SWITCH = "PLX_AUDIENCE_TOKENS"   # operating.crypto.audience.SWITCH (likewise)
 
 
 def _cell_sealer(cur: Any) -> Any:
@@ -150,6 +151,10 @@ def _copy(cur: Any, table: str, columns: Sequence[str], rows: Any, *,
     ``keys``: the primary keys read so far in this transaction."""
     cols = ", ".join(columns)
     count = 0
+    if table == "objects" and "audience_key" in columns and os.environ.get(AUDIENCE_SWITCH):
+        # tokens on: the audience key as stored (train 10.2 a; a layer holds it as written)
+        from operating.crypto import audience
+        rows = audience.stored_rows(rows, list(columns).index("audience_key"))
     key = _primary_key(cur, table, keys) if table in UPSERT else []
     if key and not set(key) <= set(columns):
         raise RuntimeError(f"ontology.{table}: the primary key {key} is not among {cols}")

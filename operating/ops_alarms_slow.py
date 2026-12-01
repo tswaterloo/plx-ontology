@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -48,6 +49,22 @@ def pg_size(dsn: str) -> int:
         return int(conn.execute(PG_SIZE_SQL).fetchone()[0])
 
 
+TABLES_EVERY_HOURS, TABLES_TOP, GROWERS_SHOWN = 6, 60, 3
+# the largest tables and materialized views by their whole size (heap, indexes, TOAST): a
+# catalog read, no table scanned
+PG_TABLES_SQL = """SELECT n.nspname || '.' || c.relname, pg_total_relation_size(c.oid)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY 2 DESC LIMIT %s"""
+
+
+def pg_table_sizes(dsn: str) -> dict[str, int]:
+    import psycopg  # optional
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        conn.execute("SET statement_timeout = '30s'")
+        return {r[0]: int(r[1]) for r in conn.execute(PG_TABLES_SQL, (TABLES_TOP,))}
+
+
 PG_HEALTH_SQL = {
     "xid_age": "SELECT max(age(datfrozenxid))::bigint FROM pg_database",
     "dead": """SELECT schemaname || '.' || relname, n_dead_tup, n_live_tup,
@@ -84,6 +101,16 @@ def _slope_per_day(points: Sequence[tuple[float, float]]) -> float:
     return 0.0 if var == 0 else sum((p[0] - mx) * (p[1] - my) for p in points) / var * 86400
 
 
+def growth_floors(environ: Mapping[str, str]) -> dict[str, float]:
+    """The floor (bytes) of each forecast target's file system: the one table in
+    ``operating.disk_floor`` (``/data``'s is the disk budget's)."""
+    from operating.disk_floor import disk_floor_bytes
+    return {"/data": float(disk_floor_bytes(environ.get(DISK_ENV) or "/data", environ)),
+            "/": float(disk_floor_bytes("/", environ)),
+            "postgres": float(disk_floor_bytes(environ.get(PG_DATA_ENV) or "/data/pg",
+                                               environ))}
+
+
 def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
                   environ: Mapping[str, str], dsn: Optional[str]) -> dict[str, Any]:
     """Adds one sample per target (``/data``, ``/``, the Postgres database) when the last
@@ -111,16 +138,52 @@ def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
     return {k: [p for p in v if p[0] >= keep] for k, v in growth.items()}
 
 
+def table_sample(held: dict[str, Any], now: datetime, read: Callable[[], dict[str, int]]
+                 ) -> tuple[list[list[Any]], Optional[str]]:
+    """Adds one ``[epoch, {table: bytes}]`` sample of the largest tables when the last is
+    ``TABLES_EVERY_HOURS`` old; keeps ``GROWTH_KEEP_DAYS``. Returns (series, why the read
+    failed or None): a failed read adds no sample and is said in the Postgres forecast."""
+    series = [list(x) for x in held.get("table_sizes") or ()]
+    stamp = now.timestamp()
+    error = None
+    if not series or stamp - series[-1][0] >= TABLES_EVERY_HOURS * 3600:
+        try:
+            series.append([stamp, dict(read())])
+        except Exception as exc:  # noqa: BLE001 - ImportError, psycopg errors: said
+            error = f"table sizes unreadable ({type(exc).__name__})"
+    keep = stamp - GROWTH_KEEP_DAYS * 86400
+    return [x for x in series if x[0] >= keep], error
+
+
+def top_growers(series: Sequence[Sequence[Any]], now: datetime) -> list[tuple[str, float]]:
+    """(table, bytes a day) of the tables that grew most between the window's first sample
+    and the newest (at least a day apart), largest first; [] with less than a day."""
+    since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
+    points = [x for x in series if x[0] >= since]
+    if len(points) < 2 or points[-1][0] - points[0][0] < 86400:
+        return []
+    days = (points[-1][0] - points[0][0]) / 86400
+    first, last = points[0][1], points[-1][1]
+    grown = [(name, (size - first.get(name, 0)) / days) for name, size in last.items()]
+    return sorted([g for g in grown if g[1] > 0], key=lambda g: -g[1])[:GROWERS_SHOWN]
+
+
 def _gb(value: float) -> str:
     return f"{value / 1024 ** 3:,.0f} GB"
 
 
 def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: datetime,
-                    t: Mapping[str, float]) -> list[Check]:
-    """``disk_forecast:<target>``: days until it is full at the last
+                    t: Mapping[str, float],
+                    floors: Optional[Mapping[str, float]] = None,
+                    growers: Sequence[tuple[str, Optional[float]]] = ()) -> list[Check]:
+    """``disk_forecast:<target>``: days until its free space reaches the floor of its
+    file system (``floors``: target -> bytes, ``operating.disk_floor``, the line under which
+    the jobs that write there are refused or stopped; 0 when not given) at the last
     ``GROWTH_WINDOW_DAYS``' rate (least squares over the samples); a breach under
-    ``disk_forecast_days`` (high under 7, critical under 3). Unknown while there are
-    fewer than ``GROWTH_MIN_SAMPLES`` samples over ``GROWTH_MIN_SPAN_HOURS``."""
+    ``disk_forecast_days`` (high under 7, critical under 3; already under the floor is 0
+    days). Unknown while there are fewer than ``GROWTH_MIN_SAMPLES`` samples over
+    ``GROWTH_MIN_SPAN_HOURS``. ``growers`` (``top_growers``) are named in the Postgres
+    forecast: the tables to look at first."""
     bound = t["disk_forecast_days"]
     out = []
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
@@ -134,20 +197,68 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             continue
         rate = _slope_per_day([(p[0], p[1]) for p in points])
         free = points[-1][2]
+        floor = float((floors or {}).get(name) or 0.0)
         what = "the Postgres database's disk" if name == "postgres" else name
-        if rate <= 0:
+        line = f"its {_gb(floor)} floor" if floor else "full"
+        if free <= floor:
+            days = 0.0
+            detail = (f"{what} is already under {line} ({_gb(free)} free): jobs that write "
+                      "there are refused or stopped" if floor else f"{what} is full")
+        elif rate <= 0:
             out.append(_check(key, None, bound, False, "days",
                               f"{what}: not growing ({_gb(free)} free)"))
             continue
-        days = round(free / rate, 1)
-        detail = (f"{what} fills in about {days:g} days at {_gb(rate)}/day "
-                  f"({_gb(free)} free)")
+        else:
+            days = round((free - floor) / rate, 1)
+            reach = f"reaches {line}" if floor else "fills"
+            detail = (f"{what} {reach} in about {days:g} days at {_gb(rate)}/day "
+                      f"({_gb(free)} free"
+                      + (f"; full in about {round(free / rate, 1):g} days)" if floor else ")"))
+        if name == "postgres" and growers:
+            detail += "; growing most: " + ", ".join(
+                table if rate_ is None else f"{table} +{rate_ / 1024 ** 3:.1f} GB/day"
+                for table, rate_ in growers)
         check = _check(key, days, bound, days < bound, "days", detail)
         if days < bound:
             check["level"] = next((lv for limit, lv in FORECAST_TIERS if days < limit),
                                   "warning")
         out.append(check)
     return out
+
+
+FSTAB = "/etc/fstab"
+
+
+def mount_check(fstab_text: Optional[str], is_mount: Callable[[str], bool] = os.path.ismount
+                ) -> Check:
+    """``mounts``: every file system and bind mount /etc/fstab names (not swap, not
+    ``noauto``) is mounted. A ``nofail`` entry that did not mount leaves its path a plain
+    directory of the disk below (12-01: the cold capture blob stores are bind mounts from
+    /data2 over /data paths: unmounted, captures would write new blobs to /data and every
+    reader would miss the old ones, silently). Critical; unknown when fstab is unreadable."""
+    if fstab_text is None:
+        return _check("mounts", None, 0, None, "mounts", "fstab unreadable")
+    missing = []
+    for line in fstab_text.splitlines():
+        fields = line.split("#", 1)[0].split()
+        if len(fields) < 4 or fields[2] == "swap" or not fields[1].startswith("/"):
+            continue
+        if "noauto" in fields[3].split(","):
+            continue
+        if not is_mount(fields[1]):
+            missing.append(fields[1])
+    check = _check("mounts", len(missing), 0, bool(missing), "mounts",
+                   ("not mounted: " + some_of(missing, 5, sep=", ")) if missing else "")
+    if missing:
+        check["level"] = "critical"
+    return check
+
+
+def read_fstab(path: str = FSTAB) -> Optional[str]:
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
 
 
 def pg_health_checks(found: Optional[Mapping[str, Any]], t: Mapping[str, float]
@@ -283,7 +394,14 @@ def slow_checks(held: dict[str, Any], now: datetime, t: Mapping[str, float],
         except Exception as exc:  # noqa: BLE001 - never stops the pass
             drift = {"checked_at": stamp, "error": type(exc).__name__}
         held["drift"] = drift
-    return (forecast_checks(held["growth"], now, t)
+    unread = None
+    if dsn:
+        held["table_sizes"], unread = table_sample(held, now, lambda: probes.pg_tables(dsn))
+    growers: list[Any] = top_growers(held.get("table_sizes") or (), now)
+    if unread:
+        growers.append((unread, None))
+    return (forecast_checks(held["growth"], now, t, growth_floors(environ), growers)
+            + [mount_check(read_fstab(environ.get("PLX_OPS_FSTAB") or FSTAB))]
             + (pg_health_checks(pg, t) if dsn else []) + [drift_check(drift, t)])
 
 

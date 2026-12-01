@@ -1,8 +1,7 @@
 "use client";
 
-// The shell: a solid sidebar in the way of the Mac's own settings (a filled tile per place, plain
-// counts), the work on white, and one search for everything (Cmd+K). Overlays are the only glass,
-// at 92% so nothing behind them reads through.
+// The shell: a crystal-clear refractive Liquid Glass sidebar (@zakisheriff/liquid-glass Snell's-law
+// squircle bevel + baked specular rim), calm work canvas, and unified Cmd+K search.
 import { BookMarked, ChevronsLeft, ChevronsRight, Eye, FileText, HelpCircle, History, LogOut, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, TriangleAlert, Workflow, X } from "@/lib/icons";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -556,6 +555,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     <nav
       ref={glass}
       aria-label="Workbench"
+      data-liquid-glass=""
       data-mobile-open={mobileOpen ? "true" : undefined}
       onMouseLeave={hideTip}
       className={`wn side pt-3.5 pb-3 ${effectiveRail ? "w-[60px] px-2" : "w-[236px] px-3"}`}

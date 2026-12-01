@@ -89,6 +89,72 @@ def sign_bits(vectors: np.ndarray) -> np.ndarray:
     return np.packbits(np.asarray(vectors) > 0, axis=-1)
 
 
+class RWLock:
+    """Many readers or one writer (a delta segment going in); a waiting writer goes before
+    readers that arrive after it."""
+
+    def __init__(self) -> None:
+        self._cv = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting = 0
+
+    class _Hold:
+        def __init__(self, enter: Any, leave: Any) -> None:
+            self.enter, self.leave = enter, leave
+
+        def __enter__(self) -> None:
+            self.enter()
+
+        def __exit__(self, *exc: Any) -> None:
+            self.leave()
+
+    def read(self) -> "RWLock._Hold":
+        def enter() -> None:
+            with self._cv:
+                while self._writer or self._waiting:
+                    self._cv.wait()
+                self._readers += 1
+
+        def leave() -> None:
+            with self._cv:
+                self._readers -= 1
+                self._cv.notify_all()
+        return self._Hold(enter, leave)
+
+    def write(self) -> "RWLock._Hold":
+        def enter() -> None:
+            with self._cv:
+                self._waiting += 1
+                while self._writer or self._readers:
+                    self._cv.wait()
+                self._waiting -= 1
+                self._writer = True
+
+        def leave() -> None:
+            with self._cv:
+                self._writer = False
+                self._cv.notify_all()
+        return self._Hold(enter, leave)
+
+
+class MemoryVectors:
+    """A delta segment's full vectors, held in the process's (locked) memory: rows of
+    dim * 2 bytes, read as ``RecordReader.read_array`` reads a sealed file's."""
+
+    def __init__(self, rows: np.ndarray):
+        self.rows = np.ascontiguousarray(rows, dtype=np.uint8)
+
+    def prefetch(self, rows: Sequence[int]) -> None:
+        return None
+
+    def read_array(self, rows: Sequence[int]) -> np.ndarray:
+        idx = np.asarray(rows, dtype=np.int64)
+        if len(idx) and (idx.min() < 0 or idx.max() >= self.rows.shape[0]):
+            raise IndexInputError("a vector row outside the delta segment")
+        return self.rows[idx]
+
+
 class Segment:
     """One build slice: its chunks are global numbers [doc_start, doc_start + n)."""
 
@@ -178,6 +244,14 @@ class SealedIndex:
         self._lock = threading.Lock()
         self._local = threading.local()
         self._pool = ThreadPoolExecutor(max_workers=_THREADS)
+        # delta segments (``extend``): a doc a later write replaced or deleted is not alive
+        # (None: every doc); a delta's growing arrays keep spare room (``_grow``)
+        self.alive: Optional[np.ndarray] = None
+        self._room: dict[str, np.ndarray] = {}
+        self._id_hash: Optional[np.ndarray] = None
+        self._id_order: Optional[np.ndarray] = None
+        self.rw = RWLock()
+        self.cutoff = manifest.get("cutoff")
 
     # ---------------------------------------------------------------------------- loading
     @classmethod
@@ -239,6 +313,100 @@ class SealedIndex:
                 "codes": self.codes.nbytes + self.vec_doc.nbytes,
                 "total": posting + lexicon + docs + self.codes.nbytes + self.vec_doc.nbytes}
 
+    # ---------------------------------------------------------------------------- delta
+    def _grow(self, name: str, more: np.ndarray) -> None:
+        """``self.<name>`` with ``more`` appended, in a buffer with spare room (a quarter of
+        the size at each move), so a delta of a few rows copies only those rows."""
+        cur = getattr(self, name)
+        n, k = cur.shape[0], more.shape[0]
+        room = self._room.get(name)
+        if room is None or room.shape[0] < n + k:
+            room = np.empty((max(n + k, int((n + k) * 1.25) + 1024), *cur.shape[1:]),
+                            dtype=cur.dtype)
+            room[:n] = cur
+            self._room[name] = room
+        room[n:n + k] = more
+        setattr(self, name, room[:n + k])
+
+    def _docs_of(self, ids: Sequence[str]) -> np.ndarray:
+        """The docs (any alive state) whose chunk id is one of ``ids``: a hash of every id,
+        made on first use (this process's own ``hash``; each hit confirmed by its id)."""
+        if self._id_hash is None or len(self._id_hash) != self.n_docs:
+            blob, offs = bytes(self.id_blob), self.id_offs
+            hashes = np.fromiter((hash(blob[offs[d]:offs[d + 1]]) for d in range(self.n_docs)),
+                                 dtype=np.int64, count=self.n_docs)
+            self._id_order = np.argsort(hashes, kind="stable")
+            self._id_hash = hashes[self._id_order]
+        out = []
+        for cid in dict.fromkeys(ids):
+            h = hash(cid.encode("utf-8"))
+            lo = int(np.searchsorted(self._id_hash, h, side="left"))
+            hi = int(np.searchsorted(self._id_hash, h, side="right"))
+            out += [int(d) for d in self._id_order[lo:hi] if self.chunk_id(int(d)) == cid]
+        return np.array(sorted(out), dtype=np.int64)
+
+    def extend(self, arrays: Mapping[str, np.ndarray], vectors: np.ndarray, *,
+               gone: Sequence[str], units: Sequence[str], kinds: Sequence[str],
+               cutoff: Mapping[str, Any]) -> dict[str, int]:
+        """One delta segment (``delta.ChunkFollower``): the docs of every chunk id in ``gone``
+        (deleted since) or in the segment (rewritten since) are no longer alive, the segment's
+        chunks become docs ``n_docs ..`` (its arrays as ``build.SegmentWriter.arrays``, its
+        full vectors in memory), and the units and kinds the segment was written with (this
+        index's, extended at the end) replace the manifest's. Call under ``rw.write()``."""
+        if list(units[:len(self.units)]) != list(self.manifest["units"]) or \
+                list(kinds[:len(self.kinds)]) != list(self.manifest["kinds"]):
+            raise IndexInputError("a delta's units or kinds do not extend this index's")
+        n_new = int(arrays["doc_unit"].shape[0])
+        start = time.perf_counter()
+        new_ids = [arrays["id_blob"][arrays["id_offs"][d]:arrays["id_offs"][d + 1]]
+                   .tobytes().decode("utf-8") for d in range(n_new)]
+        kill = self._docs_of([*gone, *new_ids]) if self.n_docs else np.zeros(0, np.int64)
+        if self.alive is None:
+            self.alive = np.ones(self.n_docs, dtype=bool)
+        dropped = int(self.alive[kill].sum()) if len(kill) else 0
+        self.alive[kill] = False
+        if not n_new:
+            self._after_extend(cutoff, units, kinds)
+            return {"dropped": dropped, "added": 0}
+        meta = {"name": f"d{len(self.segments):04d}", "doc_start": self.n_docs,
+                "vec_start": int(self.codes.shape[0]), "n_docs": n_new, "delta": True}
+        seg = Segment(meta, arrays, MemoryVectors(vectors))
+        for name in ("doc_unit", "doc_marks", "doc_kind", "doc_item", "doc_len"):
+            self._grow(name, np.asarray(arrays[name], dtype=getattr(self, name).dtype))
+        self._grow("vec_doc", arrays["vec_doc"].astype(np.int64) + self.n_docs)
+        self._grow("codes", np.ascontiguousarray(arrays["codes"]).view(np.uint64)
+                   .reshape(-1, self.codes.shape[1]))
+        if not isinstance(self.id_blob, bytearray):
+            self.id_blob = bytearray(self.id_blob)
+        base = len(self.id_blob)
+        self.id_blob += arrays["id_blob"].tobytes()
+        # the old end offset is the new segment's first start (``base``)
+        self._grow("id_offs", arrays["id_offs"][1:].astype(np.int64) + base)
+        self._grow("alive", np.ones(n_new, dtype=bool))
+        self.segments.append(seg)
+        self.seg_vec_starts = np.array([s.vec_start for s in self.segments], dtype=np.int64)
+        self.n_docs += n_new
+        if self._id_hash is not None:   # the new ids hashed in (no full re-hash)
+            hs = np.array([hash(i.encode("utf-8")) for i in new_ids], dtype=np.int64)
+            all_h = np.concatenate([self._id_hash, hs])
+            all_d = np.concatenate([self._id_order, np.arange(meta["doc_start"], self.n_docs)])
+            order = np.argsort(all_h, kind="stable")
+            self._id_hash, self._id_order = all_h[order], all_d[order]
+        self._after_extend(cutoff, units, kinds)
+        return {"dropped": dropped, "added": n_new,
+                "ms": round((time.perf_counter() - start) * 1000, 1)}
+
+    def _after_extend(self, cutoff: Mapping[str, Any], units: Sequence[str],
+                      kinds: Sequence[str]) -> None:
+        self.manifest = {**self.manifest, "units": list(units), "kinds": list(kinds),
+                         "n_docs": self.n_docs, "cutoff": dict(cutoff)}
+        self.units = {k: i for i, k in enumerate(units)}
+        self.kinds = {k: i for i, k in enumerate(kinds)}
+        self.cutoff = dict(cutoff)
+        with self._lock:
+            self._masks.clear()
+        self.__dict__.pop("_floor", None)   # the statistics of the table as it is now
+
     # ---------------------------------------------------------------------------- scope
     def chunk_id(self, doc: int) -> str:
         return self.id_blob[self.id_offs[doc]:self.id_offs[doc + 1]].decode("utf-8")
@@ -268,6 +436,8 @@ class SealedIndex:
             if m in self.markings:
                 held_bits |= 1 << self.markings[m]
         mask = unit_ok[self.doc_unit] & ((self.doc_marks & np.uint8(~held_bits & 0xFF)) == 0)
+        if self.alive is not None:   # replaced or deleted since (a delta segment)
+            mask &= self.alive
         if kinds is not None:
             kind_ok = np.zeros(max(len(self.kinds), 1), dtype=bool)
             for k in kinds:

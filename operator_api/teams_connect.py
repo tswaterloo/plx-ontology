@@ -20,6 +20,7 @@ from typing import Any, Optional
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world
 
 
 class TeamsConnectMixin:
@@ -53,6 +54,7 @@ class TeamsConnectMixin:
         got = self._tc_store().status(email)
         return m.TeamsConnection(**got, missing=td.missing(dict(self._ap_env())))  # type: ignore[attr-defined]
 
+    @outside_world
     def teams_connect(self, reader: Reader) -> m.TeamsConnectStart:
         from integrations import teams_delegated as td
         email, oid = self._tc_who(reader)
@@ -77,6 +79,7 @@ class TeamsConnectMixin:
             return "/autopilot?teams=failed&why=not_configured"
         return "/autopilot?teams=connected"
 
+    @outside_world
     def teams_disconnect(self, reader: Reader) -> m.TeamsConnection:
         email, _oid = self._tc_who(reader)
         self._tc_store().drop(email)

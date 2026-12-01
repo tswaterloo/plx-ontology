@@ -440,6 +440,191 @@ class SealedIndexTest(unittest.TestCase):
                 w.add(**{**good, **change})
 
 
+class DeltaSegmentTest(unittest.TestCase):
+    """``SealedIndex.extend`` (a delta segment): after rows deleted (the delete log), rewritten
+    under their own id (a re-embed, a re-chunk) and new (a new unit and kind among them), every
+    retriever answers as its definition over the rows as they are now, the reader's predicate
+    first; the replaced rows are never returned; at 1, 10 and 60 rows changed."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, DEV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_answers_follow_the_rows_as_they_are_now_at_1_10_60(self):
+        from operating.sealed_search import trigram
+        rng = np.random.default_rng(11)
+        for n in (1, 10, 60):
+            base = corpus(120, seed=n)
+            sub = self.tmp / f"n{n}"
+            sub.mkdir()
+            index = Built(sub, base).load()
+            fresh = corpus(n + 3, seed=1000 + n)
+            gone = [r["chunk_id"] for r in base[1:1 + n]]          # deleted
+            rewritten = [dict(r, chunk_id=base[60 + i]["chunk_id"])  # same id, new content
+                         for i, r in enumerate(fresh[:min(n, 50)])]
+            new = [dict(r, chunk_id=f"new{i:03d}") for i, r in enumerate(fresh[min(n, 50):])]
+            new[0] = dict(new[0], key="mail:u-new", kind="planner")   # outside the catalog
+            delta_rows = rewritten + new
+            units, kinds = UNITS + ["mail:u-new"], KINDS + ["planner"]
+            w = b.SegmentWriter(None, None, 9, {"units": units, "kinds": kinds,
+                                                "markings": MARKS, "dim": DIM})
+            for r in delta_rows:
+                w.add(r["chunk_id"], r["key"], r["markings"], r["kind"], r["item"],
+                      r["vector"], r["lx"], r["tf"], r["header"])
+            with index.rw.write():
+                got = index.extend(w.arrays(), w.vectors(), gone=gone, units=units,
+                                   kinds=kinds, cutoff={"column": "written_xid",
+                                                        "snapshot": "9:9:", "value": "8"})
+            replaced = set(gone) | {r["chunk_id"] for r in rewritten}
+            now = [r for r in base if r["chunk_id"] not in replaced] + delta_rows
+            self.assertEqual(got["dropped"], len(replaced))
+            self.assertEqual(got["added"], len(delta_rows))
+            self.assertEqual(int(index.alive.sum()), len(now))
+            scopes = {**SCOPES, "new_unit": {"allowed": ["mail:u-new"], "held": MARKS,
+                                             "kinds": None},
+                      "planner": {"allowed": units, "held": MARKS, "kinds": ["planner"]}}
+            for name, scope in scopes.items():
+                ok = {r["chunk_id"] for r in now if readable(r, scope)}
+                for _ in range(3):
+                    q = rng.standard_normal(DIM).astype(np.float32)
+                    d = index.dense(scope, [q.tolist()], MODEL, 5, rerank=10 ** 6)
+                    self.assertEqual([c for c, _ in d],
+                                     [c for c, _ in ref_dense(now, scope, q, 5)], (n, name))
+                    lex = rng.choice(WORDS + [PLANT_LEX], size=3).tolist()
+                    bm = index.bm25(scope, lex, 7, mode="exact")
+                    self.assertEqual([c for c, _ in bm],
+                                     [c for c, _ in ref_bm25(now, scope, lex, 7)], (n, name))
+                    self.assertTrue({c for c, _ in d + bm} <= ok)
+                terms = ["shipmnet", "invoise"]
+                fz = index.fuzzy(scope, terms, 5)
+                matched = []
+                for r in now:   # table order: the build's rows, then the delta's
+                    if readable(r, scope):
+                        s_ = sum(ws for ws in (trigram.word_similarity(t, r["header"])
+                                               for t in terms) if ws >= 0.5)
+                        if s_ > 0:
+                            matched.append((r["chunk_id"], s_, r["item"]))
+                self.assertEqual([c for c, _ in fz], [c for c, _ in shape(matched, 5, 20)],
+                                 (n, name))
+            # a second delta deletes one of the first delta's rows: the id map covers it
+            with index.rw.write():
+                index.extend(b.SegmentWriter(None, None, 10, {"units": units, "kinds": kinds,
+                                                              "markings": MARKS, "dim": DIM}
+                                             ).arrays(), np.zeros((0, DIM * 2), np.uint8),
+                             gone=[new[0]["chunk_id"]], units=units, kinds=kinds,
+                             cutoff={"column": "written_xid", "snapshot": "10:10:",
+                                     "value": "9"})
+            self.assertEqual(index.dense(scopes["new_unit"], [rng.standard_normal(DIM).tolist()],
+                                         MODEL, 5, rerank=10 ** 6), [])
+            # a delta whose units do not extend this index's: refused, never mis-numbered
+            with self.assertRaises(ix.IndexInputError), index.rw.write():
+                index.extend(w.arrays(), w.vectors(), gone=[], units=list(reversed(units)),
+                             kinds=kinds, cutoff={})
+
+
+class FollowerTest(unittest.TestCase):
+    """``delta.Follower`` on a real Postgres with the train's stamps (``dp_train
+    stamp-search``): after inserts (a new unit and kind among them), a rewritten chunk (its
+    text and vector), a delete and a transaction open during the catch-up that commits after
+    it, the followed index answers dense, BM25 and fuzzy exactly as a fresh build of the table
+    as it is now; a request after a commit is answered after a catch-up that saw it; a failed
+    catch-up is said (``behind``), never silent. At 1, 10 and 60 new chunks."""
+
+    def setUp(self):
+        try:
+            import psycopg  # noqa: F401
+            from operating.tests.search_fixture import FixtureDb
+        except Exception as exc:  # noqa: BLE001 - said
+            self.skipTest(f"no psycopg or search fixture: {exc}")
+        patcher = mock.patch.dict(os.environ, DEV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.FixtureDb = FixtureDb
+
+    def test_followed_index_equals_a_fresh_build_at_1_10_60(self):
+        import psycopg
+        from operating.pg import dp_train
+        from operating.sealed_search import delta, server
+        from operating.tests import search_fixture as sf
+        key = LocalDevProvider.create_key_file(self.tmp / "k.json", ["comms-kek"])
+        emb = sf.HashEmbedder()
+        for n in (1, 10, 60):
+            with self.subTest(n=n), self.FixtureDb() as db:
+                base_rows = sf.chunks()
+                db.add(base_rows)
+                with psycopg.connect(db.dsn, autocommit=True) as c:
+                    self.assertTrue(dp_train.stamp_search(c)["stamped"])
+                quiet = lambda *_a, **_k: None   # noqa: E731
+                b.build(db.dsn, self.tmp / f"base{n}", dev_key_file=str(key), workers=1,
+                        segment_blocks=1000, sub_blocks=100, log=quiet)
+                index = ix.SealedIndex.load(self.tmp / f"base{n}",
+                                            b.keyring_for(self.tmp / f"base{n}", str(key)))
+                follower = delta.Follower(index, lambda: psycopg.connect(db.dsn))
+                index.follower = follower
+                # the writes: n new chunks (the first in a new unit and kind), one rewritten
+                # (text and vector), one deleted, one in a transaction open across a catch-up
+                new = [dict(base_rows[i % len(base_rows)], chunk_id=f"new{i}#0",
+                            body=f"delta chunk {i} castile soap pallets reorder {i % 7}",
+                            dup_group=None) for i in range(n)]
+                new[0] = dict(new[0], audience_key="mail:aaaaaaaa-0000-4000-8000-00000000new1",
+                              kind="planner", markings=[])
+                db.add(new)
+                with psycopg.connect(db.dsn, autocommit=True) as c:
+                    vec = "[" + ",".join(f"{v:.6f}" for v in emb.embed(["rewritten"])[0]) + "]"
+                    c.execute("UPDATE search.chunks SET body = 'rewritten liquid soap label "
+                              "artwork', embedding = %s::halfvec WHERE chunk_id = 'sop1#0'",
+                              (vec,))
+                    c.execute("DELETE FROM search.chunks WHERE chunk_id = 'po9001#0'")
+                late = psycopg.connect(db.dsn)
+                late.execute("INSERT INTO search.chunks (chunk_id, source_handle, kind, header, "
+                             "body, content_sha, audience_key, authority, updated_at) VALUES "
+                             "('late#0', 'x://late', 'mail', 'late header shipment', "
+                             "'late castile soap', %s, %s, 2, now())", ('a' * 64, sf.PURCHASING))
+                follower.ensure()                   # sees the n new, the rewrite, the delete
+                late.commit()
+                late.close()
+                # a request after that commit: answered after a catch-up that saw it
+                scope = {"allowed": sorted({r["audience_key"] for r in base_rows + new}
+                                           | {sf.PURCHASING}),
+                         "held": ["purchasing_prices"], "kinds": None}
+                got = server.answer(index, {"op": "bm25", "scope": scope,
+                                            "lexemes": ["late"], "limit": 5}, {})
+                self.assertIn("late#0", [r[0] for r in got["rows"]])
+                self.assertNotIn("behind", got)
+                self.assertEqual(follower.status["catch_ups"], 2)
+                b.build(db.dsn, self.tmp / f"fresh{n}", dev_key_file=str(key), workers=1,
+                        segment_blocks=1000, sub_blocks=100, log=quiet)
+                fresh = ix.SealedIndex.load(self.tmp / f"fresh{n}",
+                                            b.keyring_for(self.tmp / f"fresh{n}", str(key)))
+                self.assertEqual(int(index.alive.sum()), fresh.n_docs)
+                one = {"allowed": [sf.PURCHASING], "held": [], "kinds": None}
+                for sc in (scope, one, {**scope, "kinds": ["planner"]}):
+                    for text in ("castile soap pallets", "label artwork approval", "rewritten"):
+                        q = emb.embed([text])[0]
+                        self.assertEqual(index.dense(sc, [q], sf.MODEL, 8, rerank=10 ** 6),
+                                         fresh.dense(sc, [q], sf.MODEL, 8, rerank=10 ** 6),
+                                         (n, text))
+                    for lex in (["castil", "soap"], ["pallet", "reorder"], ["artwork"],
+                                ["9001"]):
+                        self.assertEqual(index.bm25(sc, lex, 10, mode="exact"),
+                                         fresh.bm25(sc, lex, 10, mode="exact"), (n, lex))
+                    fz = sorted(c for c, _ in index.fuzzy(sc, ["shipmnet", "pallts"], 50))
+                    self.assertEqual(fz, sorted(c for c, _ in fresh.fuzzy(
+                        sc, ["shipmnet", "pallts"], 50)))
+                # the database gone: the answer says the process is behind, never silent
+                follower._connect = lambda: (_ for _ in ()).throw(OSError("db down"))
+                follower._conn.close()
+                got = server.answer(index, {"op": "bm25", "scope": scope,
+                                            "lexemes": ["late"], "limit": 5}, {})
+                self.assertIn("db down", got["behind"]["reason"])
+                self.assertIsNotNone(follower.status["failing_since"])
+
+
 class SwitchTest(unittest.TestCase):
     def test_off_by_default_and_on_without_index_is_a_typed_failure(self):
         from operating import sealed_search
@@ -550,7 +735,7 @@ class SearchProcessTest(unittest.TestCase):
         p = subprocess.Popen(
             [_sys.executable, "-m", "operating.sealed_search.server", "--dir",
              str(self.built.dir), "--socket", str(sock), "--dev-key-file",
-             str(self.built.key_file), *extra],
+             str(self.built.key_file), "--static", *extra],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=preexec,
             cwd=str(Path(__file__).resolve().parents[2]))
         self.procs.append(p)
@@ -582,6 +767,18 @@ class SearchProcessTest(unittest.TestCase):
         from operating import sealed_search
         with self.assertRaises(sealed_search.SealedSearchUnavailable):
             SocketClient([str(sock2)]).status()
+
+    def test_refuses_to_start_without_following_its_database(self):
+        import subprocess
+        import sys as _sys
+        done = subprocess.run(
+            [_sys.executable, "-m", "operating.sealed_search.server", "--dir",
+             str(self.built.dir), "--socket", str(self.tmp / "nofollow.sock"),
+             "--dev-key-file", str(self.built.key_file)], capture_output=True, text=True,
+            cwd=str(Path(__file__).resolve().parents[2]), timeout=120)
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("--follow-dsn", done.stderr)
+        self.assertFalse((self.tmp / "nofollow.sock").exists())
 
     def test_refuses_to_start_when_memory_cannot_be_locked(self):
         import resource
@@ -846,6 +1043,26 @@ class CandidateCutoffTest(unittest.TestCase):
                     if pattern == "%invoice 1060%":
                         self.assertTrue({"late", "early", "m1"} <= truth)
                         self.assertFalse({"late", "early"} <= item_time)
+                # the follower (delta segments): the rows written since become a part, the
+                # cut-off moves, the recheck covers nothing of them, the answers stay supersets
+                import types as _types
+                from operating.sealed_search import delta
+                holder = _types.SimpleNamespace(candidate_index=index)
+                follower = delta.Follower(holder, lambda: psycopg.connect(dsn))
+                follower.ensure()
+                follower._conn.close()
+                col = index.columns["biz.emails.said"]
+                self.assertEqual(len(col.parts), 2)
+                for pattern in ("%invoice 1060%", "%INVOICE%", "%filled%", "%zzz%", "%nothing%"):
+                    got = index.candidates("biz.emails", "said", pattern)
+                    truth = {h for (h,) in w.execute(
+                        "SELECT handle FROM biz.emails WHERE said ILIKE %s", (pattern,))}
+                    if got["status"] == "all":
+                        continue
+                    cond = cd.recheck_sql(got["as_of"], "e")
+                    self.assertEqual(w.execute(f"SELECT count(*) FROM biz.emails e WHERE {cond}"
+                                               ).fetchone()[0], 0)
+                    self.assertTrue(truth <= set(got.get("handles") or []), pattern)
         for bad in ({"column": "received_at", "snapshot": "1:2:"}, "2026-11-23",
                     {"column": cd.WRITE_STAMP, "snapshot": "1:2:'; DROP"}):
             with self.assertRaises(ValueError):

@@ -1053,7 +1053,7 @@ class ReleaseRestart(unittest.TestCase):
                      f'then printf {health}; else printf {after}; fi;;\n'
                      f'  *api/me*) printf {me};;\n'
                      # the sign-in body (the ticket used) is recorded: which link was consumed
-                     f'  *auth/dev-login*) for a; do case "$a" in @*) echo "dev-login $(cat "${{a#@}}")" >> {calls};; esac; done;;\n'
+                     f'  *auth/service-login*) for a; do case "$a" in @*) echo "service-login $(cat "${{a#@}}")" >> {calls};; esac; done;;\n'
                      '  *) true;; esac'),
             "sleep": "true",
         }
@@ -1131,7 +1131,7 @@ class ReleaseRestart(unittest.TestCase):
         self.assertEqual((self.owner_link.read_bytes(), self.owner_link.stat().st_mtime_ns),
                          self.owner_before)
         self.assertNotIn("OWNER", "".join(l for l in self.calls.splitlines(True)
-                                          if l.startswith("dev-login")))
+                                          if l.startswith("service-login")))
 
     def test_the_deploy_sign_in_check_never_writes_or_consumes_the_owner_link(self) -> None:
         """alarms-1115 re-check: the probe minted an owner link (120 min) into the owner's
@@ -1143,7 +1143,7 @@ class ReleaseRestart(unittest.TestCase):
         self.assertIn("health=200 auth=ok", got.stdout)
         self.assertIn("mint --canary", self.calls)
         self.assertNotRegex(self.calls, r"(?m)^mint\s*$")   # never the owner mode
-        self.assertIn("dev-login", self.calls)
+        self.assertIn("service-login", self.calls)
         self.assertIn("t0k3n", self.calls)
         self.assert_owner_link_untouched()
         # a failed read rolls back and re-checks: still never the owner's link

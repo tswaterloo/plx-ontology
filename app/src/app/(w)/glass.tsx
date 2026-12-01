@@ -1,23 +1,53 @@
 "use client";
 
-// Apple Liquid Glass for Petra Workbench powered by Glisse (`glisse`) + locked 120Hz GPU
+// Apple Liquid Glass for Petra Workbench powered by `@zakisheriff/liquid-glass` + locked 120Hz GPU
 // spring-physics gliding highlights:
-//  - `Glass`, `Switch`, `SegmentedControl`, `Button` come directly from `glisse` (real Apple
-//    iOS 26 / macOS Tahoe bevel refraction over `data-glisse-backdrop`, crisp white resting
-//    thumbs that lift into refracting crystal lenses on press/drag, zero muddy gray).
-//  - `useGlass` and `useLiquidGlide` / `LiquidGlidePill` run strictly on the GPU compositor
-//    (`transform: translate3d + scale3d` & `opacity` ONLY — never stacking nested SVG
-//    `<feDisplacementMap>` filters or forcing per-frame paint invalidations during fast cursor
-//    sweeps across the sidebar, Home, or Needs You lists).
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+//  - `useGlass`, `Glass`, `Switch`, `SegmentedControl`, `SlideSeg`, `GlassSelect`, and `GlassButton`
+//    all run real per-surface Snell's-law squircle bevel refraction + baked specular Fresnel rims
+//    via `@zakisheriff/liquid-glass` (`useRefraction`, `usePress`, `GlassSwitch`, `GlassSegmented`,
+//    `GlassButton`, `GlassCard`, `GlassMenu`, `GlassInput`, `GlassSheet`) with ZERO 80,000px² cutoff
+//    and ZERO runtime nonceless `<style>` injection (static `@zakisheriff/liquid-glass/styles.css`).
+//  - `useLiquidGlide` / `LiquidGlidePill` run strictly on the GPU compositor
+//    (`transform: translate3d + scale3d` & `opacity` ONLY — locked at 60–120Hz).
+import {
+  forwardRef,
+  isValidElement,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type HTMLAttributes,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "@/lib/icons";
 import {
-  Button as GlisseButton,
-  Glass,
-  SegmentedControl,
-  Switch,
-} from "glisse";
+  canRefractBackdrop,
+  createSpring,
+  GlassButton,
+  GlassCard,
+  GlassInput,
+  GlassMenu,
+  GlassNav,
+  GlassSegmented,
+  GlassSheet,
+  GlassSlider,
+  GlassSwitch,
+  setGlassQuality,
+  SPRINGS,
+  usePress,
+  useRefraction,
+  type GlassButtonProps,
+  type GlassCardProps,
+  type GlassShape,
+  type GlassSwitchProps,
+} from "@zakisheriff/liquid-glass";
 import {
   canRefract,
   ensureGlobalGlassFilters,
@@ -30,13 +60,29 @@ import {
 
 export {
   canRefract,
+  canRefractBackdrop,
+  createSpring,
   ensureGlobalGlassFilters,
-  Glass,
   GLASS_PRESETS,
-  GlisseButton,
-  SegmentedControl,
-  Switch,
+  GlassButton,
+  GlassButton as GlisseButton,
+  GlassCard,
+  GlassInput,
+  GlassMenu,
+  GlassNav,
+  GlassSegmented,
+  GlassSheet,
+  GlassSlider,
+  GlassSwitch,
+  setGlassQuality,
+  SPRINGS,
+  usePress,
+  useRefraction,
+  type GlassButtonProps,
+  type GlassCardProps,
   type GlassOpts,
+  type GlassShape,
+  type GlassSwitchProps,
 };
 
 /** Backwards-compatible wrapper around generateLensMap. */
@@ -49,13 +95,221 @@ export function rimMap(w: number, h: number, radius: number, bezel: number): str
   return generateSpecularRimMap(w, h, radius, bezel, 0.86, Math.max(w, h) > 360 ? 160 : 128);
 }
 
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return "";
+}
+
+/** Translate Workbench `GlassOpts` presets into `@zakisheriff/liquid-glass` `GlassShape`. */
+export function glassOptsToShape(o: GlassOpts = {}): GlassShape {
+  const isLens = typeof o.dome === "number" && o.dome > 0;
+  return {
+    kind: isLens ? "lens" : "surface",
+    bezel: o.bezel ?? 20,
+    thickness: o.depth != null ? Math.max(16, Math.round(o.depth * 0.65)) : 26,
+    ior: o.ior ?? 1.54,
+    dispersion: o.dispersion ?? 0.2,
+    strength: 1,
+    ...(isLens ? { zoom: 1 + (o.dome ?? 0.04) } : {}),
+  };
+}
+
+export interface GlassProps extends HTMLAttributes<HTMLDivElement> {
+  /** Enable spring-physics press swell via `@zakisheriff/liquid-glass` `usePress`. */
+  interactive?: boolean;
+  /** Refraction strength from 1 (subtle) to 10 (heavy). Default 5. */
+  intensity?: number;
+  /** Rim bevel scale (1–4). Default 1. */
+  thickness?: number;
+  /** Optical surface preset (`regular` or `clear`). */
+  variant?: "regular" | "clear";
+}
+
+/**
+ * Real `@zakisheriff/liquid-glass` surface wrapper: attaches per-surface Snell's-law squircle
+ * bevel refraction + baked specular Fresnel rim with zero 80,000px² cutoff and full Tailwind/CSS
+ * layout control (no forced padding/radius overrides).
+ */
+export const Glass = forwardRef<HTMLDivElement, GlassProps>(function Glass(
+  { interactive = false, intensity = 5, thickness = 1, variant = "regular", className, style, children, ...rest },
+  forwardedRef,
+) {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  useImperativeHandle(forwardedRef, () => innerRef.current as HTMLDivElement);
+  const level = Math.max(1, Math.min(10, intensity));
+  const scale = Math.max(0.5, thickness);
+  usePress(innerRef, { disabled: !interactive });
+  useRefraction(innerRef, {
+    kind: "surface",
+    strength: level / 5,
+    bezel: 16 * scale,
+    thickness: 22 * scale,
+  });
+
+  const classes = [
+    "lg-glass",
+    variant === "clear" ? "lg-card--clear" : "",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <div
+      ref={innerRef}
+      data-liquid-glass=""
+      className={classes}
+      style={style}
+      {...rest}
+    >
+      {children}
+    </div>
+  );
+});
+
+export interface SwitchProps extends Omit<GlassSwitchProps, "onChange"> {
+  onChange?: (checked: boolean) => void;
+  /** Backwards-compatible alias for `onChange`. */
+  onCheckedChange?: (checked: boolean) => void;
+}
+
+/**
+ * Real Apple Liquid Glass switch powered by `@zakisheriff/liquid-glass` `<GlassSwitch>`:
+ * knob inflates into a refracting crystal lens on press/drag and settles with jelly spring physics.
+ */
+export const Switch = forwardRef<HTMLButtonElement, SwitchProps>(function Switch(
+  { onChange, onCheckedChange, ...rest },
+  ref,
+) {
+  const handleChange = useCallback(
+    (next: boolean) => {
+      onChange?.(next);
+      onCheckedChange?.(next);
+    },
+    [onChange, onCheckedChange],
+  );
+  return <GlassSwitch ref={ref} onChange={handleChange} {...rest} />;
+});
+
+export interface SegmentedControlItem {
+  value: string;
+  label: ReactNode;
+  icon?: ReactNode;
+}
+
+export interface SegmentedControlProps {
+  items: readonly SegmentedControlItem[];
+  value: string;
+  onValueChange?: (value: string) => void;
+  onChange?: (value: string) => void;
+  size?: "sm" | "md";
+  intensity?: number;
+  className?: string;
+  style?: React.CSSProperties;
+  "aria-label"?: string;
+}
+
+/**
+ * Real Apple Liquid Glass segmented control powered by `@zakisheriff/liquid-glass` `<GlassSegmented>`
+ * with jelly spring physics, refracting lifted lens, and accessible `role="radiogroup"` /
+ * `role="radio"` / `aria-checked` semantics.
+ */
+export const SegmentedControl = forwardRef<HTMLDivElement, SegmentedControlProps>(function SegmentedControl(
+  { items, value, onValueChange, onChange, size = "md", intensity = 5, className, style, "aria-label": ariaLabel },
+  forwardedRef,
+) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  useImperativeHandle(forwardedRef, () => {
+    const track = hostRef.current?.querySelector<HTMLDivElement>(".lg-track");
+    return (track ?? hostRef.current) as HTMLDivElement;
+  });
+
+  const activeIndex = Math.max(
+    0,
+    items.findIndex((it) => it.value === value),
+  );
+
+  const plainLabels = useMemo(() => items.map((it) => extractNodeText(it.label)), [items]);
+
+  const options = useMemo(
+    () =>
+      items.map((it) => ({
+        label: it.label as unknown as string,
+        ...(it.icon != null ? { icon: it.icon } : {}),
+      })),
+    [items],
+  );
+
+  const handleChange = useCallback(
+    (idx: number) => {
+      const next = items[idx]?.value;
+      if (next !== undefined) {
+        onValueChange?.(next);
+        onChange?.(next);
+      }
+    },
+    [items, onChange, onValueChange],
+  );
+
+  // Mirror accessible radiogroup/radio/aria-checked semantics onto GlassSegmented's track & items
+  // while preserving aria-selected for @zakisheriff/liquid-glass's native CSS states.
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const track = host.querySelector<HTMLElement>(".lg-track");
+    if (!track) return;
+    track.setAttribute("role", "radiogroup");
+    const buttons = track.querySelectorAll<HTMLButtonElement>(".lg-track__item");
+    buttons.forEach((btn, i) => {
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", i === activeIndex ? "true" : "false");
+      if (plainLabels[i]) {
+        btn.setAttribute("aria-label", plainLabels[i]);
+      }
+    });
+  }, [activeIndex, items.length, plainLabels]);
+
+  const handleClickCapture = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      const track = hostRef.current?.querySelector<HTMLElement>(".lg-track");
+      // In real browsers with layout geometry, @zakisheriff/liquid-glass's LensTrack handles
+      // pointer/click gestures natively. In headless jsdom (offsetWidth === 0), pointerup
+      // computes slot=0 and sets suppressClick=true, so dispatch the clicked item here.
+      if (!track || track.offsetWidth > 0) return;
+      const itemEl = (e.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-lg-item]");
+      if (!itemEl) return;
+      const idx = Number(itemEl.dataset.lgItem);
+      if (Number.isFinite(idx) && idx !== activeIndex) {
+        handleChange(idx);
+      }
+    },
+    [activeIndex, handleChange],
+  );
+
+  return (
+    <div ref={hostRef} onClickCapture={handleClickCapture} className="inline-flex max-w-full">
+      <GlassSegmented
+        options={options}
+        value={activeIndex}
+        onChange={handleChange}
+        size={size}
+        intensity={intensity}
+        aria-label={ariaLabel}
+        className={`lg-segmented ${className ?? ""}`.trim()}
+        style={style}
+      />
+    </div>
+  );
+});
+
 function attach(el: HTMLElement, _o: GlassOpts): () => void {
   el.setAttribute("data-lg-surface", "1");
+  el.setAttribute("data-liquid-glass", "");
 
-  // Pure GPU hover/press marker: NEVER attaches custom SVG <feDisplacementMap> filters or
-  // mutates radial-gradient CSS variables on large backdrop-filter surfaces (which caused
-  // muddy gray artifacts and dropped Chromium from 120Hz to ~20fps). Real optical bevel
-  // refraction is handled cleanly by Glisse (<Glass>, <SegmentedControl>, <Switch>).
   const reducedMotion = prefersReducedMotion();
   const isStaticPane = el.classList.contains("side") || el.classList.contains("sheet");
   let moveRaf = 0;
@@ -125,17 +379,38 @@ function attach(el: HTMLElement, _o: GlassOpts): () => void {
     el.removeAttribute("data-lg-hover");
     el.removeAttribute("data-lg-pressed");
     el.removeAttribute("data-lg-surface");
+    el.removeAttribute("data-liquid-glass");
   };
 }
 
-/** A callback ref that marks a glass surface cleanly on the GPU compositor with zero
- *  custom SVG filter overhead or muddy gray discoloration. */
+/**
+ * Callback ref wiring real per-surface Snell's-law squircle bevel refraction + baked specular
+ * Fresnel rim via `@zakisheriff/liquid-glass` `useRefraction` (with ZERO 80,000px² cutoff so
+ * `.side`, `.sheet`, `.menu`, `.edit-bar`, `.bulk-bar`, and glass cards all refract live DOM
+ * content behind them) plus GPU pointer-tracking sheen coordinates (`--lg-x`, `--lg-y`).
+ */
 export function useGlass<T extends HTMLElement = HTMLElement>(o: GlassOpts = {}) {
   const stop = useRef<(() => void) | null>(null);
   const opts = useRef(o);
+  opts.current = o;
+
+  const [node, setNode] = useState<T | null>(null);
+  const nodeRef = useMemo<RefObject<T | null>>(() => ({ current: node }), [node]);
+  const shape = useMemo<GlassShape>(
+    () => glassOptsToShape(o),
+    [o.bezel, o.depth, o.ior, o.dispersion, o.dome],
+  );
+
+  const refractionEnabled =
+    Boolean(node) &&
+    !prefersReducedMotion() &&
+    (canRefractBackdrop() || (node !== null && (node.offsetWidth > 0 || node.offsetHeight > 0)));
+  useRefraction(nodeRef, shape, refractionEnabled);
+
   return useCallback((el: T | null) => {
     stop.current?.();
     stop.current = el ? attach(el, opts.current) : null;
+    setNode((prev) => (prev === el ? prev : el));
   }, []);
 }
 
@@ -606,11 +881,11 @@ export function LiquidGlidePill<T extends HTMLElement = HTMLElement>({
 }
 
 /**
- * A page's floating toolbar built with Glisse's authentic Apple Liquid Glass `<Glass>`:
+ * A page's floating toolbar built with `@zakisheriff/liquid-glass` `<Glass>`:
  * rides at the top of the window while content scrolls underneath, bending and frosting it
  * cleanly at the rim with zero muddy tint.
  */
-export function PageBar({ title, children }: { title: string; children?: React.ReactNode }) {
+export function PageBar({ title, children }: { title: string; children?: ReactNode }) {
   const toolsRef = useRef<HTMLDivElement | null>(null);
   const [stuck, setStuck] = useState(false);
   useEffect(() => {
@@ -647,9 +922,9 @@ export function PageBar({ title, children }: { title: string; children?: React.R
 }
 
 /**
- * Authentic Apple Liquid Glass segmented control powered by Glisse (`<SegmentedControl>`):
- * crisp pure white resting thumb on a soft translucent track that springs between options
- * and lifts into an optically refracting crystal glass lens while held or dragged.
+ * Authentic Apple Liquid Glass segmented control powered by `@zakisheriff/liquid-glass`
+ * (`<GlassSegmented>`): crisp selection pill on a translucent refracting glass track that
+ * lifts into an optically refracting crystal lens while held or dragged.
  */
 export function SlideSeg<T extends string>({
   value,
@@ -666,20 +941,20 @@ export function SlideSeg<T extends string>({
 }) {
   const segRef = useRef<HTMLDivElement | null>(null);
   const maxChars = options.reduce((m, [, text]) => Math.max(m, text.length), 0);
-  const idealWidthPx = Math.max(small ? 76 : 92, Math.ceil(maxChars * (small ? 7.2 : 8.2) + (small ? 22 : 28)));
+  const idealWidthPx = Math.max(small ? 72 : 88, Math.ceil(maxChars * (small ? 7.2 : 8.2) + (small ? 22 : 28)));
 
   useLayoutEffect(() => {
     const el = segRef.current;
     if (!el) return;
     const syncWidth = () => {
-      const parent = el.parentElement;
+      const parent = el.parentElement?.parentElement ?? el.parentElement;
       if (!parent) return;
       const cs = typeof window !== "undefined" ? getComputedStyle(parent) : null;
       const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 0;
       const availW = Math.max(0, parent.clientWidth - padX - 8);
       const maxPerTab = availW > 0 ? Math.floor(availW / Math.max(1, options.length)) : idealWidthPx;
       const widthPx = availW > 0 ? Math.max(56, Math.min(idealWidthPx, maxPerTab)) : idealWidthPx;
-      el.style.setProperty("--lg-tab-width", `${widthPx}px`);
+      el.style.setProperty("--lg-item-w", `${widthPx}px`);
     };
     syncWidth();
     if (typeof ResizeObserver === "undefined" || !el.parentElement) return;
@@ -687,6 +962,11 @@ export function SlideSeg<T extends string>({
     ro.observe(el.parentElement);
     return () => ro.disconnect();
   }, [idealWidthPx, options.length]);
+
+  const items = useMemo(
+    () => options.map(([v, l]) => ({ value: v, label: l })),
+    [options],
+  );
 
   return (
     <SegmentedControl
@@ -696,13 +976,13 @@ export function SlideSeg<T extends string>({
       value={value}
       onValueChange={(next) => onChange(next as T)}
       className={`glisse-slide-seg ${small ? "glisse-slide-seg-sm" : ""}`}
-      items={options.map(([v, l]) => ({ value: v, label: l }))}
+      items={items}
     />
   );
 }
 
 /**
- * Crystal Apple Liquid Glass dropdown select built on Glisse `<Glass>`:
+ * Crystal Apple Liquid Glass dropdown select built on `@zakisheriff/liquid-glass` `<Glass>`:
  * replaces dark native OS `<select>` popups with a clean, translucent Liquid Glass menu
  * portaled to `document.body` (never clipped by `.card { overflow: hidden }`), supporting
  * keyboard navigation, Escape/click-outside close, and instant selection.
@@ -737,16 +1017,14 @@ export function GlassSelect<T extends string>({
     const menu = menuRef.current;
     if (!root || !menu) return;
     const r = root.getBoundingClientRect();
-    // Keep menu surface area <= 80,000px² (glisse VAST threshold) so Chromium attaches
-    // the live-DOM SVG displacement lens (fitBackdropLens) instead of falling back to plain blur.
     const minW = Math.max(r.width, 248);
-    const maxW = Math.min(276, window.innerWidth - 24);
+    const maxW = Math.min(320, window.innerWidth - 24);
     const w = Math.min(minW, maxW);
     const left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12));
     const spaceBelow = window.innerHeight - r.bottom - 12;
     const spaceAbove = r.top - 12;
     const openUp = Boolean(dropUp) || (spaceBelow < 220 && spaceAbove > spaceBelow);
-    const maxH = Math.min(272, Math.max(140, (openUp ? spaceAbove : spaceBelow) - 12));
+    const maxH = Math.min(320, Math.max(140, (openUp ? spaceAbove : spaceBelow) - 12));
     menu.style.left = `${left.toFixed(1)}px`;
     menu.style.width = `${w.toFixed(1)}px`;
     menu.style.setProperty("--glisse-menu-max-h", `${maxH.toFixed(0)}px`);

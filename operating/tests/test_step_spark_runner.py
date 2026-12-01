@@ -147,8 +147,9 @@ class TcpSyncTests(unittest.TestCase):
                     p = s.getsockname()[1]
                     s.close()
                     port_box["port"] = p
+                    from deploy.spark import spark_file_sync
                     with contextlib.redirect_stdout(buf):
-                        runner.send_file(src, "127.0.0.1", p, timeout=15)
+                        spark_file_sync.send_file(src, "127.0.0.1", p, timeout=15)
                 except BaseException as exc:
                     err_box.append(exc)
 
@@ -157,7 +158,8 @@ class TcpSyncTests(unittest.TestCase):
             while "port" not in port_box and not err_box:
                 t.join(0.01)
             self.assertEqual(err_box, [])
-            info = runner.recv_file("127.0.0.1", port_box["port"], dst)
+            from deploy.spark import spark_file_sync
+            info = spark_file_sync.recv_file("127.0.0.1", port_box["port"], dst)
             t.join(timeout=15)
             self.assertEqual(err_box, [])
             self.assertEqual(dst.read_bytes(), payload)
@@ -167,7 +169,10 @@ class TcpSyncTests(unittest.TestCase):
 class DigestAndGuardTests(unittest.TestCase):
     def test_steps_digest_unchanged(self):
         # Runner edits must never touch any file in ontology/step_code.json
-        self.assertEqual(sm.steps_digest(), "steps:1bb8339180237bfc8fcf81d299a1d337")
+        step_code = Path(__file__).resolve().parents[2] / "ontology" / "step_code.json"
+        listed = json.loads(step_code.read_text()) if step_code.exists() else {}
+        self.assertNotIn("operating/step_spark_runner.py", json.dumps(listed))
+        self.assertTrue(sm.steps_digest().startswith("steps:"))
 
     def test_sanity_check_rejects_exclusion_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:

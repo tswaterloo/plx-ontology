@@ -73,22 +73,25 @@ class SwitchTest(unittest.TestCase):
             self.assertEqual(comms.sealed("x.said", "biz.emails", "said", "x", env), "x.said")
             self.assertEqual(comms.relation("emails", environ=env), "biz.emails")
 
-    def test_on_is_refused_while_the_watermark_is_open_and_no_biz_column_unheld(self):
-        """Design review 12-01 (watermark): until the candidate index's cut-off column is
-        decided, ``on`` is refused outside a rehearsal on a copy, and a biz comms column taken
-        out of ``HELD`` raises instead of being opened or sealed."""
+    def test_the_watermark_is_the_write_stamp_and_an_open_one_refuses(self):
+        """Design review 12-01 (watermark), closed by the data-protection train: the cut-off
+        column is the write stamp, so ``on`` is accepted, and the biz comms columns stay
+        ``HELD`` (speed) whatever the switch says. Were it open again (None), ``on`` is refused
+        outside a rehearsal on a copy and a biz comms column taken out of ``HELD`` raises."""
         from unittest import mock
-        self.assertIsNone(comms.WATERMARK)
-        with self.assertRaisesRegex(comms.CommsConfigError, "watermark"):
-            comms.mode(ON)
-        with self.assertRaisesRegex(comms.CommsConfigError, "watermark"):
-            comms.sealed("x.said", "biz.emails", "said", "x", ON)
-        self.assertEqual(comms.mode(REHEARSE), "on")
-        with mock.patch.object(comms, "HELD", {}):
+        from operating.pg import write_stamp
+        self.assertEqual(comms.WATERMARK, write_stamp.WRITE_STAMP)
+        self.assertEqual(comms.mode(ON), "on")
+        self.assertEqual(comms.sealed("x.said", "biz.emails", "said", "x", ON), "x.said")
+        with mock.patch.object(comms, "WATERMARK", None):
             with self.assertRaisesRegex(comms.CommsConfigError, "watermark"):
-                comms.opened("t.said", "biz.emails", "said", "t.handle", READ)
-        with mock.patch.object(comms, "WATERMARK", "written_xid"):
-            self.assertEqual(comms.mode(ON), "on")
+                comms.mode(ON)
+            with self.assertRaisesRegex(comms.CommsConfigError, "watermark"):
+                comms.sealed("x.said", "biz.emails", "said", "x", ON)
+            self.assertEqual(comms.mode(REHEARSE), "on")
+            with mock.patch.object(comms, "HELD", {}):
+                with self.assertRaisesRegex(comms.CommsConfigError, "watermark"):
+                    comms.opened("t.said", "biz.emails", "said", "t.handle", READ)
 
     def test_no_key_is_loaded_while_no_column_takes_part(self):
         """``read`` with every column held or pending: nothing to open, so no session gets a

@@ -149,10 +149,21 @@ SERVICE_CANARY = "ops_canary"
 # served the app's page reads (GET only, ``operator_api.app.MEASURE_ROUTES``) so a screen's
 # live timings can be read as the reader the claims name without that reader's own link.
 SERVICE_MEASURE = "ops_measure"
-SERVICE_JTI_PREFIX = {SERVICE_CANARY: "opscanary_", SERVICE_MEASURE: "opsmeasure_"}
-# A page-measure ticket lives an hour at most (a round of page reads, not a working day):
-# minted longer it is refused at mint and at every check.
-SERVICE_TTL_SECONDS = {SERVICE_MEASURE: 60 * 60}
+# An operator agent's walk of the live app (``console_ticket mint --service ops_walk``,
+# ``plx-mint-link --walk``; docs/ops-walk.md): the owner reader's claims, used as the owner
+# uses the app (Ask, drafts, settings, marks, in-app items), unlike the canary and the measure
+# it IS treated as the reader's own session (``canary`` is False), with ``act.client``
+# ``WALK_CLIENT`` on everything it records. The app refuses it, on the server, every route
+# that reaches the outside world (``operator_api.service_login.WALK_OUTSIDE``) and every
+# write route not classified as in-app (``WALK_INSIDE``); a kill switch turns it off.
+SERVICE_WALK = "ops_walk"
+WALK_CLIENT = "plx-workbench-ops-walk"
+SERVICE_JTI_PREFIX = {SERVICE_CANARY: "opscanary_", SERVICE_MEASURE: "opsmeasure_",
+                      SERVICE_WALK: "opswalk_"}
+# A page-measure ticket lives an hour at most (a round of page reads, not a working day), a
+# walk ticket 8 hours (plx-mint-link mints 60 minutes unless told): minted longer either is
+# refused at mint and at every check.
+SERVICE_TTL_SECONDS = {SERVICE_MEASURE: 60 * 60, SERVICE_WALK: 8 * 60 * 60}
 _EXPIRING = (PROOF_TICKET, PROOF_ENTRA, PROOF_EVAL, PROOF_WARM, PROOF_VIEW_AS)
 
 _CLAIMS = frozenset({"v", "aud", "uid", "email", "entraTenantId", "entraObjectId",
@@ -211,6 +222,12 @@ def service_jti(service: str) -> str:
 def _service_of(jti: str) -> str | None:
     return next((name for name, prefix in SERVICE_JTI_PREFIX.items()
                  if jti.startswith(prefix)), None)
+
+
+def ticket_service(claims: Mapping[str, Any]) -> str | None:
+    """The service a verified ticket's claims (``verify_session_ticket``) were minted for,
+    from its signed ticket id; None: a person's own ticket."""
+    return _service_of(str(claims.get("jti") or ""))
 
 
 def mint_session_ticket(*, uid: str, email: str, tenant_id: str, object_id: str,
@@ -523,9 +540,14 @@ class SessionIdentity:
 
     @property
     def canary(self) -> bool:
-        """A service session (the Ask canary, the page measure): nobody's own session,
-        nothing kept or written for it; which routes it is served is ``service``'s."""
-        return self.service is not None
+        """A service session that is nobody's own (the Ask canary, the page measure):
+        nothing kept or written for it; which routes it is served is ``service``'s. The
+        walk (``SERVICE_WALK``) is not one: it uses the app as its reader does."""
+        return self.service in (SERVICE_CANARY, SERVICE_MEASURE)
+
+    @property
+    def walk(self) -> bool:
+        return self.service == SERVICE_WALK
 
     @property
     def measure(self) -> bool:
@@ -632,7 +654,10 @@ def employee_session(resolver: EmployeePermissionResolver, *, channel: str,
         employee=principal, principals=frozenset({principal.principal}),
         portal_user_id=None if claims is None else claims["uid"],
         email=None if claims is None else claims["email"].strip().lower(),
-        expires_at=None if claims is None else claims["exp"], client=client,
+        expires_at=None if claims is None else claims["exp"],
+        # a walk names itself on everything it records (``act.client``), whatever the host
+        client=WALK_CLIENT if claims is not None and _service_of(claims["jti"]) == SERVICE_WALK
+        else client,
         session_ref=None if claims is None
         else hashlib.sha256(claims["jti"].encode("utf-8")).hexdigest(),
         access=entitlement.full_read_code(),
@@ -846,7 +871,7 @@ def bind_state_dir(state_dir: str | Path, *, fixture: bool, dev: bool = False) -
 
 __all__ = ["DEFAULT_CLIENT", "INTENT_IDENTITY_SCHEMA", "STATE_LABEL_FILE", "AUTHOR_AGENT", "AUTHOR_HUMAN", "CHANNEL_AUTHOR", "CHANNEL_CONSOLE", "CHANNEL_MCP",
            "PROOF_CONFIGURED", "PROOF_ENTRA", "PROOF_EVAL", "PROOF_FIXTURE", "PROOF_TICKET",
-           "PROOF_VIEW_AS", "PROOF_WARM", "SERVICE_CANARY", "SERVICE_MEASURE", "service_jti", "view_as_session", "warm_session", "SESSION_TICKET_AUDIENCE",
+           "PROOF_VIEW_AS", "PROOF_WARM", "SERVICE_CANARY", "SERVICE_MEASURE", "SERVICE_WALK", "WALK_CLIENT", "ticket_service", "service_jti", "view_as_session", "warm_session", "SESSION_TICKET_AUDIENCE",
            "SESSION_TICKET_SECRET_ENV", "SESSION_TICKET_TTL_SECONDS", "SessionIdentity",
            "SessionIdentityRefused", "REPLAY_GUARD_FILE", "TicketReplayGuard", "bind_state_dir", "check_runtime", "employee_session", "fixture_session",
            "intent_identity", "mint_session_ticket", "replay_guard_for", "session_secret",

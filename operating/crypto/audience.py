@@ -127,14 +127,14 @@ COLUMNS: tuple[Column, ...] = (
 # ``teams_file_links``, ``assist.matters``) compare or copy keys only. Left: three writers
 # in step code or digest-feeding modules and the comms domains (each moves served data, so
 # each rides a Spark build train; docs/identity-vault.md 10.2 states the change).
-PENDING_AUDIENCE_CONSUMERS: tuple[str, ...] = (
-    "ontology.objects.audience_key: the store's Postgres load (step code: train 10.2 a)",
-    "ontology.store_meta 'audience_keys' list (ontology/project.py, digest-feeding: train 10.2 b)",
-    "biz.emails.sender_domain / domains (operating.pg.business_comms, moves the comms prints:"
-    " train 10.2 c)",
-    "the delta overlay's SQLite layers (ontology/delta.py, step code: written keys read under"
-    " a stored-form policy would fail closed; train 10.2 d)",
-)
+# 12-01: 10.2 d done (``written_policy``); 10.2 c moved to the identity
+# vault's census (``identity.PENDING_CONSUMERS``): measured on the s7d3d copy of 11-25, every
+# ``sender_domain`` and ``domains`` value is ``split_part`` of the address columns the vault
+# tokenises (emails 3,279,303 of 3,279,303 rows, Teams 254,920 of 254,920), so a domain token
+# hides nothing while the addresses are written, and its readers (Ask's plx.sql predicates,
+# adviser decision D7) are the addresses' readers. Domains are not audience keys: this switch
+# does not depend on them.
+PENDING_AUDIENCE_CONSUMERS: tuple[str, ...] = ()
 
 
 def state() -> bool:
@@ -148,6 +148,10 @@ def state() -> bool:
         raise AudienceConfigError(
             f"{SWITCH}=on refused: {len(PENDING_AUDIENCE_CONSUMERS)} modules still write or parse "
             "audience keys as written (audience.PENDING_AUDIENCE_CONSUMERS)")
+    from operating.crypto import identity
+    if not (os.environ.get(identity.DSN_ENV) or "").strip():
+        raise AudienceConfigError(f"{SWITCH}=on refused: the identity vault (the names and the "
+                                  f"blind-index root) is not configured ({identity.DSN_ENV})")
     return True
 
 
@@ -268,6 +272,52 @@ def token_policy(policy: Any) -> Any:
         while len(_STORED) > POLICIES_KEPT:
             _STORED.popitem(last=False)
     return out
+
+
+_WRITTEN_POLICIES: "OrderedDict[int, tuple[Any, int, Any]]" = OrderedDict()
+
+
+def written_policy(policy: Any) -> Any:
+    """``policy`` (a ``ReadPolicy`` in stored form: ``token_policy``'s, or a builder's made
+    with ``stored_grants``) in written form, for a reader of rows that carry WRITTEN keys:
+    the delta overlay's SQLite layers (docs/identity-vault.md 10.2 d; the layer writer is the
+    projection's, which keeps written keys). Each named token's entry keyed by its name again,
+    family and prefix patterns kept as they are (they decide a written key as today), the
+    ``<family>:aud1_*`` floor dropped (it decides only tokens this process cannot name, and a
+    written key is never one), and an entry or unit of a token this process cannot name left
+    out (fail closed: no written key takes its grant). So a layer row is decided on its
+    written key exactly as the stored policy decides its token, with no per-row work and no
+    vault write. ``policy`` itself while tokens are off. Kept per policy object and names
+    load."""
+    if not audience_names.ACTIVE:
+        return policy
+    version = audience_names.VERSION
+    key = id(policy)
+    with _POLICIES_LOCK:
+        hit = _WRITTEN_POLICIES.get(key)
+        if hit is not None and hit[0] is policy and hit[1] == version:
+            return hit[2]
+    names = audience_names.NAMES
+    floor = f":{audience_names.TOKEN_MARK}*"
+    out: dict[str, Any] = {}
+    for pattern, principals in policy.audiences.items():
+        if audience_names.is_token(pattern):
+            name = names.get(pattern)
+            if name is not None:
+                out[name] = principals
+        elif not pattern.endswith(floor):
+            out.setdefault(pattern, principals)
+
+    def unit(k: str) -> Optional[str]:
+        return names.get(k) if audience_names.is_token(k) else k
+    units = {family: tuple(sorted({w for w in map(unit, keys) if w is not None}))
+             for family, keys in policy.units.items()}
+    made_ = dataclasses.replace(policy, audiences=out, units=units)
+    with _POLICIES_LOCK:
+        _WRITTEN_POLICIES[key] = (policy, version, made_)   # holds it: no id is reused
+        while len(_WRITTEN_POLICIES) > POLICIES_KEPT:
+            _WRITTEN_POLICIES.popitem(last=False)
+    return made_
 
 
 _INDEX: list = [None, None]   # [names version, (sorted (written, token), written -> token)]
@@ -518,6 +568,46 @@ def written_many(values: Iterable[Any]) -> list[Any]:
         else:
             out.append(value)
     return out
+
+
+STORED_BATCH = 20_000
+
+
+def stored_rows(rows: Iterable[Sequence[Any]], at: int) -> Iterable[Sequence[Any]]:
+    """``rows`` with the audience key at position ``at`` as stored (train 10.2 a: the
+    Postgres load and the delta's copy of ``ontology.objects``), in batches: each batch's
+    distinct keys registered first (``stored_many``), so no row carries a token its name is
+    not in the vault for. Off: ``rows`` itself, untouched. An empty or NULL key stays (no
+    audience: no reader holds it either way)."""
+    if not state():
+        return rows
+
+    def gen() -> Iterable[Sequence[Any]]:
+        batch: list[Sequence[Any]] = []
+
+        def flush() -> list[Sequence[Any]]:
+            keys = sorted({r[at] for r in batch if isinstance(r[at], str) and r[at]})
+            names = dict(zip(keys, stored_many(keys)))
+            return [(*r[:at], names.get(r[at], r[at]), *r[at + 1:]) for r in batch]
+        for row in rows:
+            batch.append(tuple(row))
+            if len(batch) >= STORED_BATCH:
+                yield from flush()
+                batch = []
+        if batch:
+            yield from flush()
+    return gen()
+
+
+def stored_list(value: str) -> str:
+    """A JSON list of audience keys (``store_meta`` ``audience_keys``, train 10.2 b) as
+    stored, sorted as the build sorts it. Off: ``value`` unchanged."""
+    if not state():
+        return value
+    import json
+    keys = [k for k in json.loads(value) if isinstance(k, str) and k]
+    rest = [k for k in json.loads(value) if not (isinstance(k, str) and k)]
+    return json.dumps(rest + sorted(stored_many(keys)))
 
 
 def tokens_of(mapping: Mapping[str, str]) -> dict[str, str]:

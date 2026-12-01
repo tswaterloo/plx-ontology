@@ -4,7 +4,7 @@ forecast, Postgres health, dependency drift, finished chains, the exclusion alar
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -230,6 +230,75 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(got["disk_forecast:/"]["state"], "ok")
         self.assertEqual(got["disk_forecast:postgres"]["state"], "unknown")
 
+    def test_days_are_counted_to_the_floor_where_writers_stop(self):
+        # 12-01: /data at 59 GB free under its 60 GB floor read "fills in 11.9 days" while
+        # the records view and link marks were already held: the forecast counts to the floor
+        day = 86400
+        start = NOW.timestamp() - 3 * day
+        gb = 1024 ** 3
+        series = {"/data": [[start + h * 3600, 700 * gb + h / 24 * 5 * gb,
+                             95 * gb - h / 24 * 5 * gb] for h in range(0, 72, 6)],
+                  "/": [[start + h * 3600, 50 * gb + h / 24 * 3 * gb,
+                         47 * gb - h / 24 * 3 * gb] for h in range(0, 72, 6)],
+                  "postgres": [[start + h * 3600, 500 * gb + h / 24 * 5 * gb, 59 * gb]
+                               for h in range(0, 72, 6)]}
+        floors = {"/data": 60 * gb, "/": 10 * gb, "postgres": 60 * gb}
+        got = {c["name"]: c for c in ops_alarms.forecast_checks(series, NOW, T, floors)}
+        data = got["disk_forecast:/data"]       # 95 - 5 * 66 / 24 = 81.25 GB free, 5 GB/day
+        self.assertEqual(data["state"], "breach")
+        self.assertAlmostEqual(data["value"], round((81.25 - 60) / 5, 1))
+        self.assertEqual(data["level"], "high")
+        self.assertIn("reaches its 60 GB floor in about 4.2 days", data["detail"])
+        self.assertIn("full in about 16.2 days", data["detail"])
+        root = got["disk_forecast:/"]           # (38.75 - 10) / 3 = 9.6 days: under 14
+        self.assertEqual((root["state"], root["value"]), ("breach", 9.6))
+        pg = got["disk_forecast:postgres"]      # 59 GB free under the 60 GB floor: now
+        self.assertEqual((pg["state"], pg["value"], pg["level"]), ("breach", 0.0, "critical"))
+        self.assertIn("already under its 60 GB floor", pg["detail"])
+
+    def test_the_postgres_forecast_names_the_tables_that_grow(self):
+        day, gb = 86400, 1024 ** 3
+        held: dict = {}
+        sizes = {"biz.lineage": 34 * gb, "ontology.value_cells": 65 * gb, "biz.small": gb}
+        for d in range(4):                 # four days, sampled every 6 h: 16 samples
+            for h in range(0, 24, 6):
+                at = NOW - timedelta(days=3 - d, hours=-h)
+                now_sizes = {"biz.lineage": sizes["biz.lineage"] + (d * 24 + h) / 24 * 2 * gb,
+                             "ontology.value_cells": sizes["ontology.value_cells"]
+                             + (d * 24 + h) / 24 * 0.5 * gb,
+                             "biz.small": gb - (d * 24 + h) * 1000}
+                held["table_sizes"], err = ops_alarms.table_sample(held, at, lambda: now_sizes)
+                self.assertIsNone(err)
+        self.assertEqual(len(held["table_sizes"]), 16)
+        last = held["table_sizes"][-1][0]
+        got = ops_alarms.top_growers(held["table_sizes"], datetime.fromtimestamp(last,
+                                                                                 timezone.utc))
+        self.assertEqual([g[0] for g in got], ["biz.lineage", "ontology.value_cells"])
+        self.assertAlmostEqual(got[0][1] / gb, 2.0, places=3)
+        series = {"postgres": [[last - 3 * day + h * 3600, 500 * gb + h / 24 * 3 * gb, 100 * gb]
+                               for h in range(0, 72, 6)]}
+        pg = {c["name"]: c for c in ops_alarms.forecast_checks(
+            series, datetime.fromtimestamp(last, timezone.utc), T, {"postgres": 60 * gb},
+            got)}["disk_forecast:postgres"]
+        self.assertIn("growing most: biz.lineage +2.0 GB/day, ontology.value_cells +0.5 GB/day",
+                      pg["detail"])
+        # under a day of samples: no growers named; a failed read is said, adds nothing
+        self.assertEqual(ops_alarms.top_growers(held["table_sizes"][:3], NOW), [])
+
+        def broken():
+            raise OSError("no database")
+        later = datetime.fromtimestamp(last + 7 * 3600, timezone.utc)
+        kept, err = ops_alarms.table_sample(held, later, broken)
+        self.assertEqual((len(kept), err), (16, "table sizes unreadable (OSError)"))
+
+    def test_the_floors_are_the_one_disk_floor_table(self):
+        from operating import disk_floor, ops_alarms_slow
+        env = {"PLX_DISK_FLOOR_GB_ROOT": "7"}
+        floors = ops_alarms_slow.growth_floors(env)
+        self.assertEqual(floors["/"], 7 * 1024 ** 3)
+        self.assertEqual(floors["/data"], disk_floor.disk_floor_bytes("/data", env))
+        self.assertEqual(floors["postgres"], disk_floor.disk_floor_bytes("/data/pg", env))
+
     def test_samples_are_added_hourly_and_kept_two_weeks(self):
         class P:
             def disk_usage(self, path):
@@ -243,6 +312,29 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(len(grown["/data"]), 1)          # old one dropped, none added
         self.assertEqual(grown["/"], [[NOW.timestamp(), 10.0, 90.0]])
         self.assertEqual(grown["postgres"], [[NOW.timestamp(), 5.0, 90.0]])
+
+
+class MountTest(unittest.TestCase):
+    FSTAB = """LABEL=cloudimg-rootfs / ext4 discard 0 1
+UUID=1 /data ext4 defaults,nofail 0 2
+/data2/swapfile none swap sw,nofail 0 0
+UUID=2 /data2 ext4 defaults,nofail 0 2
+/data2/plx-offload/mail-capture-blobs /data/plx-state/mail-capture/blobs.nvme none bind,nofail 0 0
+/dev/sdz /mnt/spare ext4 noauto 0 0
+# /data2/old /data/old none bind 0 0
+"""
+
+    def test_an_fstab_mount_that_did_not_mount_is_critical(self):
+        mounted = {"/", "/data", "/data2", "/data/plx-state/mail-capture/blobs.nvme"}
+        ok = ops_alarms.mount_check(self.FSTAB, lambda p: p in mounted)
+        self.assertEqual((ok["state"], ok["value"]), ("ok", 0))
+        mounted.discard("/data/plx-state/mail-capture/blobs.nvme")   # /data2 bind failed
+        got = ops_alarms.mount_check(self.FSTAB, lambda p: p in mounted)
+        self.assertEqual((got["state"], got["level"], got["value"]), ("breach", "critical", 1))
+        self.assertEqual(got["detail"], "not mounted: /data/plx-state/mail-capture/blobs.nvme")
+        self.assertTrue(ops_alarms.line(got).startswith("Disk mounts: "))
+        unknown = ops_alarms.mount_check(None)
+        self.assertEqual(unknown["state"], "unknown")
 
 
 class PgHealthTest(unittest.TestCase):

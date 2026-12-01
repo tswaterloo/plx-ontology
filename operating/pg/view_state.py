@@ -261,13 +261,19 @@ def seen(conn: Any, schema: str, newest: Mapping[str, dt.datetime | None]) -> No
                      (at, view))
 
 
-def read(conn: Any, schema: str) -> list[dict[str, Any]]:
+def read(conn: Any, schema: str, live: Mapping[str, dt.datetime | None] | None = None
+         ) -> list[dict[str, Any]]:
     """Every row with ``behind_minutes``: the newest change of its inputs it does not hold,
     against the time it was last known current (0 when it holds all of them; None when never
-    known current)."""
+    known current). ``live``: per view the newest change of its inputs read from the change
+    feed now (:func:`live_newest`); the refresh writes ``newest_source_at`` only when it
+    runs, so a refresh that is skipped or never starts would otherwise look current."""
     out = []
     for name, row in sorted(_rows(conn, schema).items()):
         ok_at, newest = row["last_ok_at"], row["newest_source_at"]
+        now_newest = (live or {}).get(name)
+        if now_newest is not None and (newest is None or now_newest > newest):
+            newest = row["newest_source_at"] = now_newest
         if ok_at is None:
             behind = None
         elif newest is None or newest <= ok_at:
@@ -288,10 +294,19 @@ def as_of(conn: Any, schema: str, views: Iterable[str]) -> dt.datetime | None:
     return min(times)
 
 
+def live_newest(conn: Any) -> dict[str, dt.datetime | None]:
+    """Per business view, the newest change of a type it reads, from the change feed now
+    (``business_views.VIEWS``' reads; :func:`newest_source`)."""
+    from operating.pg.business_views import VIEWS
+    return newest_source(conn, {n: v.reads for n, v in VIEWS.items()})
+
+
 def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:
     """``view_behind:<view>`` per view: breach when failing, held, or behind its inputs
-    longer than ``BEHIND_MINUTES``; unknown when never known current or without migration
-    0060 (said)."""
+    longer than ``BEHIND_MINUTES``, its inputs' newest change read from the change feed now
+    (:func:`live_newest`: a refresh that stops running, skipped under load or failing to
+    start, shows as views falling behind, 12-01); unknown when never known current or
+    without migration 0060 (said)."""
     import psycopg
     from operating.ops_health import _check
     with psycopg.connect(dsn or "postgresql:///plx", connect_timeout=5) as conn:
@@ -299,7 +314,7 @@ def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:
             return [_check("view_behind", None, 0, None, "views",
                            "biz.view_state missing (migration 0060 not applied)")]
         out = []
-        for row in read(conn, schema):
+        for row in read(conn, schema, live_newest(conn)):
             behind = row["behind_minutes"]
             if row["quarantined_until"] is not None:
                 breach, detail = True, f"held ({row['fail_class']}): {row['reason']}"

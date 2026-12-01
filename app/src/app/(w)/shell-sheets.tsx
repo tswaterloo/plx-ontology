@@ -44,6 +44,7 @@ import { Cell } from "@/components/biz-page";
 import { CleanMessageBody } from "@/components/source-view";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { useExternalDrawerClaim } from "@/components/ui/sheet";
+import { VoiceMicButton } from "@/components/voice-mic-button";
 import type { BizPage, ObjectPage, SourceView } from "@/lib/types";
 import { useGlass } from "./glass";
 import { readableFields, refFromView, refText } from "../_core/records";
@@ -211,6 +212,7 @@ export function SearchSheet({
   const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 28, blur: 12 });
   const router = useRouter();
   const [q, setQ] = useState("");
+  const [voiceInterim, setVoiceInterim] = useState("");
   const { hits, searching } = useRecordSearch(q);
   const parsedSlash = useMemo(() => parseSlashInput(q), [q]);
   const rankedHits = useMemo(() => (parsedSlash.hasSlash ? [] : rankRecordHits(hits, q)), [hits, parsedSlash.hasSlash, q]);
@@ -313,7 +315,7 @@ export function SearchSheet({
   const row = "flex h-11 cursor-pointer items-center gap-3 rounded-[10px] px-3 text-[15px] data-[selected=true]:bg-[var(--w-select)]";
   const head = "[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-3 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[13px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-[var(--w-ink-3)]";
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => { onOpen(o); if (!o) { setQ(""); userPicked.current = false; } }}>
+    <Dialog.Root open={open} onOpenChange={(o) => { onOpen(o); if (!o) { setQ(""); setVoiceInterim(""); userPicked.current = false; } }}>
       <Dialog.Portal>
         <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[rgb(15_23_42/0.34)] backdrop-blur-[3px]" />
         <Dialog.Content ref={glass} data-dir="w" className="wn glass fixed top-[14vh] left-1/2 z-50 w-[680px] max-w-[calc(100%-32px)] -translate-x-1/2 overflow-clip rounded-[var(--r-sheet)] border border-[var(--w-line-2)] !bg-[var(--w-canvas)]/95 shadow-[var(--w-shadow-2)]">
@@ -340,10 +342,26 @@ export function SearchSheet({
                   userPicked.current = false;
                   setQ(next);
                 }}
-                placeholder="Search orders, suppliers, files, type / for commands, or ask..."
+                placeholder={voiceInterim ? `Listening: “${voiceInterim}”` : "Search orders, suppliers, files, type / for commands, or ask..."}
                 className="h-16 flex-1 bg-transparent text-[18px] outline-none placeholder:text-[var(--w-ink-3)]"
               />
               {searching && <span className="t-meta">Searching...</span>}
+              <VoiceMicButton
+                onTranscript={(text) => {
+                  const clean = text.trim();
+                  if (!clean) return;
+                  userPicked.current = false;
+                  setQ((prev) => {
+                    const trimmed = prev.trimEnd();
+                    return trimmed ? `${trimmed} ${clean}` : clean;
+                  });
+                  setVoiceInterim("");
+                }}
+                onInterim={setVoiceInterim}
+                size="md"
+                label="Speak a command or search"
+                data-testid="cmdk-voice-mic"
+              />
             </div>
             <Cmdk.List
               className="max-h-[440px] overflow-y-auto p-2"

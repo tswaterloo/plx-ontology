@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { SegmentedControl, Switch } from "glisse";
+import { SegmentedControl, Switch } from "@/app/(w)/glass";
 import { useAuth } from "@/components/auth";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice } from "@/components/ui/notice";

@@ -364,11 +364,9 @@ export function blueprintFromWorkflow(wf: {
   ) as SwitchEventKind;
 
   const autonomyMode: AssistWorkflowAutonomyMode =
-    wf.autonomy_mode === "off" || wf.autonomy_mode === "auto" || wf.autonomy_mode === "confirm"
-      ? wf.autonomy_mode
-      : wf.status === "paused"
-        ? "off"
-        : "confirm";
+    wf.autonomy_mode === "off" || wf.status === "paused" || wf.status === "stopped"
+      ? "off"
+      : "confirm";
 
   return {
     name: wf.name || "Custom switch",
@@ -520,10 +518,7 @@ export function summarizeBlueprint(bp: SwitchBlueprint): string {
 }
 
 function effectiveAutonomy(wf: AssistWorkflow): AssistWorkflowAutonomyMode {
-  if (wf.status === "paused" || wf.status === "stopped") return "off";
-  if (wf.autonomy_mode === "off" || wf.autonomy_mode === "auto" || wf.autonomy_mode === "confirm") {
-    return wf.autonomy_mode;
-  }
+  if (wf.status === "paused" || wf.status === "stopped" || wf.autonomy_mode === "off") return "off";
   return "confirm";
 }
 
@@ -568,7 +563,6 @@ function BlueprintEditor({
                 [
                   ["off", "Off"],
                   ["confirm", "Confirm each one"],
-                  ["auto", "Auto (within limits)"],
                 ] as const
               ).map(([mode, label]) => (
                 <button
@@ -1196,10 +1190,8 @@ function CustomSwitchRow({
           <p className="text-[12.5px] leading-relaxed text-muted">{wf.instruction}</p>
           <p className="text-[11.5px] text-muted">
             {mode === "off"
-              ? "Off. Paused until you switch it to Confirm or Auto."
-              : mode === "auto"
-                ? "Auto within limits. Money and unclear items still wait for confirmation."
-                : "Confirm each one. Prepared work waits in Assist."}
+              ? "Off. Paused until you switch it to Confirm."
+              : "Confirm each one. Prepared work waits in Assist."}
             {lastRun
               ? ` · Last run ${formatDateTime(lastRun.triggered_at)}`
               : wf.next_run_at && mode !== "off"
@@ -1208,7 +1200,7 @@ function CustomSwitchRow({
           </p>
         </div>
 
-        {/* Live Off / Confirm / Auto segmented control */}
+        {/* Live Off / Confirm segmented control */}
         <div
           className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface p-0.5 text-[12px]"
           role="radiogroup"
@@ -1219,7 +1211,6 @@ function CustomSwitchRow({
             [
               ["off", "Off"],
               ["confirm", "Confirm"],
-              ["auto", "Auto"],
             ] as const
           ).map(([val, label]) => (
             <button

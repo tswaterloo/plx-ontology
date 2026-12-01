@@ -107,6 +107,48 @@ class DeltaCase(unittest.TestCase):
 
 class DeltaEquivalenceTests(DeltaCase):
 
+    def test_a_line_read_before_its_order_is_linked_when_the_order_arrives(self):
+        # 11-25: Sage invoice lines were captured and served 14 minutes before their
+        # invoice; the line names the invoice by the invoice's key with no identifier
+        # kind (as here), so the arriving invoice could not find its lines and they were
+        # served with no invoice (174,261.09 of November revenue missing)
+        self.capture(T1)
+        base = self.full("gen1.sqlite")
+        self.fake.tables["public.app_purchase_order_line"].append(
+            {"id": "l8", "purchase_order_id": "po-new", "quantity": "4", "uom": "EA",
+             "unit_cost": "2"})
+        self.capture(T2)
+        first = self.cycle(base)
+        self.assertEqual(first["closure"]["awaiting_records"], 1, first["closure"])
+        self.assertEqual([o.split(":", 2)[2] for o in self.owned(first["store"])],
+                         ['{"id":"l8"}'])
+        # the order arrives: the line waiting on it is projected again in the same cycle,
+        # and both equal a full build of the same captures (the link at both ends)
+        self.fake.tables["public.app_purchase_order"].append(
+            {"id": "po-new", "po_number": "PO-3003", "supplier_id": "s1",
+             "total_cost": "8.00", "currency": "CAD", "status": "OPEN",
+             "order_date": "2026-09-28", "created_at": "2026-09-28T10:00:00Z",
+             "custom_fields": {"source": "portal"}})
+        self.capture(T2 + timedelta(hours=1))
+        second = self.cycle(base)
+        self.assertEqual(second["closure"]["awaited_met"], 1, second["closure"])
+        owned = self.owned(second["store"])
+        self.assertIn('{"id":"l8"}', [o.split(":", 2)[2] for o in owned])
+        full = self.full("gen2.sqlite")
+        with sqlite3.connect(second["store"]) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM links WHERE link_type = 'PurchaseOrderLine.of_order' "
+                "AND from_object LIKE '%\"l8\"%' AND to_object LIKE '%po-new%'").fetchone()[0],
+                1)
+        result = delta.compare(Path(second["store"]), full, owned)
+        self.assertEqual(result["differ"], 0, result)
+        # the wait is met: nothing waits any more, a cycle finds nothing to re-project
+        third = self.cycle(base)
+        self.assertEqual(third["awaited"], {"records": 0, "targets": 0, "checked": 0,
+                                            "arrived": 0, "oldest": None,
+                                            "expired": {"records": 0, "waits": 0,
+                                                        "by_type": {}}})
+
     def test_changed_records_equal_a_full_build_and_nothing_else_is_owned(self):
         self.capture(T1)
         base = self.full("gen1.sqlite")

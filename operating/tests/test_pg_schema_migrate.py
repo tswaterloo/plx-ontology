@@ -340,6 +340,40 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(got["graph_mail"],
                              sorted(("kept@x.test", f"m{i}") for i in range(n)))
             self.assertEqual((counts["resolved"], counts["records"]), (2 * n, n))
+    def test_a_queued_object_with_nothing_left_leaves_the_queue_counted(self):
+        """12-01 live: 482 entries (removed people, deleted list items) had no version and
+        no object row and were asked again every cycle since 11-11; nothing could ever
+        replace them. Older than a day they leave the queue, counted ``gone``; one with
+        a version, one with an object row or one queued today stays."""
+        from types import SimpleNamespace
+        from ontology import delta
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute("DELETE FROM ontology.reproject")
+            pg.execute("DELETE FROM ontology.object_versions")
+            pg.execute("INSERT INTO ontology.object_versions (ver, object_id, l1_handle, "
+                       "digest, lineage, markings, recorded_at) VALUES (nextval("
+                       "'ontology.object_versions_ver'), 'Person:p', "
+                       "'graph-mail://people/person/p1', 'd', '[]', '[]', "
+                       "'2026-11-15T00:00:00Z')")
+            for oid, age in (("Gone:1", "3 days"), ("Gone:2", "2 days"), ("Person:p", "3 days"),
+                             ("Fresh:1", "1 hour")):
+                pg.execute("INSERT INTO ontology.reproject (object_id, migration, since) "
+                           "VALUES (%s, 't', now() - %s::interval)", (oid, age))
+        state = delta.State(self.fixture.root / "gone" / "state.sqlite")
+        self.addCleanup(state.close)
+        report: dict = {}
+        delta.reproject_requests(state, SimpleNamespace(postgres=True),
+                                 {"PLX_PG_DSN": self.dsn}, report)
+        self.assertEqual((report["reproject"]["gone"], report["reproject"]["queued"]), (2, 4))
+        with psycopg.connect(self.dsn) as pg:
+            left = sorted(r[0] for r in pg.execute("SELECT object_id FROM ontology.reproject"))
+        self.assertEqual(left, ["Fresh:1", "Person:p"])
+        report = {}
+        delta.reproject_requests(state, SimpleNamespace(postgres=True),
+                                 {"PLX_PG_DSN": self.dsn}, report)
+        self.assertEqual((report["reproject"]["gone"], report["reproject"]["no_record"]), (0, 2))
+
     def test_a_queued_record_keeps_its_place_however_often_it_is_asked_again(self):
         """The queue is asked again every cycle until a layer replaces its objects: its
         records keep the time they were first opened, so the cycle cap (the records open

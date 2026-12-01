@@ -39,6 +39,9 @@ class SocketClient:
                 problems.append(f"{path}: {type(exc).__name__}")
                 continue
             if got.get("ok"):
+                if got.get("behind"):   # the process could not catch up: said, counted
+                    from operating import sealed_search
+                    sealed_search.note_behind(request.get("op"), got["behind"])
                 return got
             if got.get("error") == "IndexInputError":
                 raise IndexInputError(got.get("message") or "refused by the index")
@@ -67,7 +70,11 @@ class SocketClient:
         return self._call({"op": "candidates", "table": table, "column": column,
                            "pattern": pattern, "escape": escape})
 
-    def value_words(self, query: str) -> dict[str, Any]:
+    def value_words(self, query: str, version: Any = None) -> dict[str, Any]:
         """The sealed value cells whose words match ``query`` (``cell_words``: keys, kinds,
-        as_of; decoded by ``cell_words.decode``)."""
-        return self._call({"op": "value_words", "query": query})
+        as_of; decoded by ``cell_words.decode``). ``version``: the data version the reader
+        reads (the process catches up first when it holds another)."""
+        request = {"op": "value_words", "query": query}
+        if version is not None:
+            request["version"] = str(version)
+        return self._call(request)

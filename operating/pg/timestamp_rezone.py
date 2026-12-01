@@ -53,6 +53,7 @@ import json
 from pathlib import Path
 import random
 import re
+import os
 import sqlite3
 import sys
 import time
@@ -436,6 +437,10 @@ def apply(stage_path: str | Path, dsn: str, *, undo_log: str | None = None,
                 dele = [r for r in rows if r[5] is None]
                 with pg.cursor() as cur:
                     begin(cur)
+                    if os.environ.get("PLX_CELLS_CRYPTO"):   # rewritten plaintext: none declared
+                        from operating.crypto import cells
+                        cells.refuse_declared(cur, sorted({r[3] for r in rows}),
+                                              "operating.pg.timestamp_rezone")
                     # only a cell still holding its old text: a delta under the served
                     # schema rewrote nothing of it since the stage (else: skipped)
                     cur.execute("UPDATE ontology.value_cells c SET value = x.new FROM unnest("

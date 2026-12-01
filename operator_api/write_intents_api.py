@@ -16,6 +16,7 @@ from operating import write_intents as wi
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world
 
 
 class WriteIntentsMixin:
@@ -130,6 +131,7 @@ class WriteIntentsMixin:
         except wi.WriteRefused as refused:
             raise self._refused(refused)
 
+    @outside_world
     def write_approve(self, reader: Reader, intent_id: str, body: m.WriteApprove
                       ) -> m.WriteIntentView:
         self._intent_for(reader, intent_id)
@@ -141,6 +143,7 @@ class WriteIntentsMixin:
             raise self._refused(refused)
         return m.WriteIntentView(**found)
 
+    @outside_world
     def write_execute(self, reader: Reader, intent_id: str, body: m.WriteExecute
                       ) -> m.WriteIntentView:
         self._intent_for(reader, intent_id)

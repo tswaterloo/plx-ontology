@@ -109,6 +109,12 @@ PENDING_CONSUMERS: tuple[str, ...] = (
     "operator_api.team_view", "operator_api.autopilot_area", "operator_api.insights",
     "operator_api.home_needs", "operator_api.backend",
     "operator_api.sql_views (Ask plx.sql: name predicates over tokens, adviser decision D7)",
+    # derived from the addresses (split_part, 100% of rows on the 11-25 copy): tokenised with
+    # them as ``dom1_`` (audience.Tokeniser.domain), their readers converted with the
+    # addresses' (moved here from audience.PENDING_AUDIENCE_CONSUMERS)
+    "biz.emails.sender_domain / domains, biz.teams_messages.domains (business_comms, "
+    "comms_search party match, message_parties, assist_readings, assist_routes, reply_eval: "
+    "docs/identity-vault.md 10.2 c)",
     "ontology.value_cells personal fields (backfill plan, docs/identity-vault.md 6)",
     # what leaves the Workbench must carry written values, never tokens
     "operator_api.doc_fill_api (filled documents)", "operating.prepared_writes",

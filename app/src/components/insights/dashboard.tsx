@@ -49,6 +49,7 @@ import type { CreateInsightLayout } from "@/components/insights/create-insight-m
 import type { ResearchMode } from "@/components/insights/deep-research";
 import { SqlLineageInspector } from "@/components/insights/sql-lineage";
 import { TileFollowUpBar } from "@/components/insights/tile-follow-up";
+import { GenieOneBar, type GenieMode } from "@/components/insights/genie-one-bar";
 import {
   consumeInsightsPort,
   insightTilePortPayload,
@@ -1786,14 +1787,20 @@ export const InsightTile = memo(function InsightTile({
                   {item.id === "receivables_to_chase" ? item.title.replace(/oldest first to act on/i, "largest overdue first") : item.title}
                 </h3>
                 {item.measure ? (
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => preserveScroll(() => {
+                      setOpen(true);
+                      setSqlDirect(true);
+                    })}
                     title={`${item.measure.name}: ${item.measure.definition} (${definitionMeta(item.measure)})`}
-                    className="hidden shrink-0 items-center gap-1.5 text-[11.5px] font-normal text-faint sm:inline-flex"
+                    className="hidden shrink-0 items-center gap-1 rounded-md border border-ok/30 bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok transition-colors hover:bg-ok/15 sm:inline-flex cursor-pointer"
                     data-testid={`verified-pill-${item.id}`}
                   >
-                    {/* the owner already heads the tile as its kicker: said once on screen, still read out here */}
-                    <span className={item.measure.owner === domainCaption ? "sr-only" : undefined}>{item.measure.owner}</span>
-                  </span>
+                    <Check className="size-2.5 shrink-0" strokeWidth={2.4} aria-hidden />
+                    <span>{item.measure.version ? `Verified · ${item.measure.version}` : "Verified"}</span>
+                    <span className="sr-only">{item.measure.owner}</span>
+                  </button>
                 ) : null}
               </div>
             </div>
@@ -2247,8 +2254,7 @@ export const InsightTile = memo(function InsightTile({
                       </div>
                     )}
 
-                    {(item.saved || onRemoveFromCanvas) && (
-                      <div className="border-t border-border/70 pt-1">
+                    <div className="border-t border-border/70 pt-1">
                         <button
                           type="button"
                           role="menuitem"
@@ -2294,7 +2300,6 @@ export const InsightTile = memo(function InsightTile({
                           </button>
                         ) : null}
                       </div>
-                    )}
                       </div>
                     );
                     return typeof document !== "undefined" ? createPortal(popover, document.body) : popover;
@@ -2533,6 +2538,37 @@ export const InsightTile = memo(function InsightTile({
                   onClick={() => preserveScroll(() => setAll((a) => !a))}
                 >
                   {all ? (isTimeSeries ? `Show last ${TOP}` : `Show top ${TOP}`) : `Show all ${totalPoints}`}
+                </button>
+              )}
+              {!data.not_measurable && (
+                <button
+                  type="button"
+                  data-testid={`tile-quick-research-${item.id}`}
+                  onClick={() => preserveScroll(() => {
+                    setResearchInitialMode("why");
+                    setOpen(true);
+                    setSqlDirect(false);
+                  })}
+                  title="Deep Research: Why?, Forecast, Anomalies & Verify"
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <Sparkles className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                  <span>Research</span>
+                </button>
+              )}
+              {data.sql && !data.not_measurable && (
+                <button
+                  type="button"
+                  data-testid={`tile-quick-sql-${item.id}`}
+                  onClick={() => preserveScroll(() => {
+                    setOpen(true);
+                    setSqlDirect(true);
+                  })}
+                  title="Inspect SQL and how this is calculated"
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <Code2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                  <span>SQL</span>
                 </button>
               )}
               <Link
@@ -2970,7 +3006,7 @@ function Customise({
   );
 }
 
-export type InsightsTab = "dashboard" | "ontology" | "monitors";
+export type InsightsTab = "dashboard" | "agent" | "benchmarks" | "ontology" | "monitors";
 
 interface ActivePointerDrag {
   id: string;
@@ -3035,10 +3071,20 @@ export function InsightsDashboard({
     setCreateTriggerOpen(true);
   }, []);
   const [askOpen, setAskOpen] = useState(false);
+  const [genieMode, setGenieMode] = useState<GenieMode>("ask");
   const [queuedAskPrompt, setQueuedAskPrompt] = useState<{ id: number; text: string } | null>(null);
   const runSampleQuestion = useCallback((question: string) => {
     setAskOpen(true);
     setQueuedAskPrompt({ id: Date.now(), text: question });
+  }, []);
+  const handleGeniePrompt = useCallback((prompt: string, mode: GenieMode) => {
+    setGenieMode(mode);
+    setQueuedAskPrompt({ id: Date.now(), text: prompt });
+    if (mode === "agent") {
+      setActiveTab("agent");
+    } else {
+      setAskOpen(true);
+    }
   }, []);
   const dimensionsByMeasure = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -3635,6 +3681,47 @@ export function InsightsDashboard({
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === "agent"}
+            onClick={() => {
+              setGenieMode("agent");
+              setActiveTab("agent");
+            }}
+            {...(activeTab !== "agent"
+              ? hoverPrefetchProps("insights-tab:agent", () => {
+                  void loadInsightsAsk();
+                })
+              : {})}
+            data-testid="tab-genie-agent"
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
+              activeTab === "agent" ? "liquid-glass-active" : "text-muted hover:text-fg",
+            )}
+          >
+            <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
+            Genie Agent
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "benchmarks"}
+            onClick={() => setActiveTab("benchmarks")}
+            {...(activeTab !== "benchmarks"
+              ? hoverPrefetchProps("insights-tab:benchmarks", () => {
+                  void loadBenchmarksPanel();
+                })
+              : {})}
+            data-testid="tab-benchmarks"
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
+              activeTab === "benchmarks" ? "liquid-glass-active" : "text-muted hover:text-fg",
+            )}
+          >
+            <Check className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
+            Benchmarks
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === "ontology"}
             onClick={() => setActiveTab("ontology")}
             {...(activeTab !== "ontology"
@@ -3754,10 +3841,20 @@ export function InsightsDashboard({
         </div>
       </div>
 
-      {askOpen && (
+      <GenieOneBar
+        mode={genieMode}
+        onModeChange={setGenieMode}
+        onSubmitPrompt={handleGeniePrompt}
+        onOpenGuide={() => setGenieSpaceOpen(true)}
+        measures={list.measures ?? []}
+        verifiedCount={catalogMeasuresCount}
+      />
+
+      {askOpen && activeTab !== "agent" && (
         <div className="rounded-xl border border-border/80 bg-surface/60 p-4" data-testid="insights-ask-panel">
           <SafeBoundary label="Ask about your numbers">
             <InsightsAsk
+              mode={genieMode}
               onPinned={onChanged}
               queuedPrompt={queuedAskPrompt}
               onConsumedPrompt={() => setQueuedAskPrompt(null)}
@@ -3766,7 +3863,27 @@ export function InsightsDashboard({
         </div>
       )}
 
-      {activeTab === "ontology" ? (
+      {activeTab === "agent" ? (
+        <div className="rounded-xl border border-border/80 bg-surface/60 p-4 space-y-4" data-testid="genie-agent-workspace">
+          <SafeBoundary label="Genie Deep Research Agent">
+            <InsightsAsk
+              mode="agent"
+              onPinned={onChanged}
+              queuedPrompt={queuedAskPrompt}
+              onConsumedPrompt={() => setQueuedAskPrompt(null)}
+            />
+          </SafeBoundary>
+        </div>
+      ) : activeTab === "benchmarks" ? (
+        <div data-testid="benchmarks-workspace">
+          <BenchmarksPanel
+            list={list}
+            monitorLine={monitorLine}
+            onJumpToTile={jumpToTile}
+            initialSubTab="checks"
+          />
+        </div>
+      ) : activeTab === "ontology" ? (
         <OntologyAndMeasuresPanel
           measures={list.measures ?? []}
           items={visibleItems}

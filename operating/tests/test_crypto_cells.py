@@ -84,9 +84,10 @@ class SwitchTest(unittest.TestCase):
         for bad in ("yes", "true", "seal", "2"):
             with self.subTest(bad=bad), self.assertRaises(cells.CellsConfigError):
                 cells.writer(poison, {cells.SWITCH: bad})
-        # the writers' census is not empty: on is refused, never half on
-        self.assertFalse(cells.PENDING_READERS)
-        self.assertTrue(cells.PENDING_WRITERS)
+        # both censuses are empty (readers since wordtok, writers since the data-protection
+        # train): what still refuses is the sealed search process
+        self.assertEqual(cells.PENDING_READERS, ())
+        self.assertEqual(cells.PENDING_WRITERS, ())
         for on in ("read", "on"):
             # without the sealed search process the sealed cells' words have no reader
             with self.subTest(on=on), self.assertRaises(cells.CellsConfigError):
@@ -96,10 +97,10 @@ class SwitchTest(unittest.TestCase):
                 cells.ready({cells.SWITCH: on, cells.WORD_SERVICE: "1"})
         self.assertEqual(cells.ready({cells.SWITCH: "read", **WORDS}), "read")
         self.assertIsNone(cells.writer(poison, {cells.SWITCH: "read", **WORDS}))
-        with self.assertRaises(cells.CellsConfigError):   # writers still pending
+        with mock.patch.object(cells, "PENDING_WRITERS", ("a writer",)), \
+                self.assertRaises(cells.CellsConfigError):   # a writer pending
             cells.ready({cells.SWITCH: "on", **WORDS})
-        with mock.patch.object(cells, "PENDING_WRITERS", ()), \
-                self.assertRaises(cells.CellsConfigError):   # no keyring named
+        with self.assertRaises(cells.CellsConfigError):   # no keyring named
             cells.writer(poison, {cells.SWITCH: "on", **WORDS})
 
     def test_the_manifest_declares_the_selection(self):

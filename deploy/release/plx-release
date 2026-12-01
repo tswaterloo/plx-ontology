@@ -605,7 +605,7 @@ auth_probe() {
   python3 -I -c 'import json,sys;u=open(sys.argv[1]).read().strip();print(json.dumps({"ticket":u.split("#ticket=",1)[1]}))' \
     "$link" > "$body" 2>/dev/null \
     && curl -s -m 30 -o /dev/null -c "$jar" -H 'Content-Type: application/json' --data @"$body" \
-         "$PLX_API_URL/api/auth/dev-login" >/dev/null 2>&1 \
+         "$PLX_API_URL/api/auth/service-login" >/dev/null 2>&1 \
     && code=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -b "$jar" "$PLX_API_URL/api/me" || true)
   rm -f "$jar" "$body"
   [ "$code" = 200 ] || { echo "auth probe: /api/me answered $code" >&2; return 1; }

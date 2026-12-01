@@ -37,7 +37,7 @@ from typing import Any, Mapping, Sequence
 
 from operating.crypto import cells as _cells
 from operating.pg import business_views as bv
-from operating.pg import mail_owners, mail_said, swap_dependents, swap_lock
+from operating.pg import mail_owners, mail_said, swap_dependents, swap_lock, write_stamp
 from operating.pg.mail_owners import capture_db, mailbox_addresses  # noqa: F401 (callers)
 from operating.pg.build_pause import before_build, check_write
 
@@ -160,6 +160,12 @@ INTERNAL = (("ver", "bigint"), ("unit", "integer"), ("ai_ok", "boolean"),
             ("excluded", "boolean"), ("words", "tsvector"))
 
 
+# The write stamp (``operating.pg.write_stamp``), the table's last column: set by its trigger on
+# every insert and update (a build's, a refresh's, a ship's COPY), never by a writer, so the
+# positional row read (``_rows_sql``) leaves it out and every path is stamped the same way.
+STAMP = (write_stamp.WRITE_STAMP, write_stamp.STAMP_TYPE)
+
+
 # the lineage and permission columns a comms row carries after its own (the business views'
 # door v2 moved theirs to side tables; a comms row is read by ``unit``, these are the
 # inputs of ``unit`` and the citation, never shown)
@@ -259,7 +265,7 @@ def _register(spec: Spec, doc: str, cols: Sequence[tuple[str, str, str]]) -> Non
     # positional: the row read (``_rows_sql``) writes ``cells_ok`` right after INTERNAL
     assert not (spec.participants and spec.cells_ok)
     internal = INTERNAL + ((("participants", "text[]"),) if spec.participants else ()) \
-        + ((("cells_ok", "boolean"),) if spec.cells_ok else ())
+        + ((("cells_ok", "boolean"),) if spec.cells_ok else ()) + (STAMP,)
     bv.VIEWS[spec.view] = bv.View(spec.view, doc, made, lambda rd, as_of: iter(()),
                                   spec.types, fill=lambda w, t, a: fill(spec, w, t),
                                   internal=internal, covers=spec.listed and spec.covers,
@@ -778,12 +784,12 @@ def _seal_prepare(write: Any, spec: Spec, rel: str) -> list[str]:
 
 def _sealed_select(spec: Spec, alias: str) -> str:
     """The table's columns, in order, over the plaintext rows ``alias``: comms content
-    sealed (``comms.sealed``), every other column as it is."""
+    sealed (``comms.sealed``), every other column as it is; the stamp (last) by its trigger."""
     from operating.crypto import comms
     view = f"biz.{spec.view}"
     return ", ".join(comms.sealed(f'{alias}."{n}"', view, n, alias)
                      if f"{view}.{n}" in comms.BY_NAME else f'{alias}."{n}"'
-                     for n, _ in columns(bv.VIEWS[spec.view]))
+                     for n, _ in columns(bv.VIEWS[spec.view]) if n != write_stamp.WRITE_STAMP)
 
 
 # over the row ``{s}`` and its verdicts: ``sv`` (cm_senders), ``f`` (cm_flag), ``u``
@@ -1278,8 +1284,11 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
     disk = disk_path(write)
     _disk_guard(write, disk, "reading the rows")
     t = f"{bv.SCHEMA}.{table}"
+    for sql in write_stamp.write_stamp_sql(t):   # every row this build writes is stamped
+        write.execute(sql)
     stage, text = (f"{bv.SCHEMA}.{n}" for n in stage_names(table))
-    cols = ", ".join(f'"{n}" {ty}' for n, ty in columns(bv.VIEWS[spec.view]))
+    cols = ", ".join(f'"{n}" {ty}' for n, ty in columns(bv.VIEWS[spec.view])
+                     if n != write_stamp.WRITE_STAMP)
     side = (connect or _connector(write))()
     try:   # committed (the readers' own connections write it), outside this transaction
         side.execute(f"DROP TABLE IF EXISTS {stage}, {text}")
@@ -1406,7 +1415,7 @@ def _compose(spec: Spec, stage: str, table: str, *, people: bool,
     from operating.crypto import comms
     for n in _sealed_cols(spec):   # comms content written sealed (the stage is plaintext)
         derived[n] = comms.sealed(f's."{n}"', f"biz.{spec.view}", n, "s")
-    names = [n for n, _ in columns(bv.VIEWS[spec.view])]
+    names = [n for n, _ in columns(bv.VIEWS[spec.view]) if n != write_stamp.WRITE_STAMP]
     select = ", ".join(derived.get(n, f's."{n}"') for n in names)
     cols = ", ".join(f'"{n}"' for n in names)
     return (f"INSERT INTO {table} ({cols}) SELECT {select} FROM (SELECT s.*, "
@@ -1481,6 +1490,7 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
         got["people"] = _classify(write, spec, view,
                                   "object_ids[1] IN (SELECT object_id FROM cm_changed)",
                                   since.get("people"))
+        _follow_text_units(write, view)
         teams_scope = "object_ids[1] IN (SELECT object_id FROM cm_changed)"
         if spec.view == "teams_messages":
             from operating.pg import teams_links, teams_members, teams_text
@@ -1526,6 +1536,20 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
             (dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), digest, rows,
              json.dumps({"as_of": bv.today().isoformat(), "marks": got}), view))
     return {"view": view, "dropped": dropped, "read": added, "rows": rows, "marks": got}
+
+
+def _follow_text_units(write: Any, view: str) -> None:
+    """The text sidecar's rows of the refreshed messages take their message's unit again
+    (``text_units``; only once the sidecar carries the column), under the sidecar's writer
+    lock so the train's rebuild of it never misses a moved unit."""
+    from operating.pg import comm_text, text_units
+    if view not in comm_text.VIEWS or not write.execute(
+            "SELECT to_regclass(%s)", (text_units.COMM_TEXT,)).fetchone()[0] \
+            or not text_units.has_unit(write, text_units.COMM_TEXT):
+        return
+    write.execute(f"SELECT pg_advisory_xact_lock({text_units.COMM_TEXT_LOCK})")
+    write.execute(text_units.comm_text_follow_sql(
+        view, "b.object_ids[1] IN (SELECT object_id FROM cm_changed)"))
 
 
 def _code_fingerprint(v: Any) -> str:
@@ -1811,7 +1835,7 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     return where, join
 
 
-def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True) -> str:
+def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True, stamp: bool = False) -> str:
     """``CREATE VIEW`` of a communications table's guarded view (door v2): the row's unit
     among the units the reader holds (``comms_units`` whose audience key and record marks
     the reader holds, one array per statement), Freightcom decided at build (``ai_ok``),
@@ -1819,17 +1843,22 @@ def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True) -> str:
     updated since the flags: its objects are read once per statement until the refresh
     flags them), no hidden id; Teams also the reader's visible chat history. ``ai`` False:
     a person's own view (``sql_views.person_schema``), the same rule without ``ai_ok``
-    (Freightcom is kept from the AI only; a person may read it)."""
+    (Freightcom is kept from the AI only; a person may read it). ``stamp``: the table has the
+    write stamp (``write_stamp.stamped``): the view shows it, so plx_aead's candidate
+    narrowing can recheck the rows past the sealed index's cut-off (``comms.WATERMARK``; a
+    view over a table without it would not be made)."""
     where, join = _where(v, src, dst, ai=ai)
-    body = (f"t.handle, t.systems, t.copies, '{{}}'::text[] AS withheld FROM {src}.{v.name} t{join} "
-            "WHERE " + " AND ".join(where))
-    return opened_layers(v.name, dst, [c.name for c in v.cols], body)
+    body = (f"t.handle, t.systems, t.copies, '{{}}'::text[] AS withheld"
+            + (f", t.{write_stamp.WRITE_STAMP}" if stamp else "")
+            + f" FROM {src}.{v.name} t{join} WHERE " + " AND ".join(where))
+    return opened_layers(v.name, dst, [c.name for c in v.cols], body, stamp=stamp)
 
 
 SEALED_SUFFIX = "_sealed"   # the schema of a guarded view's stored-value layer
 
 
-def opened_layers(view: str, dst: str, names: Sequence[str], body: str) -> str:
+def opened_layers(view: str, dst: str, names: Sequence[str], body: str, *,
+                  stamp: bool = False) -> str:
     """DDL of the guarded view ``dst.view`` selecting ``names`` then ``body`` (``t.handle ...
     FROM ... WHERE <door>``). Comms switch off (or no comms column): the one security-barrier
     view, as it always was. Not off: two layers, ``<dst>_sealed.view`` (the same door, security
@@ -1853,7 +1882,8 @@ def opened_layers(view: str, dst: str, names: Sequence[str], body: str) -> str:
             f"DROP VIEW IF EXISTS {raw}; "
             f"CREATE VIEW {raw} WITH (security_barrier) AS SELECT {stored}, {body}; "
             f"CREATE VIEW {dst}.{view} AS SELECT {shown}, r.handle, r.systems, r.copies, "
-            f"r.withheld FROM {raw} r")
+            f"r.withheld" + (f", r.{write_stamp.WRITE_STAMP}" if stamp else "")
+            + f" FROM {raw} r")
 
 
 def hidden_ddl(src: str, person: str, views: Sequence[Any]) -> str:

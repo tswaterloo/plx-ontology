@@ -54,11 +54,14 @@ class CommsConfigError(CryptoError):
 
 
 # The sealed candidate index's cut-off column (the "watermark": rows written after the index was
-# built are rechecked past it).
-# None
-# while open: ``on`` is refused (no writer seals) and every biz comms column stays in ``HELD``
-# (``ready`` raises otherwise); a rehearsal on a copy (``REHEARSAL_ENV``) is not production.
-WATERMARK: Optional[str] = None
+# built are rechecked past it): the write stamp ``written_xid`` (a row trigger on every insert
+# and update, whatever the writer; the cut-off is the build's snapshot, ``value`` its xmin - 1
+# for plx_aead's ``column > value``). Decided 12-01 (closed by the data-protection train):
+# the train ships the column on the six comms tables and the guarded views expose it where the
+# table has it (``business_comms.view_ddl``); the search process follows past the cut-off
+# (``operating/sealed_search/delta.py``). None would refuse ``on`` and every unheld biz column.
+from operating.pg.write_stamp import WRITE_STAMP as _STAMP   # noqa: E402 (one definition)
+WATERMARK: Optional[str] = _STAMP
 WATERMARK_DECISION = "devloop/DECISIONS/open-comms-enc-1201-watermark.md"
 
 

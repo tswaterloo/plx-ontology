@@ -115,8 +115,8 @@ def console_argv(parser: argparse.ArgumentParser, args: argparse.Namespace,
 def make_auth(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
               ctx: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
     from operating import session_identity
-    from .auth import (SESSION_STORE_FILE, DevAuth, EntraAuth, configured_employee,
-                       ticket_identity)
+    from .auth import (SERVICE_STORE_FILE, SESSION_STORE_FILE, DevAuth, EntraAuth,
+                       configured_employee, ticket_identity)
 
     resolver, session = ctx.get("resolver"), ctx.get("session")
     if mode == "entra":
@@ -133,7 +133,16 @@ def make_auth(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: s
                   "sign_in_available": redirect is not None and bool(client_id),
                   "message": None if redirect else
                   "Microsoft sign-in is waiting for the app's redirect URI to be registered."}
-        return EntraAuth(resource, resolver, ctx["replay_guard"]), config
+        auth = EntraAuth(resource, resolver, ctx["replay_guard"])
+        # service sessions (the Ask canary, the page measure, an operator's walk): their
+        # own sign-in (POST /api/auth/service-login), each under the kill switch; a
+        # person's ticket is refused, so people sign in with Microsoft only
+        from .service_login import serve_entra
+        state_dir = ctx.get("state_dir")
+        serve_entra(auth, resolver, session_identity.session_secret(os.environ),
+                    ctx["replay_guard"],
+                    None if state_dir is None else Path(state_dir) / SERVICE_STORE_FILE)
+        return auth, config
     if args.dev_fixture_principal:
         if session is None:
             parser.error("--dev-fixture-principal needs a fixture state directory")
@@ -161,6 +170,8 @@ def make_auth(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: s
                    mode="dev",
                    store_path=session_store_path(state_dir, getattr(args, "session_store", None)))
     auth.resolver = resolver              # /api/health: the employee policy in force
+    from .service_login import ServiceLogin
+    auth.service_login = ServiceLogin(auth, secret, entra=False)
     return auth, {"sign_in_available": True,
                   "message": "Paste the access link you were given."}
 

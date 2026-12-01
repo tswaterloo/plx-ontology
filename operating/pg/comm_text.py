@@ -80,6 +80,14 @@ class CommTextError(RuntimeError):
     pass
 
 
+def hold(pg: Any) -> None:
+    """The sidecar's writer lock for this session (released when it closes): a writer waits
+    while the train's unit rebuild of ``biz.comm_text`` (``text_units.rebuild``) reads and
+    swaps the table, so no row lands in the old table after it was read."""
+    from operating.pg.text_units import COMM_TEXT_LOCK
+    pg.execute(f"SELECT pg_advisory_lock({COMM_TEXT_LOCK})")
+
+
 def state(pg: Any) -> dict[str, dict[str, Any]]:
     """The sidecar's coverage per view (empty before migration 0074 or the first build)."""
     if pg.execute("SELECT to_regclass('biz.comm_text_state')").fetchone()[0] is None:
@@ -112,6 +120,7 @@ def build(dsn: str, *, views: Sequence[str] | None = None, days: int | None = No
     now = dt.datetime.now(dt.timezone.utc)
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute("SET statement_timeout = 0")
+        hold(pg)
         for view in views or list(VIEWS):
             when = VIEWS[view]
             span = days if days is not None else COVER_DAYS[view]
@@ -196,6 +205,7 @@ def refresh(dsn: str, *, log: Any = print) -> dict[str, Any]:
     out: dict[str, Any] = {}
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute("SET statement_timeout = 0")
+        hold(pg)
         for view, st in state(pg).items():
             when = VIEWS[view]
             top = pg.execute("SELECT coalesce(max(field_id), 0) FROM ontology.text_fields"
@@ -307,6 +317,7 @@ def apply_rows(dsn: str, in_path: str, *, log: Any = print) -> dict[str, Any]:
     with gzip.open(in_path, "rt", encoding="utf-8") as fh, \
             psycopg.connect(dsn, autocommit=False) as pg:
         pg.execute("SET statement_timeout = 0")
+        hold(pg)
         pg.execute("CREATE TEMP TABLE comm_text_ship (handle text, at timestamptz, "
                    "field_id bigint, part int, whole boolean, tsv text) ON COMMIT DROP")
         for header, rows in _sections(fh):

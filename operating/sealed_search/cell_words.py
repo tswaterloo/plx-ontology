@@ -79,8 +79,41 @@ def build_sql() -> str:
             "WHERE p.src = c.src)")
 
 
+SERVICE_READER = "service:sealed-search"   # the reader the process's own pack is loaded as
+
+
+def load_pack(conn: Any, pack: bytes, reader: str = SERVICE_READER) -> str:
+    """Load the reader key pack into ``conn``'s session the way the door does
+    (``comms._load``: only where the server may hold keys, as a bind parameter); returns the
+    tag each transaction that opens names (``name_reader``)."""
+    from operating.crypto import comms
+    tag = comms.reader_tag(reader)
+    comms._load(conn, "plx_crypto_set_keys", pack, tag)
+    return tag
+
+
+def name_reader(conn: Any, tag: Optional[str]) -> None:
+    """Name the pack's reader in the current transaction (no tag: nothing)."""
+    if tag:
+        from operating.crypto import comms
+        conn.execute("SELECT set_config(%s, %s, true)", (comms.READER_SETTING, tag))
+
+
 CUTOFF_SQL = ("SELECT 'ontology.value_cells'::regclass::oid::bigint, "
-              "(SELECT max(src) FROM ontology.value_sources), ontology.sq_data_version()::text")
+              "(SELECT max(src) FROM ontology.value_sources), ontology.sq_data_version()::text, "
+              "pg_current_snapshot()::text, to_regclass('ontology.value_cells_log') IS NOT NULL")
+SNAPSHOT_RE = re.compile(r"\d+:\d+:[\d,]*")
+
+
+def as_of_from(row: Sequence[Any]) -> dict[str, Any]:
+    """A cut-off from ``CUTOFF_SQL``'s row: with the snapshot only where the log of sealed
+    cells deleted or rewritten exists (``write_stamp.CELLS_LOG``): without it a reader cannot
+    tell what left the index since, and takes the full check."""
+    oid, after, version, snap, logged = row
+    out = {"table": int(oid), "after": int(after or 0), "version": str(version)}
+    if logged:
+        out["snapshot"] = str(snap)
+    return out
 
 
 class CellWords:
@@ -126,17 +159,18 @@ class CellWords:
                    Packed(enc["gaps"], enc["starts"], enc["exc"], enc["exc_starts"]), as_of)
 
     @classmethod
-    def build_from(cls, conn: Any) -> "CellWords":
+    def build_from(cls, conn: Any, tag: Optional[str] = None) -> "CellWords":
         """From a session that opens the sealed cells (its own snapshot for words and
-        cut-off)."""
+        cut-off); ``tag``: the reader its pack was loaded under (``load_pack``), named in the
+        snapshot's transaction."""
         conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         try:
-            oid, after, version = conn.execute(CUTOFF_SQL).fetchone()
+            name_reader(conn, tag)
+            as_of = as_of_from(conn.execute(CUTOFF_SQL).fetchone())
             rows = conn.execute(build_sql()).fetchall()
         finally:
             conn.execute("ROLLBACK")
-        return cls.from_rows(rows, {"table": int(oid), "after": int(after or 0),
-                                    "version": str(version)})
+        return cls.from_rows(rows, as_of)
 
     def arrays(self) -> dict[str, np.ndarray]:
         return {"keys": self.keys, "kinds": self.kinds,
@@ -218,9 +252,96 @@ class CellWords:
     def answer(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """The ``value_words`` op of the search process (``server.answer``)."""
         keys, kinds = self.match(request.get("query"))
-        return {"ok": True, "n": int(len(keys)), "as_of": dict(self.as_of),
-                "keys": base64.b64encode(keys.astype("<i8").tobytes()).decode("ascii"),
-                "kinds": base64.b64encode(kinds.astype("<i4").tobytes()).decode("ascii")}
+        return _answer(keys, kinds, self.as_of)
+
+
+def _answer(keys: np.ndarray, kinds: np.ndarray, as_of: Mapping[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "n": int(len(keys)), "as_of": dict(as_of),
+            "keys": base64.b64encode(keys.astype("<i8").tobytes()).decode("ascii"),
+            "kinds": base64.b64encode(kinds.astype("<i4").tobytes()).decode("ascii")}
+
+
+class LiveCellWords:
+    """The search process's sealed cell words kept current (``operating.sealed_search.delta``):
+    the build's ``CellWords`` and a part per catch-up, each with the keys a later change
+    replaced or deleted dropped (copy-on-write masks). A part holds the cells the log named
+    and still sealed, read again with their words. One state tuple, replaced whole by
+    ``apply``: a match reads one consistent state with no lock."""
+
+    def __init__(self, base: CellWords):
+        self._state: tuple[tuple[CellWords, ...], tuple[Optional[np.ndarray], ...],
+                           dict[str, Any]] = ((base,), (None,), dict(base.as_of))
+
+    @property
+    def as_of(self) -> dict[str, Any]:
+        return dict(self._state[2])
+
+    @property
+    def parts(self) -> int:
+        return len(self._state[0])
+
+    def match(self, query: str) -> tuple[np.ndarray, np.ndarray]:
+        return self._match(query, self._state)[:2]
+
+    @staticmethod
+    def _match(query: str, state: Any) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        parts, alive, as_of = state
+        tree = parse(query)
+        ks, kd = [], []
+        for part, mask in zip(parts, alive):
+            rows = part._eval(tree)
+            if mask is not None:
+                rows = rows[mask[rows]]
+            ks.append(part.keys[rows])
+            kd.append(part.kinds[rows])
+        keys, kinds = np.concatenate(ks), np.concatenate(kd)
+        if len(parts) > 1:
+            order = np.argsort(keys, kind="stable")
+            keys, kinds = keys[order], kinds[order]
+        return keys, kinds, as_of
+
+    def answer(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        keys, kinds, as_of = self._match(request.get("query"), self._state)
+        return _answer(keys, kinds, as_of)
+
+    def apply(self, rows: Sequence[tuple[int, int, int, Optional[Sequence[str]]]],
+              changed: Sequence[tuple[int, int]], as_of: Mapping[str, Any]) -> dict[str, int]:
+        """One catch-up: ``changed`` (src, field) the log named since the last cut-off are
+        dropped from every older part; ``rows`` (those still sealed and word-indexed, with
+        their words) become a new part; the cut-off moves to ``as_of``."""
+        as_of = check_as_of(as_of)
+        parts, alive, old = self._state
+        if as_of["table"] != old["table"]:
+            raise CellWordsError("value_cells was swapped or compacted since the build: "
+                                 "rebuild the index (a delta cannot follow another table)")
+        kill = np.unique(np.array([(int(s) << FIELD_BITS) | int(f) for s, f in changed]
+                                  + [(int(r[0]) << FIELD_BITS) | int(r[1]) for r in rows],
+                                  dtype=np.int64))
+        new_alive = list(alive)
+        dropped = 0
+        if len(kill):
+            for i, part in enumerate(parts):
+                if not len(part.keys):
+                    continue
+                at = np.searchsorted(part.keys, kill)
+                hit = at[(at < len(part.keys)) & (part.keys[np.minimum(at, len(part.keys) - 1)]
+                                                  == kill)]
+                mask = new_alive[i]
+                if len(hit) and (mask is None or mask[hit].any()):
+                    mask = np.ones(len(part.keys), bool) if mask is None else mask.copy()
+                    dropped += int(mask[hit].sum())
+                    mask[hit] = False
+                    new_alive[i] = mask
+        new_parts = list(parts)
+        if rows:
+            new_parts.append(CellWords.from_rows(rows, as_of))
+            new_alive.append(None)
+        self._state = (tuple(new_parts), tuple(new_alive), as_of)
+        return {"dropped": dropped, "added": len(rows), "parts": len(new_parts)}
+
+    def nbytes(self) -> int:
+        parts, alive, _ = self._state
+        return sum(p.nbytes() for p in parts) + sum(m.nbytes for m in alive if m is not None)
 
 
 _TOKEN = re.compile(r"\s*(?:'((?:[^']|'')*)'(:\*)?|([&|!()]))")
@@ -287,13 +408,22 @@ def parse(query: Any) -> Any:
 
 
 def check_as_of(as_of: Any) -> dict[str, Any]:
-    if not isinstance(as_of, Mapping) or set(as_of) != {"table", "after", "version"} or not all(
-            isinstance(as_of[k], int) and not isinstance(as_of[k], bool) and as_of[k] >= 0
-            for k in ("table", "after")) or not isinstance(as_of["version"], str) \
-            or not as_of["version"]:
+    """``{table, after, version}`` and, where the cells log exists, ``snapshot`` (the
+    ``pg_current_snapshot()`` the cut-off was read in: a reader behind it drops the keys the log
+    names since and reads them again, ``part_sql``)."""
+    keys = set(as_of) if isinstance(as_of, Mapping) else set()
+    if keys not in ({"table", "after", "version"}, {"table", "after", "version", "snapshot"}) \
+            or not all(isinstance(as_of[k], int) and not isinstance(as_of[k], bool)
+                       and as_of[k] >= 0 for k in ("table", "after")) \
+            or not isinstance(as_of["version"], str) or not as_of["version"] \
+            or ("snapshot" in keys and not (isinstance(as_of["snapshot"], str)
+                                            and SNAPSHOT_RE.fullmatch(as_of["snapshot"]))):
         raise CellWordsError(f"not a value word cut-off: {as_of!r}")
-    return {"table": int(as_of["table"]), "after": int(as_of["after"]),
-            "version": as_of["version"]}
+    out = {"table": int(as_of["table"]), "after": int(as_of["after"]),
+           "version": as_of["version"]}
+    if "snapshot" in keys:
+        out["snapshot"] = as_of["snapshot"]
+    return out
 
 
 def decode(got: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
@@ -309,17 +439,19 @@ def decode(got: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, dict[str, An
     return keys.astype(np.int64), kinds.astype(np.int32), check_as_of(got.get("as_of"))
 
 
-def ask(query: str, service: Any = None) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+def ask(query: str, service: Any = None, version: Any = None
+        ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """The search process's answer for ``query`` (keys, kinds, as_of): the socket client of
     ``sealed_search.service()``; a service that answers no value words (an in-process index,
-    a process without the artifact) is ``SealedSearchUnavailable``, never an empty match."""
+    a process without the artifact) is ``SealedSearchUnavailable``, never an empty match.
+    ``version``: the data version the reader reads (the process catches up to it first)."""
     from operating import sealed_search
     svc = service if service is not None else sealed_search.service()
     fn = getattr(svc, "value_words", None)
     if fn is None:
         raise sealed_search.SealedSearchUnavailable(
             "the sealed search service answers no value words (its socket client is needed)")
-    return decode(fn(query))
+    return decode(fn(query) if version is None else fn(query, version))
 
 
 # The answer's table, tested once per statement (a one-time filter: no row is read when it
@@ -328,42 +460,84 @@ def ask(query: str, service: Any = None) -> tuple[np.ndarray, np.ndarray, dict[s
 _GUARD = "1 / ((('ontology.value_cells'::regclass)::oid::bigint = {table})::int) = 1"
 
 
-def _rows_sql(ph: Any, bounded: bool, fields: bool, keys: bool = True) -> str:
+LOG = "ontology.value_cells_log"   # write_stamp.CELLS_LOG (light module: no import cycle)
+MARK = -1   # a row of the log's keys in a reader's statement: kind -1 (no kind is negative)
+
+
+def _past(alias: str, snapshot_ph: str) -> str:
+    """A log row written by a transaction the cut-off's snapshot could not see (the stamp
+    index reads them: ``>= xmin``)."""
+    return (f"{alias}.written_xid >= pg_snapshot_xmin({snapshot_ph}::pg_snapshot) AND NOT "
+            f"pg_visible_in_snapshot({alias}.written_xid, {snapshot_ph}::pg_snapshot)")
+
+
+def _rows_sql(ph: Any, bounded: bool, fields: bool, keys: bool = True,
+              logged: bool = False, marks: bool = False) -> str:
     """``rows_sql`` with placeholders from ``ph(name)`` (named, or positional in the order this
-    text names them); ``keys`` False: only the cells past the cut-off (an index that is
-    current: ``rows_part``)."""
+    text names them); ``keys`` False: the index's keys are not checked in SQL.
+
+    ``logged`` (the cut-off carries the snapshot of the cells log, ``check_as_of``): what
+    changed since is exactly the log's keys past that snapshot (every insert, rewrite and
+    delete of a sealed cell, whatever wrote it): those are read again, opened and matched;
+    ``keys`` are then checked only for not being among them; ``marks``: the log's keys as
+    rows of kind ``MARK`` (the caller drops them from the index's answer, ``settle``).
+    Without the log: the index's keys checked on the live table and every sealed cell past
+    ``after`` opened and matched (exact, slower)."""
     from operating.crypto import cells
     sealed = ("c.value_enc IS NOT NULL AND c.value_num IS NULL AND NOT EXISTS "
               "(SELECT 1 FROM ontology.packed_sources p WHERE p.src = c.src) AND c.kind IN "
               "(SELECT kind FROM ontology.value_kinds WHERE value_type IN ('text', "
               "'identifier', 'enum'))")
 
-    def extra() -> str:
-        return ((f" AND c.src >= {ph('lo')} AND c.src <= {ph('hi')}" if bounded else "")
-                + (f" AND (c.field + 0) = ANY({ph('fields')})" if fields else ""))
-    first = "" if not keys else (
-             f"SELECT c.src, c.field, c.kind FROM unnest({ph('keys')}::bigint[]) k JOIN "
-             "ontology.value_cells c ON c.src = k >> 20 AND c.field = (k & 1048575)::int "
-             f"WHERE {_GUARD.format(table=ph('table'))} AND c.src <= {ph('after')} AND "
-             f"{sealed}{extra()}")
-    second = (f"SELECT c.src, c.field, c.kind FROM ontology.value_cells c WHERE "
-              f"{_GUARD.format(table=ph('table'))} AND c.src > {ph('after')} AND "
-              f"{sealed}{extra()} AND ontology.sq_words("
-              + cells.opened("c", opened_now=True) + f") @@ {ph('q')}::tsquery")
-    return f"{first} UNION ALL {second}" if keys else second
+    def extra(alias: str = "c", with_fields: bool = True) -> str:
+        return ((f" AND {alias}.src >= {ph('lo')} AND {alias}.src <= {ph('hi')}"
+                 if bounded else "")
+                + (f" AND ({alias}.field + 0) = ANY({ph('fields')})"
+                   if fields and with_fields else ""))
+    match = ("ontology.sq_words(" + cells.opened("c", opened_now=True)
+             + f") @@ {ph('q')}::tsquery")
+    if not logged:
+        first = "" if not keys else (
+            f"SELECT c.src, c.field, c.kind FROM unnest({ph('keys')}::bigint[]) k JOIN "
+            "ontology.value_cells c ON c.src = k >> 20 AND c.field = (k & 1048575)::int "
+            f"WHERE {_GUARD.format(table=ph('table'))} AND c.src <= {ph('after')} AND "
+            f"{sealed}{extra()}")
+        second = (f"SELECT c.src, c.field, c.kind FROM ontology.value_cells c WHERE "
+                  f"{_GUARD.format(table=ph('table'))} AND c.src > {ph('after')} AND "
+                  f"{sealed}{extra()} AND {match}")
+        return f"{first} UNION ALL {second}" if keys else second
+    parts = []
+    if keys:
+        parts.append(
+            f"SELECT c.src, c.field, c.kind FROM unnest({ph('keys')}::bigint[]) k JOIN "
+            "ontology.value_cells c ON c.src = k >> 20 AND c.field = (k & 1048575)::int "
+            f"WHERE {_GUARD.format(table=ph('table'))} AND {sealed}{extra()} AND NOT EXISTS "
+            f"(SELECT 1 FROM {LOG} g WHERE g.src = c.src AND g.field = c.field AND "
+            f"{_past('g', ph('snapshot'))})")
+    parts.append(
+        f"SELECT c.src, c.field, c.kind FROM (SELECT DISTINCT g.src, g.field FROM {LOG} g "
+        f"WHERE {_past('g', ph('snapshot'))}{extra('g', False)}) g JOIN ontology.value_cells c "
+        f"ON c.src = g.src AND c.field = g.field WHERE {_GUARD.format(table=ph('table'))} AND "
+        f"{sealed}{extra()} AND {match}")
+    if marks:
+        parts.append(f"SELECT DISTINCT g.src, g.field, {MARK} FROM {LOG} g WHERE "
+                     f"{_GUARD.format(table=ph('table'))} AND {_past('g', ph('snapshot'))}"
+                     f"{extra('g', False)}")
+    return " UNION ALL ".join(parts)
 
 
-def rows_sql(*, bounded: bool = False, fields: bool = False,
+def rows_sql(*, bounded: bool = False, fields: bool = False, logged: bool = False,
              names: Optional[Mapping[str, str]] = None) -> str:  # the full check (behind)
     """The sealed cells a word query matches, as (src, field, kind), in SQL on the live table:
-    the index's keys still sealed there (``%(keys)s``), and every sealed cell past the cut-off
-    (``%(after)s``) opened and matched by the index's own function (``%(q)s``); never a packed
+    the index's keys still sealed there (``%(keys)s``) and what changed since its cut-off
+    (``logged``: the cells log's keys past ``%(snapshot)s``; else every sealed cell past
+    ``%(after)s``), opened and matched by the index's own function (``%(q)s``); never a packed
     source's cell, only word-indexed kinds (``value_words``' rules); refused when the live
     table is not the one the answer was built on (``%(table)s``). ``bounded``: within
     ``%(lo)s`` .. ``%(hi)s`` (src); ``fields``: of ``%(fields)s`` only. Read in a session
-    holding the reader key pack (the cut-off's cells are opened)."""
+    holding the reader key pack (changed cells are opened)."""
     names = names or {}
-    return _rows_sql(lambda n: f"%({names.get(n, n)})s", bounded, fields)
+    return _rows_sql(lambda n: f"%({names.get(n, n)})s", bounded, fields, logged=logged)
 
 
 def window(matched: tuple[np.ndarray, np.ndarray, Mapping[str, Any]], *,
@@ -390,21 +564,27 @@ def known(matched: tuple[np.ndarray, np.ndarray, Mapping[str, Any]], **where: An
 
 def part_sql(query: str, as_of: Mapping[str, Any], keys: Optional[np.ndarray] = None, *,
              lo: Optional[int] = None, hi: Optional[int] = None,
-             fields: Optional[Sequence[int]] = None) -> tuple[str, list[Any]]:
+             fields: Optional[Sequence[int]] = None, marks: bool = False
+             ) -> tuple[str, list[Any]]:
     """The SQL (positional parameters, and their values) of a read's sealed cells, to read in
-    the same statement as the plain cells' match (``UNION ALL``): ``keys`` None (the index is
-    current): the cells past the cut-off only; else (behind) ``keys`` checked on the live
-    table as well (module doc)."""
+    the same statement as the plain cells' match (``UNION ALL``): ``keys`` None: the index's
+    keys are not checked in SQL (current, or ``marks``: the log's keys come back as
+    ``MARK`` rows for ``settle``); else (behind, the full check) ``keys`` checked on the live
+    table as well (module doc). An as_of with the log's snapshot reads what changed from the
+    log; without it every cell past ``after``."""
+    logged = "snapshot" in as_of
+    if marks and not logged:
+        raise CellWordsError("marks need a cut-off with the cells log's snapshot")
     values = {"keys": None if keys is None else keys.tolist(), "after": as_of["after"],
               "table": as_of["table"], "q": query, "lo": lo, "hi": hi,
-              "fields": None if fields is None else list(fields)}
-    order: list[str] = []
-
-    def ph(name: str) -> str:
-        order.append(name)
-        return "%s"
-    sql = _rows_sql(ph, lo is not None, fields is not None, keys=keys is not None)
-    return sql, [values[n] for n in order]
+              "fields": None if fields is None else list(fields),
+              "snapshot": as_of.get("snapshot")}
+    # each placeholder marked by name, then numbered in the order the TEXT names them (the
+    # helper builds its parts in another order than they read)
+    sql = _rows_sql(lambda name: f"\x00{name}\x00", lo is not None, fields is not None,
+                    keys=keys is not None, logged=logged, marks=marks)
+    order = re.findall(r"\x00(\w+)\x00", sql)
+    return re.sub(r"\x00\w+\x00", "%s", sql), [values[n] for n in order]
 
 
 def current(as_of: Mapping[str, Any], version: Any) -> bool:
@@ -418,13 +598,28 @@ def rows_part(query: str, matched: tuple[np.ndarray, np.ndarray, Mapping[str, An
               fields: Optional[Sequence[int]] = None
               ) -> tuple[str, list[Any], list[tuple[int, int, int]]]:
     """``part_sql`` and ``known`` for one read with a resolved answer: (SQL, parameters, rows
-    already known); current: the cells past the cut-off (none while current) and the keys as
-    rows."""
+    already known). Current: no change since the cut-off, the keys as rows. Behind with the
+    cells log: the log's changes read again, the keys as rows less those the log names
+    (``MARK`` rows: pass the statement's rows through ``settle``). Behind without it: every
+    key checked in SQL."""
     where = {"lo": lo, "hi": hi, "fields": fields}
     if current(matched[2], version):
         return (*part_sql(query, matched[2], **where), known(matched, **where))
+    if "snapshot" in matched[2]:
+        return (*part_sql(query, matched[2], marks=True, **where), known(matched, **where))
     keys, _kinds = window(matched, **where)
     return (*part_sql(query, matched[2], keys, **where), [])
+
+
+def settle(rows: Sequence[tuple], known_rows: Sequence[tuple[int, int, int]]
+           ) -> list[tuple]:
+    """A statement's rows (``rows_part``'s SQL beside the plain match) and the index's known
+    rows as one list: the ``MARK`` rows name keys the log changed since the cut-off (read
+    again in the same statement), so the known rows of those keys are dropped, and the marks
+    themselves."""
+    gone = {(r[0], r[1]) for r in rows if r[2] == MARK}
+    return [r for r in rows if r[2] != MARK] + [r for r in known_rows
+                                                 if (r[0], r[1]) not in gone]
 
 
 def refused(exc: BaseException) -> Optional[CellWordsError]:

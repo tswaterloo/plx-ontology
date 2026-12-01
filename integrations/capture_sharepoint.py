@@ -391,8 +391,8 @@ from operating import doc_metadata_taxonomy as taxonomy
 
 from . import live_source_grammar as grammar
 from . import people_exclusion
-from .capture_mail import (BLOB_FILE_MODE, DROP_ORIGINALS_ABOVE, MailCaptureStore,
-                           blob_dir_mode, budget_cut_block, keep_store_modes, private_mode)
+from .capture_mail import (DROP_ORIGINALS_ABOVE, MailCaptureStore,
+                           budget_cut_block, keep_store_modes, private_mode)
 from .capture_mail_scope import CaptureError, assert_outside_git, check_state_dir
 from .capture_mail_standing import (COMPLETE, FRONTIER, PENDING, PERSISTENT_STATE_ASK, TERMINAL,
                                     schedule_units, terminal_reason)
@@ -724,10 +724,10 @@ class SharePointCaptureStore:
         self.root = state / STORE_DIR
         self.blobs = self.root / "blobs" / "sha256"
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
+        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, private_mode(self.root, 0o700))
         for directory in (self.root / "blobs", self.blobs):  # ours only: group-readable
-            os.chmod(directory, blob_dir_mode(directory))
+            os.chmod(directory, 0o700)
         self.path = self.root / DB_FILE
         self._clock = clock
         self.max_store_bytes = max_store_bytes
@@ -823,13 +823,13 @@ class SharePointCaptureStore:
             if known is None and self.max_store_bytes is not None and \
                     self.store_bytes() + len(content) > self.max_store_bytes:
                 raise CaptureError("store_full")
-            folder.mkdir(exist_ok=True, mode=0o750)
-            os.chmod(folder, blob_dir_mode(folder))
+            folder.mkdir(exist_ok=True, mode=0o700)
+            os.chmod(folder, 0o700)
             temporary = folder / f".{digest}.{os.getpid()}.tmp"
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(content)
-            os.chmod(temporary, BLOB_FILE_MODE)
+            os.chmod(temporary, 0o600)
             os.replace(temporary, target)
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO blobs (sha256, kind, bytes, stored_at) "
@@ -855,9 +855,9 @@ class SharePointCaptureStore:
                 if known is None and self.max_store_bytes is not None and \
                         self.store_bytes() + size > self.max_store_bytes:
                     raise CaptureError("store_full")
-                folder.mkdir(exist_ok=True, mode=0o750)
-                os.chmod(folder, blob_dir_mode(folder))
-                os.chmod(src, BLOB_FILE_MODE)
+                folder.mkdir(exist_ok=True, mode=0o700)
+                os.chmod(folder, 0o700)
+                os.chmod(src, 0o600)
                 os.replace(src, target)
             except BaseException:
                 src.unlink(missing_ok=True)
@@ -1568,10 +1568,10 @@ class SharePointCaptureStore:
         packed = zlib.compress(content, 6)
         target = blob_path(self.blobs, digest, COMPRESSED_SUFFIX)
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(packed)
-        os.chmod(temporary, BLOB_FILE_MODE)
+        os.chmod(temporary, 0o600)
         os.replace(temporary, target)
         with self.db:
             self.db.execute("UPDATE blobs SET stored_bytes=? WHERE sha256=?",
@@ -2793,8 +2793,8 @@ class SharePointCapture:
         tmp_path: Path | None = None
         headroom: _DiskHeadroom | None = None
         if stream_to_disk:
-            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
-            os.chmod(self.store.blobs, blob_dir_mode(self.store.blobs))
+            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.store.blobs, 0o700)
             tmp_path = self.store.blobs / f".stream.{os.getpid()}.{threading.get_ident()}.tmp"
             headroom = _DiskHeadroom(self.store.blobs)
         try:

@@ -301,8 +301,14 @@ def _open_layer(store: str, served: Mapping[str, str], base: Any) -> Layer | Non
         else:
             owned = kept[0]
             reader.remember_audience_keys(kept[1])
+        # the layer's rows carry WRITTEN audience keys (the projection's writer); with
+        # audience tokens on the host's policy is in stored form, so the layer is read under
+        # its written form (``audience.written_policy``: the same decisions; the policy
+        # itself while tokens are off)
+        from operating.crypto import audience
         tools = OntologyTools(
-            reader, base.policy, item_gate=base.item_gate, schema=base.schema,
+            reader, audience.written_policy(base.policy), item_gate=base.item_gate,
+            schema=base.schema,
             grammar=base.grammar, contracts=base.contracts, clock=base.clock,
             sources=None,   # never a live read of its own: the served answer makes it
             aliases=base.aliases, reviews=base.reviews, unconfigured=base.unconfigured,

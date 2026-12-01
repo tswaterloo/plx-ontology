@@ -373,6 +373,11 @@ def _load_range(path: str, dsn: str, name: str, low: int | None, high: int | Non
                 if name == "chunk_words":   # the words of a batch of chunks at a time
                     from operating.pg.words import chunk_word_rows
                     rows = chunk_word_rows(rows)
+                if name == "objects" and os.environ.get("PLX_AUDIENCE_TOKENS"):
+                    # tokens on: the audience key as stored (train 10.2 a); the SQLite
+                    # generation keeps it as written
+                    from operating.crypto import audience
+                    rows = audience.stored_rows(rows, table.columns.index("audience_key"))
                 for row in rows:
                     for out in (table.shape(context, row) if table.shape else (row,)):
                         if any(isinstance(v, str) and "\x00" in v for v in out):
@@ -627,6 +632,9 @@ def _ranges_top(path: str, table: Table) -> int:
 def _write_meta(cur: Any, meta: dict[str, str]) -> None:
     """The generation's ``store_meta`` (a delta layer later updates its freshness keys)."""
     cur.execute(f"DELETE FROM {SCHEMA}.store_meta")
+    if "audience_keys" in meta and os.environ.get("PLX_AUDIENCE_TOKENS"):
+        from operating.crypto import audience   # the list as the objects hold it (10.2 b)
+        meta = {**meta, "audience_keys": audience.stored_list(meta["audience_keys"])}
     with cur.copy(f"COPY {SCHEMA}.store_meta (key, value) FROM STDIN") as copy:
         for key, value in sorted(meta.items()):
             copy.write_row((key, value))
@@ -717,6 +725,9 @@ def load(path: str | Path, dsn: str, *, tables: Sequence[str] = ORDER, workers: 
     if unknown:
         raise ValueError(f"tables that cannot be deferred: {unknown}")
     tables = [t for t in ORDER if t in tables and t not in deferred]
+    if "value_cells" in tables and os.environ.get("PLX_CELLS_CRYPTO"):
+        from operating.crypto import cells   # sealed cells would be loaded over plaintext
+        cells.refuse_whole("operating.pg.ontology_load (value_cells)")
     folder, min_free, reserve = build_floor(
         free_path(dsn) if min_free or state_dir is not None else None, min_free, state_dir)
     floor = (folder if min_free else None, min_free)

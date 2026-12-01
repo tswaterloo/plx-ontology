@@ -263,5 +263,106 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM src").fetchone()[0], copied)
 
 
+class ReindexTests(unittest.TestCase):
+    """``maintenance.reindex``: a churned btree index (deletes and inserts, as
+    ontology.reader_key_sets' 297M of each left its key 2.9 GB for 148k rows) is found by
+    its size against its rows, rebuilt concurrently and shrinks; named, skipped and gone
+    indexes, the load gate and a stopped rebuild's invalid copy."""
+
+    def setUp(self):
+        self.name, self.dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, self.name)
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE ks (digest text, key text, PRIMARY KEY (digest, key))")
+            conn.execute("CREATE TABLE calm (n int PRIMARY KEY)")
+            conn.execute("INSERT INTO calm SELECT generate_series(1, 20000)")
+            for round_ in range(8):   # each round: a new set in, the old one out
+                conn.execute("INSERT INTO ks SELECT md5(%s || g), md5(g::text) || g FROM "
+                             "generate_series(1, 5000) g", (str(round_),))
+                conn.execute("DELETE FROM ks WHERE digest NOT IN (SELECT md5(%s || g) FROM "
+                             "generate_series(1, 5000) g)", (str(round_),))
+            conn.execute("ANALYZE ks")
+            conn.execute("ANALYZE calm")
+
+    def size(self, conn, index):
+        return conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0]
+
+    def test_a_churned_index_is_found_rebuilt_and_shrinks(self):
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            before = self.size(conn, "public.ks_pkey")
+            job = maintenance.reindex(conn, run="t", min_mb="0", max_load="1000")
+            self.assertEqual([s.key for s in job.slices], ["public.ks_pkey"])  # calm is not
+            self.assertLess(job.slices[0].disk_gb * 1e9, before)
+            self.assertEqual(job.order, "lightest")
+        out = chunked.run(self.dsn, job, workers=1, log=QUIET)
+        self.assertEqual((out["state"], out["done"]), ("done", 1))
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            after = self.size(conn, "public.ks_pkey")
+            self.assertLess(after * 3, before)
+            self.assertEqual(conn.execute("SELECT count(*) FROM ks").fetchone()[0], 5000)
+            self.assertTrue(conn.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                                         "'public.ks_pkey'::regclass").fetchone()[0])
+            again = maintenance.reindex(conn, run="t2", min_mb="0", max_load="1000")
+            self.assertEqual(again.slices, [])          # nothing bloated is left
+
+    def test_skips_names_and_bad_input(self):
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            self.assertEqual(maintenance.reindex(conn, min_mb="0", skip="public.ks").slices, [])
+            self.assertEqual(maintenance.reindex(conn, min_mb="0", skip="public.k*").slices, [])
+            named = maintenance.reindex(conn, indexes="public.calm_pkey")
+            self.assertEqual([s.key for s in named.slices], ["public.calm_pkey"])
+            for bad in ({"indexes": "public.no_such_index"},            # gone: said
+                        {"indexes": "public.ks_pkey", "skip": "public.ks"},
+                        {"skip": "public.ks; DROP TABLE ks"}, {"skip": "ks"},
+                        {"indexes": "public.ks_pkey; DROP TABLE ks"}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    maintenance.reindex(conn, **bad)
+
+    def test_a_dense_or_gone_index_is_left(self):
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            orig = maintenance._density
+            maintenance._density = lambda _c, _i: 88.0
+            try:
+                got = maintenance._reindex_one(conn, "public.ks_pkey", 50.0, 10, 1000.0, 0)
+            finally:
+                maintenance._density = orig
+            self.assertEqual(got["skipped"], "dense")
+            self.assertEqual(maintenance._reindex_one(conn, "public.gone_idx", 50.0, 10,
+                                                      1000.0, 0), {"skipped": "index_gone"})
+
+    def test_high_load_waits_then_fails_closed(self):
+        slept = []
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            loads = iter([15.0, 14.0, 9.0])
+            got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 30, 12.0, 600,
+                                           load=lambda: next(loads), sleep=slept.append)
+            self.assertIn("bytes_after", got)
+            self.assertEqual(len(slept), 2)
+            with self.assertRaises(RuntimeError) as err:
+                maintenance._reindex_one(conn, "public.calm_pkey", 101.0, 30, 12.0, 120,
+                                         load=lambda: 20.0, sleep=slept.append)
+            self.assertIn("reindex_load_high", str(err.exception))
+
+    def test_a_stopped_rebuild_leaves_no_invalid_copy(self):
+        import psycopg
+        # an open writer of the table: CONCURRENTLY makes its copy's catalog entry, then
+        # waits for the writer and hits the lock timeout
+        held = psycopg.connect(self.dsn)
+        self.addCleanup(held.close)
+        held.execute("LOCK TABLE ks IN ROW EXCLUSIVE MODE")
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            with self.assertRaises(RuntimeError) as err:   # the writer blocks the drop too
+                maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 1, 1000.0, 0)
+            self.assertIn("reindex_stopped: public.ks_pkey: LockNotAvailable", str(err.exception))
+            self.assertIn("public.ks_pkey_ccnew", str(err.exception))
+            self.assertEqual(maintenance._leftovers(conn, "public.ks_pkey"),
+                             ["public.ks_pkey_ccnew"])
+            held.rollback()                               # the old transaction ends
+            got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 30, 1000.0, 0)
+            self.assertIn("bytes_after", got)             # the next run drops it first
+            self.assertEqual(conn.execute("SELECT count(*) FROM pg_index WHERE NOT "
+                                          "indisvalid").fetchone()[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider, ThemeToggle } from "@/components/theme";
 import { cleanLeadingHandle, formatPersonName } from "@/lib/format";
-import { LiquidGlidePill, PageBar, SlideSeg, useGlass } from "./glass";
+import { GLASS_PRESETS, Glass, LiquidGlidePill, PageBar, SlideSeg, Switch, glassOptsToShape, useGlass } from "./glass";
 
 afterEach(() => {
   cleanup();
@@ -156,5 +156,67 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
       "Build the Workbench Teams notification endpoint",
     );
     expect(cleanLeadingHandle("note: follow up tomorrow")).toBe("note: follow up tomorrow");
+  });
+
+  it("wires real @zakisheriff/liquid-glass refraction on large >80,000px² sidebars with zero CSP style injection", () => {
+    const initialStyleCount = document.head.querySelectorAll("style").length;
+
+    function DemoSidebarGlass() {
+      const ref = useGlass<HTMLElement>(GLASS_PRESETS.sidebar);
+      const [on, setOn] = useState(false);
+      return (
+        <>
+          <aside ref={ref} data-testid="large-sidebar" className="side" />
+          <Glass data-testid="glass-card" interactive className="rounded-[16px]">
+            <span>Card</span>
+          </Glass>
+          <Switch checked={on} onCheckedChange={setOn} aria-label="Auto mode" />
+        </>
+      );
+    }
+
+    render(<DemoSidebarGlass />);
+    const sidebar = screen.getByTestId("large-sidebar");
+    // 236 × 900 = 212,400 px² (well above legacy glisse 80,000 px² VAST cutoff)
+    mockBox(sidebar, { left: 10, top: 10, width: 236, height: 900 });
+    expect(sidebar.getAttribute("data-lg-surface")).toBe("1");
+    expect(sidebar.hasAttribute("data-liquid-glass")).toBe(true);
+
+    const shape = glassOptsToShape(GLASS_PRESETS.sidebar);
+    expect(shape.kind).toBe("surface");
+    expect(shape.bezel).toBe(28);
+    expect(shape.ior).toBe(1.56);
+    expect(shape.dispersion).toBe(0.18);
+
+    const card = screen.getByTestId("glass-card");
+    expect(card.classList.contains("lg-glass")).toBe(true);
+    expect(card.hasAttribute("data-liquid-glass")).toBe(true);
+
+    const sw = screen.getByRole("switch", { name: "Auto mode" });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(sw);
+    expect(sw).toHaveAttribute("aria-checked", "true");
+
+    // Zero runtime nonceless <style> tags injected into <head>
+    expect(document.head.querySelectorAll("style").length).toBe(initialStyleCount);
+
+    const layoutSrc = readFileSync(join(process.cwd(), "src/app/layout.tsx"), "utf8");
+    expect(layoutSrc).toContain('@zakisheriff/liquid-glass/styles.css');
+    expect(layoutSrc).not.toContain('import "glisse/styles.css"');
+  });
+
+  it("uses clear non-milky Apple Liquid Glass tokens, refractive sidebar CSS, and GPU shimmer utilities", () => {
+    const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
+    expect(wCss).toContain("--w-lg-blur: 8px;");
+    expect(wCss).toContain("--w-lg-blur-clear: 6px;");
+    expect(wCss).toContain("--w-side-glass: rgb(255 255 255 / 0.22);");
+    expect(wCss).toContain("--w-glass: rgb(255 255 255 / 0.44);");
+    expect(wCss).toContain("var(--lg-filter, )");
+    expect(wCss).toContain("var(--lg-rim, none)");
+
+    const globalsCss = readFileSync(join(process.cwd(), "src/app/globals.css"), "utf8");
+    expect(globalsCss).toContain("plx-skeleton-shimmer");
+    expect(globalsCss).toContain(".plx-shimmer-text");
+    expect(globalsCss).toContain(".plx-thinking-wave");
   });
 });

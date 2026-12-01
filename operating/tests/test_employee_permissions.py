@@ -1547,3 +1547,49 @@ class FullReadersTests(unittest.TestCase):
                 got = self.resolve([OID], exclusion=exclusion)
                 self.assertFalse(got.unrestricted())
                 self.assertIsNone(got.full_read_code())
+
+
+class DepartmentDrivenAlertRoutingTests(unittest.TestCase):
+    """Authoritative Portal app_user_department_membership / people department records
+    take priority over Entra job-title keyword substrings for alert routing."""
+
+    def test_portal_department_membership_takes_priority_over_job_title_keywords(self):
+        from operating import employee_permissions as ep
+
+        # Employee belongs to Finance in Portal app_user_department_membership, even though
+        # their job title mentions "Procurement" and "Quality". Routing must use FIN only.
+        got = ep._routing_departments_for(
+            clearance_departments=frozenset({"FIN"}),
+            department="Procurement",
+            job_title="Senior Procurement & Quality Coordinator",
+        )
+        self.assertEqual(got, frozenset({"FIN"}))
+
+        # Authoritative people department labels also work without relying on job_title keywords.
+        from_people = ep._routing_departments_for(
+            clearance_departments=None,
+            department=None,
+            job_title=None,
+            people_departments=("Quality Assurance", "Warehouse"),
+        )
+        self.assertEqual(from_people, frozenset({"QA", "WH"}))
+
+        # Full-read executive retains EXEC alongside authoritative Portal department.
+        exec_routed = ep._routing_departments_for(
+            clearance_departments=frozenset({"IT"}),
+            department="IT",
+            job_title="Purchasing Lead",
+            full_read=object(),
+        )
+        self.assertEqual(exec_routed, frozenset({"IT", "EXEC"}))
+
+    def test_job_title_fallback_only_applies_when_no_authoritative_department_exists(self):
+        from operating import employee_permissions as ep
+
+        fallback = ep._routing_departments_for(
+            clearance_departments=(),
+            department="Customer Service",
+            job_title="Sourcing and Procurement Coordinator",
+        )
+        self.assertIn("ACCTMGMT", fallback)
+        self.assertIn("PROC", fallback)

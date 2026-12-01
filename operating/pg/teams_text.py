@@ -103,12 +103,15 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
                 cp.write_row((h, None))
     from operating.crypto import comms
     comms.attach(_conn(write))   # comms switch not off: this session opens sealed text
-    body = comms.opened_body("body", "chunk_id")
+    # the SQL of the opened body, never rebound in the loop below (12-01: the loop's ``body``
+    # took its name, so the second batch put the first batch's last chunk into its SQL and
+    # every whole teams_messages build of more than one batch failed)
+    body_sql = comms.opened_body("body", "chunk_id")
     for lo in range(0, len(open_fields), BATCH):
         part = open_fields[lo:lo + BATCH]
         by_field: dict[int, list[tuple[int, bytes]]] = {}
         for fid, start, body in write.execute(
-                f"SELECT field_id, start, {body} FROM ontology.text_chunks WHERE field_id = "
+                f"SELECT field_id, start, {body_sql} FROM ontology.text_chunks WHERE field_id = "
                 "ANY(%s) ORDER BY field_id, start", ([f for _, f in part],)):
             by_field.setdefault(fid, []).append((start, body))
         rows = []

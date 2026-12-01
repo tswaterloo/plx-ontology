@@ -441,15 +441,101 @@
   animation: plx-chart-swap 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* Base skeleton bars (available on /signin and error boundaries outside the (w) layout too) */
-@keyframes plx-skeleton-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.55; }
+/* Base skeleton bars (available on /signin and error boundaries outside the (w) layout too):
+   120Hz GPU-composited directional light-shimmer wave (transform: translate3d only, zero layout thrash) */
+@keyframes plx-skeleton-shimmer {
+  0% { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(100%, 0, 0); }
 }
 .skeleton {
-  background: var(--border);
-  border-radius: 6px;
-  animation: plx-skeleton-pulse 1.5s ease-in-out infinite;
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--border) 72%, var(--muted));
+  border-radius: 8px;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 0%,
+    rgb(255 255 255 / 0.14) 24%,
+    rgb(255 255 255 / 0.62) 50%,
+    rgb(255 255 255 / 0.14) 76%,
+    transparent 100%
+  );
+  transform: translate3d(-100%, 0, 0);
+  animation: plx-skeleton-shimmer 1.55s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+/* Reusable streaming thinking utilities: directional text shimmer & staggered GPU wave */
+@keyframes plx-shimmer-text-sweep {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
+.plx-shimmer-text {
+  background: linear-gradient(
+    105deg,
+    var(--muted-foreground) 0%,
+    var(--muted-foreground) 36%,
+    var(--foreground) 50%,
+    var(--muted-foreground) 64%,
+    var(--muted-foreground) 100%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: plx-shimmer-text-sweep 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes plx-thinking-wave-dot {
+  0%, 80%, 100% {
+    opacity: 0.32;
+    transform: translate3d(0, 0, 0) scale3d(0.84, 0.84, 1);
+  }
+  40% {
+    opacity: 1;
+    transform: translate3d(0, -2.5px, 0) scale3d(1.08, 1.08, 1);
+  }
+}
+.plx-thinking-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.plx-thinking-wave > span {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: plx-thinking-wave-dot 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+.plx-thinking-wave > span:nth-child(2) { animation-delay: 140ms; }
+.plx-thinking-wave > span:nth-child(3) { animation-delay: 280ms; }
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after {
+    animation: none !important;
+    display: none;
+  }
+  .plx-shimmer-text {
+    animation: none !important;
+    background: none !important;
+    color: var(--muted-foreground) !important;
+    -webkit-text-fill-color: var(--muted-foreground) !important;
+  }
+  .plx-thinking-wave > span {
+    animation: none !important;
+    opacity: 0.7 !important;
+    transform: none !important;
+  }
 }
 
 /* Smooth Home module reorder & drag feedback */

@@ -3,7 +3,7 @@
 import { BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
-import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton } from "./ask-answer-actions";
+import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
 import { chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
@@ -1429,6 +1429,9 @@ export function SimpleAnswer({
         <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
           {!answer.clarify && (
             <CopyMarkdownButton answer={answer} question={answerQuestion} className={UTIL_BTN} />
+          )}
+          {!answer.clarify && (
+            <ReadAloudButton answer={answer} question={answerQuestion} className={UTIL_BTN} />
           )}
           {!answer.clarify && (
             <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />

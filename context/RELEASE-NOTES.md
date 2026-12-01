@@ -252,6 +252,17 @@ Changed:
 Changed:
 - Physical backup fixes: the base script runs to the end and must report done, and one failed check can no longer remove the only base backup
 
+## Update 2026-12-01
+Changed:
+- Disk headroom: the disk forecast counts days to the 60 GB floor where jobs stop and names the tables that grow
+- an alarm when a mount (the /data2 capture blob stores) is missing
+- a weekly job rebuilds bloated Postgres indexes
+- link marks start at the floor plus 15 GB instead of a fixed 85
+- QA staging copies in /tmp kept 2 days
+- Revenue no longer loses invoice lines read before their invoice: the delta re-projects a record when the object it names by key arrives (Vince's November card was 174,261.09 short), with a new alarm when any invoice's lines do not sum to its subtotal
+- Unify Databricks Genie One UX in Insights, restore 4 alerts with vendor_no_reply precision fix, department-first routing, and checked-in benchmark tool
+- Replace Glisse with @zakisheriff/liquid-glass real Snell refraction on sidebar/panels, clear non-milky glass tokens, and GPU shimmer/spring motion
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

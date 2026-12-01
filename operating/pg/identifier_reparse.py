@@ -245,6 +245,14 @@ def _meta(db: sqlite3.Connection) -> dict[str, Any]:
     return {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM meta")}
 
 
+def _cells_refused(cur: Any, fields: Any) -> None:
+    """The staged cells are written plaintext: none of a declared personal field while the
+    cells switch is not off (``cells.refuse_declared``; unset: no import, no query)."""
+    if os.environ.get("PLX_CELLS_CRYPTO"):
+        from operating.crypto import cells
+        cells.refuse_declared(cur, sorted(fields), "operating.pg.identifier_reparse")
+
+
 def apply(stage_path: str | Path, dsn: str, *, undo_log: str | None = None,
           chunk: int = CHUNK) -> dict[str, Any]:
     """The staged rows inserted (module docstring)."""
@@ -286,6 +294,7 @@ def apply(stage_path: str | Path, dsn: str, *, undo_log: str | None = None,
                 carriers_ = meta["carriers"]
                 with pg.cursor() as cur:
                     begin(cur)
+                    _cells_refused(cur, {r[1] for r in rows})
                     by_binding: dict[str, list[tuple]] = {}
                     for row in rows:
                         by_binding.setdefault(carriers_[row[11]]["binding"], []).append(row)

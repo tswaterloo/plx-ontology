@@ -155,8 +155,12 @@ class SegmentWriter:
     ``build_segment`` or from a test; every value is checked against the catalog and a row
     outside it stops the build (fail closed: no row is dropped or guessed)."""
 
-    def __init__(self, sealer: Sealer, directory: Path, seg: int, cat: dict[str, Any]):
-        self.sealer, self.directory, self.seg, self.cat = sealer, Path(directory), seg, cat
+    def __init__(self, sealer: Optional[Sealer], directory: Optional[Path], seg: int,
+                 cat: dict[str, Any]):
+        """``sealer`` None: a delta segment of the search process (``delta``), kept in its
+        memory only (``arrays`` and ``vectors``): nothing is written."""
+        self.sealer, self.seg, self.cat = sealer, seg, cat
+        self.directory = Path(directory) if directory is not None else None
         self.units = {k: i for i, k in enumerate(cat["units"])}
         self.kinds = {k: i for i, k in enumerate(cat["kinds"])}
         self.marks = {m: i for i, m in enumerate(cat["markings"])}
@@ -164,8 +168,10 @@ class SegmentWriter:
         if self.dim <= 0 or self.dim % 64:
             raise BuildError("the vector dimension must be a positive multiple of 64")
         self.name = f"s{seg:04d}"
-        self.vec_writer = RecordWriter(sealer, self.directory / f"{self.name}.vec",
-                                       f"{self.name}.vec", self.dim * 2)
+        self.vec_writer = (RecordWriter(sealer, self.directory / f"{self.name}.vec",
+                                        f"{self.name}.vec", self.dim * 2)
+                           if sealer is not None else None)
+        self.vec_rows: list[bytes] = []
         self.ids: list[bytes] = []
         self.d_unit, self.d_marks, self.d_kind = array("H"), array("B"), array("B")
         self.d_item, self.d_len, self.v_doc = array("q"), array("i"), array("i")
@@ -220,18 +226,39 @@ class SegmentWriter:
             vec = np.asarray(vector, dtype="<f2")
             if vec.shape != (self.dim,) or not np.all(np.isfinite(vec)):
                 raise BuildError("an embedding of another dimension or not finite")
-            self.vec_writer.add(vec.tobytes())
+            if self.vec_writer is not None:
+                self.vec_writer.add(vec.tobytes())
+            else:
+                self.vec_rows.append(vec.tobytes())
             self._pending.append(vec)
             self.v_doc.append(doc)
             if len(self._pending) >= 4096:
                 self.codes.append(idx.sign_bits(np.stack(self._pending)))
                 self._pending = []
 
+    def vectors(self) -> np.ndarray:
+        """A memory segment's full vectors, (n_vec, dim * 2) bytes, in its vector order."""
+        if not self.vec_rows:
+            return np.zeros((0, self.dim * 2), np.uint8)
+        return np.frombuffer(b"".join(self.vec_rows), dtype=np.uint8).reshape(
+            len(self.vec_rows), self.dim * 2)
+
     def finish(self) -> dict[str, Any]:
+        arrays = self.arrays()
+        n = len(self.ids)
+        vec_meta = self.vec_writer.close()
+        metas = {k: self.sealer.write_array(self.directory / f"{self.name}.{k}",
+                                            f"{self.name}.{k}", v) for k, v in arrays.items()}
+        return {"name": self.name, "seg": self.seg, "n_docs": n,
+                "n_vec": int(arrays["codes"].shape[0]), "n_postings": int(len(arrays["post_tf"])),
+                "n_lexemes": int(len(arrays["lex_hash"])), "arrays": metas, "vectors": vec_meta}
+
+    def arrays(self) -> dict[str, np.ndarray]:
+        """The segment's arrays (what ``finish`` seals; a delta segment keeps them as they
+        are)."""
         if self._pending:
             self.codes.append(idx.sign_bits(np.stack(self._pending)))
             self._pending = []
-        vec_meta = self.vec_writer.close()
         n = len(self.ids)
         lexemes = list(self.lexdict)
         hashes = np.array([idx.lexeme_hash(l) for l in lexemes], dtype=np.int64)
@@ -286,11 +313,7 @@ class SegmentWriter:
             "hdr_z": hdr_z,
             "hdr_z_offs": hdr_z_offs,
         }
-        metas = {k: self.sealer.write_array(self.directory / f"{self.name}.{k}",
-                                            f"{self.name}.{k}", v) for k, v in arrays.items()}
-        return {"name": self.name, "seg": self.seg, "n_docs": n,
-                "n_vec": int(arrays["codes"].shape[0]), "n_postings": int(len(pdoc)),
-                "n_lexemes": len(lexemes), "arrays": metas, "vectors": vec_meta}
+        return arrays
 
 
 def _snapshot_tx(conn: Any, snapshot_id: str) -> None:
@@ -398,8 +421,8 @@ def build(dsn: str, out: Path, *, dev_key_file: Optional[str], workers: int,
         "SELECT pg_export_snapshot(), pg_current_snapshot()::text").fetchone()
     cat = catalog(hold)
     cat["snapshot_id"] = snapshot_id
-    from operating.sealed_search.candidates import WRITE_STAMP
-    cat["cutoff"] = {"column": WRITE_STAMP, "snapshot": snap}
+    from operating.sealed_search.candidates import cutoff
+    cat["cutoff"] = cutoff(snap)
     blocks = cat["blocks"] if max_blocks is None else min(cat["blocks"], max_blocks)
     ranges = [(i, lo, min(lo + segment_blocks, blocks))
               for i, lo in enumerate(range(0, blocks, segment_blocks))]

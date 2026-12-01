@@ -10,8 +10,9 @@ call. Granted when ``free - FLOOR_GB - sum(live reservations) >= gb``.
 ``FLOOR_GB`` is the standby / WAL line: below it the standby's WAL and the served database are
 at risk. ``PLX_DISK_FLOOR_GB_DATA`` (``operating.disk_floor``) may set it for one host.
 
-CLI: ``python3 -m operating.disk_budget status | reserve JOB GB [TTL] | release JOB | check GB``
-(``check`` exits 0 when GB could be granted now, 75 when not, and reserves nothing).
+CLI: ``python3 -m operating.disk_budget status | reserve JOB GB [TTL] | release JOB | check GB
+| floor`` (``check`` exits 0 when GB could be granted now, 75 when not, and reserves nothing;
+``floor`` prints the floor in whole GB and reads no state: the shell guards' line).
 """
 from __future__ import annotations
 
@@ -137,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="disk_budget")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
+    sub.add_parser("floor")
     r = sub.add_parser("reserve")
     r.add_argument("job")
     r.add_argument("gb", type=float)
@@ -146,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check")
     c.add_argument("gb", type=float)
     args = ap.parse_args(argv)
+    if args.cmd == "floor":
+        print(f"{floor_gb():.0f}")
+        return 0
     if args.cmd == "status":
         print(json.dumps(status()))
         return 0

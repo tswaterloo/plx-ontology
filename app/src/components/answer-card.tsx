@@ -24,7 +24,7 @@ import { InstructionPart, type InstructAsk } from "./instruction-part";
 import { ClarifyPart, type ClarifyReply } from "./clarify-part";
 import { AskOrganizer } from "./ask-organize";
 import { AskSchedulePopover } from "./ask-schedule-popover";
-import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton } from "./ask-answer-actions";
+import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
 import { Inlines, RichText } from "./rich-text";
 import { CiteNumbers, EvidenceDrawer, SourceChips, sourceName } from "./source-chip";
@@ -1178,6 +1178,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             <FreshnessLabel freshness={a.freshness} used={usedSystems} />
           </div>
           {!a.clarify && <CopyMarkdownButton answer={a} question={turn.question} className={quietButton} />}
+          {!a.clarify && <ReadAloudButton answer={a} question={turn.question} className={quietButton} />}
           {!a.clarify && <SaveButton question={turn.question} href={`/ask?c=${encodeURIComponent(a.conversation_id)}`} />}
           {!a.clarify && <PortToChartsButton answer={a} chart={(a.charts ?? [])[0]} question={turn.question} className={quietButton} />}
           {!a.clarify && <PortToSwitchButton answer={a} question={turn.question} className={quietButton} />}

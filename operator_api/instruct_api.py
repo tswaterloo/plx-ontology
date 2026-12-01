@@ -54,6 +54,7 @@ from . import models as m
 from .ask_drafts import CARD_PREFIX, draft_card
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world
 from operating.crypto import app_seal
 
 REFUSED = {
@@ -1093,6 +1094,7 @@ class InstructMixin(ia.InstructAssistMixin):
                                    "before", "after", "problems", "missing",
                                    "preview_hash")})
 
+    @outside_world
     def upload_approve(self, reader: Reader, upload_id: str, body: m.UploadApprove
                        ) -> m.UploadPreview:
         """Your approval of the upload as previewed, re-checked now; recorded as would
@@ -1571,6 +1573,7 @@ class InstructMixin(ia.InstructAssistMixin):
         except Exception:  # noqa: BLE001 - fall back to durable UploadDesk upload_id
             return upload_id
 
+    @outside_world
     def sharepoint_upload_artifact(
         self,
         reader: Reader,

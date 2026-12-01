@@ -25,6 +25,7 @@ from operating import workflows as wf
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import outside_world
 
 # the modes the owner sets here; Auto is each person's own switch (``autopilot_opt_in``)
 SERVER_MODES: tuple[str, ...] = ("off", "draft")
@@ -253,6 +254,7 @@ class AutopilotStudioMixin:
         return m.AutopilotSchedules(schedules=out, notes=[] if out else [
             "No scheduled workflow is registered."])
 
+    @outside_world
     def autopilot_set_mode(self, reader: Reader, workflow: str, body: m.AutopilotModeRequest
                            ) -> m.AutopilotWorkflowDetail:
         """Off and draft through the owner-only stop switch (draft: back on, acting for

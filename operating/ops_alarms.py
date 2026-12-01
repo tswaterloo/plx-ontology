@@ -109,6 +109,7 @@ from . import ops_health, ops_notify
 from . import ops_alarms_backup as _backup_stores
 from . import ops_alarms_delta as _delta_steps
 from . import ops_alarms_coverage as _coverage
+from . import ops_alarms_invoices as _invoices
 from . import ops_alarms_timers as _timers
 from .ops_health import Check, _check, _minutes, targets
 
@@ -165,6 +166,7 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "ask_canary": "Live Ask canary",
           "exclusion_leak": "People exclusion leak scan",
           "maintenance_window": "Planned maintenance", _coverage.NAME: _coverage.LABEL,
+          _invoices.NAME: _invoices.LABEL, "mounts": "Disk mounts",
           **_backup_stores.LABELS}
 # systemd's own result words, said plainly in the alarm line
 _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out of time",
@@ -179,7 +181,8 @@ PREFIX_LABELS = (("credential_expiry:", "Credential expiry"),
                  ("served_lag:", "Captured but not served"),
                  ("applied_lag", "Captured but not in the ontology"),
                  ("alarm_check_error:", "Alarm check failed"),
-                 (_delta_steps.PREFIX, _delta_steps.LABEL), *_timers.LABELS)
+                 (_delta_steps.PREFIX, _delta_steps.LABEL),
+                 (_delta_steps.AWAITED, _delta_steps.AWAITED_LABEL), *_timers.LABELS)
 
 
 # ---- probes (injected in tests) ----------------------------------------------------------
@@ -280,6 +283,8 @@ class Probes:
     pg_follow: bool = True   # ops_health's Postgres-copy check opens its own connection
     disk_usage: Callable[[str], tuple[int, int]] = field(default=lambda p: disk_usage(p))
     pg_size: Callable[[str], int] = field(default=lambda dsn: pg_size(dsn))
+    pg_tables: Callable[[str], dict[str, int]] = field(
+        default=lambda dsn: pg_table_sizes(dsn))
     pg_health: Callable[[str], dict[str, Any]] = field(
         default=lambda dsn: pg_health_probe(dsn))
     drift: Callable[[], list[str]] = field(
@@ -1534,6 +1539,8 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     if dsn and probes.pg_follow:   # each business view: failing, quarantined or behind
         from operating.pg import view_state
         checks += guarded("view_state", lambda: view_state.alarm_checks(dsn))
+        checks += guarded("invoice_lines", lambda: _invoices.invoice_line_checks(
+            dsn, now, t, held))
     checks += guarded("jobq", lambda: jobq_checks(state, now))
     checks += guarded("autopilot", lambda: autopilot_checks(state, now))
     checks += guarded("entry_holds", lambda: entry_holds_checks(state, now))
@@ -1541,6 +1548,8 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     checks += guarded("delta_cycle", lambda: delta_cycle_checks(state, now, t))
     checks += guarded("delta_steps", lambda: _delta_steps.delta_step_checks(
         _delta_cycles(state)))
+    checks += guarded("delta_awaited", lambda: _delta_steps.awaited_checks(
+        _delta_cycles(state), now))
     checks += guarded("app_sessions", lambda: app_sessions_checks(state, environ))
     checks += guarded("graph_subscriptions", lambda: graph_subscription_checks(state, now))
     checks += guarded("outcomes", lambda: outcome_checks(state, now, t, probes, dsn, held,
@@ -1570,8 +1579,9 @@ from .ops_alarms_slow import (  # noqa: E402,F401
     DISK_ENV, DRIFT_EVERY_DAYS, FORECAST_TIERS, GROWTH_EVERY_MINUTES, GROWTH_KEEP_DAYS,
     GROWTH_MIN_SAMPLES, GROWTH_MIN_SPAN_HOURS, GROWTH_WINDOW_DAYS, PG_DATA_ENV,
     PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_SIZE_SQL, _gb, _norm, _PIN, _slope_per_day,
-    disk_usage, drift_check, drift_findings, forecast_checks, growth_sample,
-    pg_health_checks, pg_health_probe, pg_size, slow_checks)
+    disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_sample,
+    mount_check, pg_health_checks, pg_health_probe, pg_size, pg_table_sizes, slow_checks,
+    table_sample, top_growers)
 from .ops_alarms_pauses import (  # noqa: E402,F401
     MAINTENANCE_FILE, MAINTENANCE_KEYS, MAX_PAUSE_HOURS, PAUSE_FILE, UNPAUSABLE, _et,
     pause_for, read_maintenance, read_pauses, set_maintenance, set_pause)
@@ -1707,7 +1717,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
 
 
 SLOW_KEYS = ("growth", "pg_health", "drift", "load_samples",
-             "truth_checked", "timer_runs")
+             "truth_checked", "timer_runs", _invoices.HELD_KEY)
 
 
 def notify(held: Mapping[str, Any], checks: Sequence[Check], now: datetime,

@@ -11,7 +11,7 @@ User=plx-search
 Group=plx-workbench
 Environment=PLX_KMS_REGION=us-east-1
 EnvironmentFile=/etc/plx/sealed-search.env
-ExecStart=/usr/bin/env python3 -m operating.sealed_search.server --dir ${PLX_SEALED_SEARCH_DIR} --socket /run/plx-search/%i.sock --allowed-uid ${PLX_API_UID}
+ExecStart=/usr/bin/env python3 -m operating.sealed_search.server --dir ${PLX_SEALED_SEARCH_DIR} --socket /run/plx-search/%i.sock --allowed-uid ${PLX_API_UID} --aux ${PLX_SEALED_SEARCH_AUX} --follow-dsn ${PLX_SEALED_SEARCH_FOLLOW_DSN}
 LimitMEMLOCK=infinity
 LimitCORE=0
 MemorySwapMax=0

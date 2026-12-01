@@ -51,6 +51,8 @@ DEV_SESSION_SECONDS = 8 * 60 * 60          # idle window: each use slides it for
 DEV_SESSION_MAX_SECONDS = 24 * 60 * 60     # but never past a day from sign-in
 MAX_DEV_SESSIONS = 256
 SESSION_STORE_FILE = "app-sessions.json"   # in the state directory (``DevAuth.store_path``)
+# an Entra-mode API's service sessions (``EntraAuth.service_auth``), apart from any dev store
+SERVICE_STORE_FILE = "app-service-sessions.json"
 SESSION_STORE_SCHEMA = "plx.app_sessions.v1"
 # The store's health, next to it: written by the API on every change of state (and at start),
 # read by ``operating.ops_alarms`` (``app_sessions_store``: the /ops page and the alarm mail).
@@ -139,12 +141,25 @@ class EntraAuth:
             raise ValueError("entra_resource_tenant_must_equal_the_policy_tenant")
         self.resource, self.resolver, self.replay_guard = resource, resolver, replay_guard
         self.clock = clock
+        # service sessions (``operator_api.service_login``): a ``DevAuth`` over service
+        # tickets only, its cookie set by POST /api/auth/service-login; None: no service
+        # session is served (``make_auth`` sets both)
+        self.service_auth: Optional[DevAuth] = None
+        self.service_login: Any = None
 
     def authenticate(self, headers: Mapping[str, str], cookies: Mapping[str, str]) -> Reader:
         from operating import oidc_auth
 
         scheme, _, token = (headers.get("authorization") or "").partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
+            if self.service_auth is not None and cookies.get(SESSION_COOKIE):
+                # no Microsoft token: only a service session's cookie (its identity refuses
+                # a person's ticket on every request), read as the API's own mode so its
+                # pages are the reader's own kept pages
+                found = self.service_auth.authenticate(headers, cookies)
+                if found.session.service is None:   # never: refused by its identity
+                    raise AuthRequired("sign_in_required")
+                return Reader(found.session, self.mode, found.display_name, found.email)
             raise AuthRequired("sign_in_required")
         now = int(self.clock())
         try:
@@ -740,6 +755,9 @@ class DevAuth:
             else:
                 session = (self.sign_in_identity if signing_in else self.ticket_identity)(ticket)
         except SessionIdentityRefused as refused:
+            if getattr(refused, "reason", None) in ("service_off", "service_ticket_required"):
+                # a service session's own refusals (``operator_api.service_login``)
+                raise AuthRequired(refused.reason, 403) from None
             # An expired, revoked or malformed ticket is the link's fault, not the person's
             # access: at sign-in the link is refused, later the session has ended (the
             # reason itself is never returned).

@@ -21,6 +21,7 @@ import {
 } from "@/lib/ask-commands";
 import { cn } from "@/lib/cn";
 import { useGlass, useLiquidGlide } from "@/app/(w)/glass";
+import { VoiceMicButton } from "./voice-mic-button";
 import {
   ArrowLeft,
   BarChart3,
@@ -79,6 +80,9 @@ export interface AskCommandBarProps {
   onSelectSkill?: (skill: AskSkillSpec) => void;
   /** Optional file attachment trigger tucked cleanly into the compact `+` Tools popover. */
   onAttachClick?: () => void;
+  /** Optional voice dictation callback when rendered standalone outside AskBox. */
+  onVoiceTranscript?: (text: string) => void;
+  onVoiceInterim?: (interim: string) => void;
   /** Optional department scopes rendered as a single compact `Scope: All Petra ▾` dropdown pill. */
   scopes?: readonly AskScopeOption[];
   scopeId?: string;
@@ -144,6 +148,8 @@ export function AskCommandBar({
   onSelectCommand,
   onSelectSkill,
   onAttachClick,
+  onVoiceTranscript,
+  onVoiceInterim,
   scopes,
   scopeId = "all",
   onScopeChange,
@@ -786,6 +792,16 @@ export function AskCommandBar({
                 <span>{activeFormatSpec.label}</span>
                 <ChevronDown className="size-3 text-muted" aria-hidden />
               </button>
+            )}
+
+            {onVoiceTranscript && (
+              <VoiceMicButton
+                onTranscript={onVoiceTranscript}
+                onInterim={onVoiceInterim}
+                disabled={disabled}
+                size="sm"
+                data-testid="command-bar-voice-mic"
+              />
             )}
           </div>
         </div>

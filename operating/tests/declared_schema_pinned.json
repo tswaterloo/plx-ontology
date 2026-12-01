@@ -797,6 +797,24 @@
   ],
   "delta_state": [
    [
+    "index",
+    "awaited_by_record",
+    "awaited",
+    "CREATE INDEX awaited_by_record ON awaited (source, key)"
+   ],
+   [
+    "index",
+    "awaited_by_since",
+    "awaited",
+    "CREATE INDEX awaited_by_since ON awaited (since)"
+   ],
+   [
+    "table",
+    "awaited",
+    "awaited",
+    "CREATE TABLE awaited (target TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL, since TEXT NOT NULL, PRIMARY KEY (target, source, key))"
+   ],
+   [
     "table",
     "changed",
     "changed",

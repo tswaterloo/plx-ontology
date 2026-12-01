@@ -160,7 +160,8 @@ def bucket(scope: str, buckets: int) -> str:
 
 
 def prepare(dsn: str, work: Path, with_tokens: bool = True, buckets: int = 0,
-            tokens_only: bool = False) -> None:
+            tokens_only: bool = False, cells_only: bool = False) -> None:
+    """``cells_only``: the value cells alone (no biz.records labels: tools/cells_delta_bench)."""
     from operating.crypto import cells
     from operating.crypto.classes import DataClass
     from operating.crypto.envelope import Envelope, Field
@@ -178,10 +179,12 @@ def prepare(dsn: str, work: Path, with_tokens: bool = True, buckets: int = 0,
     t = time.perf_counter()
     conn.execute("CREATE INDEX IF NOT EXISTS value_cells_words ON ontology.value_cells USING gin "
                  "(ontology.sq_words(value)) WHERE value_num IS NULL AND value IS NOT NULL")
-    conn.execute("CREATE INDEX IF NOT EXISTS records_label_trgm ON biz.records USING gin "
-                 "(label gin_trgm_ops)")
-    conn.execute("CREATE INDEX IF NOT EXISTS records_type_label ON biz.records (type, label text_pattern_ops)")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS records_rid ON biz.records (rid)")
+    if not cells_only:
+        conn.execute("CREATE INDEX IF NOT EXISTS records_label_trgm ON biz.records USING gin "
+                     "(label gin_trgm_ops)")
+        conn.execute("CREATE INDEX IF NOT EXISTS records_type_label ON biz.records (type, label "
+                     "text_pattern_ops)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS records_rid ON biz.records (rid)")
     log(f"plain indexes {time.perf_counter() - t:.0f} s")
     ids = {}
     for p, f, _k in cells.declared():
@@ -236,39 +239,40 @@ def prepare(dsn: str, work: Path, with_tokens: bool = True, buckets: int = 0,
         t = time.perf_counter()
         conn.execute("CREATE INDEX value_word_tokens_gin ON ontology.value_word_tokens USING gin (toks)")
         log(f"token index {time.perf_counter() - t:.0f} s")
-    # biz.records: the selection's label sealed (scope: its access class)
-    conn.execute("DROP TABLE IF EXISTS biz.records_s CASCADE")
-    conn.execute(f"CREATE TABLE {RECORDS_S} AS SELECT r.*, NULL::bytea AS label_enc "
-                 "FROM biz.records r")
-    rows = conn.execute(f"SELECT rid, label, access_class FROM biz.records WHERE {SELECTION} "
-                        "AND label IS NOT NULL").fetchall()
-    log(f"sealing {len(rows)} labels")
-    gtok = Tokens(ring.index_root(), "label-gram") if with_tokens else None
-    sealed, grams = [], []
-    for rid, label, ac in rows:
-        scope = label_scope(ac)
-        sealed.append((rid, env.seal(Field(DataClass.COMMS, "biz.records", "label_enc", scope),
-                                     str(rid), label, "2026-12")))
-        if gtok is not None:
-            grams.append((rid, " ".join(f"'{t}'" for t in sorted(
-                gram_tokens(gtok, bucket(scope, buckets), label)))))
-    with conn.cursor() as cur:
-        cur.execute("CREATE TEMP TABLE l (rid bigint, blob bytea)")
-        with cur.copy("COPY l FROM STDIN") as cp:
-            for r in sealed:
-                cp.write_row(r)
-        cur.execute("UPDATE biz.records_s r SET label = NULL, label_enc = l.blob FROM l WHERE r.rid = l.rid")
-        log(f"labels sealed {cur.rowcount}")
-    conn.execute("CREATE UNIQUE INDEX records_s_rid ON biz.records_s (rid)")
-    conn.execute("CREATE INDEX records_s_label_trgm ON biz.records_s USING gin (label gin_trgm_ops)")
-    conn.execute("CREATE INDEX records_s_type_label ON biz.records_s (type, label text_pattern_ops)")
-    if with_tokens:
-        conn.execute("DROP TABLE IF EXISTS biz.record_label_tokens")
-        conn.execute(f"CREATE TABLE {LABEL_TOKENS} (rid bigint PRIMARY KEY, toks tsvector)")
-        with conn.cursor() as cur, cur.copy("COPY biz.record_label_tokens FROM STDIN") as cp:
-            for r in grams:
-                cp.write_row(r)
-        conn.execute("CREATE INDEX record_label_tokens_gin ON biz.record_label_tokens USING gin (toks)")
+    if not cells_only:
+        # biz.records: the selection's label sealed (scope: its access class)
+        conn.execute("DROP TABLE IF EXISTS biz.records_s CASCADE")
+        conn.execute(f"CREATE TABLE {RECORDS_S} AS SELECT r.*, NULL::bytea AS label_enc "
+                     "FROM biz.records r")
+        rows = conn.execute(f"SELECT rid, label, access_class FROM biz.records WHERE {SELECTION} "
+                            "AND label IS NOT NULL").fetchall()
+        log(f"sealing {len(rows)} labels")
+        gtok = Tokens(ring.index_root(), "label-gram") if with_tokens else None
+        sealed, grams = [], []
+        for rid, label, ac in rows:
+            scope = label_scope(ac)
+            sealed.append((rid, env.seal(Field(DataClass.COMMS, "biz.records", "label_enc", scope),
+                                         str(rid), label, "2026-12")))
+            if gtok is not None:
+                grams.append((rid, " ".join(f"'{t}'" for t in sorted(
+                    gram_tokens(gtok, bucket(scope, buckets), label)))))
+        with conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE l (rid bigint, blob bytea)")
+            with cur.copy("COPY l FROM STDIN") as cp:
+                for r in sealed:
+                    cp.write_row(r)
+            cur.execute("UPDATE biz.records_s r SET label = NULL, label_enc = l.blob FROM l WHERE r.rid = l.rid")
+            log(f"labels sealed {cur.rowcount}")
+        conn.execute("CREATE UNIQUE INDEX records_s_rid ON biz.records_s (rid)")
+        conn.execute("CREATE INDEX records_s_label_trgm ON biz.records_s USING gin (label gin_trgm_ops)")
+        conn.execute("CREATE INDEX records_s_type_label ON biz.records_s (type, label text_pattern_ops)")
+        if with_tokens:
+            conn.execute("DROP TABLE IF EXISTS biz.record_label_tokens")
+            conn.execute(f"CREATE TABLE {LABEL_TOKENS} (rid bigint PRIMARY KEY, toks tsvector)")
+            with conn.cursor() as cur, cur.copy("COPY biz.record_label_tokens FROM STDIN") as cp:
+                for r in grams:
+                    cp.write_row(r)
+            conn.execute("CREATE INDEX record_label_tokens_gin ON biz.record_label_tokens USING gin (toks)")
     conn.execute("ALTER TABLE ontology.value_cells RENAME TO value_cells_p")
     conn.execute("ALTER TABLE ontology.value_cells_s RENAME TO value_cells")
     conn.execute("VACUUM ANALYZE")

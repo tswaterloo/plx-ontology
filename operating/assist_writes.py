@@ -196,6 +196,7 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
             "attach_purchase_order": "attach_purchase_order",
             "purchase_order_attach": "attach_purchase_order",
             "create_sales_order": "create_sales_order",
+            "new_sales_order": "create_sales_order",
             "sales_order_create": "create_sales_order",
             "so_create": "create_sales_order",
             "update_sales_order": "update_sales_order",
@@ -218,70 +219,22 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
             "attach_sales_invoice": "attach_sales_invoice",
             "sales_invoice_attach": "attach_sales_invoice",
             "create_quote": "create_quote",
+            "prepare_sales_quote": "create_quote",
             "sales_quote_create": "create_quote",
             "quote_create": "create_quote",
             "update_quote": "update_quote",
             "sales_quote_update": "update_quote",
             "record_receipt": "record_receipt",
+            "receive_po": "record_receipt",
             "purchase_receipt_create": "record_receipt",
             "warehouse_receipt_create": "record_receipt",
             "update_inventory": "update_inventory",
             "inventory_adjustment": "update_inventory",
             "record_qc": "record_qc",
+            "qc_lot_release": "record_qc",
         }
         if op_snake in exact:
             return exact[op_snake]
-        src = op_low or hint
-        is_po = bool(re.search(r"\b(?:purchase\s*orders?|po\b|po[\s#-]*\d)", src))
-        is_so = bool(re.search(r"\b(?:sales\s*orders?|so\b|so[\s#-]*\d)", src))
-        is_inv = bool(re.search(r"\b(?:sales\s*invoice|invoice)\b", src))
-        is_quote = bool(re.search(r"\b(?:quote|quotation)\b", src))
-        is_receipt = bool(re.search(r"\b(?:receipt|receive|receiving)\b", src))
-        is_qc = bool(re.search(r"\b(?:qc|quality\s*(?:hold|release|check)|lot\s*release)\b", src))
-        is_stock = bool(re.search(r"\b(?:inventory|stock|cycle\s*count|adjustment)\b", src))
-        is_line = bool(re.search(r"\bline\b", src))
-        is_charge = bool(re.search(r"\b(?:charge|freight|fee)\b", src))
-        is_comment = bool(re.search(r"\b(?:comment|note)\b", src))
-        is_attach = bool(re.search(r"\battach", src))
-        is_delete = bool(re.search(r"\b(?:delete|cancel|remove|void)\b", src))
-        is_create = bool(re.search(r"\b(?:create|new|draft|enter|raise|issue|add|open|prepare|generate)\b", src))
-        is_update = bool(re.search(r"\b(?:update|edit|modify|change|revise|adjust|set|move)\b", src))
-
-        if is_quote:
-            return "update_quote" if (is_update and not is_create) else "create_quote"
-        if is_receipt:
-            return "record_receipt"
-        if is_qc:
-            return "record_qc"
-        if is_po:
-            if is_delete:
-                return "delete_purchase_order"
-            if is_attach:
-                return "attach_purchase_order"
-            if is_comment:
-                return "comment_purchase_order"
-            if is_line:
-                return "update_purchase_order_line" if (is_update and not is_create) else "add_purchase_order_line"
-            return "update_purchase_order" if (is_update and not is_create) else "create_purchase_order"
-        if is_so:
-            if is_delete:
-                return "delete_sales_order"
-            if is_attach:
-                return "attach_sales_order"
-            if is_charge:
-                return "add_sales_order_charge"
-            if is_comment:
-                return "comment_sales_order"
-            if is_line:
-                return "update_sales_order_line" if (is_update and not is_create) else "add_sales_order_line"
-            return "update_sales_order" if (is_update and not is_create) else "create_sales_order"
-        if is_inv:
-            if is_attach:
-                return "attach_sales_invoice"
-            if is_charge:
-                return "add_sales_invoice_charge"
-        if is_stock:
-            return "update_inventory"
         return op_snake
 
     if system == "portal":
@@ -308,19 +261,6 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
         }
         if op_snake in exact_portal:
             return exact_portal[op_snake]
-        src = op_low or hint
-        if "release" in src or "shipment" in src:
-            return "update_ship_release" if any(w in src for w in ("update", "edit", "change", "reschedule")) else "create_ship_release"
-        if "contact" in src:
-            return "update_contact" if any(w in src for w in ("update", "edit", "change")) else "create_contact"
-        if "location" in src or "address" in src:
-            return "update_location" if any(w in src for w in ("update", "edit", "change")) else "create_location"
-        if "note" in src or "comment" in src or "activity" in src:
-            return "add_note"
-        if re.search(r"\b(?:purchase\s*order|po\b)", src):
-            return "update_purchase_order"
-        if any(w in src for w in ("order", "status", "date", "update", "eta")):
-            return "update_order"
         return op_snake
 
     if system == "sharepoint":
@@ -329,13 +269,6 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
             "file_upload": "upload_document",
             "upload_file": "upload_document",
             "put_file": "upload_document",
-            "create_folder": "create_folder",
-            "folder_create": "create_folder",
-            "make_folder": "create_folder",
-            "new_folder": "create_folder",
-            "replace_document": "replace_document",
-            "file_replace": "replace_document",
-            "replace_file": "replace_document",
             "create_list_item": "create_list_item",
             "list_item_create": "create_list_item",
             "update_list_item": "update_list_item",
@@ -343,15 +276,6 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
         }
         if op_snake in exact_sp:
             return exact_sp[op_snake]
-        src = op_low or hint
-        if "folder" in src and not any(w in src for w in ("upload", "file", "doc", "list", "item")):
-            return "create_folder"
-        if "list" in src or "row" in src or "item" in src:
-            return "update_list_item" if any(w in src for w in ("update", "edit", "change")) else "create_list_item"
-        if "replace" in src or "overwrite" in src:
-            return "replace_document"
-        if any(w in src for w in ("upload", "file", "doc", "save", "post", "add", "store")):
-            return "upload_document"
         return op_snake
 
     if system == "calendar":
@@ -369,18 +293,12 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
         }
         if op_snake in exact_cal:
             return exact_cal[op_snake]
-        src = op_low or hint
-        if any(w in src for w in ("accept", "decline", "tentative", "respond", "rsvp")):
-            return "respond_meeting"
-        if any(w in src for w in ("update", "reschedule", "move", "change", "edit")):
-            return "update_meeting"
-        if any(w in src for w in ("schedule", "book", "create", "new", "invite", "meeting", "event", "call")):
-            return "schedule_meeting"
         return op_snake
 
     if system == "mc":
         exact_mc = {
             "add_note": "add_note",
+            "add_progress_note": "add_note",
             "task_note": "add_note",
             "update_task": "update_task",
             "task_update": "update_task",
@@ -389,24 +307,12 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
         }
         if op_snake in exact_mc:
             return exact_mc[op_snake]
-        src = op_low or hint
-        if any(w in src for w in ("approve", "reject", "approval", "gate", "decide")):
-            return "decide_approval"
-        if any(w in src for w in ("label", "priority", "title", "update", "edit")):
-            return "update_task"
-        if any(w in src for w in ("note", "comment", "progress")):
-            return "add_note"
         return op_snake
 
     if system == "filemaker":
         if op_snake in ("record_create", "create_record"):
             return "create_record"
         if op_snake in ("record_edit", "update_record", "edit_record"):
-            return "update_record"
-        src = op_low or hint
-        if any(w in src for w in ("create", "new", "add")):
-            return "create_record"
-        if any(w in src for w in ("edit", "update", "change", "modify")):
             return "update_record"
         return op_snake
 

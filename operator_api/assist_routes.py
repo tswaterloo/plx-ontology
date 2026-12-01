@@ -37,6 +37,7 @@ from starlette.convertors import Convertor, register_url_convertor
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
+from .service_login import refuse_walk
 
 LOG = logging.getLogger(__name__)
 
@@ -1087,6 +1088,10 @@ def decide_matter(backend: Any, reader: Reader, item_id: str,
     Nothing is sent."""
     found = _matter(backend, reader, item_id)
     if found["legacy"]:
+        if body.decision == "accept":
+            # the legacy item's accept runs its actions (``autopilot_decide``): never the
+            # walk's, refused here too so no twin route reaches it
+            refuse_walk(reader)
         item = backend.autopilot_decide(reader, found["legacy"], body)
         if notes is not None:
             notes.autopilot_decided(reader, item)

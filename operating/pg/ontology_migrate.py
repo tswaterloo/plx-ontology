@@ -578,12 +578,17 @@ def _copy_step_values(cur: Any, rows: Sequence[Sequence[Any]], col: Mapping[str,
                    store_ddl.FIELD_COLUMNS, fields)
     kind = _match(cur, "value_kinds", "kind", "value_kinds_kind", store_ddl.KIND_COLUMNS,
                   kinds)
-    return _copy(
-        cur, "value_cells", ("src", "field", "kind", "value", "value_num", "currency",
-                             "currency_citation"),
-        ((src[n], field[n], kind[n], r[col["value"]],
-          _number(r[col["value"]]) if r[col["value_type"]] in NUMERIC else None,
-          r[col["currency"]], r[col["currency_citation"]]) for n, r in enumerate(rows)))
+    columns = ("src", "field", "kind", "value", "value_num", "currency", "currency_citation")
+    cells = ((src[n], field[n], kind[n], r[col["value"]],
+              _number(r[col["value"]]) if r[col["value_type"]] in NUMERIC else None,
+              r[col["currency"]], r[col["currency_citation"]]) for n, r in enumerate(rows))
+    # PLX_CELLS_CRYPTO on: the declared personal fields sealed exactly as the delta writes them
+    # (the same writer; off: None, the same COPY as before)
+    from operating.pg.ontology_delta import _cell_sealer
+    sealer = _cell_sealer(cur)
+    if sealer is None:
+        return _copy(cur, "value_cells", columns, cells)
+    return _copy(cur, "value_cells", sealer.columns(columns), sealer.rows(columns, list(cells)))
 
 
 def _apply_units(cur: Any, layer: Path, record: Mapping[str, Any],

@@ -221,20 +221,52 @@ _ROUTING_DEPARTMENT_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _normalize_department_token(raw: Any) -> tuple[str, ...]:
+    """Map one Portal department code or org/people department label to canonical routing codes."""
+    if not isinstance(raw, str):
+        return ()
+    text = raw.strip()
+    if not text:
+        return ()
+    upper = text.upper()
+    if upper in PORTAL_DEPARTMENT_CODES.values():
+        return (upper,)
+    folded = text.casefold()
+    out: list[str] = []
+    direct = PORTAL_DEPARTMENT_CODES.get(folded)
+    if direct:
+        out.append(direct)
+    out.extend(_ROUTING_DEPARTMENT_ALIASES.get(folded, ()))
+    return tuple(dict.fromkeys(out))
+
+
 def _routing_departments_for(
     clearance_departments: Iterable[str] | None,
     department: str | None,
     job_title: str | None,
     *,
+    people_departments: Iterable[str] | None = None,
     full_read: Any = None,
 ) -> frozenset[str]:
-    codes: set[str] = set(clearance_departments or ())
-    dept = department.strip().casefold() if isinstance(department, str) else ""
-    if dept:
-        direct = PORTAL_DEPARTMENT_CODES.get(dept)
-        if direct:
-            codes.add(direct)
-        codes.update(_ROUTING_DEPARTMENT_ALIASES.get(dept, ()))
+    """Resolve alert routing departments with authoritative department priority:
+    1. Portal ``app_user_department_membership`` (``clearance_departments``) and explicit
+       ``people`` department records (``people_departments``) take priority; when present,
+       job-title keyword substrings are not consulted.
+    2. Otherwise, map the directory ``department`` label and fall back to ``job_title``
+       keywords only for employees lacking authoritative department memberships.
+    3. Full-read executives always include ``EXEC`` for alert routing.
+    """
+    authoritative: set[str] = set()
+    for token in clearance_departments or ():
+        authoritative.update(_normalize_department_token(token))
+    for token in people_departments or ():
+        authoritative.update(_normalize_department_token(token))
+    if authoritative:
+        if full_read is not None:
+            authoritative.add("EXEC")
+        return frozenset(authoritative)
+
+    codes: set[str] = set(_normalize_department_token(department))
     if isinstance(job_title, str) and job_title.strip():
         if job_title_matches(job_title, ("purchas", "procure", "buyer", "sourcing")):
             codes.add("PROC")

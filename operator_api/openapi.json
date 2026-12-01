@@ -30930,7 +30930,7 @@
     }
   },
   "info": {
-    "description": "Workbench API for the web app. Every route but auth/config, auth/dev-login and health needs a signed-in reader. Errors are {error:{code,message}}. Generated from operator_api/models.py by `python3 -m operator_api openapi --write`; never edit openapi.json by hand.",
+    "description": "Workbench API for the web app. Every route but auth/config, auth/dev-login, auth/service-login and health needs a signed-in reader. Errors are {error:{code,message}}. Generated from operator_api/models.py by `python3 -m operator_api openapi --write`; never edit openapi.json by hand.",
     "title": "PLX Workbench app API",
     "version": "1.0.0"
   },
@@ -33323,6 +33323,77 @@
           }
         },
         "summary": "Logout",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/service-login": {
+      "post": {
+        "description": "A service session's sign-in (``operator_api.service_login``; docs/ops-walk.md):\na ticket the host minted for a service (the Ask canary, the page measure, an\noperator's walk) opens an HttpOnly session cookie, in every mode. A person's ticket\nis refused (403 ``service_ticket_required``) and not used up; a service switched off\nis refused (403 ``service_off``). Audited, never the ticket.",
+        "operationId": "service_login_route_api_auth_service_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevLoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevLoginResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Service Login Route",
         "tags": [
           "auth"
         ]

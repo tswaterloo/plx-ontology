@@ -236,7 +236,10 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         findings = v.name in comms_findings.SOURCES
         mail = v.name == "emails"
         links = v.name in teams_file_links.SOURCES   # Teams message -> shared file view
-        remade = put(write, f"{dst}.{v.name}", business_comms.view_ddl(v, src, dst),
+        from operating.pg import write_stamp
+        # the write stamp shown where the table has it (the train's): the candidate watermark
+        stamp = write_stamp.stamped(write, f"{src}.{v.name}")
+        remade = put(write, f"{dst}.{v.name}", business_comms.view_ddl(v, src, dst, stamp=stamp),
                      before=(lambda: _drop_dependents(write, v.name, schema))
                      if findings or links or mail else None)
         made |= remade
@@ -251,7 +254,7 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         person = person_schema(schema)
         if write.execute("SELECT to_regnamespace(%s)", (person,)).fetchone()[0] is not None:
             made |= put(write, f"{person}.{v.name}",
-                        business_comms.view_ddl(v, src, person, ai=False),
+                        business_comms.view_ddl(v, src, person, ai=False, stamp=stamp),
                         before=(lambda: _drop_attachments(write, schema)) if mail else None)
             _grant(write, PERSON_READERS, f"SELECT ON {person}.{v.name}")
         _grant(write, COMMS_READERS, f"SELECT ON {dst}.{v.name}")

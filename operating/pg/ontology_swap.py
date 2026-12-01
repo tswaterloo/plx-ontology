@@ -53,12 +53,28 @@ def prepare_next(dsn: str, digest: str | None = None) -> bool:
     return True
 
 
+def dropped_columns(cur: Any) -> list[str]:
+    """Served columns of the moving tables that the next generation's tables lack: columns a
+    later step added in place (``value_cells.value_enc`` by the cells backfill, ``unit`` on
+    the text tables by ``text_units``): the swap would drop them and the data they hold."""
+    cur.execute("SELECT s.table_name || '.' || s.column_name FROM information_schema.columns "
+                "s WHERE s.table_schema = 'ontology' AND s.table_name = ANY(%s) AND NOT EXISTS "
+                "(SELECT 1 FROM information_schema.columns n WHERE n.table_schema = %s AND "
+                "n.table_name = s.table_name AND n.column_name = s.column_name) ORDER BY 1",
+                (list(TABLES), NEXT))
+    return [r[0] for r in cur.fetchall()]
+
+
 def swap(dsn: str, *, lock_timeout_ms: int = 60_000) -> dict[str, Any]:
     """Move ``ontology_next``'s tables into ``ontology`` in one transaction (module
     docstring); returns what moved."""
     import psycopg
     with psycopg.connect(dsn) as pg, pg.cursor() as cur:
         cur.execute(f"SET LOCAL lock_timeout = {int(lock_timeout_ms)}")
+        lost = dropped_columns(cur)
+        if lost:   # a sealed value, a text unit, a write stamp: never dropped by a swap
+            raise RuntimeError(f"swap refused: the next generation lacks served columns "
+                               f"{lost} (load them, or convert them, first)")
         views = {}
         for view in VIEWS:
             cur.execute("SELECT pg_get_viewdef(%s::regclass, true)", (f"ontology.{view}",))

@@ -148,9 +148,7 @@
    "roles": [
     "PROC"
    ],
-   "unmeasured": "not measurable yet: derived on read from the late list (no gap kind of its own); measure on a business day's served list (/data/scratch/alert-precision-1110.md)",
-   "retired": true,
-   "retired_reason": "retired: 0 POs due today across all 11,713 POs, no gap kind of its own (derived on read); strictly redundant with po_late"
+   "unmeasured": "not measurable yet: derived on read from the late list (no gap kind of its own); measure on a business day's served list (/data/scratch/alert-precision-1110.md)"
   },
   {
    "type": "po_undated",
@@ -183,9 +181,7 @@
     "PROC",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 complete and a run alone on the served store 2026-11-10 complete (/data/scratch/alert-precision-1110.md)",
-   "retired": true,
-   "retired_reason": "retired: dead 0-finding detector (0 open and 0 resolved across all runs; only 4 undated confirmations in store)"
+   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 complete and a run alone on the served store 2026-11-10 complete (/data/scratch/alert-precision-1110.md)"
   },
   {
    "type": "vendor_no_reply",
@@ -196,16 +192,14 @@
     "checked": 6,
     "correct": 1,
     "on": "2026-11-30",
-    "source": "live biz.emails thread audit 2026-11-30: 5/6 had vendor replies on sibling/re-subjected threads (Chemsynergy, Croda, Finspot, HGL China); needs cross-thread PO reply matching"
+    "source": "live biz.emails thread audit 2026-11-30: 5/6 had vendor replies on sibling/re-subjected threads (Chemsynergy, Croda, Finspot, HGL China); cross-thread PO/vendor-domain reply matching and draft PO number filtering added, pending post-fix live re-check"
    },
    "actionable": true,
    "default": "off",
    "home": false,
    "roles": [
     "PROC"
-   ],
-   "retired": true,
-   "retired_reason": "retired: 16.7% precision (1/6 live: 5/6 had vendor replies on sibling/re-subjected threads, 4/6 collided with draft PO numbers); superseded by Assist wait matters (563 open) and po_late"
+   ]
   },
   {
    "type": "vendor_terms_unapplied",
@@ -334,9 +328,7 @@
     "OPS",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 0 open on the served list; a tool-call rule (orders_at_risk): a bounded run needs the vendor pass's session, after the build (/data/scratch/alert-precision-1110.md)",
-   "retired": true,
-   "retired_reason": "retired: 0 open findings (only 2 dated late POs in store, neither impacting a customer order); redundant with customer_order_late, promise_date_slip, stock_out_risk, and po_late"
+   "unmeasured": "not measurable yet: 0 open on the served list; a tool-call rule (orders_at_risk): a bounded run needs the vendor pass's session, after the build (/data/scratch/alert-precision-1110.md)"
   },
   {
    "type": "customer_order_late",

@@ -32,7 +32,7 @@ OVER_LIMIT = {
     "integrations/source_mirror.py": 4750,
     "integrations/tests/test_bc_capture.py": 2500,
     "integrations/tests/test_source_mirror.py": 3000,
-    "ontology/delta.py": 3750,
+    "ontology/delta.py": 3690,
     "ontology/identity_scoring.py": 2500,
     "ontology/pg_step_inplace.py": 3250,
     "ontology/project_incremental.py": 2750,

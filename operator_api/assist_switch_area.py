@@ -16,6 +16,7 @@ from . import models as m
 from .errors import UserFacing
 
 from .auth import Reader
+from .service_login import outside_world
 
 
 class AssistSwitchMixin:
@@ -41,6 +42,7 @@ class AssistSwitchMixin:
         assist_switches.write(state, ids, body.choice, cond, datetime.now(timezone.utc))
         return self._area_read(reader)  # type: ignore[attr-defined]
 
+    @outside_world
     def autopilot_always(self, reader: Reader, item_id: str, body: m.AutopilotAlwaysRequest
                          ) -> m.AutopilotArea:
         """"Always do this": the item's category goes to auto for the reader, for every

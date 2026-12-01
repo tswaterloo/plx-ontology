@@ -109,6 +109,38 @@ class RefreshIsolation(unittest.TestCase):
         self.assertIsNotNone(st["last_ok_at"])
         self.assertEqual(self.notes_day()["products"], day1.isoformat())
 
+    def test_a_refresh_that_stops_running_shows_its_views_falling_behind(self):
+        """12-01 live: the refresh was skipped under load from 10:39 AM to 1:07 PM ET and no
+        alarm said so: a view's inputs' newest change was written only by a refresh, so a
+        refresh that does not run left every view looking current. The alarm reads the
+        change feed itself: a change 2 h after the views were last current breaches each
+        view reading its type, and only those."""
+        import psycopg
+        from operating.pg import change_feed
+        bv.refresh(self.dsn, schema=tbv.SCHEMA, as_of=tbv.AS_OF + dt.timedelta(days=7))
+        before = {c["name"]: c["state"] for c in vs.alarm_checks(self.dsn)}
+        current = [n for n in bv.VIEWS if before.get(f"view_behind:{n}") == "ok"]
+        self.assertIn("batches", current)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(change_feed.DDL)
+            try:
+                c.execute("INSERT INTO ontology.change_cycles (name, source, applied_at) "
+                          "VALUES ('t', 'delta', now() + interval '2 hours')")
+                c.execute("INSERT INTO ontology.change_feed (cycle_id, object_id, object_type, "
+                          "kind) SELECT max(cycle_id), 'Batch:x:1', 'Batch', 'c' FROM "
+                          "ontology.change_cycles")
+                after = {c["name"]: c for c in vs.alarm_checks(self.dsn)}
+            finally:
+                c.execute("DROP TABLE IF EXISTS ontology.change_feed, ontology.change_cycles, "
+                          "ontology.change_cursors")
+        for name in current:
+            got = after[f"view_behind:{name}"]
+            if "Batch" in bv.VIEWS[name].reads:
+                self.assertEqual(got["state"], "breach", name)
+                self.assertIn("min behind its inputs", got["detail"])
+            else:
+                self.assertEqual(got["state"], "ok", name)
+
     def test_every_view_failing_is_the_one_run_that_exits_1(self):
         def boom(reader, as_of):
             raise ValueError("all down")

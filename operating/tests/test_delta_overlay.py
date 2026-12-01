@@ -287,6 +287,49 @@ class DeltaOverlayTests(unittest.TestCase):
         self.assertNotIn(BC_NEW, self.ids(self.call("plx.find", {"query": "PO100012"},
                                                     actor=fx.SALES)))
 
+    def test_a_layer_keeps_written_keys_and_reads_under_the_written_form_of_a_stored_policy(self):
+        """Audience tokens on (docs/identity-vault.md 10.2 d): the host's policy holds tokens,
+        the layer's rows written keys; the layer is read under ``audience.written_policy`` of
+        it, so each reader reads exactly the owned objects the written policy gives it (none
+        refused for being written, none granted that the policy does not grant)."""
+        from operating import audience_names
+        from operating.crypto import audience
+        from operating.crypto.blind_index import BlindIndexer
+        layer_ids = [NEW, fx.PO, BC_NEW]
+        kept = self.host.tools.policy
+        self.addCleanup(setattr, self.host.tools, "policy", kept)
+        import dataclasses
+        # the fixture's policy with its units granted by exact keys (what a token policy
+        # keys by token): the PO family to both readers, the BC orders to finance only
+        written = dataclasses.replace(fx.POLICY, audiences={
+            "api:public.app_purchase_order": frozenset({"sales", "finance_clerk"}),
+            "bc:company_a/purchaseOrders": frozenset({"finance_clerk"}),
+            "mail:*": frozenset({"sales"})})
+        self.host.tools.policy = written
+        want = {}
+        for actor in (fx.FULL, fx.SALES):
+            layer = delta_overlay._open_layer(str(self.delta), self.host.tools.store.meta(),
+                                              self.host.tools)
+            self.assertIsNotNone(layer)
+            want[actor] = layer.readable(actor, layer_ids)
+            layer.close()
+        self.assertIn(BC_NEW, want[fx.FULL])
+        self.assertNotIn(BC_NEW, want[fx.SALES])
+        tok = audience.Tokeniser(BlindIndexer(lambda: b"k" * 32))
+        audience.use_tokeniser(tok)
+        self.addCleanup(audience.use_tokeniser, None)
+        self.addCleanup(audience_names.reset)
+        keys = sorted(set(self.host.tools.store.audience_keys()) | {
+            "api:public.app_purchase_order", "bc:company_a/purchaseOrders"})
+        audience_names.replace({tok.key(k): k for k in keys if tok.key(k) != k}, active=True)
+        self.host.tools.policy = audience.token_policy(written)
+        self.assertTrue(any(audience_names.is_token(k) for k in self.host.tools.policy.audiences))
+        for actor in (fx.FULL, fx.SALES):
+            layer = delta_overlay._open_layer(str(self.delta), self.host.tools.store.meta(),
+                                              self.host.tools)
+            self.assertEqual(layer.readable(actor, layer_ids), want[actor], actor)
+            layer.close()
+
     def test_an_overlay_of_another_generation_or_unreadable_is_ignored(self):
         for digest, store, fmt in (("sha256:" + "cd" * 32, None, delta_overlay.FORMAT),
                                    (DIGEST, self.delta.parent / "missing.sqlite",

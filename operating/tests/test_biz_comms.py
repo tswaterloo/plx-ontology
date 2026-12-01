@@ -450,8 +450,11 @@ class EmailsThroughTheDoor(unittest.TestCase):
                     pg.execute(f"CREATE TABLE {bv.SCHEMA}.emails_probe ({cols})")
                     at = len(probe.seen)
                     bc.fill(bc.SPECS["emails"], probe, "emails_probe", connect=connect)
-                    built = pg.execute(f"SELECT * FROM {bv.SCHEMA}.emails_probe").fetchall()
-                    served = pg.execute(f"SELECT * FROM {bv.SCHEMA}.emails").fetchall()
+                    # every column but the write stamp (each build's own transaction)
+                    built = pg.execute(f"SELECT (to_jsonb(t) - '{bc.STAMP[0]}')::text FROM "
+                                       f"{bv.SCHEMA}.emails_probe t").fetchall()
+                    served = pg.execute(f"SELECT (to_jsonb(t) - '{bc.STAMP[0]}')::text FROM "
+                                        f"{bv.SCHEMA}.emails t").fetchall()
                     left = [pg.execute("SELECT to_regclass(%s)", (f"{bv.SCHEMA}.{n}",)
                                        ).fetchone()[0] for n in bc.stage_names("emails_probe")]
             finally:   # the readers commit the stage: the rolled-back probe leaves it
@@ -596,8 +599,10 @@ class EmailsThroughTheDoor(unittest.TestCase):
         import time
         import psycopg
         table = f"{bv.SCHEMA}.emails"
+        # every column but the write stamp (the writing transaction, a new one per build)
+        every = f"SELECT (to_jsonb(t) - '{bc.STAMP[0]}')::text FROM {table} t"
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            before = sorted(map(repr, pg.execute(f"SELECT * FROM {table}").fetchall()))
+            before = sorted(r[0] for r in pg.execute(every).fetchall())
         readers, real = [], bc._rows_sql
 
         def rows_sql(*args, **kwargs):   # which reader read a range (each a moment)
@@ -611,7 +616,11 @@ class EmailsThroughTheDoor(unittest.TestCase):
         self.assertGreater(len(set(readers)), 1, "more than one connection read rows")
         self.assertLessEqual(len(set(readers)), 4)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            after = sorted(map(repr, pg.execute(f"SELECT * FROM {table}").fetchall()))
+            after = sorted(r[0] for r in pg.execute(every).fetchall())
+            # every row the build wrote carries its transaction's stamp (the trigger's)
+            self.assertEqual(pg.execute(f"SELECT count(DISTINCT {bc.STAMP[0]}), count(*) "
+                                        f"FILTER (WHERE {bc.STAMP[0]} IS NULL) FROM {table}"
+                                        ).fetchone(), (1, 0))
             for n in bc.stage_names("emails_next"):
                 self.assertIsNone(pg.execute("SELECT to_regclass(%s)", (
                     f"{bv.SCHEMA}.{n}",)).fetchone()[0], n)
@@ -675,13 +684,19 @@ class EmailsThroughTheDoor(unittest.TestCase):
         import psycopg
         table = f"{bv.SCHEMA}.emails"
         # every column: a refresh sets the derived ones by the build's own definitions,
-        # so a refresh of every record reproduces the build row for row (no drift)
-        cols = "*"
+        # so a refresh of every record reproduces the build row for row (no drift); the
+        # write stamp aside: it is the refresh's own transaction, newer than the build's
+        cols = f"(to_jsonb(t) - '{bc.STAMP[0]}')::text"
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            before = sorted(map(repr, pg.execute(f"SELECT {cols} FROM {table}").fetchall()))
+            before = sorted(map(repr, pg.execute(f"SELECT {cols} FROM {table} t").fetchall()))
+            built_xid = pg.execute(f"SELECT max({bc.STAMP[0]}::text::bigint) FROM {table}"
+                                   ).fetchone()[0]
             got = bc.refresh_changed(pg, "emails", {"ver": 0, "link": 0})
-            self.assertEqual(sorted(map(repr, pg.execute(f"SELECT {cols} FROM {table}"
+            self.assertEqual(sorted(map(repr, pg.execute(f"SELECT {cols} FROM {table} t"
                                                          ).fetchall())), before)
+            self.assertEqual(pg.execute(   # every row the refresh wrote is past the build
+                f"SELECT count(*) FROM {table} WHERE {bc.STAMP[0]}::text::bigint <= %s",
+                (built_xid,)).fetchone()[0], 0)
             self.assertEqual(got["rows"], len(before))
             victim = sorted(self.emails)[0]
             pg.execute("INSERT INTO ontology.object_removals (object_id, basis, since) "

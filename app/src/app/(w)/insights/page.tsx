@@ -221,18 +221,60 @@ function InsightsPageInner() {
             />
           </>
         ) : (
-          <div aria-busy data-testid="insights-skeleton">
+          <div aria-busy data-testid="insights-skeleton" className="space-y-4">
+            {/* Workspace tabs + Genie One Command Strip shimmer (matches final dimensions for zero layout shift) */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="skeleton h-8 w-80 rounded-lg" />
+              <div className="flex items-center gap-1.5">
+                <div className="skeleton h-7 w-16 rounded-md" />
+                <div className="skeleton h-7 w-20 rounded-md" />
+                <div className="skeleton h-7 w-24 rounded-md" />
+              </div>
+            </div>
+            <div className="rounded-xl border border-border bg-surface/75 px-3.5 py-3 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="skeleton h-8 w-52 rounded-lg" />
+                <div className="skeleton h-8 min-w-[220px] flex-1 rounded-lg" />
+                <div className="skeleton h-8 w-24 rounded-lg" />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="skeleton h-6 w-20 rounded-md" />
+                <div className="skeleton h-6 w-40 rounded-md" />
+                <div className="skeleton h-6 w-44 rounded-md" />
+                <div className="skeleton h-6 w-36 rounded-md" />
+              </div>
+            </div>
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-              {[4, 4, 4, 6, 6, 12].map((span, i) => (
+              {[
+                { span: 4, h: "min-h-[268px]" },
+                { span: 4, h: "min-h-[268px]" },
+                { span: 4, h: "min-h-[268px]" },
+                { span: 6, h: "min-h-[312px]" },
+                { span: 6, h: "min-h-[312px]" },
+                { span: 12, h: "min-h-[328px]" },
+              ].map(({ span, h }, i) => (
                 <div
                   key={i}
                   className={cn(
-                    "rounded-xl border border-border bg-surface p-4",
+                    "flex flex-col justify-between rounded-xl border border-border bg-surface p-4",
+                    h,
                     span === 4 ? "lg:col-span-4" : span === 6 ? "lg:col-span-6" : "lg:col-span-12",
                   )}
                 >
-                  <div className="skeleton mb-4 h-4 w-1/2" />
-                  <ChartSkeleton />
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="skeleton h-3.5 w-2/5 rounded" />
+                      <div className="skeleton h-5 w-16 rounded-md" />
+                    </div>
+                    <div className="skeleton h-6 w-1/3 rounded" />
+                  </div>
+                  <div className="my-3 flex-1">
+                    <ChartSkeleton />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                    <div className="skeleton h-6 w-28 rounded-md" />
+                    <div className="skeleton h-6 w-36 rounded-md" />
+                  </div>
                 </div>
               ))}
             </div>

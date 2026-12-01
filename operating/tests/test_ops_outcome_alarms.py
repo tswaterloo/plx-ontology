@@ -162,7 +162,7 @@ class Transport:
             if self.auth_config is None:
                 return 200, {}, iter((b'{"mode": "dev", "dev_login": true}',))
             return 200, {}, iter((json.dumps(self.auth_config).encode(),))
-        if path == "/api/auth/dev-login":
+        if path == "/api/auth/service-login":
             return self.login_status, {"set-cookie": self.login_cookie}, iter(())
         lines = []
         for step in self.steps:
@@ -250,7 +250,7 @@ class AskCanaryTest(Base):
         t2 = Transport(self.answer("Teal Blue"), me=200)
         self.ask(t2, 20)                 # the kept session answers /api/me: no mint
         self.assertEqual(self.mints, 1)
-        self.assertNotIn("/api/auth/dev-login", [p for m, p, h in t2.calls])
+        self.assertNotIn("/api/auth/service-login", [p for m, p, h in t2.calls])
         self.ask(Transport(self.answer("x"), me=200, ask_status=401), 40)
         self.assertFalse((self.root / "ask-canary" / "session").exists())
         self.mints_before = self.mints
@@ -297,28 +297,21 @@ class AskCanaryTest(Base):
         status = self.run_pass(Fake(system=system))
         self.assertEqual(self.check(status, "ask_canary")["state"], "breach")
 
-    def test_entra_mode_skips_cleanly_without_minting_or_false_alarm(self):
-        # Entra SSO mode (dev_login=false): skip before minting a ticket and report clean ok
-        t = Transport(self.answer("Teal Blue"),
-                      auth_config={"mode": "entra", "dev_login": False, "sign_in": "microsoft"})
-        status = self.ask(t)
-        run = status["runs"][0]
-        self.assertEqual((run["ok"], run["skipped"], run["verdict"]),
-                         (True, True, "skipped:entra_mode"))
-        self.assertEqual(self.mints, 0)
-        self.assertNotIn("/api/auth/dev-login", [p for _m, p, _h in t.calls])
-        c = ops_alarms.canary_check(self.root, NOW, T, True)
-        self.assertEqual(c["state"], "ok")
-        self.assertIn("Entra SSO mode", c["detail"])
-        # Fallback: if /api/auth/config wasn't decisive and dev-login returns 404, also skip
-        t404 = Transport(self.answer("Teal Blue"), login_status=404,
-                         auth_config={"mode": "dev", "dev_login": True})
-        run404 = self.ask(t404, 20)["runs"][0]
-        self.assertEqual((run404["ok"], run404["skipped"], run404["verdict"]),
-                         (True, True, "skipped:entra_mode"))
-        c2 = ops_alarms.canary_check(self.root, NOW + timedelta(minutes=20), T, True)
-        self.assertEqual(c2["state"], "ok")
-
+    def test_a_refused_sign_in_is_a_finding_never_a_skip(self):
+        # the canary signs in at /api/auth/service-login in every mode (Microsoft sign-in
+        # too): an API that refuses or lacks it (403 switched off, 404 an older API) is a
+        # failed run the alarm counts, never a clean skip (it was 'skipped:entra_mode', ok,
+        # from 11-30 until this change: the live canary asked nothing for days)
+        for n, status_code in enumerate((403, 404)):
+            t = Transport(self.answer("Teal Blue"), me=401, login_status=status_code,
+                          login_cookie="")
+            run = self.ask(t, 20 * n)["runs"][0]
+            self.assertEqual((run["ok"], run["verdict"]), (False, "error:sign_in_failed"))
+            self.assertNotIn("skipped", run)
+            self.assertIn("/api/auth/service-login", [p for _m, p, _h in t.calls])
+            self.assertNotIn("/api/ask", [p for _m, p, _h in t.calls])
+        c = ops_alarms.canary_check(self.root, NOW + timedelta(minutes=20), T, True)
+        self.assertEqual(c["state"], "breach")
 
     def test_the_canary_mints_its_own_link_and_never_writes_the_owners(self):
         from unittest import mock
@@ -371,10 +364,10 @@ class CanarySenderTest(unittest.TestCase):
     def test_only_the_three_canary_routes_on_the_loopback_api_are_ever_requested(self):
         from operating import canary_sender as c
         self.assertTrue(c.allowed("GET", c.API_BASE + "me"))
-        self.assertTrue(c.allowed("GET", c.API_BASE + "auth/config"))
         self.assertTrue(c.allowed("POST", c.API_BASE + "ask"))
-        self.assertTrue(c.allowed("POST", c.API_BASE + "auth/dev-login"))
+        self.assertTrue(c.allowed("POST", c.API_BASE + "auth/service-login"))
         for method, url in (("POST", c.API_BASE + "me"), ("GET", c.API_BASE + "ask"),
+                            ("POST", c.API_BASE + "auth/dev-login"),
                             ("POST", c.API_BASE + "actions/confirm"),
                             ("POST", c.API_BASE + "ask?x=1"), ("DELETE", c.API_BASE + "ask"),
                             ("POST", "http://127.0.0.1:8781/api/ask"),

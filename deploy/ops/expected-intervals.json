@@ -163,7 +163,7 @@
     "plx-proactive-inc.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 5 min; skipped while load >= 11.5"
+     "why": "every 5 min; skipped while load > 11.5, at most 45 min (deploy/ops/guards/load_gate.py)"
     },
     "plx-delta.timer": {
      "late_h": 6,
@@ -231,7 +231,7 @@
     "plx-business-views.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 30 min; skipped while load > 12 or /data < 50 GB"
+     "why": "every 30 min; skipped while load > 12 (at most 45 min, deploy/ops/guards/load_gate.py) or /data < 50 GB"
     },
     "plx-exclusion-leak.timer": {
      "late_h": 3,
@@ -244,7 +244,7 @@
     "plx-learning.timer": {
      "late_h": 4,
      "skip_h": 2,
-     "why": "hourly; skipped while load >= 11.5"
+     "why": "hourly; skipped while load > 11.5, at most 90 min (deploy/ops/guards/load_gate.py)"
     },
     "plx-team-activity.timer": {
      "late_h": 4,
