@@ -24,6 +24,7 @@ import {
   portToInsights,
   readAskPort,
   recordPortPayload,
+  stripPortedContextPrefix,
   tableToMarkdown,
 } from "./ask-port";
 
@@ -117,6 +118,38 @@ describe("ask-port bridge", () => {
     expect(formatted).toContain("Apex Supply (Supplier: sup_1)");
     expect(formatted).toContain("SELECT supplier, COUNT(*) FROM po_lines GROUP BY 1");
     expect(formatted).not.toContain('{"');
+  });
+
+  it("omits raw JSON object_ids from linkedRecords and strips ported context prefixes cleanly", () => {
+    const meetingPayload = portToAsk({
+      kind: "meeting",
+      title: "Weekly catchup",
+      linkedRecords: [
+        {
+          object_id: 'CalendarEvent:meetings.calendar_events:{"id":"AAMkABC==","mailbox":"mbx-1"}',
+          type: "CalendarEvent",
+          label: "Weekly catchup",
+        },
+        { object_id: "sup_1", type: "Supplier", label: "Apex Supply" },
+      ],
+    });
+    const formatted = formatPortedContextForAsk(meetingPayload);
+    expect(formatted).toContain("- Weekly catchup (CalendarEvent)");
+    expect(formatted).toContain("- Apex Supply (Supplier: sup_1)");
+    expect(formatted).not.toContain('{"id"');
+
+    const wire = `${formatted}\nWhat should I prepare for this meeting?`;
+    const parsed = stripPortedContextPrefix(wire);
+    expect(parsed.portedBadge).toBe("Meeting · Weekly catchup");
+    expect(parsed.cleanQuestion).toBe("What should I prepare for this meeting?");
+
+    const truncated = stripPortedContextPrefix("[Ported Context: Meeting - Weekly");
+    expect(truncated.portedBadge).toBe("Meeting · Weekly");
+    expect(truncated.cleanQuestion).toBe("Weekly");
+
+    const plain = stripPortedContextPrefix("Which orders are late?");
+    expect(plain.portedBadge).toBeUndefined();
+    expect(plain.cleanQuestion).toBe("Which orders are late?");
   });
 
   it("stores and consumes Insights and Assist handoffs", () => {

@@ -30,6 +30,7 @@ export type TokenEvent = S["TokenEvent"];
 export type VerdictEvent = S["VerdictEvent"];
 export type ChartsEvent = S["ChartsEvent"];
 export type Answer = S["AnswerPayload"];
+export type EvidenceItem = S["EvidenceItem"];
 export type MeasureDefinition = S["MeasureCited"];
 export type QueryWork = S["QueryWork"];
 export type FilterEdit = S["FilterEdit"];

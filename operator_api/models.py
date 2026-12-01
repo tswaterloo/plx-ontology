@@ -723,6 +723,30 @@ class CitedTable(_Model):
                                             description="Structured result profile and coverage metadata for the Sources panel.")
 
 
+class EvidenceItem(_Model):
+    """One exact original item (email, Teams message, SharePoint file, calendar event,
+    ERP record, or web page) read during an Ask session, with both an in-app viewer link
+    and a direct link to open the original in its source system when available."""
+    handle: str = Field(description="Exact citation handle or URL of the original source.")
+    system: System
+    kind: str = Field(description="Plain label of what this item is (e.g. 'Email', 'SharePoint file', 'Purchase order').")
+    title: str = Field(description="Exact original subject, file name, record number/title, or page title.")
+    who: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="Sender, author, organizer, vendor, or customer on the original item.")
+    when: Optional[str] = Field(None, json_schema_extra=_optional,
+                                description="Date/time on the original item (ISO or source date string).")
+    excerpt: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="Short verbatim passage from the original item, when text.")
+    opened: bool = Field(False, json_schema_extra=_optional,
+                         description="True when the session opened and read this item directly.")
+    open_url: Optional[str] = Field(None, json_schema_extra=_optional,
+                                    description="In-app URL (/source?handle=...) to inspect the full original.")
+    external_url: Optional[str] = Field(None, json_schema_extra=_optional,
+                                        description="Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.")
+    external_label: Optional[str] = Field(None, json_schema_extra=_optional,
+                                          description="Action label for external_url (e.g. 'Open in SharePoint').")
+
+
 
 class AnswerPart(_Model):
     """One part of the question (``plx.legs``): what it asks, the sources it needs, its
@@ -866,6 +890,11 @@ class AnswerPayload(_Model):
         description="The simple Ask's sources: every result its session read. Present "
                     "(maybe empty) only on that path, whose answer page is the answer and "
                     "one collapsed 'Sources (n records)' line opening to these rows.")
+    evidence: list[EvidenceItem] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Exact original items (emails, Teams messages, SharePoint files, "
+                    "calendar events, ERP records, web pages) read during this Ask turn, "
+                    "with direct links to open each original in its source system.")
     definitions: list[MeasureCited] = Field(
         default_factory=list, description="The named measures the answer's figures rest "
         "on, once each: what each counts, its owner and its definition's version.")
@@ -975,6 +1004,12 @@ class AskRequest(_Model):
         None, json_schema_extra=_optional,
         description="The page the box was opened on (a meeting, an autopilot item, a page); "
                     "an email or file goes in ``source``, a record in ``object_id``.")
+    ported: Optional[str] = Field(
+        None, max_length=8000, json_schema_extra=_optional,
+        description="What the person brought from the page they opened Ask on (a meeting's "
+                    "details, a panel's summary, a focus): shown to the model as context "
+                    "beside the question, never part of the question, its title or its "
+                    "history.")
     mode: Optional[Literal["do", "ask", "auto", "fast", "deep", "builder", "action"]] = Field(
         None, json_schema_extra=_optional,
         description="Ask execution mode (auto, fast, deep, builder, action) or pick when the box "
@@ -2322,6 +2357,12 @@ class SourceView(_Model):
     text_offset: int = 0
     next_offset: Optional[int] = None
     changed_since: bool = False
+    external_url: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Direct https URL to open this original in Outlook, SharePoint, Teams, or Business Central.")
+    external_label: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Action label for external_url (e.g. 'Open in SharePoint').")
     access_label: Optional[str] = Field(
         None, description="'Viewing with full-read access' when served under the reader's "
                           "declared full-read grant.")

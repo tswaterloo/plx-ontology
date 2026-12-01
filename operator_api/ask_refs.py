@@ -339,6 +339,9 @@ class _Parser:
             self.i += 1
             v = self.unary()
             return _arith(Value(number=Decimal(0)), v, "-")
+        if kind == "op" and m.group("op") == "+":
+            self.i += 1
+            return self.unary()
         return self.atom()
 
     def atom(self) -> Value:
@@ -503,7 +506,8 @@ def show(value: Value, places: Optional[int]) -> str:
 def evaluate(body: str, found: Mapping[str, Result], today: dt.date) -> str:
     """One reference's text (between the braces) as the host prints it."""
     expr, places = body, None
-    m = re.search(r"\|\s*([0-9])\s*$", body)
+    # Markdown tables often escape the pipe inside ``{{expr \| 1}}``; accept both ``| N`` and ``\| N``.
+    m = re.search(r"\\?\|\s*([0-9])\s*$", body)
     if m:
         expr, places = body[:m.start()], int(m.group(1))
     p = _Parser(expr, found, today)

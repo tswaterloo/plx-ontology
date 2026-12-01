@@ -686,5 +686,82 @@ class MeetingBriefRealPostgresPermissionTest(unittest.TestCase):
                 pg.execute(f"DROP SCHEMA IF EXISTS {schema}, {person}, {page} CASCADE")
 
 
+class MeetingHandleResolutionTests(unittest.TestCase):
+    """Covers direct ``calendar-event://`` handles (including unencoded ``==``),
+    JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}`` object IDs, and
+    fail-closed guarded view matching."""
+
+    def test_direct_calendar_event_handle_normalizes_and_resolves(self):
+        raw_handle = "calendar-event://mbx-1/AAMkABC==@g1-42"
+        expected = "calendar-event://mbx-1/AAMkABC%3D%3D@g1-42"
+        self.assertEqual(br.type_of(raw_handle), "CalendarEvent")
+        pg = _FakePg(reader_mailboxes={"alice"}, reader_chats=set())
+        resolved = mbd._resolve_subject_handle(pg, "CalendarEvent", raw_handle, "biz")
+        self.assertEqual(resolved, expected)
+
+    def test_json_object_id_falls_back_to_prefix_when_object_versions_misses(self):
+        json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkXYZ==","mailbox":"mbx-2"}'
+        stored_handle = "calendar-event://mbx-2/AAMkXYZ%3D%3D@g2-9"
+
+        class _PrefixPg(_FakePg):
+            def execute(self, sql: str, params=None):
+                low = " ".join(sql.lower().split())
+                if "from ontology.object_versions" in low and "where object_id =" in low:
+                    return _FakeResult([])
+                if "from ontology.object_versions" in low and "where l1_handle like" in low:
+                    return _FakeResult([(stored_handle,)])
+                return super().execute(sql, params)
+
+        pg = _PrefixPg(reader_mailboxes={"alice"}, reader_chats=set())
+        resolved = mbd._resolve_subject_handle(pg, "CalendarEvent", json_oid, "biz")
+        self.assertEqual(resolved, stored_handle)
+
+    def test_json_object_id_matches_guarded_meetings_view_and_fails_closed(self):
+        json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkZZZ==","mailbox":"mbx-3"}'
+        stored_handle = "calendar-event://mbx-3/AAMkZZZ%3D%3D@g3-1"
+
+        class _MeetingsPrefixPg(_FakePg):
+            def execute(self, sql: str, params=None):
+                low = " ".join(sql.lower().split())
+                if "from ontology.object_versions" in low:
+                    return _FakeResult([])
+                if "from biz_person.meetings where handle =" in low:
+                    return _FakeResult([])
+                if "from biz_person.meetings where handle like" in low:
+                    if "alice" not in self.reader_mailboxes:
+                        return _FakeResult([])
+                    return _FakeResult([(
+                        "Weekly catchup",
+                        datetime(2026, 11, 26, 14, 0, tzinfo=timezone.utc),
+                        datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc),
+                        "alice@petralabx.com",
+                        ["alice@petralabx.com", "bob@petralabx.com"],
+                        "Teams",
+                        True,
+                        "ical-weekly-1",
+                        [],
+                        [],
+                        [],
+                        stored_handle,
+                    )])
+                return super().execute(sql, params)
+
+        pg_ok = _MeetingsPrefixPg(reader_mailboxes={"alice"}, reader_chats=set())
+        prefix = mbd._resolve_subject_handle(pg_ok, "CalendarEvent", json_oid, "biz")
+        self.assertEqual(prefix, "calendar-event://mbx-3/AAMkZZZ%3D%3D@")
+        comms = mbd._read_comms_phase(
+            pg_ok, "biz_person", "CalendarEvent", prefix, NOW, frozenset({"alice@petralabx.com"})
+        )
+        self.assertEqual(comms["meeting"]["handle"], stored_handle)
+        self.assertEqual(comms["meeting"]["subject"], "Weekly catchup")
+
+        # Unreadable mailbox MUST still fail closed with BriefRefused("not_found")
+        pg_denied = _MeetingsPrefixPg(reader_mailboxes={"carol"}, reader_chats=set())
+        with self.assertRaises(br.BriefRefused):
+            mbd._read_comms_phase(
+                pg_denied, "biz_person", "CalendarEvent", prefix, NOW, frozenset({"carol@petralabx.com"})
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

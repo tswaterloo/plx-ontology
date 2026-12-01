@@ -465,7 +465,7 @@ CODE = re.compile(r"\b[A-Z]{2,}(?:_[A-Z]{2,})+\b")   # letters only: never an it
 CODE_LABEL = re.compile(r"\b[A-Z]{2,}(?:_[A-Z]{2,})+:\s+(?=\w)")
 # Keys whose strings are identities, links, enums, source text or checked values: never
 # reworded.
-KEEP_KEYS = frozenset({"handle", "open_url", "object_id", "answer_id", "conversation_id",
+KEEP_KEYS = frozenset({"handle", "open_url", "external_url", "external_label", "object_id", "answer_id", "conversation_id",
                        "question", "type", "kind", "state", "check", "system", "as_of", "at",
                        "date", "amount", "currency", "outcome", "quote", "value", "event_type",
                        "id", "rule", "intent", "step", "capture", "evidence", "first_seen",

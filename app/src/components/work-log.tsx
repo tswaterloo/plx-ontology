@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { realName } from "@/lib/actions";
 import { getWorkThread, organiseWorkThread } from "@/lib/api";
+import { stripPortedContextPrefix } from "@/lib/ask-port";
 import { clockET, formatDateTime, objectHref, recordLabel, typeLabel } from "@/lib/format";
 import type { WorkLogEvent, WorkLogKind } from "@/lib/types";
 import { ShowAll } from "./show-all";
@@ -176,7 +177,7 @@ function trimCleanBoundary(s: string): string {
  *  grammar holes ("at head . ready", "at final green head —", "at head fix"), and mid-word
  *  server truncations so every log row scans cleanly. */
 export function cleanWorkTitle(raw: string): { code: string | null; title: string } {
-  let s = raw.trim();
+  let s = stripPortedContextPrefix(raw).cleanQuestion.trim();
   s = stripFocusPrefix(s).text;
   s = s.replace(/\s*\[removed\]\s*/gi, " ");
   // Strip raw 20+ char hex hashes (e.g. "1c75b60b1e94fd4a01c392e3") and explicit commit SHAs

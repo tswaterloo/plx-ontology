@@ -36,9 +36,14 @@ def render(brief: Any) -> str:
 
 def lines(backend: Any, reader: Any, request: Any) -> list[str]:
     ctx = getattr(request, "context", None)
-    if ctx is None or getattr(ctx, "kind", None) != "brief":
+    kind = getattr(ctx, "kind", None) if ctx is not None else None
+    if kind == "brief":
+        otype, oid = getattr(ctx, "object_type", None), getattr(ctx, "object_id", None)
+    elif kind == "meeting":
+        otype = getattr(ctx, "object_type", None) or "CalendarEvent"
+        oid = getattr(ctx, "meeting_id", None) or getattr(ctx, "object_id", None)
+    else:
         return []
-    otype, oid = getattr(ctx, "object_type", None), getattr(ctx, "object_id", None)
     if not otype or not oid:
         return ["The person asked this from a meeting brief, but the app did not say which."]
     try:

@@ -211,6 +211,44 @@ def _row_excluded(guard: Any, row: Mapping[str, Any]) -> bool:
 # ---- the store ------------------------------------------------------------------------------
 
 _CHAT_FOCUS_PREFIX_RE = re.compile(r"^focus\s+on\s+[^:]{1,80}:\s*", re.IGNORECASE)
+_PORTED_HEADER_RE = re.compile(r"\[Ported\s+context:\s*([^\]]+?)\]", re.IGNORECASE)
+_PORTED_FOOTER_RE = re.compile(
+    r"---\s*Use the ported context above together with verified workspace records to answer\.\s*",
+    re.IGNORECASE,
+)
+_PORTED_TRUNC_RE = re.compile(r"^\[Ported\s+context:\s*(.+)$", re.IGNORECASE)
+
+
+def _strip_ported_context_prefix(text: str) -> str:
+    """Strip a wire-encoded ``[Ported context: Kind - Title] ... --- Use the ported
+    context above ...`` block so Ask chat sidebar titles show the user's clean question."""
+    if not text:
+        return ""
+    header_m = _PORTED_HEADER_RE.search(text)
+    if header_m is not None:
+        before = text[: header_m.start()].strip()
+        if not before or _CHAT_FOCUS_PREFIX_RE.fullmatch(before + " "):
+            from_header = text[header_m.start() :]
+            footer_m = _PORTED_FOOTER_RE.search(from_header)
+            if footer_m is not None:
+                after = from_header[footer_m.end() :].strip()
+                if after:
+                    return after
+            inner = header_m.group(1).strip()
+            if " - " in inner:
+                _, _, title = inner.partition(" - ")
+                if title.strip():
+                    return title.strip()
+            return inner
+    trunc_m = _PORTED_TRUNC_RE.match(text)
+    if trunc_m is not None:
+        inner = trunc_m.group(1).rstrip("]").strip()
+        if " - " in inner:
+            _, _, title = inner.partition(" - ")
+            if title.strip():
+                return title.strip()
+        return inner
+    return text
 _CHAT_FILLER_RE = re.compile(  # guard-ok: display-only conversational filler stripping for Ask chat sidebar titles; never routes or classifies meaning
     r"^(?:"
     r"(?:hey|hi|hello)(?:\s+there)?\b[\s,:-]*|"
@@ -255,6 +293,7 @@ def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = Fa
         return "Untitled"
     if named:
         return text if len(text) <= max_len else text[:max_len].rstrip(" ,;:-")
+    text = _strip_ported_context_prefix(text)
     text = _CHAT_FOCUS_PREFIX_RE.sub("", text).strip()
     parts = [p.strip() for p in _CHAT_SENTENCE_SPLIT_RE.split(text) if p.strip()]
     if len(parts) > 1 and len(parts[0]) >= 10 and len(parts[0].split()) >= 2:

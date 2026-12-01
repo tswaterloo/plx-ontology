@@ -263,6 +263,18 @@ Changed:
 - Unify Databricks Genie One UX in Insights, restore 4 alerts with vendor_no_reply precision fix, department-first routing, and checked-in benchmark tool
 - Replace Glisse with @zakisheriff/liquid-glass real Snell refraction on sidebar/panels, clear non-milky glass tokens, and GPU shimmer/spring motion
 
+## Update 2026-12-01
+Changed:
+- Remove floating CompanionBot widget
+- rebuild true Apple macOS Tahoe Liquid Glass sidebar, optical lens nav pill, and sculpted backdrop
+- clean duplicate Insights Ask/Guide buttons
+- Restore original /workbench-backdrop.png and aqua satin sheet
+- fix own-company Petra identity in Ask and Markdown-table escaped pipe refs
+- Extract single-line and inline backtick chart blocks cleanly so raw sql:// JSON never leaks
+- hide 0s verification badge
+- Fix Meeting Brief CalendarEvent handle resolution, strip raw Ported Context from Ask titles/bubbles, and fix Mission Control gate_scope and refusal diagnostics
+- Ask exact-original Chain of Custody with Open-in-Source links, mail attachments in plx.open, exact record-link matching, and 1-click sidebar feedback
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

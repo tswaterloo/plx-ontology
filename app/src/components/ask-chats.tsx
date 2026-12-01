@@ -5,6 +5,7 @@ import { Ellipsis, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Se
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getAskChats, peekAskChats, prefetchWorkThread, updateAskChat } from "@/lib/api";
+import { stripPortedContextPrefix } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
@@ -146,7 +147,8 @@ export function cleanChatTitle(raw: string, named = false): string {
   if (!collapsed) return "Untitled Chat";
   if (named) return collapsed;
 
-  let cleaned = collapsed.replace(SPACE_PREFIX, "").trim();
+  const withoutPort = stripPortedContextPrefix(raw).cleanQuestion.replace(/\s+/g, " ").trim();
+  let cleaned = (withoutPort || collapsed).replace(SPACE_PREFIX, "").trim();
 
   // Keep only the crisp opening sentence when the user typed follow-up clauses.
   const firstBreak = cleaned.search(/[?!.]\s+/);

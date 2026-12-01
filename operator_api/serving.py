@@ -179,6 +179,13 @@ def looked_up(found: Any) -> Optional[dict[str, Any]]:
 # 90 s ramp and three concurrent questions waited 20 s (median) before their first read.
 ASK_SESSION_GB = 1.0
 ASK_SESSION_FLOOR_GB = 8.0        # no further session starts with less available
+# The floor protects the host's other services (Postgres, capture), which share
+# MemAvailable but not the API's own cgroup cap (MemoryMax). Inside that cap a session needs
+# only its own memory plus this margin for the API's own spikes (its main process measured
+# 1.9-3.3 GB at the daily peaks: ~1.4 GB swing). 12-01: the floor was read against the
+# cgroup's headroom too, so the live API (MemoryMax 20G, 8.9 GB headroom, 27.5 GB host
+# MemAvailable) admitted one session at a time and every other question waited unseen.
+ASK_CGROUP_MARGIN_GB = 2.0
 ASK_SESSION_RAMP_SECONDS = 90.0   # a session admitted this recently is still growing
 # Sessions at once at most: the CPUs a session's model CLI and host share, not memory.
 ASK_SESSIONS_MOST = max(4, (os.cpu_count() or 8) // 2)
@@ -200,7 +207,7 @@ class SessionSlots:
     POLL_SECONDS = 1.0
 
     def __init__(self, most: int,
-                 available: Callable[[], Optional[float]] = lambda: memory_available_gb(),
+                 available: Callable[[], Optional[float]] = lambda: session_memory_gb(),
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.most = max(1, int(most))
         self.held = 0
@@ -275,8 +282,19 @@ class SessionSlots:
             self._cond.notify_all()
 
 
+def session_memory_gb(meminfo: Path = Path("/proc/meminfo"),
+                      cgroup: Optional[Path] = None) -> Optional[float]:
+    """The memory ``SessionSlots`` holds against ``ASK_SESSION_FLOOR_GB``: the host's
+    MemAvailable, but no more than each cgroup's headroom plus the floor less
+    ``ASK_CGROUP_MARGIN_GB``, so the floor guards the host and a cgroup's cap needs only
+    the margin above the sessions it admits (``memory_available_gb``)."""
+    return memory_available_gb(meminfo, cgroup,
+                               cgroup_extra_gb=ASK_SESSION_FLOOR_GB - ASK_CGROUP_MARGIN_GB)
+
+
 def memory_available_gb(meminfo: Path = Path("/proc/meminfo"),
-                        cgroup: Optional[Path] = None) -> Optional[float]:
+                        cgroup: Optional[Path] = None, *,
+                        cgroup_extra_gb: float = 0.0) -> Optional[float]:
     """The memory this process may still take, in GB: MemAvailable, but no more than the
     headroom of any cgroup v2 limit over it (a scope or slice capped at 8 GB on a 61 GB
     host: 11-11 an eval API counted the host's 37 GB, started four Ask workers in an 8 GB
@@ -287,6 +305,7 @@ def memory_available_gb(meminfo: Path = Path("/proc/meminfo"),
     (MemoryMax 20G): memory.current 8.6 GB of which 7.3 GB page cache, anonymous 3.8 GB,
     so it saw 11.4 GB where 18.7 GB could be taken, and started or admitted that less.
     ``cgroup``: this process's cgroup directory (tests; default from /proc/self/cgroup).
+    ``cgroup_extra_gb``: added to each cgroup's headroom (``session_memory_gb``).
     None where MemAvailable cannot be read; a limit that cannot be read is no limit."""
     try:
         available = None
@@ -299,7 +318,8 @@ def memory_available_gb(meminfo: Path = Path("/proc/meminfo"),
     if available is None:
         return None
     for limit, used in _cgroup_limits(cgroup):
-        available = min(available, max(0.0, (limit - used) / (1024 ** 3)))
+        available = min(available,
+                        max(0.0, (limit - used) / (1024 ** 3)) + cgroup_extra_gb)
     return available
 
 

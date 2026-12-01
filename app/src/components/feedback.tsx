@@ -10,7 +10,14 @@ import type { FeedbackRequest } from "@/lib/types";
 /** The longest note or expected answer kept (the API's bound). */
 export const FEEDBACK_MAX = 20000;
 
-const REASONS = ["Wrong number", "Wrong item or order", "Missing a source", "Out of date", "Didn't answer the question"];
+const REASONS = [
+  "Didn't open PDF / attachment",
+  "Wrong link or record",
+  "Wrong number",
+  "Missing a source",
+  "Out of date",
+  "Didn't answer the question",
+];
 
 type State = "idle" | "up-sent" | "down-open" | "down-sent" | "sending";
 
@@ -147,9 +154,15 @@ export function Feedback({ answerId, facts = [] }: { answerId: string; facts?: s
               id={noteId}
               value={note}
               onChange={(e) => setNote(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void submit(-1);
+                }
+              }}
               rows={2}
               maxLength={FEEDBACK_MAX}
-              placeholder="What was wrong, or what did you expect? (optional)"
+              placeholder="What was wrong, or what did you expect? (⌘↵ to send)"
               className="w-full resize-none rounded-lg bg-surface px-3 py-2 text-[13px] leading-5 placeholder:text-faint focus:outline-2 focus:outline-ring"
             />
           </div>

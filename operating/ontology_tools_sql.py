@@ -1344,6 +1344,8 @@ class SqlTool:
 
         shared: list[dict[str, Any]] = []
         shared_more = [False]
+        mail_atts: list[dict[str, Any]] = []
+        mail_atts_more = [False]
 
         def work(pg: Any) -> Any:
             views = cs.present(pg, guarded, opening=True)
@@ -1358,6 +1360,10 @@ class SqlTool:
                     found_files, trunc_files = self._shared_files(pg, guarded, handle)
                     shared.extend(found_files)
                     shared_more[0] = trunc_files
+                elif rows[0][0] == "emails":
+                    found_atts, trunc_atts = self._mail_attachments(pg, guarded, handle)
+                    mail_atts.extend(found_atts)
+                    mail_atts_more[0] = trunc_atts
                 return rows
             person = sql_views.person_schema()
             if guarded != person:   # the reader may read it, the AI may not
@@ -1370,9 +1376,35 @@ class SqlTool:
                                                   whole=rls.dates_views(pg, biz)), {"h": handle}
                                     ).fetchone()[0]:
                 return "comms"      # a mail or Teams item of any scope: below
+            if isinstance(handle, str) and handle.startswith("calendar-event://"):
+                rest = handle[len("calendar-event://"):]
+                mbx, sep, tail = rest.partition("/")
+                ev_id, _, ver = tail.partition("@")
+                if sep and mbx and ev_id and not ver:
+                    has_meetings = pg.execute(
+                        "SELECT to_regclass(%s) IS NOT NULL", (f"{guarded}.meetings",)
+                    ).fetchone()
+                    if has_meetings and has_meetings[0]:
+                        prefix = f"calendar-event://{mbx}/{ev_id}@"
+                        like_pat = (
+                            prefix.replace("\\", "\\\\")
+                            .replace("%", "\\%")
+                            .replace("_", "\\_")
+                            + "%"
+                        )
+                        found = pg.execute(
+                            f"SELECT handle FROM {guarded}.meetings "
+                            f"WHERE handle LIKE %(pfx)s ESCAPE '\\' "
+                            f"ORDER BY handle DESC LIMIT 1",
+                            {"pfx": like_pat},
+                        ).fetchone()
+                        if found and isinstance(found[0], str):
+                            return ("resolved_meeting", found[0])
             return None
         moment = _ceiling()
         rows = self._comms_scoped(conn, settings, work, actor)
+        if isinstance(rows, tuple) and len(rows) == 2 and rows[0] == "resolved_meeting":
+            return {"not_comms": True, "resolved_citation": rows[1]}
         if rows == "comms":
             # under a replay's ceiling a mail or Teams item outside the reader's views is
             # opened by no other path (the old read of a message is not bounded)
@@ -1392,9 +1424,48 @@ class SqlTool:
             out["shared_files"] = shared
             if shared_more[0]:
                 out["shared_files_truncated"] = True
+        if mail_atts:
+            out["attachments"] = mail_atts
+            if mail_atts_more[0]:
+                out["attachments_truncated"] = True
         return out
 
     SHARED_FILES_MAX = 20
+    MAIL_ATTACHMENTS_MAX = 25
+
+    def _mail_attachments(self, pg: Any, guarded: str, handle: str) -> tuple[list[dict[str, Any]], bool]:
+        """The captured attachments on an email this reader may read, strictly through
+        ``<guarded>.attachments`` (the reader's own door: withheld or marked attachments
+        are never listed). Returns ``(attachments, truncated)`` with each attachment's
+        ``citation`` handle so ``plx.open`` can read PDFs, invoices, and spreadsheets directly."""
+        from operating.pg import comms_search as cs
+        if not isinstance(handle, str) or not handle.startswith("graph-mail://"):
+            return [], False
+        if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.attachments",)).fetchone()[0] is None:
+            return [], False
+        base = handle.split("#", 1)[0]
+        rows = pg.execute(
+            f"SELECT handle, name, extension, content_type, size FROM {guarded}.attachments "
+            "WHERE handle >= %(lo)s AND handle < %(hi)s "
+            "ORDER BY name, handle LIMIT %(n)s",
+            {
+                "lo": base + "#attachment=",
+                "hi": base + "#attachment>",
+                "n": self.MAIL_ATTACHMENTS_MAX + 1,
+            },
+        ).fetchall()
+        truncated = len(rows) > self.MAIL_ATTACHMENTS_MAX
+        rows = rows[:self.MAIL_ATTACHMENTS_MAX]
+        return ([
+            {
+                "citation": ah,
+                "name": cs._text(name, ah, 300) if name else None,
+                "extension": ext,
+                "content_type": ctype,
+                "size": int(sz) if sz is not None else None,
+            }
+            for ah, name, ext, ctype, sz in rows
+        ], truncated)
 
     def _shared_files(self, pg: Any, guarded: str, handle: str) -> tuple[list[dict[str, Any]], bool]:
         """The files a Teams message shares, linked by exact address

@@ -607,7 +607,20 @@ export function SourceDocument({
   const shownFields = lead.length > 0 ? lead : more.slice(0, 12);
   const rest = lead.length > 0 ? more : more.slice(12);
   const read = view.as_of ? formatDateTime(view.as_of) : "";
-  const extUrl = message ? externalMessageUrl(view.fields, openUrl) : null;
+  const extUrl = safeHref(view.external_url) ?? externalMessageUrl(view.fields, openUrl);
+  const extLabel =
+    view.external_label ||
+    (email
+      ? "Open in Outlook"
+      : teams
+        ? "Open in Teams"
+        : view.system === "Calendar"
+          ? "Open in Outlook Calendar"
+          : view.system === "BC"
+            ? "Open in Business Central"
+            : view.system === "File"
+              ? "Open in SharePoint"
+              : "Open original");
   const threadContext = message ? extractThreadContext(view.fields) : [];
 
   const content = (
@@ -635,11 +648,11 @@ export function SourceDocument({
               <a
                 href={extUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 data-testid="source-open-external"
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-accent hover:bg-hover"
               >
-                <span>{email ? "Open in Outlook" : "Open in Teams"}</span>
+                <span>{extLabel}</span>
                 <ExternalLink className="size-3" strokeWidth={2} aria-hidden />
               </a>
             )}

@@ -1371,6 +1371,14 @@
             "title": "Drafts",
             "type": "array"
           },
+          "evidence": {
+            "description": "Exact original items (emails, Teams messages, SharePoint files, calendar events, ERP records, web pages) read during this Ask turn, with direct links to open each original in its source system.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceItem"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
           "facts": {
             "items": {
               "$ref": "#/components/schemas/Fact"
@@ -3275,6 +3283,19 @@
             ],
             "description": "Ask about this record (object page).",
             "title": "Object Id"
+          },
+          "ported": {
+            "anyOf": [
+              {
+                "maxLength": 8000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the person brought from the page they opened Ask on (a meeting's details, a panel's summary, a focus): shown to the model as context beside the question, never part of the question, its title or its history.",
+            "title": "Ported"
           },
           "question": {
             "minLength": 1,
@@ -12660,6 +12681,128 @@
           "text"
         ],
         "title": "EtaCheck",
+        "type": "object"
+      },
+      "EvidenceItem": {
+        "additionalProperties": false,
+        "description": "One exact original item (email, Teams message, SharePoint file, calendar event,\nERP record, or web page) read during an Ask session, with both an in-app viewer link\nand a direct link to open the original in its source system when available.",
+        "properties": {
+          "excerpt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Short verbatim passage from the original item, when text.",
+            "title": "Excerpt"
+          },
+          "external_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Action label for external_url (e.g. 'Open in SharePoint').",
+            "title": "External Label"
+          },
+          "external_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.",
+            "title": "External Url"
+          },
+          "handle": {
+            "description": "Exact citation handle or URL of the original source.",
+            "title": "Handle",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Plain label of what this item is (e.g. 'Email', 'SharePoint file', 'Purchase order').",
+            "title": "Kind",
+            "type": "string"
+          },
+          "open_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In-app URL (/source?handle=...) to inspect the full original.",
+            "title": "Open Url"
+          },
+          "opened": {
+            "description": "True when the session opened and read this item directly.",
+            "title": "Opened",
+            "type": "boolean"
+          },
+          "system": {
+            "enum": [
+              "BC",
+              "Portal",
+              "Sage",
+              "FileMaker",
+              "Email",
+              "Teams",
+              "File",
+              "MC",
+              "Calendar",
+              "Planner"
+            ],
+            "title": "System",
+            "type": "string"
+          },
+          "title": {
+            "description": "Exact original subject, file name, record number/title, or page title.",
+            "title": "Title",
+            "type": "string"
+          },
+          "when": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Date/time on the original item (ISO or source date string).",
+            "title": "When"
+          },
+          "who": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sender, author, organizer, vendor, or customer on the original item.",
+            "title": "Who"
+          }
+        },
+        "required": [
+          "handle",
+          "system",
+          "kind",
+          "title"
+        ],
+        "title": "EvidenceItem",
         "type": "object"
       },
       "EvidenceTrail": {
@@ -25378,6 +25521,30 @@
             "default": false,
             "title": "Changed Since",
             "type": "boolean"
+          },
+          "external_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Action label for external_url (e.g. 'Open in SharePoint').",
+            "title": "External Label"
+          },
+          "external_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Direct https URL to open this original in Outlook, SharePoint, Teams, or Business Central.",
+            "title": "External Url"
           },
           "fields": {
             "anyOf": [

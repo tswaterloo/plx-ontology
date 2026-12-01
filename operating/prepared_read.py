@@ -158,6 +158,14 @@ class SystemReader:
         except Unreadable:
             raise
         except Exception as error:  # noqa: BLE001 - any failure of the read: not read
+            if type(error).__name__ == "SourceUnavailable":
+                low = str(error).lower()
+                if (
+                    "missing environment variables" in low
+                    or "mc_mcp_api_key" in low
+                    or "mc_operator_email" in low
+                ):
+                    raise Unreadable("credentials not configured") from None
             raise Unreadable(type(error).__name__) from None
 
     # ---- BC -----------------------------------------------------------------------------
@@ -326,9 +334,12 @@ class SystemReader:
             raise Unreadable("gate not found once")
         gate = gates[0]
         status = str(gate.get("status") or "").strip().lower()
-        requester = str(gate.get("requestedBy") or "").strip().lower()
+        requester = str(gate.get("requestedBy") or gate.get("requested_by") or "").strip().lower()
         title = str((task or {}).get("title") or task_id)
-        scope = gate.get("scope")
+        gate_scope = gate.get("gate_scope")
+        if not isinstance(gate_scope, Mapping):
+            gate_scope = gate.get("gateScope")
+        scope = gate_scope if isinstance(gate_scope, Mapping) else gate.get("scope")
         return {"name": f"{title}: {str(gate.get('reason') or gate_id)[:200]}",
                 "values": {}, "condition": {"status": status},
                 "requested_by": requester or None, "people": [requester] if requester else [],

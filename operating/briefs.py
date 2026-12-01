@@ -177,7 +177,11 @@ class BriefRefused(ValueError):
 # ------------------------------------------------------------------------------- helpers
 
 def type_of(object_id: str) -> str:
-    return object_id.split(":", 1)[0] if isinstance(object_id, str) else ""
+    if not isinstance(object_id, str):
+        return ""
+    if object_id.startswith("calendar-event://"):
+        return "CalendarEvent"
+    return object_id.split(":", 1)[0]
 
 
 def _marks(value: Any) -> list[str] | None:

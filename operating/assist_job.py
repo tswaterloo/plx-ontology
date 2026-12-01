@@ -57,8 +57,9 @@ plx.precedents across mail, Teams chats, ERP/BC, Portal, SharePoint, Planner, Ca
 and use plx.read_web_link to open and read any public HTTP/HTTPS URLs, articles, papers, technical
 guidance, or supplier links referenced in emails, Teams chats, or the job request. Find every record,
 thread, link, and person the job covers, all of them, not the first few; a later message or record may
-show a part is already handled. Do not punt with "only titles and links are in the records" or tell a
-piece not to summarize linked articles when plx.read_web_link can read them: read the sources directly
+show a part is already handled. Do not punt with "only titles and links are in the records" or "I didn't open the PDF/attachment":
+open every relevant email attachment (`attachments` returned by `plx.open` or listed in the `attachments`
+SQL view), SharePoint file (`shared_files`), and linked public web page (`plx.read_web_link`) directly
 so the plan and pieces deliver a genuinely useful answer, summary, or draft. Then answer with the pieces
 {person} would hand over, each one finished unit of work: one message to one recipient (or one thread),
 one change in one system, one question only {person} can answer, or one set of notes (for example a

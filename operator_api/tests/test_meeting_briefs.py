@@ -140,6 +140,24 @@ class AskedFromABrief(unittest.TestCase):
                                                       object_id="Customer:x:1")))
         self.assertIn("could not be read", got[0])
 
+    def test_meeting_context_also_injects_the_readers_own_brief(self):
+        from types import SimpleNamespace as NS
+        from operator_api import brief_context as bc
+
+        seen = []
+
+        class Backend:
+            def meeting_brief(self, reader, t, i):
+                seen.append((t, i))
+                return AskedFromABrief._brief(self_)
+        self_ = self
+        ctx = NS(kind="meeting", meeting_id=OID)
+        got = bc.lines(Backend(), None, NS(context=ctx))
+        self.assertEqual(seen, [("CalendarEvent", OID)])
+        self.assertEqual(len(got), 1)
+        self.assertIn("They asked for net 60", got[0])
+        self.assertIn("graph-mail://a/1@1", got[0])
+
 
 class DoorMeetingBriefRouting(unittest.TestCase):
     def test_uses_fast_postgres_door_when_available(self):

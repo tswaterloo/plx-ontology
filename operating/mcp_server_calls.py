@@ -378,11 +378,11 @@ class CallsMixin:
             # (``open_refs``) opens the full handle this session's results showed for it,
             # through the same gates; one they did not show opens nothing.
             # (each of several ``citations`` the same way)
-            return ontology_tools_search.open_one(
+            return self._refs().opened(ontology_tools_search.open_one(
                 lambda wanted: self._generic_call(ontology_tools_search.READ, wanted),
                 arguments,
                 lambda wanted: self._generic_call(ontology_tools_search.COMMS_OPEN, wanted),
-                resolve=lambda citation: self._refs().resolve(citation))
+                resolve=lambda citation: self._refs().resolve(citation)))
         if name in GENERIC_TOOLS or name in AGENDA_TOOLS:
             result = self._generic_call(name, arguments)
             return self._refs().sql(result) if name == SQL_TOOL else result

@@ -110,6 +110,28 @@ class Refs:
                         hit["ref"] = ref
         return result
 
+    def opened(self, result: Any) -> Any:
+        """A ``plx.open`` result (single or batch ``opened`` list) with a short ``ref``
+        beside every long citation inside ``attachments`` and ``shared_files``."""
+        def _tag_nested(item: Any) -> None:
+            if not isinstance(item, dict):
+                return
+            for key in ("attachments", "shared_files"):
+                entries = item.get(key)
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            ref = self.ref(entry.get("citation"))
+                            if ref is not None:
+                                entry["ref"] = ref
+
+        if isinstance(result, dict):
+            _tag_nested(result)
+            if isinstance(result.get("opened"), list):
+                for sub in result["opened"]:
+                    _tag_nested(sub)
+        return result
+
     def sql(self, result: Any) -> Any:
         """A ``plx.sql`` result with a ref on each row whose ``handle`` cell is long."""
         if not (isinstance(result, dict) and isinstance(result.get("columns"), list)

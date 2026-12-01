@@ -262,7 +262,7 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
       />,
     );
 
-    expect(screen.getByTestId("open-genie-space")).toBeTruthy();
+    expect(screen.getByTestId("genie-one-guide-btn")).toBeTruthy();
     const search = screen.getByTestId("table-search-suppliers_open");
     fireEvent.change(search, { target: { value: "Fox" } });
     expect(screen.getByText("Showing 1 of 6 rows")).toBeTruthy();

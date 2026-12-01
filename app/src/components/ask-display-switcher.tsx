@@ -25,6 +25,7 @@ import { plural, scrubProgressUuids, typeLabel } from "@/lib/format";
 import { splitTables } from "@/lib/markdown";
 import { RecordCell, cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn } from "./answer-format";
 import { SourceChip } from "./source-chip";
+import { EvidenceList } from "./evidence-list";
 import { ChartView, type AskChart } from "./charts/chart-view";
 import { chartToTable, fileName, toCsv } from "./charts/export";
 
@@ -502,17 +503,21 @@ export function AskDisplaySwitcher({
     [table],
   );
 
+  const narrative = answer?.direct_answer?.trim() || "";
+  const facts = answer?.facts ?? [];
+  const subjects = answer?.subjects ?? [];
+  const evidence = answer?.evidence ?? [];
+  const citedTables = answer?.cited ?? [];
+  const dataQueryTables = evidence.length > 0
+    ? citedTables.filter((ct) => !!ct.query || ct.about !== "mail, Teams and documents")
+    : citedTables;
+
   const counts: Partial<Record<AskDisplayFormatId, number>> = {
     table: table?.rows.length,
     cards: table?.rows.length ?? answer?.subjects?.length,
     timeline: timelineItems.length,
-    evidence: (answer?.facts?.length ?? 0) + (answer?.cited?.length ?? 0),
+    evidence: evidence.length > 0 ? evidence.length : (facts.length + citedTables.length),
   };
-
-  const narrative = answer?.direct_answer?.trim() || "";
-  const facts = answer?.facts ?? [];
-  const subjects = answer?.subjects ?? [];
-  const citedTables = answer?.cited ?? [];
 
   return (
     <section
@@ -917,6 +922,14 @@ export function AskDisplaySwitcher({
 
         {resolvedView === "evidence" && (
           <div className="space-y-4">
+            {evidence.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                  Original sources
+                </div>
+                <EvidenceList items={evidence} />
+              </div>
+            )}
             {subjects.length > 0 && (
               <div className="space-y-2">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
@@ -963,12 +976,12 @@ export function AskDisplaySwitcher({
                 </div>
               </div>
             )}
-            {citedTables.length > 0 && (
+            {dataQueryTables.length > 0 && (
               <div className="space-y-2">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
                   Verified data reads
                 </div>
-                {citedTables.map((ct, idx) => (
+                {dataQueryTables.map((ct, idx) => (
                   <div
                     key={idx}
                     className="space-y-2 rounded-xl border border-border/80 bg-surface/35 p-3"
@@ -1008,7 +1021,7 @@ export function AskDisplaySwitcher({
                 ))}
               </div>
             )}
-            {citedTables.length === 0 && facts.length === 0 && subjects.length === 0 && (
+            {evidence.length === 0 && dataQueryTables.length === 0 && facts.length === 0 && subjects.length === 0 && (
               <p className="text-[12.5px] text-muted">No attached source queries or citations.</p>
             )}
           </div>

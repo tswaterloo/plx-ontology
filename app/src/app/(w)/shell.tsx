@@ -271,8 +271,15 @@ const ViewAsPicker = lazy(() => import("@/components/view-as-picker"));
 function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; onFold: () => void; mobileOpen: boolean; onCloseMobile: () => void }) {
   const path = usePathname();
   const q = useSearchParams();
-  // the rail over the studio wallpaper: crystal Snell's-law refraction + prismatic RGB edge dispersion
-  const glass = useGlass<HTMLElement>(GLASS_PRESETS.sidebar);
+  // the rail over the sculpted wallpaper: crystal Snell's-law refraction + prismatic RGB edge dispersion
+  const glass = useGlass<HTMLElement>({
+    ...GLASS_PRESETS.sidebar,
+    bezel: 22,
+    thickness: 28,
+    ior: 1.54,
+    dispersion: 0.28,
+    strength: 1.0,
+  });
   const menuGlass = useGlass<HTMLDivElement>(GLASS_PRESETS.panel);
   const sideScrollRef = useRef<HTMLDivElement | null>(null);
   const { search } = useW();
@@ -558,7 +565,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       data-liquid-glass=""
       data-mobile-open={mobileOpen ? "true" : undefined}
       onMouseLeave={hideTip}
-      className={`wn side pt-3.5 pb-3 ${effectiveRail ? "w-[60px] px-2" : "w-[236px] px-3"}`}
+      className={`wn side lg-glass lg-glass--host pt-3.5 pb-3 ${effectiveRail ? "w-[60px] px-2" : "w-[236px] px-3"}`}
     >
       <div className={`flex h-9 items-center ${effectiveRail ? "justify-center" : "justify-between px-2.5"}`}>
         {!effectiveRail && <Link href="/" onClick={onCloseMobile} className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--w-ink)]">Workbench</Link>}
@@ -689,6 +696,26 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
           </div>
         )}
       </div>
+      <button
+        type="button"
+        onClick={() => { onCloseMobile(); feedback.open(); }}
+        onMouseEnter={(e) => showTip("Give feedback (F)", e.currentTarget)}
+        onMouseLeave={hideTip}
+        aria-label="Give feedback"
+        title="Give feedback (F)"
+        data-testid="sidebar-feedback"
+        className={`side-item mt-1.5 flex h-9 items-center gap-2.5 rounded-[11px] text-[13.5px] font-medium text-[var(--w-ink-2)] transition-colors duration-150 hover:bg-[var(--w-glass-hover)] hover:text-[var(--w-ink)] cursor-pointer ${effectiveRail ? "justify-center px-0" : "px-2.5"}`}
+      >
+        <MessageSquareWarning className="size-4 shrink-0" strokeWidth={1.8} aria-hidden />
+        {!effectiveRail && (
+          <>
+            <span className="flex-1 truncate text-left">Give feedback</span>
+            <kbd className="rounded border border-[var(--w-line)] px-1 font-sans text-[10.5px] leading-4 text-[var(--w-ink-3)]" aria-hidden>
+              F
+            </kbd>
+          </>
+        )}
+      </button>
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild>
           <button type="button" aria-label="Account and settings" className={`side-account mt-2 flex items-center gap-3 rounded-[14px] py-2 text-left transition-colors duration-150 hover:bg-[rgb(255_255_255/0.6)] ${effectiveRail ? "justify-center" : "px-2"}`}>
@@ -992,13 +1019,34 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 6000); return () => clearTimeout(t); }, [toast]);
   // a record number clicked anywhere in a page (an answer's table, a read row) opens that record here
   useEffect(() => {
+    const KIND_TO_TYPE: Record<string, string> = {
+      "purchase order": "PurchaseOrder",
+      "sales order": "SalesOrder",
+      "sales invoice": "SalesInvoice",
+      "batch": "Batch",
+    };
+    const normCode = (s: string) => s.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
     const open = async (e: Event) => {
-      const q = String((e as CustomEvent<{ q?: string }>).detail?.q ?? "").trim();
+      const detail = (e as CustomEvent<{ q?: string; kind?: string }>).detail;
+      const q = String(detail?.q ?? "").trim();
+      const wantType = detail?.kind ? KIND_TO_TYPE[detail.kind.toLowerCase()] : undefined;
       if (!q) return;
       try {
-        const r = await suggest(q, undefined, 3);
-        const hit = r.suggestions.find((x) => x.match === "exact") ?? r.suggestions[0];
-        if (hit) openRecord(hit.object_id, hit.open_url); else setToast({ text: `No record found for ${q}` });
+        const r = await suggest(q, undefined, 5);
+        const target = normCode(q);
+        const exactMatch =
+          r.suggestions.find((x) => x.match === "exact" && (!wantType || x.type === wantType)) ??
+          r.suggestions.find((x) => x.match === "exact") ??
+          r.suggestions.find((x) => {
+            if (wantType && x.type !== wantType) return false;
+            const tokens = x.label.split(/[\s·(),/]+/).map(normCode).filter(Boolean);
+            return tokens.includes(target);
+          });
+        if (exactMatch) {
+          openRecord(exactMatch.object_id, exactMatch.open_url);
+        } else {
+          setToast({ text: `No internal record matched ${q}` });
+        }
       } catch { setToast({ text: `Couldn't open ${q} just now` }); }
     };
     window.addEventListener("workbench:open-record", open);

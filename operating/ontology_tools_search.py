@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import quote, unquote
 
 from operating import read_ceiling
 
@@ -647,13 +648,56 @@ def open_coverage(got: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _normalize_meeting_citation(citation: str) -> str:
+    """Normalize a meeting handle or JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}``
+    object_id into a URL-encoded ``calendar-event://`` handle (with or without ``@version``).
+    Never bypasses ACLs: the normalized handle still goes strictly through the reader's door."""
+    if not isinstance(citation, str):
+        return citation
+    raw = citation.strip()
+    if raw.startswith("calendar-event://"):
+        rest = raw[len("calendar-event://"):]
+        mbx, sep, tail = rest.partition("/")
+        if not sep or not mbx or not tail:
+            return raw
+        ev_id, at_sep, ver = tail.partition("@")
+        if not ev_id:
+            return raw
+        encoded = quote(unquote(ev_id), safe="")
+        return f"calendar-event://{mbx}/{encoded}{at_sep}{ver}"
+    if raw.startswith("CalendarEvent:"):
+        _, _, rest = raw.partition(":")
+        _, _, raw_key = rest.partition(":")
+        raw_key = raw_key.strip()
+        if raw_key.startswith("{") and raw_key.endswith("}"):
+            try:
+                parsed = json.loads(raw_key)
+            except ValueError:
+                return raw
+            if isinstance(parsed, Mapping):
+                mbx = parsed.get("mailbox")
+                ev_id = parsed.get("id")
+                if (
+                    isinstance(mbx, str)
+                    and mbx.strip()
+                    and isinstance(ev_id, str)
+                    and ev_id.strip()
+                ):
+                    return (
+                        f"calendar-event://{mbx.strip()}/"
+                        f"{quote(unquote(ev_id.strip()), safe='')}"
+                    )
+    return raw
+
+
 def _opened_one(call_read: Callable[[dict[str, Any]], Any],
                  call_comms: Callable[[dict[str, Any]], Any] | None, citation: str,
                  offset: int | None, near: list[str] | None, most: int) -> dict[str, Any]:
     """One item's open (``open_one``), its gates whole."""
     # one plx.read holds at most CHECK_PAGE_CHARS (its contract's bound): a longer window
     # is read in pages once the whole text has passed the gates (``_widened``)
-    wanted: dict[str, Any] = {"citation": citation, "max_chars": most}
+    normalized = _normalize_meeting_citation(citation)
+    wanted: dict[str, Any] = {"citation": normalized, "max_chars": most}
     if offset is not None:
         wanted["text_offset"] = offset
     try:
@@ -664,8 +708,25 @@ def _opened_one(call_read: Callable[[dict[str, Any]], Any],
         if call_comms is not None else None
     via_comms = isinstance(got, Mapping) and not got.get("not_comms") and (
         got.get("error") or {}).get("code") not in OPEN_FALLBACK
+    read_citation = normalized
     if not via_comms:
-        got = call_read({**wanted, "max_chars": min(most, CHECK_PAGE_CHARS)})
+        resolved_from_door = got.get("resolved_citation") if isinstance(got, Mapping) else None
+        if isinstance(resolved_from_door, str) and resolved_from_door.startswith("calendar-event://"):
+            read_citation = resolved_from_door
+        read_wanted = {**wanted, "citation": read_citation, "max_chars": min(most, CHECK_PAGE_CHARS)}
+        got = call_read(read_wanted)
+        if (
+            read_citation != citation
+            and (
+                not isinstance(got, Mapping)
+                or "error" in got
+                or got.get("status") == "unresolvable"
+            )
+        ):
+            fallback = call_read({**read_wanted, "citation": citation})
+            if isinstance(fallback, Mapping) and "error" not in fallback and fallback.get("status") != "unresolvable":
+                got = fallback
+                read_citation = citation
         if moment is not None and isinstance(got, Mapping) and "error" not in got \
                 and not _known_before(got, moment):
             # under a replay's ceiling the host's own read shows only what carries a
@@ -679,7 +740,7 @@ def _opened_one(call_read: Callable[[dict[str, Any]], Any],
         return dict(got)
     if offset or _content_cut(got):
         # the item's text is longer than the window shown: read on
-        return _widened(call_read, citation, dict(got), most)
+        return _widened(call_read, read_citation, dict(got), most)
     return dict(got)
 
 

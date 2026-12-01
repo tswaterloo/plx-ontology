@@ -307,6 +307,76 @@ class Readers(Base):
             self.desk().prepare(ME, request, now=NOW)
         self.assertIn("approved in Mission Control now", " ".join(refused.exception.problems))
 
+    def test_mc_gate_reads_structured_gate_scope_and_snake_case_requester(self):
+        live_scope = {"kind": "merge", "repo": "petralabx/OntologyProject", "pr": 42, "headSha": "abc1234"}
+        gate = {
+            "id": "apg_live_1",
+            "status": "pending",
+            "requested_by": OWNER.upper(),
+            "reason": "Merge verified PR",
+            "scope": "live",
+            "gate_scope": live_scope,
+        }
+        self.gates = {"TASK-5529": {"task": {"title": "Ship fix", "approvalGates": [gate]}}}
+        request = {
+            "system": "mc",
+            "operation": "approval_decide",
+            "target": {"task_id": "TASK-5529", "gate_id": "apg_live_1"},
+            "change": {"decision": "approve", "scope": {"kind": "merge"}},
+            "reason": "Looks good.",
+        }
+        card = self.desk(may=lambda p, a: None).prepare(ME, request, now=NOW)
+        self.assertEqual(card["actions"][0]["people"], [OWNER])
+        self.assertEqual(card["actions"][0]["fields"]["scope"], live_scope)
+
+    def test_mc_gate_read_errors_surface_truthful_reasons(self):
+        from integrations.http import SourceUnavailable
+
+        request = {
+            "system": "mc",
+            "operation": "approval_decide",
+            "target": {"task_id": "TASK-5529", "gate_id": "apg_missing"},
+            "change": {"decision": "approve", "scope": {"kind": "merge"}},
+            "reason": "Approve.",
+        }
+
+        def _missing_creds(task_id):
+            raise SourceUnavailable("missing environment variables: MC_MCP_API_KEY, MC_OPERATOR_EMAIL")
+
+        desk_creds = pw.Desk(
+            self.state,
+            lambda: self.executor(self.env),
+            may=lambda p, a: None,
+            read=SystemReader(self.env, {}, mc=_missing_creds),
+        )
+        with self.assertRaises(pw.Refused) as refused:
+            desk_creds.prepare(ME, request, now=NOW)
+        msg = " ".join(refused.exception.problems)
+        self.assertIn("credentials are not configured", msg)
+        self.assertNotIn("who requested it", msg)
+        self.assertNotIn("MC_MCP_API_KEY", msg)
+
+        # Gate not found in task
+        self.gates = {"TASK-5529": {"task": {"title": "Ship fix", "approvalGates": []}}}
+        with self.assertRaises(pw.Refused) as refused:
+            self.desk(may=lambda p, a: None).prepare(ME, request, now=NOW)
+        msg = " ".join(refused.exception.problems)
+        self.assertIn("gate not found", msg)
+        self.assertNotIn("who requested it", msg)
+
+        # Gate readable, but requester missing
+        gate_no_req = {
+            "id": "apg_missing",
+            "status": "pending",
+            "reason": "Merge PR",
+            "gate_scope": {"kind": "merge"},
+        }
+        self.gates = {"TASK-5529": {"task": {"title": "Ship fix", "approvalGates": [gate_no_req]}}}
+        with self.assertRaises(pw.Refused) as refused:
+            self.desk(may=lambda p, a: None).prepare(ME, request, now=NOW)
+        msg = " ".join(refused.exception.problems)
+        self.assertIn("shows no requester", msg)
+
     # ---- Portal ---------------------------------------------------------------------------
 
     def replica(self, table, record, columns):

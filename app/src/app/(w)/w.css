@@ -203,8 +203,9 @@
 [data-dir="w"] .glass, :root[data-w] .glass { background: var(--w-lg-tint-strong); -webkit-backdrop-filter: blur(var(--w-lg-blur)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(var(--w-lg-blur)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-glass-shadow); }
 [data-dir="w"] .glass-clear { background: var(--w-lg-tint-clear); -webkit-backdrop-filter: blur(var(--w-lg-blur-clear)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(var(--w-lg-blur-clear)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-glass-shadow); }
 /* the sidebar: a crystal-clear pane of refractive Liquid Glass floating inside the window, inset from its edges */
-[data-dir="w"] .side { position: fixed; top: 10px; bottom: 10px; left: 10px; z-index: 30; display: flex; flex-direction: column; border-radius: 22px; background: var(--w-side-glass); -webkit-backdrop-filter: blur(7px) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(7px) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-side-shadow); transform: translateZ(0); contain: layout style; }
-[data-dir="w"] .side::before { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; background: linear-gradient(160deg, var(--w-edge-hi), transparent 32%, transparent 70%, var(--w-edge-lo)); -webkit-mask: linear-gradient(var(--w-mask) 0 0) content-box, linear-gradient(var(--w-mask) 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+[data-dir="w"] .side { position: fixed; top: 10px; bottom: 10px; left: 10px; z-index: 30; display: flex; flex-direction: column; border-radius: 22px; transform: translateZ(0); contain: layout style; }
+[data-dir="w"] .side:not(.lg-glass) { background: var(--w-side-glass); -webkit-backdrop-filter: blur(7px) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(7px) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-side-shadow); }
+[data-dir="w"] .side:not(.lg-glass)::before { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; background: linear-gradient(160deg, var(--w-edge-hi), transparent 32%, transparent 70%, var(--w-edge-lo)); -webkit-mask: linear-gradient(var(--w-mask) 0 0) content-box, linear-gradient(var(--w-mask) 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
 /* the list fades out under the top and bottom edges as it scrolls */
 [data-dir="w"] .side-scroll { mask-image: linear-gradient(to bottom, transparent, var(--w-mask) 12px, var(--w-mask) calc(100% - 16px), transparent); }
 [data-dir="w"] .nav-a { position: relative; display: flex; height: 36px; align-items: center; gap: 12px; border-radius: 11px; font-size: 15px; color: var(--w-ink-2); transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out); }
@@ -799,10 +800,6 @@
   radial-gradient(120% 320px at 100% 0%, var(--aur-b), transparent 78%),
   linear-gradient(to bottom, var(--aur-c), rgb(250 250 251 / 0) 320px),
   #FAFAFB !important; background-repeat: no-repeat !important; background-attachment: scroll !important; }
-/* the floating sidebar as real Liquid Glass: translucent, frosted, specular catchlight bevel */
-[data-dir="w"] .side { background: rgb(255 255 255 / 0.56) !important; -webkit-backdrop-filter: blur(24px) saturate(190%); backdrop-filter: blur(24px) saturate(190%); border: 1px solid rgb(255 255 255 / 0.75); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), 0 0 0 0.5px rgb(15 23 42 / 0.06), 0 12px 36px -16px rgb(15 23 42 / 0.18) !important; }
-[data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.52) !important; }
-[data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.62); box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.08); }
 /* glass segmented controls: a crisp solid-white pill on a translucent track */
 [data-dir="w"] .slide-seg, [data-dir="w"] .seg { background: rgb(15 23 42 / 0.045) !important; box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.05) !important; }
 [data-dir="w"] .slide-pill { background: #fff !important; box-shadow: 0 1px 2px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
@@ -839,125 +836,15 @@
 [data-dir="w"] .tile-kicker { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 [data-dir="w"] section[data-testid^="insight-"]:has([data-testid="kpi-bento-summary"]:not(.pb-1)) { align-self: start; }
 
-/* ================= Studio aurora + real Liquid Glass optics ================= */
-/* a multi-hue aurora on the app backdrop itself, fixed to the window: behind the floating sidebar and
-   the top ~360px of the canvas, feathering into warm alabaster */
-:root, :root[data-w], [data-dir="w"] { --w-page: #F9F8F6; }
-:root { --au-1: rgb(253 164 175 / 0.30); --au-2: rgb(165 180 252 / 0.30); --au-3: rgb(125 211 252 / 0.28); --au-4: rgb(196 181 253 / 0.16); }
-:root[data-area="insights"] { --au-1: rgb(52 211 153 / 0.26); --au-2: rgb(125 211 252 / 0.28); --au-3: rgb(196 181 253 / 0.24); --au-4: rgb(45 212 191 / 0.14); }
-.w-app { background:
-  radial-gradient(42% 380px at 0% 0%, var(--au-1), transparent 72%),
-  radial-gradient(46% 360px at 42% -60px, var(--au-2), transparent 74%),
-  radial-gradient(44% 380px at 100% -20px, var(--au-3), transparent 72%),
-  radial-gradient(30% 260px at 70% 120px, var(--au-4), transparent 76%),
-  linear-gradient(to bottom, rgb(249 248 246 / 0) 0, rgb(249 248 246 / 0) 200px, #F9F8F6 400px),
-  #F9F8F6 !important; background-repeat: no-repeat !important; background-attachment: fixed !important; }
-:root[data-w] body { background: #F9F8F6; }
-/* the sidebar: clear luminous glass, a little frost, the aurora showing through */
-[data-dir="w"] .side { background: rgb(255 255 255 / 0.50) !important; -webkit-backdrop-filter: blur(8px) saturate(190%) brightness(1.04); backdrop-filter: blur(8px) saturate(190%) brightness(1.04); border: 0 !important; box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.85), inset 0 -1px 1px rgb(255 255 255 / 0.30), 0 0 0 0.5px rgb(30 30 60 / 0.07), 0 16px 48px -18px rgb(40 40 90 / 0.22) !important; }
-[data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.48) !important; }
-/* the floating capsules: crystal-clear centre, bright */
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools), [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button), [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  position: relative; background: rgb(255 255 255 / 0.36) !important; -webkit-backdrop-filter: blur(3px) saturate(200%) brightness(1.05) !important; backdrop-filter: blur(3px) saturate(200%) brightness(1.05) !important;
-  box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.8), inset 0 -1px 1px rgb(255 255 255 / 0.25), 0 0 0 0.5px rgb(30 30 60 / 0.08), 0 10px 30px -12px rgb(40 40 90 / 0.22) !important; border: 0 !important; }
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract] { background: rgb(255 255 255 / 0.30) !important; }
-:root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child { background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-:root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child::before { display: none; }
-/* a directional specular rim: bright catchlights at the top-left and bottom-right of the curve */
-[data-dir="w"] .side::before, [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before, [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button)::before, [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"]::before {
-  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.2px; pointer-events: none; z-index: 2;
-  background: linear-gradient(135deg, rgb(255 255 255 / 0.95) 0%, rgb(255 255 255 / 0.2) 38%, rgb(255 255 255 / 0.12) 62%, rgb(255 255 255 / 0.85) 100%);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); display: block; }
-[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] { border-radius: 14px !important; padding: 3px !important; }
-[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] [role="tab"][aria-selected="true"] { background: #fff !important; box-shadow: 0 1px 2px rgb(30 30 60 / 0.12), 0 0 0 0.5px rgb(30 30 60 / 0.06) !important; border-radius: 11px; }
-@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  [data-dir="w"] :is(.side, .page-bar-title, .page-bar-tools), [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button) { background: #fff !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-}
+/* ================= Studio shell frame, sculpted wallpaper & clean utility overrides ================= */
 /* Phosphor glyphs carry their own duotone: no fill tint on top */
 [data-dir="w"] .nav-a .nav-ico, [data-dir="w"] .mod-ico { fill: currentColor !important; fill-opacity: 1 !important; stroke-width: 0; }
 [data-dir="w"] .nav-a .nav-ico { width: 19px; height: 19px; }
 [data-dir="w"] [data-group="company"] .nav-a .nav-ico { width: 15px; height: 15px; padding: 3.5px; fill-opacity: 1 !important; }
 
-/* ================= Stripe mesh backdrop + Liquid Glass slab ================= */
-/* a saturated Stripe mesh on the window: full height down the left rail behind the sidebar, and a
-   sweep across the top ~260px; the content area stays clean warm white so cards read spotless */
-:root { --m-indigo: rgb(99 91 255 / 0.55); --m-rose: rgb(236 72 153 / 0.48); --m-coral: rgb(251 146 60 / 0.50); --m-sky: rgb(56 189 248 / 0.50); --m-top-a: rgb(99 91 255 / 0.30); --m-top-b: rgb(236 72 153 / 0.22); --m-top-c: rgb(56 189 248 / 0.26); --m-top-d: rgb(251 146 60 / 0.22); }
-:root[data-area="insights"] { --m-indigo: rgb(99 91 255 / 0.55); --m-rose: rgb(16 185 129 / 0.46); --m-coral: rgb(56 189 248 / 0.50); --m-sky: rgb(45 212 191 / 0.46); --m-top-a: rgb(99 91 255 / 0.28); --m-top-b: rgb(16 185 129 / 0.24); --m-top-c: rgb(56 189 248 / 0.28); --m-top-d: rgb(139 92 246 / 0.18); }
-.w-app { background:
-  radial-gradient(ellipse 300px 46% at 30px 8%, var(--m-indigo), transparent 72%),
-  radial-gradient(ellipse 300px 44% at 210px 40%, var(--m-rose), transparent 72%),
-  radial-gradient(ellipse 320px 46% at 40px 72%, var(--m-coral), transparent 72%),
-  radial-gradient(ellipse 300px 40% at 220px 102%, var(--m-sky), transparent 72%),
-  radial-gradient(ellipse 46% 300px at 34% -70px, var(--m-top-a), transparent 74%),
-  radial-gradient(ellipse 40% 280px at 62% -60px, var(--m-top-b), transparent 74%),
-  radial-gradient(ellipse 40% 300px at 92% -50px, var(--m-top-c), transparent 74%),
-  radial-gradient(ellipse 26% 220px at 78% 40px, var(--m-top-d), transparent 76%),
-  #FAF9F7 !important; background-repeat: no-repeat !important; background-attachment: fixed !important; }
-:root, :root[data-w], [data-dir="w"] { --w-page: #FAF9F7; }
-:root[data-w] body { background: #FAF9F7; }
-/* the whole sidebar as one Liquid Glass slab: crystal-translucent, the mesh glowing through */
-[data-dir="w"] .side, [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.38) !important; -webkit-backdrop-filter: blur(18px) saturate(215%) brightness(1.06); backdrop-filter: blur(18px) saturate(215%) brightness(1.06); border: 1px solid rgb(255 255 255 / 0.78) !important;
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.72), inset 0 -1.5px 3px rgb(99 91 255 / 0.14), 0 0 0 0.5px rgb(15 23 42 / 0.08), 0 16px 40px -10px rgb(15 23 42 / 0.14) !important; color: #0F172A; }
-[data-dir="w"] .side .nav-a { color: #0F172A; }
-[data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.5) !important; box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 0.5px rgb(15 23 42 / 0.08) !important; }
-[data-dir="w"] .side .nav-a:hover { background: rgb(255 255 255 / 0.45) !important; }
-/* the current place: a crisp luminous white pill inside the glass */
-[data-dir="w"] .side .nav-a[aria-current="page"] { background: rgb(255 255 255 / 0.88) !important; color: #0F172A !important; box-shadow: inset 0 1px 0 #fff, 0 1px 3px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
-[data-dir="w"] .side .nav-a[aria-current="page"] .nav-ico { color: var(--tone); }
-/* the floating pills: clear glass, bright rim */
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools), [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button), [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  background: rgb(255 255 255 / 0.30) !important; -webkit-backdrop-filter: blur(4px) saturate(220%) brightness(1.06) !important; backdrop-filter: blur(4px) saturate(220%) brightness(1.06) !important;
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.6), inset 0 -1.5px 3px rgb(99 91 255 / 0.12), 0 0 0 0.5px rgb(15 23 42 / 0.08), 0 12px 30px -10px rgb(15 23 42 / 0.16) !important; }
-[data-dir="w"] [data-testid="insights-view-tabs"] { border-bottom-color: transparent !important; }
-
-/* ================= Clean executive light + clear Liquid Glass (supersedes the mesh) ================= */
-:root, :root[data-w], [data-dir="w"] { --w-page: #F7F8FA; }
-:root, :root[data-area="insights"] { --halo-a: rgb(99 102 241 / 0.14); --halo-b: rgb(129 140 248 / 0.10); }
-.w-app { background:
-  radial-gradient(ellipse 64% 230px at 52% -70px, var(--halo-a), transparent 76%),
-  radial-gradient(ellipse 40% 180px at 82% -50px, var(--halo-b), transparent 78%),
-  #F7F8FA !important; background-repeat: no-repeat !important; background-attachment: fixed !important; }
-:root[data-w] body { background: #F7F8FA; }
-[data-dir="w"] .card, [data-dir="w"] section[data-testid^="insight-"] { background: #fff !important; }
-/* the sidebar, macOS Tahoe light: clear glass, bright top-left bevel, hairline, deep soft shadow */
-[data-dir="w"] .side, [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.68) !important; -webkit-backdrop-filter: blur(8px) saturate(160%); backdrop-filter: blur(8px) saturate(160%); border: 0 !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 1px 0 0 rgb(255 255 255 / 0.8), inset 0 -1px 2px rgb(15 23 42 / 0.06), 0 0 0 0.5px rgb(15 23 42 / 0.09), 0 18px 44px -16px rgb(15 23 42 / 0.18) !important; color: #0F172A; }
-[data-dir="w"] .side .nav-a:hover { background: rgb(15 23 42 / 0.04) !important; }
-[data-dir="w"] .side .nav-a[aria-current="page"] { background: #fff !important; box-shadow: inset 0 1px 0 #fff, 0 1px 3px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
-/* the floating pills and the sidebar's ⌘K field: barely-there fill so the lens shows */
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools), [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button), [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"], [data-dir="w"] .side .side-search {
-  background: rgb(255 255 255 / 0.18) !important; -webkit-backdrop-filter: blur(1.5px) saturate(1.9) !important; backdrop-filter: blur(1.5px) saturate(1.9) !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 1px 0 0 rgb(255 255 255 / 0.8), inset 0 -1px 2px rgb(15 23 42 / 0.08), 0 0 0 0.5px rgb(15 23 42 / 0.10), 0 8px 24px -10px rgb(15 23 42 / 0.16) !important; }
-[data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.55) !important; }
-/* a crisp prismatic specular edge: white catchlights at the -45° corners, a faint cool/rose fringe between */
-[data-dir="w"] .side::before, [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before, [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button)::before, [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"]::before {
-  padding: 1px !important; background: linear-gradient(135deg, rgb(255 255 255 / 0.98) 0%, rgb(186 230 253 / 0.55) 22%, rgb(255 255 255 / 0.10) 48%, rgb(251 207 232 / 0.45) 76%, rgb(255 255 255 / 0.9) 100%) !important; }
-/* no scroll-edge fade under the glass: the content itself passes under the pills and bends there */
-[data-dir="w"] .edge-top { display: none !important; }
-
-/* ================= Glass rail, Stripe top band, rollout to Ask / Purchasing / Assist ================= */
-/* a luminous Stripe mesh in the top ~280px band only, behind the upper sidebar and the page head,
-   feathering to nothing where the cards begin */
-.w-app { background:
-  radial-gradient(ellipse 30% 300px at 4% -50px, rgb(99 91 255 / 0.36), transparent 72%),
-  radial-gradient(ellipse 34% 290px at 32% -70px, rgb(167 139 250 / 0.34), transparent 72%),
-  radial-gradient(ellipse 34% 290px at 64% -60px, rgb(56 189 248 / 0.32), transparent 72%),
-  radial-gradient(ellipse 28% 250px at 92% -50px, rgb(244 114 182 / 0.28), transparent 72%),
-  #F7F8FA !important; background-repeat: no-repeat !important; background-attachment: fixed !important; }
-/* the sidebar on the same lens engine: crystal-translucent, a tiny frost, the -45° rim */
-[data-dir="w"] .side, [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.40) !important; -webkit-backdrop-filter: blur(2.5px) saturate(195%); backdrop-filter: blur(2.5px) saturate(195%);
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.75), inset 0 -2px 4px rgb(15 23 42 / 0.05), inset -1px 0 0 rgb(255 255 255 / 0.35), 0 0 0 0.5px rgb(15 23 42 / 0.09), 0 18px 44px -16px rgb(15 23 42 / 0.20) !important; }
-[data-dir="w"] .side .nav-a[aria-current="page"] { background: #fff !important; }
-[data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.62) !important; }
-/* the floating pills: a slightly fuller reading veil */
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools), [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button) { background: rgb(255 255 255 / 0.40) !important; }
-/* a soft scroll-edge feather, only once the page has scrolled (none at all at the top: no seam) */
-[data-dir="w"] .edge-top { display: block !important; height: 30px !important; opacity: 0; transition: opacity 180ms ease-out; background: linear-gradient(to bottom, rgb(247 248 250 / 0.75), rgb(247 248 250 / 0)) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-mask-image: none !important; mask-image: none !important; }
-:root[data-scrolled] [data-dir="w"] .edge-top { opacity: 1; }
-:root:not([data-scrolled]) [data-dir="w"] .edge-top { opacity: 0 !important; }
 /* Ask: the record sheet floats as an elevated glass side-sheet over the live workspace */
 [data-dir="w"] .sheet { background: rgb(255 255 255 / 0.84) !important; box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.7), 0 0 0 0.5px rgb(15 23 42 / 0.10), 0 24px 60px -18px rgb(15 23 42 / 0.28) !important; }
-/* Purchasing: Attio-style pastel status pills */
+/* Purchasing: pastel status pills */
 [data-dir="w"] .status-pill { height: 22px !important; padding: 0 8px !important; border-radius: 6px !important; font-size: 12px !important; font-weight: 550 !important; }
 [data-dir="w"] .status-pill::before { display: none !important; }
 [data-dir="w"] .status-pill:is([data-s="open"], [data-s="released"], [data-s="active"], [data-s="in-progress"]) { background: rgb(219 234 254 / 0.85) !important; color: #1d4ed8 !important; }
@@ -967,29 +854,11 @@
 [data-dir="w"] .queues > button[aria-selected="true"] .n { background: var(--w-accent-tint) !important; color: var(--w-accent) !important; }
 [data-dir="w"] .queues > button[aria-selected="true"]::after { background: var(--w-accent) !important; }
 
-/* ================= Calm executive light: one neutral canvas, crisp rail, quiet glass ================= */
-:root, :root[data-w], [data-dir="w"] { --w-page: #F6F6F7; }
-.w-app { background: #F6F6F7 !important; background-image: none !important; }
-:root[data-w] body { background: #F6F6F7; }
-/* the rail: an elevated white panel with a hairline, soft depth and a quiet catchlight */
-[data-dir="w"] .side, [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.86) !important; -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 0.5px rgb(15 23 42 / 0.10), 0 1px 2px rgb(15 23 42 / 0.04), 0 12px 32px -14px rgb(15 23 42 / 0.14) !important; }
-[data-dir="w"] .side .nav-a { color: #1f2328; }
-[data-dir="w"] .side .nav-a:hover { background: rgb(15 23 42 / 0.045) !important; }
-[data-dir="w"] .side .nav-a[aria-current="page"] { background: rgb(15 23 42 / 0.065) !important; box-shadow: none !important; color: #0b0d10 !important; font-weight: 600; }
-[data-dir="w"] .side .side-search { background: rgb(15 23 42 / 0.035) !important; box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.08) !important; }
-/* no prismatic rims anywhere: one quiet white catchlight */
-[data-dir="w"] .side::before, [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before, [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button)::before, [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"]::before {
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.9), rgb(255 255 255 / 0) 40%) !important; padding: 1px !important; }
-/* the floating pills: frosted and legible over scrolling text */
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools), [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], [data-dir="w"] header[data-toolbar] > :is(div:first-child, div:nth-child(2), button), [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  background: rgb(255 255 255 / 0.78) !important; -webkit-backdrop-filter: blur(10px) saturate(160%) !important; backdrop-filter: blur(10px) saturate(160%) !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 0.5px rgb(15 23 42 / 0.10), 0 1px 2px rgb(15 23 42 / 0.05), 0 8px 22px -12px rgb(15 23 42 / 0.16) !important; }
-[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] { background: rgb(15 23 42 / 0.045) !important; box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"]::before { display: none !important; }
-:root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child { background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-/* the scroll-edge feather: only once scrolled, in the canvas tone */
-[data-dir="w"] .edge-top { background: linear-gradient(to bottom, rgb(246 246 247 / 0.9), rgb(246 246 247 / 0)) !important; }
+/* Insights view tabs track */
+[data-dir="w"] [data-testid="insights-view-tabs"] { border-bottom-color: transparent !important; }
+[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] { border-radius: 14px !important; padding: 3px !important; background: rgb(15 23 42 / 0.045) !important; box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
+[data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] [role="tab"][aria-selected="true"] { background: #fff !important; box-shadow: 0 1px 2px rgb(30 30 60 / 0.12), 0 0 0 0.5px rgb(30 30 60 / 0.06) !important; border-radius: 11px; }
+
 /* the list toolbar on one row: compact filters; the record range sits in the footer */
 @media (min-width: 1100px) {
   [data-dir="w"] .rl-bar { flex-wrap: nowrap !important; }
@@ -999,55 +868,36 @@
   [data-dir="w"] .rl-bar > [data-testid="record-list-total"] { display: none; }
 }
 
-/* ================= Studio shell: wallpaper frame, workspace sheet, real glass ================= */
+/* Studio shell: original sunlit aqua satin sheet over /workbench-backdrop.png, with true Liquid Glass sidebar & pills */
 [data-dir="w"] .w-backdrop { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0); contain: strict; }
 [data-dir="w"] .w-backdrop svg { display: block; width: 100%; height: 100%; }
-:root[data-shell] .w-app { background: transparent !important; }
-:root[data-shell] body { background: #F6F6F7 !important; }
-/* the workspace rests on a calm sheet over the wallpaper; the wallpaper frames it and fills the rail */
-:root[data-shell] .w-app::before { content: ""; position: fixed; z-index: -1; top: 10px; right: 10px; bottom: 10px; left: 256px; border-radius: 22px; background: rgb(247 247 249 / 0.9); -webkit-backdrop-filter: blur(28px) saturate(140%); backdrop-filter: blur(28px) saturate(140%); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 0.5px rgb(15 23 42 / 0.08), 0 24px 60px -24px rgb(15 23 42 / 0.20); pointer-events: none; }
-/* the rail and the pills as real lenses: a clear centre, a curved rim, a directional specular gleam */
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.46) !important;
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.7), inset -1px 0 0 rgb(255 255 255 / 0.35), inset 0 -1.5px 3px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.12), 0 18px 44px -14px rgb(15 23 42 / 0.26) !important; }
-:root[data-shell] [data-dir="w"] .side .nav-a[aria-current="page"] { background: #fff !important; box-shadow: inset 0 1px 0 #fff, 0 1px 3px rgb(15 23 42 / 0.12), 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
-:root[data-shell] [data-dir="w"] .side .nav-a:hover { background: rgb(255 255 255 / 0.55) !important; }
-:root[data-shell] [data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.66) !important; }
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools), :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract] { background: rgb(255 255 255 / 0.56) !important;
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.95), inset 1.5px 0 0 rgb(255 255 255 / 0.7), inset 0 -1px 2px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.12), 0 10px 26px -10px rgb(15 23 42 / 0.22) !important; }
-:root[data-shell] [data-dir="w"] .side::before, :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before {
-  background: linear-gradient(135deg, rgb(255 255 255 / 1) 0%, rgb(255 255 255 / 0.25) 30%, rgb(255 255 255 / 0.08) 60%, rgb(255 255 255 / 0.8) 100%) !important; padding: 1.3px !important; }
-/* the canvas colour on the root: a body background would paint over the wallpaper */
-:root[data-shell] { background: #F6F6F7 !important; }
+:root[data-shell] { background: #E4F4F3 !important; }
 :root[data-shell] body { background: transparent !important; }
-
-/* the studio frame, richer: the workspace sheet stays spotless and opaque enough that no colour shows behind text */
-:root[data-shell] .w-app::before { background: rgb(248 248 250 / 0.97) !important; box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), 0 0 0 1px rgb(255 255 255 / 0.55), 0 0 0 1.5px rgb(15 23 42 / 0.10), 0 28px 70px -26px rgb(15 23 42 / 0.35) !important; }
-/* thick-bevel Liquid Glass: a clear tinted body, a bright directional catchlight, convex inner shading
-   and a soft coloured caustic along the lower bevel */
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.34) !important; border: 0 !important;
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 2px 0 1px -1px rgb(255 255 255 / 0.8), inset 0 0 0 1px rgb(255 255 255 / 0.45), inset 0 -10px 18px -12px rgb(148 178 220 / 0.40), inset 0 -3px 6px -2px rgb(15 23 42 / 0.14), 0 0 0 0.5px rgb(15 23 42 / 0.16), 0 22px 50px -16px rgb(15 23 42 / 0.38) !important; }
-:root[data-shell] [data-dir="w"] .side .nav-a { color: #0B0D14 !important; }
-:root[data-shell] [data-dir="w"] .side :is(p, .nav-n) { color: rgb(11 13 20 / 0.72); }
-:root[data-shell] [data-dir="w"] .side .nav-a[aria-current="page"] { background: rgb(255 255 255 / 0.92) !important; box-shadow: inset 0 1px 0 #fff, 0 2px 6px -1px rgb(15 23 42 / 0.22), 0 0 0 0.5px rgb(15 23 42 / 0.10) !important; }
-:root[data-shell] [data-dir="w"] .side .nav-a:hover { background: rgb(255 255 255 / 0.45) !important; }
-:root[data-shell] [data-dir="w"] .side .side-search { background: rgb(255 255 255 / 0.55) !important; box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.9), 0 0 0 0.5px rgb(15 23 42 / 0.12) !important; }
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools), :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], :root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] { background: rgb(255 255 255 / 0.36) !important;
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 1.5px 0 1px -1px rgb(255 255 255 / 0.8), inset 0 0 0 1px rgb(255 255 255 / 0.4), inset 0 -6px 10px -8px rgb(148 178 220 / 0.36), inset 0 -2px 4px -2px rgb(15 23 42 / 0.14), 0 0 0 0.5px rgb(15 23 42 / 0.14), 0 12px 28px -12px rgb(15 23 42 / 0.30) !important; }
-:root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] [role="tab"][aria-selected="true"] { background: rgb(255 255 255 / 0.95) !important; }
-:root[data-shell] [data-dir="w"] .side::before, :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before, :root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"]::before {
-  display: block !important; background: linear-gradient(135deg, #fff 0%, rgb(255 255 255 / 0.4) 24%, rgb(255 255 255 / 0.06) 52%, rgb(255 255 255 / 0.25) 80%, rgb(255 255 255 / 0.7) 100%) !important; padding: 1px !important; }
-
-/* ================= Warm luminous shell, crisp sheet ================= */
-:root[data-shell] { background: #FBF7F1 !important; }
-:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-ink: #0B0B0E; --w-ink-2: #2C2C31; --w-ink-3: #5B5B63; --w-page: #FCFBF9; }
-:root[data-shell] .w-app::before { background: rgb(252 251 249 / 0.985) !important; transition: left 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  box-shadow: inset 0 1px 0 #fff, 0 0 0 1px rgb(255 255 255 / 0.7), 0 0 0 1.5px rgb(120 80 40 / 0.07), 0 28px 70px -26px rgb(120 80 40 / 0.28) !important; }
+:root[data-shell] .w-app { background: transparent !important; }
+:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-ink: #0B0D14; --w-ink-2: #2C3340; --w-ink-3: #526072; --w-page: #F6FBFB; --w-canvas: #FFFFFF; }
+:root[data-shell] .w-app::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  left: 256px;
+  border-radius: 22px;
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.76) 0%, rgb(255 255 255 / 0.66) 100%) !important;
+  -webkit-backdrop-filter: blur(42px) saturate(165%) !important;
+  backdrop-filter: blur(42px) saturate(165%) !important;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    inset 1px 0 0 rgb(255 255 255 / 0.7),
+    inset 0 0 0 1px rgb(255 255 255 / 0.55),
+    0 0 0 1px rgb(10 84 96 / 0.07),
+    0 30px 72px -28px rgb(8 70 88 / 0.30) !important;
+  pointer-events: none;
+  transition: left 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
 :root[data-shell][data-rail] .w-app::before { left: 80px; }
-/* the glass in warm light: an apricot caustic along the lower bevel, warm depth below */
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] { background: rgb(255 255 255 / 0.42) !important;
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 2px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.5), inset 0 -10px 18px -12px rgb(251 170 110 / 0.40), inset 0 -3px 6px -2px rgb(120 80 40 / 0.12), 0 0 0 0.5px rgb(120 80 40 / 0.16), 0 22px 50px -16px rgb(120 80 40 / 0.30) !important; }
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools), :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], :root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 1.5px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.45), inset 0 -6px 10px -8px rgb(251 170 110 / 0.34), inset 0 -2px 4px -2px rgb(120 80 40 / 0.12), 0 0 0 0.5px rgb(120 80 40 / 0.14), 0 12px 28px -12px rgb(120 80 40 / 0.24) !important; }
+:root[data-shell] [data-dir="w"] .side :is(p, .nav-n) { color: rgb(11 18 32 / 0.76); }
 /* nothing bleeds past the rounded sheet: #wmain is aligned pixel-for-pixel with .w-app::before */
 :root[data-shell] [data-dir="w"] [data-testid="ops-alarm-banner"] { margin: 0; border-radius: 0; padding-left: 28px; padding-right: 22px; border-left: 0 !important; background: rgb(254 243 199 / 0.6) !important; }
 /* the order peek's raw-field disclosure */
@@ -1083,49 +933,14 @@
 [data-dir="w"] .tri-row :is(.tri-title, h4, .title) { font-size: 14.5px; font-weight: 550; letter-spacing: -0.005em; }
 [data-dir="w"] .tri-row :is(.tri-sub, .sub, p) { font-size: 13px; color: var(--w-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 [data-dir="w"] .tri-row .age { font-size: 12.5px; color: var(--w-ink-3); font-variant-numeric: tabular-nums; }
-/* the bright shell in cool light (no yellow): pearl ground, periwinkle and sky glass light */
-:root[data-shell] { background: #F6F8FC !important; }
-:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-page: #FCFCFD; }
-:root[data-shell] .w-app::before { background: rgb(252 252 253 / 0.985) !important; box-shadow: inset 0 1px 0 #fff, 0 0 0 1px rgb(255 255 255 / 0.7), 0 0 0 1.5px rgb(40 50 115 / 0.07), 0 28px 70px -26px rgb(40 50 115 / 0.26) !important; }
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 2px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.5), inset 0 -10px 18px -12px rgb(120 150 235 / 0.38), inset 0 -3px 6px -2px rgb(40 50 115 / 0.12), 0 0 0 0.5px rgb(40 50 115 / 0.16), 0 22px 50px -16px rgb(40 50 115 / 0.28) !important; }
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools), :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], :root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 1.5px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.45), inset 0 -6px 10px -8px rgb(120 150 235 / 0.32), inset 0 -2px 4px -2px rgb(40 50 115 / 0.12), 0 0 0 0.5px rgb(40 50 115 / 0.14), 0 12px 28px -12px rgb(40 50 115 / 0.22) !important; }
-:root[data-shell] [data-dir="w"] [data-testid="ops-alarm-banner"] { background: rgb(255 241 242 / 0.7) !important; }
 /* a horizontal bar chart or rotated-label chart grows vertically cleanly instead of squishing or clipping axis names */
 [data-dir="w"] svg[data-chart-svg][data-horizontal],
 [data-dir="w"] svg[data-chart-svg][data-expand-y] { max-height: none !important; width: 100% !important; }
-/* aqua light in the glass to match the azure / turquoise / coral shell */
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 2px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.5), inset 0 -10px 18px -12px rgb(64 196 210 / 0.40), inset 0 -3px 6px -2px rgb(20 39 92 / 0.12), 0 0 0 0.5px rgb(20 39 92 / 0.16), 0 22px 50px -16px rgb(20 39 92 / 0.30) !important; }
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools), :root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)[data-refract], :root[data-shell] [data-dir="w"] [data-testid="insights-view-tabs"] > [role="tablist"] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 1.5px 0 1px -1px rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(255 255 255 / 0.45), inset 0 -6px 10px -8px rgb(64 196 210 / 0.34), inset 0 -2px 4px -2px rgb(20 39 92 / 0.12), 0 0 0 0.5px rgb(20 39 92 / 0.14), 0 12px 28px -12px rgb(20 39 92 / 0.24) !important; }
 
-/* ===================== aqua satin pass (Nov 28) =====================
-   a sunlit aqua / seafoam ground behind a frosted satin sheet; data stays on crisp white cards */
-:root[data-shell] { background: #E4F4F3 !important; }
-:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-page: #F6FBFB; --w-canvas: #FFFFFF; }
-:root[data-shell] .w-app::before {
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.76) 0%, rgb(255 255 255 / 0.66) 100%) !important;
-  -webkit-backdrop-filter: blur(42px) saturate(165%) !important; backdrop-filter: blur(42px) saturate(165%) !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.98), inset 1px 0 0 rgb(255 255 255 / 0.7), inset 0 0 0 1px rgb(255 255 255 / 0.55), 0 0 0 1px rgb(10 84 96 / 0.07), 0 30px 72px -28px rgb(8 70 88 / 0.30) !important; }
-/* the sidebar's caustic in aqua, its depth in deep teal ink */
-:root[data-shell] [data-dir="w"] .side, :root[data-shell] [data-dir="w"] .side[data-refract] {
-  box-shadow: inset 0 2px 1px -1px rgb(255 255 255 / 0.98), inset 2px 0 1px -1px rgb(255 255 255 / 0.9), inset 0 0 0 1px rgb(255 255 255 / 0.55), inset 0 -10px 18px -12px rgb(40 200 196 / 0.42), inset 0 -3px 6px -2px rgb(8 60 72 / 0.12), 0 0 0 0.5px rgb(8 60 72 / 0.16), 0 22px 50px -16px rgb(8 70 88 / 0.30) !important; }
 /* white data surfaces with clean, cool shadows */
-:root[data-shell] [data-dir="w"] .card, :root[data-shell] [data-dir="w"] .rl-table, :root[data-shell] [data-dir="w"] article[data-testid="biz-page"] > dl {
+:root[data-shell] [data-dir="w"] .card, :root[data-shell] [data-dir="w"] .rl-table, :root[data-shell] [data-dir="w"] article[data-testid="biz-page"] > dl, [data-dir="w"] section[data-testid^="insight-"] {
   background: #fff; }
 :root[data-shell] [data-dir="w"] .card { box-shadow: 0 0 0 1px rgb(12 50 60 / 0.06), 0 1px 2px rgb(12 50 60 / 0.05), 0 10px 28px -14px rgb(10 70 86 / 0.18) !important; }
-/* the feather at the top and sticky bars read as satin, masking scrolled cards cleanly behind floating toolbars */
-:root[data-shell] [data-dir="w"] .edge-top,
-[data-dir="w"] .edge-top {
-  height: 76px !important;
-  background: linear-gradient(to bottom, rgb(246 251 251 / 0.96) 0%, rgb(246 251 251 / 0.86) 56%, rgb(246 251 251 / 0) 100%) !important;
-  -webkit-backdrop-filter: blur(12px) saturate(1.4) !important;
-  backdrop-filter: blur(12px) saturate(1.4) !important;
-  -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent) !important;
-  mask-image: linear-gradient(to bottom, #000 58%, transparent) !important;
-}
 :root[data-shell] [data-dir="w"] #wmain .sticky.bg-bg:not(header), :root[data-shell] [data-dir="w"] #wmain nav.sticky { background: rgb(255 255 255 / 0.72) !important; -webkit-backdrop-filter: blur(16px) saturate(1.6); backdrop-filter: blur(16px) saturate(1.6); }
 :root[data-shell] [data-dir="w"] [data-testid^="section-tabs-"] { background: transparent !important; }
 
@@ -1264,25 +1079,36 @@
   flex: 0 1 auto;
 }
 
-/* Regular floating Liquid Glass panes: crystal-clear Apple Liquid Glass with Snell's-law squircle bevel refraction */
-:root[data-shell] [data-dir="w"] .side,
-:root[data-shell] [data-dir="w"] .side[data-refract],
-:root[data-shell] [data-dir="w"] .side[data-lg-refract],
-[data-dir="w"] .side,
-[data-dir="w"] .side[data-refract],
-[data-dir="w"] .side[data-lg-refract] {
-  background: linear-gradient(155deg, rgb(255 255 255 / 0.26) 0%, rgb(255 255 255 / 0.12) 48%, rgb(224 246 255 / 0.20) 100%) !important;
-  -webkit-backdrop-filter: blur(7px) saturate(var(--w-lg-sat, 2.0)) brightness(var(--w-lg-bright, 1.04));
-  backdrop-filter: var(--lg-filter, ) blur(7px) saturate(var(--w-lg-sat, 2.0)) brightness(var(--w-lg-bright, 1.04));
-  border: 0 !important;
-  box-shadow:
-    inset 0 1.5px 1px rgb(255 255 255 / 0.98),
-    inset 1.5px 0 1px rgb(255 255 255 / 0.80),
-    inset 0 -1.5px 1.25px rgb(255 255 255 / 0.54),
-    inset -1.25px 0 1px rgb(255 255 255 / 0.42),
-    inset 0 -4px 12px rgb(10 42 74 / 0.06),
-    0 0 0 0.5px rgb(12 42 68 / 0.14),
-    0 24px 56px -16px rgb(12 48 80 / 0.24) !important;
+/* Regular floating Liquid Glass sidebar slab: crystal-clear Apple macOS Tahoe glass powered by
+   @zakisheriff/liquid-glass (.lg-glass.lg-glass--host) with ray-traced --lg-rim Fresnel highlight
+   and --lg-refraction Snell's-law squircle bevel displacement. */
+:root[data-shell] [data-dir="w"] .side.lg-glass,
+[data-dir="w"] .side.lg-glass {
+  --lg-glass-fill: rgb(255 255 255 / 0.18);
+  --lg-glass-blur: 10px;
+  --lg-saturate: 1.95;
+  --lg-brightness: 1.05;
+  --lg-rim-opacity: 1;
+  --lg-edge: rgb(15 40 72 / 0.14);
+  --lg-glass-shadow:
+    inset 0 1.5px 1px rgb(255 255 255 / 0.94),
+    inset 1.5px 0 1px rgb(255 255 255 / 0.72),
+    inset 0 -2px 8px rgb(10 42 74 / 0.08),
+    0 0 0 0.5px rgb(12 42 68 / 0.16),
+    0 24px 56px -14px rgb(10 40 72 / 0.28),
+    0 4px 12px -2px rgb(10 40 72 / 0.12);
+  border: 0;
+  color: #0b1220;
+}
+:root[data-shell] [data-dir="w"] .side.lg-glass.lg-glass--host,
+[data-dir="w"] .side.lg-glass.lg-glass--host {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-shell] [data-dir="w"] .side.lg-glass::after,
+[data-dir="w"] .side.lg-glass::after {
+  display: none;
 }
 
 /* Remove mask-image on the sidebar nav list so .side-scroll does NOT create a CSS Backdrop Root
@@ -1380,19 +1206,16 @@
   backdrop-filter: none !important;
 }
 
-/* Razor-sharp angled Fresnel specular prism border (1.4px) with subtle chromatic edge dispersion */
-:root[data-shell] [data-dir="w"] .side::before,
-[data-dir="w"] .side::before,
-:root[data-shell] [data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before,
-[data-dir="w"] :is(.page-bar-title, .page-bar-tools)::before,
+/* Fallback Fresnel rim for legacy non-.lg-glass .slide-seg surfaces; .side.lg-glass and
+   .page-bar-*.lg-glass use @zakisheriff/liquid-glass's ray-traced var(--lg-rim, none) directly. */
 [data-dir="w"] .slide-seg::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 1.4px !important;
+  padding: 1.4px;
   pointer-events: none;
-  display: block !important;
+  display: block;
   background: linear-gradient(
     135deg,
     rgb(255 255 255 / 0.99) 0%,
@@ -1400,23 +1223,16 @@
     rgb(255 255 255 / 0.08) 46%,
     rgb(244 206 255 / 0.42) 76%,
     rgb(255 255 255 / 0.94) 100%
-  ) !important;
+  );
   -webkit-mask: linear-gradient(var(--w-mask) 0 0) content-box, linear-gradient(var(--w-mask) 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
 }
-
-/* Baked optical Fresnel specular rim from @zakisheriff/liquid-glass when refraction is active */
-:root[data-shell] [data-dir="w"] .side[data-lg-refract]::before,
-[data-dir="w"] .side[data-lg-refract]::before {
-  padding: 0 !important;
-  background: none !important;
-  background-image: var(--lg-rim, none) !important;
-  background-size: 100% 100% !important;
-  -webkit-mask: none !important;
-  mask: none !important;
+/* Ensure baked optical Fresnel rim var(--lg-rim, none) renders crisply on refracting glass */
+[data-dir="w"] .lg-glass[data-lg-refract]:not(.lg-glass--host)::before {
+  background-image: var(--lg-rim, none);
+  background-size: 100% 100%;
   opacity: var(--lg-rim-opacity, 1);
-  z-index: 2;
 }
 
 /* Live pointer-tracking specular light sheen + tactile press bloom across every glass pane on ALL browsers */
@@ -1479,31 +1295,48 @@
   opacity: 0;
 }
 
-/* Crystal-clear 120Hz GPU Liquid Glass sidebar capsule: bright luminous water drop over the
-   aqua backdrop, ZERO muddy gray tint, ZERO nested SVG filter repaints (locked 60-120fps). */
+/* True Apple iOS 26 / macOS Tahoe Liquid Glass active & gliding sidebar lens pill:
+   crystal-clear translucent lens center refracting and magnifying the sculpted backdrop waves
+   via @zakisheriff/liquid-glass useRefraction (kind: "lens") + baked Fresnel rim (--lg-rim). */
 [data-dir="w"] .lg-glide-sidebar {
   border-radius: 9999px;
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.78) 0%, rgb(255 255 255 / 0.56) 100%);
+  --lg-glass-fill: rgb(255 255 255 / 0.20);
+  --lg-glass-blur: 2px;
+  --lg-saturate: 2.15;
+  --lg-brightness: 1.08;
+  --lg-rim-opacity: 1;
+  background-color: var(--lg-glass-fill);
+  background-image: none;
+  -webkit-backdrop-filter: blur(2px) saturate(2.15) brightness(1.08);
+  backdrop-filter: var(--lg-filter, ) blur(2px) saturate(2.15) brightness(1.08);
   box-shadow:
-    inset 0 1.25px 0 rgb(255 255 255 / 0.98),
-    inset 0 -0.75px 0 rgb(255 255 255 / 0.66),
-    0 0 0 0.5px rgb(15 35 60 / 0.08),
-    0 4px 14px -4px rgb(12 48 80 / 0.16),
-    0 1px 3px rgb(12 48 80 / 0.06);
+    inset 0 1.5px 1px rgb(255 255 255 / 0.96),
+    inset 0 3px 7px rgb(15 35 65 / 0.11),
+    inset 0 -1.5px 2px rgb(255 255 255 / 0.85),
+    0 0 0 0.5px rgb(20 45 80 / 0.16),
+    0 8px 22px -6px rgb(10 38 72 / 0.22),
+    0 2px 5px -1px rgb(10 38 72 / 0.10);
 }
 [data-dir="w"] .lg-glide-sidebar[data-lg-gliding="1"] {
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.72) 0%, rgb(255 255 255 / 0.46) 100%);
+  --lg-glass-fill: rgb(255 255 255 / 0.12);
+  background-color: var(--lg-glass-fill);
   box-shadow:
-    inset 0 1.25px 0 rgb(255 255 255 / 0.98),
-    inset 0 -0.75px 0 rgb(255 255 255 / 0.60),
-    0 0 0 0.5px rgb(15 35 60 / 0.09),
-    0 6px 18px -5px rgb(12 48 80 / 0.20);
+    inset 0 1.5px 1.25px rgb(255 255 255 / 0.98),
+    inset 0 3.5px 8px rgb(15 35 65 / 0.13),
+    inset 0 -1.5px 2.5px rgb(255 255 255 / 0.90),
+    0 0 0 0.5px rgb(20 45 80 / 0.18),
+    0 12px 28px -6px rgb(10 38 72 / 0.26),
+    0 3px 7px -1px rgb(10 38 72 / 0.12);
 }
 [data-dir="w"] .lg-glide-sidebar[data-lg-pressed="1"] {
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.86) 0%, rgb(255 255 255 / 0.64) 100%);
+  --lg-glass-fill: rgb(255 255 255 / 0.28);
+  background-color: var(--lg-glass-fill);
 }
-/* Clean 1px white Fresnel rim on gliding pills (no pink/gray banding) */
-[data-dir="w"] .lg-glide-pill::before {
+[data-dir="w"] .lg-glide-pill.lg-glass::after {
+  display: none;
+}
+/* Clean 1px white Fresnel rim fallback only for non-.lg-glass gliding pills */
+[data-dir="w"] .lg-glide-pill:not(.lg-glass)::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -1573,11 +1406,16 @@
 }
 [data-dir="w"] .page-bar-tools .lg-glide-toolbar {
   border-radius: 9999px;
-  background: rgb(255 255 255 / 0.86);
+  --lg-glass-fill: rgb(255 255 255 / 0.28);
+  background-color: var(--lg-glass-fill);
+  -webkit-backdrop-filter: blur(2px) saturate(2.05) brightness(1.06);
+  backdrop-filter: var(--lg-filter, ) blur(2px) saturate(2.05) brightness(1.06);
   box-shadow:
-    inset 0 1px 0 #fff,
-    0 0 0 0.5px rgb(15 23 42 / 0.06),
-    0 2px 8px -2px rgb(15 23 42 / 0.10);
+    inset 0 1.5px 1px rgb(255 255 255 / 0.96),
+    inset 0 2.5px 5px rgb(15 35 65 / 0.08),
+    inset 0 -1px 1.5px rgb(255 255 255 / 0.80),
+    0 0 0 0.5px rgb(15 35 65 / 0.12),
+    0 6px 16px -4px rgb(10 38 72 / 0.16);
 }
 [data-dir="w"] .page-bar-tools[data-lg-glide-host] .btn:not(.btn-primary):hover:not(:disabled) {
   background: transparent !important;
@@ -1589,11 +1427,15 @@
 }
 [data-dir="w"] .assist-tools .lg-glide-toolbar {
   border-radius: 9999px;
-  background: #ffffff;
+  --lg-glass-fill: rgb(255 255 255 / 0.54);
+  background-color: var(--lg-glass-fill);
+  -webkit-backdrop-filter: blur(2px) saturate(2.0) brightness(1.05);
+  backdrop-filter: var(--lg-filter, ) blur(2px) saturate(2.0) brightness(1.05);
   box-shadow:
-    inset 0 1px 0 #fff,
-    0 0 0 0.5px rgb(15 23 42 / 0.07),
-    0 2px 8px -2px rgb(15 23 42 / 0.11);
+    inset 0 1.25px 0.75px rgb(255 255 255 / 0.96),
+    inset 0 2px 4px rgb(15 35 65 / 0.07),
+    0 0 0 0.5px rgb(15 23 42 / 0.10),
+    0 4px 12px -3px rgb(15 23 42 / 0.14);
 }
 [data-dir="w"] .tools[data-lg-glide-host] > button:hover,
 [data-dir="w"] .tools[data-lg-glide-host] > button[aria-current="page"] {
@@ -1604,11 +1446,15 @@
 /* Assist queue tabs gliding crystal capsule */
 [data-dir="w"] .queues .lg-glide-tabs {
   border-radius: 9999px;
-  background: rgb(255 255 255 / 0.88);
+  --lg-glass-fill: rgb(255 255 255 / 0.48);
+  background-color: var(--lg-glass-fill);
+  -webkit-backdrop-filter: blur(2px) saturate(2.0) brightness(1.05);
+  backdrop-filter: var(--lg-filter, ) blur(2px) saturate(2.0) brightness(1.05);
   box-shadow:
-    inset 0 1px 0 #fff,
-    0 0 0 0.5px rgb(15 23 42 / 0.07),
-    0 2px 8px -2px rgb(15 23 42 / 0.10);
+    inset 0 1.25px 0.75px rgb(255 255 255 / 0.96),
+    inset 0 2px 4px rgb(15 35 65 / 0.07),
+    0 0 0 0.5px rgb(15 23 42 / 0.10),
+    0 4px 12px -3px rgb(15 23 42 / 0.13);
 }
 [data-dir="w"] .assist-head .queues[data-lg-glide-host] > button[aria-selected="true"] {
   background: transparent !important;
@@ -2416,13 +2262,24 @@
 
 /* ===================== @zakisheriff/liquid-glass Crystal Controls & True Live-DOM Refraction ===================== */
 .glisse-slide-seg {
-  --lg-navigation-fill: rgb(255 255 255 / 0.38);
-  --lg-segment-selection: rgb(255 255 255 / 0.92);
+  --lg-navigation-fill: rgb(15 23 42 / 0.06);
+  --lg-segment-selection: rgb(255 255 255 / 0.94);
   --lg-fg: var(--w-ink);
   --lg-blur: 6px;
   --lg-saturate: 1.95;
   --lg-brightness: 1.04;
   max-width: 100%;
+}
+.glisse-slide-seg .lg-track__glass {
+  box-shadow:
+    inset 0 1px 2px rgb(15 23 42 / 0.06),
+    inset 0 0 0 0.5px rgb(15 23 42 / 0.08);
+}
+.glisse-slide-seg .lg-track__select {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    0 1px 3px rgb(15 23 42 / 0.12),
+    0 0 0 0.5px rgb(15 23 42 / 0.06);
 }
 .glisse-slide-seg .lg-track__item {
   white-space: nowrap;

@@ -28,8 +28,10 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import json
 import logging
 from typing import Any, Collection, Mapping, Sequence
+from urllib.parse import quote, unquote
 
 from operating import briefs as br
 
@@ -111,9 +113,71 @@ def _clean_handles(raw: Sequence[Any] | None) -> list[str]:
     return out
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _calendar_event_handle_prefix(object_id: str) -> str | None:
+    """Return ``calendar-event://<mailbox>/<quoted-id>@`` for a ``calendar-event://``
+    handle or JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}`` object_id."""
+    if not isinstance(object_id, str):
+        return None
+    if object_id.startswith("calendar-event://"):
+        rest = object_id[len("calendar-event://"):]
+        mbx, sep, tail = rest.partition("/")
+        if not sep or not mbx or not tail:
+            return None
+        ev_id, _, _ = tail.partition("@")
+        if not ev_id:
+            return None
+        return f"calendar-event://{mbx}/{quote(unquote(ev_id), safe='')}@"
+    if object_id.startswith("CalendarEvent:"):
+        _, _, rest = object_id.partition(":")
+        _, _, raw_key = rest.partition(":")
+        raw_key = raw_key.strip()
+        if raw_key.startswith("{") and raw_key.endswith("}"):
+            try:
+                parsed = json.loads(raw_key)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                mbx = parsed.get("mailbox")
+                ev_id = parsed.get("id")
+                if (
+                    isinstance(mbx, str)
+                    and mbx.strip()
+                    and isinstance(ev_id, str)
+                    and ev_id.strip()
+                ):
+                    return (
+                        f"calendar-event://{mbx.strip()}/"
+                        f"{quote(unquote(ev_id.strip()), safe='')}@"
+                    )
+    return None
+
+
 def _resolve_subject_handle(pg: Any, otype: str, object_id: str, biz_schema: str) -> str | None:
     """Map an ``object_id`` to its ``handle`` for lookup inside the guarded view.
     Never returned to the caller unless the guarded view itself admits the row."""
+    if otype in br.MEETING_TYPES and isinstance(object_id, str) and object_id.startswith("calendar-event://"):
+        prefix = _calendar_event_handle_prefix(object_id)
+        rest = object_id[len("calendar-event://"):]
+        _, _, tail = rest.partition("/")
+        _, at_sep, ver = tail.partition("@")
+        if prefix and at_sep and ver:
+            return f"{prefix}{ver}"
+        if not prefix:
+            return object_id
+        with pg.transaction():
+            pg.execute("SET TRANSACTION READ ONLY")
+            pg.execute(f"SET LOCAL statement_timeout = {int(DOOR_SECONDS * 1000)}")
+            row = pg.execute(
+                "SELECT l1_handle FROM ontology.object_versions "
+                "WHERE l1_handle LIKE %s ESCAPE '\\' AND superseded_at IS NULL "
+                "ORDER BY l1_handle DESC LIMIT 1",
+                (_escape_like(prefix) + "%",),
+            ).fetchone()
+            return row[0] if row and isinstance(row[0], str) else prefix
     with pg.transaction():
         pg.execute("SET TRANSACTION READ ONLY")
         pg.execute(f"SET LOCAL statement_timeout = {int(DOOR_SECONDS * 1000)}")
@@ -123,7 +187,18 @@ def _resolve_subject_handle(pg: Any, otype: str, object_id: str, biz_schema: str
                 "WHERE object_id = %s AND superseded_at IS NULL LIMIT 1",
                 (object_id,),
             ).fetchone()
-            return row[0] if row and isinstance(row[0], str) else None
+            if row and isinstance(row[0], str):
+                return row[0]
+            prefix = _calendar_event_handle_prefix(object_id)
+            if prefix is not None:
+                row = pg.execute(
+                    "SELECT l1_handle FROM ontology.object_versions "
+                    "WHERE l1_handle LIKE %s ESCAPE '\\' AND superseded_at IS NULL "
+                    "ORDER BY l1_handle DESC LIMIT 1",
+                    (_escape_like(prefix) + "%",),
+                ).fetchone()
+                return row[0] if row and isinstance(row[0], str) else prefix
+            return None
         view = "customers" if otype == "Customer" else "suppliers"
         row = pg.execute(
             f"SELECT handle FROM {biz_schema}.lineage "
@@ -223,8 +298,20 @@ def _read_comms_phase(
             f"FROM {person_schema}.meetings WHERE handle = %(h)s LIMIT 1",
             {"h": handle},
         ).fetchone()
+        if row is None and isinstance(handle, str) and handle.startswith("calendar-event://"):
+            prefix = _calendar_event_handle_prefix(handle)
+            if prefix:
+                row = pg.execute(
+                    f"SELECT subject, start_at, end_at, organizer, attendees, location, is_online, "
+                    f"ical_uid, customers, suppliers, records, handle "
+                    f"FROM {person_schema}.meetings "
+                    f"WHERE handle LIKE %(pfx)s ESCAPE '\\' "
+                    f"ORDER BY handle DESC LIMIT 1",
+                    {"pfx": _escape_like(prefix) + "%"},
+                ).fetchone()
         if row is None:
             raise br.BriefRefused("not_found")
+        handle = row[11] or handle
         meeting = {
             "subject": row[0],
             "start_at": row[1],
@@ -1215,6 +1302,10 @@ def build(
             extra=comms,
             lock_ms=DOOR_LOCK_MS,
         )
+        if isinstance(comms_data.get("meeting"), Mapping) and isinstance(
+            comms_data["meeting"].get("handle"), str
+        ):
+            subject_handle = comms_data["meeting"]["handle"]
 
         # Transaction 2: business records & alerts via biz_page.* as plx_page_reader,
         # then resolve returned handles -> object_ids in the same snapshot via `after`.

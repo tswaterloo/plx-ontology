@@ -202,3 +202,11 @@ class WarmHelperTests(unittest.TestCase):
         self.assertEqual(len(taken), 2)
         self.assertEqual([s.deadline.read_text() for s in taken], ["123.000"] * 2)
         self.assertEqual(len(spares.held), 1)       # the primary's is left for the primary
+
+    def test_own_company_aliases_not_prefetched_as_external_entity(self):
+        from operating import session_prefetch as sp
+        _leads, names = sp.question_named("Has this year been good or poor for Petra financially?")
+        self.assertNotIn("Petra", names)
+        _leads2, names2 = sp.question_named("How much did Petra buy from Croda this year?")
+        self.assertNotIn("Petra", names2)
+        self.assertIn("Croda", names2)

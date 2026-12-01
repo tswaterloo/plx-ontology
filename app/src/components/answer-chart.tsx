@@ -558,5 +558,8 @@ function OneChart({ chart, question, caption, hideFooter = false }: { chart: Ask
 /** Pure: streamed answer text without a chart block the model is still writing. */
 export function withoutChartBlocks(text: string): string {
   // a chart, a question asked back, a declared gap or the items list: blocks the app reads, never shown as text
-  return text.replace(/```(?:chart|clarify|gap|items)\b[\s\S]*?(```|$)/gi, "").trimEnd();
+  return text
+    .replace(/```(?:chart|clarify|gap|items)\b[\s\S]*?(```|$)/gi, "")
+    .replace(/`chart[ \t]+\{[^`\n]*\}`/gi, "")
+    .trimEnd();
 }

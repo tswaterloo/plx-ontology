@@ -565,7 +565,7 @@ class StreamingSseCacheTest(unittest.TestCase):
         acquired = []
 
         class CountingSemaphore:
-            def acquire(self, timeout=None):
+            def acquire(self, timeout=None, report=None):
                 acquired.append("acquire")
                 return True
 
@@ -1152,7 +1152,7 @@ class SecurityAndReviewFindingsTest(unittest.TestCase):
         h = _Harness()
 
         class CountingSemaphore:
-            def acquire(self, timeout=None): return True
+            def acquire(self, timeout=None, report=None): return True
             def release(self): pass
 
         def drain(events_q, future, seconds, cancel=None):

@@ -50,7 +50,7 @@ let shellWiped = false; // the shell emptied its store itself: the reset it caus
 function forgetEverything(fromShell: boolean) {
   shellWiped = fromShell;
   try {
-    resetSessionCaches(); // the hot tier, and the shell's store (below), with every other kept read
+    resetSessionCaches("reads"); // the hot tier, and the shell's store (below), with every other kept read
   } finally {
     shellWiped = false;
   }

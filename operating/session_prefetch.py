@@ -25,6 +25,11 @@ MAX_MENTIONS = 6     # identifiers of one question looked up first
 MAX_ROOTS = 4        # records read in the follow-up round
 MAX_PER_ENTITY = 2   # records of one resolved name read (the same thing in two systems)
 PROCESS_DIR = Path(__file__).resolve().parents[1] / "ontology" / "schema" / "process"
+# Own-company aliases must never auto-prefetch intercompany customer accounts (e.g. PETRA-1, LP)
+# when an employee asks about our own business ("How is Petra doing financially?").
+_OWN_COMPANY_NAMES = frozenset({
+    "petra", "plx", "petra soap", "petra hygienic", "petra hygienic systems",
+})
 
 
 @functools.lru_cache(maxsize=1)
@@ -85,6 +90,8 @@ def question_named(question: str) -> tuple[list[Any], list[str]]:
                 continue
             text = str(mention.get("text") or "").strip()
             if not text or text in names:
+                continue
+            if " ".join(text.lower().split()) in _OWN_COMPANY_NAMES:
                 continue
             try:
                 name_finder.words(text)

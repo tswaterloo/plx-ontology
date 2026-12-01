@@ -5,6 +5,7 @@ import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
 import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
+import { EvidenceList } from "./evidence-list";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
 import { chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
@@ -1132,7 +1133,13 @@ export function SimpleAnswer({
   }, [moreOpen]);
 
   const cited = answer?.cited ?? [];
+  const evidence = answer?.evidence ?? [];
   const n = sourceCount(cited);
+  const nonSearchCited = evidence.length > 0
+    ? cited.filter((t) => !!t.query || t.about !== "mail, Teams and documents")
+    : cited;
+  const sourcesSummaryCount = evidence.length > 0 ? evidence.length : n;
+  const sourcesSummaryNoun = evidence.length > 0 ? "source" : "record";
   const served = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
   // no chart from the server, but rows that make one (a series over time, or a comparison): drawn here
   const derived = useMemo(() => {
@@ -1165,6 +1172,7 @@ export function SimpleAnswer({
     !answer.clarify &&
     !answer.assistant_unavailable &&
     (cited.some((c) => c.columns.length > 0 && c.rows.length > 0) ||
+      evidence.length > 0 ||
       activeCharts.length > 0 ||
       (answer.subjects?.length ?? 0) > 0 ||
       (answer.facts?.length ?? 0) > 0 ||
@@ -1250,14 +1258,14 @@ export function SimpleAnswer({
         </ul>
       )}
       {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
-      {answer && (((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) || cited.length > 0) && (
+      {answer && (((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) || cited.length > 0 || evidence.length > 0) && (
         <div className="flex flex-wrap items-start gap-x-2 gap-y-1.5 pt-0.5" data-testid="simple-provenance">
           {((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) && (() => {
             const cov = answer.coverage ?? [];
             const untraced = answer.untraced ?? [];
             const working = answer.working ?? [];
             const chk = answer.check;
-            const foundCount = n > 0 ? n : cov.reduce((acc, p) => acc + (p.found ?? 0), 0);
+            const foundCount = evidence.length > 0 ? evidence.length : (n > 0 ? n : cov.reduce((acc, p) => acc + (p.found ?? 0), 0));
             const flagged = chk?.status === "flagged" || chk?.status === "disagrees" || untraced.length > 0;
             const label = chk?.status === "checked"
               ? "Verified"
@@ -1268,7 +1276,7 @@ export function SimpleAnswer({
                   : steps.length > 0
                     ? "How this was calculated"
                     : "Read summary";
-            const secs = chk?.seconds != null ? `${Math.round(chk.seconds)}s` : null;
+            const secs = chk?.seconds != null && Math.round(chk.seconds) >= 1 ? `${Math.round(chk.seconds)}s` : null;
             const parts = [label, foundCount > 0 ? plural(foundCount, "source") : null, secs].filter(Boolean);
             return (
               <details className="group rounded-xl border border-transparent transition-all duration-150 open:w-full open:border-border open:bg-surface/55" data-testid="simple-verification">
@@ -1337,17 +1345,31 @@ export function SimpleAnswer({
               </details>
             );
           })()}
-          {cited.length > 0 && (
+          {(evidence.length > 0 || cited.length > 0) && (
             <details className="group open:w-full" data-testid="simple-sources">
               <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-                <span>Sources ({plural(n, "record")})</span>
+                <span>Sources ({plural(sourcesSummaryCount, sourcesSummaryNoun)})</span>
               </summary>
               <div className="space-y-3 pt-2.5 pb-2 pl-2">
                 <SourcesCoverage coverage={answer.coverage ?? []} notFound={answer.not_found ?? []} />
-                {cited.map((t, i) => (
-                  <CitedSource key={i} t={t} />
-                ))}
+                {evidence.length > 0 && <EvidenceList items={evidence} />}
+                {evidence.length > 0 && nonSearchCited.length > 0 ? (
+                  <details className="text-[12px]" data-testid="simple-sources-tables">
+                    <summary className="cursor-pointer font-medium text-muted hover:text-fg">
+                      Data tables &amp; SQL ({nonSearchCited.length})
+                    </summary>
+                    <div className="mt-2 space-y-3">
+                      {nonSearchCited.map((t, i) => (
+                        <CitedSource key={i} t={t} />
+                      ))}
+                    </div>
+                  </details>
+                ) : (
+                  nonSearchCited.map((t, i) => (
+                    <CitedSource key={i} t={t} />
+                  ))
+                )}
                 {(answer.cited_more ?? 0) > 0 && <p className="text-[12px] text-muted" data-testid="simple-sources-more">{plural(answer.cited_more ?? 0, "more result")} read, not listed here.</p>}
               </div>
             </details>

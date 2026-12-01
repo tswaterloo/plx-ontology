@@ -151,7 +151,7 @@ export function GenieOneBar({
         </form>
 
         {/* Verified measures indicator + Guide shortcut */}
-        <div className="hidden items-center gap-2 xl:flex">
+        <div className="flex items-center gap-2">
           {verifiedCount > 0 && (
             <span
               data-testid="genie-verified-count"

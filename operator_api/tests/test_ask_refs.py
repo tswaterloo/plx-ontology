@@ -317,6 +317,22 @@ class Form(unittest.TestCase):
         got_bad = render("Updated on 15–28 Nov 2026.", events=[ev])
         self.assertEqual(got_bad.untraced, ["15–28 Nov 2026"])
 
+    def test_markdown_table_escaped_pipe_and_unary_plus_resolve(self):
+        ev = sql(B, ["sales_2025", "sales_2026", "gm_2026"],
+                 [[6775702.33, 7669581.41, 2267819.71]],
+                 {"rows": 1, "exact": True, "columns": [
+                     {"column": "sales_2025", "nulls": 0, "distinct": 1, "sum": "6775702.33"},
+                     {"column": "sales_2026", "nulls": 0, "distinct": 1, "sum": "7669581.41"},
+                     {"column": "gm_2026", "nulls": 0, "distinct": 1, "sum": "2267819.71"},
+                 ]})
+        got = render(
+            f"| CAD sales | +{{{{({B}#row=0.sales_2026 - {B}#row=0.sales_2025) / {B}#row=0.sales_2025 * 100 \\| 1}}}}% | "
+            f"{{{{+{B}#row=0.gm_2026 / {B}#row=0.sales_2026 * 100 \\| 1}}}}% |",
+            events=[ev],
+        )
+        self.assertEqual(got.bad, [])
+        self.assertEqual(got.text, "| CAD sales | +13.2% | 29.6% |")
+
 
 if __name__ == "__main__":
     unittest.main()

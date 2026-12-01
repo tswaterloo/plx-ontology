@@ -3,6 +3,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { Turn } from "@/components/answer-card";
 import * as apiClient from "./api";
+import { stripPortedContextPrefix } from "./ask-port";
 import type { Attachment } from "./attachments";
 import { noticeKind, plainError } from "./errors";
 import { onSessionReset } from "./session-cache";
@@ -424,7 +425,12 @@ class ThreadStore {
           const turn = rec?.turns.find((t) => t.id === turnId);
           const matched = turns.length > 0 ? turns[turns.length - 1] : null;
           const wireQuestion = turn?.request?.promptPrefix ? `${turn.request.promptPrefix}\n${turn.question}` : turn?.question;
-          if (turn && matched?.answer && (matched.question === turn.question || matched.question === wireQuestion)) {
+          const matchedClean = matched?.question ? stripPortedContextPrefix(matched.question).cleanQuestion : undefined;
+          if (
+            turn &&
+            matched?.answer &&
+            (matched.question === turn.question || matched.question === wireQuestion || matchedClean === turn.question)
+          ) {
             this.updateTurn(cid, turnId, (t) => applyEvent(t, { event: "answer", data: matched.answer as unknown as Answer }));
             outcome = "done";
             caught = null;
@@ -499,22 +505,32 @@ class ThreadStore {
     if (from && !files.length) files = prior.find((t) => t.answer?.answer_id === from)?.request?.files ?? [];
     const promptPrefix = spaceOpts?.promptPrefix?.trim() || undefined;
     const spaceLabel = spaceOpts?.spaceLabel?.trim() || undefined;
-    const shownQuestion = spaceOpts?.displayQuestion?.trim() || question;
+    const parsedShown = stripPortedContextPrefix(spaceOpts?.displayQuestion?.trim() || question);
+    const shownQuestion = parsedShown.cleanQuestion || question;
+    const effectiveSpaceLabel = spaceLabel || parsedShown.portedBadge;
     const request: TurnRequest = {
       ...(objectId ? { objectId } : {}),
       ...(source ? { source } : {}),
       files,
       extra,
       ...(promptPrefix ? { promptPrefix } : {}),
-      ...(spaceLabel ? { spaceLabel } : {}),
+      ...(effectiveSpaceLabel ? { spaceLabel: effectiveSpaceLabel } : {}),
     };
-    const turn: Turn = { id, question: shownQuestion, phase: "thinking", streamed: "", request, ...(spaceLabel ? { spaceLabel } : {}) };
+    const turn: Turn = {
+      id,
+      question: shownQuestion,
+      phase: "thinking",
+      streamed: "",
+      request,
+      ...(effectiveSpaceLabel ? { spaceLabel: effectiveSpaceLabel } : {}),
+    };
     rec.turns = [...prior, turn];
     rec.startedAt = new Date().toISOString();
     this.emit();
 
     const conversation_id = conversationOf(prior) ?? cid;
-    const wireQuestion = promptPrefix ? `${promptPrefix}\n${question}` : question;
+    // the page's context goes as data beside the question (`ported`), never in its words: the
+    // saved question, the chat's title and the progress line stay the person's own
     await this.consume(
       cid,
       id,
@@ -523,7 +539,8 @@ class ThreadStore {
       (signal) =>
         apiClient.ask(
           {
-            question: wireQuestion,
+            question,
+            ...(promptPrefix ? { ported: promptPrefix.slice(0, 8000) } : {}),
             history: historyOf(prior),
             conversation_id,
             ...(objectId ? { object_id: objectId } : {}),
@@ -548,9 +565,10 @@ class ThreadStore {
     let rec = this.currentId ? this.threads.get(this.currentId) : undefined;
     if (!rec) {
       const cid = newConversationId();
+      const cleanTitle = stripPortedContextPrefix(spaceOpts?.displayQuestion ?? question).cleanQuestion;
       rec = {
         conversationId: cid,
-        title: (spaceOpts?.displayQuestion ?? question).trim().slice(0, 120) || "Untitled",
+        title: cleanTitle.trim().slice(0, 120) || "Untitled",
         startedAt: new Date().toISOString(),
         turns: [],
         queue: [],
@@ -650,11 +668,14 @@ class ThreadStore {
     prior: { question: string; answer: Answer | null; withheld?: string | null }[],
     opts?: { conversationId?: string; activeRun?: AskActiveRun | null },
   ): void {
-    const restored: Turn[] = prior.map((t) =>
-      t.answer
-        ? { id: newId(), question: t.question, phase: "done", streamed: t.answer.direct_answer, answer: t.answer }
-        : { id: newId(), question: t.question, phase: "error", streamed: "", error: t.withheld ?? "Ask again to see this answer." },
-    );
+    const restored: Turn[] = prior.map((t) => {
+      const parsed = stripPortedContextPrefix(t.question);
+      const qText = parsed.cleanQuestion || t.question;
+      const badge = parsed.portedBadge ? { spaceLabel: parsed.portedBadge } : {};
+      return t.answer
+        ? { id: newId(), question: qText, phase: "done", streamed: t.answer.direct_answer, answer: t.answer, ...badge }
+        : { id: newId(), question: qText, phase: "error", streamed: "", error: t.withheld ?? "Ask again to see this answer.", ...badge };
+    });
     const cid = opts?.conversationId ?? opts?.activeRun?.conversation_id ?? conversationOf(restored) ?? newConversationId();
     const existing = this.threads.get(cid);
     // Never clobber a conversation that is already actively streaming in this tab.
@@ -669,18 +690,20 @@ class ThreadStore {
     let activeTurnId: string | null = null;
     if (active) {
       activeTurnId = newId();
+      const parsedActive = stripPortedContextPrefix(active.question);
       restored.push({
         id: activeTurnId,
-        question: active.question,
+        question: parsedActive.cleanQuestion || active.question,
         phase: active.streamed ? "streaming" : "thinking",
         status: active.status ?? undefined,
         steps: active.steps && active.steps.length > 0 ? active.steps.slice(-MAX_STEPS) : undefined,
         streamed: active.streamed ?? "",
         simple: !!active.simple,
+        ...(parsedActive.portedBadge ? { spaceLabel: parsedActive.portedBadge } : {}),
       });
     }
 
-    const title = (restored[0]?.question || active?.question || "Untitled").trim().slice(0, 120);
+    const title = (restored[0]?.question || stripPortedContextPrefix(active?.question || "").cleanQuestion || "Untitled").trim().slice(0, 120);
     const rec: ThreadRecord = {
       conversationId: cid,
       title,
@@ -717,7 +740,11 @@ function storeFor(scope = "ask"): ThreadStore {
   return s;
 }
 
-onSessionReset(() => {
+// Conversations (and their live streams) end only with the person: a moved door or a refused
+// session header drops kept reads (`reads`), never a running Ask (it blanked 3 of 3 long runs
+// on 12-01; the server run went on and its answer showed only after a reload).
+onSessionReset((reason) => {
+  if (reason === "reads") return;
   for (const s of stores.values()) s.clearAll();
 });
 

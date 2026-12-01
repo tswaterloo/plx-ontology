@@ -317,6 +317,33 @@ def _blob_refs(value: Any) -> Iterable[str]:
             yield text.rsplit(":", 1)[1]
 
 
+def _safe_unreadable_reason(exc: Exception) -> Optional[str]:
+    """Return a short, secret-free reason when a read fails with ``Unreadable`` or
+    ``SourceUnavailable``, or None for arbitrary exceptions."""
+    name = type(exc).__name__
+    if name not in ("Unreadable", "SourceUnavailable"):
+        return None
+    raw = " ".join(str(exc or "").split())
+    low = raw.lower()
+    if (
+        "credentials not configured" in low
+        or "missing environment variables" in low
+        or "mc_mcp_api_key" in low
+        or "mc_operator_email" in low
+    ):
+        return "credentials_not_configured"
+    if "gate not found" in low:
+        return "gate not found"
+    if "task not found" in low:
+        return "task not found"
+    if not raw:
+        return None
+    # Keep only safe short text without URLs, tokens, or key=value pairs.
+    if "://" in raw or "bearer " in low or "=" in raw or len(raw) > 80:
+        return "source unavailable" if name == "SourceUnavailable" else "record unreadable"
+    return raw
+
+
 class Desk:
     """The prepared writes of one state directory (module doc). ``executor``: builds the
     one write executor (its adapters, the people-exclusion guard, the host's switches),
@@ -347,8 +374,9 @@ class Desk:
         try:
             got = self.read(person, action)
             got = dict(got) if isinstance(got, Mapping) else None
-        except Exception:  # noqa: BLE001 - a read that fails is not read
-            got = {"unreadable": True}
+        except Exception as exc:  # noqa: BLE001 - a read that fails is not read
+            reason = _safe_unreadable_reason(exc)
+            got = {"unreadable": True, **({"unreadable_reason": reason} if reason else {})}
         if cache is not None:
             cache[key] = got
         return got
@@ -433,10 +461,25 @@ class Desk:
                                          or (self.may is not None
                                              and not self.may(person, probe[0]))) else None
             if system == "mc" and str(request.get("operation") or "") == "approval_decide":
-                requester = str((got or {}).get("requested_by") or "").strip().lower() or None
+                if got is None or got.get("unreadable"):
+                    reason = str((got or {}).get("unreadable_reason") or "").strip()
+                    if reason == "credentials_not_configured":
+                        raise Refused([
+                            "Mission Control credentials are not configured on this server, so "
+                            "the gate cannot be read and no decision is prepared."
+                        ])
+                    if reason:
+                        raise Refused([
+                            f"Mission Control's gate cannot be read now ({reason}), so no "
+                            "decision is prepared."
+                        ])
+                    raise Refused([
+                        "Mission Control's gate cannot be read now, so no decision is prepared."
+                    ])
+                requester = str(got.get("requested_by") or "").strip().lower() or None
                 if requester is None:
-                    raise Refused(["Mission Control's gate cannot be read now (who requested "
-                                   "it), so no decision is prepared."])
+                    raise Refused(["Mission Control's gate shows no requester, so no decision is "
+                                   "prepared."])
                 # the scope the decision renders back is the gate's own as MC states it
                 # now, never the model's or a stored copy (the served record holds none)
                 scope = (got or {}).get("scope")

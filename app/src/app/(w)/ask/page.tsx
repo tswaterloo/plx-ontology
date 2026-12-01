@@ -33,6 +33,7 @@ import {
   consumeAskPort,
   formatPortedContextForAsk,
   readAskPort,
+  stripPortedContextPrefix,
   type AskPortPayload,
 } from "@/lib/ask-port";
 import { saveCsv } from "@/components/charts/export";
@@ -994,7 +995,8 @@ function Ask() {
 
   const liveChats = useMemo<AskChat[]>(() => {
     if (!liveConversationId || turns.length === 0) return [];
-    const firstTitle = stripFocusPrefix(turns[0]?.question || "").text || turns[0]?.question || "New chat";
+    const firstRaw = stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion;
+    const firstTitle = stripFocusPrefix(firstRaw).text || firstRaw || "New chat";
     return [
       {
         conversation_id: liveConversationId,
@@ -1120,7 +1122,7 @@ function Ask() {
                 {current && !empty && (
                   <SidebarPinButton
                     id={`ask:${current}`}
-                    label={(stripFocusPrefix(turns[0]?.question || "").text || turns[0]?.question || "Ask thread").slice(0, 72)}
+                    label={(stripFocusPrefix(stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion).text || stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion || "Ask thread").slice(0, 72)}
                     href={`/ask?c=${encodeURIComponent(current)}`}
                     kind="ask"
                     compact
@@ -1226,15 +1228,16 @@ function Ask() {
                 className={cn(
                   streamFrame,
                   "space-y-8 pt-6",
-                  activeClarify || ported ? "pb-72" : "pb-64",
+                  activeClarify || ported ? "pb-80" : "pb-72",
                 )}
                 aria-live="off"
               >
                 <h1 className="sr-only">Ask</h1>
                 {turns.map((t, i) => {
-                  const stripped = stripFocusPrefix(t.question);
-                  const displayQ = stripped.text || t.question;
-                  const spaceBadge = t.spaceLabel || stripped.space;
+                  const portStripped = stripPortedContextPrefix(t.question);
+                  const stripped = stripFocusPrefix(portStripped.cleanQuestion);
+                  const displayQ = stripped.text || portStripped.cleanQuestion || t.question;
+                  const spaceBadge = t.spaceLabel || portStripped.portedBadge || stripped.space;
                   return (
                   <section
                     key={t.id}

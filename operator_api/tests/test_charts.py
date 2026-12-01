@@ -595,6 +595,34 @@ class DocumentChartsTest(unittest.TestCase):
         self.assertIsNotNone(enabled_entry)
         self.assertNotEqual(default_entry.get("sql"), enabled_entry.get("sql"))
 
+    def test_single_line_fenced_and_inline_backtick_chart_blocks_extract_cleanly(self):
+        from operator_api import charts
+
+        rid = "sql://" + "c" * 20
+        ev = {
+            "type": "tool_call",
+            "name": "plx.sql",
+            "arguments": {"sql": "SELECT customer, overdue_net FROM t"},
+            "result": json.dumps({
+                "result": rid,
+                "columns": ["customer", "overdue_net"],
+                "rows": [
+                    {"cite": f"{rid}#row=0", "cells": ["A1 American", "396553.38"]},
+                    {"cite": f"{rid}#row=1", "cells": ["Amazon Warehouse", "227001.29"]},
+                ],
+                "profile": {"rows": 2, "exact": True, "columns": [
+                    {"column": "overdue_net", "nulls": 0, "distinct": 2, "sum": "623554.67"},
+                ]},
+            }),
+        }
+        spec = json.dumps({"type": "bar", "title": "Overdue AR", "result": rid,
+                           "x": "customer", "y": ["overdue_net"]})
+        for sample in (f"Summary.\n\n```chart {spec}```", f"Summary.\n\n`chart {spec}`"):
+            cleaned, built = charts.blocks(sample, [ev])
+            self.assertEqual(cleaned, "Summary.")
+            self.assertEqual(len(built), 1)
+            self.assertEqual(built[0]["title"], "Overdue AR")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1133,8 +1133,21 @@ class ScreensMixin:
 
     def source(self, reader: Reader, handle: str, text_offset: int) -> m.SourceView:
         """``_source``; one opened under a full-read grant is journalled."""
-        return self._labelled(reader, self._source_view(reader, handle, text_offset),
-                              "/api/source")
+        sv = self._source_view(reader, handle, text_offset)
+        if not sv.external_url:
+            from .source_links import resolve_external_link
+
+            ext_url, ext_label = resolve_external_link(
+                sv.handle or handle,
+                fields=sv.fields,
+                state_dir=getattr(self, "state_dir", None),
+            )
+            if ext_url:
+                sv = sv.model_copy(update={
+                    "external_url": ext_url,
+                    "external_label": ext_label,
+                })
+        return self._labelled(reader, sv, "/api/source")
 
     def mail_conversation(self, reader: Reader, handle: str) -> Optional[str]:
         """The conversation id of a cited mail this reader may open (``view.source``, the

@@ -232,6 +232,15 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual(wl._clean_chat_title("Invoice from Acme Inc. and Mr. Smith"), "Invoice from Acme Inc. and Mr. Smith")
         clipped_vs = wl._clean_chat_title("Compare monthly purchase volumes across vendors vs last year total")
         self.assertFalse(clipped_vs.lower().endswith(" vs"))
+        ported_wire = (
+            "[Ported context: Meeting - Weekly catchup]\n"
+            "Details:\n- When: Tomorrow 10:00\n"
+            "---\n"
+            "Use the ported context above together with verified workspace records to answer.\n"
+            "What open POs should we review?"
+        )
+        self.assertEqual(wl._clean_chat_title(ported_wire), "What open POs should we review")
+        self.assertEqual(wl._clean_chat_title("[Ported Context: Meeting - Weekly catchup"), "Weekly catchup")
 
     def test_failed_only_ask_threads_are_hidden_from_chats_list(self):
         store = wl.WorkLog(None, guard=lambda: self.guard)

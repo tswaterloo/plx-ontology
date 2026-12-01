@@ -833,3 +833,29 @@ class ReplayCeilingTest(unittest.TestCase):
                                  until=False, query=False, party_kind="domain")
         self.assertIn("e.domains @> ARRAY[%(party)s]", sql_party)
         self.assertIn("e.received_at >= %(since)s", sql_party)
+
+    def test_open_normalizes_unencoded_and_json_meeting_handles(self):
+        seen_read = []
+        seen_comms = []
+
+        def read(args):
+            seen_read.append(args["citation"])
+            return {"status": "resolved", "citation": args["citation"], "fields": {"row.subject": "Weekly catchup"}}
+
+        def comms(args):
+            seen_comms.append(args["citation"])
+            if args["citation"] == "calendar-event://mbx-1/AAMkXYZ%3D%3D":
+                return {"not_comms": True, "resolved_citation": "calendar-event://mbx-1/AAMkXYZ%3D%3D@g1-7"}
+            return {"not_comms": True}
+
+        # 1. Unencoded == in calendar-event:// handle is URL-encoded to %3D%3D
+        out1 = s.open_one(read, {"citation": "calendar-event://mbx-1/AAMkABC==@g1-1"}, comms)
+        self.assertEqual(out1["status"], "resolved")
+        self.assertEqual(seen_read[-1], "calendar-event://mbx-1/AAMkABC%3D%3D@g1-1")
+
+        # 2. JSON CalendarEvent object_id resolves through guarded comms door to stored handle
+        json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkXYZ==","mailbox":"mbx-1"}'
+        out2 = s.open_one(read, {"citation": json_oid}, comms)
+        self.assertEqual(out2["status"], "resolved")
+        self.assertEqual(seen_comms[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D")
+        self.assertEqual(seen_read[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D@g1-7")

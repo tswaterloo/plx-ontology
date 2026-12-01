@@ -274,6 +274,7 @@ describe("answer charts", () => {
   it("hides a chart block the model is still streaming", () => {
     expect(withoutChartBlocks('Top 3.\n\n```chart\n{"type": "bar", "res')).toBe("Top 3.");
     expect(withoutChartBlocks('A.\n```chart\n{}\n```\nB.')).toBe("A.\n\nB.");
+    expect(withoutChartBlocks('Figures as of 1 Dec.\n\n`chart {"type": "bar", "result": "sql://123"}`')).toBe("Figures as of 1 Dec.");
   });
 });
 

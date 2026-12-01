@@ -4,6 +4,7 @@ Evidence label: ``isolated-fixture`` (an in-memory SQLite statement, made-up rea
 
 from __future__ import annotations
 
+from pathlib import Path
 import sqlite3
 import threading
 import time
@@ -111,6 +112,43 @@ class SessionSlotsTests(unittest.TestCase):
         unknown = be.SessionSlots(2, available=lambda: None)
         self.assertTrue(unknown.acquire(blocking=False) and unknown.acquire(blocking=False))
         self.assertFalse(unknown.acquire(blocking=False))
+
+    def test_the_floor_guards_the_host_and_the_api_cgroup_needs_only_a_margin(self):
+        # 12-01 live: 27.5 GB host MemAvailable, the API's cgroup (MemoryMax 20G) 8.9 GB
+        # headroom. The 8 GB floor read against the cgroup admitted one session at a time.
+        import tempfile
+        from operator_api import serving
+        gib = 1024 ** 3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meminfo, cg = root / "meminfo", root / "cg"
+            cg.mkdir()
+
+            def box(host_gb: float, headroom_gb: float) -> None:
+                meminfo.write_text(f"MemAvailable: {int(host_gb * 1024 * 1024)} kB\n")
+                (cg / "memory.max").write_text(str(20 * gib))
+                (cg / "memory.current").write_text(str(int((20 - headroom_gb) * gib)))
+                (cg / "memory.stat").write_text("file 0\n")
+
+            box(27.5, 8.9)
+            self.assertAlmostEqual(serving.memory_available_gb(meminfo, cg), 8.9, places=2)
+            room = lambda: serving.session_memory_gb(meminfo, cg)   # noqa: E731
+            slots = be.SessionSlots(8, available=room)
+            got = [slots.acquire(blocking=False) for _ in range(8)]
+            # the cgroup admits sessions until its headroom less the margin is reserved
+            fits = int((8.9 - serving.ASK_CGROUP_MARGIN_GB) // be.ASK_SESSION_GB)
+            self.assertEqual(got.count(True), fits)
+            self.assertGreaterEqual(fits, 3)
+            # the host floor still holds: a host short of memory admits only the first
+            box(be.ASK_SESSION_FLOOR_GB + 0.5, 15.0)
+            low = be.SessionSlots(8, available=room)
+            self.assertEqual([low.acquire(blocking=False) for _ in range(3)],
+                             [True, False, False])
+            # a cgroup near its cap admits only the first, whatever the host holds
+            box(40.0, serving.ASK_CGROUP_MARGIN_GB + 0.5)
+            tight = be.SessionSlots(8, available=room)
+            self.assertEqual([tight.acquire(blocking=False) for _ in range(3)],
+                             [True, False, False])
 
     def test_an_ended_session_reserves_no_memory_and_a_job_carries_its_deadline(self):
         """API-003: a released session's admission no longer counts against the next one

@@ -2974,6 +2974,7 @@ class ClaudeCodeAgent:
                         if not_ready is not None:
                             abandon(not_ready)
                         waited = time.time() - waited_at
+                        phases["host_wait_ms"] = round(waited * 1000)
                         if waited >= 1:
                             # the session's clock starts when Claude Code does: the time
                             # its host took to start is not taken from its research or
@@ -3146,6 +3147,9 @@ class ClaudeCodeAgent:
             run = AgentRun(run.events, decided_reply(run.events),
                            {**run.usage, "is_error": True, "subtype": "timeout"}, run.agent)
         run.usage["exit_code"] = code
+        for name in ("host_wait_ms", "fed_ms"):   # where the turn's start went (ms)
+            if name in run.agent["timing"]:
+                run.usage[name] = run.agent["timing"][name]
         run.usage["refused_tool_calls"] = sum(1 for event in run.events
                                               if event["name"] not in allowed)
         run.agent["allowed_tools"] = allowed

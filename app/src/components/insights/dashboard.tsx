@@ -3769,38 +3769,6 @@ export function InsightsDashboard({
           {activeTab === "dashboard" && list.scope === "self" && (
             <p className="mr-2 text-[12px] text-muted">The team views show your own row only.</p>
           )}
-          <button
-            type="button"
-            aria-expanded={askOpen}
-            aria-label="Ask about your numbers"
-            onClick={() => setAskOpen((v) => !v)}
-            {...hoverPrefetchProps("insights-chunk:ask", () => {
-              void loadInsightsAsk();
-            })}
-            data-testid="toggle-insights-ask"
-            className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
-              askOpen
-                ? "border-accent bg-accent-soft text-accent"
-                : "border-transparent text-muted hover:border-border hover:bg-hover hover:text-fg",
-            )}
-          >
-            <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Ask
-          </button>
-          <button
-            type="button"
-            onClick={() => setGenieSpaceOpen(true)}
-            {...hoverPrefetchProps("insights-chunk:guide", () => {
-              void loadGenieSpaceDrawer();
-            })}
-            data-testid="open-genie-space"
-            title="Workspace instructions, sample questions, and glossary"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
-          >
-            <BookOpen className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Guide
-          </button>
           {visibleItems.length > 0 && (
             <button
               type="button"

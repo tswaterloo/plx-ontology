@@ -22,6 +22,7 @@ try:
 except ImportError:  # pragma: no cover
     psycopg = None
 
+from operator_api.serving import SessionSlots
 from operator_api import memory as mem
 
 OID = "11111111-2222-4333-8444-555555555555"
@@ -815,7 +816,7 @@ class StatedFirst(MemoryCase):
                                 seconds=1.0, stopped=False, failure=None)
         store = self.store
         backend = SimpleNamespace(
-            agent_ask=object(), _sessions=threading.Semaphore(1), memory=store,
+            agent_ask=object(), _sessions=SessionSlots(1, available=lambda: None), memory=store,
             _memory_turn=lambda who, req, conv, roots: (
                 store.context(who, req.question, conversation=conv, budget_ms=2000), None),
             _clarified=lambda who, req: req)

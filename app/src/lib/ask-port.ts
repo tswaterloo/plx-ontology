@@ -329,6 +329,84 @@ export function clearAskPort(id?: string | null): void {
   saveAskStore(store);
 }
 
+function isRawJsonObjectId(objectId: string): boolean {
+  return objectId.includes("{") || objectId.includes("}") || objectId.length > 80;
+}
+
+const PORTED_CONTEXT_HEADER_RE = /^\[Ported\s+context:\s*([^\]]+?)\]/i;
+const PORTED_CONTEXT_FOOTER_RE =
+  /\n?---\s*\n?\s*Use the ported context above together with verified workspace records to answer\.\s*/i;
+const PORTED_CONTEXT_TRUNCATED_HEADER_RE = /^\[Ported\s+context:\s*(.+)$/i;
+
+/**
+ * Split a persisted or wire-encoded Ask prompt that starts with
+ * `[Ported context: Kind - Title] ... --- Use the ported context above ...`
+ * into a clean display badge (`Kind · Title`) and the user's clean question.
+ * Also handles already-truncated titles like `[Ported Context: Meeting - Weekly`.
+ */
+export function stripPortedContextPrefix(raw: string): {
+  portedBadge?: string;
+  cleanQuestion: string;
+} {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { cleanQuestion: "" };
+
+  const headerIdx = trimmed.search(/\[Ported\s+context:/i);
+  if (headerIdx < 0) return { cleanQuestion: trimmed };
+
+  // Only treat as a ported prefix when it starts the prompt (or immediately follows a Focus prefix).
+  const beforeHeader = trimmed.slice(0, headerIdx).trim();
+  if (beforeHeader && !/^Focus\s+on\s+[^:]{1,180}:\s*$/i.test(beforeHeader)) {
+    return { cleanQuestion: trimmed };
+  }
+
+  const fromHeader = trimmed.slice(headerIdx);
+  const headerMatch = PORTED_CONTEXT_HEADER_RE.exec(fromHeader);
+
+  const formatBadge = (inner: string): { badge: string; title: string } => {
+    const cleaned = inner.replace(/\]$/, "").trim();
+    const dashIdx = cleaned.indexOf(" - ");
+    if (dashIdx > 0) {
+      const kind = cleaned.slice(0, dashIdx).trim();
+      const title = cleaned.slice(dashIdx + 3).trim();
+      return {
+        badge: title ? `${kind} · ${title}` : kind,
+        title: title || kind,
+      };
+    }
+    return { badge: cleaned, title: cleaned };
+  };
+
+  if (headerMatch) {
+    const { badge, title } = formatBadge(headerMatch[1]);
+    const footerMatch = PORTED_CONTEXT_FOOTER_RE.exec(fromHeader);
+    if (footerMatch) {
+      const afterFooter = fromHeader.slice(footerMatch.index + footerMatch[0].length).trim();
+      return {
+        portedBadge: badge || undefined,
+        cleanQuestion: afterFooter || title || trimmed,
+      };
+    }
+    const afterHeader = fromHeader.slice(headerMatch[0].length).trim();
+    // If there is no footer (e.g. a server-truncated title), prefer the title from the header.
+    return {
+      portedBadge: badge || undefined,
+      cleanQuestion: title || afterHeader || trimmed,
+    };
+  }
+
+  const truncMatch = PORTED_CONTEXT_TRUNCATED_HEADER_RE.exec(fromHeader);
+  if (truncMatch) {
+    const { badge, title } = formatBadge(truncMatch[1]);
+    return {
+      portedBadge: badge || undefined,
+      cleanQuestion: title || trimmed,
+    };
+  }
+
+  return { cleanQuestion: trimmed };
+}
+
 export function formatPortedContextForAsk(payload: AskPortPayload): string {
   const lines: string[] = [];
   lines.push(`[Ported context: ${askPortKindLabel(payload.kind)} - ${payload.title}]`);
@@ -344,7 +422,12 @@ export function formatPortedContextForAsk(payload: AskPortPayload): string {
   if (payload.linkedRecords && payload.linkedRecords.length > 0) {
     lines.push("Linked records:");
     for (const rec of payload.linkedRecords.slice(0, 8)) {
-      lines.push(`- ${rec.label} (${rec.type}: ${rec.object_id})`);
+      const id = rec.object_id?.trim() ?? "";
+      lines.push(
+        id && !isRawJsonObjectId(id)
+          ? `- ${rec.label} (${rec.type}: ${id})`
+          : `- ${rec.label} (${rec.type})`,
+      );
     }
   }
   if (payload.sql) {

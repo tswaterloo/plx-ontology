@@ -105,15 +105,15 @@ function extractNodeText(node: ReactNode): string {
 }
 
 /** Translate Workbench `GlassOpts` presets into `@zakisheriff/liquid-glass` `GlassShape`. */
-export function glassOptsToShape(o: GlassOpts = {}): GlassShape {
+export function glassOptsToShape(o: GlassOpts & { thickness?: number; strength?: number } = {}): GlassShape {
   const isLens = typeof o.dome === "number" && o.dome > 0;
   return {
     kind: isLens ? "lens" : "surface",
     bezel: o.bezel ?? 20,
-    thickness: o.depth != null ? Math.max(16, Math.round(o.depth * 0.65)) : 26,
+    thickness: o.thickness ?? (o.depth != null ? Math.max(16, Math.round(o.depth * 0.65)) : 26),
     ior: o.ior ?? 1.54,
     dispersion: o.dispersion ?? 0.2,
-    strength: 1,
+    strength: o.strength ?? 1,
     ...(isLens ? { zoom: 1 + (o.dome ?? 0.04) } : {}),
   };
 }
@@ -389,7 +389,7 @@ function attach(el: HTMLElement, _o: GlassOpts): () => void {
  * `.side`, `.sheet`, `.menu`, `.edit-bar`, `.bulk-bar`, and glass cards all refract live DOM
  * content behind them) plus GPU pointer-tracking sheen coordinates (`--lg-x`, `--lg-y`).
  */
-export function useGlass<T extends HTMLElement = HTMLElement>(o: GlassOpts = {}) {
+export function useGlass<T extends HTMLElement = HTMLElement>(o: GlassOpts & { thickness?: number; strength?: number } = {}) {
   const stop = useRef<(() => void) | null>(null);
   const opts = useRef(o);
   opts.current = o;
@@ -398,7 +398,7 @@ export function useGlass<T extends HTMLElement = HTMLElement>(o: GlassOpts = {})
   const nodeRef = useMemo<RefObject<T | null>>(() => ({ current: node }), [node]);
   const shape = useMemo<GlassShape>(
     () => glassOptsToShape(o),
-    [o.bezel, o.depth, o.ior, o.dispersion, o.dome],
+    [o.bezel, o.depth, o.thickness, o.ior, o.dispersion, o.dome, o.strength],
   );
 
   const refractionEnabled =
@@ -854,9 +854,22 @@ export function useLiquidGlide<T extends HTMLElement = HTMLElement>(
   return pillRef;
 }
 
+const GLIDE_LENS_SHAPE: GlassShape = {
+  kind: "lens",
+  bezel: 14,
+  thickness: 22,
+  ior: 1.56,
+  dispersion: 0.42,
+  zoom: 1.06,
+  strength: 1.0,
+};
+
 /**
  * A crystal-clear 120Hz GPU-composited Liquid Glass pill driven by critically-damped spring
- * physics. Place as the first child of any `position: relative` container.
+ * physics. For interactive lens variants (`sidebar`, `toolbar`, `tabs`), wires real
+ * `@zakisheriff/liquid-glass` `useRefraction` (`kind: "lens"`) so the pill itself bends and
+ * magnifies the backdrop as a curved crystal droplet. Place as the first child of any
+ * `position: relative` container.
  */
 export function LiquidGlidePill<T extends HTMLElement = HTMLElement>({
   containerRef,
@@ -869,13 +882,18 @@ export function LiquidGlidePill<T extends HTMLElement = HTMLElement>({
   className?: string;
 }) {
   const pillRef = useLiquidGlide(containerRef, opts);
+  const isLens = variant === "sidebar" || variant === "toolbar" || variant === "tabs";
+  const refractionEnabled = isLens && !prefersReducedMotion() && canRefractBackdrop();
+  useRefraction(pillRef, GLIDE_LENS_SHAPE, refractionEnabled);
+
   return (
     <span
       ref={pillRef}
       aria-hidden="true"
       data-lg-glide-pill=""
       data-lg-variant={variant}
-      className={`lg-glide-pill lg-glide-${variant}${className ? ` ${className}` : ""}`}
+      data-liquid-glass={isLens ? "" : undefined}
+      className={`lg-glide-pill lg-glide-${variant}${isLens ? " lg-glass" : ""}${className ? ` ${className}` : ""}`}
     />
   );
 }

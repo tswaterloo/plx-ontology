@@ -110,6 +110,8 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
     const pill = container.querySelector<HTMLSpanElement>("[data-lg-glide-pill]")!;
     expect(pill).toBeTruthy();
     expect(pill.getAttribute("data-lg-variant")).toBe("sidebar");
+    expect(pill.classList.contains("lg-glass")).toBe(true);
+    expect(pill.hasAttribute("data-liquid-glass")).toBe(true);
 
     fireEvent.pointerMove(ask, { clientX: 60, clientY: 60 });
     expect(pill.getAttribute("data-lg-gliding")).toBe("1");
@@ -203,6 +205,12 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
     const layoutSrc = readFileSync(join(process.cwd(), "src/app/layout.tsx"), "utf8");
     expect(layoutSrc).toContain('@zakisheriff/liquid-glass/styles.css');
     expect(layoutSrc).not.toContain('import "glisse/styles.css"');
+
+    const wLayoutSrc = readFileSync(join(process.cwd(), "src/app/(w)/layout.tsx"), "utf8");
+    expect(wLayoutSrc).not.toContain("CompanionBot");
+
+    const shellSrc = readFileSync(join(process.cwd(), "src/app/(w)/shell.tsx"), "utf8");
+    expect(shellSrc).toContain("side lg-glass");
   });
 
   it("uses clear non-milky Apple Liquid Glass tokens, refractive sidebar CSS, and GPU shimmer utilities", () => {

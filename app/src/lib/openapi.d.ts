@@ -4550,6 +4550,11 @@ export type components = {
              * @description Emails and actions the question asked to have drafted; each is done only from its preview with your explicit confirm.
              */
             drafts?: components["schemas"]["AskDraft"][];
+            /**
+             * Evidence
+             * @description Exact original items (emails, Teams messages, SharePoint files, calendar events, ERP records, web pages) read during this Ask turn, with direct links to open each original in its source system.
+             */
+            evidence?: components["schemas"]["EvidenceItem"][];
             /** Facts */
             facts?: components["schemas"]["Fact"][];
             /**
@@ -5329,6 +5334,11 @@ export type components = {
              * @description Ask about this record (object page).
              */
             object_id?: string | null;
+            /**
+             * Ported
+             * @description What the person brought from the page they opened Ask on (a meeting's details, a panel's summary, a focus): shown to the model as context beside the question, never part of the question, its title or its history.
+             */
+            ported?: string | null;
             /** Question */
             question: string;
             /**
@@ -9397,6 +9407,69 @@ export type components = {
              * @description Is the ETA backed by a vendor confirmation, in words.
              */
             text: string;
+        };
+        /**
+         * EvidenceItem
+         * @description One exact original item (email, Teams message, SharePoint file, calendar event,
+         *     ERP record, or web page) read during an Ask session, with both an in-app viewer link
+         *     and a direct link to open the original in its source system when available.
+         */
+        EvidenceItem: {
+            /**
+             * Excerpt
+             * @description Short verbatim passage from the original item, when text.
+             */
+            excerpt?: string | null;
+            /**
+             * External Label
+             * @description Action label for external_url (e.g. 'Open in SharePoint').
+             */
+            external_label?: string | null;
+            /**
+             * External Url
+             * @description Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.
+             */
+            external_url?: string | null;
+            /**
+             * Handle
+             * @description Exact citation handle or URL of the original source.
+             */
+            handle: string;
+            /**
+             * Kind
+             * @description Plain label of what this item is (e.g. 'Email', 'SharePoint file', 'Purchase order').
+             */
+            kind: string;
+            /**
+             * Open Url
+             * @description In-app URL (/source?handle=...) to inspect the full original.
+             */
+            open_url?: string | null;
+            /**
+             * Opened
+             * @description True when the session opened and read this item directly.
+             */
+            opened?: boolean;
+            /**
+             * System
+             * @enum {string}
+             */
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            /**
+             * Title
+             * @description Exact original subject, file name, record number/title, or page title.
+             */
+            title: string;
+            /**
+             * When
+             * @description Date/time on the original item (ISO or source date string).
+             */
+            when?: string | null;
+            /**
+             * Who
+             * @description Sender, author, organizer, vendor, or customer on the original item.
+             */
+            who?: string | null;
         };
         /**
          * EvidenceTrail
@@ -14534,6 +14607,16 @@ export type components = {
              * @default false
              */
             changed_since: boolean;
+            /**
+             * External Label
+             * @description Action label for external_url (e.g. 'Open in SharePoint').
+             */
+            external_label?: string | null;
+            /**
+             * External Url
+             * @description Direct https URL to open this original in Outlook, SharePoint, Teams, or Business Central.
+             */
+            external_url?: string | null;
             /** Fields */
             fields?: {
                 [key: string]: string;

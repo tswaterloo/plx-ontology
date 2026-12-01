@@ -53,8 +53,12 @@ _CODE = re.compile(r"^[A-Z]{3}$")
 _NUMBER = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?$")
 _STR_OPTS = ("split", "facet", "label")
 _BOOL_OPTS = ("stacked", "horizontal", "trend")
-# the chart block an Ask answer carries: a fenced ```chart block naming one plx.sql result
-_CHART_BLOCK = re.compile(r"```chart[ \t]*\n(.*?)\n?```[ \t]*\n?", re.S | re.I)
+# the chart block an Ask answer carries: a fenced ```chart block (multi- or single-line)
+# or inline `chart {...}` block naming one plx.sql result
+_CHART_BLOCK = re.compile(
+    r"(?:```chart[ \t]*(?:\n|[ \t]+)(.*?)\n?```|`chart[ \t]+(\{[^`\n]*\})`)[ \t]*\n?",
+    re.S | re.I,
+)
 
 
 class NotDrawn(ValueError):
@@ -922,7 +926,8 @@ def _each(text: str, events: Sequence[Mapping[str, Any]], raw: bool = False) -> 
                 got = {k: v for k, v in got.items() if k != "measure"}
             results[got["result"]] = (got, sql if isinstance(sql, str) else None)
     out: list = []
-    for block in _CHART_BLOCK.findall(text):
+    for match in _CHART_BLOCK.finditer(text):
+        block = match.group(1) if match.group(1) is not None else match.group(2)
         try:
             spec_raw = json.loads(block)
         except ValueError:

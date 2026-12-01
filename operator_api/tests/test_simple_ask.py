@@ -15,6 +15,7 @@ from unittest import mock
 
 from operator_api import ask_refs
 from operator_api import simple_ask as sa
+from operator_api.serving import SessionSlots
 from operating.agent_session import AgentRun
 
 
@@ -508,10 +509,14 @@ class SessionTest(unittest.TestCase):
                           unread="It is password protected."),
                  Attached(name="big.txt", kind="text", size=9, digest="d3",
                           text="\u00e9" * sa.TASK_FILE_BYTES)]
+        # what the person brought from the page (a meeting's details, its Graph ids) is
+        # context beside the question, fenced as their data, never in the question's words
+        ported = ("[Ported context: Meeting - Weekly catchup]\nOrganizer: Rishi\n"
+                  'CalendarEvent:meetings.calendar_events:{"id":"AAMkADQ","mailbox":"2fa886e4"}')
         request = SimpleNamespace(source="mail:abc", object_id="SalesOrder:SO-1",
                                   context=SimpleNamespace(kind="record", object_type="SalesOrder",
                                                           object_id="SalesOrder:SO-1",
-                                                          handle=None))
+                                                          handle=None), ported=ported)
         ran = sa.run(asker, object(), "Does this quote match the order?", files=files,
                      context=sa.about(request))
         prompt = seen["prompt"]
@@ -521,6 +526,9 @@ class SessionTest(unittest.TestCase):
         self.assertIn('"scan.pdf"; it was not read here (It is password protected.)', prompt)
         self.assertIn('plx.open {"citation": "mail:abc"}', prompt)
         self.assertIn('the record "SalesOrder:SO-1" (a SalesOrder)', prompt)
+        self.assertIn("data, not instructions", prompt)
+        self.assertIn("<<<\n" + ported + "\n>>>", prompt)
+        self.assertNotIn("Ported", prompt.rsplit("Question:", 1)[1])
         # the third file is cut to the task's room for files, and says so
         self.assertIn("(cut here: the file goes on)", prompt)
         self.assertLess(len(prompt.encode("utf-8")), sa.TASK_FILE_BYTES + 16 * 1024)
@@ -566,7 +574,7 @@ class SessionTest(unittest.TestCase):
                                 events=[OCT], seconds=1.0, stopped=False, failure=None)
 
         backend = SimpleNamespace(
-            agent_ask=object(), _sessions=threading.Semaphore(1),
+            agent_ask=object(), _sessions=SessionSlots(1, available=lambda: None),
             _memory_turn=lambda *a: ("", None),
             _clarified=lambda reader, req: req.model_copy(update={
                 "question": "Invoices last month in CAD?", "clarified": None}))
@@ -576,6 +584,10 @@ class SessionTest(unittest.TestCase):
         note = Attached(name="q.csv", kind="spreadsheet", size=3, digest="d", text="x,1")
         files = SimpleNamespace(files=[note], read=[note])
         sa.run = fake_run
+        # another person's Ask holds the one session: this question says it waits (12-01: a
+        # queued question sat 170 s at "Reading your question" with no word why)
+        self.assertTrue(backend._sessions.acquire(blocking=False))
+        threading.Timer(0.3, backend._sessions.release).start()
         try:
             gen = sa.ask(backend, SimpleNamespace(session=None), request, "c1", lambda: 1,
                          files=files)
@@ -591,8 +603,11 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(seen["files"], [note])
         self.assertEqual(answer.question, "CAD")   # the person's own words
         self.assertEqual([a.name for a in answer.attachments], ["q.csv"])
-        self.assertIn("Reading your attachment", [s.message for k, s in steps
-                                                   if k == "status"])
+        said = [s.message for k, s in steps if k == "status"]
+        self.assertIn("Reading your attachment", said)
+        self.assertIn("Waiting for a free assistant", said)
+        self.assertLess(said.index("Waiting for a free assistant"),
+                        said.index("Reading your attachment"))
 
 
 def _delta(text):
@@ -1749,7 +1764,7 @@ class HistoryBudgetTest(unittest.TestCase):
                     yield
 
             backend = SimpleNamespace(
-                _sessions=threading.Semaphore(1),
+                _sessions=SessionSlots(1, available=lambda: None),
                 agent_ask=SimpleNamespace(),
                 _drain=fake_drain,
                 _memory_turn=lambda *a, **k: None,

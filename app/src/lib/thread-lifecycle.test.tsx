@@ -72,6 +72,7 @@ vi.mock("./api", () => ({
 }));
 
 import { resetThreadStoreForTests, useAskRunning, useThread } from "./thread";
+import { resetSessionCaches } from "./session-cache";
 
 describe("useThread persistent lifecycle", () => {
   beforeEach(() => {
@@ -82,6 +83,32 @@ describe("useThread persistent lifecycle", () => {
     pushEvent = null;
     finishStream = null;
     resetThreadStoreForTests();
+  });
+
+  it("a moved door or refused-session header keeps a running Ask; a new person ends it", async () => {
+    // 12-01: a door blip blanked 3 of 3 long runs mid-answer while the server kept running them
+    const h = renderHook(() => useThread());
+    await act(async () => {
+      void h.result.current.run("Prepare a meeting brief", undefined, undefined, [], {}, {
+        promptPrefix: '[Ported context: Meeting - Weekly catchup]\n{"mailbox":"2fa886e4"}',
+        spaceLabel: "Meeting: Weekly catchup",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    // the page's context goes as data; the question is the person's own words
+    expect(sentReqs[0].question).toBe("Prepare a meeting brief");
+    expect(String(sentReqs[0].ported)).toContain("Weekly catchup");
+    act(() => resetSessionCaches("reads"));
+    await act(async () => {
+      pushEvent?.({ event: "status", data: { step: "reading", message: "Checking mail", elapsed_ms: 20 } });
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(seen[0].aborted).toBe(false);
+    expect(h.result.current.busy).toBe(true);
+    expect(h.result.current.turns[0].status).toBe("Checking mail");
+    act(() => resetSessionCaches());
+    expect(seen[0].aborted).toBe(true);
+    expect(h.result.current.turns).toHaveLength(0);
   });
 
   it("keeps an in-flight answer running across route unmount/remount and only stops on explicit Stop", async () => {
@@ -188,7 +215,8 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.busy).toBe(true);
     expect(result.current.turns[0].question).toBe("Which POs are late?");
     expect(result.current.turns[0].spaceLabel).toBe("Purchasing");
-    expect(sentReqs[0].question).toBe("Focus on Purchasing:\nWhich POs are late?");
+    expect(sentReqs[0].question).toBe("Which POs are late?");
+    expect(sentReqs[0].ported).toBe("Focus on Purchasing:");
 
     // Queue two follow-ups while busy, then remove the second one
     act(() => {
@@ -261,5 +289,46 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.turns[3].question).toBe("Now show top 5 vendors");
 
     finishStream?.();
+  });
+
+  it("strips ported context prefixes when hydrating persisted turns via seed", () => {
+    const { result } = renderHook(() => useThread("ask"));
+    const wire = [
+      "[Ported context: Meeting - Weekly catchup]",
+      "Details:",
+      "- When: Tomorrow 10:00",
+      "---",
+      "Use the ported context above together with verified workspace records to answer.",
+      "What open orders should we discuss?",
+    ].join("\n");
+
+    act(() => {
+      result.current.seed(
+        [
+          {
+            question: wire,
+            answer: {
+              answer_id: "a_port_1",
+              question: wire,
+              conversation_id: "conv_port_1",
+              outcome: "answered",
+              latency_ms: 12,
+              access_label: null,
+              direct_answer: "Two open orders need review.",
+              facts: [],
+              not_found: [],
+              hidden: { count: 0, by_owner: [] },
+              conflicts: [],
+              freshness: {},
+            },
+          },
+        ],
+        { conversationId: "conv_port_1" },
+      );
+    });
+
+    expect(result.current.turns).toHaveLength(1);
+    expect(result.current.turns[0].question).toBe("What open orders should we discuss?");
+    expect(result.current.turns[0].spaceLabel).toBe("Meeting · Weekly catchup");
   });
 });
