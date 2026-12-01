@@ -602,8 +602,17 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
                     states: tuple[str, ...] = ("open",), also: tuple[str, ...] = (),
                     pools: tuple[str, ...] = ()) -> Any:
         if self.studio_demo is not None:
-            return self.studio_demo.visible(reader) if states == ("open",) else []
+            return self.studio_demo.visible(reader) if "open" in states else []
         return super()._ap_visible(reader, everyone, states, also, pools)
+
+    def _ap_visible_one(self, reader: Reader, item_id: str, everyone: bool = False,
+                        states: tuple[str, ...] = ("open",), also: tuple[str, ...] = (),
+                        pools: tuple[str, ...] = ()) -> Any:
+        if self.studio_demo is not None:
+            if "open" not in states:
+                return None
+            return next((i for i in self.studio_demo.visible(reader) if i["item_id"] == item_id), None)
+        return super()._ap_visible_one(reader, item_id, everyone, states, also, pools)
 
     def _studio_modes(self, passed: bool) -> list[str]:
         if self.studio_demo is None:
@@ -1567,6 +1576,33 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
 
     def served_version(self) -> str:
         return "fixture"
+
+    def digest_list(self, reader: Reader) -> list[dict[str, Any]]:
+        """Mock digests catalog (all off until explicitly configured in live mode)."""
+        from operating import digests
+        return [
+            {
+                "id": spec["id"],
+                "title": spec["title"],
+                "when": spec["when"],
+                "on": False,
+                "hour": spec["hour"],
+                "last_run": None,
+                "next_run": None,
+                "last_result": None,
+                "report": None,
+                "report_at": None,
+            }
+            for spec in digests.CATALOG
+        ]
+
+    def recurring_list(self, reader: Reader) -> list[dict[str, Any]]:
+        """Mock recurring instructions (empty in fixture mode)."""
+        return []
+
+    def po_closure(self, reader: Reader, handle: Optional[str], object_id: Optional[str]) -> m.PoClosure:
+        """Mock PO closure status (not closed in fixture mode)."""
+        return m.PoClosure(closed=False)
 
     def feedback(self, reader: Reader, request: m.FeedbackRequest) -> m.FeedbackResponse:
         with self._lock:

@@ -191,6 +191,14 @@ def dense(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[float]], 
     ``timeout_ms``: this list's own statement timeout (the connection's otherwise)."""
     if not vectors:
         return []
+    from operating import sealed_search
+    if sealed_search.enabled():   # switch OFF in production (docs/sealed-search.md)
+        try:
+            return sealed_search.service().dense(scope, vectors, model, limit)
+        except sealed_search.SealedSearchUnavailable as exc:
+            if not sealed_search.sql_fallback():
+                raise
+            sealed_search.note_fallback("dense", exc)
     from operating.pg import chunk_vectors
     from operating.pg import dense as pgd
     dim = column_dim(conn)
@@ -504,6 +512,14 @@ def bm25(conn: Any, scope: dict[str, Any], texts: Sequence[str], limit: int
     lexemes = _lexemes(conn, terms, codes.lexeme_texts(texts))
     if not lexemes:
         return []
+    from operating import sealed_search
+    if sealed_search.enabled():   # switch OFF in production (docs/sealed-search.md)
+        try:
+            return sealed_search.service().bm25(scope, lexemes, limit)
+        except sealed_search.SealedSearchUnavailable as exc:
+            if not sealed_search.sql_fallback():
+                raise
+            sealed_search.note_fallback("bm25", exc)
     n, avgdl = STATS.get(conn, scope)
     n = max(n, 1)
     shares, floor = COMMON.get(conn)
@@ -596,6 +612,14 @@ def fuzzy(conn: Any, scope: dict[str, Any], question: str, limit: int
     terms = [t for t in words([question]) if len(t) >= 4 and t.isalpha()][:8]
     if not terms:
         return []
+    from operating import sealed_search
+    if sealed_search.enabled():   # switch OFF in production (docs/sealed-search.md)
+        try:
+            return sealed_search.service().fuzzy_terms(scope, terms, limit)
+        except sealed_search.SealedSearchUnavailable as exc:
+            if not sealed_search.sql_fallback():
+                raise
+            sealed_search.note_fallback("fuzzy", exc)
     # Only the words no readable row holds as typed (a typo, a variant spelling): a word
     # that matches exactly is the BM25 list's, and would otherwise match every header.
     terms = [r[0] for r in conn.execute(

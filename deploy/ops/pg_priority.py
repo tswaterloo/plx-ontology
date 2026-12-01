@@ -42,6 +42,8 @@ from typing import Callable, Iterable, Optional
 BACKGROUND_UNITS = frozenset({
     "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow", "plx-link-marks",
     "plx-business-views", "plx-comm-text", "plx-assist-readings", "plx-comms-indexes", "plx-daily-changes",
+    "plx-assist-routines", "plx-assist-plan", "plx-assist-precedents",
+    "plx-history-pull", "plx-plan-pull",
     "plx-proactive", "plx-proactive-inc", "plx-proactive-whole", "plx-proactive-nightly",
     "plx-search-follow", "plx-search-generation", "plx-search-dedup", "plx-rag-backfill",
     "plx-answer-bank", "plx-people-excluded", "plx-own-issued", "plx-bare-mentions",

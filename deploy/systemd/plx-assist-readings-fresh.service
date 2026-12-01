@@ -25,8 +25,14 @@ Environment=PLX_READINGS_MODEL=haiku
 # the tables and the guarded findings view exist before anything reads (idempotent: a no-op once made)
 ExecStartPre=/data/venv/bin/python3 -m operating.assist_readings install
 ExecStart=/data/venv/bin/python3 -m operating.assist_readings run --fresh-minutes 30 --seconds 50
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=5
+CPUWeight=50
+IOWeight=50
 MemoryHigh=1500M
 MemoryMax=2G
+MemorySwapMax=512M
 TimeoutStartSec=5min
 TimeoutStopSec=1min
 UMask=0077

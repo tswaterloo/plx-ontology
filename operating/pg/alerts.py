@@ -149,6 +149,8 @@ DEMAND_RECENT_DAYS = 90                # proactive_ceo.DEMAND_RECENT_DAYS
 DEMAND_BASELINE_DAYS = 365             # proactive_ceo.DEMAND_BASELINE_DAYS
 DEMAND_MIN_ORDERS = 4                  # proactive_ceo.DEMAND_MIN_ORDERS
 DEMAND_DROP_SHARE = "0.5"              # proactive_ceo.DEMAND_DROP_SHARE
+DEMAND_MIN_BASELINE = 15000            # annual baseline floor (~$3.7k/qtr): excludes tiny accounts
+DEMAND_MIN_DROP = 2500                 # minimum 90-day dollar shortfall to alert
 SOURCE_CURRENT_DAYS = 30               # proactive_ceo.SOURCE_CURRENT_DAYS
 HOLD_WORDS = ("on-hold", "on hold", "hold", "onhold")        # stock_state.HOLD_WORDS
 CLOSED_BATCH = ("cancelled", "canceled", "closed")           # stock_state.CLOSED_BATCH
@@ -182,8 +184,9 @@ REPLY_ALERT_NAMES = frozenset({"needs_my_reply", "reply_owed"})
 # and Microsoft service accounts like maccount@microsoft.com).
 AUTO_REPLY_SENDER_RE = (
     r"^(?:maccount@microsoft\.com|quarantine@messaging\.microsoft\.com"
-    r"|stage-rail@plxcustomer\.io|cwadmin@emvue\.ca"
-    r"|(?:no-?reply|do-?not-?reply|password-expiry|stage-rail|quarantine|mailer-daemon|postmaster)@)"
+    r"|stage-rail@plxcustomer\.io|cwadmin@emvue\.ca|quickbooks@notification\.intuit\.com"
+    r"|(?:no-?reply|do-?not-?reply|password-expiry|stage-rail|quarantine|mailer-daemon|postmaster)@"
+    r"|[^@\s]+@notifications?\.)"
 )
 AUTO_REPLY_SUBJECT_RE = (
     r"(?:you were mentioned in a chat about a task in microsoft planner"
@@ -191,6 +194,7 @@ AUTO_REPLY_SUBJECT_RE = (
     r"|shared a chat with you"
     r"|microsoft teams meeting"
     r"|uat (?:bc|business central) (?:scheduled )?sync has not (?:run|refreshed)"
+    r"|uat loop failed on staging"
     r"|portal-to-bc sync has not (?:run|refreshed)"
     r"|email-relay job failed"
     r"|workbench api(?: staging)? (?:health|relations)"
@@ -199,13 +203,23 @@ AUTO_REPLY_SUBJECT_RE = (
     r"|merge[- ]class gate"
     r"|plx required ci red:"
     r"|microsoft 365 security:\s*you have messages in quarantine"
-    r"|\[action\].*stage rail loop)"
+    r"|\[request received\]"
+    r"|\(custom statement print\)"
+    r"|\[action\].*stage rail loop"
+    r"|(?<![a-z])(?:automatic reply|auto-?reply|out of office)\s*(?::|$|\")"
+    r"|(?<![a-z])new time proposed\s*:"
+    r"|\bshared\s+[\"'][^\"']+[\"']\s+with\s+you\b"
+    r"|(?<![a-z])advance ship notification\s+for\b"
+    r"|(?<![a-z])your order\s*#?\s*[a-z0-9-]+\s+has been placed\b"
+    r"|(?<![a-z])order confirmation\s+for\b"
+    r"|\bmorning headcount logged\b)"
 )
 _AUTO_REPLY_SENDER_PY = re.compile(AUTO_REPLY_SENDER_RE, re.IGNORECASE)
 _AUTO_REPLY_WHY_SENDER_PY = re.compile(
     r"(?:^|[\s<(\"'])(?:maccount@microsoft\.com|quarantine@messaging\.microsoft\.com"
-    r"|stage-rail@plxcustomer\.io|cwadmin@emvue\.ca"
-    r"|(?:no-?reply|do-?not-?reply|password-expiry|stage-rail|quarantine|mailer-daemon|postmaster)@)",
+    r"|stage-rail@plxcustomer\.io|cwadmin@emvue\.ca|quickbooks@notification\.intuit\.com"
+    r"|(?:no-?reply|do-?not-?reply|password-expiry|stage-rail|quarantine|mailer-daemon|postmaster)@"
+    r"|[^@\s]+@notifications?\.)",
     re.IGNORECASE,
 )
 _AUTO_REPLY_SUBJECT_PY = re.compile(AUTO_REPLY_SUBJECT_RE, re.IGNORECASE)
@@ -320,6 +334,55 @@ def is_legacy_stale_order_alert(
         if m and int(m.group(1).replace(",", "")) > max_days:
             return True
     return False
+
+
+_DEMAND_USUAL_RE = re.compile(
+    r"(?:run-rate\s+of|down\s+from\s+a\s+usual|against\s+a\s+usual|vs\.?)\s+"
+    r"(?:(?:CAD|USD)\s*)?\$?(\d[\d,]*(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+_DEMAND_RECENT_RE = re.compile(
+    r"(?:orders?\s+down\s+\d+%\s*:\s*|ordered\s+)"
+    r"(?:(?:CAD|USD)\s*)?\$?(\d[\d,]*(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+
+
+def is_below_demand_drop_floor(
+    *,
+    rule: Any = "",
+    kind: Any = "",
+    text: Any = "",
+    min_baseline: float = float(DEMAND_MIN_BASELINE),
+    min_drop: float = float(DEMAND_MIN_DROP),
+) -> bool:
+    """True when a ``customer_demand_drop`` alert falls below the materiality floor
+    (annualized baseline < ``min_baseline`` or 90-day shortfall < ``min_drop``), so stale
+    or legacy tiny-account alerts never leak into Home, Alerts, or Weekly Review."""
+    r = str(rule or "").strip().lower()
+    k = str(kind or "").strip().lower()
+    if r != "customer_demand_drop" and k != "customer_demand_drop":
+        return False
+    s_text = str(text or "")
+    if not s_text:
+        return False
+    m_usual = _DEMAND_USUAL_RE.search(s_text)
+    if not m_usual:
+        return False
+    try:
+        usual = float(m_usual.group(1).replace(",", ""))
+    except ValueError:
+        return False
+    recent = 0.0
+    m_rec = _DEMAND_RECENT_RE.search(s_text)
+    if m_rec:
+        try:
+            recent = float(m_rec.group(1).replace(",", ""))
+        except ValueError:
+            recent = 0.0
+    annual_baseline = usual * (float(DEMAND_BASELINE_DAYS) / float(DEMAND_RECENT_DAYS))
+    shortfall = max(0.0, usual - recent)
+    return annual_baseline < min_baseline or shortfall < min_drop
 MARGIN_DAYS = 30                       # proactive_events.MARGIN_DAYS
 REVISION_DAYS = 14                     # proactive_events.REVISION_DAYS
 REVISED_DATES = ("expected_date", "bc_expected_receipt_date")   # proactive_events.REVISED_DATES
@@ -351,6 +414,15 @@ MARGIN_BASES = ("same_currency", "cost_converted_at_invoice_rate")   # a decided
 ONE = ("r.access_class, ARRAY[r.access_class]::integer[], r.ai_ok, "
        "ARRAY[r.col_class]::integer[], ARRAY[r.handle]::text[]")
 
+def _po_label_sql(alias: str = "r") -> str:
+    """SQL expression for a purchase order label without doubling 'PO' ('PO PO100592' -> 'PO100592',
+    '106001' -> 'PO 106001')."""
+    return (
+        f"CASE WHEN {alias}.po_number ~* '^PO[[:space:]#-]*[A-Za-z0-9]' "
+        f"THEN {alias}.po_number ELSE 'PO ' || {alias}.po_number END"
+    )
+
+
 LATE_PO = Rule(
     "po_late", "late_po",
     "An open purchase order past its requested-by date: the model's own verdict "
@@ -358,7 +430,7 @@ LATE_PO = Rule(
     "Multi-year unclosed legacy ERP POs over 365 days past due are counted in skips.",
     "purchase_orders", ("purchase_orders",),
     "SELECT r.handle, '' , coalesce(r.purchaser, ''), false, NULL::text, "
-    "concat_ws(' ', 'PO', r.po_number, 'from', coalesce(r.supplier, 'an unnamed supplier'), "
+    "concat_ws(' ', " + _po_label_sql("r") + ", 'from', coalesce(r.supplier, 'an unnamed supplier'), "
     "'is', r.days_late, CASE WHEN r.days_late = 1 THEN 'day' ELSE 'days' END, "
     "'past its requested date of', to_char(r.requested_date, 'Mon DD, YYYY') || '.'), "
     "(r.requested_date + 1)::timestamptz, " + ONE + " "
@@ -385,7 +457,7 @@ DUE_PO = Rule(
     "promised on record: not late yet, worth a confirmation.",
     "purchase_orders", ("purchase_orders",),
     "SELECT r.handle, '', coalesce(r.purchaser, ''), false, NULL::text, "
-    "concat_ws(' ', 'PO', r.po_number, 'from', coalesce(r.supplier, 'an unnamed supplier'), "
+    "concat_ws(' ', " + _po_label_sql("r") + ", 'from', coalesce(r.supplier, 'an unnamed supplier'), "
     "'is due today and the supplier has not confirmed a date.'), "
     "r.requested_date::timestamptz, " + ONE + " "
     "FROM {s}.purchase_orders r WHERE r.status = 'open' AND r.verdict IS DISTINCT FROM 'late' "
@@ -407,7 +479,7 @@ UNDATED_PO = Rule(
     "counted late.",
     "purchase_orders", ("purchase_orders",),
     "SELECT r.handle, '', coalesce(r.purchaser, ''), false, NULL::text, "
-    "concat_ws(' ', 'PO', r.po_number, 'from', coalesce(r.supplier, 'an unnamed supplier'), "
+    "concat_ws(' ', " + _po_label_sql("r") + ", 'from', coalesce(r.supplier, 'an unnamed supplier'), "
     "'ordered', to_char(r.order_date, 'Mon DD, YYYY'), "
     "'is open with no due date recorded, so it is never counted late.'), "
     "r.order_date::timestamptz, " + ONE + " "
@@ -459,7 +531,7 @@ NEGATIVE_MARGIN = Rule(
     "WHERE r.of_record IS NOT FALSE ORDER BY r.order_number, r.handle) "
     "SELECT so.handle, '', coalesce(so.salesperson, ''), false, NULL::text, "
     "concat_ws(' ', 'Order', so.order_number, 'for', coalesce(so.customer, 'an unnamed customer'), "
-    "'lost', round(-m.mar, 2)::text, m.cur, 'on item cost: its priced invoice lines cost "
+    "'lost', to_char(round(-m.mar, 2), 'FM999,999,990.00'), m.cur, 'on item cost: its priced invoice lines cost "
     "more than they billed.'), m.last_invoice::timestamptz, so.access_class, "
     "ARRAY(SELECT DISTINCT c FROM unnest(m.classes || so.access_class) c WHERE c IS NOT NULL), "
     "so.ai_ok AND m.ai_ok, m.cols, m.srcs "
@@ -519,7 +591,7 @@ ETA_SLIPPED = Rule(
     "AND NOT EXISTS (SELECT 1 FROM bulk b WHERE b.property = k.property AND b.tot >= 10 "
     "AND b.day IN (k.now_day, k.was_day) AND b.n >= b.tot * {p[bulk]}::numeric)) "
     "SELECT r.handle, max(s.property), coalesce(r.purchaser, ''), false, NULL::text, "
-    "concat_ws(' ', 'PO', r.po_number, 'from', coalesce(r.supplier, 'an unnamed supplier'), "
+    "concat_ws(' ', " + _po_label_sql("r") + ", 'from', coalesce(r.supplier, 'an unnamed supplier'), "
     "'has its', CASE WHEN max(s.property) = 'expected_date' THEN 'requested-by date' "
     "ELSE 'expected receipt date' END, 'moved later by', max(s.now - s.was)::text, 'days, from', "
     "to_char(min(s.was), 'Mon DD, YYYY'), 'to', to_char(max(s.now), 'Mon DD, YYYY') || '.'), "
@@ -586,7 +658,7 @@ VENDOR_NO_REPLY = Rule(
     "u AS (SELECT b.po, array_agg(DISTINCT x.unit) AS units, bool_and(x.ai_ok) AS ai_ok "
     "FROM best b JOIN {s}.emails x ON x.thread = b.thread GROUP BY 1) "
     "SELECT p.handle, '', coalesce(p.purchaser, ''), false, NULL::text, "
-    "concat_ws(' ', 'Our last request about PO', p.po_number, 'to', coalesce(p.supplier, "
+    "concat_ws(' ', 'Our last request about', " + _po_label_sql("p") + ", 'to', coalesce(p.supplier, "
     "'its vendor'), 'was sent', to_char(b.t AT TIME ZONE '" + bv.BUSINESS_TZ + "', "
     "'Mon DD, YYYY'), 'and has had no reply for', b.waited::text, 'days.'), b.t, "
     "p.access_class, ARRAY[p.access_class]::integer[], p.ai_ok AND u.ai_ok, "
@@ -1124,13 +1196,15 @@ DEMAND_DROP = Rule(
     "ARRAY(SELECT DISTINCT unnest(x.classes || c.access_class)), x.ai_ok AND c.ai_ok, x.cols, "
     "x.srcs FROM per x JOIN med USING (cur) JOIN {s}.customers c ON c.handle = x.cust, src "
     "WHERE src.newest > {p[day]}::date - {p[current]} AND x.base_orders >= {p[min_orders]} "
-    "AND x.base > 0 AND x.base >= med.m AND coalesce(x.recent, 0) < x.base * {p[recent]} / {p[base]} "
-    "* {p[share]}::numeric",
+    "AND x.base > 0 AND x.base >= GREATEST(med.m, {p[min_base]}::numeric) "
+    "AND coalesce(x.recent, 0) < x.base * {p[recent]} / {p[base]} * {p[share]}::numeric "
+    "AND (x.base * {p[recent]} / {p[base]} - coalesce(x.recent, 0)) >= {p[min_drop]}::numeric",
     "the customer's recent orders come back above half its run-rate",
     "customer_demand_drop (proactive_ceo)",
     shows=("value", "value_currency"), cols_of="sales_orders", record_shows=("name",),
     params={"recent": DEMAND_RECENT_DAYS, "base": DEMAND_BASELINE_DAYS,
             "min_orders": DEMAND_MIN_ORDERS, "share": DEMAND_DROP_SHARE,
+            "min_base": DEMAND_MIN_BASELINE, "min_drop": DEMAND_MIN_DROP,
             "current": SOURCE_CURRENT_DAYS, "active": ACTIVE_DAYS},
     skips=_DEMAND_JUDGED + "z AS (SELECT 1) SELECT skip, count(*) FROM unjudged "
     "WHERE skip IS NOT NULL GROUP BY 1 UNION ALL SELECT 'stale_open_order', count(*) "
@@ -1148,14 +1222,20 @@ DEMAND_DROP = Rule(
 # reader holding the message row's unit (the comms door's own rule).
 # Each test a message must pass to be owed a reply, by name (the evaluation,
 # ``operating.pg.reply_eval``, reports a miss by the first test it fails).
+def _pg_regex_literal(pattern: str) -> str:
+    """Format a Python regex for a single-quoted PostgreSQL ARE (``~*``) literal:
+    escape single quotes and map ``\\b`` word boundaries to Postgres ``\\y``."""
+    return pattern.replace(r"\b", r"\y").replace("'", "''")
+
+
 OWED_TESTS: tuple[tuple[str, str], ...] = (
     ("withheld", "e.excluded IS FALSE"),
     ("own mailbox", "e.mailbox_shared IS FALSE AND e.mailbox IS NOT NULL AND e.mailbox <> ''"),
     ("from someone else", "e.from_owner IS FALSE AND e.sender ~ '.@.'"),
     ("bulk", "e.is_bulk IS FALSE"),
     ("automated notice",
-     "NOT (coalesce(lower(btrim(e.sender)), '') ~* '" + AUTO_REPLY_SENDER_RE + "' "
-     "OR coalesce(e.subject, '') ~* '" + AUTO_REPLY_SUBJECT_RE + "')"),
+     "NOT (coalesce(lower(btrim(e.sender)), '') ~* '" + _pg_regex_literal(AUTO_REPLY_SENDER_RE) + "' "
+     "OR coalesce(e.subject, '') ~* '" + _pg_regex_literal(AUTO_REPLY_SUBJECT_RE) + "')"),
     ("on To", "e.owner_role = 'to'"),
     ("To list", "cardinality(e.to_addresses) >= 1"),
     ("known to you", "e.wrote_to_at < e.received_at OR e.wrote_in_at < e.received_at"),
@@ -1415,7 +1495,11 @@ def rule_sql(rule: Rule, schema: str, day: str, select: str | None = None) -> st
             return "ARRAY[" + ", ".join(lit(x) for x in v) + "]::text[]"
         return "'" + str(v).replace("'", "''") + "'"
     params = {k: lit(v) for k, v in {**rule.params, "day": day}.items()}
-    return (select or rule.select).replace("{s}", schema).format(p=params)
+    from operating.crypto import comms
+    # a rule's mail read opens the comms columns it names (comms switch not off)
+    sql = (select or rule.select).replace("{s}.emails ", comms.relation("emails", schema=schema)
+                                          + " ")
+    return sql.replace("{s}", schema).format(p=params)
 
 
 def _missing(conn: Any, s: str, tables: Sequence[str], side: Sequence[str] = ()) -> list[str]:

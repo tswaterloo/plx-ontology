@@ -1,8 +1,9 @@
 [Unit]
-Description=PLX Assist scoreboard for yesterday, every morning at 4:30 AM US Eastern
+Description=PLX Assist scoreboard for yesterday, every morning at 4:40 AM US Eastern
 
 [Timer]
-OnCalendar=*-*-* 04:30:00 America/New_York
+OnCalendar=*-*-* 04:40:00 America/New_York
+RandomizedDelaySec=180
 Persistent=true
 
 [Install]

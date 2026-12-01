@@ -160,7 +160,8 @@ class ProposalsAreShapedLikeTheWritePath(unittest.TestCase):
         self.assertEqual(len(messages), 2, messages)
         self.assertTrue(all("someone other than the event's sender" in m for m in messages))
         self.assertFalse([line for line in lines if line.split(" ", 1)[0] == "graph"])
-        self.assertFalse([line for line in lines if "_delete" in line or "file_upload" in line])
+        self.assertFalse([line for line in lines if "_delete" in line or "file_replace" in line])
+        self.assertTrue(any(line.startswith("sharepoint file_upload") and "file_id" in line for line in lines))
 
     MESSAGE = {"system": "mail", "operation": "send_email", "target": {},
                "change": {"to": ["luis@plx.example"], "cc": ["stephen@plx.example"],

@@ -27,11 +27,14 @@ import datetime as dt
 from decimal import Decimal, InvalidOperation
 from html import unescape
 import io
+import posixpath
 import re
 from typing import Any, Mapping, Optional, Sequence
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 import zipfile
+
+from operating.limits import cut_list
 
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -126,7 +129,7 @@ def sanitize_sheet_name(raw: Any) -> str:
     text = re.sub(r"\s+", " ", text).strip(" '")
     if not text:
         return "Sheet"
-    return text[:31].rstrip(" '") or "Sheet"
+    return text[:31].rstrip(" '") or "Sheet"  # guard-ok: OOXML enforces a 31-character worksheet tab limit
 
 
 def _norm_header(raw: Any) -> str:
@@ -205,9 +208,10 @@ def _workbook_sheets(zf: zipfile.ZipFile) -> list[dict[str, Any]]:
     for m in re.finditer(r"<Relationship\s[^>]*/?>", rels_xml):
         attrs = dict(re.findall(r'([\w:]+)="([^"]*)"', m.group(0)))
         rid = attrs.get("Id")
-        tgt = unescape(attrs.get("Target", "")).lstrip("/")
+        tgt = unescape(attrs.get("Target", ""))
         if rid and tgt:
-            rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+            norm = tgt.lstrip("/") if tgt.startswith("/") else posixpath.normpath(f"xl/{tgt}")
+            rel_map[rid] = norm
 
     sheets: list[dict[str, Any]] = []
     for m in re.finditer(r"<sheet\s[^>]*/?>", book_xml):
@@ -297,7 +301,8 @@ def _detect_header_row(grid: Mapping[int, Mapping[int, Mapping[str, Any]]]) -> t
         return 0, []
     sorted_rows = sorted(grid.keys())
     # Skip a leading single-cell title banner if followed by a multi-column header row.
-    for r in sorted_rows[:6]:
+    top_rows = cut_list(sorted_rows, 15).items
+    for r in top_rows:
         cells = grid[r]
         non_empty = [(c, str(info.get("value") or "").strip())
                      for c, info in sorted(cells.items())
@@ -592,6 +597,7 @@ def _append_studio_styles(
         "total_dec2": add_xf(fmt_ids["dec2"], f_bold, fill_total, b_total, h_align="right"),
         "total_currency": add_xf(fmt_ids["currency"], f_bold, fill_total, b_total, h_align="right"),
         "total_percent": add_xf(fmt_ids["percent"], f_bold, fill_total, b_total, h_align="right"),
+        "total_date": add_xf(fmt_ids["date"], f_bold, fill_total, b_total, h_align="left"),
     }
     for code, fid in custom_fmt_ids.items():
         key = f"custom:{code}"
@@ -758,15 +764,24 @@ def _build_styled_worksheet_xml(
     for r_idx, row_cls in enumerate(classified_rows):
         is_alt = (r_idx % 2) == 1
         cells_xml: dict[int, str] = {}
+        max_lines = 1
         for c, (kind, wire, fmt_key) in enumerate(row_cls):
             base_fmt = col_fmts.get(c) or fmt_key
             alt_key = f"{base_fmt}_alt"
             s_idx = style_map.get(alt_key if is_alt else base_fmt, style_map["text_alt" if is_alt else "text"])
             cells_xml[c] = _cell_xml(f"{_col_letter(c)}{cur_row}", kind, wire, s_idx)
-            disp_len = 12 if kind == "formula" else (len(wire) + (4 if base_fmt == "currency" else 2))
+            if kind == "formula":
+                disp_len = 12
+            elif base_fmt == "date" or kind == "date":
+                disp_len = 12
+            else:
+                lines_in_cell = wire.splitlines() or [""]
+                max_lines = max(max_lines, len(lines_in_cell))
+                longest = max(len(part) for part in lines_in_cell)
+                disp_len = longest + (4 if base_fmt == "currency" else 2)
             widths[c] = max(widths.get(c, 8), disp_len)
         row_entries[cur_row] = cells_xml
-        row_heights[cur_row] = 19.5
+        row_heights[cur_row] = min(120.0, 19.5 + max(0, max_lines - 1) * 14.5)
         cur_row += 1
     data_end = cur_row - 1
 
@@ -1167,7 +1182,18 @@ def append_rows_to_sheet(
                     col_styles[c_idx] = info["style"]
 
         col_fmts, custom_codes = _resolve_col_formats(active_headers, number_formats)
-        needs_studio_styles = bool(col_fmts or custom_codes)
+        classified_new = [
+            [_classify_value(val, col_fmts.get(c_idx)) for c_idx, val in enumerate(
+                _normalize_row_values(raw_row, active_headers, match_headers=match_headers)
+            )]
+            for raw_row in rows
+        ]
+        needs_inferred_style = any(
+            c_idx not in col_styles and col_fmts.get(c_idx) is None and fmt_key in ("currency", "percent", "date")
+            for row_cls in classified_new
+            for c_idx, (_kind, _wire, fmt_key) in enumerate(row_cls)
+        )
+        needs_studio_styles = bool(col_fmts or custom_codes or needs_inferred_style)
         updates: dict[str, bytes] = {}
         style_map: dict[str, int] = {}
         if needs_studio_styles:
@@ -1189,19 +1215,19 @@ def append_rows_to_sheet(
         max_col_idx = max((len(active_headers) - 1), 0)
         has_new_formula = False
 
-        for raw_row in rows:
-            vals = _normalize_row_values(raw_row, active_headers, match_headers=match_headers)
+        for row_cls in classified_new:
             cells: list[str] = []
-            for c_idx, val in enumerate(vals):
+            for c_idx, (kind, wire, fmt_key) in enumerate(row_cls):
                 max_col_idx = max(max_col_idx, c_idx)
                 explicit_fmt = col_fmts.get(c_idx)
-                kind, wire, fmt_key = _classify_value(val, explicit_fmt)
                 if kind == "formula":
                     has_new_formula = True
                 if explicit_fmt and explicit_fmt in style_map:
                     s_idx: Optional[int] = style_map[explicit_fmt]
                 elif c_idx in col_styles:
                     s_idx = col_styles[c_idx]
+                elif fmt_key in ("currency", "percent", "date") and fmt_key in style_map:
+                    s_idx = style_map[fmt_key]
                 else:
                     s_idx = None
                 cells.append(_cell_xml(f"{_col_letter(c_idx)}{cur_row}", kind, wire, s_idx))

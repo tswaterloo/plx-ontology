@@ -24,19 +24,23 @@ import csv
 from dataclasses import dataclass, field
 import datetime as dt
 import io
+import os
 import re
 import sys
 from typing import Any, Iterator, Mapping, Optional
 import zipfile
 from xml.etree import ElementTree
 
+from operating.limits import cut, cut_list
+
 # A document is read whole (owner 11-23: no cap on characters, rows, sheets, pages or OCR
 # pages); what a call shows is a window of it, and ``offset`` pages on to the end.
-REQUEST_OCR_PAGES = 10        # scanned pages OCRed inside one Ask request (the rest: background, said)
+REQUEST_OCR_PAGES = max(1, int(os.environ.get("PLX_DOC_OCR_PAGES") or 10))  # scanned pages OCRed inside one Ask request (the rest: background, said)
 MAX_UNZIPPED = 400 * 1024 * 1024
-MAX_FIND = 60                 # lines a find answers
-WINDOW = 30_000               # characters a window holds unless asked for fewer
-MAX_WINDOW = 40_000
+MAX_FIND = max(1, int(os.environ.get("PLX_DOC_MAX_FIND") or 250))  # lines a find answers
+FIND_LINE_CHARS = max(600, int(os.environ.get("PLX_DOC_FIND_LINE_CHARS") or 2400))
+WINDOW = max(1000, int(os.environ.get("PLX_DOC_WINDOW_CHARS") or 120_000))  # characters a window holds unless asked for fewer
+MAX_WINDOW = max(WINDOW, int(os.environ.get("PLX_DOC_MAX_WINDOW_CHARS") or 250_000))
 
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -308,6 +312,9 @@ def _cell(c: ElementTree.Element, shared: list[str], styles: list[Optional[str]]
     if kind == "d":
         return text
     if text == "":
+        f_el = c.find(f"{_S}f")
+        if f_el is not None and f_el.text and f_el.text.strip():
+            return f"={f_el.text.strip()}"
         return ""
     try:
         style = styles[int(c.get("s") or 0)]
@@ -448,8 +455,14 @@ def _pdf(data: bytes, ocr: bool, cap: Optional[int] = None,
         if known is not None:
             # the background reading of this file is done: its pages, nothing read again
             got = {n: known[n] for n in (blank or known) if known.get(n)}
-            failed = [f"pages {', '.join(map(str, [n for n in blank if n not in got][:20]))} "
-                      "(OCR found no text)"] if any(n not in got for n in blank) else []
+            missed_pages = [n for n in blank if n not in got]
+            if missed_pages:
+                shown = cut_list(missed_pages, 60)
+                prefix = f"{len(missed_pages)} pages (first {len(shown.items)}: " if shown.cut else "pages "
+                suffix = ")" if shown.cut else ""
+                failed = [f"{prefix}{', '.join(map(str, shown.items))}{suffix} (OCR found no text)"]
+            else:
+                failed = []
             ocr_done = len(got)
         else:
             got, ocr_done, failed, pending = _ocr_pdf(data, blank, cap)
@@ -491,7 +504,10 @@ def _span(pages: list[int]) -> str:
         if i + 1 == len(pages) or pages[i + 1] != n + 1:
             out.append(str(pages[start]) if start == i else f"{pages[start]}-{n}")
             start = i + 1
-    return ", ".join(out[:12]) + (" ..." if len(out) > 12 else "")
+    kept = cut_list(out, 60)
+    if kept.cut:
+        return f"{len(out)} ranges (first {len(kept.items)}: {', '.join(kept.items)})"
+    return ", ".join(kept.items)
 
 
 def _ocr_pdf(data: bytes, blank: list[int], cap: Optional[int] = None
@@ -524,7 +540,10 @@ def _ocr_pdf(data: bytes, blank: list[int], cap: Optional[int] = None
         failed.append(f"scanned pages from {skipped[0]} on were not OCRed (the OCR reader stopped)")
     missing = [n for n in (blank or ()) if n not in got and n not in pending]
     if missing:
-        failed.append(f"pages {', '.join(map(str, missing[:20]))} (OCR found no text)")
+        shown = cut_list(missing, 60)
+        prefix = f"{len(missing)} pages (first {len(shown.items)}: " if shown.cut else "pages "
+        suffix = ")" if shown.cut else ""
+        failed.append(f"{prefix}{', '.join(map(str, shown.items))}{suffix} (OCR found no text)")
     return got, len(got), failed, pending
 
 
@@ -667,18 +686,23 @@ def window(text: str, offset: int = 0, chars: int = WINDOW) -> dict:
     if end < len(text):
         cut = text.rfind("\n", offset + chars // 2, end)
         end = cut + 1 if cut > 0 else end
-    return {"offset": offset, "text": text[offset:end], "total_chars": len(text),
+    chunk = text[offset:end]
+    return {"offset": offset, "text": chunk, "total_chars": len(text),
+            "total_available": len(text), "returned": len(chunk),
+            "truncated": end < len(text) or offset > 0,
             "next_offset": end if end < len(text) else None}
 
 
-def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0) -> dict:
+def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0,
+         max_line_chars: int = 600) -> dict:
     """The lines of ``text`` holding every one of ``words`` (case and accents as written,
     case-insensitive), each with its offset and the part (sheet, page or slide) it is in:
     ``limit`` of them from the ``skip``-th match on; ``more``: how many further lines
     matched past those, and ``next_skip`` (the ``skip`` that reads on from there)."""
     terms = [w for w in re.split(r"\s+", str(words or "").strip().lower()) if w]
     if not terms:
-        return {"matches": [], "more": 0}
+        return {"matches": [], "more": 0, "matched_total": 0, "returned": 0,
+                "total_available": 0, "truncated": False}
     out, more, part, at, seen = [], 0, None, 0, 0
     for line in text.split("\n"):
         start = at
@@ -692,13 +716,17 @@ def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0) -> dict:
             if seen <= skip:
                 continue
             if len(out) < limit:
-                entry: dict[str, Any] = {"offset": start, "in": part, "line": line[:600]}
-                if len(line) > 600:
+                shown_line = cut(line, max_line_chars)
+                entry: dict[str, Any] = {"offset": start, "in": part, "line": shown_line.text}
+                if shown_line.cut:
                     entry["truncated"] = True
+                    entry["line_chars"] = len(line)
                 out.append(entry)
             else:
                 more += 1
-    got = {"matches": out, "more": more, "matched_total": seen}
+    got = {"matches": out, "more": more, "matched_total": seen,
+           "returned": len(out), "total_available": seen,
+           "truncated": bool(more) or skip > 0}
     if more:
         got["next_skip"] = skip + len(out)
     return got
@@ -707,7 +735,7 @@ def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0) -> dict:
 # ------------------------------------------------------------------ rows of a sheet
 
 OPS = ("=", "!=", ">", ">=", "<", "<=", "contains", "not contains", "empty", "not empty")
-MAX_QUERY_ROWS = 100
+MAX_QUERY_ROWS = max(1, int(os.environ.get("PLX_DOC_MAX_QUERY_ROWS") or 500))
 
 
 # a plain amount: optional sign or parentheses, a currency symbol or code, digits with
@@ -833,15 +861,18 @@ def query(text: str, sheet: Optional[str] = None, where: Any = (), sums: Any = (
         raise ValueError("it has no sheet of rows")
     if sheet is None:
         if len(sheets) > 1:
-            raise ValueError("name the sheet: " + ", ".join(n for n, _ in sheets)[:400])
+            names_text = cut(", ".join(n for n, _ in sheets), 2000).text
+            raise ValueError("name the sheet: " + names_text)
         name, rows = sheets[0]
     else:
         found = [s for s in sheets if s[0].strip().lower() == str(sheet).strip().lower()]
         if not found:
-            raise ValueError("no such sheet; there are: " + ", ".join(n for n, _ in sheets)[:400])
+            names_text = cut(", ".join(n for n, _ in sheets), 2000).text
+            raise ValueError("no such sheet; there are: " + names_text)
         name, rows = found[0]
     if not rows:
-        return {"sheet": name, "header": [], "rows_scanned": 0, "matched": 0, "rows": []}
+        return {"sheet": name, "header": [], "rows_scanned": 0, "matched": 0, "rows": [],
+                "more": 0, "returned": 0, "total_available": 0, "truncated": False}
     at = next((k for k, (n, _) in enumerate(rows) if n == header_row), None) \
         if header_row is not None else 0
     if at is None:
@@ -856,7 +887,8 @@ def query(text: str, sheet: Optional[str] = None, where: Any = (), sums: Any = (
             return names.index(ref.lower())
         if re.fullmatch(r"[A-Za-z]{1,3}", ref):
             return _col(ref.upper())
-        raise ValueError(f"no column {ref!r}; the header is: " + " | ".join(header)[:600])
+        head_text = cut(" | ".join(header), 2000).text
+        raise ValueError(f"no column {ref!r}; the header is: " + head_text)
 
     conds = []
     for c in where or ():
@@ -909,8 +941,10 @@ def query(text: str, sheet: Optional[str] = None, where: Any = (), sums: Any = (
                     sums_out[n] += got
             if len(shown) < MAX_QUERY_ROWS:
                 shown.append(f"r{number} | " + " | ".join(cells))
+    more = max(0, matched - len(shown))
     out = {"sheet": name, "header": header, "rows_scanned": len(body), "matched": matched,
-           "rows": shown, "more": max(0, matched - len(shown))}
+           "rows": shown, "more": more, "returned": len(shown), "total_available": matched,
+           "truncated": bool(more)}
     if keep:
         out["table"] = table
     if totals:

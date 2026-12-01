@@ -1,6 +1,6 @@
 "use client";
 
-import { Copy, Mail, MessageSquare, Pencil } from "lucide-react";
+import { Copy, Mail, MessageSquare, Pencil } from "@/lib/icons";
 import { Fragment, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useProblemSlot } from "@/components/ui/notice";
@@ -13,7 +13,7 @@ import { cleanHeadline, formatSender, noteParts, saidOnce } from "@/components/a
 import { ItemActions, type MenuEntry, type OptimisticCallbacks } from "@/components/autopilot/item-actions";
 
 export { tomorrowMorning } from "@/components/autopilot/item-actions";
-import { TodoCard, TodoSteps } from "@/components/autopilot/todo";
+import { PreparedOutputs, TodoCard, TodoSteps } from "@/components/autopilot/todo";
 import { AlertCard } from "@/components/autopilot/alert";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
@@ -479,6 +479,7 @@ export function PreparedCard({
               </div>
             )}
 
+            <PreparedOutputs item={item} />
             <TodoSteps todos={item.todos ?? []} />
             <DraftUse use={draftUseOf(item)} />
 
@@ -735,9 +736,9 @@ export function EveryoneView({ area }: { area: Area }) {
         ) : (
           <ul className="divide-y divide-border" data-testid="ap-waiting">
             {queue.map(([p, n]) => (
-              <li key={p} className="flex gap-3 py-2 text-[13.5px]">
-                <span className="text-fg">{personName(area, p)}</span>
-                <span className="text-muted">{n} waiting</span>
+              <li key={p} className="grid grid-cols-[minmax(8rem,10rem)_minmax(0,1fr)] items-baseline gap-x-4 py-2 text-[13.5px]">
+                <span className="truncate font-medium text-fg">{personName(area, p)}</span>
+                <span className="num text-muted">{n} waiting</span>
               </li>
             ))}
           </ul>
@@ -757,9 +758,9 @@ export function EveryoneView({ area }: { area: Area }) {
               // "set by the owner" once when it holds for every one of them
               const allOwner = theirs.every((w) => w.by_owner);
               return (
-                <li key={person} className="flex gap-3 py-2 text-[13.5px]">
-                  <span className="shrink-0 text-fg">{personName(area, person)}</span>
-                  <span className="text-muted">
+                <li key={person} className="grid grid-cols-[minmax(8rem,10rem)_minmax(0,1fr)] items-baseline gap-x-4 py-2 text-[13.5px]">
+                  <span className="truncate font-medium text-fg">{personName(area, person)}</span>
+                  <span className="min-w-0 text-muted">
                     {theirs.map((w) => `${w.label}${w.partly ? " (partly)" : ""}${w.by_owner && !allOwner ? " (set by the owner)" : ""}`).join(", ")}
                     {allOwner ? "; all set by the owner" : ""}
                   </span>

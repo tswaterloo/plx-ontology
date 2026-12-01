@@ -263,6 +263,60 @@ class Form(unittest.TestCase):
             {"column": "x", "nulls": 0, "distinct": 1, "sum": "1.23456"}]})
         self.assertEqual(render(f"{{{{{B}#row=0.x}}}}", events=[ev]).text, "1.2346")
 
+    def test_computed_currency_paired_money_keeps_two_decimals(self):
+        ev = sql(B, ["customer", "currency", "rev", "docs"],
+                 [["Acme", "CAD", "1160132.10", "7"],
+                  ["Beta", "CAD", "15763.500", "2"]],
+                 {"rows": 2, "exact": True, "columns": [
+                     {"column": "rev", "nulls": 0, "distinct": 2,
+                      "sum": [{"currency": "CAD", "sum": "1175895.60"}]},
+                     {"column": "docs", "nulls": 0, "distinct": 2,
+                      "sum": [{"currency": "CAD", "sum": "9"}]}]})
+        got = render(
+            f"{{{{{B}#row=0.rev}}}} CAD | {{{{{B}#row=1.rev}}}} CAD | "
+            f"{{{{sum({B}.rev, CAD)}}}} CAD | {{{{{B}#row=0.docs}}}} docs",
+            events=[ev])
+        self.assertEqual(got.text, "1,160,132.10 CAD | 15,763.50 CAD | 1,175,895.60 CAD | 7 docs")
+        self.assertEqual(got.bad, [])
+
+    def test_currency_adjacent_single_decimal_pads_cents_unless_explicit_precision(self):
+        ev = sql(B, ["rev"], [["1160132.10"]],
+                 {"rows": 1, "exact": True, "columns": [
+                     {"column": "rev", "nulls": 0, "distinct": 1, "sum": "1160132.10"}]})
+        self.assertEqual(render(f"{{{{{B}#row=0.rev}}}} CAD", events=[ev]).text, "1,160,132.10 CAD")
+        self.assertEqual(render(f"${{{{{B}#row=0.rev}}}}", events=[ev]).text, "$1,160,132.10")
+        self.assertEqual(render(f"{{{{{B}#row=0.rev | 1}}}} CAD", events=[ev]).text, "1,160,132.1 CAD")
+
+    def test_unquoted_spaced_or_parenthesized_column_aliases_resolve_cleanly(self):
+        ev = sql(
+            B,
+            ["Customer", "Total revenue", "Months with invoices (Sep 2025–Aug 2026)"],
+            [["Acme", "42500.50", "8"]],
+            {"rows": 1, "exact": True, "columns": [
+                {"column": "Total revenue", "kind": "money", "nulls": 0, "distinct": 1,
+                 "sum": [{"currency": "CAD", "sum": "42500.50"}]},
+                {"column": "Months with invoices (Sep 2025–Aug 2026)", "nulls": 0, "distinct": 1,
+                 "sum": "8"},
+            ]},
+        )
+        got = render(
+            f"Rev {{{{{B}#row=0.Total revenue}}}} CAD across "
+            f"{{{{{B}#row=0.Months with invoices (Sep 2025–Aug 2026)}}}} months "
+            f"(sum {{{{sum({B}.Total revenue, CAD)}}}}).",
+            events=[ev],
+        )
+        self.assertEqual(got.bad, [])
+        self.assertEqual(got.untraced, [])
+        self.assertEqual(got.text, "Rev 42,500.50 CAD across 8 months (sum 42,500.50).")
+
+    def test_compact_day_ranges_backed_by_dates_do_not_false_flag_start_day(self):
+        ev = sql(B, ["d"], [["2026-11-27"], ["2026-11-28"]],
+                 {"rows": 2, "exact": True, "columns": []})
+        got_ok = render("Updated on 27–28 Nov 2026 (Nov 27–28, 2026).", events=[ev])
+        self.assertEqual(got_ok.untraced, [])
+        got_bad = render("Updated on 15–28 Nov 2026.", events=[ev])
+        self.assertEqual(got_bad.untraced, ["15–28 Nov 2026"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,7 +397,7 @@ def recompute(dsn: str, *, full: bool | None = None, work: str | Path | None = N
         except BaseException:
             try:
                 cur.execute("ROLLBACK")
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort rollback before re-raising original error
                 pass
             raise
         finally:

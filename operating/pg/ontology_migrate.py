@@ -291,7 +291,8 @@ def apply_migration(layer: str | Path | None, dsn: str, *,
                     return {**report, "applied": False, "reason": "other_steps",
                             "served": held}
                 from ontology.step_migrate import collapse_refusal
-                why = collapse_refusal(cur, step_record["steps"])
+                why = collapse_refusal(cur, step_record["steps"],
+                                       owned=step_record.get("owned"))
                 if why:   # a step not occurrence-safe on a store the collapse folded
                     return {**report, "applied": False, "reason": why}
             cur.execute("SET LOCAL jit = off")
@@ -420,6 +421,19 @@ def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
     finally:
         conn.close()
     out["copied.link_rows"] = copied["copied.link_rows"]
+    from ontology.step_migrate import (COLLAPSE_MARK, COLLAPSE_RETIRED, COLLAPSE_UNDO,
+                                       replaces_all_folded)
+    if replaces_all_folded(record.get("owned")):
+        # Every prefix mention_collapse ever modified was replaced whole with fresh
+        # uncollapsed rows: clear the stale c04 marks so store_collapsed() is truthful.
+        cur.execute("DELETE FROM ontology.load_state WHERE starts_with(name, %s) OR name = %s",
+                    (COLLAPSE_MARK, COLLAPSE_RETIRED))
+        cleared = cur.rowcount
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (COLLAPSE_UNDO,))
+        if cur.fetchone()[0]:
+            cur.execute(f"DELETE FROM {COLLAPSE_UNDO}")
+        if cleared:
+            out["collapse_cleared"] = cleared
     if record.get("values"):
         _apply_step_values(cur, layer, record["values"], out)
     if record.get("text_marks"):

@@ -97,3 +97,70 @@ describe("sign-out that the server did not complete (WEB-014)", () => {
     expect(screen.getByTestId("err").textContent).toBe("");
   });
 });
+
+describe("Entra silent token failure never hangs signed-in loading", () => {
+  it("transitions cleanly to signed-out and clears active account when entraToken returns null", async () => {
+    const clearEntraActiveAccount = vi.fn();
+    vi.doMock("@/lib/msal", () => ({
+      startEntra: vi.fn().mockResolvedValue({ account: { homeAccountId: "a" }, next: null }),
+      entraToken: vi.fn().mockResolvedValue(null),
+      isEntraRedirecting: vi.fn().mockReturnValue(false),
+      clearEntraActiveAccount,
+      entraSignIn: vi.fn(),
+      entraSignOut: vi.fn(),
+    }));
+    api.getAuthConfig.mockResolvedValue({
+      mode: "entra",
+      dev_login: false,
+      entra: {
+        tenant_id: "3f1c2b4a-1111-2222-3333-444455556666",
+        client_id: "00000000-aaaa-bbbb-cccc-000000000000",
+        authority: "https://login.microsoftonline.com/3f1c2b4a-1111-2222-3333-444455556666/v2.0",
+        scopes: ["api://plx-workbench/access"],
+        redirect_uri: null,
+      },
+    });
+    api.getMe.mockClear();
+    function StatusProbe() {
+      const { state } = useAuth();
+      return <span data-testid="entra-status">{state.status}</span>;
+    }
+    render(<AuthProvider><StatusProbe /></AuthProvider>);
+    await waitFor(() => expect(screen.getByTestId("entra-status").textContent).toBe("signed-out"));
+    expect(clearEntraActiveAccount).toHaveBeenCalledTimes(1);
+    expect(api.getMe).not.toHaveBeenCalled();
+    vi.doUnmock("@/lib/msal");
+  });
+
+  it("never deadlocks when entraToken returns null even if isEntraRedirecting reports true", async () => {
+    const clearEntraActiveAccount = vi.fn();
+    vi.doMock("@/lib/msal", () => ({
+      startEntra: vi.fn().mockResolvedValue({ account: { homeAccountId: "a" }, next: null }),
+      entraToken: vi.fn().mockResolvedValue(null),
+      isEntraRedirecting: vi.fn().mockReturnValue(true),
+      clearEntraActiveAccount,
+      entraSignIn: vi.fn(),
+      entraSignOut: vi.fn(),
+    }));
+    api.getAuthConfig.mockResolvedValue({
+      mode: "entra",
+      dev_login: false,
+      entra: {
+        tenant_id: "3f1c2b4a-1111-2222-3333-444455556666",
+        client_id: "00000000-aaaa-bbbb-cccc-000000000000",
+        authority: "https://login.microsoftonline.com/3f1c2b4a-1111-2222-3333-444455556666/v2.0",
+        scopes: ["api://plx-workbench/access"],
+        redirect_uri: null,
+      },
+    });
+    api.getMe.mockClear();
+    function StatusProbe() {
+      const { state } = useAuth();
+      return <span data-testid="entra-status-2">{state.status}</span>;
+    }
+    render(<AuthProvider><StatusProbe /></AuthProvider>);
+    await waitFor(() => expect(screen.getByTestId("entra-status-2").textContent).toBe("signed-out"));
+    expect(clearEntraActiveAccount).toHaveBeenCalledTimes(1);
+    vi.doUnmock("@/lib/msal");
+  });
+});

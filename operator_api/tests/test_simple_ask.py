@@ -399,7 +399,7 @@ class SessionTest(unittest.TestCase):
         with mock.patch.dict("os.environ", unset):
             agent = sa.agent_for(SimpleNamespace(claude_bin="claude"), lambda line: None)
         argv = agent.argv("task", "/x/mcp.json", ["plx.sql", "plx.search"])
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
         # its whole system prompt is the dictionary and method (not a coding agent's), the
         # same for every reader: nothing of the person's is in it
         self.assertNotIn("--append-system-prompt", argv)
@@ -413,8 +413,8 @@ class SessionTest(unittest.TestCase):
                      "Say what you could not read", "emails.received_at", "plx.legs"):
             self.assertIn(word, system)
         self.assertEqual(system, sa.system_prompt())
-        # no minutes of extended thinking by default: low effort (adaptive thinking stays)
-        self.assertEqual(argv[argv.index("--effort") + 1], "low")
+        # capable reasoning effort by default (never neutered down to low)
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
         self.assertFalse(agent.end_at_gate)
         # the person's memory goes in the first task, never in the shared system prompt
         told = sa.task("Invoices?", memory="Prefers CAD totals.")
@@ -428,11 +428,11 @@ class SessionTest(unittest.TestCase):
                          (None, None, None))
 
     def test_model_and_effort_are_one_setting_read_as_the_session_starts(self):
-        for env, want in (({}, ("claude-sonnet-5-5", "low")),
-                          ({sa.MODEL_ENV: "claude-opus-5-5", sa.EFFORT_ENV: "high"},
-                           ("claude-opus-5-5", "high")),
+        for env, want in (({}, ("claude-opus-5-5", "high")),
+                          ({sa.MODEL_ENV: "claude-sonnet-5-5", sa.EFFORT_ENV: "medium"},
+                           ("claude-sonnet-5-5", "medium")),
                           # an unreadable model name is the default, never passed on
-                          ({sa.MODEL_ENV: "opus; rm -rf /"}, ("claude-sonnet-5-5", "low"))):
+                          ({sa.MODEL_ENV: "opus; rm -rf /"}, ("claude-opus-5-5", "high"))):
             full = {name: "" for name in (sa.EFFORT_ENV, sa.MODEL_ENV)}
             full.update(env)
             with self.subTest(env=env), mock.patch.dict("os.environ", full):
@@ -478,9 +478,9 @@ class SessionTest(unittest.TestCase):
         from operator_api import models as m
         self.assertFalse(m.AskRequest(question="q").deep)
 
-    def test_effort_names_a_level_or_falls_back_to_low(self):
+    def test_effort_names_a_level_or_falls_back_to_default(self):
         for value, want in (("medium", "medium"), ("HIGH", "high"), ("default", None),
-                            ("", "low"), ("ultra", "low"), ("1; rm", "low")):
+                            ("", "high"), ("ultra", "high"), ("1; rm", "high")):
             with self.subTest(value=value), mock.patch.dict("os.environ",
                                                             {sa.EFFORT_ENV: value}):
                 self.assertEqual(sa.effort(), want)

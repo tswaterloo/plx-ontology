@@ -38,15 +38,18 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import json
+import os
 import re
 import sqlite3
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+from operating.limits import cut_list
+
 DOC_TYPES = ("Attachment", "ContainerMember", "SharePointFile")
 NAME_PROPS = ("name", "path")
-MAX_DOCS = 4000
+MAX_DOCS = max(1, int(os.environ.get("PLX_TABLE_MAX_DOCS") or 4000))
 HEADER_ROWS = 15
-MAX_ROWS = 2000
+MAX_ROWS = max(1, int(os.environ.get("PLX_TABLE_MAX_ROWS") or 10_000))
 TEXT_PATH = "row.content_text"
 ATTACHED_TO = "Attachment.attached_to"
 IN_ATTACHMENT = "ContainerMember.in_attachment"
@@ -544,6 +547,7 @@ def texts(conn: sqlite3.Connection, docs: Sequence[Doc], *, path: str | None = T
     """Each document's captured text (module doc), set on ``Doc.text`` (None: none);
     ``path`` None: every text field of the version, one after another."""
     from ontology.text_index import chunk_text
+    from operating.crypto.comms import body_col as _body
 
     for d in docs:
         # a version's text is cited to the version (its handle) or, read by OCR page by
@@ -552,7 +556,8 @@ def texts(conn: sqlite3.Connection, docs: Sequence[Doc], *, path: str | None = T
         found: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
         # two reads, each on the citation index: the version's own citation first, its
         # page citations only when it has none (an OR would lose the index)
-        sql = ("SELECT f.field_path, f.citation, k.start, k.body FROM text_fields f "
+        sql = (f"SELECT f.field_path, f.citation, k.start, {_body('k.body', 'k.chunk_id')} "
+               "FROM text_fields f "
                "JOIN text_chunks k ON k.field_id = f.field_id WHERE {cite} "
                "AND f.object_id = ? AND (? IS NULL OR f.field_path = ?) "
                "ORDER BY f.field_path, k.start")
@@ -615,6 +620,8 @@ class Table:
     headers: dict[int, str]
     rows: list[dict[int, Cell]]
     year_inferred: bool = False
+    truncated: bool = False
+    total_rows: int = 0
 
     def cell(self, row: Mapping[int, Cell], role: str) -> Cell | None:
         col = self.roles.get(role)
@@ -756,13 +763,21 @@ def tables(text: str, *, year_hint: int | None = None) -> list[Table]:
             if role and role not in roles:
                 roles[role] = col
         rows = []
+        total_rows = 0
+        truncated = False
         for n in sorted(grid):
-            if n <= number or len(rows) >= MAX_ROWS:
+            if n <= number:
                 continue
-            rows.append({c: Cell(v, sheet, f"{_letters(c)}{n}") for c, v in grid[n].items()
-                         if v != ""})
+            row = {c: Cell(v, sheet, f"{_letters(c)}{n}") for c, v in grid[n].items() if v != ""}
+            if not row:
+                continue
+            total_rows += 1
+            if len(rows) >= MAX_ROWS:
+                truncated = True
+                continue
+            rows.append(row)
         out.append(Table(sheet, number, roles, periods, {c: v for c, v in header.items()},
-                         [r for r in rows if r], inferred))
+                         rows, inferred, truncated=truncated, total_rows=total_rows))
     return out
 
 
@@ -887,7 +902,7 @@ class Parties:
         if not dom or self._skip(dom):
             return None
         if dom not in self._memo:
-            ids = sorted(self.by_domain.get(dom) or set())[:20]
+            ids = cut_list(sorted(self.by_domain.get(dom) or set()), 500).items
             roots = sorted({root(self.conn, i, self.twins) for i in ids})
             if len(roots) > 1:
                 # accounts of one party in several companies or ship-tos: the same name

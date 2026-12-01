@@ -23,6 +23,101 @@ SRC: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("plx_served_
                                                                    default=None)
 
 
+_CARD_FALLBACK_TYPE = {
+    "sales_order": "SalesOrder",
+    "purchase_order": "PurchaseOrder",
+}
+
+
+def _biz_page_from_card(backend: Any, reader: Any, kind: str, record: str) -> Optional[m.BizPage]:
+    """Synthesize a clean read-only ``BizPage`` from a visible ontology card when a newly
+    captured Portal/Sage order exists in the ontology store for this reader but has not yet
+    materialized in ``biz.sales_orders`` / ``biz.purchase_orders`` / ``biz.lineage``.
+    Strictly fails closed (returns ``None`` -> 404) if the record does not match ``kind``,
+    does not exist, or is not visible to ``reader``."""
+    expected_type = _CARD_FALLBACK_TYPE.get(kind)
+    if not expected_type or not record.startswith(f"{expected_type}:"):
+        return None
+    reads = getattr(backend, "reads", None)
+    if reads is None or not callable(getattr(reads, "run", None)):
+        return None
+    import time as _time
+    from . import presentation
+    from .page_core import CORE_PRIORITY, clean_enum, clean_text
+    from .serving import plain, system_of
+    started = _time.perf_counter()
+    try:
+        card_page = reads.run(reader, lambda view: view.card(record),
+                              timeout=5.0, priority=CORE_PRIORITY)
+    except Exception:  # noqa: BLE001 - not found, unauthorized, or unavailable -> 404
+        return None
+    if not isinstance(card_page, dict) or card_page.get("status") != "card":
+        return None
+    card = card_page.get("card") or {}
+    obj = card.get("object") or {}
+    if str(obj.get("object_type") or "") != expected_type:
+        return None
+    values = [v for v in (card.get("values") or ()) if isinstance(v, dict)]
+    by_prop: dict[str, str] = {}
+    currency = presentation.record_currency(values)
+    systems: set[str] = set()
+    for v in values:
+        prop = str(v.get("property") or "").strip()
+        val = plain(v.get("value"))
+        if prop and val not in (None, "") and prop not in by_prop:
+            by_prop[prop] = str(val).strip()
+        cite = v.get("citation")
+        handle = cite.get("l1_handle") if isinstance(cite, dict) else None
+        if isinstance(handle, str) and handle:
+            systems.add(system_of(handle))
+    raw_title = (
+        by_prop.get("order_number")
+        or by_prop.get("po_number")
+        or by_prop.get("number")
+        or plain(obj.get("display"))
+        or expected_type
+    )
+    title = clean_text(str(raw_title)) or str(raw_title)
+    facts: list[m.BizFact] = []
+    if by_prop.get("status"):
+        st = clean_enum(by_prop["status"], "status") or by_prop["status"]
+        facts.append(m.BizFact(label="Status", value=m.BizCell(text=st)))
+    for label, keys in (
+        ("Customer" if kind == "sales_order" else "Supplier", ("customer_name", "customer", "vendor_name", "supplier_name", "supplier")),
+        ("Ordered", ("order_date", "document_date")),
+        ("Required by" if kind == "sales_order" else "Needed by", ("requested_delivery_date", "required_date", "requested_receipt_date", "promised_delivery_date")),
+    ):
+        val = next((by_prop[k] for k in keys if by_prop.get(k)), None)
+        if not val:
+            continue
+        if label in ("Ordered", "Required by", "Needed by") and len(val) >= 10 and val[4:5] == "-" and val[7:8] == "-":
+            facts.append(m.BizFact(label=label, value=m.BizCell(day=val[:10])))
+        else:
+            facts.append(m.BizFact(label=label, value=m.BizCell(text=clean_text(val) or val)))
+    total_raw = next((by_prop[k] for k in ("total_amount_including_tax", "total_amount", "total_cost", "subtotal", "amount") if by_prop.get(k)), None)
+    if total_raw and currency:
+        cleaned_amt = total_raw.replace(",", "").lstrip("$").strip()
+        facts.append(m.BizFact(label="Total", value=m.BizCell(money=m.Money(amount=cleaned_amt, currency=currency))))
+    if not systems:
+        binding = record.split(":", 2)[1] if record.count(":") >= 2 else ""
+        if binding.startswith("portal."):
+            systems.add("Portal")
+        elif binding.startswith("bc."):
+            systems.add("BC")
+    src_text = f"Read from {', '.join(sorted(systems))}." if systems else "Read from your records."
+    subtitle = "Sales order" if kind == "sales_order" else "Purchase order"
+    return m.BizPage(
+        kind=kind,
+        title=title,
+        subtitle=subtitle,
+        facts=facts,
+        sections=[],
+        sources=src_text,
+        as_of=None,
+        took_ms=int((_time.perf_counter() - started) * 1000),
+    )
+
+
 def biz_page(backend: Any, reader: Any, kind: str, handle: str = "", chain: str = "",
              record: str = "") -> m.BizPage:
     """An account page (customer, chain, supplier) or a record's page (purchase order, sales
@@ -52,6 +147,11 @@ def biz_page(backend: Any, reader: Any, kind: str, handle: str = "", chain: str 
             return page_sql.supplier_invoice(backend, reader, at)
         return page_sql.account(backend, reader, kind, handle=at, chain=chain)
     except page_sql.NotFound:
+        if record and not handle and kind in _CARD_FALLBACK_TYPE:
+            fallback = _biz_page_from_card(backend, reader, kind, record)
+            if fallback is not None:
+                SRC.set("card")
+                return fallback
         raise errors.UserFacing("not_found", "No such record that you can open.",
                                 404) from None
     except page_sql.PageDoorUnavailable as exc:
@@ -280,7 +380,12 @@ def comms_sql(person: str, built: Optional[Sequence[str]] = None, hidden: bool =
         parts.append(
             f"w_{view} AS MATERIALIZED (SELECT rc.at, c.handle, jsonb_build_object({payload}) AS p "
             f"FROM {person}.record_comms rc JOIN {person}.{view} c ON c.handle = rc.comm_handle "
-            f"WHERE rc.record_id = %(key)s AND rc.comm_view = '{view}'{gate}), "
+            f"WHERE rc.record_id = %(key)s AND rc.comm_view = '{view}'{gate} "
+            # the same rows, also said as a restriction with a parameter: it goes through the
+            # view's door (leakproof equality) to its handle index, so only the record's own
+            # messages are read, opened and joined, never a scan of every message
+            f"AND c.handle = ANY(ARRAY(SELECT r2.comm_handle FROM {person}.record_comms r2 "
+            f"WHERE r2.record_id = %(key)s AND r2.comm_view = '{view}'))), "
             f"p_{view} AS MATERIALIZED (SELECT * FROM w_{view} WHERE (%(view)s::text IS DISTINCT FROM "
             f"'{view}' OR %(after_h)s::text IS NULL OR (at, handle) < (%(after_at)s::timestamptz, "
             f"%(after_h)s::text)) ORDER BY at DESC, handle DESC LIMIT {PAGE + 1})")

@@ -140,6 +140,76 @@ class BackupRestoreTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f"digest_mismatch:{dump.name}", out["problems"])
 
+    def test_sealed_set_holds_no_plaintext_and_restores_whole(self) -> None:
+        """PLX_BACKUP_ENCRYPT=on: dump, state and config archives are sealed for the backup
+        recipient (nothing of the rows, the state store or the config readable in the set's
+        bytes), the restore test opens them (dump into the throwaway database, every count
+        equal) and a sealed file that was cut, relabelled or opened without the recipient is
+        a failed restore, never a pass."""
+        from operating.crypto import filestream
+        with mock.patch.dict(os.environ, {"PLX_CRYPTO_LOCAL_DEV": "1"}):
+            recipient = filestream.dev_keygen(self.tmp / "keys")
+        sealed_env = {"PLX_BACKUP_ENCRYPT": "on", "PLX_BACKUP_RECIPIENT": str(recipient),
+                      "PLX_CRYPTO_LOCAL_DEV": "1", "PLX_BACKUP_PLAIN_STAGE": str(self.tmp)}
+        code, out = self.run_script("backup.sh", **sealed_env)
+        self.assertEqual(code, 0, out)
+        daily = self.tmp / "backups" / "daily"
+        manifest_path = next(daily.glob("manifest-*.json"))
+        manifest = json.loads(manifest_path.read_text())
+        stamp = manifest["stamp"]
+        parts = [f"plx-{stamp}.dump", f"state-{stamp}.tar.gz", f"config-{stamp}.tar.gz"]
+        self.assertEqual(sorted(manifest["sealed"]), sorted(parts))
+        self.assertEqual(sorted(out["sealed"]), sorted(parts))
+        for name in parts:
+            data = (daily / name).read_bytes()
+            self.assertTrue(data.startswith(b"PLXF"), name)
+            for needle in (b"mail:a@x.com", b"original://x", b'"tenant": "plx"', b"plx-demo"):
+                self.assertNotIn(needle, data, name)
+        self.assertEqual(list(daily.glob("*.sealing")) + list(self.tmp.glob("plx-state-*")), [])
+        code, back = self.run_script("restore_test.sh", **sealed_env)
+        self.assertEqual(code, 0, back)
+        self.assertEqual((back["problems"], back["rows"], back["state_files"], back["sealed"]),
+                         ([], sum(manifest["table_counts"].values()), 2, sorted(parts)))
+        self.assertGreater(back["config_files"], 0)
+        # a sealed set without its recipient is a failed restore test, not a skipped check
+        no_key = {k: v for k, v in sealed_env.items() if k != "PLX_BACKUP_RECIPIENT"}
+        code, back = self.run_script("restore_test.sh", **no_key)
+        self.assertEqual((code, back["problems"]), (1, ["sealed_no_recipient"]))
+        # the dump cut at a chunk edge, its manifest digest made to agree: the sealed file
+        # does not open whole, so the restore fails
+        dump = daily / parts[0]
+        blob = dump.read_bytes()
+        dump.write_bytes(blob[:len(blob) - 17])
+        files = manifest["files"]
+        files[parts[0]]["sha256"] = plx_backup._sha256(dump)
+        manifest_path.write_text(json.dumps(manifest))
+        code, back = self.run_script("restore_test.sh", **sealed_env)
+        self.assertEqual(code, 1, back)
+        self.assertTrue(any(p.startswith(f"sealed_open_failed:{parts[0]}")
+                            for p in back["problems"]), back)
+        # the state archive swapped for the config archive (both sealed, digests made to
+        # agree): the label check refuses the stranger
+        dump.write_bytes(blob)
+        files[parts[0]]["sha256"] = plx_backup._sha256(dump)
+        state, config = daily / parts[1], daily / parts[2]
+        state.write_bytes(config.read_bytes())
+        files[parts[1]]["sha256"] = plx_backup._sha256(state)
+        manifest_path.write_text(json.dumps(manifest))
+        code, back = self.run_script("restore_test.sh", **sealed_env)
+        self.assertEqual(code, 1, back)
+        self.assertTrue(any(p.startswith(f"sealed_open_failed:{parts[1]}")
+                            for p in back["problems"]), back)
+
+    def test_the_seal_switch_fails_closed(self) -> None:
+        """An unknown switch value, or on without a usable recipient: the run fails before
+        writing anything (never a plain set while sealing was asked)."""
+        for env in ({"PLX_BACKUP_ENCRYPT": "yes"}, {"PLX_BACKUP_ENCRYPT": "on"},
+                    {"PLX_BACKUP_ENCRYPT": "on", "PLX_BACKUP_RECIPIENT": str(self.tmp / "none")}):
+            target = tempfile.mkdtemp(dir=self.tmp)
+            code, out = self.run_script("backup.sh", PLX_BACKUP_DIR=target, **env)
+            self.assertEqual(code, 1, (env, out))
+            self.assertEqual(list(Path(target).rglob("*-*.*")), [], env)
+
     def test_missing_or_large_store_and_failing_hook_are_reported(self) -> None:
         code, out = self.run_script(
             "backup.sh", PLX_BACKUP_STATE_FILES="case-runtime/cases.sqlite,gone.sqlite,../x")

@@ -20,13 +20,16 @@ other item id (a queue item, ``ap_...``) falls through to the queue's routes unc
 Nothing here sends or writes anywhere but ``assist.matter_log`` (append only: the API's role
 may do nothing else to the Assist tables)."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import Any, Callable, Mapping, Optional, Sequence
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from fastapi import Depends
 from starlette.convertors import Convertor, register_url_convertor
@@ -108,6 +111,13 @@ def _door(backend: Any, reader: Reader) -> Callable[[Sequence[Mapping[str, Any]]
             with view._request():
                 may_read, held = access.grant()
                 return decide_all(may_read, held, access.decide, items)
+        worker = getattr(backend, "access_worker", None)
+        if worker is not None and hasattr(worker, "stopped") and not worker.stopped.is_set():
+            try:
+                return worker.run(reader, job, timeout=15.0, priority=-1)
+            except Exception:  # noqa: BLE001 - fall back to reads pool if worker unavailable
+                if not worker.stopped.is_set():
+                    raise
         return backend.reads.run(reader, job, timeout=60)
     return door
 
@@ -134,11 +144,104 @@ _MC_APPROVAL_SPAM_RE = re.compile(
 )
 _TASK_ID_RE = re.compile(r"\b(TASK-\d+)\b", re.IGNORECASE)
 _SUBJECT_PREFIX_RE = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+_WORKFLOWS_BOT_SENDER_RE = re.compile(
+    r"^(?:workflows(?:\s*\(power\s+automate\))?|power\s+automate|microsoft\s+power\s+automate|"
+    r"microsoft\s+flow|teams\s+workflows?)$",
+    re.IGNORECASE,
+)
+_WORKFLOWS_BOT_TEXT_RE = re.compile(
+    r"(?:\bworkflows\s+bot\b|\bpower\s+automate\s+(?:escalation|alert|notification|flow)\b|"
+    r"\bcard\s+sent\s+by\s+workflows\b|\bautomated\s+escalation\s+from\s+workflows\b)",
+    re.IGNORECASE,
+)
+_NOOP_MATTER_RE = re.compile(
+    r"(?:\bno\s+reply\s+(?:is\s+)?(?:needed|required|necessary|wanted)\b"
+    r"|\bno\s+(?:action|response)\s+(?:is\s+)?(?:needed|required|necessary)\b"
+    r"|\bnothing\s+to\s+do\b|\bfyi\s+only\b)",
+    re.IGNORECASE,
+)
+_WITHHELD_PRIVATE_RE = re.compile(
+    r"(?:\bdetails\s+withheld(?:\s+as\s+(?:private|hr-related|confidential|personal))?\b"
+    r"|^personal\s+(?:staff|tax|hr|medical|payroll)\s+(?:matter|filing|message)\b)",
+    re.IGNORECASE,
+)
+_UNSOLICITED_SPAM_RE = re.compile(
+    r"(?:\bunsolicited\s+(?:offer|sales|outreach|pitch|email)\b"
+    r"|\b40hq\s+ocean\s+rate\s+list\b"
+    r"|\b(?:add(?:ed)?|join)\s+(?:to\s+)?(?:the\s+)?\d{4}\s+rfq\s+bid\s+distribution\s+list\b"
+    r"|\bcold\s+(?:sales|outreach|pitch)\b)",
+    re.IGNORECASE,
+)
+_CALENDAR_INVITE_RE = re.compile(
+    r"^(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|"
+    r"updated\s+invitation|meeting\s+invite)\s*:",
+    re.IGNORECASE,
+)
+_WAIT_PREFIX_RE = re.compile(r"^(?:no\s+answer\s+yet\s+from|waiting\s+on)\s+[^:.\n]+[:.\s-]*", re.IGNORECASE)
 
 
 def _norm_subject_key(text: Any) -> str:
     cleaned = _SUBJECT_PREFIX_RE.sub("", str(text or "").strip())
     return " ".join(cleaned.lower().split())
+
+
+def _is_automated_bot_or_noop_matter(item: Any) -> bool:
+    """True for automated Workflows/Power Automate bot escalations, withheld private/HR
+    placeholders, unsolicited cold-sales/rate-list noise, planned ``next_act == 'nothing'``
+    matters, explicit no-reply/no-op items with no draft/todos/options, or empty-draft
+    calendar invite/RSVP noise."""
+    if isinstance(item, Mapping):
+        sender = str(item.get("sender") or "").strip()
+        subject = str(item.get("subject") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        note = str(item.get("note") or "").strip()
+        message = str(item.get("message") or "").strip()
+        ask = str(item.get("ask") or "").strip()
+        plan_status = str(item.get("plan_status") or "").strip().lower()
+        plan_reason = str(item.get("plan_reason") or "").strip()
+        next_act = str(item.get("next_act") or "").strip().lower()
+        body = str(item.get("body") or "").strip()
+        todos = item.get("todos") or ()
+        options = item.get("options") or ()
+    else:
+        sender = str(getattr(item, "sender", "") or "").strip()
+        subject = str(getattr(item, "subject", "") or "").strip()
+        summary = str(getattr(item, "summary", "") or "").strip()
+        note = str(getattr(item, "note", "") or "").strip()
+        message = str(getattr(item, "message", "") or "").strip()
+        ask = str(getattr(item, "ask", "") or "").strip()
+        plan_status = str(getattr(item, "plan_status", "") or "").strip().lower()
+        plan_reason = str(getattr(item, "plan_reason", "") or "").strip()
+        next_act = str(getattr(item, "next_act", "") or "").strip().lower()
+        body = str(getattr(item, "body", "") or "").strip()
+        todos = getattr(item, "todos", ()) or ()
+        options = getattr(item, "options", ()) or ()
+
+    if sender and _WORKFLOWS_BOT_SENDER_RE.match(sender):
+        return True
+    combined_bot = " ".join(x for x in (subject, summary, note, message[:500]) if x)
+    if combined_bot and _WORKFLOWS_BOT_TEXT_RE.search(combined_bot):
+        return True
+
+    # Withheld private/personal/HR placeholder matters carry no usable content for Assist
+    # and should never sit at the top of a staff member's operational work list.
+    for text in (subject, summary, note):
+        if text and _WITHHELD_PRIVATE_RE.search(text):
+            return True
+
+    has_actionable = bool(body or todos or options)
+    if not has_actionable:
+        if plan_status == "planned" and next_act == "nothing" and not ask:
+            return True
+        for text in (subject, summary, note):
+            if text and _UNSOLICITED_SPAM_RE.search(text):
+                return True
+        for text in (summary, note, ask, plan_reason):
+            if text and _NOOP_MATTER_RE.search(text):
+                return True
+        if (subject and _CALENDAR_INVITE_RE.match(subject)) or (summary and _CALENDAR_INVITE_RE.match(summary)):
+            return True
+    return False
 
 
 def _is_mc_approval_spam(item: Any) -> bool:
@@ -173,39 +276,303 @@ def _is_mc_approval_spam(item: Any) -> bool:
     return bool(combined and _MC_APPROVAL_SPAM_RE.search(combined))
 
 
-def _dedupe_prepared_items(items: Sequence[m.AutopilotPrepared]) -> list[m.AutopilotPrepared]:
-    """Deduplicate identical titles/subjects or repeated ``TASK-NNNN`` items across
-    matters and legacy queue cards, keeping the newest (first after descending sort).
-    A legacy queue card (``ap_...``) with a distinct summary never hides a real matter."""
-    out: list[m.AutopilotPrepared] = []
-    seen_task_ids: set[str] = set()
-    seen_titles: set[tuple[str, str, str]] = set()
-    seen_exact: set[tuple[str, str, str]] = set()
+_TEAMS_THREAD_IN_HANDLE_RE = re.compile(r"(?:teams-(?:chat|channel)://)([^/@]+)", re.IGNORECASE)
+_PREPARED_PREFIX_RE = re.compile(r"^prepared\s+for\s+you\s*:\s*", re.IGNORECASE)
+
+
+def _thread_keys_from_handles(handles: Iterable[Any], subject_key: Any = None) -> set[str]:
+    """Extract canonical thread/message keys (versionless source handle, URL-decoded Teams
+    chat/channel thread id, and mail conversation/subject_key) so a legacy autopilot queue
+    card (``ap_...``) and an Assist matter from the same Teams chat or email thread always
+    deduplicate reliably even when their capture version suffix or phrasing differs."""
+    from urllib.parse import unquote
+    keys: set[str] = set()
+    sk = str(subject_key or "").strip()
+    if sk and (sk.startswith("19:") or sk.startswith("AAQk")):
+        keys.add(f"thread:{sk.lower()}")
+    for raw in handles or ():
+        h = str(raw or "").strip()
+        if not h:
+            continue
+        base = h.split("@", 1)[0]
+        if base:
+            keys.add(f"handle:{base.lower()}")
+            m_th = _TEAMS_THREAD_IN_HANDLE_RE.match(base)
+            if m_th:
+                decoded = unquote(m_th.group(1)).strip().lower()
+                if decoded:
+                    keys.add(f"thread:{decoded}")
+    return keys
+
+
+def _queue_item_thread_keys(state: Any, item_ids: Sequence[str]) -> dict[str, set[str]]:
+    """Best-effort <1ms PK lookup of ``citations`` from ``autopilot/autopilot.sqlite`` for
+    open legacy ``ap_...`` queue cards so they can be deduplicated against matters sharing
+    the exact same Teams thread or email handle."""
+    if state is None or not item_ids:
+        return {}
+    import sqlite3
+    from pathlib import Path
+    db = Path(state) / "autopilot" / "autopilot.sqlite"
+    if not db.is_file():
+        return {}
+    ap_ids = [str(x) for x in item_ids if str(x).startswith("ap_")]
+    if not ap_ids:
+        return {}
+    out: dict[str, set[str]] = {}
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        try:
+            qmarks = ",".join("?" for _ in ap_ids)
+            rows = conn.execute(
+                f"SELECT item_id, citations FROM items WHERE item_id IN ({qmarks})",
+                ap_ids,
+            ).fetchall()
+            for iid, raw_cites in rows or ():
+                cites: list[Any] = []
+                if isinstance(raw_cites, str) and raw_cites.strip():
+                    try:
+                        parsed = json.loads(raw_cites)
+                        if isinstance(parsed, list):
+                            cites = parsed
+                    except ValueError:
+                        cites = []
+                keys = _thread_keys_from_handles(cites)
+                if keys:
+                    out[str(iid)] = keys
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - best-effort enrichment; never breaks drafts list
+        return {}
+    return out
+
+
+def _active_prepared_job_texts(backend: Any, reader: Any) -> list[str]:
+    """Return normalized request/piece texts for this reader's active Assist jobs (either
+    currently queued/running or holding an undecided prepared piece) so ``/api/autopilot/drafts``
+    does not duplicate a request that already appears in Assist's 'Ready for you' / 'Working'
+    queues."""
+    jobs_fn = getattr(backend, "assist_jobs", None)
+    if not callable(jobs_fn):
+        return []
+    try:
+        res = jobs_fn(reader)
+    except Exception:  # noqa: BLE001 - best-effort dedupe against active jobs
+        return []
+    raw_jobs = (
+        res.get("jobs") if isinstance(res, Mapping) else getattr(res, "jobs", ())
+    ) or ()
+    texts: list[str] = []
+    for job in raw_jobs:
+        status = str(
+            (job.get("status") if isinstance(job, Mapping) else getattr(job, "status", "")) or ""
+        ).strip().lower()
+        pieces = (job.get("pieces") if isinstance(job, Mapping) else getattr(job, "pieces", ())) or ()
+        has_undecided_prepared = any(
+            str((p.get("status") if isinstance(p, Mapping) else getattr(p, "status", "")) or "").lower() == "prepared"
+            and not (p.get("decision") if isinstance(p, Mapping) else getattr(p, "decision", None))
+            for p in pieces
+        )
+        if status not in ("queued", "running") and not has_undecided_prepared:
+            continue
+        req_text = str(
+            (job.get("request") if isinstance(job, Mapping) else getattr(job, "request", "")) or ""
+        ).strip()
+        piece_titles = [
+            str((p.get("title") if isinstance(p, Mapping) else getattr(p, "title", "")) or "").strip()
+            for p in pieces
+        ]
+        combined = " ".join(x for x in (req_text, *piece_titles) if x).strip()
+        if combined:
+            texts.append(combined)
+    return texts
+
+
+def _sender_matches(a: str, b: str) -> bool:
+    sa = (a or "").strip().lower()
+    sb = (b or "").strip().lower()
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    la = sa.split("@", 1)[0].split()[0]
+    lb = sb.split("@", 1)[0].split()[0]
+    return bool(la and lb and len(la) >= 3 and la == lb)
+
+
+def _item_matches_job_text(item: m.AutopilotPrepared, job_texts: Sequence[str]) -> bool:
+    if not job_texts or getattr(item, "jobs", None):
+        return False
+    from .home_needs import _same_event_overlap
+    subj = _PREPARED_PREFIX_RE.sub("", str(item.subject or "")).strip()
+    summ = _PREPARED_PREFIX_RE.sub("", str(item.summary or "")).strip()
+    item_text = " ".join(x for x in (subj, summ, str(item.note or "")) if x).strip()
+    if not item_text:
+        return False
+    subj_low = " ".join(subj.lower().split())
+    summ_low = " ".join(summ.lower().split())
+    for jt in job_texts:
+        jt_low = " ".join(jt.lower().split())
+        if len(subj_low) >= 24 and subj_low in jt_low:
+            return True
+        if len(summ_low) >= 24 and summ_low in jt_low:
+            return True
+        if _same_event_overlap(item_text, jt):
+            return True
+    return False
+
+
+def _dedupe_prepared_items(
+    items: Sequence[m.AutopilotPrepared],
+    *,
+    item_thread_keys: Optional[Mapping[str, set[str]]] = None,
+    active_job_texts: Sequence[str] = (),
+) -> list[m.AutopilotPrepared]:
+    """Deduplicate identical titles/subjects, repeated ``TASK-NNNN`` items, and duplicate
+    conversation/wait pairs on the same thread across matters (keeping the richest/newest
+    item), drop legacy queue cards (``ap_...``) that duplicate an already-shown matter by
+    underlying thread/handle, topic, or sender+time window, and suppress un-drafted items
+    already covered by an active prepared/running Assist job. Distinct queue cards (such as
+    a meeting brief, system-change job card, approval card, or separate threads from the same
+    sender) are never collapsed against one another."""
+    from .home_needs import _same_event_overlap
+    keys_map = item_thread_keys or {}
+
+    # Pass 1: deduplicate matters against one another (and against active prepared jobs).
+    kept_matters: list[m.AutopilotPrepared] = []
+    seen_matter_tasks: set[str] = set()
+    seen_matter_titles: set[tuple[str, str]] = set()
+    seen_matter_exact: set[tuple[str, str, str]] = set()
+    matter_thread_keys: set[str] = set()
+
     for item in items:
-        is_legacy_card = str(item.item_id or "").startswith("ap_")
-        family = "queue" if is_legacy_card else "matter"
+        if str(item.item_id or "").startswith("ap_"):
+            continue
+        if active_job_texts and _item_matches_job_text(item, active_job_texts):
+            # Record its thread keys so any matching legacy ap_... duplicate is also suppressed.
+            matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
+            continue
         subj_norm = _norm_subject_key(item.subject)
         sum_norm = " ".join(str(item.summary or "").lower().split())
         sender_norm = str(item.sender or "").strip().lower()
         combined = f"{item.subject or ''} {item.summary or ''}"
         task_match = _TASK_ID_RE.search(combined)
-        if task_match:
-            tid = task_match.group(1).upper()
-            if tid in seen_task_ids:
-                continue
-            seen_task_ids.add(tid)
+        tid = task_match.group(1).upper() if task_match else ""
         title_key = subj_norm or sum_norm
+        if tid:
+            if tid in seen_matter_tasks:
+                continue
+            seen_matter_tasks.add(tid)
         if title_key:
             if sum_norm:
                 exact_key = (title_key, sum_norm, sender_norm)
-                if exact_key in seen_exact:
+                if exact_key in seen_matter_exact:
                     continue
-                seen_exact.add(exact_key)
-            # Collapse repeated identical titles within the same family (matters or queue cards)
-            pair_key = (family, title_key, sender_norm or str(item.channel or ""))
-            if pair_key in seen_titles:
+                seen_matter_exact.add(exact_key)
+            pair_key = (title_key, sender_norm or str(item.channel or ""))
+            if pair_key in seen_matter_titles:
                 continue
-            seen_titles.add(pair_key)
+            seen_matter_titles.add(pair_key)
+        # Collapse conversation + wait pairs on the same thread/sender/topic
+        item_is_wait = bool(_WAIT_PREFIX_RE.match(str(item.subject or "")) or _WAIT_PREFIX_RE.match(str(item.summary or "")))
+        item_text = f"{_WAIT_PREFIX_RE.sub('', str(item.subject or ''))} {item.summary or ''} {item.note or ''}".strip()
+        dup_wait_idx: Optional[int] = None
+        for idx, prev in enumerate(kept_matters):
+            prev_is_wait = bool(_WAIT_PREFIX_RE.match(str(prev.subject or "")) or _WAIT_PREFIX_RE.match(str(prev.summary or "")))
+            if item_is_wait == prev_is_wait:
+                continue
+            prev_sender = str(prev.sender or "").strip().lower()
+            if sender_norm and prev_sender and not _sender_matches(sender_norm, prev_sender):
+                continue
+            prev_text = f"{_WAIT_PREFIX_RE.sub('', str(prev.subject or ''))} {prev.summary or ''} {prev.note or ''}".strip()
+            if _same_event_overlap(item_text, prev_text):
+                dup_wait_idx = idx
+                break
+        if dup_wait_idx is not None:
+            prev = kept_matters[dup_wait_idx]
+            prev_score = (1 if (prev.body or "").strip() else 0, 0 if _WAIT_PREFIX_RE.match(str(prev.subject or "")) else 1)
+            cur_score = (1 if (item.body or "").strip() else 0, 0 if item_is_wait else 1)
+            if cur_score > prev_score:
+                kept_matters[dup_wait_idx] = item
+            matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
+            continue
+        kept_matters.append(item)
+        matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
+
+    # Precompute lightweight descriptors for kept matters to compare against legacy ap_... cards
+    matter_descs = []
+    for m_item in kept_matters:
+        m_text = " ".join(
+            x for x in (
+                _WAIT_PREFIX_RE.sub("", str(m_item.subject or "")),
+                str(m_item.summary or ""),
+                str(m_item.note or ""),
+                str(m_item.message or "")[:240],
+            )
+            if x
+        ).strip()
+        matter_descs.append((
+            str(m_item.sender or "").strip().lower(),
+            str(m_item.channel or "").strip().lower(),
+            _as_utc(m_item.created_at),
+            m_text,
+        ))
+
+    # Pass 2: rebuild output in original order, filtering legacy ap_... cards that duplicate
+    # any kept matter or active prepared Assist job.
+    kept_matter_ids = {id(m_item) for m_item in kept_matters}
+    out: list[m.AutopilotPrepared] = []
+    for item in items:
+        if not str(item.item_id or "").startswith("ap_"):
+            if id(item) in kept_matter_ids:
+                out.append(item)
+            continue
+        if active_job_texts and _item_matches_job_text(item, active_job_texts):
+            continue
+        has_jobs = bool(getattr(item, "jobs", None))
+        if not has_jobs:
+            q_keys = keys_map.get(str(item.item_id or ""), set())
+            if q_keys and (q_keys & matter_thread_keys):
+                continue
+            subj_norm = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
+            sum_norm = " ".join(_PREPARED_PREFIX_RE.sub("", str(item.summary or "")).lower().split())
+            sender_norm = str(item.sender or "").strip().lower()
+            combined = f"{item.subject or ''} {item.summary or ''}"
+            task_match = _TASK_ID_RE.search(combined)
+            tid = task_match.group(1).upper() if task_match else ""
+            title_key = subj_norm or sum_norm
+            if tid and tid in seen_matter_tasks:
+                continue
+            if title_key and sum_norm and (title_key, sum_norm, sender_norm) in seen_matter_exact:
+                continue
+            q_chan = str(item.channel or "").strip().lower()
+            q_dt = _as_utc(item.created_at)
+            q_text = " ".join(
+                x for x in (
+                    _PREPARED_PREFIX_RE.sub("", str(item.subject or "")),
+                    _PREPARED_PREFIX_RE.sub("", str(item.summary or "")),
+                    str(item.note or ""),
+                    str(item.message or "")[:240],
+                )
+                if x
+            ).strip()
+            dup_of_matter = False
+            for m_sender, m_chan, m_dt, m_text in matter_descs:
+                if q_text and m_text and _same_event_overlap(q_text, m_text):
+                    dup_of_matter = True
+                    break
+                if (
+                    q_chan
+                    and q_chan == m_chan
+                    and _sender_matches(sender_norm, m_sender)
+                    and q_dt is not None
+                    and m_dt is not None
+                    and abs((q_dt - m_dt).total_seconds()) <= 900.0
+                ):
+                    dup_of_matter = True
+                    break
+            if dup_of_matter:
+                continue
         out.append(item)
     return out
 
@@ -222,6 +589,33 @@ def _as_utc(value: Any) -> Optional[datetime]:
         return None
 
 
+_MATTERS_TTL_S = 15.0
+_MATTERS_STALE_S = 300.0
+_MATTERS_LOCK = threading.Lock()
+_MATTERS_CACHE: dict[tuple[Any, ...], tuple[float, int, dict[str, Any]]] = {}
+_MATTERS_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+
+
+def _is_transient_pg_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name in ("QueryCanceled", "OperationalError", "TimeoutError"):
+        return True
+    mod = type(exc).__module__ or ""
+    return mod.startswith("psycopg") and isinstance(exc, TimeoutError)
+
+
+def _door_mark_for(backend: Any, reader: Reader) -> Optional[str]:
+    doors = getattr(backend, "doors", None)
+    fn = getattr(doors, "access_mark", None)
+    if not callable(fn):
+        return None
+    try:
+        mark = fn(reader)
+        return mark if isinstance(mark, str) and mark else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _has_open_matters(pg: Any, owners: set[str]) -> bool:
     """True when Postgres ``assist.matter_items`` holds at least one open or unverified
     matter for ``owners`` (best-effort; returns False on fake pools or absent tables)."""
@@ -231,14 +625,24 @@ def _has_open_matters(pg: Any, owners: set[str]) -> bool:
         exists = pg.execute("SELECT to_regclass('assist.matter_items') IS NOT NULL").fetchone()
         if not exists or exists[0] is not True:
             return False
+        owner_terms = sorted({v for o in owners if o for v in (str(o), str(o).lower())})
         row = pg.execute(
             "SELECT EXISTS (SELECT 1 FROM assist.matter_items "
-            "WHERE lower(owner_person) = ANY(%s) AND state IN ('open', 'unverified'))",
-            (sorted(o.lower() for o in owners if o),),
+            "WHERE owner_person = ANY(%s) AND state IN ('open', 'unverified'))",
+            (owner_terms,),
         ).fetchone()
         return bool(row and row[0] is True)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _pg_subtx(pg: Any) -> Any:
+    """Savepoint context when ``pg`` supports psycopg ``transaction()``, else a no-op context
+    for lightweight test doubles. Prevents an optional query failure (e.g. ``plx_api`` lacking
+    privileges on base tables) from poisoning subsequent queries on the same connection."""
+    from contextlib import nullcontext
+    tx_fn = getattr(pg, "transaction", None)
+    return tx_fn() if callable(tx_fn) else nullcontext()
 
 
 def _already_replied_matter_ids(
@@ -247,9 +651,9 @@ def _already_replied_matter_ids(
     reader_emails: set[str],
     items: Sequence[Mapping[str, Any]],
 ) -> set[str]:
-    """Return ``item_id`` values of open conversation matters where ``assist.readings``,
-    ``biz.emails``, or ``biz.teams_messages`` already records a newer reply sent by the
-    reader on the same thread/subject after the matter's ``basis_at``."""
+    """Return ``item_id`` values of open conversation matters where ``assist.card_readings`` /
+    ``assist.readings``, ``biz.emails``, or ``biz.teams_messages`` already records a newer reply
+    sent by the reader on the same thread/subject after the matter's ``basis_at``."""
     conv = [
         i for i in items
         if str(i.get("kind_of_matter") or "").strip().lower() == "conversation"
@@ -260,29 +664,39 @@ def _already_replied_matter_ids(
     answered: set[str] = set()
     mids = [str(i["item_id"]) for i in conv if i.get("item_id")]
     basis_by_id = {str(i["item_id"]): _as_utc(i.get("basis_at")) for i in conv if i.get("item_id")}
-    # 1. Check assist.readings for a newer reading from this reader in the same thread_key
-    try:
-        has_tables = pg.execute(
-            "SELECT to_regclass('assist.matters') IS NOT NULL "
-            "AND to_regclass('assist.readings') IS NOT NULL"
-        ).fetchone()
-        if has_tables and has_tables[0] is True and reader_ids:
-            rows = pg.execute(
-                "SELECT m.matter_id FROM assist.matters m "
-                "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
-                "AND EXISTS ("
-                "  SELECT 1 FROM assist.readings r "
-                "  WHERE coalesce(r.thread_key, r.message_key) = m.subject_key "
-                "    AND lower(coalesce(r.sender_person, '')) = ANY(%s) "
-                "    AND r.said_at > m.basis_at"
-                ")",
-                (mids, sorted(o.lower() for o in reader_ids if o)),
-            ).fetchall()
-            for r in rows or ():
-                if r and isinstance(r[0], str):
-                    answered.add(r[0])
-    except Exception:  # noqa: BLE001
-        pass
+    # 1. Check assist.card_readings (API-granted view) or assist.readings for a newer reading
+    #    from this reader in the same thread_key. Each probe runs in its own savepoint so a
+    #    privilege denial on base tables never poisons subsequent queries on ``pg``.
+    if reader_ids:
+        reader_id_list = sorted(o.lower() for o in reader_ids if o)
+        for matter_rel, reading_rel in (
+            ("assist.matter_items", "assist.card_readings"),
+            ("assist.matters", "assist.readings"),
+        ):
+            try:
+                with _pg_subtx(pg):
+                    has_tables = pg.execute(
+                        f"SELECT to_regclass('{matter_rel}') IS NOT NULL "
+                        f"AND to_regclass('{reading_rel}') IS NOT NULL"
+                    ).fetchone()
+                    if has_tables and has_tables[0] is True:
+                        rows = pg.execute(
+                            f"SELECT m.matter_id FROM {matter_rel} m "
+                            "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
+                            "AND EXISTS ("
+                            f"  SELECT 1 FROM {reading_rel} r "
+                            "  WHERE coalesce(r.thread_key, r.message_key) = m.subject_key "
+                            "    AND lower(coalesce(r.sender_person, '')) = ANY(%s) "
+                            "    AND r.said_at > m.basis_at"
+                            ")",
+                            (mids, reader_id_list),
+                        ).fetchall()
+                        for r in rows or ():
+                            if r and isinstance(r[0], str):
+                                answered.add(r[0])
+                        break
+            except Exception:  # noqa: BLE001 - try fallback view/table without poisoning transaction
+                continue
 
     # 2. Check biz.emails for a newer reply sent by this reader on the same normalized subject
     remaining_mail = [
@@ -293,32 +707,51 @@ def _already_replied_matter_ids(
     ]
     if remaining_mail and reader_emails:
         try:
-            has_emails = pg.execute("SELECT to_regclass('biz.emails') IS NOT NULL").fetchone()
-            if has_emails and has_emails[0] is True:
-                min_basis = min(basis_by_id[str(i["item_id"])] for i in remaining_mail)
-                sent_rows = pg.execute(
-                    "SELECT subject, coalesce(sent_at, received_at) "
-                    "FROM biz.emails "
-                    "WHERE lower(coalesce(sender, '')) = ANY(%s) "
-                    "  AND coalesce(sent_at, received_at) > %s "
-                    "  AND subject IS NOT NULL AND subject <> ''",
-                    (sorted(reader_emails), min_basis),
-                ).fetchall()
-                latest_by_subj: dict[str, datetime] = {}
-                for subj, at_val in sent_rows or ():
-                    at_dt = _as_utc(at_val)
-                    key = _norm_subject_key(subj)
-                    if key and at_dt is not None:
-                        prev = latest_by_subj.get(key)
-                        if prev is None or at_dt > prev:
-                            latest_by_subj[key] = at_dt
-                for i in remaining_mail:
-                    iid = str(i["item_id"])
-                    key = _norm_subject_key(i.get("subject"))
-                    sent_dt = latest_by_subj.get(key)
-                    b_dt = basis_by_id.get(iid)
-                    if sent_dt is not None and b_dt is not None and sent_dt > b_dt:
-                        answered.add(iid)
+            with _pg_subtx(pg):
+                has_emails = pg.execute("SELECT to_regclass('biz.emails') IS NOT NULL").fetchone()
+                if has_emails and has_emails[0] is True:
+                    min_basis = min(basis_by_id[str(i["item_id"])] for i in remaining_mail)
+                    domains = sorted({
+                        str(addr).strip().lower().partition("@")[2]
+                        for addr in reader_emails
+                        if "@" in str(addr) and str(addr).strip().lower().partition("@")[2]
+                    })
+                    since_floor = min_basis - timedelta(days=1)
+                    if domains:
+                        sent_rows = pg.execute(
+                            "SELECT subject, coalesce(sent_at, received_at) "
+                            f"FROM {_comms_rel('emails', named=True)} "
+                            "WHERE sender_domain = ANY(%s) "
+                            "  AND received_at >= %s "
+                            "  AND lower(coalesce(sender, '')) = ANY(%s) "
+                            "  AND coalesce(sent_at, received_at) > %s "
+                            "  AND subject IS NOT NULL AND subject <> ''",
+                            (domains, since_floor, sorted(reader_emails), min_basis),
+                        ).fetchall()
+                    else:
+                        sent_rows = pg.execute(
+                            "SELECT subject, coalesce(sent_at, received_at) "
+                            f"FROM {_comms_rel('emails', named=True)} "
+                            "WHERE lower(coalesce(sender, '')) = ANY(%s) "
+                            "  AND coalesce(sent_at, received_at) > %s "
+                            "  AND subject IS NOT NULL AND subject <> ''",
+                            (sorted(reader_emails), min_basis),
+                        ).fetchall()
+                    latest_by_subj: dict[str, datetime] = {}
+                    for subj, at_val in sent_rows or ():
+                        at_dt = _as_utc(at_val)
+                        key = _norm_subject_key(subj)
+                        if key and at_dt is not None:
+                            prev = latest_by_subj.get(key)
+                            if prev is None or at_dt > prev:
+                                latest_by_subj[key] = at_dt
+                    for i in remaining_mail:
+                        iid = str(i["item_id"])
+                        key = _norm_subject_key(i.get("subject"))
+                        sent_dt = latest_by_subj.get(key)
+                        b_dt = basis_by_id.get(iid)
+                        if sent_dt is not None and b_dt is not None and sent_dt > b_dt:
+                            answered.add(iid)
         except Exception:  # noqa: BLE001
             pass
 
@@ -329,30 +762,37 @@ def _already_replied_matter_ids(
         and str(i.get("channel") or "").lower() == "teams"
     ]
     if remaining_teams and (reader_ids or reader_emails):
-        try:
-            has_teams = pg.execute(
-                "SELECT to_regclass('biz.teams_messages') IS NOT NULL "
-                "AND to_regclass('assist.matters') IS NOT NULL"
-            ).fetchone()
-            if has_teams and has_teams[0] is True:
-                t_mids = [str(i["item_id"]) for i in remaining_teams]
-                sender_tokens = sorted({*(o.lower() for o in reader_ids if o), *reader_emails})
-                rows = pg.execute(
-                    "SELECT m.matter_id FROM assist.matters m "
-                    "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
-                    "AND EXISTS ("
-                    "  SELECT 1 FROM biz.teams_messages tm "
-                    "  WHERE tm.chat = m.subject_key "
-                    "    AND lower(coalesce(tm.sender, '')) = ANY(%s) "
-                    "    AND tm.sent_at > m.basis_at"
-                    ")",
-                    (t_mids, sender_tokens),
-                ).fetchall()
-                for r in rows or ():
-                    if r and isinstance(r[0], str):
-                        answered.add(r[0])
-        except Exception:  # noqa: BLE001
-            pass
+        t_mids = [str(i["item_id"]) for i in remaining_teams]
+        sender_tokens = sorted({*(o.lower() for o in reader_ids if o), *reader_emails})
+        for matter_rel in ("assist.matter_items", "assist.matters"):
+            try:
+                with _pg_subtx(pg):
+                    has_teams = pg.execute(
+                        "SELECT to_regclass('biz.teams_messages') IS NOT NULL "
+                        f"AND to_regclass('{matter_rel}') IS NOT NULL"
+                    ).fetchone()
+                    if has_teams and has_teams[0] is True:
+                        rows = pg.execute(
+                            f"SELECT m.matter_id FROM {matter_rel} m "
+                            "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
+                            "AND EXISTS ("
+                            f"  SELECT 1 FROM {_comms_rel('teams_messages')} tm "
+                            "  WHERE tm.chat = m.subject_key "
+                            "    AND ("
+                            "      CASE WHEN left(coalesce(tm.sender, ''), 1) = '{' "
+                            "           THEN lower(coalesce((tm.sender::jsonb)->>'id', '')) "
+                            "           ELSE lower(coalesce(tm.sender, '')) END"
+                            "    ) = ANY(%s) "
+                            "    AND tm.created_at > m.basis_at"
+                            ")",
+                            (t_mids, sender_tokens),
+                        ).fetchall()
+                        for r in rows or ():
+                            if r and isinstance(r[0], str):
+                                answered.add(r[0])
+                        break
+            except Exception:  # noqa: BLE001 - try fallback relation without poisoning transaction
+                continue
 
     return answered
 
@@ -361,11 +801,13 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                  fresh: bool = False, include_queue: bool = True,
                  matter_id: Optional[str] = None,
                  include_approvals: bool = False,
-                 kind: Optional[str] = None) -> m.AutopilotDrafts:
+                 kind: Optional[str] = None,
+                 scope: Optional[str] = None) -> m.AutopilotDrafts:
     """The reader's matters as ``AutopilotDrafts`` (module text); ``fresh``: the queue's
     cards read now, not from the kept list (an answer to a write). Mission Control
     merge-gate / automated CI approvals stay out of the default human queue unless
-    ``include_approvals=True`` or ``kind='approvals'``."""
+    ``include_approvals=True`` or ``kind='approvals'``. Defaults to the reader's own
+    matters (``everyone=False``); owners may pass ``scope='all'`` for the team-wide view."""
     from operating import assist_matters as am
     from operating import autopilot_engine as ae
     approvals_only = str(kind or "").strip().lower() == "approvals"
@@ -377,11 +819,14 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         qitems = [
             qi for qi in queue.items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
+            and not _is_automated_bot_or_noop_matter(qi)
         ]
         qitems = _dedupe_prepared_items(sorted(qitems, key=lambda i: i.created_at, reverse=True))
         return m.AutopilotDrafts(items=qitems, never_senders=queue.never_senders,
                                  status="not_run", reason="the Assist store is not connected here")
-    owner = bool(backend._apa_is_owner(reader))
+    view_as = bool(getattr(getattr(reader, "session", None), "view_as", False))
+    owner = False if view_as else bool(backend._apa_is_owner(reader))
+    want_all = bool(owner and str(scope or "").strip().lower() == "all")
     ids = _ids(backend, reader)
     pools = set(backend._apa_pools(reader))
     state = backend._apa_state()
@@ -395,16 +840,71 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
     extra = {"matter_id": matter_id} if matter_id is not None else {}
 
     def read_matters() -> dict[str, Any]:
-        with pool.connection() as pg:
-            effective_shown = shown
-            # Operators with open assist.matters in Postgres see their own door-checked
-            # matters even if they have not opted into autopilot writes (keep rows=None
-            # strictly fail-closed as opt_in_unreadable).
-            if not owner and effective_shown is False and _has_open_matters(pg, ids | pools):
-                effective_shown = True
-            return am.as_items(pg, ids | pools, shown=effective_shown, owner_view=owner,
-                               everyone=owner, all_ages=all_ages, door=_door(backend, reader),
-                               names_of=_names_of(backend), **extra)
+        dmark = _door_mark_for(backend, reader) if matter_id is None else None
+        ver = int(getattr(backend, "_assist_drafts_ver", 0))
+        cache_key: Optional[tuple[Any, ...]] = (
+            (id(backend), id(pool), getattr(reader, "key", None), dmark,
+             tuple(sorted(ids | pools)), owner, want_all, all_ages, shown)
+            if (matter_id is None and not fresh and isinstance(dmark, str) and dmark)
+            else None
+        )
+        flight: Optional[threading.Event] = None
+        if cache_key is not None:
+            while True:
+                now = time.monotonic()
+                with _MATTERS_LOCK:
+                    hit = _MATTERS_CACHE.get(cache_key)
+                    if hit is not None and hit[1] == ver and now - hit[0] < _MATTERS_TTL_S:
+                        return dict(hit[2])
+                    flight = _MATTERS_INFLIGHT.get(cache_key)
+                    if flight is None:
+                        flight = threading.Event()
+                        _MATTERS_INFLIGHT[cache_key] = flight
+                        leader = True
+                    else:
+                        leader = False
+                if not leader:
+                    flight.wait()
+                    continue
+                break
+
+        result: Optional[dict[str, Any]] = None
+        try:
+            try:
+                with pool.connection() as pg:
+                    effective_shown = shown
+                    # Operators with open assist.matters in Postgres see their own door-checked
+                    # matters even if they have not opted into autopilot writes (keep rows=None
+                    # strictly fail-closed as opt_in_unreadable).
+                    if not owner and effective_shown is False and _has_open_matters(pg, ids | pools):
+                        effective_shown = True
+                    result = am.as_items(pg, ids | pools, shown=effective_shown, owner_view=owner,
+                                         everyone=want_all, all_ages=all_ages,
+                                         door=_door(backend, reader),
+                                         names_of=_names_of(backend), **extra)
+                return result
+            except Exception as exc:  # noqa: BLE001
+                if matter_id is not None or not _is_transient_pg_error(exc):
+                    raise
+                LOG.warning("assist list: matters read timed out or failed (%s)", type(exc).__name__)
+                if cache_key is not None:
+                    with _MATTERS_LOCK:
+                        stale = _MATTERS_CACHE.get(cache_key)
+                    if stale is not None and time.monotonic() - stale[0] < _MATTERS_STALE_S:
+                        return {**stale[2], "status": "stale",
+                                "reason": "The Assist store is temporarily busy; showing recent items."}
+                return {"items": [], "total": 0, "next": None, "older": 0,
+                        "status": "stale", "as_of": None,
+                        "reason": "The Assist store timed out; please try again shortly."}
+        finally:
+            if cache_key is not None and flight is not None:
+                with _MATTERS_LOCK:
+                    _MATTERS_INFLIGHT.pop(cache_key, None)
+                    if result is not None and isinstance(result, dict):
+                        _MATTERS_CACHE[cache_key] = (time.monotonic(), ver, dict(result))
+                        if len(_MATTERS_CACHE) > 256:
+                            _MATTERS_CACHE.pop(next(iter(_MATTERS_CACHE)))
+                    flight.set()
 
     if include_queue and matter_id is None:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="assist-drafts") as ex:
@@ -421,7 +921,12 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
     # internal system monitoring alerts (staging/UAT health checks, BC sync, email-relay,
     # cos@petrasoap.com PR merge-class gates) are excluded from the employee's queue
     from operating.assist_readings import is_automated_system_alert
-    from .home_needs import are_same_event_raw_matters, raw_matter_richness
+    from .home_needs import (
+        _is_legacy_zombie_matter,
+        _is_planner_or_placeholder_matter,
+        are_same_event_raw_matters,
+        raw_matter_richness,
+    )
     seen_sigs: set[tuple[str, str, str, str]] = set()
     kept_raw: list[Mapping[str, Any]] = []
     for i in got["items"]:
@@ -432,6 +937,10 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             continue
         if approvals_only and not is_mc_spam:
             continue
+        if not is_mc_spam and _is_planner_or_placeholder_matter(i):
+            continue
+        if not is_mc_spam and not all_ages and _is_legacy_zombie_matter(i):
+            continue
         if not is_mc_spam and is_automated_system_alert(
             sender=i.get("sender"),
             subject=i.get("subject"),
@@ -439,6 +948,8 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             note=i.get("note"),
             message=i.get("message"),
         ):
+            continue
+        if not is_mc_spam and _is_automated_bot_or_noop_matter(i):
             continue
         sig = (
             str(i.get("owner") or "").lower(),
@@ -481,14 +992,30 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             kept_raw = [i for i in kept_raw if str(i.get("item_id")) not in replied_ids]
 
     items = _put_off(backend, state, [_prepared(i) for i in kept_raw])
+    item_thread_keys: dict[str, set[str]] = {}
+    for raw_m in kept_raw:
+        mid = str(raw_m.get("item_id") or "")
+        if not mid:
+            continue
+        m_handles = list(raw_m.get("citations") or ()) + list(raw_m.get("handles") or ())
+        m_keys = _thread_keys_from_handles(m_handles, raw_m.get("subject_key"))
+        if m_keys:
+            item_thread_keys[mid] = m_keys
     if include_queue:
         filtered_queue = [
             qi for qi in queue_items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
         ]
+        if filtered_queue:
+            item_thread_keys.update(_queue_item_thread_keys(state, [qi.item_id for qi in filtered_queue]))
         items = sorted(items + filtered_queue, key=lambda i: i.created_at, reverse=True)
     if matter_id is None:
-        items = _dedupe_prepared_items(items)
+        job_texts = _active_prepared_job_texts(backend, reader)
+        items = _dedupe_prepared_items(
+            items,
+            item_thread_keys=item_thread_keys,
+            active_job_texts=job_texts,
+        )
     return m.AutopilotDrafts(items=items, never_senders=never, older=got["older"],
                              status=got["status"], reason=got["reason"],
                              stale_since=got["as_of"].isoformat()
@@ -527,7 +1054,10 @@ def _prepared(i: Mapping[str, Any]) -> m.AutopilotPrepared:
         created_at=iso(i["basis_at"]) or "",
         state=i["state"], verified_at=iso(i["verified_at"]), plan_status=i["plan_status"],
         plan_reason=i["plan_reason"], plan_at=iso(i.get("plan_at")),
-        requested_at=iso(i.get("requested_at")))
+        requested_at=iso(i.get("requested_at")),
+        next_act=(str(i.get("next_act") or "").strip() or None),
+        prepared_writes=[dict(w) for w in (i.get("prepared_writes") or ()) if isinstance(w, Mapping)],
+        prepared_documents=[dict(d) for d in (i.get("prepared_documents") or ()) if isinstance(d, Mapping)])
 
 
 def _matter(backend: Any, reader: Reader, item_id: str) -> dict[str, Any]:
@@ -632,17 +1162,23 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
              responses={401: {"model": m.ErrorResponse}})
     def assist_list(all_ages: bool = False, include_approvals: bool = False,
                     kind: Optional[str] = None,
+                    scope: Optional[str] = None,
                     who: Reader = Depends(reader)) -> m.AutopilotDrafts:
         """Your open work, newest first: each item kept true against its source; the last
         14 days unless ``all_ages`` (``older`` says how many more). Pass
         ``include_approvals=true`` or ``kind=approvals`` to inspect Mission Control
-        approvals."""
-        if not include_approvals and not kind:
+        approvals, or ``scope=all`` (owner only) for team-wide matters."""
+        is_view_as = bool(getattr(getattr(who, "session", None), "view_as", False))
+        if not include_approvals and not kind and not is_view_as:
             cached = getattr(backend, "assist_drafts", None)
             if callable(cached):
-                return cached(who, all_ages=all_ages)
+                try:
+                    return cached(who, all_ages=all_ages, scope=scope)
+                except TypeError:
+                    if not scope:
+                        return cached(who, all_ages=all_ages)
         return matters_list(backend, who, all_ages=all_ages,
-                            include_approvals=include_approvals, kind=kind)
+                            include_approvals=include_approvals, kind=kind, scope=scope)
 
     @app.post("/api/autopilot/items/{item_id:matter}/draft", response_model=m.AssistWorking,
               tags=["actions"], responses=_ERR)

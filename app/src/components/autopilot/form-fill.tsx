@@ -4,7 +4,7 @@
 // ("PO 1234"). The server fills only the blanks one record value answers and lists every
 // blank with its source; nothing is saved or sent from here.
 
-import { Paperclip } from "lucide-react";
+import { Paperclip } from "@/lib/icons";
 import { useRef, useState } from "react";
 import { fillForm } from "@/lib/api";
 import type { InstructFill } from "@/lib/types";

@@ -1373,7 +1373,7 @@ class TeamsAdapter(Adapter):
              "person's one-time Connect Teams (integrations.teams_delegated)",
              "a reviewed Graph write transport for these shapes (live_source_guard.send_action "
              "takes only the chat post today)")
-    _CHANNEL = re.compile(r"^19:[A-Za-z0-9_.@-]{1,200}$")
+    _CHANNEL = re.compile(r"^19:[A-Za-z0-9_.-]{1,200}@thread\.(?:tacv2|skype)$")
 
     def request(self, action: Mapping[str, Any]) -> dict[str, Any]:
         operation = self._operation(action)
@@ -1396,7 +1396,7 @@ class TeamsAdapter(Adapter):
         if not _GUID.fullmatch(team) or not self._CHANNEL.fullmatch(channel):
             raise AdapterRefused(["teams: team or channel missing or malformed"])
         return {"method": "POST",
-                "url": f"{GRAPH}/teams/{team}/channels/{quote(channel, safe=':@')}/messages",
+                "url": f"{GRAPH}/teams/{team.lower()}/channels/{quote(channel, safe=':@')}/messages",
                 "body": {"body": {"contentType": "text", "content": body}},
                 "as": str((action.get("target") or {}).get("user")).lower()}
 

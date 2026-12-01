@@ -20,16 +20,28 @@ and the comms views, set-based, no window on how old the trigger or the matter i
   same role, marked ``colleague``. ``total`` is the person's own count.
 Evidence: isolated-fixture (``operating/tests/test_assist_precedents.py``); live-unverified."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import hashlib
 import json
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from operating.crypto import app_seal
+
 SCHEMA = "assist"
 THIN = 30                  # the person's own precedents below which colleagues' are added (spec 2.5)
 SYSTEMS = ("sage", "sharepoint", "planner", "filemaker")
 
-_SENDS = f"""
+def _sends_sql() -> str:
+    """The sends statement; the reading's summary and act opened in the database once sealed
+    (app_seal; exactly today's SQL while off or pending)."""
+    summary = app_seal.opened_sql("r.summary", "assist.readings", "summary", "r", alias="r_summary")
+    act = app_seal.opened_sql("r.act", "assist.readings", "act", "r", alias="r_act")
+    if summary == "r.summary":
+        summary = "r.summary AS r_summary"
+    if act == "r.act":
+        act = "r.act AS r_act"
+    return f"""
 WITH sends AS (
   SELECT a.action_key, a.person, a.at, a.kind, a.system, a.source, a.message_key, a.thread_key,
          a.recipients, a.target_handle,
@@ -42,7 +54,7 @@ mail AS (
          t.to_addresses || t.cc_addresses || ARRAY[t.sender] AS t_on, t.subject AS t_subject,
          t.object_ids[1] AS t_oid, t.handle AS t_handle
   FROM sends s LEFT JOIN LATERAL (
-    SELECT e.* FROM biz.emails e
+    SELECT e.* FROM {_comms_rel('emails')} e
     WHERE s.system = 'mail' AND e.thread = s.thread_key AND e.received_at < s.at
       AND NOT (lower(e.sender) = ANY (SELECT lower(x) FROM biz.mailbox_owners o,
                                       unnest(o.addrs) x WHERE o.mailbox = s.person))
@@ -51,41 +63,54 @@ chat AS (
   SELECT s.*, t.handle AS t_key, t.sender AS t_sender, t.created_at AS t_at,
          NULL::text[] AS t_on, t.subject AS t_subject, t.object_ids[1] AS t_oid, t.handle AS t_handle
   FROM sends s LEFT JOIN LATERAL (
-    SELECT m.* FROM biz.teams_messages m
+    SELECT m.* FROM {_comms_rel('teams_messages')} m
     WHERE s.system = 'teams' AND m.chat = s.thread_key AND m.created_at < s.at
-      AND m.sender IS DISTINCT FROM (SELECT x.sender FROM biz.teams_messages x
+      AND m.sender IS DISTINCT FROM (SELECT x.sender FROM {_comms_rel('teams_messages')} x
                                      WHERE x.handle = s.target_handle)
     ORDER BY m.created_at DESC LIMIT 1) t ON true WHERE s.system = 'teams')
-SELECT u.*, r.summary AS r_summary, r.act AS r_act, r.counterpart AS r_counterpart,
+SELECT u.*, {summary}, {act}, r.counterpart AS r_counterpart,
        r.counterpart_party AS r_party,
        (SELECT coalesce(e.object_ids[1], tm.object_ids[1]) FROM (SELECT 1) one
-        LEFT JOIN biz.emails e ON u.system = 'mail' AND e.handle = u.target_handle
-        LEFT JOIN biz.teams_messages tm ON u.system = 'teams' AND tm.handle = u.target_handle) AS oid
+        LEFT JOIN {_comms_rel('emails')} e ON u.system = 'mail' AND e.handle = u.target_handle
+        LEFT JOIN {_comms_rel('teams_messages')} tm ON u.system = 'teams' AND tm.handle = u.target_handle) AS oid
 FROM (SELECT * FROM mail UNION ALL SELECT * FROM chat) u
 LEFT JOIN {SCHEMA}.readings r ON r.source = CASE u.system WHEN 'mail' THEN 'emails'
      ELSE 'teams_messages' END AND r.message_key = u.t_key"""
 
-_SYSTEM = f"""
+def _system_sql() -> str:
+    """System acts not yet precedents (their fields opened: ``app_seal.relation``)."""
+    return f"""
 SELECT a.action_key, a.person, a.at, a.kind, a.system, a.fields
-FROM {SCHEMA}.actions a
+FROM {app_seal.relation("assist.actions")} a
 WHERE (a.system = ANY(%(systems)s) OR a.kind = 'approval') AND a.not_human = ''
   AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.precedents p WHERE p.action_key = a.action_key)"""
 
-_DROPPED = f"""
+def _dropped_sql() -> str:
+    """Set-aside conversation matters (their title opened: ``app_seal.relation``)."""
+    return f"""
 SELECT m.matter_id, m.owner_person, m.done_at, m.sources, m.title, m.counterpart,
        m.counterpart_party, m.subject_key
-FROM {SCHEMA}.matters m
+FROM {app_seal.relation("assist.matters")} m
 WHERE m.state = 'dropped' AND m.done_reason = 'person_dropped' AND m.kind = 'conversation'
   AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.precedents p WHERE p.action_key = 'none:' || m.matter_id)"""
 
-_PUT = f"""
+
+def _put_sql() -> str:
+    """Insert precedents: the situation and the person's words sealed in the statement under
+    the person's scope when the switch is on (exactly today's statement while off)."""
+    row = {"action_key": "x.action_key", "person": "x.person"}
+    situation = app_seal.sealed_sql("x.situation", "assist.precedents", "situation", row)
+    act_text = app_seal.sealed_sql("coalesce(x.act_text, '')", "assist.precedents", "act_text", row)
+    act_fields = app_seal.sealed_sql("coalesce(x.act_fields, '{}')", "assist.precedents",
+                                     "act_fields", row)
+    return f"""
 INSERT INTO {SCHEMA}.precedents (action_key, person, role, at, trigger_kind, trigger_source,
     trigger_message_key, trigger_at, thread_key, channel, counterpart, counterpart_party, act,
     act_to, latency_s, situation, situation_sha, act_text, act_fields)
 SELECT x.action_key, x.person, coalesce(x.role, ''), x.at, x.trigger_kind, x.trigger_source,
        x.trigger_message_key, x.trigger_at, x.thread_key, x.channel, coalesce(x.counterpart, ''),
-       x.counterpart_party, x.act, coalesce(x.act_to, '{{}}'), x.latency_s, x.situation,
-       x.situation_sha, coalesce(x.act_text, ''), coalesce(x.act_fields, '{{}}')
+       x.counterpart_party, x.act, coalesce(x.act_to, '{{}}'), x.latency_s, {situation},
+       x.situation_sha, {act_text}, {act_fields}
 FROM jsonb_to_recordset(%(v)s::jsonb) AS x(action_key text, person text, role text, at timestamptz,
     trigger_kind text, trigger_source text, trigger_message_key text, trigger_at timestamptz,
     thread_key text, channel text, counterpart text, counterpart_party text, act text,
@@ -127,8 +152,8 @@ def candidates(pg: Any) -> dict[str, list[dict[str, Any]]]:
         cur = pg.execute(sql, params)
         cols = [d.name for d in cur.description]
         return [dict(zip(cols, r)) for r in cur.fetchall()]
-    return {"sends": rows(_SENDS), "system": rows(_SYSTEM, {"systems": list(SYSTEMS)}),
-            "dropped": rows(_DROPPED)}
+    return {"sends": rows(_sends_sql()), "system": rows(_system_sql(), {"systems": list(SYSTEMS)}),
+            "dropped": rows(_dropped_sql())}
 
 
 def build(pg: Any, texts: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Mapping[str, str]]],
@@ -172,8 +197,10 @@ def build(pg: Any, texts: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, M
                     "act": "nothing", "situation": d["title"]})
     for o in out:
         o["situation_sha"] = sha_of(o["situation"])
+    app_seal.prepare("assist.precedents",          # the persons' keys before the statement
+                     [app_seal.column("assist.precedents", "situation").source(o) for o in out])
     for i in range(0, len(out), 2000):
-        pg.execute(_PUT, {"v": json.dumps(out[i:i + 2000], default=str)})
+        pg.execute(_put_sql(), {"v": json.dumps(out[i:i + 2000], default=str)})
     counts: dict[str, int] = {}
     for o in out:
         counts[o["act"]] = counts.get(o["act"], 0) + 1
@@ -208,15 +235,16 @@ def stored_texts(pg: Any) -> Callable[[Sequence[Mapping[str, Any]]], dict[str, d
     return read
 
 
-_EMBED = f"""
-SELECT DISTINCT p.situation_sha, p.situation FROM {SCHEMA}.precedents p
+def _embed_sql() -> str:
+    return f"""
+SELECT DISTINCT p.situation_sha, {app_seal.opened_sql("p.situation", "assist.precedents", "situation", "p", alias="situation")} FROM {SCHEMA}.precedents p
 WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.precedent_vectors v
                   WHERE v.situation_sha = p.situation_sha AND v.embed_model = %s)"""
 
 
 def embed(pg: Any, embedder: Any, model: str, *, batch: int = 64) -> int:
     """One vector per situation hash without one (``embedder.embed(texts)``), all of them."""
-    rows = pg.execute(_EMBED, (model,)).fetchall()
+    rows = pg.execute(_embed_sql(), (model,)).fetchall()
     for i in range(0, len(rows), batch):
         part = rows[i:i + batch]
         vectors = _encode(embedder, [t for _s, t in part])
@@ -229,7 +257,10 @@ def embed(pg: Any, embedder: Any, model: str, *, batch: int = 64) -> int:
     return len(rows)
 
 
-_NEAREST = f"""
+def _nearest_sql() -> str:
+    """The nearest precedents (their texts opened in the statement: ``app_seal.relation``)."""
+    prec = app_seal.relation("assist.precedents")
+    return f"""
 WITH req AS (
   SELECT * FROM unnest(%(rid)s::text[], %(person)s::text[], %(role)s::text[], %(basis)s::timestamptz[],
                        %(q)s::text[], %(party)s::text[], %(cp)s::text[])
@@ -237,7 +268,7 @@ WITH req AS (
 SELECT r.rid, u.* FROM req r CROSS JOIN LATERAL (
   WITH mine AS (
     SELECT p.*, pv.embedding <=> r.q::halfvec AS d
-    FROM {SCHEMA}.precedents p
+    FROM {prec} p
     JOIN {SCHEMA}.precedent_vectors pv ON pv.situation_sha = p.situation_sha AND pv.embed_model = %(m)s
     WHERE p.person = r.person AND p.at < r.basis),
   ranked AS (
@@ -247,7 +278,7 @@ SELECT r.rid, u.* FROM req r CROSS JOIN LATERAL (
     FROM mine),
   pool AS (
     SELECT p.*, pv.embedding <=> r.q::halfvec AS d, 'colleague' AS why, false AS same
-    FROM {SCHEMA}.precedents p
+    FROM {prec} p
     JOIN {SCHEMA}.precedent_vectors pv ON pv.situation_sha = p.situation_sha AND pv.embed_model = %(m)s
     WHERE p.role = r.role AND r.role <> '' AND p.person <> r.person AND p.at < r.basis
       AND (SELECT count(*) FROM mine) < {THIN})
@@ -272,7 +303,7 @@ def nearest_many(pg: Any, asks: Sequence[Mapping[str, Any]], *, model: str
     ids = [str(a["id"]) for a in asks]
     if len(set(ids)) != len(ids):
         raise ValueError("nearest_many: an id is asked twice")
-    cur = pg.execute(_NEAREST, {
+    cur = pg.execute(_nearest_sql(), {
         "rid": ids, "person": [a["person"] for a in asks], "role": [a.get("role") or "" for a in asks],
         "basis": [a["basis_at"] for a in asks], "q": [_vec(a["vector"]) for a in asks],
         "party": [a.get("party") for a in asks], "cp": [a.get("counterpart") or "" for a in asks],
@@ -328,19 +359,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--state-dir", required=True)
     a = p.parse_args(argv)
     import psycopg
+    from operating import assist_actions as aa
+    from operating import assist_readings as ar
     from operating.embed import spark_embed
     from operating.pg import config
     state = Path(a.state_dir)
     with psycopg.connect(config.dsn(), autocommit=True) as pg:
+        synced = aa.sync_comms(pg, covered=ar._covered(pg, None))
         built = build(pg, stored_texts(pg), roles=roles_of(state / "work-graph" / "roles-derived.json"))
         model = config.embed_model()
         hosts = spark_embed.fit_hosts(state)
         with spark_embed.embedder(state, model, config.embed_dim(model), hosts) as emb:
             if emb is None:
-                print(json.dumps({"status": "waiting", "reason": "no_gpu_host", "built": built}))
+                print(json.dumps({"status": "waiting", "reason": "no_gpu_host",
+                                  "synced": synced, "built": built}))
                 return 0
             embedded = embed(pg, emb, model)
-    print(json.dumps({"status": "ok", "built": built, "embedded": embedded}, sort_keys=True))
+    print(json.dumps({"status": "ok", "synced": synced, "built": built, "embedded": embedded},
+                     sort_keys=True))
     return 0
 
 

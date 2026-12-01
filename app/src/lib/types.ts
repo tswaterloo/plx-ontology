@@ -56,6 +56,9 @@ export type ProductMargin = S["ProductMargin"];
 export type ProfitDriver = S["ProfitDriver"];
 export type ApiErrorBody = S["ErrorBody"];
 export type AskRequest = S["AskRequest"];
+export type AskOptionalityCatalog = S["AskOptionalityCatalog"];
+export type AskOptionalityResolveRequest = S["AskOptionalityResolveRequest"];
+export type AskOptionalityResolution = S["AskOptionalityResolution"];
 export type HistoryTurn = S["HistoryTurn"];
 export type Me = S["Me"];
 export type AuthConfig = S["AuthConfig"];
@@ -240,7 +243,11 @@ export type LabelChange = S["LabelChange"];
 export type BriefSection = S["BriefSection"];
 export type BriefRow = S["BriefRow"];
 export type BriefFigure = S["BriefFigure"];
-export type UpcomingMeetings = S["UpcomingMeetings"];
+export type CalendarStatus = "connected" | "blocked" | "no_calendar" | "not_synced";
+export type UpcomingMeetings = S["UpcomingMeetings"] & {
+  calendar_status?: CalendarStatus | null;
+  calendar_note?: string | null;
+};
 export type UpcomingMeeting = S["UpcomingMeeting"];
 export type MeetingInvitee = S["MeetingInvitee"];
 export type MeetingOpenItem = S["MeetingOpenItem"];
@@ -276,7 +283,8 @@ export type MemoryItems = S["MemoryItems"];
 export type InsightInfo = S["InsightInfo"];
 /** The dashboard: the charts shown in the person's own order, the ones they took off (`hidden`),
  * and a said reason when their arrangement could not be read (the standard one is shown). */
-export type InsightList = S["InsightList"] & { hidden?: InsightInfo[]; customised?: boolean; layout_problem?: string | null };
+export type MeasureInfo = NonNullable<S["InsightList"]["measures"]>[number] & { sql?: string | null };
+export type InsightList = Omit<S["InsightList"], "measures"> & { measures?: MeasureInfo[]; hidden?: InsightInfo[]; customised?: boolean; layout_problem?: string | null };
 export type InsightResult = S["InsightResult"];
 export type InsightSave = S["InsightSave"];
 export type InsightSchedule = S["InsightSchedule"];

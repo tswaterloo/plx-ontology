@@ -167,21 +167,35 @@ def _contact(trail: m.PoTrail, page: Optional[m.ObjectPage], pattern: re.Pattern
 
 
 def _lines(page: Optional[m.ObjectPage]) -> list[tuple[str, m.LateLine]]:
-    """The page's late lines as draft text, each one cited."""
+    """The page's late/open lines as draft text, each one cited. Falls back to cited
+    ``Line N:`` facts already on the page when ``late_lines`` holds no chaseable line items."""
     out = []
     for line in (page.late_lines if page else ())[:MAX_LINES]:
-        if not line.sources or re.match(r"^PO number:", line.line, re.I):
+        if not line.sources or re.match(r"^(?:PO number|Order date|Vendor|Supplier|Currency|Status)\s*:", line.line, re.I):
             continue
         if line.days_late == 0:
             continue   # an on-time line is not chased
         if line.item or line.quantity:
             name = line.item or (f"Line {line.line}" if line.line.strip().isdigit()
                                  else line.line)
-            text = name + (f": {line.quantity}" if line.quantity else "")
-            text += f", due {line.due_date}" if line.due_date else ""
+            text = name + (f" - {line.quantity}" if line.quantity else "")
+            text += f" (expected {say_date(line.due_date)})" if line.due_date else ""
         else:
             text = line.line
         out.append((text[:240], line))
+    if not out and page is not None:
+        for fact in page.facts or ():
+            if not fact.sources:
+                continue
+            m_line = re.match(r"^Line\s+\d+\s*:\s*(.+)$", (fact.text or "").strip())
+            if not m_line:
+                continue
+            body = m_line.group(1).strip()
+            if not body:
+                continue
+            out.append((body[:240], m.LateLine(line=body[:240], sources=[fact.sources[0]])))
+            if len(out) >= MAX_LINES:
+                break
     return out
 
 
@@ -236,7 +250,8 @@ def _chase(trail: m.PoTrail, page: Optional[m.ObjectPage]) -> m.Proposal:
                            "ship date", person=name, required=2,
                            facts=[("n", po), ("due", due_day), ("message", message_day),
                                   ("topic", topic)]
-                           + ([("confirmed", confirmed[0])] if confirmed else []),
+                           + ([("confirmed", confirmed[0])] if confirmed else [])
+                           + [("line_due", line.due_date) for _, line in lines if line.due_date],
                            lines=[text for text, _ in lines], specific=False)
     return m.Proposal(
         id=f"vendor_chase:{trail.subject.object_id}", kind="vendor_chase",

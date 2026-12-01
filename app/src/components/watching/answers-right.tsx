@@ -1,9 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { MeasureCandidates } from "@/components/watching/measure-candidates";
 import { getAllFeedback, getFeedback, getGaps, getObserved, setFeedbackStatus } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
+import { formatDate, formatDateTime } from "@/lib/format";
 import { plainError } from "@/lib/errors";
 import type { AskDay, AskObserved, FeedbackEntry, FeedbackStatus, GapRow } from "@/lib/types";
 
@@ -22,7 +23,7 @@ export function thumbs(entries: Pick<FeedbackEntry, "rating" | "status">[]): { u
   return { up, down, waiting };
 }
 
-const seconds = (ms: number | null) => (ms === null ? "–" : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`);
+const seconds = (ms: number | null) => (ms === null ? "-" : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`);
 
 /** Pure: one day of the Ask in a line: how many were answered and failed, how long they took, how many reads they made. */
 export function dayWords(d: AskDay): string {
@@ -39,7 +40,8 @@ export function dayWords(d: AskDay): string {
 /** "Asked 12 times, no definition": the names Ask and Genie were asked for that nothing defines, most asked first. */
 export function gapWords(g: Pick<GapRow, "kind" | "name" | "asked" | "defined">): string {
   const times = g.asked === 1 ? "once" : `${g.asked} times`;
-  return `${g.name} (${g.kind}): asked ${times}, ${g.defined ? "defined since" : "no definition"}`;
+  const kind = (g.kind ?? "").replace(/_/g, " ");
+  return `${g.name} (${kind}): asked ${times}, ${g.defined ? "defined since" : "no definition"}`;
 }
 
 /**
@@ -85,8 +87,15 @@ export function AnswersRight() {
   const open = (gaps?.gaps ?? []).filter((g) => !g.defined);
   return (
     <section className="space-y-3" aria-label="What people said about answers" data-testid="answers-right">
-      <h3 className="text-[13px] font-semibold">What people said about answers</h3>
-      {problem && <p className="text-[13px]" role="alert">{problem}</p>}
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-[13px] font-semibold">What people said about answers</h3>
+        {entries && (
+          <Link href="/feedback?kind=answer" className={link}>
+            Open feedback triage
+          </Link>
+        )}
+      </div>
+      {problem && <p className="text-[13px] text-late" role="alert">{problem}</p>}
       {entries === null && !problem && <p className="text-[13px] text-muted">Reading</p>}
       {entries && (
         <p className="text-[13px]" data-testid="answers-thumbs">
@@ -95,10 +104,14 @@ export function AnswersRight() {
       )}
       {seen && !seen.available && <p className="text-[13px] text-muted" data-testid="observed-off">How long answers took cannot be read now.</p>}
       {seen?.available && (
-        <div className="space-y-1" data-testid="answers-observed">
+        <div className="space-y-1.5" data-testid="answers-observed">
           <h4 className="text-[13px] font-semibold">How the Ask has been doing</h4>
-          <ul className="text-[13px]">
-            {seen.days.filter((_, i) => allDays || i < 7).map((d) => <li key={d.day}><span className="num">{d.day}</span>: {dayWords(d)}</li>)}
+          <ul className="divide-y divide-border/50 text-[13px]">
+            {seen.days.filter((_, i) => allDays || i < 7).map((d) => (
+              <li key={d.day} className="py-1" title={formatDate(d.day, { short: true }) || d.day}>
+                <span className="num font-medium">{d.day}</span>: {dayWords(d)}
+              </li>
+            ))}
           </ul>
           {seen.days.length > 7 && <button type="button" className={link} onClick={() => setAllDays((a) => !a)}>{allDays ? "Show the last 7 days" : `Show all ${seen.days.length} days`}</button>}
           {seen.failures.length > 0 && (

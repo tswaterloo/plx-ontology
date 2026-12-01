@@ -7,10 +7,10 @@
 #   with its groups from /etc/group at each start (user units until 11-15: a user manager
 #   started before that user joined plx-state ran them without it and they could not open
 #   the capture stores the API user shares; the old user units are removed here):
-#     plx-sheet-readings.timer   daily 02:40 ET   sheet readings (alert rules' not_set_up -> data)
-#     plx-system-activity.timer  daily 02:50 ET   per-system activity snapshot, 13 weeks
-#     plx-team-activity.timer    daily 03:30 ET   Team view snapshot (people, days, systems)
-#     plx-work-graph.timer       Sunday 03:30 ET  role owners from what people did, 13 weeks
+#     plx-sheet-readings.timer   daily 02:50 ET   sheet readings (alert rules' not_set_up -> data)
+#     plx-system-activity.timer  daily 03:05 ET   per-system activity snapshot, 13 weeks
+#     plx-team-activity.timer    hourly :25 ET    Team view snapshot (people, days, systems)
+#     plx-work-graph.timer       Sunday 04:05 ET  role owners from what people did, 13 weeks
 #     plx-proactive-whole.timer  every 4 h        whole-store proactive rules (not in after_build.sh)
 #     plx-backup.timer           03:15 ET         nightly backup set
 #     plx-restore-test.timer     04:30 ET         restore test of the newest set
@@ -24,10 +24,11 @@
 #                                company (Templates), decided per reader at read; capture read-only
 #     plx-link-marks.timer       10 min after the last run: ontology.link_marks rebuilt when stale
 #                                (the delta units and the API start no build of their own)
-#     plx-qbank-refresh.timer    daily 02:30 ET   Ask question bank: every item's truth re-read from the served
-#                                data (evals/qbank; plx_eval, read-only; writes only QBANK_DIR)
+#     plx-qbank-refresh.timer    daily 02:35 ET   Ask question bank: every item's truth re-read from the served
+#                                data on Spark standby (evals/qbank; plx_eval, read-only; writes only QBANK_DIR)
 #     plx-labour.timer           daily 05:40 ET   labour-hours build (department and week totals; capture read-only)
-#     plx-doc-style.timer        daily 04:50 ET   each person's document templates re-learned from what they
+#     plx-assist-score.timer     daily 04:50 ET   Assist nightly model-free score (matters vs actions, 7 days; read-only)
+#     plx-doc-style.timer        daily 05:00 ET   each person's document templates re-learned from what they
 #                                sent (Templates "learned from your documents"; capture read-only)
 #     plx-learning.timer         hourly :17       what each person's replies and edits of drafts teach their
 #                                next Autopilot drafts (operating/learning.py; stores read-only)
@@ -55,7 +56,7 @@ dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
 render=$here/../render.py
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 MOVED_USER_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph"
-SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-own-issued plx-people-excluded plx-answer-bank plx-business-views plx-alerts plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-precedents plx-assist-plan plx-source-coverage plx-qbank-refresh plx-link-marks"
+SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-own-issued plx-people-excluded plx-answer-bank plx-business-views plx-alerts plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-workflows plx-assist-routines plx-assist-precedents plx-assist-plan plx-assist-prepared plx-assist-score plx-source-coverage plx-qbank-refresh plx-link-marks"
 SYS_PATHS="plx-autopilot-follow plx-assist-readings-fresh"                 # also started by a .path unit
 RETIRED_SYS_UNITS="plx-autopilot-fast plx-comms-findings"               # no longer shipped: stopped and removed
 SYS_DAEMONS="plx-autopilot-fast-serve"                 # a service that runs continuously

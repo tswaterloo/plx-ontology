@@ -74,7 +74,8 @@ class Build(unittest.TestCase):
                 matter(2, channel="teams", due=NOW + timedelta(days=1)),
             ],
         }
-        with patch("operator_api.open_work_tool.store", return_value=store):
+        with patch("operator_api.open_work_tool.store", return_value=store), \
+                patch.object(hn, "_et_now", return_value=(NOW, NOW.date())):
             got = hn.build(MockBackend(), reader(), None)
         ids = {i.id for i in got.items}
         self.assertIn("matter:" + f"{2:024x}", ids)
@@ -337,7 +338,12 @@ class Build(unittest.TestCase):
             ),
         )
         got = hn._alert_item(bi)
-        self.assertEqual(got.line, bi.summary)
+        # Redundant leading customer possessive ("PHILLIP ADAM INC (NA)'s ") is stripped cleanly
+        # so the card never renders "'s price..." below the customer title.
+        self.assertEqual(
+            got.line,
+            "Price for Bottle 500ml dropped 28% (CAD per EA) against the 180 days before.",
+        )
         self.assertEqual(got.ask, bi.next_action.text)
         self.assertEqual(hn.SOURCE_WORDS["mc"], "Mission Control")
 
@@ -406,8 +412,8 @@ class Build(unittest.TestCase):
             )
         )
 
-        self.assertEqual((drop.section, drop.event_type, drop.badge), ("financials", "customer_price_drop", "Price drop"))
-        self.assertEqual((below_ok.section, below_ok.event_type, below_ok.badge), ("financials", "price_below_cost", "Below cost"))
+        self.assertEqual((drop.section, drop.event_type, drop.badge), ("pricing", "customer_price_drop", "Price drop"))
+        self.assertEqual((below_ok.section, below_ok.event_type, below_ok.badge), ("pricing", "price_below_cost", "Below cost"))
         self.assertEqual(below_ok.amount.amount, "1200.00")
         self.assertEqual((lot_hold.section, lot_hold.badge), ("holds", "Batch hold"))
         self.assertEqual((aging_hold.section, aging_hold.badge), ("holds", "Quality hold"))
@@ -438,7 +444,7 @@ class Build(unittest.TestCase):
 
         # 23% of cost (>2x cost-to-revenue): flagged to verify unit cost before treating as margin loss
         low = below("bc-23", 23)
-        self.assertEqual(low.section, "financials")
+        self.assertEqual(low.section, "pricing")
         self.assertEqual(low.badge, "Verify unit cost")
         self.assertIn("unit cost", (low.ask or "").lower())
         self.assertEqual(low.state, "open")
@@ -581,7 +587,8 @@ class Build(unittest.TestCase):
         self.assertEqual(wait_item.person, "Ricardo")
         self.assertEqual(wait_item.title, "Portal write endpoints and key in staging")
         self.assertEqual(wait_item.action_label, "Waiting on Ricardo")
-        self.assertEqual(wait_item.line, "Only you can see this.")
+        self.assertEqual(wait_item.line, "")
+        self.assertNotIn("Only you can see this", wait_item.line)
         self.assertNotIn("no typical reply time", wait_item.line.lower())
         self.assertNotIn("Ricardo:", wait_item.line)
 
@@ -628,7 +635,8 @@ class Build(unittest.TestCase):
         self.assertEqual(qc_item.title, "Lot BC-25295D rejected (AA-NA650)")
         self.assertEqual(qc_item.badge, "QC hold")
         self.assertEqual(qc_item.person, "Tiger Hospitality LLC")
-        self.assertEqual(qc_item.line, "1 open order affected\nOnly you can see this.")
+        self.assertEqual(qc_item.line, "1 open order affected")
+        self.assertNotIn("Only you can see this", qc_item.line)
         self.assertNotIn("QC hold or fail", qc_item.title + qc_item.line)
         self.assertNotIn("\u2014", qc_item.title + qc_item.line)
 
@@ -1148,26 +1156,27 @@ class Build(unittest.TestCase):
 
     def test_universal_home_item_state_close_snooze_and_restore_route(self):
         client = signed_in()
-        before = client.get("/api/home/needs").json()
-        target_id = next(i["id"] for i in before["items"] if i["id"].startswith("alert:"))
+        with patch.object(hn, "_et_now", return_value=(NOW, NOW.date())):
+            before = client.get("/api/home/needs").json()
+            target_id = next(i["id"] for i in before["items"] if i["id"].startswith("alert:"))
 
-        closed = client.post("/api/home/item-state", json={"item_id": target_id, "state": "closed"})
-        self.assertEqual(closed.status_code, 200, closed.text)
-        self.assertEqual(closed.json()["state"], "closed")
-        after_close = client.get("/api/home/needs").json()
-        self.assertNotIn(target_id, [i["id"] for i in after_close["items"]])
+            closed = client.post("/api/home/item-state", json={"item_id": target_id, "state": "closed"})
+            self.assertEqual(closed.status_code, 200, closed.text)
+            self.assertEqual(closed.json()["state"], "closed")
+            after_close = client.get("/api/home/needs").json()
+            self.assertNotIn(target_id, [i["id"] for i in after_close["items"]])
 
-        restored = client.post("/api/home/item-state", json={"item_id": target_id, "state": "open"})
-        self.assertEqual(restored.status_code, 200, restored.text)
-        after_restore = client.get("/api/home/needs").json()
-        self.assertIn(target_id, [i["id"] for i in after_restore["items"]])
+            restored = client.post("/api/home/item-state", json={"item_id": target_id, "state": "open"})
+            self.assertEqual(restored.status_code, 200, restored.text)
+            after_restore = client.get("/api/home/needs").json()
+            self.assertIn(target_id, [i["id"] for i in after_restore["items"]])
 
-        # Snooze hides the item too
-        snoozed = client.post("/api/home/item-state", json={"item_id": target_id, "state": "snoozed"})
-        self.assertEqual(snoozed.status_code, 200, snoozed.text)
-        self.assertIsNotNone(snoozed.json()["until"])
-        after_snooze = client.get("/api/home/needs").json()
-        self.assertNotIn(target_id, [i["id"] for i in after_snooze["items"]])
+            # Snooze hides the item too
+            snoozed = client.post("/api/home/item-state", json={"item_id": target_id, "state": "snoozed"})
+            self.assertEqual(snoozed.status_code, 200, snoozed.text)
+            self.assertIsNotNone(snoozed.json()["until"])
+            after_snooze = client.get("/api/home/needs").json()
+            self.assertNotIn(target_id, [i["id"] for i in after_snooze["items"]])
 
     def test_home_item_state_propagates_to_assist_autopilot_and_watcher_with_reopen_and_clamp(self):
         from operator_api import assist_routes
@@ -1321,8 +1330,9 @@ class Build(unittest.TestCase):
         self.assertEqual(oct21_item.basis_at, oct21_brief.since)
 
         cur, old = hn.split_older([stale_with_recent_seen, oct21_item], now=NOW)
-        self.assertEqual(cur, [])
-        self.assertEqual({r.id for r in old}, {"alert:so-late-1", "alert:lot-oct21"})
+        # Active lot_on_hold stays visible in current; stale non-hold alert folds into older
+        self.assertEqual([r.id for r in cur], ["alert:lot-oct21"])
+        self.assertEqual([r.id for r in old], ["alert:so-late-1"])
 
         # Vince's 1d, 3d, 6d earlier due_at < basis_at conversations are all cleared; valid future/same-day & tasks stay
         for delta_days in (1, 3, 6):
@@ -1345,7 +1355,7 @@ class Route(unittest.TestCase):
         self.assertEqual(got.status_code, 200, got.text)
         body = got.json()
         self.assertEqual(body["total"], len(body["items"]))
-        self.assertEqual(body["older_after_days"], 90)
+        self.assertEqual(body["older_after_days"], hn.STALE_ALERT_DAYS)
         self.assertIn(body["status"], ("ok", "partial", "stale"))
         self.assertTrue(body["items"])
         self.assertEqual(sum(f["count"] for f in body["sources"]), body["total"])

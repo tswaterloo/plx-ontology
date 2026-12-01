@@ -1,6 +1,6 @@
 "use client";
 
-import { Download } from "lucide-react";
+import { Download } from "@/lib/icons";
 import { useState } from "react";
 import { saveExcel } from "@/components/charts/export";
 import { plainError } from "@/lib/errors";

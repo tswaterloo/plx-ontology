@@ -18,12 +18,14 @@ readings are never turned into wait or promise matters. One statement per bulk s
 loop.
 Evidence: isolated-fixture (``operating/tests/test_assist_waits.py``); live-unverified."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import datetime as dt
 import json
 import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from operating.crypto import app_seal
 SCHEMA = "assist"
 SAME_EVENT_WINDOW_SECONDS = 120.0
 
@@ -412,7 +414,15 @@ def _build_conv_enrichment(
     }
 
 
-_CANDIDATES = f"""
+def _candidates_sql() -> str:
+    """The candidates statement; the reading's said text and quote opened in the database
+    when sealed (``app_seal.opened_sql``: exactly today's SQL while off)."""
+    said = app_seal.opened_sql("n.said", "assist.readings", "waiting_on", "n", column_sql=(
+        "CASE n.kind WHEN 'wait' THEN 'waiting_on' ELSE 'promise' END"))
+    summary = app_seal.opened_sql("n.summary", "assist.readings", "summary", "n")
+    act = app_seal.opened_sql("n.act", "assist.readings", "act", "n")
+    quote = app_seal.opened_sql("n.quote", "assist.readings", "quote", "n")
+    return f"""
 WITH k AS (
   SELECT r.*, v.kind, v.said, coalesce(r.thread_key, r.message_key) AS tk
   FROM {SCHEMA}.readings r
@@ -425,7 +435,7 @@ mine AS (SELECT o.mailbox, o.addrs FROM biz.mailbox_owners o),
 -- else in the thread, for each earlier promise the seconds to the person's next message
 pairs AS (
   SELECT k.sender_person AS person, k.kind,
-         extract(epoch FROM (SELECT min(e.received_at) FROM biz.emails e
+         extract(epoch FROM (SELECT min(e.received_at) FROM {_comms_rel('emails')} e
               WHERE k.source = 'emails' AND e.thread = k.thread_key AND e.received_at > k.said_at
                 AND ((k.kind = 'wait' AND NOT lower(e.sender) = ANY (SELECT lower(a) FROM mine m,
                           unnest(m.addrs) a WHERE m.mailbox = k.sender_person))
@@ -435,17 +445,17 @@ pairs AS (
   FROM k),
 lag AS (SELECT person, kind, percentile_cont(0.75) WITHIN GROUP (ORDER BY secs) AS p75
         FROM pairs WHERE secs IS NOT NULL GROUP BY 1, 2)
-SELECT n.sender_person, n.kind, n.tk, n.source, n.message_key, n.said_at, n.said,
+SELECT n.sender_person, n.kind, n.tk, n.source, n.message_key, n.said_at, {said},
        n.due, due.at AS due_at, coalesce(n.counterpart, ''), n.counterpart_party,
-       n.summary, n.act, n.quote,
+       {summary}, {act}, {quote},
        coalesce((SELECT jsonb_agg(DISTINCT a) FROM (
-           SELECT unnest(e.audience_keys) AS a FROM biz.emails e WHERE e.handle = ANY(n.handles)
-           UNION ALL SELECT unnest(t.audience_keys) FROM biz.teams_messages t
+           SELECT unnest(e.audience_keys) AS a FROM {_comms_rel('emails')} e WHERE e.handle = ANY(n.handles)
+           UNION ALL SELECT unnest(t.audience_keys) FROM {_comms_rel('teams_messages')} t
            WHERE t.handle = ANY(n.handles)) z), '[]'::jsonb) AS audiences,
        coalesce((SELECT jsonb_agg(DISTINCT mk) FROM (
            SELECT jsonb_array_elements_text(rm::jsonb) AS mk FROM (
-             SELECT unnest(e.rec_marks) AS rm FROM biz.emails e WHERE e.handle = ANY(n.handles)
-             UNION ALL SELECT unnest(t.rec_marks) FROM biz.teams_messages t
+             SELECT unnest(e.rec_marks) AS rm FROM {_comms_rel('emails')} e WHERE e.handle = ANY(n.handles)
+             UNION ALL SELECT unnest(t.rec_marks) FROM {_comms_rel('teams_messages')} t
              WHERE t.handle = ANY(n.handles)) y) z), '[]'::jsonb) AS markings,
        e_info.sender, e_info.subject, coalesce(e_info.to_addresses, '{{}}'::text[]),
        t_info.sender, t_info.subject,
@@ -455,50 +465,62 @@ LEFT JOIN lag l ON l.person = n.sender_person AND l.kind = n.kind
 CROSS JOIN LATERAL (SELECT coalesce(((n.due + 1)::timestamp AT TIME ZONE %(tz)s),
                                     n.said_at + l.p75 * interval '1 second') AS at) due
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject, e.to_addresses FROM biz.emails e
+    SELECT e.sender, e.subject, e.to_addresses FROM {_comms_rel('emails')} e
     WHERE n.source = 'emails' AND e.handle = ANY(n.handles) LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM biz.teams_messages t
+    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
     WHERE n.source = 'teams_messages' AND t.handle = ANY(n.handles) LIMIT 1
 ) t_info ON true"""
 
-_OPEN_CONVERSATIONS = f"""
+_MT = "assist.matters"
+
+
+def _open_kind_sql(kind: str) -> str:
+    """The open or unverified matters of ``kind`` (their sealed columns opened in the
+    statement: ``app_seal.relation``; exactly today's statement while off)."""
+    return f"""
 SELECT matter_id, owner_person, subject_key, sources, basis_at, title, detail,
        next_act, due_at, counterpart, counterpart_party
-FROM {SCHEMA}.matters
-WHERE kind = 'conversation' AND state IN ('open', 'unverified')"""
+FROM {app_seal.relation(_MT, named=True)}
+WHERE kind = '{kind}' AND state IN ('open', 'unverified')"""
 
-_OPEN_PROMISES = f"""
-SELECT matter_id, owner_person, subject_key, sources, basis_at, title, detail,
-       next_act, due_at, counterpart, counterpart_party
-FROM {SCHEMA}.matters
-WHERE kind = 'promise' AND state IN ('open', 'unverified')"""
 
-_ENRICH_CONVERSATIONS = f"""
+def _enrich_sql() -> str:
+    """Merge commitments into conversation matters: written sealed when the switch is on (the
+    detail and the commitment's words in sources), compared opened."""
+    seal = lambda expr, col: app_seal.sealed_sql(expr, _MT, col, "m")   # noqa: E731
+    mo = lambda col: app_seal.opened_sql(f"m.{col}", _MT, col, "m")      # noqa: E731
+    return f"""
 WITH x AS (SELECT * FROM jsonb_to_recordset(%(rows)s::jsonb) AS x(
     matter_id text, sources jsonb, due_at timestamptz, next_act text,
     counterpart text, counterpart_party text, detail text)),
 upd AS (
   UPDATE {SCHEMA}.matters m SET
-      sources = x.sources,
+      sources = {seal('x.sources', 'sources')},
       due_at = x.due_at,
       next_act = x.next_act,
       counterpart = x.counterpart,
       counterpart_party = x.counterpart_party,
-      detail = x.detail
+      detail = {seal('x.detail', 'detail')}
   FROM x
   WHERE m.matter_id = x.matter_id
-    AND (m.sources IS DISTINCT FROM x.sources
+    AND ({mo('sources')} IS DISTINCT FROM x.sources
       OR m.due_at IS DISTINCT FROM x.due_at
       OR m.next_act IS DISTINCT FROM x.next_act
       OR m.counterpart IS DISTINCT FROM x.counterpart
       OR m.counterpart_party IS DISTINCT FROM x.counterpart_party
-      OR m.detail IS DISTINCT FROM x.detail)
+      OR {mo('detail')} IS DISTINCT FROM x.detail)
   RETURNING m.matter_id)
 SELECT count(*) FROM upd"""
 
-_UPSERT_WAITS = f"""
+def _upsert_waits_sql() -> str:
+    row = {"matter_id": "left(encode(sha256(convert_to(x.owner_person || '|' || x.kind || '|' || "
+                        "x.subject_key, 'UTF8')), 'hex'), 24)", "owner_person": "x.owner_person"}
+    seal = lambda expr, col: app_seal.sealed_sql(expr, _MT, col, row)   # noqa: E731
+    title = app_seal.opened_sql("m.title", _MT, "title", "m")
+    excluded = app_seal.opened_sql("EXCLUDED.title", _MT, "title", "EXCLUDED")
+    return f"""
 WITH x AS (SELECT * FROM jsonb_to_recordset(%(rows)s::jsonb) AS x(
     owner_person text, kind text, subject_key text, sources jsonb, basis_at timestamptz,
     title text, detail text, next_act text, due_at timestamptz, counterpart text,
@@ -509,7 +531,7 @@ up AS (
       title, detail, next_act, due_at, counterpart, counterpart_party, audiences, markings)
   SELECT left(encode(sha256(convert_to(x.owner_person || '|' || x.kind || '|' || x.subject_key, 'UTF8')),
               'hex'), 24),
-         x.owner_person, x.kind, x.subject_key, x.sources, x.basis_at, x.title, x.detail,
+         x.owner_person, x.kind, x.subject_key, {seal('x.sources', 'sources')}, x.basis_at, {seal('x.title', 'title')}, {seal('x.detail', 'detail')},
          x.next_act, x.due_at, x.counterpart, x.counterpart_party, x.audiences, x.markings
   FROM x
   ON CONFLICT (owner_person, kind, subject_key) DO UPDATE SET
@@ -532,8 +554,8 @@ up AS (
       plan_status = CASE WHEN m.basis_at < EXCLUDED.basis_at THEN 'none' ELSE m.plan_status END
   WHERE m.basis_at < EXCLUDED.basis_at
      OR (m.state = 'open' AND m.kind = 'wait'
-         AND (m.title ILIKE 'No answer yet from %%'
-              OR m.title IS DISTINCT FROM EXCLUDED.title
+         AND ({title} ILIKE 'No answer yet from %%'
+              OR {title} IS DISTINCT FROM {excluded}
               OR (m.counterpart = '' AND EXCLUDED.counterpart <> '')))
   RETURNING m.matter_id, m.basis_at, (xmax = 0) AS fresh),
 logged AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
@@ -551,17 +573,17 @@ WITH m AS (
   FROM {SCHEMA}.matters m WHERE m.kind IN ('wait', 'promise') AND m.state = 'open'),
 v AS (
   SELECT m.matter_id, CASE
-    WHEN m.src = 'emails' AND m.kind = 'wait' AND EXISTS (SELECT 1 FROM biz.emails e
+    WHEN m.src = 'emails' AND m.kind = 'wait' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
          WHERE e.thread = m.subject_key AND e.received_at > m.basis_at
            AND NOT lower(e.sender) = ANY (SELECT lower(a) FROM unnest(m.mine) a)) THEN 'answered'
-    WHEN m.src = 'emails' AND m.kind = 'promise' AND EXISTS (SELECT 1 FROM biz.emails e
+    WHEN m.src = 'emails' AND m.kind = 'promise' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
          WHERE e.thread = m.subject_key AND e.received_at > m.basis_at
            AND lower(e.sender) = ANY (SELECT lower(a) FROM unnest(m.mine) a)) THEN 'kept'
     WHEN m.src = 'teams_messages' AND m.kind = 'wait' AND EXISTS (SELECT 1
-         FROM biz.teams_messages t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
+         FROM {_comms_rel('teams_messages')} t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
            AND t.sender LIKE '{{%%' AND t.sender::jsonb->>'id' <> m.owner_person) THEN 'answered'
     WHEN m.src = 'teams_messages' AND m.kind = 'promise' AND EXISTS (SELECT 1
-         FROM biz.teams_messages t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
+         FROM {_comms_rel('teams_messages')} t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
            AND t.sender LIKE '{{%%' AND t.sender::jsonb->>'id' = m.owner_person) THEN 'kept'
     END AS why FROM m),
 upd AS (UPDATE {SCHEMA}.matters mm SET state = 'done', done_reason = v.why, done_at = now()
@@ -575,7 +597,7 @@ def _load_open_conversations(pg: Any) -> dict[str, list[dict[str, Any]]]:
     cols = ("matter_id", "owner_person", "subject_key", "sources", "basis_at", "title",
             "detail", "next_act", "due_at", "counterpart", "counterpart_party")
     by_owner: dict[str, list[dict[str, Any]]] = {}
-    for row in pg.execute(_OPEN_CONVERSATIONS).fetchall():
+    for row in pg.execute(_open_kind_sql("conversation")).fetchall():
         d = dict(zip(cols, row))
         by_owner.setdefault(d["owner_person"], []).append(d)
     return by_owner
@@ -595,7 +617,7 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
     from operating import assist_matters as am
     from operating.assist_readings import is_automated_system_alert
 
-    rows = pg.execute(_CANDIDATES, {"tz": tz}).fetchall()
+    rows = pg.execute(_candidates_sql(), {"tz": tz}).fetchall()
     if not rows:
         return {"changed": 0, "opened": 0, "merged_into_conversation": 0, "system_noise_skipped": 0}
 
@@ -693,13 +715,15 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
 
     enriched_count = 0
     if enrichments:
+        am.prepare_keys(pg)
         enriched_count = int(
-            pg.execute(_ENRICH_CONVERSATIONS, {"rows": json.dumps(list(enrichments.values()), default=str)}).fetchone()[0]
+            pg.execute(_enrich_sql(), {"rows": json.dumps(list(enrichments.values()), default=str)}).fetchone()[0]
         )
 
     changed, opened = 0, 0
     if upserts:
-        row = pg.execute(_UPSERT_WAITS, {"rows": json.dumps(upserts, default=str)}).fetchone()
+        am.prepare_keys(pg, [u.get("owner_person") for u in upserts])
+        row = pg.execute(_upsert_waits_sql(), {"rows": json.dumps(upserts, default=str)}).fetchone()
         changed, opened = int(row[0]), int(row[1])
 
     return {
@@ -719,7 +743,7 @@ def reconcile_duplicate_promises(pg: Any) -> dict[str, int]:
 
     cols = ("matter_id", "owner_person", "subject_key", "sources", "basis_at", "title",
             "detail", "next_act", "due_at", "counterpart", "counterpart_party")
-    promises = [dict(zip(cols, r)) for r in pg.execute(_OPEN_PROMISES).fetchall()]
+    promises = [dict(zip(cols, r)) for r in pg.execute(_open_kind_sql("promise")).fetchall()]
     if not promises:
         return {"merged": 0}
     open_convs = _load_open_conversations(pg)
@@ -768,7 +792,8 @@ def reconcile_duplicate_promises(pg: Any) -> dict[str, int]:
         })
 
     if enrichments:
-        pg.execute(_ENRICH_CONVERSATIONS, {"rows": json.dumps(list(enrichments.values()), default=str)})
+        am.prepare_keys(pg)
+        pg.execute(_enrich_sql(), {"rows": json.dumps(list(enrichments.values()), default=str)})
     if verdicts:
         am.set_states(pg, verdicts)
     return {"merged": len(verdicts)}

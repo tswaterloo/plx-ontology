@@ -72,7 +72,14 @@ def inbox_stamp(view: Any) -> Optional[tuple]:
     (``last_visit_of``): one reader's visit never makes every reader's Home read again."""
     from operating.proactive_engine import inbox_path   # tests patch it there
     path = getattr(getattr(view, "store_status", None), "store_path", None)
-    return None if path is None else inbox_state(inbox_path(path))
+    if path is None:
+        return None
+    inbox = inbox_path(path)
+    files = inbox_files(inbox)
+    size = files[0][1] if files[0] is not None else 0
+    # On large production inboxes (>4 MiB, ~146 MB live), hashing synchronously adds >1.2 s
+    # to cold trail / label-revision requests; compute in the background and return instantly.
+    return inbox_content(inbox, files, wait=size < 4 * 1024 * 1024)
 
 
 def inbox_state(inbox: Path, wait: bool = True) -> tuple:
@@ -544,6 +551,140 @@ def _refusal(code: Optional[str]) -> str:
     return f"the amounts could not be read ({words or 'refused'})"
 
 
+def plx_page_rows(view: Any, reads: Sequence[Mapping[str, Any]], *, ids: bool = False
+                  ) -> Optional[tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]]:
+    """Run named door-scoped SQL reads via ``plx.page`` on ``view``. Returns ``None`` when
+    ``plx.page`` is unavailable or errors (callers cleanly fall back to graph reads)."""
+    tools = getattr(view, "tools", None)
+    if tools is not None and "plx.page" not in tools:
+        return None
+    try:
+        args: dict[str, Any] = {"reads": list(reads)}
+        if ids:
+            args["ids"] = True
+        got = view._call("plx.page", args) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(got, Mapping) or got.get("error") or not isinstance(got.get("reads"), Mapping):
+        return None
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name, block in got["reads"].items():
+        if not isinstance(block, Mapping):
+            continue
+        cols = block.get("columns") or []
+        out[str(name)] = [dict(zip(cols, r)) for r in (block.get("rows") or ())]
+    return out, (got.get("ids") if isinstance(got.get("ids"), Mapping) else {})
+
+
+def plx_page_resolve(view: Any, view_name: str, oid: str) -> Optional[str]:
+    """Resolve an ``object_id`` to its canonical business-view ``handle`` via ``plx.page``."""
+    tools = getattr(view, "tools", None)
+    if tools is not None and "plx.page" not in tools:
+        return None
+    try:
+        got = view._call("plx.page", {"resolve": {"view": view_name, "object_id": oid}}) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(got, Mapping) or got.get("error"):
+        return None
+    h = got.get("handle")
+    return str(h) if isinstance(h, str) and h else None
+
+
+def _customer_summary_pg(backend: "WorkspaceBackend", view: Any, oid: str, today: date
+                         ) -> Optional[tuple[m.CustomerSummary, dict[str, str], dict[str, str]]]:
+    """Fast (~20ms) door-scoped Postgres path for Customer summaries, reconciling
+    multi-currency YTD revenue, open orders (without FileMaker PO-only ghosts or BC pilot
+    double-counts), and canonical AR truth identically across drawer and full page."""
+    handle = plx_page_resolve(view, "customers", oid)
+    if not handle:
+        return None
+    day = today.isoformat()
+    key = {"handle": handle, "chain": ""}
+    got = plx_page_rows(view, [
+        {"name": "customer_accounts", "params": key},
+        {"name": "customer_open_orders", "params": {**key, "limit": 25}},
+        {"name": "customer_open_totals", "params": key},
+        {"name": "customer_owed", "params": key},
+        {"name": "customer_sales_years", "params": {**key, "as_of": day}},
+        {"name": "customer_invoices", "params": {**key, "limit": 10}},
+    ], ids=True)
+    if got is None:
+        return None
+    rows, ids = got
+    accounts = rows.get("customer_accounts") or []
+    if not accounts:
+        return None
+    out = m.CustomerSummary()
+    year = today.year
+    for r in rows.get("customer_sales_years") or ():
+        cur = r.get("currency")
+        ytd = r.get("this_year")
+        if cur and ytd is not None:
+            money = _decimal_money(ytd, cur)
+            if money is not None and Decimal(money.amount) != 0:
+                out.revenue.append(m.CustomerAmount(
+                    label="Invoiced sales", period=f"{year} YTD",
+                    money=money, count=0, system="Sage", sources=[]))
+    open_totals = rows.get("customer_open_totals") or []
+    out.open_orders = sum(int(r.get("orders") or 0) for r in open_totals)
+    open_rows = rows.get("customer_open_orders") or []
+    of_record_pos = {
+        str(o.get("customer_po") or "").strip()
+        for o in open_rows
+        if o.get("of_record") is True and str(o.get("customer_po") or "").strip()
+    }
+    orders_map: dict[str, str] = {}
+    status_map: dict[str, str] = {}
+    open_list: list[m.OrderRow] = []
+    for o in open_rows[:CUSTOMER_ROWS]:
+        num = str(o.get("order_number") or "").strip()
+        if not num:
+            continue
+        oh = str(o.get("handle") or "")
+        rec = ids.get(oh) if isinstance(ids, Mapping) else None
+        target_oid = str(rec["object_id"]) if isinstance(rec, Mapping) and rec.get("object_id") else oh or num
+        target_type = str(rec["object_type"]) if isinstance(rec, Mapping) and rec.get("object_type") else "SalesOrder"
+        cpo = str(o.get("customer_po") or "").strip()
+        is_mirror = (
+            o.get("of_record") is False
+            and str(o.get("source_systems") or "").strip().lower() == "bc"
+            and cpo in of_record_pos
+        )
+        lbl = f"{num} (BC pilot mirror)" if is_mirror else num
+        amt = _decimal_money(o.get("value"), o.get("value_currency")) if o.get("value") is not None else None
+        ord_day = str(o["order_date"])[:10] if o.get("order_date") is not None else None
+        orders_map[target_oid] = num
+        status_map[num] = "Open"
+        open_list.append(m.OrderRow(
+            object_id=target_oid, label=lbl, open_url=object_url(target_type, target_oid),
+            date=ord_day, status="Open", amount=amt,
+            amount_note=None if amt is not None else "value not recorded",
+            sources=[backend._source(view, oh)] if oh else []))
+    out.open_list = open_list
+    out.recent_orders = []
+    out.orders_total = out.open_orders
+    kind = oid.split(":", 1)[0]
+    twins = [obj for direction in ("forward", "reverse") for obj in (view._call(
+        "plx.around", {"from": oid, "tier_floor": "verified", "limit": 10, "path": [
+            {"link_type": f"{kind}.same_record_as", "direction": direction}]}
+    ) or {}).get("objects") or ()]
+    seen: set[str] = set()
+    for obj in twins:
+        if not isinstance(obj, Mapping) or obj.get("object_id") in seen:
+            continue
+        seen.add(str(obj.get("object_id")))
+        if isinstance(obj.get("object_id"), str) and obj["object_id"] != oid:
+            otype = str(obj.get("object_type") or "Customer")
+            disp = clean_text(presentation.record_label(plain(obj.get("display")), otype, obj["object_id"]))
+            sys_word = system_word(obj["object_id"])
+            twin_lbl = disp if f"({sys_word})" in disp else f"{disp} ({sys_word})"
+            out.also_in.append(m.ObjectRef(
+                object_id=obj["object_id"], type=otype, label=twin_lbl,
+                open_url=object_url(otype, obj["object_id"])))
+    return out, orders_map, status_map
+
+
 def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
                      ) -> tuple[m.CustomerSummary, dict[str, str], dict[str, str]]:
     """A customer's revenue, open and recent orders, contacts and copies in other systems,
@@ -553,6 +694,9 @@ def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
     system is listed to open, not added in. Also returns the orders' displays by object
     id and their statuses by number (the timeline names them)."""
     today = backend.today() if backend.today is not None else date.today()
+    fast = _customer_summary_pg(backend, view, oid, today)
+    if fast is not None:
+        return fast
     since = (today - timedelta(days=CUSTOMER_DAYS)).isoformat()
     period = f"last 12 months (since {since})"
     out = m.CustomerSummary()
@@ -591,8 +735,8 @@ def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
                     n = len(zeroed)
                     out.not_established.append(
                         f"{label}, {period}: {'at least ' if n >= 50 else ''}"
-                        f"{n} order{'' if n == 1 else 's'} hold a total of 0 and add "
-                        "nothing to it")
+                        f"{n} order{'' if n == 1 else 's'} {'holds' if n == 1 else 'hold'} "
+                        f"a total of 0 and {'adds' if n == 1 else 'add'} nothing to it")
     handle, orders = _related(view, oid, CUSTOMER_ORDERS)
     status: dict[str, str] = {}
     if handle is not None and orders:
@@ -668,8 +812,10 @@ def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
             out.open_orders = sum(states[k] for k in open_states)
             if unread:
                 out.not_established.append(
-                    f"Open orders: {unread} order{'' if unread == 1 else 's'} hold a status "
-                    "not read as open or closed, and are not counted")
+                    f"Open orders: {unread} order{'' if unread == 1 else 's'} "
+                    f"{'holds' if unread == 1 else 'hold'} a status "
+                    "not read as open or closed, and "
+                    f"{'is' if unread == 1 else 'are'} not counted")
             if open_states:
                 out.open_list = _order_worth(backend, view, rows_of(
                     [{"property": "status", "op": "in",
@@ -759,6 +905,28 @@ def _order_worth(backend: "WorkspaceBackend", view: Any, rows: Sequence[m.OrderR
     return out
 
 
+_DEV_SCRIPT_RE = re.compile(
+    r"(?:^|/)(?:(?:verify|probe|backfill|produce|smoke|debug|check)[-_][^\s/]*\.(?:m?js|cjs|ts|tsx|py|sh|md|sql)$"
+    r"|pr-\d+[^\s/]*\.md$"
+    r"|[^\s/]+\.(?:mjs|cjs|tsx|jsx|py|sh)$)",
+    re.I,
+)
+
+
+def is_dev_script_doc(handle: Optional[str], title: Optional[str]) -> bool:
+    """True for internal engineering/QA scripts (e.g. ``verify-po100109-bc.mjs``,
+    ``pr-195-body.md``, ``repo://...``) that should never appear in business Documents or
+    Linked Activity on customer/PO record pages."""
+    if isinstance(handle, str) and handle.startswith("repo://"):
+        return True
+    name = str(title or "").strip()
+    if name and _DEV_SCRIPT_RE.search(name):
+        return True
+    if isinstance(handle, str) and _DEV_SCRIPT_RE.search(handle):
+        return True
+    return False
+
+
 def label_timeline(view: Any, page: m.ObjectPage, labels: Mapping[str, str],
                    status: Mapping[str, str], events: Sequence[Mapping[str, Any]]) -> None:
     """Each timeline row names the record it is about (an order's number) and, when
@@ -778,18 +946,62 @@ def label_timeline(view: Any, page: m.ObjectPage, labels: Mapping[str, str],
         read_status[oid] = next((plain(v.get("value")) for v in card.get("values") or ()
                                  if isinstance(v, Mapping) and v.get("property") == "status"),
                                 None)
+    # Identify a SalesInvoice's own order number so unrelated customer orders never leak into Activity
+    page_type = getattr(page, "type", "") or ""
+    inv_own_order: Optional[str] = None
+    if page_type == "SalesInvoice":
+        for f in getattr(page, "facts", None) or ():
+            m_ord = re.match(r"^Order number:\s*(.+)$", (f.text or "").strip(), re.I)
+            if m_ord:
+                inv_own_order = m_ord.group(1).strip().lower()
+                break
+    kept_rows: list[m.TimelineEvent] = []
     for row, about in zip(page.timeline, about_of):
-        if about is None:
+        src_handle = row.source.handle if row.source is not None else None
+        if is_dev_script_doc(src_handle, row.title):
             continue
-        name = clean_text(labels.get(about))
-        if not name or name == about:
-            continue   # no display to name it by: the row stays as it was
-        kind = words_of(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", about.split(":", 1)[0])).lower()
-        base_title = clean_text(row.title)
-        row.title = f"{base_title}: {kind} {name}" if name.lower() not in base_title.lower() else base_title
-        state = status.get(name) or words_of(read_status.get(about)).capitalize()
-        if state:
-            row.summary = f"Status: {clean_enum(state, 'status') or state}"
+        if about is not None:
+            about_type = about.split(":", 1)[0]
+            name = clean_text(labels.get(about))
+            if is_dev_script_doc(src_handle, name):
+                continue
+            # Never leak unrelated customer sales orders into a single SalesInvoice's Activity
+            if page_type == "SalesInvoice" and about_type == "SalesOrder" and inv_own_order and name:
+                if inv_own_order not in name.lower():
+                    continue
+            if name and name != about:
+                kind = words_of(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", about_type)).lower()
+                base_title = clean_text(row.title)
+                # Email/Teams events: use "Email <subject> received" (matching the UI's
+                # message-title convention) instead of "Received: email <subject>" so
+                # pluralizers never mangle subjects ("peses", "dropses").
+                if about_type == "Email" and base_title.lower() in ("received", "sent"):
+                    row.title = f"Email {name} {base_title.lower()}"
+                elif about_type in ("TeamsChatMessage", "TeamsChannelMessage") and base_title.lower() in ("received", "sent", "posted"):
+                    row.title = f"Teams message {name} {base_title.lower()}"
+                elif page_type == "AssemblyOrder" and about_type == "Batch":
+                    # Never emit "Manufactured:" / "Realized:" from an upstream bulk Batch
+                    # on an AssemblyOrder (which would falsely mark the AO as realized).
+                    row.title = f"Bulk batch {name} {base_title.lower()}"
+                else:
+                    row.title = f"{base_title}: {kind} {name}" if name.lower() not in base_title.lower() else base_title
+                state = status.get(name) or words_of(read_status.get(about)).capitalize()
+                if state:
+                    row.summary = f"Status: {clean_enum(state, 'status') or state}"
+        kept_rows.append(row)
+    # Collapse repeated timeline rows with identical visible (at, system, title, summary)
+    # so bulk line/sync timestamps (e.g. "5 Mar 2024" repeated 9 times) appear once.
+    deduped: list[m.TimelineEvent] = []
+    seen_rows: dict[tuple[Optional[str], str, str, Optional[str]], int] = {}
+    for row in kept_rows:
+        key = (row.at, row.system, row.title, row.summary)
+        prev_idx = seen_rows.get(key)
+        if prev_idx is None:
+            seen_rows[key] = len(deduped)
+            deduped.append(row)
+        elif row.own and not deduped[prev_idx].own:
+            deduped[prev_idx] = row
+    page.timeline = deduped
 
 
 def page_handles(value: Any) -> set[str]:
@@ -1100,7 +1312,24 @@ def reconciled_not_found(items: Sequence[m.NotFound], trail: Optional[m.Evidence
 MAX_ORDER_COPIES = 6
 
 
-def order_state(backend: Any, view: Any, oid: str) -> Optional[m.Fact]:
+def _card_has_link(card: Mapping[str, Any] | None, link_type: str, direction: str) -> bool:
+    """Whether ``card["linked_counts"]`` allows at least one link of ``(link_type, direction)``
+    to exist. Returns True when ``linked_counts`` is absent or malformed (fail safe: probe)."""
+    if not isinstance(card, Mapping):
+        return True
+    counts = card.get("linked_counts")
+    if not isinstance(counts, list):
+        return True
+    for item in counts:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("link_type") == link_type and item.get("direction") == direction:
+            return bool(item.get("count") or item.get("tiers"))
+    return False
+
+
+def order_state(backend: Any, view: Any, oid: str, *,
+                page: Mapping[str, Any] | None = None) -> Optional[m.Fact]:
     """The customer order's one state across its records (``sales_order_status``): this
     record and its settled identity copies in every system (the Sage order a FileMaker
     order is entered as, a BC posted copy), each by its own status word or code, and a
@@ -1109,10 +1338,15 @@ def order_state(backend: Any, view: Any, oid: str) -> Optional[m.Fact]:
     pages and the briefing never disagree. None when nothing could be read."""
     from operating import sales_order_status as so
 
+    root_card = page.get("card") if isinstance(page, Mapping) else None
+    if not isinstance(root_card, Mapping) or root_card.get("error"):
+        root_card = None
     members = [oid]
     try:
         for link in so.twin_links():
             for direction in ("forward", "reverse"):
+                if root_card is not None and not _card_has_link(root_card, link, direction):
+                    continue
                 got = view._call("plx.around", {
                     "from": oid, "tier_floor": "verified", "limit": MAX_ORDER_COPIES,
                     "path": [{"link_type": link, "direction": direction}]}) or {}
@@ -1122,8 +1356,11 @@ def order_state(backend: Any, view: Any, oid: str) -> Optional[m.Fact]:
         states, handles, closing = [], [], []
         for member in members[:MAX_ORDER_COPIES]:
             own: list[str] = []
-            card = view._call("plx.object", {"object_id": member,
-                                             "properties": list(so.READ_PROPS)}) or {}
+            if member == oid and root_card is not None:
+                card = root_card
+            else:
+                card = view._call("plx.object", {"object_id": member,
+                                                 "properties": list(so.READ_PROPS)}) or {}
             props: dict[str, list] = {}
             for value in card.get("values") or ():
                 if isinstance(value, Mapping) and value.get("property") in so.READ_PROPS:
@@ -1134,10 +1371,14 @@ def order_state(backend: Any, view: Any, oid: str) -> Optional[m.Fact]:
             handles += own
             fulfilled = False
             for link in so.FULFILLED_LINKS:
+                if not _card_has_link(card, link, "reverse"):
+                    continue
                 got = view._call("plx.around", {
                     "from": member, "tier_floor": "verified", "limit": 1,
                     "path": [{"link_type": link, "direction": "reverse"}]}) or {}
-                fulfilled = fulfilled or bool(got.get("objects"))
+                if got.get("objects"):
+                    fulfilled = True
+                    break
             states.append(so.record_status(props, binding=member.split(":")[1]
                                            if member.count(":") >= 2 else None,
                                            fulfilled=fulfilled))
@@ -1303,6 +1544,10 @@ def raw_type_label(kind: str) -> str | None:
         return None
     # "Portal silver supplier": the data layer's name is no business word
     label = re.sub(r"\s+", " ", re.sub(r"\bsilver\b", "", label or "", flags=re.I)).strip()
+    # Fix naive ".rstrip('s')" singularization artifacts from raw business table names
+    label = re.sub(r"\bentrie\b", "entry", label, flags=re.I)
+    label = re.sub(r"\bbatche\b", "batch", label, flags=re.I)
+    label = re.sub(r"\bdeliverie\b", "delivery", label, flags=re.I)
     return label if label else None
 
 

@@ -35,6 +35,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from operating.crypto import cells as _cells
 from operating.pg import business_views as bv
 from operating.pg import mail_owners, mail_said, swap_dependents, swap_lock
 from operating.pg.mail_owners import capture_db, mailbox_addresses  # noqa: F401 (callers)
@@ -576,7 +577,7 @@ def _current_values(write: Any, objects: Sequence[str], prop: str) -> dict[str, 
                 "ontology.object_versions v ON v.object_id = o.object_id AND "
                 "v.superseded_at IS NULL "
                 "JOIN ontology.value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-                "JOIN ontology.value_cells c ON c.src = s.src AND c.field = ANY(%s::int[])",
+                f"JOIN {_cells.relation()} c ON c.src = s.src AND c.field = ANY(%s::int[])",
                 (objects[i:i + 20_000], fields)).fetchall():
             if value is not None:
                 out.setdefault(oid, value)
@@ -680,9 +681,11 @@ def bv_lit(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _rows_sql(spec: Spec, table: str, where: str, units: bool, text: str = "cm_text") -> str:
+def _rows_sql(spec: Spec, table: str, where: str, units: bool, text: str = "cm_text", *,
+             into: str | None = None) -> str:
     """SQL: insert the rows of the records whose current version matches ``where`` (mail:
-    and their text the bulk rules read into ``text``)."""
+    and their text the bulk rules read into ``text``) into ``biz.<table>`` (``into``: a
+    relation of its shape instead)."""
     pivot = ", ".join(f"min(c.value) FILTER (WHERE f.property = {bv_lit(p)}) AS \"{p}\""
                       for p in spec.props)
     props = ", ".join(bv_lit(p) for p in spec.props)
@@ -708,11 +711,11 @@ def _rows_sql(spec: Spec, table: str, where: str, units: bool, text: str = "cm_t
         f"(WHERE f.property IN ({props}) AND k.markings IS NOT NULL AND k.markings <> '[]') "
         f"AS cell_marks "
         "FROM r JOIN value_sources s ON s.ver = r.ver AND s.superseded_at IS NULL "
-        "CROSS JOIN LATERAL (SELECT c.value, c.field, c.kind FROM value_cells c "
+        f"CROSS JOIN LATERAL (SELECT c.value, c.field, c.kind FROM {_cells.relation('value_cells')} c "
         "WHERE c.src = s.src OFFSET 0) c JOIN value_fields f ON f.field = c.field "
         "LEFT JOIN value_kinds k ON k.kind = c.kind GROUP BY r.object_id), "
         f"lk AS ({_links_sql(spec, 'r')}){text} "
-        f"INSERT INTO {bv.SCHEMA}.{table} SELECT {spec.select}, {mail}"
+        f"INSERT INTO {into or f'{bv.SCHEMA}.{table}'} SELECT {spec.select}, {mail}"
         "coalesce(lk.customers, '{}'), "
         "coalesce(lk.suppliers, '{}'), coalesce(lk.records, '{}'), "
         "r.l1_handle, ARRAY[r.object_id], ARRAY[split_part(r.l1_handle, '://', 1)], 1, "
@@ -740,7 +743,47 @@ DOMAINS = ("ARRAY(SELECT DISTINCT split_part(a, '@', 2) FROM unnest(ARRAY[sender
 
 
 def _words(spec: Spec) -> str:
-    return f"ontology.sq_words(concat_ws(' ', {spec.header}))"
+    return f"ontology.sq_words(concat_ws(' ', {_header(spec)}))"
+
+
+def _header(spec: Spec) -> str:
+    """``spec.header`` with each comms-content column of the table opened (the words are of
+    the text, never of its ciphertext): the header itself while the comms switch is off."""
+    from operating.crypto import comms
+    parts = [p.strip() for p in spec.header.split(", ")]   # our own constants, comma-space
+    return ", ".join(comms.opened(p, f"biz.{spec.view}", p, "handle")
+                     if f"biz.{spec.view}.{p}" in comms.BY_NAME else p for p in parts)
+
+
+def _sealed_cols(spec: Spec) -> list[str]:
+    """The table's comms-content columns a write seals now (``comms.sealing``)."""
+    from operating.crypto import comms
+    return [n for n, _ in columns(bv.VIEWS[spec.view])
+            if f"biz.{spec.view}.{n}" in comms.BY_NAME and comms.sealing(f"biz.{spec.view}", n)]
+
+
+def _seal_prepare(write: Any, spec: Spec, rel: str) -> list[str]:
+    """Before a sealed write of the rows of ``rel`` (plaintext: a stage or a temp table):
+    the scopes and data keys they need, and the session key on ``write``. Returns the
+    columns sealed (none: nothing done)."""
+    cols = _sealed_cols(spec)
+    if cols:
+        from operating.crypto import comms, comms_keys
+        pairs = write.execute(comms.scope_keys_sql(f"biz.{spec.view}", cols[0], "s", rel)
+                              ).fetchall()
+        comms_keys.runtime().prepare(pairs)
+        comms.attach(write)
+    return cols
+
+
+def _sealed_select(spec: Spec, alias: str) -> str:
+    """The table's columns, in order, over the plaintext rows ``alias``: comms content
+    sealed (``comms.sealed``), every other column as it is."""
+    from operating.crypto import comms
+    view = f"biz.{spec.view}"
+    return ", ".join(comms.sealed(f'{alias}."{n}"', view, n, alias)
+                     if f"{view}.{n}" in comms.BY_NAME else f'{alias}."{n}"'
+                     for n, _ in columns(bv.VIEWS[spec.view]))
 
 
 # over the row ``{s}`` and its verdicts: ``sv`` (cm_senders), ``f`` (cm_flag), ``u``
@@ -1276,6 +1319,7 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
     # not yet visible, so a pause blocks no reader)
     from operating.pg import wal_budget
     budget = wal_budget.Budget.for_conn(write, job=f"views:{table}")
+    _seal_prepare(write, spec, stage)   # comms switch on: the keys the sealed rows need
     for lo in range(0, int(top), WRITE_CHUNK):
         _disk_guard(write, disk, f"writing the table (row {lo})")
         check_write(budget, table, lo)   # never a wait inside this transaction
@@ -1305,6 +1349,9 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
         _participants(write, t, "true")
     if spec.mail:
         write.execute(f"CREATE INDEX ON {t} (thread, mailbox)")
+        write.execute(f"CREATE INDEX ON {t} (message_id, mailbox)")
+    if spec.view == "attachments":
+        write.execute(f"CREATE INDEX ON {t} (message_ref)")
     if spec.view == "teams_messages":
         write.execute(f"CREATE INDEX ON {t} (chat)")
     write.execute(f"CREATE INDEX ON {t} ({spec.when} DESC)")
@@ -1356,6 +1403,9 @@ def _compose(spec: Spec, stage: str, table: str, *, people: bool,
     if people:   # in the set as it stands (deduplicated: one row per row)
         derived["excluded"] = "pe.object_id IS NOT NULL"
         joins.append("LEFT JOIN cm_people pe ON pe.object_id = s.object_ids[1]")
+    from operating.crypto import comms
+    for n in _sealed_cols(spec):   # comms content written sealed (the stage is plaintext)
+        derived[n] = comms.sealed(f's."{n}"', f"biz.{spec.view}", n, "s")
     names = [n for n, _ in columns(bv.VIEWS[spec.view])]
     select = ", ".join(derived.get(n, f's."{n}"') for n in names)
     cols = ", ".join(f'"{n}"' for n in names)
@@ -1410,8 +1460,19 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
             write.execute(f"CREATE TEMP TABLE cm_threads AS SELECT DISTINCT mailbox, thread "
                           f"FROM {bv.SCHEMA}.{view} t WHERE {drop}")
         dropped = write.execute(f"DELETE FROM {bv.SCHEMA}.{view} t WHERE {drop}").rowcount
-        write.execute(_rows_sql(spec, view, "o.object_id IN (SELECT object_id FROM "
-                                             "cm_changed)", _units(write)))
+        rows_where = "o.object_id IN (SELECT object_id FROM cm_changed)"
+        if _sealed_cols(spec):
+            # comms content sealed: the rows are made in a temporary table (never logged),
+            # then written to the live table sealed, so no plaintext row version reaches it
+            write.execute("DROP TABLE IF EXISTS pg_temp.cm_rows")
+            write.execute(f"CREATE TEMP TABLE cm_rows (LIKE {bv.SCHEMA}.{view})")
+            write.execute(_rows_sql(spec, view, rows_where, _units(write), into="cm_rows"))
+            _seal_prepare(write, spec, "cm_rows")
+            write.execute(f"INSERT INTO {bv.SCHEMA}.{view} SELECT {_sealed_select(spec, 's')} "
+                          "FROM cm_rows s")
+            write.execute("DROP TABLE pg_temp.cm_rows")
+        else:
+            write.execute(_rows_sql(spec, view, rows_where, _units(write)))
         added = write.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{view} WHERE object_ids[1] "
                               "IN (SELECT object_id FROM cm_changed)").fetchone()[0]
         if spec.mail:
@@ -1760,10 +1821,39 @@ def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True) -> str:
     a person's own view (``sql_views.person_schema``), the same rule without ``ai_ok``
     (Freightcom is kept from the AI only; a person may read it)."""
     where, join = _where(v, src, dst, ai=ai)
-    shown = ", ".join(f't."{c.name}"' for c in v.cols)
-    return (f"CREATE VIEW {dst}.{v.name} WITH (security_barrier) AS SELECT {shown}, t.handle, "
-            "t.systems, t.copies, '{}'::text[] AS withheld FROM "
-            f"{src}.{v.name} t{join} WHERE " + " AND ".join(where))
+    body = (f"t.handle, t.systems, t.copies, '{{}}'::text[] AS withheld FROM {src}.{v.name} t{join} "
+            "WHERE " + " AND ".join(where))
+    return opened_layers(v.name, dst, [c.name for c in v.cols], body)
+
+
+SEALED_SUFFIX = "_sealed"   # the schema of a guarded view's stored-value layer
+
+
+def opened_layers(view: str, dst: str, names: Sequence[str], body: str) -> str:
+    """DDL of the guarded view ``dst.view`` selecting ``names`` then ``body`` (``t.handle ...
+    FROM ... WHERE <door>``). Comms switch off (or no comms column): the one security-barrier
+    view, as it always was. Not off: two layers, ``<dst>_sealed.view`` (the same door, security
+    barrier, the stored values) and ``dst.view`` over it, which opens the comms columns
+    (``comms.opened``). The outer view is no barrier, so the planner folds it into the reader's
+    query: a value is opened only for a row that passed the door and the reader's other
+    conditions, and only where it is used (a join into a barrier view that opened in its own
+    select list opened every row first: 153k opens for a 200-row page, 11-30)."""
+    from operating.crypto import comms
+    table = f"biz.{view}"
+    sealed = [n for n in names if f"{table}.{n}" in comms.BY_NAME
+              and comms.ready(comms.BY_NAME[f"{table}.{n}"])]
+    stored = ", ".join(f't."{n}"' for n in names)
+    if not sealed or not comms.reading():
+        return f"CREATE VIEW {dst}.{view} WITH (security_barrier) AS SELECT {stored}, {body}"
+    raw = f"{dst}{SEALED_SUFFIX}.{view}"
+    shown = ", ".join(comms.opened(f'r."{n}"', table, n, "r.handle") + f' AS "{n}"'
+                      if n in sealed else f'r."{n}"' for n in names)
+    return (f"CREATE SCHEMA IF NOT EXISTS {dst}{SEALED_SUFFIX}; "
+            f"REVOKE ALL ON SCHEMA {dst}{SEALED_SUFFIX} FROM PUBLIC; "
+            f"DROP VIEW IF EXISTS {raw}; "
+            f"CREATE VIEW {raw} WITH (security_barrier) AS SELECT {stored}, {body}; "
+            f"CREATE VIEW {dst}.{view} AS SELECT {shown}, r.handle, r.systems, r.copies, "
+            f"r.withheld FROM {raw} r")
 
 
 def hidden_ddl(src: str, person: str, views: Sequence[Any]) -> str:
@@ -1842,11 +1932,22 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
         return {}   # an employee refused: nothing
     else:
         from operating.case_runtime import _ITEM_ACL_STATUSES
+        from operating.employee_permissions import FullReadAccess
         statuses = _ITEM_ACL_STATUSES["teams-chat"]
+        full_access = getattr(entitlement, "full_read", None)
+        snap_full = (
+            FullReadAccess(
+                grant=full_access.grant,
+                exclusion=full_access.guard(),
+                shared_mailboxes=full_access.shared_mailboxes,
+            )
+            if full_access is not None and entitlement.actor is not None
+            else None
+        )
 
         def visible(unit: str, acl: Any) -> bool:
             return bool(entitlement.item_acl_allows(acl, statuses=statuses)
-                        or entitlement.full_read_allows("teams-chat", acl))
+                        or (snap_full is not None and snap_full.allows_item("teams-chat", acl)))
     kept = None
     with runtime._capture_lock:
         try:

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,11 @@ from operating.ontology_tools_policy import (_citation_pairs, _CITATION_RANGE, _
 
 if TYPE_CHECKING:
     from operating.ontology_tools_policy import _Scope
+
+
+_PG_META_CACHE_LOCK = threading.Lock()
+_PG_META_CACHE: dict[Any, dict[str, str]] = {}
+_PG_META_CACHE_MAX = 16
 
 
 class StoreReads:
@@ -42,7 +48,8 @@ class StoreReads:
     @contextmanager
     def word_rows(self, table: str, words: str,
                   spans: Sequence[tuple[int, int]] | None = None, *,
-                  keep: Callable[[int], bool] | None = None) -> Iterator[Iterator[int]]:
+                  keep: Callable[[int], bool] | None = None,
+                  deadline: float | None = None) -> Iterator[Iterator[int]]:
         """The row numbers of ``table``'s word index (``value_text``: value rows,
         ``chunk_text``: chunk ids) matching the FTS5 query ``words``, ascending, within
         ``spans`` (inclusive row number ranges) when given, and only those ``keep``
@@ -58,6 +65,8 @@ class StoreReads:
 
         def ids() -> Iterator[int]:
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 page = cursor.fetchmany(self.WORD_ROWS_BATCH)
                 if not page:
                     return
@@ -121,8 +130,23 @@ class StoreReads:
             version = self.data_version() if _version is None else _version
             stamp = (version, self.conn.total_changes)
             if self._meta is None or self._meta[0] != stamp:
-                self._meta = (stamp, {row["key"]: row["value"] for row in
-                                      self.conn.execute("SELECT key, value FROM store_meta")})
+                dsn = getattr(self.conn, "dsn", None)
+                if getattr(self.conn, "postgres", False) and dsn:
+                    pg_key = (dsn, stamp)
+                    with _PG_META_CACHE_LOCK:
+                        shared = _PG_META_CACHE.get(pg_key)
+                    if shared is None:
+                        loaded = {row["key"]: row["value"] for row in
+                                  self.conn.execute("SELECT key, value FROM store_meta")}
+                        with _PG_META_CACHE_LOCK:
+                            _PG_META_CACHE[pg_key] = loaded
+                            while len(_PG_META_CACHE) > _PG_META_CACHE_MAX:
+                                _PG_META_CACHE.pop(next(iter(_PG_META_CACHE)))
+                            shared = loaded
+                    self._meta = (stamp, shared)
+                else:
+                    self._meta = (stamp, {row["key"]: row["value"] for row in
+                                          self.conn.execute("SELECT key, value FROM store_meta")})
             return dict(self._meta[1])
 
     def change_stamp(self) -> tuple[Any, ...]:
@@ -549,7 +573,7 @@ class StoreReads:
                 rows = self.conn.execute(
                     "SELECT DISTINCT o.object_id, o.audience_key FROM object_versions v "
                     "JOIN objects o ON o.object_id = v.object_id WHERE v.l1_handle >= ? "
-                    "AND v.l1_handle < ? LIMIT 50", (record + "@", record + "A")).fetchall()
+                    "AND v.l1_handle < ? LIMIT 500", (record + "@", record + "A")).fetchall()
         keys = {row[1] for row in rows}
         if len(keys) != 1:
             return None
@@ -785,6 +809,13 @@ class StoreReads:
         return list(memo[key])
 
     def _links_of_read(self, object_id: str) -> list[sqlite3.Row]:
+        if getattr(self.conn, "postgres", False):
+            # UNION lets Postgres use both ``link_rows_from`` and ``link_rows_to``
+            # indexes cleanly instead of scanning across OR predicates.
+            return list(self.conn.execute(
+                "SELECT * FROM (SELECT * FROM links WHERE from_object = ? "
+                "UNION SELECT * FROM links WHERE to_object = ?) _u ORDER BY link_id",
+                (object_id, object_id)))
         return list(self.conn.execute(
             "SELECT * FROM links WHERE from_object = ? OR to_object = ? ORDER BY link_id",
             (object_id, object_id)))

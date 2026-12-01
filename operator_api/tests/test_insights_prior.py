@@ -413,6 +413,80 @@ class WhyDidItChange(unittest.TestCase):
                                                     drill="customer", filter={"status": "posted"}))
             self.assertEqual((filtered["source"], len(live_calls)), ("statement", 1))
 
+    def test_insight_why_skips_null_buckets_formats_numbers_aligns_currency_and_caches(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest import mock
+        from operating.pg import measure_values as mv
+        from operator_api import insights as ins
+        from operator_api.tests import test_insights as ti
+
+        b = ti.Backend(ti.sql_out(ti.Mixin.rows, ti.OUTPUT), everyone=True)
+        b.doors = SimpleNamespace(get=lambda r: (SimpleNamespace(grant="g"), "dsn"),
+                                  decide_now=lambda r: None)
+        owner = ti.person("employee:owner")
+        other = ti.person("employee:other")
+        stored_calls: list[tuple] = []
+
+        def fake_stored(pg, door, measure_id, *, by=None, period=None, against=None, why=False):
+            stored_calls.append((measure_id, by, why))
+            if why:
+                return {
+                    "columns": ["dimension", "revenue_currency", "parts", "parts_for_half",
+                                "concentration_pct", "top_part", "top_change", "whole_change",
+                                "top_share_of_change_pct", "unknown_parts"],
+                    "rows": [
+                        ["customer", "CAD", "185", "5", "2.7", "PHILLIP ADAM INC (NA)",
+                         "-123985.470000", "-185215.19", "66.9", "0"],
+                        ["customer", "USD", "17", "3", "17.6", "Diversified",
+                         "-181879.680000", "-470396.43", "38.7", "0"],
+                        ["customer", None, "1", None, None, None, "0", "0", None, "0"],
+                    ],
+                    "period": "last 30 days", "as_of": "2026-11-27T00:00:00Z", "source": "stored",
+                }
+            if by:
+                return {
+                    "columns": [by, "revenue_currency", "current", "previous", "change"],
+                    "rows": [["Diversified", "USD", "0", "181879.68", "-181879.68"]],
+                    "period": "last 30 days", "as_of": "2026-11-27T00:00:00Z", "source": "stored",
+                }
+            return {
+                "columns": ["revenue_currency", "current", "previous", "change"],
+                "rows": [
+                    ["CAD", "451836.280000", "637051.470000", "-185215.190000"],
+                    ["USD", "186378.510000", "656774.940000", "-470396.430000"],
+                    [None, None, None, "0"],
+                ],
+                "period": "last 30 days", "as_of": "2026-11-27T00:00:00Z", "source": "stored",
+            }
+
+        fake_pool = SimpleNamespace(connection=lambda: nullcontext(object()))
+        with mock.patch("operating.page_reads.pool_for", return_value=fake_pool), \
+                mock.patch.object(mv, "stored_compare", side_effect=fake_stored):
+            steps = list(b.insight_why_stream(owner, "measure_revenue"))
+            self.assertEqual(len(stored_calls), 3)
+            # Null-currency bucket is stripped; numbers are formatted with commas and clean decimals
+            ans1 = steps[0]["answer"]
+            self.assertNotIn("None", ans1)
+            self.assertIn("451,836.28 now against 637,051.47 before, a change of -185,215.19 CAD", ans1)
+            self.assertIn("186,378.51 now against 656,774.94 before, a change of -470,396.43 USD", ans1)
+            # Step 2 normalizes currency onto ranking dicts and aligns summary currency with row 1
+            step2 = steps[1]
+            self.assertEqual(step2["ranking"][0]["currency"], "USD")
+            self.assertEqual(step2["ranking"][0]["top_part"], "Diversified")
+            self.assertIn("Diversified (-181,879.68 USD, 38.7% of the whole change); 3 of 17 parts", step2["answer"])
+            # Repeat call within 60s TTL hits in-memory cache (0 additional queries)
+            steps_cached = list(b.insight_why_stream(owner, "measure_revenue"))
+            self.assertEqual(len(stored_calls), 3)
+            self.assertEqual(steps_cached[1]["answer"], step2["answer"])
+            # Clicking Breakdown on top dimension reuses Step 3 cache (0 additional queries)
+            (drilled,) = list(b.insight_why_stream(owner, "measure_revenue", drill="customer"))
+            self.assertEqual(len(stored_calls), 3)
+            self.assertEqual(drilled["rows"][0][0], "Diversified")
+            # Different reader never shares another reader's cache
+            list(b.insight_why_stream(other, "measure_revenue"))
+            self.assertEqual(len(stored_calls), 6)
+
 
 class LastGoodDiskAndStoredFallback(unittest.TestCase):
     def test_last_good_reads_from_disk_after_restart_and_respects_age(self):

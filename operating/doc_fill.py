@@ -58,9 +58,9 @@ STATUSES = ("filled", "kept", "person_only", "unknown_field", "no_fact", "ambigu
             "suggested")
 MAX_BYTES = 8 * 1024 * 1024
 MAX_UNZIPPED = 64 * 1024 * 1024
-MAX_FIELDS = 400
-MAX_LABEL = 80
-MAX_VALUE = 300
+MAX_FIELDS = 2000
+MAX_LABEL = 200
+MAX_VALUE = 2000
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
@@ -931,7 +931,7 @@ class _PdfFlat(_Doc):
         self.reader = reader
         self._fields: list[FormField] = []
         self.spots: dict[str, tuple[int, float, float, float]] = {}
-        for p_n, page in enumerate(reader.pages[:20]):
+        for p_n, page in enumerate(reader.pages):
             runs: list[tuple[str, float, float, float]] = []
 
             def visit(text: str, cm: Any, tm: Any, _font: Any, size: float,

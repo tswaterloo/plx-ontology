@@ -2669,9 +2669,14 @@ def _watcher_taken(state_dir: Path) -> tuple[float | None, set[str]] | str | Non
     try:
         with contextlib.closing(_reader_state(store)) as conn:
             last = conn.execute("SELECT max(run_at) FROM runs").fetchone()[0]
-            taken = {Path(str(r[0])).name for r in conn.execute("SELECT store FROM layers")}
+            rows = conn.execute("SELECT rowid, store, seen_at FROM layers").fetchall()
     except sqlite3.Error:
         return None
+    if rows:
+        latest = max(rows, key=lambda r: (_when(r[2]) or 0.0, r[0]))[1]
+        if isinstance(latest, str) and latest.startswith(("feed:", "postgres:")):
+            return "absent"   # follows Postgres / change_feed, not .sqlite delta files
+    taken = {Path(str(r[1])).name for r in rows}
     return _when(last), taken
 
 

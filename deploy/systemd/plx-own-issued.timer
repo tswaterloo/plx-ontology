@@ -3,7 +3,7 @@ Description=PLX own-issued guard refresh, every 15 minutes (judges only the docu
 
 [Timer]
 OnBootSec=10min
-OnCalendar=*:0/15
+OnCalendar=*:11/15
 Persistent=true
 RandomizedDelaySec=60
 

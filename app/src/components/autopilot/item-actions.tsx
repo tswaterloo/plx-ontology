@@ -5,7 +5,7 @@
 // always do this) sit behind More. A card adds its own entries to More (copy, rewrite...).
 // Nothing here sends or writes to a business system.
 
-import { MoreHorizontal } from "lucide-react";
+import { MoreHorizontal } from "@/lib/icons";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useProblem } from "@/components/ui/notice";

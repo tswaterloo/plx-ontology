@@ -291,7 +291,7 @@ class CashAlerts(Engine):
         from operating import declared_inputs
         self.assertTrue(set(pc.RULES) <= vendor_watch.WHOLE_PASS)
         self.assertEqual(vendor_watch.WHOLE_PASS, set(declared_inputs.NOT_INCREMENTAL)
-                         - {"vendor_no_reply", "order_without_customer_po"})
+                         - {"vendor_no_reply"})
         self.assertEqual(briefing.at_words("2026-10-19T14:05:00Z"), "2026-10-19 10:05 AM ET")
 
     def test_every_new_kind_has_a_next_step_and_its_words(self):

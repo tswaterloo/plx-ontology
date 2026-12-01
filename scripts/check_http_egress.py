@@ -61,6 +61,15 @@ ALLOWED lists (path, qualified enclosing function) pairs verified by reading the
       POST .../api/auth/dev-login and .../api/ask on this host's own Workbench API (any
       other method or route raises before the request), redirects refused. It reaches no
       business system; an Ask confirms and sends nothing.
+  operating/crypto/kms_sender.py send_aws  the data-protection library's AWS sender (11-30):
+      POST https://kms.<region>.amazonaws.com/ (KMS JSON API, SigV4
+      signed by operating/crypto/kms.py), POST https://secretsmanager.<region>.amazonaws.com/
+      (GetSecretValue only, deploy/aws_secrets/plx_secrets.py, 11-30, behind the
+      PLX_SECRETS_SOURCE switch), PUT http://169.254.169.254/latest/api/token and GET
+      .../latest/meta-data/iam/security-credentials/[<role>] (IMDSv2 instance-role credentials),
+      and http://127.0.0.1:<port>/ only while PLX_CRYPTO_FAKE_AWS=1 (the tests' fake KMS); any
+      other method or url raises before the request, redirects refused, no proxy. It reaches no
+      business system.
 SENDER_URLS pins a sender-only file to its URLs and its one sending function: no other
 URL string and no other network call (outside-sender, unlisted-url).
 ALLOWED_IMPORTS: ``http.client.IncompleteRead`` (an exception class) in the guard.
@@ -111,6 +120,7 @@ ALLOWED = {
     ("operating/ops_mail_sender.py", "post_ops_mail"),
     ("integrations/graph_subscription_sender.py", "send_subscription"),
     ("operating/canary_sender.py", "canary_request"),
+    ("operating/crypto/kms_sender.py", "send_aws"),
 }
 SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/messages"},
                "operating/embed_sender.py": {"https://api.openai.com/v1/embeddings"},
@@ -119,7 +129,10 @@ SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/m
                "integrations/graph_subscription_sender.py": {
                    "https://login.microsoftonline.com/",
                    "https://graph.microsoft.com/v1.0/subscriptions"},
-               "operating/canary_sender.py": {"http://127.0.0.1:8780/api/"}}
+               "operating/canary_sender.py": {"http://127.0.0.1:8780/api/"},
+               "operating/crypto/kms_sender.py": {"https://kms.", "https://secretsmanager.",
+                                                  "http://169.254.169.254/latest/",
+                                                  "http://127.0.0.1:"}}
 # Exception classes only (no connection can be opened through them).
 ALLOWED_IMPORTS = {("integrations/live_source_guard.py", "http.client.IncompleteRead")}
 URLLIB_FILES = {
@@ -131,6 +144,7 @@ URLLIB_FILES = {
     "integrations/graph_subscription_sender.py",
     "operating/ops_health.py",
     "operating/canary_sender.py",
+    "operating/crypto/kms_sender.py",
 }
 BANNED_MODULES = {
     "http.client", "httplib", "requests", "httpx", "aiohttp", "urllib3", "socket",

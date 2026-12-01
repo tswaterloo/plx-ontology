@@ -465,7 +465,7 @@ def gl_posting_errors(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         entries = sum(len(h[3]) for h in held)
         made = gap(
             GL_RULE, GL_RULE, newest, GL_BATCH, f"open|{cause}",
-            summary=f"{_plural(len(held), 'general-ledger batch').replace('batchs', 'batches')} still open with "
+            summary=f"{len(held)} general-ledger {'batch' if len(held) == 1 else 'batches'} still open with "
                     f"{entries} entr{'y' if entries == 1 else 'ies'} that failed to post, "
                     f"mostly \"{_clip(cause, 50)}\" (last {last.isoformat()})",
             missing="Can the entries be corrected (period, year, account) and posted before "

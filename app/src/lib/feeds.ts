@@ -4,12 +4,14 @@ import { useEffect, useState } from "react";
 import { getFeeds } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import type { FeedState } from "@/lib/types";
+import { viewingAs } from "@/lib/view-as";
 
 // one read per minute for every screen that asks: Home and the late list share it
 let kept: { at: number; read: Promise<FeedState[] | null> } | null = null;
 const KEEP_MS = 60_000;
 
 function read(): Promise<FeedState[] | null> {
+  if (viewingAs()) return Promise.resolve(null);
   if (!kept || Date.now() - kept.at > KEEP_MS) {
     kept = { at: Date.now(), read: getFeeds().then((f) => f.feeds, () => null) };
   }

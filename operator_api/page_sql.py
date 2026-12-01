@@ -110,7 +110,9 @@ def _call(backend: Any, reader: Any, args: Mapping[str, Any]) -> Any:
         # exclusion in the read's own snapshot (scoped_read), as every page read does
         return PageReads(None).call(args, None, door=Door(held[0].grant), dsn=held[1])
     from .page_core import CORE_PRIORITY
-    worker = getattr(backend, "access_worker", None) or backend.reads
+    worker = getattr(backend, "access_worker", None) or getattr(backend, "reads", None)
+    if worker is None or not callable(getattr(worker, "run", None)):
+        raise PageDoorUnavailable("not_ready", "page door worker unavailable")
     try:
         return worker.run(reader, lambda view: view._call(TOOL, args),
                           timeout=_timeout(worker, reader), priority=CORE_PRIORITY)
@@ -195,11 +197,20 @@ def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, sta
     if promised and promised != due:
         reason += f"; supplier promised {promised}"
     supplier = clean_text(row.get("supplier")) if isinstance(row.get("supplier"), str) else None
+    amount = _money(row.get("total"), row.get("total_currency"))
+    if not _hidden(row, "total"):
+        lines_amt = _money(row.get("lines_total"), row.get("lines_total_currency"))
+        is_zero = amount is not None and Decimal(str(amount.amount)) == 0
+        if amount is None or (is_zero and lines_amt is not None and Decimal(str(lines_amt.amount)) > 0):
+            if row.get("total") is not None and not is_zero and row.get("lines_total_currency"):
+                amount = _money(row.get("total"), row.get("lines_total_currency")) or lines_amt
+            elif lines_amt is not None:
+                amount = lines_amt
     return m.LatePo(
         object_id=oid, label=_numbered("PO", row.get("po_number")) or "PO ?",
         supplier=supplier or None,
         due_date=due, days_late=int(days) if isinstance(days, int) else None, stale=stale,
-        amount=_money(row.get("total"), row.get("total_currency")), reason=clean_text(reason),
+        amount=amount, reason=clean_text(reason),
         open_url=url, sources=[m.Source(system=system_of(handle), handle=handle,
                                         label=record_words(handle), open_url=open_url(handle))]
         if isinstance(handle, str) else [])
@@ -307,12 +318,39 @@ def routed(event_type: str, routing: Any) -> bool:
     return bool(routes(depts))
 
 
+import threading as _threading
+
+_HANDLE_SET_TTL_S = 20.0
+_CHOICES_TTL_S = 60.0
+_PAGE_SQL_CACHE_LOCK = _threading.Lock()
+_HANDLE_SET_CACHE: dict[tuple[Any, ...], tuple[float, set[str]]] = {}
+_CHOICES_CACHE: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _door_mark_of(backend: Any, reader: Any) -> Optional[str]:
+    doors = getattr(backend, "doors", None)
+    fn = getattr(doors, "access_mark", None)
+    if not callable(fn):
+        return None
+    try:
+        mark = fn(reader)
+        return mark if isinstance(mark, str) and mark else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _sales_order_non_live_handles(backend: Any, handles: Sequence[Any]) -> set[str]:
     """Batch-read ``biz.sales_orders`` handles whose ``open_state`` is ``nothing_outstanding``,
     ``stale``, or ``copy_of_record`` so list and customer views never surface zombie ``days_late``."""
     clean = [str(h) for h in handles if isinstance(h, str) and h]
     if not clean or backend is None or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
         return set()
+    cache_key = (getattr(backend, "pg_dsn", ""), id(backend), "sales_orders_non_live", tuple(sorted(set(clean))))
+    now = time.monotonic()
+    with _PAGE_SQL_CACHE_LOCK:
+        hit = _HANDLE_SET_CACHE.get(cache_key)
+        if hit is not None and now - hit[0] < _HANDLE_SET_TTL_S:
+            return set(hit[1])
     try:
         from operating.pg import business_views as bv
         with backend.pg().connection() as conn:
@@ -321,28 +359,77 @@ def _sales_order_non_live_handles(backend: Any, handles: Sequence[Any]) -> set[s
                 "WHERE handle = ANY(%s) AND open_state IN ('nothing_outstanding', 'stale', 'copy_of_record')",
                 (clean,),
             ).fetchall()
-        return {str(r[0]) for r in rows if r and r[0]}
+        found = {str(r[0]) for r in rows if r and r[0]}
+        with _PAGE_SQL_CACHE_LOCK:
+            _HANDLE_SET_CACHE[cache_key] = (time.monotonic(), found)
+            if len(_HANDLE_SET_CACHE) > 256:
+                _HANDLE_SET_CACHE.pop(next(iter(_HANDLE_SET_CACHE)))
+        return set(found)
     except Exception:  # guard-ok: best-effort open_state lookup; falls back to row fields
         return set()
 
 
+def _batches_released_handles(
+    backend: Any,
+    handles: Sequence[Any],
+) -> set[str]:
+    """Batch handles whose newest copy's ``quality_status`` in ``ontology.object_values``
+    is no longer a hold word (e.g. FileMaker released a batch whose older Portal row still
+    said On-Hold). Mirrors ``operating.pg.alerts.LOT_ON_HOLD`` so /quality's holds table
+    reconciles with Home Needs."""
+    wanted = sorted({str(h) for h in handles if isinstance(h, str) and h})
+    if not wanted or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
+        return set()
+    try:
+        from operating.pg.alerts import HOLD_WORDS
+        with backend.pg().connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT ON (lg.handle) lg.handle, lower(btrim(v.value)) "
+                "FROM biz.lineage lg "
+                "CROSS JOIN LATERAL unnest(lg.object_ids) x(oid) "
+                "JOIN ontology.object_values v "
+                "  ON v.object_id = x.oid AND v.superseded_at IS NULL AND v.property = 'quality_status' "
+                "WHERE lg.view = 'batches' AND lg.handle = ANY(%s) AND v.value IS NOT NULL "
+                "ORDER BY lg.handle, v.recorded_at::timestamptz DESC, "
+                "  lower(btrim(v.value)) = ANY(%s) DESC",
+                (wanted, list(HOLD_WORDS)),
+            ).fetchall()
+        hold_set = {w.lower() for w in HOLD_WORDS}
+        return {str(h) for h, qs in rows if isinstance(qs, str) and qs not in hold_set}
+    except Exception:  # noqa: BLE001 - fail open to view's own rows on any PG error
+        return set()
+
+
 def _purchase_order_bc_pilot_handles(backend: Any, handles: Sequence[Any]) -> set[str]:
-    """Batch-read ``biz.purchase_orders`` handles that are BC-only pilot orders
-    (``source_systems = 'bc'``) so ``days_late`` stays consistently suppressed across
-    ``record_list``, ``supplier``, and ``order``."""
+    """Batch-read ``biz.purchase_orders`` handles that are non-late BC-only pilot orders
+    (``source_systems = 'bc'`` AND ``verdict IS DISTINCT FROM 'late'``). Genuinely overdue
+    BC-only POs (e.g. PO100109) are real late orders and keep their live ``days_late``
+    consistently across Home, ``/late``, ``/records``, and ``/order``."""
     clean = [str(h) for h in handles if isinstance(h, str) and h]
     if not clean or backend is None or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
         return set()
+    cache_key = (getattr(backend, "pg_dsn", ""), id(backend), "purchase_orders_bc_pilot", tuple(sorted(set(clean))))
+    now = time.monotonic()
+    with _PAGE_SQL_CACHE_LOCK:
+        hit = _HANDLE_SET_CACHE.get(cache_key)
+        if hit is not None and now - hit[0] < _HANDLE_SET_TTL_S:
+            return set(hit[1])
     try:
         from operating.pg import business_views as bv
         from operating.po_pilot import bc_pilot_po_sql
         with backend.pg().connection() as conn:
             rows = conn.execute(
                 f"SELECT handle FROM {bv.SCHEMA}.purchase_orders "
-                f"WHERE handle = ANY(%s) AND {bc_pilot_po_sql()}",
+                f"WHERE handle = ANY(%s) AND {bc_pilot_po_sql()} "
+                "AND verdict IS DISTINCT FROM 'late'",
                 (clean,),
             ).fetchall()
-        return {str(r[0]) for r in rows if r and r[0]}
+        found = {str(r[0]) for r in rows if r and r[0]}
+        with _PAGE_SQL_CACHE_LOCK:
+            _HANDLE_SET_CACHE[cache_key] = (time.monotonic(), found)
+            if len(_HANDLE_SET_CACHE) > 256:
+                _HANDLE_SET_CACHE.pop(next(iter(_HANDLE_SET_CACHE)))
+        return set(found)
     except Exception:  # guard-ok: best-effort pilot PO lookup; falls back to row fields
         return set()
 
@@ -367,20 +454,36 @@ def _sales_order_live_days_late(
     return val if val > 0 else None
 
 
+def _as_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and len(value) >= 10:
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
+
+
 def _purchase_order_live_days_late(
     row: Mapping[str, Any],
     non_live_handles: Collection[str] = (),
+    *,
+    as_of_day: Optional[date] = None,
 ) -> Optional[int]:
-    """Live ``days_late`` for a purchase order row, or None when closed, BC-only pilot
-    (not counted late), or verdict is not late."""
-    from operating.po_pilot import is_bc_pilot_po
+    """Live ``days_late`` for a purchase order row, or None when closed or verdict is not late.
+    Genuinely overdue BC-only POs (verdict = 'late', e.g. PO100109) keep their live days-late
+    count. Computes live elapsed days against today's business day from ``requested_date`` (or
+    ages stored ``days_late`` from ``as_of_day``) so Home, /late, /records, and /po/{id} report
+    the exact same days-late count."""
+    from operating.pg import business_views as bv
     status = str(row.get("status") or "").strip().lower()
     if status and status != "open":
         return None
     verdict = str(row.get("verdict") or "").strip().lower()
     if verdict and verdict != "late":
-        return None
-    if is_bc_pilot_po(row.get("source_systems")):
         return None
     handle = row.get("handle")
     if isinstance(handle, str) and handle in non_live_handles:
@@ -389,7 +492,19 @@ def _purchase_order_live_days_late(
     if isinstance(days, bool) or not isinstance(days, (int, Decimal)):
         return None
     val = int(days)
-    return val if val > 0 else None
+    if val <= 0:
+        return None
+    today_day = bv.today()
+    req_day = _as_date(row.get("requested_date"))
+    if req_day is not None:
+        live = (today_day - req_day).days
+        if live > 0:
+            return live
+    if as_of_day is not None:
+        delta = (today_day - as_of_day).days
+        if delta > 0:
+            return val + delta
+    return val
 
 
 class ReaderScope:
@@ -487,6 +602,57 @@ def reader_scope(backend: Any, reader: Any) -> ReaderScope:
     return got
 
 
+_STAFF_ROLE_TO_ROUTING_DEPTS: dict[str, tuple[str, ...]] = {
+    "executive": ("EXEC",),
+    "owner": ("EXEC",),
+    "finance": ("FIN",),
+    "finance_ap": ("FIN", "PROC"),
+    "purchasing": ("PROC",),
+    "quality": ("QUALITY", "QA", "QC"),
+    "customer_service": ("ACCTMGMT", "SALES"),
+    "production": ("WH", "PROD", "OPS"),
+    "warehouse": ("WH", "SHIP", "OPS", "PROD"),
+    "operations": ("OPS", "PROD", "WH"),
+}
+
+
+def _enrich_routing_from_staff(backend: Any, reader: Any, routing: Any) -> Any:
+    """When an employee's entitlement has no routing departments on record (for example under
+    View-As or when Entra department is unmapped/blank) or when ``biz.staff`` identifies a
+    company-wide executive leader (e.g. CEO with ``reports_count >= 15`` whose AD department
+    is legacy ``IT``), enrich ``routing.departments`` from the org chart (``biz.staff``).
+    Never widens Postgres row/column ACLs; only routes already-readable alert categories."""
+    from operating import briefing as bf
+    if not isinstance(routing, bf.Routing):
+        return routing
+    # Never alter fixture or non-employee routings.
+    if routing.basis in ("fixture", "not_an_employee"):
+        return routing
+    try:
+        from .home_needs import reader_primary_role
+        role = reader_primary_role(backend, reader)
+    except Exception:  # noqa: BLE001 - best-effort org-chart routing enrichment
+        role = None
+    if not role:
+        return routing
+    extra = _STAFF_ROLE_TO_ROUTING_DEPTS.get(role)
+    if not extra:
+        return routing
+    # Always elevate a verified executive leader; for departmental staff, fill in when
+    # routing has no departments on record (e.g. no_department_on_record under View-As).
+    if role not in ("executive", "owner") and (routing.departments or routing.all_types):
+        return routing
+    merged = frozenset(routing.departments) | frozenset(extra)
+    basis = "employee" if merged else routing.basis
+    return bf.Routing(
+        departments=merged,
+        role=routing.role,
+        basis=basis,
+        everything=routing.everything,
+        is_owner=routing.is_owner,
+    )
+
+
 def _reader_scope(backend: Any, reader: Any) -> ReaderScope:
     """The reader's last visit, routing and watch-rule types, read as the reader. What
     cannot be read fails toward fewer alerts: no rules switch nothing on, the visit unknown
@@ -507,6 +673,7 @@ def _reader_scope(backend: Any, reader: Any) -> ReaderScope:
             routing = view.routing()
         except Exception:  # noqa: BLE001 - unresolved: unavailable, not routed nothing
             return None  # type: ignore[return-value]
+        routing = _enrich_routing_from_staff(backend, reader, routing)
         seen: list = []
         # one request: the reader's policy kept for the session (``HostAccess.request``),
         # not decided again outside one at each visit
@@ -654,7 +821,12 @@ def _drop_reply_alert(row: Mapping[str, Any], *, now: Optional[datetime] = None)
     automated Microsoft / Teams / Planner / noreply / system notification, OR when an open
     order or purchase-order alert is a multi-year legacy ERP artifact (>365 days) that must
     not pollute active Home or Alerts queues."""
-    from operating.pg.alerts import REPLY_ALERT_NAMES, is_filtered_reply_alert, is_legacy_stale_order_alert
+    from operating.pg.alerts import (
+        REPLY_ALERT_NAMES,
+        is_below_demand_drop_floor,
+        is_filtered_reply_alert,
+        is_legacy_stale_order_alert,
+    )
     rule = str(row.get("rule") or "").strip().lower()
     kind = str(row.get("kind") or "").strip().lower()
     why = str(row.get("why") or "")
@@ -672,6 +844,8 @@ def _drop_reply_alert(row: Mapping[str, Any], *, now: Optional[datetime] = None)
         subject=row.get("subject") or "",
         now=now,
     ):
+        return True
+    if is_below_demand_drop_floor(rule=rule, kind=kind, text=why):
         return True
     return is_legacy_stale_order_alert(
         rule=row.get("rule"),
@@ -904,6 +1078,35 @@ def _alert_days_late(row: Mapping[str, Any], rule: str, summary: str) -> Optiona
     return None
 
 
+_PO_LATE_WHY_RE = re.compile(
+    r"\b(\d+)\s+days?\s+(past\s+its\s+requested\s+date\s+of\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}))"
+)
+
+
+def _reconcile_po_late_summary(rule: str, summary: str) -> tuple[str, Optional[int]]:
+    """Age a snapshot ``po_late`` alert summary's days-late count to today's business day
+    so Home Needs and Alerts match the live PO page."""
+    if rule != "po_late" or not summary:
+        return summary, None
+    match = _PO_LATE_WHY_RE.search(summary)
+    if not match:
+        return summary, None
+    try:
+        from operating.pg import business_views as bv
+        req_day = datetime.strptime(match.group(3), "%b %d, %Y").date()
+        live = (bv.today() - req_day).days
+    except ValueError:
+        return summary, None
+    if live <= 0:
+        return summary, None
+    old = int(match.group(1))
+    if live == old:
+        return summary, live
+    unit = "day" if live == 1 else "days"
+    updated = summary[:match.start()] + f"{live} {unit} {match.group(2)}" + summary[match.end():]
+    return updated, live
+
+
 def alert_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], rank: int,
                last_visit: Optional[str]) -> m.BriefingItem:
     """One open alert as a briefing item (Watching lists and counts these)."""
@@ -919,7 +1122,8 @@ def alert_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], ran
     new = bool(seen and (last_visit is None or seen > last_visit))
     basis_seen = since if (since and (seen is None or since[:10] < seen[:10])) else seen
     summary = clean_text(row.get("why") or "", strip_email_noise=True)
-    days = _alert_days_late(row, rule, summary)
+    summary, live_po_days = _reconcile_po_late_summary(rule, summary)
+    days = live_po_days if live_po_days is not None else _alert_days_late(row, rule, summary)
     supplier = clean_text(row.get("supplier") or "") if row.get("supplier") else None
     return m.BriefingItem(
         rank=rank, id=f"alert:{rule}:{row.get('handle')}:{row.get('topic') or ''}",
@@ -1058,6 +1262,8 @@ def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
     return m.Briefing(
         status="read", count=total, new_since_visit=sum(1 for i in items if i.new_since_visit),
         since_visit=since_visit, other_teams=sum(n for t, n in counts.items() if t in others),
+        late_total=mine_counts.get("po_late", 0)
+        if ("po_late" in mine and runs.get("po_late", (False, None))[0]) else None,
         home_count=sum(n for t, n in mine_counts.items() if alert_kinds.needs_you(t)),
         watching_count=sum(n for t, n in mine_counts.items() if not alert_kinds.home(t)),
         rank_basis="oldest first", routing_basis="every alert type on for you, routed to "
@@ -1099,12 +1305,54 @@ def alert_briefing_items(backend: Any, reader: Any, event_type: str, *, offset: 
                            more=offset + len(rows) < total)
 
 
+def alert_briefing_groups_items(
+    backend: Any, reader: Any, event_types: Sequence[str], *, page_size: int = 500
+) -> tuple[list[m.BriefingItem], list[str]]:
+    """Fetch open alerts for ALL requested ``event_types`` in a single door transaction
+    (paginated only when total exceeds ``page_size``), returning ``(items, stale_types)``.
+    Enforces the exact same ``reader_scope``, ``alert_types``, ``routed``, ``_paged``,
+    ``runs_state`` freshness, and ``_filter_reply_rows`` rules as ``alert_briefing_items``."""
+    from .briefs import alerts_not_read
+    try:
+        scope = reader_scope(backend, reader)
+    except PageDoorUnavailable:
+        raise alerts_not_read() from None
+    enabled = set(alert_types(scope.enabled))
+    allowed = [t for t in dict.fromkeys(event_types) if t in enabled and routed(t, scope.routing)]
+    if not allowed:
+        return [], []
+    paged = [t for t in allowed if _paged(t)]
+    items: list[m.BriefingItem] = []
+    stale_types: list[str] = []
+    offset = 0
+    while True:
+        try:
+            counts, rows, ids, runs = alerts_read(
+                backend, reader, paged, limit=page_size, offset=offset)
+        except PageDoorUnavailable:
+            raise alerts_not_read() from None
+        if offset == 0:
+            stale_types = [t for t in allowed if not runs.get(t, (False, None))[0]]
+        fresh_set = {t for t in allowed if runs.get(t, (False, None))[0]}
+        counts = dict(counts)
+        rows = _filter_reply_rows(rows, counts)
+        for i, r in enumerate(rows):
+            if str(r.get("rule") or "") in fresh_set:
+                items.append(alert_item(r, ids, offset + i + 1, scope.visit))
+        total_paged = sum(counts.get(t, 0) for t in paged if t in fresh_set)
+        if not rows or len(rows) < page_size or offset + len(rows) >= total_paged:
+            break
+        offset += len(rows)
+    return items, stale_types
+
+
 # ---- the one search box ---------------------------------------------------------------
 
 SEARCH_TYPES = {"customer": "Customer", "chain": "Chain", "supplier": "Supplier",
                 "staff": "Person",
                 "sales_order": "SalesOrder", "purchase_order": "PurchaseOrder",
-                "product": "Product", "batch": "Batch", "sales_invoice": "SalesInvoice",
+                "product": "Product", "batch": "Batch", "assembly_order": "AssemblyOrder",
+                "sales_invoice": "SalesInvoice",
                 "supplier_invoice": "SupplierInvoice", "shipment": "Shipment",
                 "receipt": "Receipt", "lot": "Lot", "credit_note": "SalesCreditMemo",
                 "purchase_credit_note": "PurchaseCreditMemo",
@@ -1153,18 +1401,30 @@ def supplier_role_label(name: Any, *, blocked: Any = None, source_systems: Any =
     return " · ".join(parts)
 
 
-def account_url(kind: str, handle: Optional[str] = None, chain: Optional[str] = None) -> str:
+def account_url(kind: str, handle: Optional[str] = None, chain: Optional[str] = None,
+                record: Optional[str] = None) -> str:
     if kind == "chain":
         return f"/account?kind=chain&chain={quote(chain or '', safe='')}"
     page = "order" if kind in ("purchase_order", "sales_order") else "account"
-    return f"/{page}?kind={kind}&h={quote(handle or '', safe='')}"
+    url = f"/{page}?kind={kind}&h={quote(handle or '', safe='')}"
+    if record:
+        url += f"&record={quote(record, safe='')}"
+    return url
 
 
-def find_url(text: Any) -> Optional[str]:
+def find_url(text: Any, *, kind: Optional[str] = None, list_view: Optional[str] = None) -> Optional[str]:
     """Records' search for a number or code a cell shows (an item, an order, a PO): the
     records that carry it, from the one search, with the best match first."""
     t = str(text).strip() if text is not None else ""
-    return f"/records?q={quote(t, safe='')}" if t and len(t) <= 80 else None
+    if not t or len(t) > 80:
+        return None
+    params = []
+    if kind:
+        params.append(f"kind={quote(kind, safe='')}")
+    if list_view:
+        params.append(f"list={quote(list_view, safe='')}")
+    params.append(f"q={quote(t, safe='')}")
+    return "/records?" + "&".join(params)
 
 
 def _row_url(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]]) -> Optional[str]:
@@ -1202,6 +1462,69 @@ def codes_text(codes: Any, primary: Any = None) -> Optional[str]:
     return text
 
 
+_SERVICE_MAILBOX_LOCALS = frozenset({
+    "invoice", "invoices", "billing", "accounts", "ap", "ar", "accountspayable",
+    "accountsreceivable", "orders", "order", "sales", "info", "support", "helpdesk",
+    "help", "noreply", "no-reply", "donotreply", "do-not-reply", "admin", "shipping",
+    "receiving", "purchasing", "procurement", "warehouse", "quality", "qc", "qa",
+    "hr", "payroll", "reception", "office", "mail", "scanner", "printer", "fax",
+    "test", "system", "notifications", "notification", "alerts", "alert",
+    "mailer-daemon", "postmaster", "accounting", "finance", "customerservice",
+    "service", "logistics", "dispatch", "production", "operations", "ops",
+    "packaging", "compliance", "regulatory", "lab", "laboratory", "inventory",
+})
+_SERVICE_PERSON_TITLE_RE = re.compile(
+    r"^(?:invoice(?:s)?\b|billing\b|accounts?\s+(?:payable|receivable)\b|"
+    r"shared\s+mailbox\b|distribution\b|no[\s-]?reply\b|mailer[\s-]?daemon\b|"
+    r"postmaster\b|customer\s+service\b|help\s*desk\b|receiving\b|shipping\b|"
+    r"accounts?\s+dept\b|ar\s+invoices?\b|ap\s+invoices?\b)",
+    re.IGNORECASE,
+)
+_PERSON_TAG_SUFFIX_RE = re.compile(r"\s*(?:\[[^\]]*\]|\([^)]*\))\s*$")
+
+
+def _is_non_person_mailbox(title: str, email: Any) -> bool:
+    """True when a staff/directory row is a shared service mailbox or system account
+    (e.g. ``Invoice PS/PS-1`` / ``invoice@petrasoap.com``) rather than a person."""
+    t = title.strip()
+    if not t:
+        return True
+    if _SERVICE_PERSON_TITLE_RE.search(t):
+        return True
+    if isinstance(email, str) and "@" in email:
+        local = email.strip().lower().split("@", 1)[0]
+        if local in _SERVICE_MAILBOX_LOCALS:
+            return True
+    return False
+
+
+def _person_base_name(title: str) -> str:
+    """Canonical person display name with trailing org/alias tags (e.g. ``[1HR]``) stripped."""
+    return _PERSON_TAG_SUFFIX_RE.sub("", title.strip()).strip().lower()
+
+
+def _person_match_tier(title: str, q_low: str) -> int:
+    """0=exact display name, 1=display-name prefix, 2=word prefix in display name,
+    3=substring in display name, 4=email-only match (display name does not contain query)."""
+    t_low = title.strip().lower()
+    if t_low == q_low:
+        return 0
+    if t_low.startswith(q_low):
+        return 1
+    if any(w.startswith(q_low) for w in re.split(r"[\s\-_/.]+", t_low) if w):
+        return 2
+    if q_low in t_low:
+        return 3
+    return 4
+
+
+def _is_internal_staff(row: Mapping[str, Any], title: str) -> bool:
+    email = str(row.get("code") or "").strip().lower()
+    has_ctx = bool(isinstance(row.get("context"), str) and row["context"].strip())
+    has_tag = bool(_PERSON_TAG_SUFFIX_RE.search(title.strip()))
+    return (email.endswith("@petrasoap.com") or has_ctx) and not has_tag
+
+
 def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
     """Every kind of record by name or number, one result per real thing, ranked (the
     ``find`` read); a chain's head account is the chain's result, never a second one."""
@@ -1210,7 +1533,7 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
     if len(text) < 2:
         return []
     rows, ids = read(backend, reader, [{"name": "find", "params": {
-        "q": text, "limit": min(50, limit + 10)}}], ids=True)
+        "q": text, "limit": min(50, limit + 15)}}], ids=True)
     hits = rows["find"]
     if not hits and len(text) >= 4:
         # nothing by name or number: a close spelling, one more read (never merged into a find
@@ -1222,8 +1545,51 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
         except PageDoorUnavailable:
             pass   # no close spelling could be read: the exact search stands, said as no match
     chains = {str(r["title"]).lower() for r in hits if r["kind"] == "chain" and r["title"]}
-    out: list[m.Suggestion] = []
+    q_low = text.lower()
+    # Count duplicate (kind, title) pairs so colliding orders (e.g. BC vs Portal PO100090)
+    # include their system tag and prefer open BC records over closed Portal copies.
+    title_counts: dict[tuple[str, str], int] = {}
     for r in hits:
+        t = r.get("title")
+        if isinstance(t, str) and t:
+            k = (str(r["kind"]), (clean_text(t) or t).lower())
+            title_counts[k] = title_counts.get(k, 0) + 1
+
+    _TEST_RECORD_RE = re.compile(r"(?:INVOICETEST|[-_\s]UAT\b|\bUAT[-_\s]|TEST#)", re.I)
+    _KIND_PRI = {
+        "chain": 0, "customer": 1, "supplier": 2, "staff": 2,
+        "purchase_order": 3, "sales_order": 3, "sales_invoice": 3,
+        "supplier_invoice": 3, "batch": 3, "assembly_order": 3,
+        "product": 5,
+    }
+
+    def _hit_sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple:
+        idx, r = item
+        kind = str(r.get("kind") or "")
+        title = str(r.get("title") or "")
+        rank = int(r.get("rank") or 0)
+        is_test_rec = 1 if _TEST_RECORD_RE.search(title) else 0
+        kind_pri = _KIND_PRI.get(kind, 4)
+        if kind == "staff":
+            tier = _person_match_tier(title, q_low)
+            internal = 0 if _is_internal_staff(r, title) else 1
+            # Promote exact/prefix display-name matches (e.g. "Vince Alton") above
+            # email-only matches ("Lube'd" with vince@lube-d.com) and non-person noise.
+            eff_rank = 1 if tier == 0 else (2 if tier <= 2 else max(rank, 4))
+            return (is_test_rec, eff_rank, kind_pri, tier, internal, len(title), idx)
+        if kind in ("purchase_order", "sales_order"):
+            st = str(r.get("status") or "").strip().lower()
+            st_pri = 0 if st == "open" else (2 if st in ("closed", "cancelled", "canceled") else 1)
+            handle = str(r.get("handle") or "")
+            sys_pri = 0 if handle.startswith("bc://") else (1 if handle.startswith("api://") else 2)
+            return (is_test_rec, rank, kind_pri, st_pri, sys_pri, idx)
+        # Preserve SQL's exact ORDER BY (pilot after system-of-record, length, title, handle)
+        return (is_test_rec, rank, kind_pri, 1, 1, idx)
+
+    ordered_hits = [r for _, r in sorted(enumerate(hits), key=_hit_sort_key)]
+    seen_people: set[str] = set()
+    out: list[m.Suggestion] = []
+    for r in ordered_hits:
         title = r.get("title")
         if not isinstance(title, str) or not title:
             continue
@@ -1231,6 +1597,14 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
         if kind == "customer" and isinstance(r.get("context"), str) \
                 and r["context"].lower() == title.lower() and title.lower() in chains:
             continue   # the chain's head account: found as the chain
+        if kind == "staff":
+            if _is_non_person_mailbox(title, r.get("code")):
+                continue
+            base_name = _person_base_name(title)
+            if base_name and base_name in seen_people:
+                continue
+            if base_name:
+                seen_people.add(base_name)
         if kind in OBJECT_KINDS:
             rec = ids.get(handle) if isinstance(handle, str) else None
             url = object_url(str(rec["object_type"]), str(rec["object_id"])) if rec else (
@@ -1244,6 +1618,7 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
         else:
             continue
         rank = int(r.get("rank") or 0)
+        clean_title = clean_text(title) or title
         sub = []
         if kind == "chain":
             sub.append(f"Chain of {r.get('members')} accounts")
@@ -1266,6 +1641,22 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
             if not sub:
                 sub.append("Team")
         else:
+            is_dup_order = (
+                kind in ("purchase_order", "sales_order")
+                and isinstance(handle, str)
+                and title_counts.get((kind, clean_title.lower()), 0) > 1
+            )
+            order_status = (
+                clean_enum(r["status"], "status")
+                if isinstance(r.get("status"), str) and kind in ("sales_order", "purchase_order")
+                else None
+            )
+            if is_dup_order:
+                sys_tag = system_of(handle)
+                if sys_tag:
+                    sub.append(sys_tag)
+                if order_status:
+                    sub.append(order_status)
             for key in ("context", "code"):
                 v = r.get(key)
                 if isinstance(v, str) and v.strip() and v.strip().lower() != title.strip().lower():
@@ -1274,18 +1665,22 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
                         if kind in ("sales_order", "sales_invoice") and key == "code"
                         else v
                     )
-        if isinstance(r.get("status"), str) and kind in ("sales_order", "purchase_order"):
-            st = clean_enum(r["status"], "status")
-            if st:
-                sub.append(st)
-        clean_title = clean_text(title) or title
+            if order_status and not is_dup_order:
+                sub.append(order_status)
         sub_filtered = [s for s in sub if clean_text(s).lower() != clean_title.lower()]
+        if kind == "staff":
+            tier = _person_match_tier(clean_title, q_low)
+            match_kind = "exact" if tier == 0 else ("prefix" if tier <= 2 else "fuzzy")
+            score = 1.0 if tier == 0 else (0.9 if tier <= 2 else 0.7)
+        else:
+            match_kind = "exact" if rank <= 1 else "prefix" if rank <= 4 else "fuzzy"
+            score = round(1 - rank / 10, 2)
         out.append(m.Suggestion(
             object_id=str(handle or f"chain:{title}"), type=SEARCH_TYPES[kind],
             label=clean_title,
             sublabel=join_clean(sub_filtered) or None,
-            match="exact" if rank <= 1 else "prefix" if rank <= 4 else "fuzzy",
-            score=round(1 - rank / 10, 2), open_url=url))
+            match=match_kind,
+            score=score, open_url=url))
         if len(out) >= limit:
             break
     return out
@@ -1438,8 +1833,8 @@ def _sources(accounts: list[Mapping[str, Any]], built: Mapping[str, Any],
         from zoneinfo import ZoneInfo
         t = min(stamps).astimezone(ZoneInfo("America/New_York"))
         when = f"{t:%b} {t.day}, {t:%I:%M %p}".replace(" 0", " ") + " ET"
-    return ("Sources: " + (", ".join(systems) if systems else "the business records")
-            + (f"; as of {when}" if when else ""))
+    return ("Sources: " + (", ".join(systems) if systems else "Business records")
+            + (f" · Updated {when}" if when else ""))
 
 
 def _built(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1492,10 +1887,49 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
                            ("Phone", "phone")):
             if head.get(col) is not None or _hidden(head, col):
                 facts.append(m.BizFact(label=label, value=_t(head, col)))
-        if head.get("credit_limit") is not None or _hidden(head, "credit_limit"):
+        if _hidden(head, "credit_limit"):
             facts.append(m.BizFact(label="Credit limit", value=_m(head, "credit_limit")))
-        if head.get("blocked"):
+        elif head.get("credit_limit") is not None:
+            try:
+                cl_dec = Decimal(str(head["credit_limit"]))
+            except (InvalidOperation, TypeError, ValueError):
+                cl_dec = Decimal(0)
+            if cl_dec > 0:
+                cl_row = dict(head)
+                if head.get("currency") and not head.get("credit_limit_currency"):
+                    cl_row["credit_limit_currency"] = head["currency"]
+                facts.append(m.BizFact(label="Credit limit", value=_m(cl_row, "credit_limit")))
+        if clean_text(head.get("blocked")):
             facts.append(m.BizFact(label="Blocked", value=_t(head, "blocked")))
+        # Authoritative per-currency AR balance & overdue from biz.customer_balances
+        _bal_by_ccy: dict[str, Decimal] = {}
+        _od_by_ccy: dict[str, Decimal] = {}
+        _head_ccy = str(head.get("currency") or "").strip().upper()
+        for _orow in (rows.get("customer_owed") or ()):
+            _raw = _orow.get("amount")
+            if _raw in (None, ""):
+                continue
+            try:
+                _amt = Decimal(str(_raw))
+            except (InvalidOperation, ValueError):
+                continue
+            if _amt == 0:
+                continue
+            _c = str(_orow.get("currency") or _head_ccy or "").strip().upper()
+            _bal_by_ccy[_c] = _bal_by_ccy.get(_c, Decimal(0)) + _amt
+            _bkt = str(_orow.get("aging_bucket") or "").strip().lower()
+            if _bkt not in ("", "current", "not_due", "not yet due", "0"):
+                _od_by_ccy[_c] = _od_by_ccy.get(_c, Decimal(0)) + _amt
+        if _bal_by_ccy:
+            _bal_s = " + ".join(
+                f"${amt:,.2f} {c}".strip()
+                for c, amt in sorted(_bal_by_ccy.items(), key=lambda kv: -abs(kv[1]))
+            )
+            facts.append(m.BizFact(label="Balance due", value=m.BizCell(text=_bal_s)))
+        _od_pos = sorted(((c, amt) for c, amt in _od_by_ccy.items() if amt > 0), key=lambda kv: -abs(kv[1]))
+        if _od_pos:
+            _od_s = " + ".join(f"${amt:,.2f} {c}".strip() for c, amt in _od_pos)
+            facts.append(m.BizFact(label="Overdue", value=m.BizCell(text=_od_s)))
         subtitle = "Customer"
     else:
         title = chain
@@ -1518,23 +1952,58 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
             total=len(accounts)))
     n, late, totals, unvalued = _open_totals(rows["customer_open_totals"])
     listed = rows["customer_open_orders"]
+    of_record_pos = {
+        str(o.get("customer_po") or "").strip()
+        for o in listed
+        if o.get("of_record") is True and str(o.get("customer_po") or "").strip()
+    }
     non_live = _sales_order_non_live_handles(backend, [o.get("handle") for o in listed])
     cols = ["Order", "Customer PO", "Ordered", "Required by", "Days late", "Value"]
     if kind == "chain":
         cols.insert(1, "Account")
+
+    def _order_cell(o: Mapping[str, Any]) -> m.BizCell:
+        cell = _t(o, "order_number", account_url("sales_order", o.get("handle")))
+        cpo = str(o.get("customer_po") or "").strip()
+        is_mirror = (
+            o.get("of_record") is False
+            and str(o.get("source_systems") or "").strip().lower() == "bc"
+            and cpo in of_record_pos
+        )
+        if is_mirror and cell.text:
+            return cell.model_copy(update={"text": f"{cell.text} (BC pilot mirror)"})
+        return cell
+
     sections.append(m.BizTable(key="open_orders", title="Open orders", columns=cols, rows=[
-        [_t(o, "order_number", account_url("sales_order", o.get("handle")))]
+        [_order_cell(o)]
         + ([_t(o, "customer")] if kind == "chain" else [])
         + [_t(o, "customer_po"), _d(o, "order_date"), _d(o, "required_date"),
            _n(o, "days_late") if _sales_order_live_days_late(o, non_live) is not None else m.BizCell(),
            _m(o, "value")] for o in listed], total=n,
         note=_orders_note(n, late, totals, unvalued, len(listed))))
     sections.append(_owed(rows["customer_owed"], "What they owe"))
-    inv = rows["customer_invoices"]
+    inv = [
+        i for i in rows["customer_invoices"]
+        if not re.match(r"^SH\d", str(i.get("invoice_number") or "").strip(), re.IGNORECASE)
+    ]
+    open_order_handles = {
+        str(o.get("order_number") or "").strip(): str(o.get("handle") or "")
+        for o in listed
+        if o.get("order_number") and o.get("handle")
+    }
+
+    def _inv_order_href(order_num: Any) -> Optional[str]:
+        num = str(order_num).strip() if order_num is not None else ""
+        if not num:
+            return None
+        if num in open_order_handles:
+            return account_url("sales_order", open_order_handles[num])
+        return find_url(num, kind="orders", list_view="sales_orders")
+
     sections.append(m.BizTable(key="invoices", title="Last invoices", columns=[
         "Invoice", "Date", "Due", "Order", "Total", "Still owed"], rows=[[
             _t(i, "invoice_number", _row_url(i, ids)), _d(i, "invoice_date"), _d(i, "due_date"),
-            _t(i, "order_number", find_url(i.get("order_number"))), _m(i, "total"),
+            _t(i, "order_number", _inv_order_href(i.get("order_number"))), _m(i, "total"),
             _m(i, "remaining")] for i in inv],
         note=None if inv else "No invoices."))
     sections.append(_years(rows["customer_sales_years"], "Sales this year and last (before tax)",
@@ -1569,6 +2038,8 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
     for label, col in (("Currency", "currency"), ("Status", "status"),
                        ("Incoterms", "incoterms"), ("Lead time (days)", "lead_time_days"),
                        ("Email", "email"), ("Phone", "phone"), ("Blocked", "blocked")):
+        if col == "blocked" and not _hidden(head, col) and not clean_text(head.get(col)):
+            continue
         if head.get(col) is not None or _hidden(head, col):
             facts.append(m.BizFact(
                 label=label,
@@ -1581,7 +2052,7 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
         "PO", "Ordered", "Needed by", "Promised", "Days late", "Total"], rows=[[
             _t(p, "po_number", account_url("purchase_order", p.get("handle"))),
             _d(p, "order_date"), _d(p, "requested_date"), _d(p, "promised_date"),
-            _n(p, "days_late") if _purchase_order_live_days_late(p, po_pilot) is not None else m.BizCell(),
+            m.BizCell(number=clean_number_text(d_late)) if (d_late := _purchase_order_live_days_late(p, po_pilot)) is not None else m.BizCell(),
             _m(p, "total")] for p in listed], total=n,
         note=_orders_note(n, late, totals, unvalued, len(listed)))]
     sections.append(_owed(rows["supplier_owed"], "What we owe them"))
@@ -1835,8 +2306,9 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
                  _n(r, "received_quantity"), _n(r, "invoiced_quantity"), _t(r, "uom"),
                  _m(r, "unit_price", max_decimals=4), _m(r, "line_total"), _d(r, "expected_date")]
                 for r in lines]
-        if _purchase_order_live_days_late(h) is not None:
-            facts.append(m.BizFact(label="Days late", value=_n(h, "days_late")))
+        live_po_days = _purchase_order_live_days_late(h)
+        if live_po_days is not None:
+            facts.append(m.BizFact(label="Days late", value=m.BizCell(number=clean_number_text(live_po_days))))
     else:
         title = _numbered("SO", h.get("order_number"))
         party = _t(h, "customer", account_url("customer", h["customer_handle"])
@@ -1879,15 +2351,14 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         # a PO nobody dated can never be late: say so beside the other facts, never leave it
         # out (live 11-23: 102 of 111 open POs carry no needed-by or promised date)
         facts.append(m.BizFact(label="Needed by", value=m.BizCell(
-            text="No date on record: no needed-by or promised date from the PO, its lines or "
-                 "the supplier")))
+            text="No date on record")))
     zero = h.get("total")
     if money == "total" and zero is not None and Decimal(str(zero)) == 0 and (
             h.get("lines_total") is None or Decimal(str(h["lines_total"])) == 0) \
             and h.get("total_basis") != "lines":
         # the source states 0.00 and no line is priced: no amount is known, never "$0.00"
         facts.append(m.BizFact(label="Total", value=m.BizCell(
-            text="Not on record (the source states 0.00 and no line is priced)")))
+            text="No price on record")))
     elif money == "total" and h.get("total_basis") == "lines":
         # no copy states a total above 0: the order is worth its priced lines, said so
         facts.append(m.BizFact(label="Total (sum of lines)", value=_m(h, "total")))
@@ -1896,10 +2367,10 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         any_priced = any(r.get("line_amount") is not None and Decimal(str(r["line_amount"])) != 0
                          for r in lines if not _hidden(r, "line_amount"))
         if val is None and not _hidden(h, "value"):
-            facts.append(m.BizFact(label="Value", value=m.BizCell(text="Not recorded")))
+            facts.append(m.BizFact(label="Value", value=m.BizCell(text="No price on record")))
         elif val is not None and Decimal(str(val)) == 0 and not any_priced:
             facts.append(m.BizFact(label="Value", value=m.BizCell(
-                text="Not on record (the source states 0.00 and no line is priced)")))
+                text="No price on record")))
         else:
             facts.append(m.BizFact(label="Value", value=_m(h, money)))
     else:
@@ -1938,6 +2409,15 @@ def record_views() -> list[m.RecordView]:
 
 _LIST_ENUM_COLS = {
     "status": "status",
+    "po_status": "status",
+    "order_status": "status",
+    "pick_request_status": "status",
+    "qc_status": "status",
+    "quality_status": "status",
+    "verdict": "verdict",
+    "aging_bucket": "aging_bucket_cell",
+    "quote_kind": "quote_kind",
+    "blocked": "status",
     "item_type": "item_type",
     "document_type": "document_type",
     "payee_class": "payee_class",
@@ -1997,9 +2477,32 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
          "params": {**bound, "limit": fetch_limit, "offset": fetch_offset}},
         {"name": f"list__{view}__count", "params": bound}, {"name": "views_as_of"}]
     choices = with_filters and any(f.kind == "choice" for f in spec.filters)
-    if choices:
+    dmark = _door_mark_of(backend, reader) if choices else None
+    choices_key = (
+        (id(backend), getattr(reader, "key", None), dmark, view)
+        if choices and isinstance(dmark, str) and dmark
+        else None
+    )
+    cached_choices: Optional[list[dict[str, Any]]] = None
+    if choices_key is not None:
+        now_c = time.monotonic()
+        with _PAGE_SQL_CACHE_LOCK:
+            hit_c = _CHOICES_CACHE.get(choices_key)
+            if hit_c is not None and now_c - hit_c[0] < _CHOICES_TTL_S:
+                cached_choices = [dict(r) for r in hit_c[1]]
+    if choices and cached_choices is None:
         reads.append({"name": f"list__{view}__choices"})
     rows, ids = read(backend, reader, reads, ids=True)
+    if cached_choices is not None:
+        rows[f"list__{view}__choices"] = cached_choices
+    elif choices_key is not None and f"list__{view}__choices" in rows:
+        with _PAGE_SQL_CACHE_LOCK:
+            _CHOICES_CACHE[choices_key] = (
+                time.monotonic(),
+                [dict(r) for r in rows[f"list__{view}__choices"]],
+            )
+            if len(_CHOICES_CACHE) > 256:
+                _CHOICES_CACHE.pop(next(iter(_CHOICES_CACHE)))
     total = int(rows[f"list__{view}__count"][0]["n"])
     first = spec.columns[0].name
     raw_list = list(rows[rl.list_name(view, sort, direction)])
@@ -2013,6 +2516,11 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
         )
     )
     if view in ("sales_orders", "purchase_orders"):
+        po_as_of_day = None
+        if view == "purchase_orders":
+            built_rows = [r.get("built_at") for r in rows.get("views_as_of") or () if r.get("view") == "purchase_orders"]
+            if built_rows:
+                po_as_of_day = _as_date(built_rows[0])
         cleaned_list: list[dict[str, Any]] = []
         for r in raw_list:
             row_copy = dict(r)
@@ -2020,8 +2528,8 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
                 if _sales_order_live_days_late(row_copy, non_live) is None:
                     row_copy["days_late"] = None
             else:
-                if _purchase_order_live_days_late(row_copy, non_live) is None:
-                    row_copy["days_late"] = None
+                row_copy["days_late"] = _purchase_order_live_days_late(
+                    row_copy, non_live, as_of_day=po_as_of_day)
             cleaned_list.append(row_copy)
         if late_sort:
             sign = -1 if direction == "desc" else 1
@@ -2034,10 +2542,42 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
             )
             cleaned_list = cleaned_list[offset : offset + limit]
         raw_list = cleaned_list
+    elif view == "batches" and bound.get(rl.param("on_hold")) == "yes":
+        released = _batches_released_handles(backend, [r.get("handle") for r in raw_list])
+        if released:
+            before_n = len(raw_list)
+            raw_list = [r for r in raw_list if str(r.get("handle") or "") not in released]
+            removed_n = before_n - len(raw_list)
+            total = max(len(raw_list), total - removed_n)
+    _FALLBACK_OBJ: dict[str, tuple[str, str]] = {
+        "batches": ("Batch", "batch_code"),
+        "products": ("Product", "item_code"),
+        "lots": ("Lot", "lot_number"),
+        "sales_invoices": ("SalesInvoice", "invoice_number"),
+        "supplier_invoices": ("SupplierInvoice", "document_number"),
+    }
     body = []
     for r in raw_list:
         href = _row_url(r, ids)
-        body.append([_cell(c, r, href if c.name == first else None) for c in spec.columns])
+        if href is None:
+            handle = str(r.get("handle") or "").strip()
+            door_kind = _KIND_OF_VIEW.get(view)
+            if door_kind and handle:
+                href = account_url(door_kind, handle)
+            elif handle and ":" in handle and "://" not in handle:
+                href = object_url(handle.split(":", 1)[0], handle)
+            elif view in _FALLBACK_OBJ:
+                otype, ref_col = _FALLBACK_OBJ[view]
+                ref_val = str(r.get(ref_col) or "").strip()
+                if ref_val:
+                    href = object_url(otype, ref_val)
+        link_col = first
+        if href is not None and not clean_text(r.get(first)):
+            link_col = next(
+                (c.name for c in spec.columns if c.kind == "text" and clean_text(r.get(c.name))),
+                first,
+            )
+        body.append([_cell(c, r, href if c.name == link_col else None) for c in spec.columns])
     offered: list[m.RecordFilter] = []
     if with_filters:
         by_col: dict[str, list[m.RecordFilterOption]] = {}
@@ -2111,8 +2651,8 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
     sections = [m.BizTable(key="batches", title="Recent batches", columns=[
         "Batch", "Lot", "Status", "QC", "Scheduled", "Planned", "Produced"], rows=[[
             _t(b, "batch_code", _row_url(b, ids)),
-            _t(b, "lot_number", find_url(b.get("lot_number"))), _t(b, "status"),
-            _t(b, "quality_status"), _d(b, "scheduled_date"), _n(b, "planned_quantity"),
+            _t(b, "lot_number", find_url(b.get("lot_number"))), _t(b, "status", enum_kind="status"),
+            _t(b, "quality_status", enum_kind="status"), _d(b, "scheduled_date"), _n(b, "planned_quantity"),
             _n(b, "produced_quantity")] for b in batches], total=len(batches),
         note=None if batches else "No batch on record makes this item.")]
     note = None if stock else "No source states a quantity on hand for this item."
@@ -2135,18 +2675,41 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
         raise NotFound("batch")
     h = rows["batch"][0]
     facts: list[m.BizFact] = []
+    prod_uom = clean_text(h.get("product_uom")) or None
+    planned_unit = clean_text(h.get("planned_quantity_unit")) or prod_uom
+    produced_unit = clean_text(h.get("produced_quantity_unit")) or planned_unit or prod_uom
+    if planned_unit and planned_unit.upper() == "KG":
+        planned_unit = "kg"
+    if produced_unit and produced_unit.upper() == "KG":
+        produced_unit = "kg"
+    raw_orders = clean_text(h.get("order_list") or h.get("linked_orders") or "")
+    order_tokens = list(dict.fromkeys(
+        t.strip() for t in re.split(r"[\r\n,;]+", raw_orders) if t.strip()
+    )) if raw_orders else []
     for label, col, cell in (
             ("Product", "product", lambda r, c: _t(r, c, find_url(r.get("item_code") or r.get(c)))),
             ("Item code", "item_code", lambda r, c: _t(r, c, find_url(r.get(c)))),
             ("Lot", "lot_number", lambda r, c: _t(r, c, find_url(r.get(c)))),
-            ("Status", "status", _t), ("QC status", "quality_status", _t),
+            ("Status", "status", lambda r, c: _t(r, c, enum_kind="status")),
+            ("QC status", "quality_status", lambda r, c: _t(r, c, enum_kind="status")),
             ("Scheduled", "scheduled_date", _d), ("Made", "realized_date", _d),
-            ("Released", "released_date", _d), ("Planned", "planned_quantity", _n),
-            ("Produced", "produced_quantity", _n), ("Line", "production_line", _t),
+            ("Released", "released_date", _d),
+            ("Planned", "planned_quantity", lambda r, c: _qty(r, c, planned_unit)),
+            ("Produced", "produced_quantity", lambda r, c: _qty(r, c, produced_unit)),
+            ("Line", "production_line", _t),
             ("Customer PO", "po_number", lambda r, c: _t(r, c, find_url(r.get(c)))),
             ("Tested by", "tested_by", _t), ("Checked by", "checked_by", _t)):
         if h.get(col) is not None or _hidden(h, col):
             facts.append(m.BizFact(label=label, value=cell(h, col)))
+    if order_tokens:
+        order_label = "Sales order" if len(order_tokens) == 1 else "Order list"
+        facts.append(m.BizFact(
+            label=order_label,
+            value=m.BizCell(
+                text=", ".join(order_tokens),
+                href=find_url(order_tokens[0], kind="orders", list_view="sales_orders"),
+            ),
+        ))
     if h.get("on_hold") is True:
         # a cancelled or unmade batch is on no QC hold (the lists and measures leave it out);
         # its QC status line still says what was recorded
@@ -2157,6 +2720,7 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
         made_status = status_low in ("realized", "completed", "manufactured", "filled",
                                      "shipped", "released", "closed", "done")
         unmade = not cancelled and not h.get("realized_date") and no_output and not made_status
+        hold_reason = clean_text(h.get("hold_reason") or "")
         if cancelled:
             facts.insert(0, m.BizFact(label="Hold", value=m.BizCell(
                 text="Cancelled; QC status still reads on hold")))
@@ -2166,6 +2730,8 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
         else:
             facts.insert(0, m.BizFact(label="Hold", value=m.BizCell(
                 text="QC holds this batch")))
+            if hold_reason:
+                facts.insert(1, m.BizFact(label="Hold reason", value=m.BizCell(text=hold_reason)))
     qc = [(label, col) for label, col in (
         ("pH after 24 h", "qc_ph_24h"), ("Viscosity after 24 h", "qc_viscosity_24h"),
         ("Plate count / yeast and mould", "qc_tpc_yeast")) if h.get(col) is not None
@@ -2253,11 +2819,12 @@ def _choice_label(row: Mapping[str, Any], number: str, party: str) -> str:
 
 
 def choices(backend: Any, reader: Any, object_ids: Sequence[str]) -> list[m.ObjectRef]:
-    """The records ``object_ids`` name that ``reader`` may open, one per business row."""
-    out: list[m.ObjectRef] = []
+    """The records ``object_ids`` name that ``reader`` may open, one per business row.
+    Orders open records (preferring BC) ahead of closed/cancelled ones."""
+    ranked: list[tuple[int, int, int, m.ObjectRef]] = []
     seen: set[str] = set()
     plain_ids: list[str] = []
-    for oid in sorted(object_ids)[:CHOICES_MOST]:
+    for idx, oid in enumerate(sorted(object_ids)[:CHOICES_MOST]):
         otype = oid.split(":", 1)[0]
         kind = DOOR_KINDS.get(otype)
         if kind not in _CHOICE_COLS or not on(kind):
@@ -2274,9 +2841,15 @@ def choices(backend: Any, reader: Any, object_ids: Sequence[str]) -> list[m.Obje
         rows, _ = read(backend, reader, [{"name": kind, "params": {"handle": handle}}])
         if not rows.get(kind):
             continue   # a row this reader may not read: left out, never counted
-        out.append(m.ObjectRef(object_id=oid, type=otype,
-                               label=_choice_label(rows[kind][0], *_CHOICE_COLS[kind])[:200],
-                               open_url=account_url(kind, handle)))
+        row = rows[kind][0]
+        st = str(row.get("status") or "").strip().lower()
+        st_pri = 0 if st == "open" else (2 if st in ("closed", "cancelled", "canceled") else 1)
+        sys_pri = 0 if str(handle).startswith("bc://") else 1
+        ranked.append((st_pri, sys_pri, idx, m.ObjectRef(
+            object_id=oid, type=otype,
+            label=_choice_label(row, *_CHOICE_COLS[kind])[:200],
+            open_url=account_url(kind, handle, record=oid))))
+    out: list[m.ObjectRef] = [ref for _, _, _, ref in sorted(ranked, key=lambda x: x[:3])]
     if plain_ids:
         worker = getattr(backend, "access_worker", None) or backend.reads
         from .page_core import CORE_PRIORITY
@@ -2291,8 +2864,17 @@ def choices(backend: Any, reader: Any, object_ids: Sequence[str]) -> list[m.Obje
             if got is None:
                 continue   # not one this reader may read
             otype = oid.split(":", 1)[0]
+            base_lbl = str(plain(got.get("display")) or otype)
+            binding = oid.split(":", 2)[1] if oid.count(":") >= 2 else ""
+            sys_word = (
+                "Sage" if "sage_" in binding or binding.startswith("gen.sage") else
+                "FileMaker" if "fm_" in binding or "filemaker" in binding else
+                "BC" if binding.startswith("bc.") else
+                "Portal" if binding.startswith("portal.") else ""
+            )
+            lbl = f"{base_lbl} ({sys_word})" if sys_word and f"({sys_word})" not in base_lbl else base_lbl
             out.append(m.ObjectRef(object_id=oid, type=otype,
-                                   label=str(plain(got.get("display")) or otype)[:200],
+                                   label=lbl[:200],
                                    open_url=object_url(otype, oid)))
     return out
 

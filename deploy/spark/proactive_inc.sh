@@ -43,7 +43,8 @@ prep_rc=$?
 
 extra=()
 [ -z "${INC_AS_OF:-}" ] || extra=(--as-of "$INC_AS_OF")
-SPARK_SKIP_LOGIN_CHECK=1 "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-10} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-60} \
+  "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
   --state copy --pg standby --name plx-proactive-inc --ship "$ship" --out "$back" -- \
   env PLX_ONTOLOGY_PG=only /data/venv/bin/python3 -m operating.proactive_incremental \
   --state-dir "$state" --context-dir "$ship" --export-dir "$back" "${extra[@]}"

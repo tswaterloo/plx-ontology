@@ -237,6 +237,7 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
     """Build ``<schema>.<name>`` and swap it in, its classes, counts and lineage with it, in
     one transaction (``write``: a psycopg connection that may write the schema). A failed
     build or swap leaves the live table as it was and no ``_next`` table behind."""
+    from operating.crypto import identity
     from operating.search.document_marks import DOCUMENT_TYPES
     bv = _bv()
     S = bv.SCHEMA
@@ -272,6 +273,10 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
         made = _resolved_rows(chunk, v, name, reader, write, DOCUMENT_TYPES, notes)
         if not made:
             return
+        if identity.state():   # people's identities as vault tokens (off: rows untouched)
+            names = [c.name for c in v.cols] + ["handle"]
+            vals = identity.tokenise_rows(f"biz.{name}", names, [m[0] for m in made])
+            made = [(t, *m[1:]) for t, m in zip(vals, made)]
         budget.wait(max_seconds=longest)
         with write.transaction():
             # ids are append-only: one given for a build that then fails stays unused

@@ -1054,6 +1054,9 @@ def serve(state_dir: Path, queue: Any, load: Callable[[], Any], *,
                 continue
             seen, last = signals, monotonic()
             if idle(state_dir, queue, environ):
+                if ctx is not None and (monotonic() - loaded >= reload_s or ctx.stale()):
+                    ctx.close()
+                    ctx = None
                 continue
             if ctx is None or monotonic() - loaded >= reload_s or ctx.stale():
                 if ctx is not None:

@@ -23,6 +23,8 @@ RefuseManualStop=yes
 [Service]
 # DI-02: Postgres is the only store (no projection file)
 Environment=PLX_ONTOLOGY_PG=only
+# Bound glibc per-thread malloc arenas (100+ threads) so freed heap returns cleanly instead of fragmenting into swap
+Environment=MALLOC_ARENA_MAX=4
 # names its Postgres sessions after the unit (ARCH T2)
 Environment=PGAPPNAME=%N
 Type=simple

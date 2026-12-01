@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, MessageSquareText } from "lucide-react";
+import { Check, MessageSquareText } from "@/lib/icons";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useId, useState } from "react";
@@ -50,6 +50,9 @@ export default function FeedbackSheet({ onClose }: { onClose: () => void }) {
       if (record && kind === "record") Object.assign(body, { object_type: record.object_type, object_id: record.object_id, label: record.label });
       await sendNoteFeedback(body);
       setState("sent");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("plx:feedback-submitted"));
+      }
     } catch (e) {
       setError(plainError(e));
       setState("idle");

@@ -92,6 +92,23 @@ ROWID = {"objects": "row_no", "link_rows": "row_no",
          "text_chunks": "chunk_id", "link_texts": "id", "link_skeletons": "id",
          "value_fields": "field", "value_kinds": "kind",
          "value_text": "row_no", "chunk_text": "chunk_id"}
+# value_cells read in a FROM item: opened when the cells switch is not off (``translate``)
+_CELL_TABLES = frozenset({"value_cells", "ontology.value_cells"})
+_NOT_ALIAS = frozenset({"WHERE", "JOIN", "ON", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+                        "NATURAL", "GROUP", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT",
+                        "INTERSECT", "INDEXED", "NOT", "USING", "HAVING", "WINDOW", "FOR"})
+
+
+def _cells_opened() -> bool:
+    """Whether value cells are read opened (PLX_CELLS_CRYPTO not off; refused while the
+    census is not empty: ``cells.ready``); unset: no import."""
+    import os
+    if not os.environ.get("PLX_CELLS_CRYPTO"):
+        return False
+    from operating.crypto import cells
+    return cells.ready() != "off"
+
+
 # The word index's FTS5 tables and their Postgres tables (migration 0010).
 WORD_TABLES = {"value_text": "value_words", "chunk_text": "chunk_words"}
 # Columns compared with a json_each list of numbers (the list read as bigint).
@@ -342,10 +359,19 @@ def _server_has_nothing(sql: Any) -> bool:
             "PRAGMA\n", "EXPLAIN") and translate(sql) == _NOTHING)
 
 
-@functools.lru_cache(maxsize=4096)
 def translate(sql: str, functions: tuple[str, ...] = (),
               gated_schemes: tuple[str, ...] = (), words: Any = (),
               arrays: bool = False, recorded: tuple[str, ...] = ()) -> str:
+    """``_translate`` with the value cells' switch read on every call (part of the cache
+    key, so a switch change is never served an old translation)."""
+    return _translate(sql, functions, gated_schemes, words, arrays, recorded, _cells_opened())
+
+
+@functools.lru_cache(maxsize=4096)
+def _translate(sql: str, functions: tuple[str, ...] = (),
+               gated_schemes: tuple[str, ...] = (), words: Any = (),
+               arrays: bool = False, recorded: tuple[str, ...] = (),
+               cells_opened: bool = False) -> str:
     """SQLite SQL -> Postgres SQL for psycopg (``%s`` / ``%(name)s`` parameters).
     ``functions``: names registered in Python (``sq_call``); ``gated_schemes``: the
     schemes ``plx_l9_gated`` keeps; ``words``: the FTS5 tables whose word index is
@@ -388,11 +414,22 @@ def translate(sql: str, functions: tuple[str, ...] = (),
             # cut the words of each (12 s a page on 1.3 M value cells), and a subquery it
             # read again per outer row (100 s for a common word over 144 k chunks)
             name = f"sq_words_{len(fenced)}"
+            sealed = ""
+            if cells_opened and table == "value_text":
+                # the sealed cells' words, from the sealed search process (their value is
+                # NULL in the GIN index): operating/sealed_search/cell_words.py
+                from operating.sealed_search import cell_words
+                sealed = " UNION ALL " + cell_words.fence_sql(tokens[operand][1][1:])
             fenced.append(f"{name} AS MATERIALIZED (SELECT * FROM {WORD_TABLES[table]} "
-                          f"WHERE words @@ CAST(%({tokens[operand][1][1:]})s AS tsquery))")
+                          f"WHERE words @@ CAST(%({tokens[operand][1][1:]})s AS tsquery)"
+                          f"{sealed})")
             replace[fence] = name
             replace[left], replace[at], replace[operand] = "TRUE", "", ""
             continue
+        if cells_opened and table == "value_text":
+            # a sealed cell has no words in the view: only a fenced read adds them
+            raise Untranslatable("a value word MATCH that is not read first (fenced) cannot "
+                                 "see the sealed cells' words")
         replace[left] = f"{qualifier}.words"
         replace[at] = "@@ CAST("
         suffix[operand] = " AS tsquery)"
@@ -410,6 +447,15 @@ def translate(sql: str, functions: tuple[str, ...] = (),
             raise Untranslatable("the word index is not on Postgres")
         elif kind == "word" and text.lower() in WORD_TABLES:
             out.append(WORD_TABLES[text.lower()])
+        elif kind == "word" and text.lower() in _CELL_TABLES and cells_opened \
+                and _prev(tokens, i - 1) >= 0 \
+                and tokens[_prev(tokens, i - 1)][1].upper() in ("FROM", "JOIN"):
+            # a sealed personal cell read opened (operating/crypto/cells.py; off: never here)
+            from operating.crypto import cells
+            following = _next(tokens, i + 1)
+            named = following < len(tokens) and tokens[following][0] == "word" and \
+                tokens[following][1].upper() not in _NOT_ALIAS
+            out.append(cells.relation(opened_now=True) + ("" if named else " value_cells"))
         elif kind == "param":
             out.append("%s" if text == "?" else f"%({text[1:]})s")
         elif kind == "op" and text == "*" and _star(tokens, i, aliases):
@@ -1126,6 +1172,8 @@ class PgCompatConnection:
             **self._named(), **kwargs))
         try:
             self._session(conn)
+            from operating.crypto import comms
+            comms.attach(conn)   # comms switch not off: the session opens sealed text
         except BaseException:
             conn.close()
             raise
@@ -1502,6 +1550,9 @@ class PgCompatConnection:
         params = self._params(parameters)
         if self.words and "MATCH" in sql.upper():
             params = self._word_queries(sql, params)
+            if "__sealed_keys)s" in text:   # a fenced value word read with sealed cells
+                from operating.sealed_search import cell_words
+                params = cell_words.fill_fence(text, params)
         gated = "ontology.sq_call(" in text or "ontology.sq_item_gate(" in text
         if gated and self.stateless:   # the same gates over session settings (0049)
             text = text.replace("ontology.sq_call(", "ontology.sq_call_s(").replace(
@@ -1532,6 +1583,11 @@ class PgCompatConnection:
         except psycopg.errors.QueryCanceled as exc:
             raise sqlite3.OperationalError("interrupted") from exc
         except psycopg.Error as exc:
+            if "__sealed_keys)s" in text:   # the sealed words' table guard (cell_words)
+                from operating.sealed_search import cell_words
+                stale = cell_words.refused(exc)
+                if stale is not None:
+                    raise stale from exc
             raise sqlite3.OperationalError(
                 f"postgres: {type(exc).__name__}: {str(exc).splitlines()[0][:300]}"
             ) from exc
@@ -1627,6 +1683,9 @@ class PgCompatConnection:
                 params = self._params(parameters)
                 if self.words and "MATCH" in sql.upper():
                     params = self._word_queries(sql, params)
+                    if "__sealed_keys)s" in text:   # as ``_execute`` fills it
+                        from operating.sealed_search import cell_words
+                        params = cell_words.fill_fence(text, params)
                 if "AS u(value)" in text:
                     params = self._lists(text, params)
                 text, params = _typed_null_tests(text, params)
@@ -1683,6 +1742,8 @@ class PgCompatConnection:
             sessions = session_budget()   # a full budget: no wait, the held connection
             conn = (sessions.take if sessions else lambda f, _w: f())(
                 lambda: psycopg.connect(self.dsn, autocommit=True, **self._named()), 0.0)
+            from operating.crypto import comms
+            comms.attach(conn)   # comms switch not off: the session opens sealed text
             with conn.cursor() as cur:
                 cur.execute(f"SET search_path = {self._search_path}")
                 cur.execute("SET TimeZone = 'UTC'")
@@ -2069,3 +2130,6 @@ def _item_keys(func: Any) -> tuple[str, ...]:
 
 __all__ = ["MAX_ROUNDS", "PgCompatConnection", "Row", "Untranslatable", "match_parameters",
            "translate"]
+
+
+translate.cache_clear = _translate.cache_clear   # type: ignore[attr-defined]

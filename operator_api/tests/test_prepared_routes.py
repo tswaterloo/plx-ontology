@@ -812,9 +812,9 @@ class PreparedRoutes(unittest.TestCase):
                         email=OWNER[0])
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
-                         ["plx.edit_document", "plx.hand_off", "plx.make_document",
-                          "plx.prepare_write", "plx.read_document", "plx.remember",
-                          "plx.template"])
+                         ["plx.edit_document", "plx.hand_off", "plx.legs", "plx.make_document",
+                          "plx.my_open_work", "plx.prepare_write", "plx.read_document",
+                          "plx.remember", "plx.template"])
         # the app gives the backend its work log (``create_app``): then plx.my_work too
         b.work_log = wl.WorkLog(None, guard=lambda: None)
         self.assertIn("plx.my_work", {t.spec["name"] for t in simple_ask.write_tools(b, reader)})

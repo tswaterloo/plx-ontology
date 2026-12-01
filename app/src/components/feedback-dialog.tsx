@@ -1,6 +1,6 @@
 "use client";
 
-import { MessageSquareText } from "lucide-react";
+import { MessageSquareText } from "@/lib/icons";
 import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useState } from "react";
 import { useShortcut } from "@/lib/platform";
 import { useReturnFocus } from "@/lib/return-focus";

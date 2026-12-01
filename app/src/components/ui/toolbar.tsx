@@ -2,9 +2,9 @@
 
 import Link from "next/link";
 import * as React from "react";
-import { Pin, PinOff } from "lucide-react";
+import { Pin, PinOff } from "@/lib/icons";
 import { cn } from "@/lib/cn";
-import { pinsFrom, togglePin } from "@/lib/pins";
+import { pinnable, pinsFrom, togglePin } from "@/lib/pins";
 import { useSaved } from "@/lib/saved";
 import { MobileAccount, MobileSearch } from "../shell";
 import { useAuth } from "../auth";
@@ -20,7 +20,7 @@ export function PinButton({ label }: { label: string }) {
     const now = window.location.pathname + window.location.search;
     if (now !== href) setHref(now);
   });
-  if (!me || !href) return null;
+  if (!me || !href || !pinnable(href)) return null;
   const pinned = pinsFrom(items, me).pins.some((p) => p.href === href);
   return (
     <button
@@ -68,6 +68,7 @@ export function Toolbar({
     <header
       className={cn("sticky top-0 z-20 flex h-12 shrink-0 items-center gap-3 border-b border-border bg-bg px-4 lg:px-5", className)}
       data-testid={testId}
+      data-toolbar=""
     >
       <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
         {parent && (

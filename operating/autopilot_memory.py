@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ from typing import Any, Mapping, Optional, Sequence
 from .autopilot_records import _digest
 from .autopilot_queue import Queue
 from . import autopilot_engine, autopilot_handlers
+
+log = logging.getLogger(__name__)
 
 def _ap():   # late: autopilot imports this module; its names stay patchable there
     from operating import autopilot
@@ -188,7 +191,7 @@ def ours_only(event: Mapping[str, Any], addresses_of: Mapping[str, Any]) -> bool
 
 
 LEARNED_AT = 0.6     # a style lesson the model drafter is told (``operating.learning``)
-MEMORY_LINES = 12
+MEMORY_LINES = max(1, int(os.environ.get("PLX_AUTOPILOT_MEMORY_LINES") or 50))
 MEMORY_SCOPES = ("user", "role", "domain", "company")
 SCOPE_PRECEDENCE: dict[str, int] = {"user": 0, "role": 1, "domain": 1, "company": 2}
 KIND_PRECEDENCE: dict[str, int] = {
@@ -207,15 +210,17 @@ _EM_DASH_RE = re.compile(r"\s*\u2014\s*")
 _LEARNED_PREFIX_RE = re.compile(r"^Learned from their replies:\s*", re.IGNORECASE)
 
 
-def normalize_memory_text(text: Any, *, max_chars: int = 400) -> str:
+def normalize_memory_text(text: Any, *, max_chars: int = 1200) -> str:
     """Clean a single memory line: collapse whitespace, replace em dashes with plain
-    hyphens, and cap length."""
+    hyphens, and normalize to a generous single-line bound."""
     raw = str(text or "")
     if not raw.strip():
         return ""
     cleaned = _EM_DASH_RE.sub(" - ", raw)
     cleaned = " ".join(cleaned.split())
-    return cleaned[:max_chars].strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars].strip()  # guard-ok: bounded by caller's max_chars
 
 
 def memory_dedupe_key(text: Any) -> str:
@@ -279,7 +284,8 @@ def learned_style(learned: Any, owner: str, event: Mapping[str, Any]) -> list[st
     from . import learning
     try:
         lessons = learned.of(owner) if learned else []
-    except Exception:  # noqa: BLE001 - unreadable lessons: none
+    except Exception as error:  # noqa: BLE001 - unreadable lessons: none
+        log.warning("autopilot memory learned lessons unreadable: %s", type(error).__name__)
         return []
     side = str(event.get("side") or "")
     sender = learning.sender_key(str(event.get("sender") or "")) or ""
@@ -305,7 +311,7 @@ def learned_style(learned: Any, owner: str, event: Mapping[str, Any]) -> list[st
             continue
         seen.add(dkey)
         out.append(f"Learned from their replies: {text}")
-    return out[:8]
+    return out
 
 
 def _dedupe_lines(lines: Sequence[Any], *, limit: int = MEMORY_LINES) -> list[str]:
@@ -336,9 +342,9 @@ def _writing_style(queue: Queue, held: dict[str, Any], owner: str, mine: Sequenc
     writing = getattr(provider, "writing", None)
     if writing is not None:
         try:
-            out += [str(x) for x in writing(owner, event, work) or ()][:8]
-        except Exception:  # noqa: BLE001 - memory never stops a draft
-            pass
+            out += [str(x) for x in writing(owner, event, work) or ()]
+        except Exception as error:  # noqa: BLE001 - memory never stops a draft
+            log.warning("autopilot writing memory provider failed: %s", type(error).__name__)
     out += learned_style(held.get("learned"), owner, event)
     if mine:
         from . import person_style
@@ -350,11 +356,12 @@ def _writing_style(queue: Queue, held: dict[str, Any], owner: str, mine: Sequenc
         for address in mine:
             try:
                 got = held["style"](address) or {}
-            except Exception:  # noqa: BLE001 - no learned style: plain
+            except Exception as error:  # noqa: BLE001 - no learned style: plain
+                log.warning("autopilot mailbox style unreadable: %s", type(error).__name__)
                 got = {}
             if got.get("rules"):
                 break
-        out += [str(x) for x in got.get("rules") or ()][:8]
+        out += [str(x) for x in got.get("rules") or ()]
     return out
 
 
@@ -398,7 +405,8 @@ def person_memory(state_dir: Optional[Path], held: dict[str, Any], owner: str,
     try:
         raw_lines = _writing_style(queue, held, owner, mine, event,  # type: ignore[arg-type]
                                    work or {})
-    except Exception:  # noqa: BLE001 - memory never stops a draft
+    except Exception as error:  # noqa: BLE001 - memory never stops a draft
+        log.warning("autopilot memory block skipped: %s", type(error).__name__)
         return ""
     lines = _dedupe_lines(raw_lines, limit=MEMORY_LINES)
     if not lines:
@@ -493,7 +501,7 @@ def _query_pg_memory_items(pg: Any, owner_person: str, domain: Optional[str]) ->
         "  AND kind IN ('instruction', 'preference', 'commitment', 'fact') "
         "  AND (lower(reader) = ANY(%s) "
         "       OR string_to_array(lower(reader), ',') && %s) "
-        "ORDER BY importance DESC, at DESC, id DESC LIMIT 400",
+        "ORDER BY importance DESC, at DESC, id DESC LIMIT 1000",
         (sorted(exact_readers), owner_list),
     ).fetchall()
     out: list[dict[str, Any]] = []
@@ -574,7 +582,8 @@ def resolve_memory_entries(
         try:
             style_lines = _writing_style(queue, local_held, owner_person, mine,
                                          event or {}, work or {})
-        except Exception:  # noqa: BLE001 - memory never blocks a reader
+        except Exception as error:  # noqa: BLE001 - memory never blocks a reader
+            log.warning("autopilot style resolution skipped: %s", type(error).__name__)
             style_lines = []
         for idx, line in enumerate(style_lines):
             cleaned_line = normalize_memory_text(line)
@@ -632,20 +641,23 @@ def resolve_memory_entries(
 
     kept: list[dict[str, Any]] = []
     seen_text: set[str] = set()
-    seen_subjects: set[tuple[str, str]] = set()
-    for _rank, item in candidates:
+    seen_subjects: dict[tuple[str, str], int] = {}
+    for rank, item in candidates:
         dkey = memory_dedupe_key(item["text"])
         if not dkey or dkey in seen_text:
             continue
         subj_key = _canonical_subject_key(item["subject"])
+        scope_rank = rank[0]
         if subj_key:
             # Higher-precedence instruction/preference on the same subject overrides lower-
-            # precedence defaults (e.g. user signoff overrides company signoff).
+            # precedence defaults (e.g. user signoff overrides company signoff), while
+            # distinct rules in the same scope (same scope_rank) are preserved.
             subj_bucket = ("rule" if item["kind"] in ("instruction", "preference") else item["kind"],
                            subj_key)
-            if subj_bucket in seen_subjects:
+            prev_scope = seen_subjects.get(subj_bucket)
+            if prev_scope is not None and scope_rank > prev_scope:
                 continue
-            seen_subjects.add(subj_bucket)
+            seen_subjects[subj_bucket] = scope_rank
         seen_text.add(dkey)
         kept.append(item)
         if len(kept) >= limit:

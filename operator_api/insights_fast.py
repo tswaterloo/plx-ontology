@@ -337,6 +337,23 @@ class Fast:
         # the hidden ids the copies leave out: made again when they change
         return stamp + (hidden_digest(hidden_json()),)
 
+    def peek(self, spec: Any) -> Optional[dict[str, Any]]:
+        """Non-blocking read of ``spec``'s already-made fast answer when current under the
+        exclusion's stamp right now; None if not yet made, stale, or stamp moved."""
+        try:
+            stamp = self.stamp()
+        except Unserved:
+            return None
+        with self._lock:
+            made = self._made
+        if made is None or made[0] != stamp or self.clock() - made[1] >= self.fresh:
+            return None
+        got = made[2].get(spec.id)
+        if got is None or "error" in got:
+            return None
+        self._wanted_until = self.clock() + WARM_SECONDS
+        return got
+
     def get(self, spec: Any) -> dict[str, Any]:
         """``spec``'s answer (``{"got", "read_at"}``); its statement's failure as
         ``insights.why_unread`` says it; ``Unserved`` when nothing can be served now."""

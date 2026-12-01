@@ -65,6 +65,7 @@ Exit 0 done, 1 refused, 2 bad usage. Stdlib and psycopg.
 """
 
 from __future__ import annotations
+from operating.crypto import cells as _cells
 
 import argparse
 import json
@@ -74,6 +75,8 @@ from pathlib import Path
 import sys
 import time
 from typing import Any, Iterable, Mapping, Sequence
+
+from operating import audience_names as _audience_names
 
 LOCK = "SELECT pg_advisory_xact_lock(hashtext('ontology_delta'))"   # ontology_migrate.LOCK
 BINDING = "graph_mail.people"
@@ -147,7 +150,9 @@ def verdict(row: Mapping[str, Any], values: Sequence[tuple[str, Any]], exclusion
         return "text_fields_present"
     if exclusion is None or exclusion.unavailable:
         return "unit_excluded_or_undecided"
-    key = row["audience_key"]
+    # the key as written (audience tokens: its name; a token not named: withheld)
+    key = _audience_names.written(row["audience_key"]) \
+        if isinstance(row["audience_key"], str) else row["audience_key"]
     try:
         if not isinstance(key, str) or key.split(":", 1)[0] not in PERSON_FAMILIES \
                 or not exclusion.unit_clear(key):
@@ -194,9 +199,11 @@ SELECT r.object_id, r.migration, r.since, o.binding_id, o.audience_key,
  ORDER BY r.object_id"""
 # every value source of the current version (a superseded source too: more identities
 # only ever withhold more)
-_VALUES = """
+def _values_sql() -> str:
+    """The values read (value cells through ``cells.relation``: the switch read per call)."""
+    return f"""
 SELECT s.ver, f.field_path, c.value
-  FROM ontology.value_sources s JOIN ontology.value_cells c ON c.src = s.src
+  FROM ontology.value_sources s JOIN {_cells.relation()} c ON c.src = s.src
   JOIN ontology.value_fields f ON f.field = c.field
  WHERE s.ver = ANY(%s) AND f.field_path = ANY(%s)"""
 _DIGESTS = ("SELECT key, value FROM ontology.store_meta WHERE key IN "
@@ -240,7 +247,7 @@ def run_range(index: int) -> dict[str, Any]:
             values: dict[int, list[tuple[str, Any]]] = {}
             vers = [r["ver"] for r in rows if r["ver"] is not None]
             if vers:
-                cur.execute(_VALUES, (vers, list(IDENTITY_PATHS)))
+                cur.execute(_values_sql(), (vers, list(IDENTITY_PATHS)))
                 for v in cur.fetchall():
                     values.setdefault(v["ver"], []).append((v["field_path"], v["value"]))
         pg.rollback()

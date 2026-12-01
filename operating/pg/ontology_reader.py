@@ -33,6 +33,7 @@ as the value words are until their index is built; with no generation none match
 from __future__ import annotations
 
 import bisect
+import concurrent.futures
 from contextlib import contextmanager
 import itertools
 import json
@@ -275,8 +276,9 @@ _WORDS_SQL = ("SELECT " + _WORD_INDEX_SQL.format(index="value_cells_words", step
 # (the search's audience term drops those, as before).
 # ``PgStoreReader.family_cell_span``: the exact runs' time limit, and the span of every
 # value cell (a superset of any family's) read by the key index past it
-CELL_SPAN_EXACT_MS = 8000
+CELL_SPAN_EXACT_MS = 2500
 CELL_RUNS = 32
+_SPAN_INTERACTIVE_OBJ_CAP = 250_000
 WHOLE_SPAN_SQL = ("SELECT (SELECT MIN(src) FROM ontology.value_sources) << 20, "
                   "((SELECT MAX(src) FROM ontology.value_sources) << 20) | 1048575")
 
@@ -288,13 +290,14 @@ def cell_runs_sql(schema: str = "", *, owned: bool = False) -> str:
     objects' sources); ``schema``: the tables' schema prefix (``ontology.``) or none."""
     mine = f"o.object_id = ANY(%(owned)s) AND " if owned else ""
     return (
-        f"WITH fam AS (SELECT DISTINCT s.src FROM {schema}objects o "
+        f"WITH fam AS (SELECT s.src FROM {schema}objects o "
         f"JOIN {schema}object_versions v ON v.object_id = o.object_id "
         f"JOIN {schema}value_sources s ON s.ver = v.ver WHERE {mine}"
         "((o.audience_key >= %(low)s AND o.audience_key < %(high)s) "
         "OR o.audience_key = %(family)s)), "
-        "g AS (SELECT src, src - lag(src) OVER (ORDER BY src) AS gap FROM fam) "
-        "SELECT src, gap, (SELECT MAX(src) FROM fam) FROM g WHERE gap IS NULL OR gap > 1 "
+        "g AS (SELECT src, src - lag(src) OVER (ORDER BY src) AS gap, "
+        "MAX(src) OVER () AS last_src FROM fam) "
+        "SELECT src, gap, last_src FROM g WHERE gap IS NULL OR gap > 1 "
         "ORDER BY gap DESC NULLS FIRST, src LIMIT %(runs)s")
 
 
@@ -315,16 +318,16 @@ def chunk_runs_sql(schema: str = "", *, owned: bool = False) -> str:
         f"JOIN {schema}text_chunks t ON t.field_id = f.field_id WHERE {mine}"
         "((o.audience_key >= %(low)s AND o.audience_key < %(high)s) "
         "OR o.audience_key = %(family)s)), "
-        "g AS (SELECT chunk_id, chunk_id - lag(chunk_id) OVER (ORDER BY chunk_id) AS gap "
-        "FROM fam) "
-        "SELECT chunk_id, gap, (SELECT MAX(chunk_id) FROM fam) FROM g "
+        "g AS (SELECT chunk_id, chunk_id - lag(chunk_id) OVER (ORDER BY chunk_id) AS gap, "
+        "MAX(chunk_id) OVER () AS last_id FROM fam) "
+        "SELECT chunk_id, gap, last_id FROM g "
         "WHERE gap IS NULL OR gap > 1 ORDER BY gap DESC NULLS FIRST, chunk_id LIMIT %(runs)s")
 
 
 CHUNK_SPAN_SQL = chunk_runs_sql()
 # ``PgStoreReader.family_chunk_span``: the exact chunk runs' time limit (11-18 live, read
 # only: SharePoint 3.9 s, Teams 2.2 s; mail past 40 s, read as not known)
-CHUNK_SPAN_EXACT_MS = 8000
+CHUNK_SPAN_EXACT_MS = 2500
 # the same read off the request path (the follower's facts read, a fold that finds the
 # family's runs not known): under load the exact read ran past 8 s and "not known" was
 # kept and folded on through every later version, so each search of the family read
@@ -431,7 +434,8 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
         "coalesce(l.evidence_handles, ontology.link_text(l.evidence_id, l.slots, 1, l.ek))), "
         f"{_LINK_END} FROM {rows} l "
         f"LEFT JOIN ({_LINK_SKELETONS}) k ON k.id = l.evidence_id "
-        "WHERE (l.evidence_id IS NULL OR k.ok IS NOT TRUE "
+        "WHERE (l.evidence_id IS NOT NULL OR l.evidence_handles IS NOT NULL) "
+        "AND (l.evidence_id IS NULL OR k.ok IS NOT TRUE "
         f"OR k.holes <> cardinality(l.slots[1:l.ek]) OR l.link_id = ANY(%(odd)s::text[])){part} "
         "GROUP BY 1, 2, 3 "
         "UNION ALL "
@@ -442,13 +446,13 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
         "CROSS JOIN LATERAL unnest(l.slots[1:l.ek]) u(id) "
         "JOIN ontology.link_texts t ON t.id = u.id AND strpos(t.text, '://') > 0 "
         "AND split_part(t.text, '://', 1) = ANY(%(schemes)s::text[]) "
-        f"WHERE NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3 "
+        f"WHERE l.evidence_id IS NOT NULL AND NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3 "
         "UNION ALL "
         # a plain packed row's skeleton's gated literals
         f"SELECT l.link_type, l.markings, k.lit, {_LINK_END} "
         f"FROM {rows} l JOIN ({_LINK_SKELETONS}) k ON k.id = l.evidence_id "
         "AND k.ok AND k.holes = cardinality(l.slots[1:l.ek]) AND k.lit IS NOT NULL "
-        f"WHERE NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3) r GROUP BY 1, 2, 3")
+        f"WHERE l.evidence_id IS NOT NULL AND NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3) r GROUP BY 1, 2, 3")
 
 
 # each part's latest end per (name, markings, gated) read by the workers that read it
@@ -534,6 +538,11 @@ _CANDIDATE_VALUES = (
     "JOIN object_values_typed v ON v.src = (k.id >> 20) AND v.field = (k.id & 1048575) "
     "JOIN objects o ON o.object_id = v.object_id WHERE ")
 # The chunks of a window's candidate chunk ids (``:rows``): ``StoreReader.chunk_matches``.
+def _candidate_chunks() -> str:
+    from operating.crypto import comms
+    return _CANDIDATE_CHUNKS.replace("t.body,", comms.body_col("t.body", "t.chunk_id") + ",", 1)
+
+
 _CANDIDATE_CHUNKS = (
     "SELECT t.chunk_id AS row_no, t.body, fd.object_id, fd.version_handle, "
     "fd.citation, fd.field_path, fd.sender_class, o.object_type, "
@@ -661,6 +670,20 @@ def _candidates(windows: Iterator[list[tuple[int, int]]],
     return out
 
 
+_SEALED_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+_SEALED_POOL_LOCK = threading.Lock()
+
+
+def _sealed_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """The threads that ask the sealed search process beside a word read (``WordWindows``)."""
+    global _SEALED_POOL
+    with _SEALED_POOL_LOCK:
+        if _SEALED_POOL is None:
+            _SEALED_POOL = concurrent.futures.ThreadPoolExecutor(
+                max_workers=8, thread_name_prefix="sealed-words")
+        return _SEALED_POOL
+
+
 class WordWindows:
     """The ordered word matches of one Postgres reader (module comment above): its facts
     (field order, kinds, key ranges, word statistics) kept per data version."""
@@ -748,7 +771,8 @@ class WordWindows:
     def windows(self, table: str, query: str, after: int,
                 spans: Sequence[tuple[int, int]] | None = None, *, want: int = WINDOW_MATCHES,
                 fields: Collection[int] | None = None,
-                kinds: Collection[int] | None = None) -> Iterator[list[tuple[int, int]]]:
+                kinds: Collection[int] | None = None,
+                deadline: float | None = None) -> Iterator[list[tuple[int, int]]]:
         """Each window's matches of the tsquery ``query`` past the row number ``after``
         (within ``spans``, inclusive row number ranges, when given), ascending:
         (row number, key) pairs, the key a value cell's ``(src << 20) | field`` (only
@@ -811,8 +835,11 @@ class WordWindows:
                    else tuple(field_list), allowed)
             got = facts["kept"].get(key)
             if got is None:
+                left_ms = None if deadline is None else int((deadline - time.monotonic()) * 1000)
+                if left_ms is not None and left_ms <= 0:
+                    raise sqlite3.OperationalError("word_scan_timeout")
                 got = shaped(self._read(table, query, low, high, low, high, False, plain,
-                                        field_list))
+                                        field_list, timeout_ms=left_ms))
                 keep(key, got)
             lows = [a for a, _b in ranges]
 
@@ -824,6 +851,8 @@ class WordWindows:
         for a, b in ranges:
             lo = a
             while lo <= b:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise sqlite3.OperationalError("word_scan_timeout")
                 hi = min(b, lo + width - 1)
                 width *= 2
                 if hi < start:
@@ -833,20 +862,50 @@ class WordWindows:
                        else tuple(field_list), allowed)
                 got = facts["kept"].get(key)
                 if got is None:
-                    got = self._read(table, query, lo, hi, low, high, walk, plain, field_list)
+                    left_ms = None if deadline is None else int((deadline - time.monotonic()) * 1000)
+                    if left_ms is not None and left_ms <= 0:
+                        raise sqlite3.OperationalError("word_scan_timeout")
+                    got = self._read(table, query, lo, hi, low, high, walk, plain, field_list,
+                                     timeout_ms=left_ms)
                     got = shaped(got)
                     keep(key, got)
                 lo = hi + 1
                 yield [pair for pair in got if pair[0] > after] if after > 0 else got
 
+    def _sealed(self, query: str) -> Any:
+        """The search process's answer for the sealed cells' words of ``query``: the answer
+        kept for this data version (``refresh``), else the call under way (a future: it runs
+        beside the plain cells' match, ``_resolve``); None while ``PLX_CELLS_CRYPTO`` is off."""
+        from operating.crypto import cells
+        if cells.ready() == "off":
+            return None
+        got = self.facts.setdefault("sealed", {}).get(query)
+        if got is None:
+            from operating.sealed_search import cell_words
+            got = _sealed_pool().submit(cell_words.ask, query)
+        return got
+
+    def _resolve(self, query: str, sealed: Any) -> Any:
+        """``sealed`` (``_sealed``) answered: kept for this data version, its cut-off too."""
+        if isinstance(sealed, concurrent.futures.Future):
+            sealed = sealed.result()
+            self.facts.setdefault("sealed", {})[query] = sealed
+            self.facts["sealed_as_of"] = sealed[2]
+        return sealed
+
     def _read(self, table: str, query: str, lo: int, hi: int, low: int, high: int,
-              walk: bool, plain: list[str] | None, fields: list[int] | None) -> list[tuple]:
+              walk: bool, plain: list[str] | None, fields: list[int] | None, *,
+              timeout_ms: int | None = None) -> list[tuple]:
         """One window's matching rows (``windows``): the GIN index's match (with the
         window's key range as a second bitmap unless it is the whole store), or the
         window's rows walked in key order."""
         value = table == "value_text"
         key = "c.src" if value else "chunk_id"
         bounded = walk or lo > low or hi < high
+        # the sealed cells' words (operating/crypto/cells.py) are not in the GIN index (their
+        # value is NULL): the sealed search process's answer, rechecked on the live table
+        # (``cell_words.rows``); None while the cells switch is off (today's read exactly)
+        sealed = self._sealed(query) if value else None
         if value:
             test = "ontology.sq_words(c.value) @@ %s::tsquery"
             params: list[Any] = [query]
@@ -871,13 +930,141 @@ class WordWindows:
             params += [lo, hi]
         off = "enable_bitmapscan" if walk else "enable_indexscan"
         with self.conn._lock, self.conn._pg.cursor() as cur:
+            before_timeout: str | None = None
             cur.execute(f"SELECT set_config('{off}', 'off', false), "
                         "set_config('enable_seqscan', 'off', false)")
+            if timeout_ms is not None:
+                (before_timeout,) = cur.execute("SHOW statement_timeout").fetchone()
+                cur.execute(f"SET statement_timeout = {max(200, int(timeout_ms))}")
             try:
-                cur.execute(sql, params)
+                if sealed is None:
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+                # the sealed cells (``cell_words``): an index current with this data version
+                # holds them exactly (no cell was written or deleted since its build: every
+                # writer of cells moves the data version), so its answer, asked beside this
+                # statement, is added to today's statement as it is; an index behind has
+                # every key checked and every cell past its cut-off opened, in SQL
+                from operating.sealed_search import cell_words
+                where = {"lo": lo if bounded else None, "hi": hi if bounded else None,
+                         "fields": fields}
+                as_of = (self.facts.get("sealed_as_of")
+                         if isinstance(sealed, concurrent.futures.Future) else sealed[2])
+                if as_of is None or not cell_words.current(as_of, self.version):
+                    sealed = self._resolve(query, sealed)
+                    as_of = sealed[2]
+                if cell_words.current(as_of, self.version):
+                    cur.execute(sql, params)
+                    got = cur.fetchall()
+                    sealed = self._resolve(query, sealed)
+                    if sealed[2] == as_of:
+                        return got + cell_words.known(sealed, **where)
+                    sql_plain, params_plain = sql, params   # rebuilt since: as it is now
+                    part, more, rest = cell_words.rows_part(query, sealed, version=self.version,
+                                                            **where)
+                    cur.execute(f"{sql_plain} UNION ALL {part}", [*params_plain, *more])
+                    return cur.fetchall() + rest
+                part, more = cell_words.part_sql(query, as_of,
+                                                 cell_words.window(sealed, **where)[0], **where)
+                cur.execute(f"{sql} UNION ALL {part}", [*params, *more])
                 return cur.fetchall()
+            except Exception as exc:
+                import psycopg
+                if sealed is not None:
+                    from operating.sealed_search import cell_words
+                    stale = cell_words.refused(exc)
+                    if stale is not None:
+                        raise stale from exc
+                if isinstance(exc, psycopg.errors.QueryCanceled):
+                    cur.execute("SET statement_timeout = 0")
+                    raise sqlite3.OperationalError("word_scan_timeout") from exc
+                raise
             finally:
+                if before_timeout is not None:
+                    cur.execute(f"SET statement_timeout = '{before_timeout}'")
                 cur.execute(f"RESET {off}; RESET enable_seqscan")
+
+_FALLBACK_SLICE_TTL_S = 300.0
+_LINK_MARKS_FAST_CAP = 5000
+_PG_C_COLLATIONS = frozenset({"C", "C.UTF-8", "POSIX"})
+
+
+class _FallbackFlight:
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
+class _FallbackSliceCache:
+    """Process-wide single-flight + short-TTL cache for ``link_rows`` fallback scans when
+    ``ontology.link_marks_vouched`` is false. Coalesces concurrent requests so a momentary
+    stale/rebuilding ``link_marks`` state never triggers N simultaneous full-table scans."""
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[Any, tuple[float, Any]] = {}
+        self._inflight: dict[Any, _FallbackFlight] = {}
+        self._max_entries = max_entries
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_compute(
+        self,
+        key: Any,
+        compute: Callable[[], Any],
+        *,
+        ttl: float,
+        copy_value: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                if ttl > 0:
+                    hit = self._entries.get(key)
+                    if hit is not None:
+                        stored_at, val = hit
+                        if now - stored_at < ttl:
+                            self._entries[key] = self._entries.pop(key)
+                            return copy_value(val) if copy_value is not None else val
+                        self._entries.pop(key, None)
+                flight = self._inflight.get(key)
+                if flight is None:
+                    flight = _FallbackFlight()
+                    self._inflight[key] = flight
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                flight.event.wait()
+                if flight.error is not None:
+                    raise flight.error
+                return copy_value(flight.value) if copy_value is not None else flight.value
+            try:
+                val = compute()
+            except BaseException as exc:
+                with self._lock:
+                    self._inflight.pop(key, None)
+                    flight.error = exc
+                    flight.event.set()
+                raise
+            with self._lock:
+                self._inflight.pop(key, None)
+                if ttl > 0:
+                    self._entries[key] = (time.monotonic(), val)
+                    while len(self._entries) > self._max_entries:
+                        self._entries.pop(next(iter(self._entries)))
+                flight.value = val
+                flight.event.set()
+            return copy_value(val) if copy_value is not None else val
+
+
+_FALLBACK_SLICE_CACHE = _FallbackSliceCache(max_entries=256)
+
 
 class PgStoreReader(StoreReader):
     """``StoreReader`` over Postgres (module docstring)."""
@@ -1158,6 +1345,21 @@ class PgStoreReader(StoreReader):
         """``TraverseTools.cell_span``'s query when the word index is read here."""
         return CELL_SPAN_SQL if self.words_loaded() else None
 
+    def _family_over_cap(self, pg: Any, low: str, high: str) -> bool:
+        """Fast (~10 ms) index-only cardinality check on ``objects_by_audience``: True
+        when ``family:*`` holds more than ``_SPAN_INTERACTIVE_OBJ_CAP`` objects (e.g.
+        mail 6.1M, api 9.7M, sharepoint 447k), so an interactive request skips the
+        multi-second ``WITH fam AS`` join and goes straight to its safe fallback."""
+        try:
+            return pg.execute(
+                f"SELECT 1 FROM ontology.objects "
+                f"WHERE audience_key >= %(low)s AND audience_key < %(high)s "
+                f"OFFSET {_SPAN_INTERACTIVE_OBJ_CAP} LIMIT 1",
+                {"low": low, "high": high},
+            ).fetchone() is not None
+        except Exception:  # noqa: BLE001 - fall through to bounded query
+            return False
+
     def family_cell_span(self, family: str) -> tuple[tuple[int, int], ...] | None:
         """``TraverseTools.cell_span`` of ``family`` on Postgres: its runs
         (``CELL_SPAN_SQL``, ``cell_runs``) within ``CELL_SPAN_EXACT_MS`` (or the thread's
@@ -1172,7 +1374,26 @@ class PgStoreReader(StoreReader):
         def whole(pg: Any) -> tuple[tuple[int, int], ...] | None:
             row = pg.execute(WHOLE_SPAN_SQL).fetchone()
             return None if row is None or row[0] is None else ((int(row[0]), int(row[1])),)
-        return self._bounded_runs(CELL_SPAN_SQL, params, CELL_SPAN_EXACT_MS, 20, whole)
+
+        def compute() -> tuple[tuple[int, int], ...] | None:
+            with self.lock, self.conn._lock:
+                pg = self.conn._pg
+                if self._family_over_cap(pg, params["low"], params["high"]):
+                    return whole(pg)
+            return self._bounded_runs(CELL_SPAN_SQL, params, CELL_SPAN_EXACT_MS, 20, whole)
+
+        import psycopg
+        db_key = getattr(self.conn, "dsn", None) or id(self.conn)
+        try:
+            with self.lock, self.conn._lock:
+                pg = self.conn._pg
+                if pg.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS:
+                    return compute()
+                ver = pg.execute("SELECT ontology.sq_data_version()").fetchone()[0]
+        except Exception:  # noqa: BLE001
+            return compute()
+        cache_key = ("family_cell_span", db_key, ver, family, CELL_RUNS, CELL_SPAN_EXACT_MS, CELL_SPAN_SQL)
+        return _FALLBACK_SLICE_CACHE.get_or_compute(cache_key, compute, ttl=_FALLBACK_SLICE_TTL_S)
 
     def family_chunk_span(self, family: str, *, limit_ms: int | None = None
                           ) -> tuple[tuple[int, int], ...] | None:
@@ -1186,10 +1407,31 @@ class PgStoreReader(StoreReader):
             return None
         params = {"family": family, "low": family + ":", "high": family + chr(ord(":") + 1),
                   "runs": CELL_RUNS}
-        runs = self._bounded_runs(CHUNK_SPAN_SQL, params,
-                                  CHUNK_SPAN_EXACT_MS if limit_ms is None else limit_ms, 0,
-                                  lambda pg: _NOT_KNOWN)
-        return None if runs is _NOT_KNOWN else (runs or ())
+        effective_ms = CHUNK_SPAN_EXACT_MS if limit_ms is None else limit_ms
+
+        def compute() -> tuple[tuple[int, int], ...] | None:
+            if limit_ms is None:
+                with self.lock, self.conn._lock:
+                    if self._family_over_cap(self.conn._pg, params["low"], params["high"]):
+                        return None
+            runs = self._bounded_runs(CHUNK_SPAN_SQL, params, effective_ms, 0,
+                                      lambda pg: _NOT_KNOWN)
+            return None if runs is _NOT_KNOWN else (runs or ())
+
+        if limit_ms is not None:
+            return compute()
+        import psycopg
+        db_key = getattr(self.conn, "dsn", None) or id(self.conn)
+        try:
+            with self.lock, self.conn._lock:
+                pg = self.conn._pg
+                if pg.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS:
+                    return compute()
+                ver = pg.execute("SELECT ontology.sq_data_version()").fetchone()[0]
+        except Exception:  # noqa: BLE001
+            return compute()
+        cache_key = ("family_chunk_span", db_key, ver, family, CELL_RUNS, effective_ms, CHUNK_SPAN_SQL)
+        return _FALLBACK_SLICE_CACHE.get_or_compute(cache_key, compute, ttl=_FALLBACK_SLICE_TTL_S)
 
     def _bounded_runs(self, sql: str, params: Mapping[str, Any], limit_ms: int, shift: int,
                       past: Callable[[Any], Any]) -> Any:
@@ -1231,22 +1473,56 @@ class PgStoreReader(StoreReader):
                     pass
         return runs
 
+    def _link_fallback_stamp(self, cur: Any) -> tuple[Any, Any, str | None]:
+        """Current ``(data_version, link_marks_generation, link_marks_counter)`` for safe
+        fallback slice caching: any write, delete, truncate or migration to ``link_rows``
+        moves at least one of these components."""
+        cur.execute(
+            "SELECT ontology.sq_data_version(), "
+            "to_regprocedure('ontology.link_marks_generation()') IS NOT NULL, "
+            "to_regprocedure('ontology.link_marks_counter()') IS NOT NULL"
+        )
+        ver, has_gen, has_counter = cur.fetchone()
+        gen = None
+        counter = None
+        if has_gen or has_counter:
+            cols = [
+                "ontology.link_marks_generation()" if has_gen else "NULL",
+                "ontology.link_marks_counter()" if has_counter else "NULL",
+            ]
+            cur.execute(f"SELECT {', '.join(cols)}")
+            gen, counter = cur.fetchone()
+        return (ver, gen, counter)
+
     def link_odd(self) -> list[str] | None:
         """The links one of whose evidence slots is an odd text (``LINK_ODD_SQL``), read
         the generic way inside the native link slice; None: more than ``LINK_ODD_CAP``,
         the slice is read the generic way."""
-        with self.conn._lock, self.conn._pg.cursor() as cur:
-            cur.execute(LINK_ODD_SQL, {"cap": LINK_ODD_CAP + 1})
-            texts = cur.fetchone()[0] or []
-            if len(texts) > LINK_ODD_CAP:
-                return None
-            odd: list[str] = []
-            if texts:
-                cur.execute(LINK_ODD_ROWS_SQL, {"texts": texts})
-                odd = list(cur.fetchone()[0] or [])
-                if len(odd) > LINK_ODD_CAP:
+        def _compute() -> list[str] | None:
+            with self.conn._lock, self.conn._pg.cursor() as cur:
+                cur.execute(LINK_ODD_SQL, {"cap": LINK_ODD_CAP + 1})
+                texts = cur.fetchone()[0] or []
+                if len(texts) > LINK_ODD_CAP:
                     return None
-            return odd
+                odd: list[str] = []
+                if texts:
+                    cur.execute(LINK_ODD_ROWS_SQL, {"texts": texts})
+                    odd = list(cur.fetchone()[0] or [])
+                    if len(odd) > LINK_ODD_CAP:
+                        return None
+                return odd
+
+        with self.conn._lock, self.conn._pg.cursor() as cur:
+            stamp = self._link_fallback_stamp(cur)
+        db_key = getattr(self.conn, "dsn", None) or id(self.conn)
+        counter = stamp[2]
+        ttl = _FALLBACK_SLICE_TTL_S if counter is not None else 0.0
+        return _FALLBACK_SLICE_CACHE.get_or_compute(
+            ("link_odd", db_key, stamp),
+            _compute,
+            ttl=ttl,
+            copy_value=lambda v: None if v is None else list(v),
+        )
 
     link_odd_cap = LINK_ODD_CAP
 
@@ -1266,8 +1542,75 @@ class PgStoreReader(StoreReader):
             kept = cur.fetchone()
             if not kept or kept[0] is not True:
                 return None
-            cur.execute(LINK_MARKS_SQL, {"name": name})
-            return cur.fetchall()
+            if name is None:
+                cur.execute(LINK_MARKS_SQL, {"name": name})
+                return cur.fetchall()
+            stamp = self._link_fallback_stamp(cur)
+            cur.execute(
+                "SELECT built_at FROM ontology.link_marks_state LIMIT 1"
+            )
+            built_row = cur.fetchone()
+            built_at = built_row[0].isoformat() if built_row and built_row[0] is not None else None
+
+        db_key = getattr(self.conn, "dsn", None) or id(self.conn)
+        counter = stamp[2]
+        ttl = _FALLBACK_SLICE_TTL_S if counter is not None else 0.0
+        cache_key = ("link_marks", db_key, stamp, built_at, tuple(sorted(schemes)), name)
+
+        def _compute() -> list[tuple]:
+            with self.conn._lock, pg.cursor() as cur:
+                cur.execute(
+                    "SELECT datcollate FROM pg_database WHERE datname = current_database()"
+                )
+                col_row = cur.fetchone()
+                if col_row and col_row[0] in _PG_C_COLLATIONS:
+                    cur.execute(
+                        "WITH RECURSIVE m(markings) AS ("
+                        "(SELECT markings FROM ontology.link_marks WHERE link_type = %(name)s ORDER BY markings LIMIT 1) "
+                        "UNION ALL "
+                        "SELECT (SELECT lm.markings FROM ontology.link_marks lm "
+                        "WHERE lm.link_type = %(name)s AND lm.markings > m.markings ORDER BY lm.markings LIMIT 1) "
+                        "FROM m WHERE m.markings IS NOT NULL"
+                        ") SELECT markings FROM m WHERE markings IS NOT NULL",
+                        {"name": name},
+                    )
+                    marks = [r[0] for r in cur.fetchall()]
+                    over = False
+                    for mk in marks:
+                        cur.execute(
+                            f"SELECT 1 FROM ontology.link_marks WHERE link_type = %(name)s "
+                            f"AND markings = %(mk)s AND handle <> '' AND until = '~' "
+                            f"OFFSET {_LINK_MARKS_FAST_CAP} LIMIT 1",
+                            {"name": name, "mk": mk},
+                        )
+                        if cur.fetchone() is not None:
+                            over = True
+                            break
+                    if over:
+                        fast_rows: list[tuple] = []
+                        for mk in marks:
+                            cur.execute(
+                                "SELECT 1 FROM ontology.link_marks WHERE link_type = %(name)s "
+                                "AND markings = %(mk)s AND until = '~' LIMIT 1",
+                                {"name": name, "mk": mk},
+                            )
+                            if cur.fetchone() is not None:
+                                until_val = "~"
+                            else:
+                                cur.execute(
+                                    "SELECT MAX(until) FROM ontology.link_marks WHERE link_type = %(name)s "
+                                    "AND markings = %(mk)s",
+                                    {"name": name, "mk": mk},
+                                )
+                                until_val = cur.fetchone()[0]
+                            fast_rows.append((name, mk, None, until_val))
+                        return fast_rows
+                cur.execute(LINK_MARKS_SQL, {"name": name})
+                return cur.fetchall()
+
+        return _FALLBACK_SLICE_CACHE.get_or_compute(
+            cache_key, _compute, ttl=ttl, copy_value=list,
+        )
 
     def link_odd_of(self, objects: Sequence[str]) -> list[str] | None:
         """``link_odd`` among the links from or to ``objects`` alone (``LINK_ODD_OWNED_SQL``,
@@ -1302,31 +1645,102 @@ class PgStoreReader(StoreReader):
             odd = self.link_odd()
             if odd is None:
                 return None
-        with self.conn._lock, self.conn._pg.cursor() as cur:
-            # each part aggregated by the workers that read it (the count lets them), and
-            # the gated slot texts joined by hash: estimated a few thousand rows, the
-            # planner probed millions of them one at a time
-            with self.conn._pg.transaction():
-                if objects is None and name is None:
-                    cur.execute("SET LOCAL enable_nestloop = off")
-                    # few groups (type, markings, gated texts): hashed in memory, where
-                    # a sort of each part's millions of rows spilled to temp files
-                    cur.execute("SET LOCAL enable_sort = off")
-                elif objects is not None:   # a few objects' links: by index, nested
-                    cur.execute("SET LOCAL enable_seqscan = off")
-                params: dict[str, Any] = {"schemes": sorted(schemes), "odd": list(odd)}
-                if key_range is not None:
-                    params.update(lo=key_range[0], hi=key_range[1])
-                if objects is not None:
-                    params["owned"] = list(objects)
-                if name is not None:
-                    params["name"] = name
-                from ontology.pg_byte_order import key_collate
-                cur.execute(link_slice_sql(key_range is not None, objects is not None,
-                                           name is not None and objects is None,
-                                           key_collate(cur) if key_range is not None
-                                           else ' COLLATE "C"'), params)
-                return cur.fetchall()
+
+        def _scan() -> list[tuple]:
+            with self.conn._lock, self.conn._pg.cursor() as cur:
+                schemes_list = sorted(schemes)
+                if objects is None and key_range is None and name is not None:
+                    cur.execute(
+                        f"SELECT 1 FROM ontology.link_rows OFFSET {_LINK_MARKS_FAST_CAP} LIMIT 1"
+                    )
+                    if cur.fetchone() is not None and schemes_list:
+                        cur.execute(
+                            f"""
+                            SELECT COUNT(*) FROM (
+                                SELECT DISTINCT val FROM (
+                                    SELECT l.evidence_handles FROM ontology.link_rows l
+                                    WHERE l.link_type = %(name)s
+                                      AND (CASE WHEN l.superseded_at IS NULL THEN true
+                                                ELSE ontology.sq_l9_time(l.superseded_at) IS NULL END)
+                                      AND l.evidence_handles IS NOT NULL
+                                      AND pg_input_is_valid(l.evidence_handles, 'jsonb')
+                                      AND jsonb_typeof(l.evidence_handles::jsonb) = 'array'
+                                      AND (EXISTS (SELECT 1 FROM unnest(%(schemes)s::text[]) _sc(s)
+                                                   WHERE strpos(l.evidence_handles, _sc.s || ':') > 0)
+                                           OR strpos(l.evidence_handles, chr(92)) > 0)
+                                    LIMIT 15000
+                                ) s,
+                                LATERAL jsonb_array_elements_text(s.evidence_handles::jsonb) g(val)
+                                WHERE split_part(g.val, ':', 1) = ANY(%(schemes)s::text[])
+                                LIMIT {_LINK_MARKS_FAST_CAP + 1}
+                            ) _x
+                            """,
+                            {"name": name, "schemes": schemes_list},
+                        )
+                        probe_row = cur.fetchone()
+                        if probe_row and int(probe_row[0]) > _LINK_MARKS_FAST_CAP:
+                            cur.execute(
+                                f"SELECT l.link_type, l.markings, NULL::text, {_LINK_END} "
+                                "FROM ontology.link_rows l WHERE l.link_type = %(name)s "
+                                "GROUP BY 1, 2",
+                                {"name": name},
+                            )
+                            return cur.fetchall()
+                        cur.execute(
+                            "SELECT 1 FROM ontology.link_rows "
+                            "WHERE link_type = %(name)s AND evidence_id IS NOT NULL LIMIT 1",
+                            {"name": name},
+                        )
+                        if cur.fetchone() is None:
+                            cur.execute(
+                                f"SELECT l.link_type, l.markings, "
+                                "CASE WHEN l.evidence_handles IS NOT NULL "
+                                "AND (EXISTS (SELECT 1 FROM unnest(%(schemes)s::text[]) _sc(s) "
+                                "WHERE strpos(l.evidence_handles, _sc.s || ':') > 0) "
+                                "OR strpos(l.evidence_handles, chr(92)) > 0) "
+                                "THEN ontology.sq_l9_gated(%(schemes)s::text[], l.evidence_handles) "
+                                f"ELSE NULL END, {_LINK_END} "
+                                "FROM ontology.link_rows l WHERE l.link_type = %(name)s "
+                                "GROUP BY 1, 2, 3",
+                                {"name": name, "schemes": schemes_list},
+                            )
+                            return cur.fetchall()
+                # each part aggregated by the workers that read it (the count lets them), and
+                # the gated slot texts joined by hash: estimated a few thousand rows, the
+                # planner probed millions of them one at a time
+                with self.conn._pg.transaction():
+                    if objects is None and name is None:
+                        cur.execute("SET LOCAL enable_nestloop = off")
+                        # few groups (type, markings, gated texts): hashed in memory, where
+                        # a sort of each part's millions of rows spilled to temp files
+                        cur.execute("SET LOCAL enable_sort = off")
+                    elif objects is not None:   # a few objects' links: by index, nested
+                        cur.execute("SET LOCAL enable_seqscan = off")
+                    params: dict[str, Any] = {"schemes": schemes_list, "odd": list(odd)}
+                    if key_range is not None:
+                        params.update(lo=key_range[0], hi=key_range[1])
+                    if objects is not None:
+                        params["owned"] = list(objects)
+                    if name is not None:
+                        params["name"] = name
+                    from ontology.pg_byte_order import key_collate
+                    cur.execute(link_slice_sql(key_range is not None, objects is not None,
+                                               name is not None and objects is None,
+                                               key_collate(cur) if key_range is not None
+                                               else ' COLLATE "C"'), params)
+                    return cur.fetchall()
+
+        if objects is None and key_range is None:
+            with self.conn._lock, self.conn._pg.cursor() as cur:
+                stamp = self._link_fallback_stamp(cur)
+            db_key = getattr(self.conn, "dsn", None) or id(self.conn)
+            counter = stamp[2]
+            ttl = _FALLBACK_SLICE_TTL_S if counter is not None else 0.0
+            key = ("link_slice", db_key, stamp, tuple(sorted(schemes)), name, tuple(odd))
+            return _FALLBACK_SLICE_CACHE.get_or_compute(
+                key, _scan, ttl=ttl, copy_value=list,
+            )
+        return _scan()
 
     def text_matches(self, scope: Any, words: str, typed_properties: Sequence[str] | None,
                      after: int, batch: int, *, beside: bool = False,
@@ -1387,7 +1801,7 @@ class PgStoreReader(StoreReader):
             from operating.pg.words import tsquery
             query = tsquery(words)
             where = "AND o.object_type = :type " if object_type is not None else ""
-            sql = (_CANDIDATE_CHUNKS + self._VISIBLE_OBJECT + "AND " + self._at("v")
+            sql = (_candidate_chunks() + self._VISIBLE_OBJECT + "AND " + self._at("v")
                    + " AND fd.markings IN (SELECT value FROM json_each(:marks)) "
                    + where + "ORDER BY f.chunk_id LIMIT :batch")
 
@@ -1420,19 +1834,20 @@ class PgStoreReader(StoreReader):
     @contextmanager
     def word_rows(self, table: str, words: str,
                   spans: Sequence[tuple[int, int]] | None = None, *,
-                  keep: Any = None) -> Iterator[Iterator[int]]:
+                  keep: Any = None,
+                  deadline: float | None = None) -> Iterator[Iterator[int]]:
         """``StoreReader.word_rows`` read a window at a time (``WordWindows``) once the
         word index is read here; before, on the connection that holds it."""
         loaded = self.chunk_words_loaded() if table == "chunk_text" else self.words_loaded()
         if not loaded:
-            with super().word_rows(table, words, spans, keep=keep) as rows:
+            with super().word_rows(table, words, spans, keep=keep, deadline=deadline) as rows:
                 yield rows
             return
         from operating.pg.words import tsquery
         query = tsquery(words)
 
         def ids() -> Iterator[int]:
-            for window in self.windows.windows(table, query, 0, spans):
+            for window in self.windows.windows(table, query, 0, spans, deadline=deadline):
                 for row, _key in window:
                     if keep is None or keep(row):
                         yield row

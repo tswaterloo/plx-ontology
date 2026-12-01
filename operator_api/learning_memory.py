@@ -49,6 +49,19 @@ class OfflineWriter:
         for key, _at in rows:
             if learning.person_id(key) == oid:
                 return str(key)
+        # Fall back to canonical employee:<oid> for known staff in biz.staff (matching
+        # live memory.item reader keys) when they have not logged an Ask turn yet, so
+        # distilled lessons from replies/drafts still reach their memory.
+        try:
+            with self.memory.connect() as conn:
+                staff_rows = conn.execute(
+                    "SELECT person_id FROM biz.staff WHERE lower(person_id) = lower(%s) LIMIT 1",
+                    (oid,)).fetchall()
+            for row in staff_rows:
+                if row and str(row[0]).lower() == oid.lower():
+                    return f"employee:{oid.lower()}"
+        except Exception:  # noqa: BLE001 - biz.staff absent in scratch memory-only DBs
+            pass
         return None
 
     def remember_for(self, person: str, **item: Any) -> Optional[int]:

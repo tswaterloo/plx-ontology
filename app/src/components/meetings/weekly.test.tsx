@@ -67,4 +67,44 @@ describe("weekly review", () => {
     expect(within(heading).getByTestId("section-count")).toHaveTextContent("1");
     expect(screen.getByTestId("brief-figure").textContent).toContain("$122,597.47CAD");
   });
+
+  it("shows clean Updated date, moves 0/0 alert_flow to quiet, and excludes finance_marked sections and restricted figures", async () => {
+    const api = await import("@/lib/api");
+    vi.spyOn(api, "getWeeklyReview").mockResolvedValueOnce({
+      kind: "weekly", title: "Weekly review", as_of: "2026-11-30", stored_at: "2026-11-30T12:00:00Z",
+      basis: "From the records.", parties: [], possible_parties: [], subject_sources: [], gaps: [],
+      sections: [
+        {
+          key: "figures", title: "This week", state: "shown", rows: [], more: 0,
+          figures: [
+            { label: "Orders booked", value: "89", previous: "73", delta: "+16", unit: "records" },
+            { label: "Invoiced (CAD)", value: null, unit: "money", currency: "CAD", note: "not readable for you" },
+          ],
+        },
+        {
+          key: "alert_flow", title: "Alerts opened and closed", state: "shown", rows: [], more: 0,
+          figures: [
+            { label: "Alerts opened", value: "0", unit: "records" },
+            { label: "Alerts closed", value: "0", unit: "records" },
+          ],
+        },
+        { key: "cash", title: "Cash, AR and AP aging", state: "finance_marked", note: "Finance-marked", rows: [], figures: [], more: 0 },
+        { key: "margin", title: "Margin movers", state: "finance_marked", note: "Finance-marked", rows: [], figures: [], more: 0 },
+      ],
+    } as unknown as Brief);
+    render(<WeeklyReview />);
+    await screen.findByTestId("weekly-figures");
+    expect(screen.getByText(/Updated 30 Nov 2026/)).toBeTruthy();
+    expect(screen.queryByText(/kept/i)).toBeNull();
+    // 0/0 alert_flow does not render as a card; moves to quiet line
+    expect(screen.queryByTestId("brief-section-alert_flow")).toBeNull();
+    const quiet = screen.getByTestId("weekly-quiet").textContent ?? "";
+    expect(quiet).toMatch(/alerts opened and closed/i);
+    // finance_marked sections are neither cards nor claimed as "nothing this week"
+    expect(screen.queryByTestId("brief-section-cash")).toBeNull();
+    expect(screen.queryByTestId("brief-section-margin")).toBeNull();
+    expect(quiet).not.toMatch(/cash|margin/i);
+    // restricted figure is not rendered as a "Not read" card
+    expect(screen.queryByText(/Not read/i)).toBeNull();
+  });
 });

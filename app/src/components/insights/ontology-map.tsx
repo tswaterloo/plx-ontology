@@ -20,14 +20,16 @@ import {
   ShieldCheck,
   Table2,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CreateTriggerModal } from "@/components/insights/create-trigger-modal";
+import { normalizeInsightDomain } from "@/components/insights/bento-layout";
 import { DotGridCanvas, type DotGridEdge, type DotGridNode } from "@/components/ui/dot-grid-canvas";
 import { MeasureCandidates } from "@/components/watching/measure-candidates";
 import { getInsight } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { pinToHome } from "@/lib/home-pins";
 import type { InsightInfo, InsightList } from "@/lib/types";
 
 type Measure = NonNullable<InsightList["measures"]>[number];
@@ -35,12 +37,11 @@ export type OntologySubView = "split" | "graph" | "catalog" | "candidates";
 
 const DOMAIN_ORDER = [
   "Finance",
+  "Sales",
   "Purchasing",
   "Operations",
   "Quality",
-  "Sales",
   "Customers",
-  "Customer Service",
   "Team",
 ];
 
@@ -80,6 +81,7 @@ export interface NormalizedMeasure {
   dimensions: string[];
   period: string;
   ask: string;
+  sql?: string | null;
   recordsHref: string;
   tile?: InsightInfo;
 }
@@ -87,7 +89,36 @@ export interface NormalizedMeasure {
 function normalizeSourceName(source?: string | null): string {
   const clean = (source ?? "").trim();
   if (!clean) return "biz.workspace_views";
+  if (clean.includes(":")) return clean;
   return clean.includes(".") ? clean : `biz.${clean}`;
+}
+
+/** Humanize raw internal record-type source identifiers like `biz.records:Receipt` -> `Receipt records`. */
+export function formatSourceLabel(source?: string | null): string {
+  const clean = (source ?? "").trim();
+  if (!clean) return "Workspace views";
+  const recordMatch = /^(?:biz\.)?records:(.+)$/i.exec(clean);
+  if (recordMatch) {
+    const rawType = recordMatch[1]
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/_/g, " ")
+      .trim();
+    return rawType ? `${rawType} records` : "Records";
+  }
+  return clean;
+}
+
+/** Reorder a list so the item matching `isTarget` sits at the vertical center index (for clean DotGridCanvas framing). */
+function centerItemInColumn<T>(items: readonly T[], isTarget: (item: T) => boolean): T[] {
+  if (items.length <= 2) return [...items];
+  const idx = items.findIndex(isTarget);
+  if (idx < 0) return [...items];
+  const mid = Math.floor((items.length - 1) / 2);
+  if (idx === mid) return [...items];
+  const next = [...items];
+  const [picked] = next.splice(idx, 1);
+  next.splice(mid, 0, picked);
+  return next;
 }
 
 /** Pure: map a source table or domain to the real live table in /records. */
@@ -113,9 +144,10 @@ export function recordsHrefFor(source: string | undefined, domain: string): stri
 }
 
 function measureSqlPreview(m: NormalizedMeasure): string {
+  if (m.sql && m.sql.trim()) return m.sql.trim();
   const dims = m.dimensions.length > 0 ? m.dimensions.slice(0, 3).join(", ") : "month";
-  const periodComment = m.period ? ` -- ${m.period}` : "";
-  return `SELECT ${dims}, ${m.id}\nFROM ${m.source}\nGROUP BY ${dims}${periodComment};`;
+  const periodComment = m.period ? ` (${m.period})` : "";
+  return `-- Governed measure ${m.id} on ${formatSourceLabel(m.source)} by ${dims}${periodComment}\n-- Open the live tile or ask in Ask to inspect its executed SQL.`;
 }
 
 /** Pure: merge server `list.measures` with any governed measure tiles into a unified catalog. */
@@ -129,7 +161,7 @@ export function buildNormalizedMeasures(
   for (const m of measures) {
     seen.add(m.id);
     const tile = items.find((t) => t.measure?.id === m.id || t.id === `measure_${m.id}`);
-    const domain = m.owner || (tile?.group ?? "").replace(/^Measures:\s*/i, "") || "Operations";
+    const domain = normalizeInsightDomain(m.owner || tile?.group || "Operations");
     const source = normalizeSourceName(m.source);
     out.push({
       id: m.id,
@@ -143,6 +175,7 @@ export function buildNormalizedMeasures(
       dimensions: m.dimensions ?? [],
       period: m.period || "Active reporting period",
       ask: m.ask?.trim() || `Show ${m.name} by ${m.dimensions?.[0] || "month"}`,
+      sql: m.sql ?? null,
       recordsHref: recordsHrefFor(source, domain),
       tile,
     });
@@ -151,7 +184,7 @@ export function buildNormalizedMeasures(
   for (const it of items) {
     if (!it.measure || seen.has(it.measure.id)) continue;
     seen.add(it.measure.id);
-    const domain = it.measure.owner || (it.group ?? "").replace(/^Measures:\s*/i, "") || "Operations";
+    const domain = normalizeInsightDomain(it.measure.owner || it.group || "Operations");
     const source = `biz.${domain.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_view`;
     out.push({
       id: it.measure.id,
@@ -171,6 +204,37 @@ export function buildNormalizedMeasures(
   }
 
   return out;
+}
+
+function humanizeUnit(unit?: string | null): string {
+  const u = (unit ?? "").trim().toLowerCase();
+  if (!u || u === "value") return "Numeric";
+  if (u === "money" || u === "currency") return "Currency";
+  if (u === "count") return "Count";
+  if (u === "rate" || u === "percent" || u === "pct") return "Percentage";
+  if (u === "days" || u === "day") return "Days";
+  if (u === "governed") return "Verified metric";
+  return u[0].toUpperCase() + u.slice(1);
+}
+
+function humanizePeriod(period?: string | null): string {
+  const p = (period ?? "").trim();
+  if (!p) return "Active reporting period";
+  const m = /^last\s+(\d+)\s+days?\s+by\s+([a-z0-9_]+)$/i.exec(p);
+  if (m) {
+    const col = m[2].replace(/_/g, " ");
+    return `Last ${m[1]} days (by ${col})`;
+  }
+  const clean = p.replace(/\b([a-z]+_[a-z_]+)\b/g, (tok) => tok.replace(/_/g, " "));
+  return clean[0].toUpperCase() + clean.slice(1);
+}
+
+function humanizeDimensionLabel(dim: string): string {
+  const clean = dim.trim();
+  if (/^customer_party$/i.test(clean)) return "Customer";
+  if (/^supplier_party$/i.test(clean)) return "Supplier";
+  const words = clean.replace(/_party$/i, "").replace(/_/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : clean;
 }
 
 /**
@@ -215,6 +279,9 @@ export function buildOntologyGraph(
       shownMeasures = [focused, ...shownMeasures.slice(0, Math.max(0, ALL_DOMAINS_GRAPH_LIMIT - 1))];
     }
   }
+  if (focusMeasureId) {
+    shownMeasures = centerItemInColumn(shownMeasures, (m) => m.id === focusMeasureId);
+  }
 
   const nodes: DotGridNode[] = [];
   const edges: DotGridEdge[] = [];
@@ -227,7 +294,10 @@ export function buildOntologyGraph(
     if (existing) existing.push(m);
     else assetToMeasures.set(m.source, [m]);
   }
-  const assets = [...assetToMeasures.entries()];
+  const focusedMeasureObj = focusMeasureId ? shownMeasures.find((m) => m.id === focusMeasureId) : null;
+  const assets = focusedMeasureObj
+    ? centerItemInColumn([...assetToMeasures.entries()], ([src]) => src === focusedMeasureObj.source)
+    : [...assetToMeasures.entries()];
 
   // Column 3: REAL live dashboard tiles & scheduled monitors ONLY
   type SurfaceEntry = {
@@ -256,7 +326,7 @@ export function buildOntologyGraph(
       surfaceMap.set(surfId, {
         id: surfId,
         title: m.tile.title,
-        kindLabel: isMonitor ? "Trigger" : "Dashboard tile",
+        kindLabel: isMonitor ? "Trigger" : "Live tile",
         description: isMonitor
           ? `Runs ${m.tile.schedule} using ${m.name}.`
           : `Live chart backed by ${m.name}.`,
@@ -294,21 +364,27 @@ export function buildOntologyGraph(
     }
   }
 
-  const surfaces = [...surfaceMap.values()];
+  const rawSurfaces = [...surfaceMap.values()];
+  const surfaces = focusMeasureId
+    ? centerItemInColumn(rawSurfaces, (s) => s.measureIds.includes(focusMeasureId))
+    : rawSurfaces;
   const hasSurfaces = surfaces.length > 0;
 
-  const COL_X = hasSurfaces ? ([36, 344, 652] as const) : ([92, 432, 432] as const);
-  const NODE_W = 244;
-  const NODE_H = 96;
-  const ROW_STEP = 126;
+  const COL_X = hasSurfaces ? ([36, 356, 676] as const) : ([92, 444, 444] as const);
+  const NODE_W = 256;
+  const NODE_H = 136;
+  const ROW_STEP = 152;
+  const TOP_PAD = 56;
   const maxRows = Math.max(assets.length, shownMeasures.length, surfaces.length, 1);
   const totalH = maxRows * ROW_STEP;
-  const yStart = (count: number) => Math.max(24, Math.round((totalH - count * ROW_STEP) / 2) + 24);
-
-  // Place Column 1: Data tables / views
-  const assetY0 = yStart(assets.length);
+  const yStart = (count: number) => Math.max(TOP_PAD, Math.round((totalH - count * ROW_STEP) / 2) + TOP_PAD);
+  // Align Column 1 top with TOP_PAD so Row 1 across all three columns starts on the exact same
+  // baseline and sits ~25px below the top canvas frame border with zero border nip.
+  const assetY0 = TOP_PAD;
   assets.forEach(([source, linkedMeasures], idx) => {
     const id = `asset:${source}`;
+    const displaySource = formatSourceLabel(source);
+    const isRecordSource = source.includes(":");
     const domains = [...new Set(linkedMeasures.map((m) => m.domain))];
     const primaryDomain = domains[0] ?? "Workspace";
     nodes.push({
@@ -317,8 +393,8 @@ export function buildOntologyGraph(
       y: assetY0 + idx * ROW_STEP,
       width: NODE_W,
       height: NODE_H,
-      kindLabel: "Source table",
-      title: source,
+      kindLabel: isRecordSource ? "Record source" : "Source table",
+      title: displaySource,
       description: `Feeds ${linkedMeasures.length} governed ${linkedMeasures.length === 1 ? "measure" : "measures"}.`,
       badge: `${linkedMeasures.length}`,
       tone: "neutral",
@@ -327,13 +403,15 @@ export function buildOntologyGraph(
     inspectors[id] = {
       id,
       kind: "asset",
-      kindLabel: "Source table",
-      title: source,
+      kindLabel: isRecordSource ? "Record source" : "Source table",
+      title: displaySource,
       domain: domains.join(", ") || "Workspace",
       description: `Governed business view supplying ${linkedMeasures.length} ${linkedMeasures.length === 1 ? "measure" : "measures"} under per-reader row permissions.`,
-      source,
-      sql: `SELECT *\nFROM ${source}\nLIMIT 50;`,
-      askQuestion: `Summarize recent activity from ${source}`,
+      source: displaySource,
+      sql: isRecordSource
+        ? `-- Governed record source: ${displaySource}\n-- Open Records to explore individual entries.`
+        : `SELECT *\nFROM ${source}\nLIMIT 50;`,
+      askQuestion: `Summarize recent activity from ${displaySource}`,
       recordsHref: recordsHrefFor(source, primaryDomain),
       upstreamIds: [],
       downstreamIds: linkedMeasures.map((m) => `measure:${m.id}`),
@@ -354,7 +432,7 @@ export function buildOntologyGraph(
       kindLabel: m.domain,
       title: m.name,
       description: m.definition,
-      badge: m.version,
+      badge: humanizeUnit(m.unit),
       tone: "accent",
       icon: <ShieldCheck className="size-3.5" strokeWidth={1.8} aria-hidden />,
     });
@@ -367,10 +445,10 @@ export function buildOntologyGraph(
       description: m.definition,
       owner: m.owner,
       version: m.version,
-      unit: m.unit,
-      source: m.source,
+      unit: humanizeUnit(m.unit),
+      source: formatSourceLabel(m.source),
       dimensions: m.dimensions,
-      period: m.period,
+      period: humanizePeriod(m.period),
       sql: measureSqlPreview(m),
       askQuestion: m.ask,
       recordsHref: m.recordsHref,
@@ -455,22 +533,27 @@ export function OntologyAndMeasuresPanel({
   canvasIdSet,
   onToggleCanvas,
   onJumpToTile,
+  onChanged,
 }: {
   measures: Measure[];
   items: InsightInfo[];
   canvasIdSet: Set<string>;
   onToggleCanvas: (item: InsightInfo) => void;
   onJumpToTile: (id: string) => void;
+  onChanged?: () => void;
 }) {
   const [subView, setSubView] = useState<OntologySubView>("split");
   const [selectedDomain, setSelectedDomain] = useState<string>("All");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [focusTick, setFocusTick] = useState(0);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [triggerMeasureName, setTriggerMeasureName] = useState<string | null>(null);
+  const graphSectionRef = useRef<HTMLElement>(null);
 
   const [catalogLimit, setCatalogLimit] = useState(CATALOG_PAGE_SIZE);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pinnedHomeIds, setPinnedHomeIds] = useState<Set<string>>(() => new Set());
 
   const liveSqlCache = useRef<Record<string, string>>({});
   const [liveSqlMap, setLiveSqlMap] = useState<Record<string, string>>({});
@@ -593,6 +676,8 @@ export function OntologyAndMeasuresPanel({
     }
     setSelectedNodeId(`measure:${measureId}`);
     setInspectorCollapsed(false);
+    setFocusTick((n) => n + 1);
+    graphSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   };
 
   const isGraphExpanded = subView === "graph";
@@ -605,6 +690,7 @@ export function OntologyAndMeasuresPanel({
         onClose={() => setTriggerMeasureName(null)}
         measures={measures}
         initialMeasureName={triggerMeasureName ?? undefined}
+        onCreated={onChanged ? () => onChanged() : undefined}
       />
 
       {/* Unified Split-Explorer Studio Header */}
@@ -696,13 +782,13 @@ export function OntologyAndMeasuresPanel({
           aria-label="Proposed measures queue"
           data-testid="candidates-tab-panel"
         >
-          <MeasureCandidates />
+          <MeasureCandidates onChanged={onChanged} />
         </section>
       ) : (
         <div
           className={cn(
             "grid grid-cols-1 items-start gap-5",
-            !isGraphExpanded && "lg:grid-cols-[400px_1fr]",
+            !isGraphExpanded && "xl:grid-cols-[360px_minmax(0,1fr)] 2xl:grid-cols-[400px_minmax(0,1fr)]",
           )}
           data-testid="ontology-split-workspace"
         >
@@ -741,7 +827,7 @@ export function OntologyAndMeasuresPanel({
               <label className="relative flex h-8 w-64 max-w-full items-center gap-2 rounded-md border border-border bg-bg px-2.5 text-[12.5px] focus-within:border-border-strong">
                 <Search className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
                 <input
-                  type="search"
+                  type="text"
                   value={searchQuery}
                   onChange={(e) => {
                     setSearchQuery(e.target.value);
@@ -771,14 +857,14 @@ export function OntologyAndMeasuresPanel({
             <section
               aria-label="Measures catalog"
               data-testid="measures-tab-panel"
-              className="flex flex-col overflow-hidden rounded-xl border border-border/80 bg-bg dark:bg-[#14161b]"
+              className="flex flex-col overflow-hidden rounded-xl border border-border/80 bg-bg"
             >
               {/* Sticky Search + Compact Domain Filter Strip */}
               <div className="space-y-2.5 border-b border-border/80 p-3">
                 <label className="relative flex h-8 w-full items-center gap-2 rounded-md border border-border bg-surface/60 px-2.5 text-[12.5px] focus-within:border-border-strong dark:bg-bg">
                   <Search className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
                   <input
-                    type="search"
+                    type="text"
                     value={searchQuery}
                     onChange={(e) => {
                       setSearchQuery(e.target.value);
@@ -877,9 +963,7 @@ export function OntologyAndMeasuresPanel({
                                       >
                                         {m.name}
                                       </span>
-                                      <span className="shrink-0 font-mono text-[11px] text-faint">
-                                        {m.version}
-                                      </span>
+
                                     </div>
                                     <p className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-muted">
                                       {m.definition}
@@ -895,7 +979,7 @@ export function OntologyAndMeasuresPanel({
                                       href={m.recordsHref}
                                       className="truncate rounded-sm border border-border/80 bg-surface/60 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-border-strong hover:text-fg"
                                     >
-                                      {m.source}
+                                      {formatSourceLabel(m.source)}
                                     </Link>
                                   </div>
                                 </div>
@@ -926,6 +1010,30 @@ export function OntologyAndMeasuresPanel({
                                       )}
                                     </button>
                                   )}
+                                  {m.tile && (() => {
+                                    const homePinned = pinnedHomeIds.has(m.id);
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (pinToHome({ type: "kpi", insight: m.tile!.id, title: m.name })) {
+                                            setPinnedHomeIds((prev) => new Set(prev).add(m.id));
+                                          }
+                                        }}
+                                        data-testid={`measure-pin-home-${m.id}`}
+                                        className={cn(
+                                          "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
+                                          homePinned
+                                            ? "border-border-strong bg-surface-2 text-fg"
+                                            : "border-border bg-bg text-fg hover:border-border-strong hover:bg-hover",
+                                        )}
+                                        title="Add this measure to your Home as a tile"
+                                      >
+                                        {homePinned && <Check className="size-3 text-ok" strokeWidth={2.2} aria-hidden />}
+                                        {homePinned ? "Pinned to Home" : "Pin to Home"}
+                                      </button>
+                                    );
+                                  })()}
                                   <button
                                     type="button"
                                     onClick={() => setTriggerMeasureName(m.name)}
@@ -980,35 +1088,31 @@ export function OntologyAndMeasuresPanel({
 
           {/* RIGHT PANE: Interactive Dotted-Grid Lineage Canvas + Docked Bottom SQL & Definition Inspector */}
           <section
+            ref={graphSectionRef}
             aria-label="Lineage canvas"
             data-testid="ontology-graph-view"
-            className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-bg dark:bg-[#14161b]"
+            className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-bg xl:sticky xl:top-4"
           >
             {/* Quiet Column Legend Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 px-4 py-2.5">
-              <div
-                className={cn(
-                  "grid flex-1 gap-4 text-[12px] font-medium text-muted",
-                  graph.hasSurfaces ? "grid-cols-3" : "grid-cols-2",
-                )}
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Database className="size-3.5 text-faint" strokeWidth={1.8} aria-hidden />
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-border/80 px-4 py-2.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12px] font-medium text-muted">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <Database className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
                   Source tables
                 </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <ShieldCheck className="size-3.5 text-accent-text" strokeWidth={1.8} aria-hidden />
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <ShieldCheck className="size-3.5 shrink-0 text-accent-text" strokeWidth={1.8} aria-hidden />
                   Governed measures
                 </span>
                 {graph.hasSurfaces && (
-                  <span className="inline-flex items-center gap-1.5">
-                    <LayoutGrid className="size-3.5 text-faint" strokeWidth={1.8} aria-hidden />
+                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <LayoutGrid className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
                     Live dashboard tiles
                   </span>
                 )}
               </div>
               {graph.totalMeasuresInDomain > graph.shownMeasuresCount && (
-                <span className="text-[11.5px] text-faint tabular-nums">
+                <span className="shrink-0 whitespace-nowrap text-[11.5px] text-faint tabular-nums">
                   {graph.shownMeasuresCount} of {graph.totalMeasuresInDomain} in graph
                 </span>
               )}
@@ -1016,18 +1120,31 @@ export function OntologyAndMeasuresPanel({
 
             {/* Interactive Dotted Grid Lineage Canvas (always mounted & visible) */}
             <div className="p-3">
-              <DotGridCanvas
-                nodes={graph.nodes}
-                edges={graph.edges}
-                selectedId={activeNodeId}
-                onSelectNode={(id) => {
-                  setSelectedNodeId(id);
-                  setInspectorCollapsed(false);
-                }}
-                height={isGraphExpanded ? 520 : 420}
-                emptyMessage="No tables or measures match this filter."
-                ariaLabel="Business data model lineage graph"
-              />
+              {(() => {
+                const canvasHeight = isGraphExpanded ? 560 : 532;
+                const assetNodesCount = graph.nodes.filter((n) => n.id.startsWith("asset:")).length;
+                const assetSpan = Math.max(136, (Math.max(1, assetNodesCount) - 1) * 152 + 136);
+                const effectiveReadableZoom =
+                  assetNodesCount >= 5
+                    ? Math.max(0.52, Math.min(0.72, Number(((canvasHeight - 96) / assetSpan).toFixed(2))))
+                    : 0.72;
+                return (
+                  <DotGridCanvas
+                    key={`lineage-${selectedDomain}-${focusTick}`}
+                    nodes={graph.nodes}
+                    edges={graph.edges}
+                    selectedId={activeNodeId}
+                    onSelectNode={(id) => {
+                      setSelectedNodeId(id);
+                      setInspectorCollapsed(false);
+                    }}
+                    height={canvasHeight}
+                    emptyMessage="No tables or measures match this filter."
+                    ariaLabel="Business data model lineage graph"
+                    readableZoom={effectiveReadableZoom}
+                  />
+                );
+              })()}
             </div>
 
             {/* Docked Collapsible SQL & Definition Inspector along the bottom of the canvas */}
@@ -1035,7 +1152,7 @@ export function OntologyAndMeasuresPanel({
               <aside
                 aria-label="SQL and definition inspector"
                 data-testid="ontology-inspector"
-                className="border-t border-border/80 bg-surface/40 dark:bg-[#101217]"
+                className="border-t border-border/80 bg-surface/40"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1048,9 +1165,6 @@ export function OntologyAndMeasuresPanel({
                     </h3>
                     <span className="h-3 w-px bg-border" aria-hidden />
                     <span className="text-[12px] text-muted">{activeInspector.domain}</span>
-                    {activeInspector.version && (
-                      <span className="font-mono text-[11px] text-faint">{activeInspector.version}</span>
-                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -1113,9 +1227,14 @@ export function OntologyAndMeasuresPanel({
                           {activeInspector.dimensions && activeInspector.dimensions.length > 0 && (
                             <div className="col-span-2">
                               <dt className="text-[11px] text-faint">Available dimensions</dt>
-                              <dd className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11.5px] text-muted">
-                                {activeInspector.dimensions.map((dim) => (
-                                  <span key={dim}>{dim}</span>
+                              <dd className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg">
+                                {[...new Set(activeInspector.dimensions.map(humanizeDimensionLabel))].map((label) => (
+                                  <span
+                                    key={label}
+                                    className="inline-flex items-center rounded border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted"
+                                  >
+                                    {label}
+                                  </span>
                                 ))}
                               </dd>
                             </div>

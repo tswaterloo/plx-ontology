@@ -2894,6 +2894,265 @@
         "title": "AskObserved",
         "type": "object"
       },
+      "AskOptionalityCatalog": {
+        "additionalProperties": false,
+        "properties": {
+          "commands": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Commands",
+            "type": "array"
+          },
+          "departments": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Departments",
+            "type": "array"
+          },
+          "display_formats": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Display Formats",
+            "type": "array"
+          },
+          "mcp_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Mcp Sources",
+            "type": "array"
+          },
+          "measures_count": {
+            "title": "Measures Count",
+            "type": "integer"
+          },
+          "modes": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Modes",
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Skills",
+            "type": "array"
+          },
+          "template_kinds": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Template Kinds",
+            "type": "array"
+          }
+        },
+        "required": [
+          "modes",
+          "commands",
+          "display_formats",
+          "mcp_sources",
+          "departments",
+          "skills",
+          "template_kinds",
+          "measures_count"
+        ],
+        "title": "AskOptionalityCatalog",
+        "type": "object"
+      },
+      "AskOptionalityResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "title": "Args",
+            "type": "string"
+          },
+          "command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command"
+          },
+          "command_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command Id"
+          },
+          "deep": {
+            "title": "Deep",
+            "type": "boolean"
+          },
+          "display_format": {
+            "enum": [
+              "brief",
+              "table",
+              "chart",
+              "cards",
+              "timeline",
+              "evidence"
+            ],
+            "title": "Display Format",
+            "type": "string"
+          },
+          "expanded_prompt": {
+            "title": "Expanded Prompt",
+            "type": "string"
+          },
+          "input": {
+            "title": "Input",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "auto",
+              "fast",
+              "deep",
+              "builder",
+              "action"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "reader_authenticated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reader Authenticated"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "input",
+          "args",
+          "mode",
+          "deep",
+          "display_format",
+          "sources",
+          "expanded_prompt"
+        ],
+        "title": "AskOptionalityResolution",
+        "type": "object"
+      },
+      "AskOptionalityResolveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "display_format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "brief",
+                  "table",
+                  "chart",
+                  "cards",
+                  "timeline",
+                  "evidence"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Format"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "fast",
+                  "deep",
+                  "builder",
+                  "action"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "sources": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sources"
+          },
+          "text": {
+            "default": "",
+            "maxLength": 4000,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "title": "AskOptionalityResolveRequest",
+        "type": "object"
+      },
       "AskRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2945,6 +3204,26 @@
             "title": "Deep",
             "type": "boolean"
           },
+          "display_format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "brief",
+                  "table",
+                  "chart",
+                  "cards",
+                  "timeline",
+                  "evidence"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Preferred answer layout (brief, table, chart, cards, timeline, evidence).",
+            "title": "Display Format"
+          },
           "history": {
             "items": {
               "$ref": "#/components/schemas/HistoryTurn"
@@ -2968,7 +3247,12 @@
               {
                 "enum": [
                   "do",
-                  "ask"
+                  "ask",
+                  "auto",
+                  "fast",
+                  "deep",
+                  "builder",
+                  "action"
                 ],
                 "type": "string"
               },
@@ -2976,7 +3260,7 @@
                 "type": "null"
               }
             ],
-            "description": "The person's pick when the box asked whether to do it or answer it.",
+            "description": "Ask execution mode (auto, fast, deep, builder, action) or pick when the box asked whether to do it or answer it (do, ask).",
             "title": "Mode"
           },
           "object_id": {
@@ -2997,6 +3281,19 @@
             "title": "Question",
             "type": "string"
           },
+          "skill": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional playbook or skill id shaping how the question is researched.",
+            "title": "Skill"
+          },
           "source": {
             "anyOf": [
               {
@@ -3009,6 +3306,22 @@
             ],
             "description": "Ask about this document: the citation of a mail, attachment or file the person has open or picked; read for them as they may read it.",
             "title": "Source"
+          },
+          "sources": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional list of MCP source scopes selected for this Ask.",
+            "title": "Sources"
           }
         },
         "required": [
@@ -3247,8 +3560,9 @@
         "title": "AssistJobChecklistItem",
         "type": "object"
       },
-      "AssistJobDecision": {
+      "AssistJobDecisionBody": {
         "additionalProperties": false,
+        "description": "Decision on one piece; message edits allow ``to``, ``cc``, ``subject``, and ``body``.",
         "properties": {
           "decision": {
             "enum": [
@@ -3262,11 +3576,21 @@
           "edits": {
             "additionalProperties": {
               "additionalProperties": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ]
               },
               "type": "object"
             },
-            "description": "Change index -> field -> the person's value (a message's body).",
+            "description": "Change index -> field -> the person's value (to, cc, subject, body).",
             "title": "Edits",
             "type": "object"
           },
@@ -3281,7 +3605,7 @@
         "required": [
           "decision"
         ],
-        "title": "AssistJobDecision",
+        "title": "AssistJobDecisionBody",
         "type": "object"
       },
       "AssistJobPiece": {
@@ -3302,7 +3626,7 @@
           },
           "changes_over_limit": {
             "default": 0,
-            "description": "How many proposed changes on this piece exceed the desk's per-piece limit (4); all changes stay shown.",
+            "description": "How many proposed changes on this piece exceed the desk's per-piece limit; all changes stay shown.",
             "title": "Changes Over Limit",
             "type": "integer"
           },
@@ -3316,6 +3640,14 @@
             ],
             "title": "Decision",
             "type": "string"
+          },
+          "documents": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Documents",
+            "type": "array"
           },
           "edited_text": {
             "default": "",
@@ -3475,10 +3807,23 @@
         "title": "AssistJobPiece",
         "type": "object"
       },
-      "AssistJobRequest": {
+      "AssistJobRequestBody": {
         "additionalProperties": false,
-        "description": "A whole job handed to Assist, in the person's own words.",
+        "description": "A whole job handed to Assist, optionally carrying structured ``options``.",
         "properties": {
+          "options": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional structured job options (e.g. prepare_writes, tone, scope).",
+            "title": "Options"
+          },
           "text": {
             "description": "The job, as typed.",
             "maxLength": 20000,
@@ -3490,7 +3835,7 @@
         "required": [
           "text"
         ],
-        "title": "AssistJobRequest",
+        "title": "AssistJobRequestBody",
         "type": "object"
       },
       "AssistJobs": {
@@ -3553,6 +3898,21 @@
             "title": "Suggested Name",
             "type": "string"
           },
+          "suggested_trigger": {
+            "additionalProperties": true,
+            "title": "Suggested Trigger",
+            "type": "object"
+          },
+          "suggested_trigger_kind": {
+            "default": "manual",
+            "enum": [
+              "schedule",
+              "event",
+              "manual"
+            ],
+            "title": "Suggested Trigger Kind",
+            "type": "string"
+          },
           "suggested_trigger_summary": {
             "default": "",
             "title": "Suggested Trigger Summary",
@@ -3580,6 +3940,16 @@
         "additionalProperties": false,
         "description": "One workflow owned by the signed-in person, folded from ``assist.workflow_log``.",
         "properties": {
+          "autonomy_mode": {
+            "default": "confirm",
+            "enum": [
+              "off",
+              "confirm",
+              "auto"
+            ],
+            "title": "Autonomy Mode",
+            "type": "string"
+          },
           "backoff_until": {
             "anyOf": [
               {
@@ -3715,6 +4085,22 @@
         "additionalProperties": false,
         "description": "Create a workflow from plain language, a mined routine, a template, or explicit fields.",
         "properties": {
+          "autonomy_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "off",
+                  "confirm",
+                  "auto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autonomy Mode"
+          },
           "instruction": {
             "anyOf": [
               {
@@ -3807,6 +4193,156 @@
         "title": "AssistWorkflowCreate",
         "type": "object"
       },
+      "AssistWorkflowDryRunMatch": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "title": "AssistWorkflowDryRunMatch",
+        "type": "object"
+      },
+      "AssistWorkflowDryRunRequest": {
+        "additionalProperties": false,
+        "description": "Dry-run a workflow blueprint before saving (read-only preview).",
+        "properties": {
+          "autonomy_mode": {
+            "default": "confirm",
+            "enum": [
+              "off",
+              "confirm",
+              "auto"
+            ],
+            "title": "Autonomy Mode",
+            "type": "string"
+          },
+          "instruction": {
+            "maxLength": 20000,
+            "minLength": 1,
+            "title": "Instruction",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "trigger": {
+            "additionalProperties": true,
+            "title": "Trigger",
+            "type": "object"
+          },
+          "trigger_kind": {
+            "default": "manual",
+            "enum": [
+              "schedule",
+              "event",
+              "manual"
+            ],
+            "title": "Trigger Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instruction"
+        ],
+        "title": "AssistWorkflowDryRunRequest",
+        "type": "object"
+      },
+      "AssistWorkflowDryRunResult": {
+        "additionalProperties": false,
+        "properties": {
+          "autonomy_mode": {
+            "default": "confirm",
+            "enum": [
+              "off",
+              "confirm",
+              "auto"
+            ],
+            "title": "Autonomy Mode",
+            "type": "string"
+          },
+          "in_active_window": {
+            "default": true,
+            "title": "In Active Window",
+            "type": "boolean"
+          },
+          "matched_count": {
+            "default": 0,
+            "title": "Matched Count",
+            "type": "integer"
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/AssistWorkflowDryRunMatch"
+            },
+            "title": "Matches",
+            "type": "array"
+          },
+          "next_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run At"
+          },
+          "ok": {
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "trigger": {
+            "additionalProperties": true,
+            "title": "Trigger",
+            "type": "object"
+          },
+          "trigger_kind": {
+            "enum": [
+              "schedule",
+              "event",
+              "manual"
+            ],
+            "title": "Trigger Kind",
+            "type": "string"
+          },
+          "trigger_summary": {
+            "title": "Trigger Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trigger_kind",
+          "trigger_summary"
+        ],
+        "title": "AssistWorkflowDryRunResult",
+        "type": "object"
+      },
       "AssistWorkflowParseRequest": {
         "additionalProperties": false,
         "description": "Plain-language workflow text to preview its parsed trigger and instruction.",
@@ -3827,6 +4363,16 @@
       "AssistWorkflowParsed": {
         "additionalProperties": false,
         "properties": {
+          "autonomy_mode": {
+            "default": "confirm",
+            "enum": [
+              "off",
+              "confirm",
+              "auto"
+            ],
+            "title": "Autonomy Mode",
+            "type": "string"
+          },
           "instruction": {
             "title": "Instruction",
             "type": "string"
@@ -3975,8 +4521,24 @@
       },
       "AssistWorkflowUpdate": {
         "additionalProperties": false,
-        "description": "Edit a workflow's name, instruction or trigger.",
+        "description": "Edit a workflow's name, instruction, trigger, or autonomy mode.",
         "properties": {
+          "autonomy_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "off",
+                  "confirm",
+                  "auto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autonomy Mode"
+          },
           "instruction": {
             "anyOf": [
               {
@@ -6353,6 +6915,18 @@
             "title": "Message",
             "type": "string"
           },
+          "next_act": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Planned next operational act (reply, forward, new_message, attach, prepare_document, system_write, ask_person, nothing).",
+            "title": "Next Act"
+          },
           "note": {
             "default": "",
             "description": "On an alert: where it is decided or answered (never from this card).",
@@ -6407,6 +6981,24 @@
             "description": "On an item no record names a person for: the role whose list it is on until one of them takes it (Take); empty on your own items.",
             "title": "Pooled",
             "type": "string"
+          },
+          "prepared_documents": {
+            "description": "Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary).",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Prepared Documents",
+            "type": "array"
+          },
+          "prepared_writes": {
+            "description": "Staged dry-run system actions prepared for this item (prepared_id, system, operation, summary, status, dry_run).",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Prepared Writes",
+            "type": "array"
           },
           "redo": {
             "default": false,
@@ -13721,6 +14313,12 @@
         "additionalProperties": false,
         "description": "The gap list (``operating.gap_list``), most asked first; the owner and the admins.",
         "properties": {
+          "available": {
+            "default": true,
+            "description": "False when the gap list file is unavailable or unreadable.",
+            "title": "Available",
+            "type": "boolean"
+          },
           "gaps": {
             "items": {
               "$ref": "#/components/schemas/GapRow"
@@ -13732,6 +14330,12 @@
             "description": "False when this server does not keep the list.",
             "title": "On",
             "type": "boolean"
+          },
+          "open": {
+            "default": 0,
+            "description": "Number of gaps not yet covered by a defined view or measure.",
+            "title": "Open",
+            "type": "integer"
           }
         },
         "required": [
@@ -16026,7 +16630,8 @@
               "never",
               "rows",
               "new_rows",
-              "every_run"
+              "every_run",
+              "crosses"
             ],
             "title": "Notify",
             "type": "string"
@@ -16059,6 +16664,18 @@
             "minLength": 1,
             "title": "Title",
             "type": "string"
+          },
+          "watch": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch"
           }
         },
         "required": [
@@ -16206,6 +16823,79 @@
           "value"
         ],
         "title": "InsightWatch",
+        "type": "object"
+      },
+      "InsightWatchCreate": {
+        "additionalProperties": false,
+        "description": "Deterministic SQL monitor over a catalogue measure (reuses ``insights.measure_watch``).",
+        "properties": {
+          "above": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Above"
+          },
+          "below": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Below"
+          },
+          "days": {
+            "anyOf": [
+              {
+                "maximum": 365.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          },
+          "measure": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Measure",
+            "type": "string"
+          },
+          "move_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Move Pct"
+          },
+          "schedule": {
+            "default": "daily",
+            "enum": [
+              "hourly",
+              "daily",
+              "weekly"
+            ],
+            "title": "Schedule",
+            "type": "string"
+          }
+        },
+        "required": [
+          "measure"
+        ],
+        "title": "InsightWatchCreate",
         "type": "object"
       },
       "InsightWatchWhere": {
@@ -19335,6 +20025,18 @@
             "description": "The business view it is read from.",
             "title": "Source",
             "type": "string"
+          },
+          "sql": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The governed SQL statement that computes this measure.",
+            "title": "Sql"
           },
           "unit": {
             "description": "money, count, quantity or percent.",
@@ -24390,8 +25092,32 @@
         "additionalProperties": false,
         "description": "The sidebar's numbers on every page, small and kept per reader (never Home's lists):\nhow many late purchase orders this reader may see and the suppliers with the most.",
         "properties": {
+          "assist_ready": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count of Assist prepared items/replies when already warm in memory (null if unread).",
+            "title": "Assist Ready"
+          },
           "freshness": {
             "$ref": "#/components/schemas/Freshness"
+          },
+          "home_decisions": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count of Home Needs-you decisions when already warm in memory (null if unread).",
+            "title": "Home Decisions"
           },
           "late_suppliers": {
             "description": "The suppliers with the most late purchase orders, most first (the first few only).",
@@ -27774,6 +28500,34 @@
       "UpcomingMeetings": {
         "additionalProperties": false,
         "properties": {
+          "calendar_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Note"
+          },
+          "calendar_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "connected",
+                  "blocked",
+                  "no_calendar",
+                  "not_synced"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Status"
+          },
           "meetings": {
             "items": {
               "$ref": "#/components/schemas/UpcomingMeeting"
@@ -28171,6 +28925,30 @@
       "ViewAsPerson": {
         "additionalProperties": false,
         "properties": {
+          "department": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Org-chart department when known.",
+            "title": "Department"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Work email address for disambiguation and search.",
+            "title": "Email"
+          },
           "key": {
             "description": "An opaque handle for X-PLX-View-As; never an id.",
             "title": "Key",
@@ -28179,6 +28957,18 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Org-chart job title or work role when known.",
+            "title": "Role"
           }
         },
         "required": [
@@ -31012,6 +31802,118 @@
         ]
       }
     },
+    "/api/ask/optionality": {
+      "get": {
+        "description": "Return dynamic Ask modes, slash commands, playbooks, MCP sources, and display formats.",
+        "operationId": "get_ask_optionality_api_ask_optionality_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "department",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Department"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskOptionalityCatalog"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Ask Optionality",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
+    "/api/ask/optionality/resolve": {
+      "post": {
+        "description": "Resolve a slash command, skill, mode, display format, and source scope for Ask.",
+        "operationId": "post_ask_optionality_resolve_api_ask_optionality_resolve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskOptionalityResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskOptionalityResolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Post Ask Optionality Resolve",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
     "/api/ask/runs/{conversation_id}/stop": {
       "post": {
         "description": "Explicitly stop an in-flight Ask run for one of your conversations.",
@@ -31226,7 +32128,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AssistJobRequest"
+                "$ref": "#/components/schemas/AssistJobRequestBody"
               }
             }
           },
@@ -31409,7 +32311,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AssistJobDecision"
+                "$ref": "#/components/schemas/AssistJobDecisionBody"
               }
             }
           },
@@ -31648,6 +32550,78 @@
         ]
       }
     },
+    "/api/assist/workflows/dry-run": {
+      "post": {
+        "description": "Read-only test of an unsaved workflow switch blueprint.",
+        "operationId": "workflow_dry_run_preview_api_assist_workflows_dry_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistWorkflowDryRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistWorkflowDryRunResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Workflow Dry Run Preview",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
     "/api/assist/workflows/parse": {
       "post": {
         "description": "Preview how plain language turns into a workflow trigger and instruction.",
@@ -31793,7 +32767,7 @@
         ]
       },
       "patch": {
-        "description": "Edit a workflow's name, instruction or trigger.",
+        "description": "Edit a workflow's name, instruction, trigger, or autonomy mode.",
         "operationId": "workflow_update_api_assist_workflows__workflow_id__patch",
         "parameters": [
           {
@@ -31869,6 +32843,79 @@
           }
         },
         "summary": "Workflow Update",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
+    "/api/assist/workflows/{workflow_id}/dry-run": {
+      "post": {
+        "description": "Read-only test of an existing saved workflow switch.",
+        "operationId": "workflow_dry_run_existing_api_assist_workflows__workflow_id__dry_run_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workflow_id",
+            "required": true,
+            "schema": {
+              "title": "Workflow Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistWorkflowDryRunResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Workflow Dry Run Existing",
         "tags": [
           "actions"
         ]
@@ -32576,7 +33623,7 @@
     },
     "/api/autopilot/drafts": {
       "get": {
-        "description": "Your open work, newest first: each item kept true against its source; the last\n14 days unless ``all_ages`` (``older`` says how many more). Pass\n``include_approvals=true`` or ``kind=approvals`` to inspect Mission Control\napprovals.",
+        "description": "Your open work, newest first: each item kept true against its source; the last\n14 days unless ``all_ages`` (``older`` says how many more). Pass\n``include_approvals=true`` or ``kind=approvals`` to inspect Mission Control\napprovals, or ``scope=all`` (owner only) for team-wide matters.",
         "operationId": "assist_list_api_autopilot_drafts_get",
         "parameters": [
           {
@@ -32613,6 +33660,22 @@
                 }
               ],
               "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope"
             }
           }
         ],
@@ -36923,7 +37986,7 @@
     },
     "/api/insights/all/stream": {
       "get": {
-        "description": "The whole dashboard in one response (one JSON object per line): your list, then\neach chart as it is read (its own result or its own error, each read as you).",
+        "description": "The whole dashboard in one response (one JSON object per line): your list, then\neach chart as it is read (its own result or its own error, each read as you).\nPass ``ids`` (comma-separated tile ids) to stream those exact visible canvas tiles\nfirst in parallel instead of streaming the first ``eager`` catalog entries.",
         "operationId": "insights_stream_api_insights_all_stream_get",
         "parameters": [
           {
@@ -36940,6 +38003,23 @@
                 }
               ],
               "title": "Eager"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ids"
             }
           }
         ],
@@ -37376,6 +38456,98 @@
         ]
       }
     },
+    "/api/insights/watch": {
+      "post": {
+        "description": "Create a deterministic SQL threshold or percent-move monitor over a governed measure.",
+        "operationId": "insight_watch_api_insights_watch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InsightWatchCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InsightInfo"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Insight Watch",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
     "/api/insights/{insight_id}": {
       "delete": {
         "description": "Remove one of your saved insights.",
@@ -37470,7 +38642,7 @@
         ]
       },
       "get": {
-        "description": "One insight as you read it (its stored value with its read time; never read in this\nrequest: a Refresh starts the read behind it, a tile with nothing stored says 202): its definition (the statement), rows, chart and the people they name.",
+        "description": "One insight as you read it (its stored value with its read time; a Refresh starts\nthe read behind it, a tile with nothing stored says 202; ``live=true`` executes the\nquery now through the reader's door and returns the fresh result): its definition\n(the statement), rows, chart and the people they name.",
         "operationId": "insight_result_api_insights__insight_id__get",
         "parameters": [
           {
@@ -37490,6 +38662,16 @@
             "schema": {
               "default": false,
               "title": "Again",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "live",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Live",
               "type": "boolean"
             }
           }

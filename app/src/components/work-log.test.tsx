@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkLogEvent } from "@/lib/types";
-import { continueHref, recordName, WorkLogRow } from "./work-log";
+import { cleanWorkTitle, continueHref, recordName, WorkLogRow } from "./work-log";
 
 const api = vi.hoisted(() => ({ organiseWorkThread: vi.fn() }));
 vi.mock("@/lib/api", async (original) => ({ ...(await original<object>()), ...api }));
@@ -68,5 +68,34 @@ describe("work log", () => {
     expect(row).not.toHaveTextContent("PurchaseOrder:demo");
     expect(recordName({ object_id: 'PurchaseOrder:bc.purchase_orders:{"no":"1"}', type: "PurchaseOrder" })).toBe("Purchase order");
     expect(recordName({ object_id: "SalesOrder:demo:77120", type: "SalesOrder", label: "SO 77120 Glow" })).toBe("SO 77120 Glow");
+  });
+
+  it("cleans dangling 'at.' and 'at,' fragments left when trailing git SHAs are stripped without harming normal 'at' phrases", () => {
+    expect(
+      cleanWorkTitle("TASK-2999: Merge gate for portal #4123 (TASK-2999 slice 2, QC stock move on release/reject) at head 9a4f3c21b0. Money class."),
+    ).toEqual({
+      code: "TASK-2999",
+      title: "Merge gate for portal #4123 (TASK-2999 slice 2, QC stock move on release/reject). Money class.",
+    });
+
+    expect(
+      cleanWorkTitle("Approve the merge of PR #4134 (TASK-6143, Production Costing S5) at, requested by vince@petrasoap.com."),
+    ).toEqual({
+      code: null,
+      title: "Approve the merge of PR #4134 (TASK-6143, Production Costing S5), requested by vince@petrasoap.com.",
+    });
+
+    expect(
+      cleanWorkTitle("Vince asks you to approve the merge of PR #4127 (TASK-6125 costing S2, a money-class change) at. I prepared the approval for your confirmation."),
+    ).toEqual({
+      code: null,
+      title: "Vince asks you to approve the merge of PR #4127 (TASK-6125 costing S2, a money-class change). I prepared the approval for your confirmation.",
+    });
+
+    // Normal English "at" phrases remain untouched
+    expect(cleanWorkTitle("Meeting at 8:00 AM with Vince")).toEqual({
+      code: null,
+      title: "Meeting at 8:00 AM with Vince",
+    });
   });
 });

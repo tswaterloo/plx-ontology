@@ -124,7 +124,7 @@ MEMORY_CHECKS = ("memory_pressure", "memory_available")
 PAGED_HEALTH = ("delta_last_cycle", "delta_cycle_runtime", "capture:", "capture_failing:",
                 "capture_exclusion:",
                 "capture_undecided_list", "ingest_start",
-                "ingest_service", "exclusion_unavailable:", "pg_follow",
+                "ingest_service", "exclusion_unavailable:", "pg_follow", "link_marks",
                 "proactive_last_pass", "search_follow_last_pass", "search_follow_lag",
                 "proactive_detectors", "capture_mail_coverage")
 # Long-running service types: one enabled but not running has stopped (a oneshot has not).
@@ -142,7 +142,7 @@ RUNNING = ("active", "activating", "deactivating", "reloading")
 LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "memory_pressure": "Memory pressure (early warning)", "pg_connections": "Postgres",
           "pg_idle_in_transaction": "Postgres", "credential_expiry": "Credential expiry",
-          "pg_follow": "Postgres copy",
+          "pg_follow": "Postgres copy", "link_marks": "Link marks cache",
           "backup": "Nightly backup", "restore_test": "Backup restore test",
           "ingest_start": "Capture service start loop",
           "ingest_service": "Capture service", "units:system": "System plx units checked",

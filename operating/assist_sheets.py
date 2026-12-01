@@ -21,6 +21,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from operating.crypto import app_seal
+
 SCHEMA = "assist"
 
 
@@ -91,10 +93,12 @@ def compare(prepared: Sequence[Mapping[str, Any]], captured: Mapping[str, Any]) 
     return {"matched": checked > 0 and not differ, "differ": differ, "checked": checked}
 
 
-_OPEN = f"""
+def _open_sql() -> str:
+    """Open sheets (the plan opened in the statement: ``app_seal.relation``)."""
+    return f"""
 SELECT m.matter_id, m.owner_person, m.sources->'records'->>0, m.sources->>'act_kind',
        m.plan->'prepared'->'sheet', m.plan->'prepared'->>'system'
-FROM {SCHEMA}.matters m
+FROM {app_seal.relation("assist.matters")} m
 WHERE m.kind = 'routine' AND m.state IN ('open', 'unverified') AND m.plan->'prepared'->'sheet' IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.write_journal j WHERE j.matter_id = m.matter_id
                   AND j.event IN ('sheet_matched', 'sheet_mismatch'))"""
@@ -106,7 +110,7 @@ def verify(pg: Any, captured: Callable[[str, str], Optional[Mapping[str, Any]]])
     ``sheet_mismatch`` with the differing fields; not found -> nothing is written and the sheet
     stays open (an entry never keyed is never counted as matched)."""
     out = {"open": 0, "matched": 0, "mismatch": 0, "not_keyed": 0, "nothing_prepared": 0}
-    for mid, person, rec, kind, sh, system in pg.execute(_OPEN).fetchall():
+    for mid, person, rec, kind, sh, system in pg.execute(_open_sql()).fetchall():
         out["open"] += 1
         row = captured(rec, kind)
         if row is None:
@@ -118,8 +122,11 @@ def verify(pg: Any, captured: Callable[[str, str], Optional[Mapping[str, Any]]])
             continue
         event = "sheet_matched" if got["matched"] else "sheet_mismatch"
         out["matched" if got["matched"] else "mismatch"] += 1
+        row = app_seal.seal_row(f"{SCHEMA}.write_journal", {   # on: target and sources sealed
+            "prepared_id": f"sheet:{mid}", "event": event, "target": {"record": rec},
+            "sources": {"differ": got["differ"], "checked": got["checked"]}})
         pg.execute(f"INSERT INTO {SCHEMA}.write_journal (prepared_id, person, origin, matter_id, system, operation, "
                    "class, event, target, sources) VALUES (%s, %s, 'assist', %s, %s, %s, 'C', %s, %s, %s)",
                    (f"sheet:{mid}", person, mid, system or (sh or {}).get("system") or "", kind, event,
-                    json.dumps({"record": rec}), json.dumps({"differ": got["differ"], "checked": got["checked"]})))
+                    app_seal.json_param(row["target"]), app_seal.json_param(row["sources"])))
     return out

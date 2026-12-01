@@ -76,6 +76,50 @@ class _NoRedirect(HTTPRedirectHandler):
         raise SourceUnavailable("read-only source redirected; refusing credential forwarding")
 
 
+class _HoldRedirect(HTTPRedirectHandler):
+    """Stop redirect following so the caller can re-validate each redirect hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def get_web_bytes(
+    url: str,
+    headers: Mapping[str, str],
+    *,
+    max_bytes: int = 1_500_000,
+    timeout_seconds: float = 12.0,
+) -> tuple[int, str, str | None, bytes, bool]:
+    """Perform one bounded read-only GET of a validated public http(s) URL.
+
+    Never follows redirects automatically: 3xx responses return
+    ``(status, "", location, b"", False)`` so callers validate every hop.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc or parts.username or parts.password:
+        raise ValueError("public web URL must be http(s) without credentials")
+    if not isinstance(max_bytes, int) or not 1 <= max_bytes <= 10_000_000:
+        raise ValueError("web response bound must be 1..10 MB")
+    if not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 60:
+        raise ValueError("web timeout must be 0..60 seconds")
+    request = Request(url, headers=dict(headers), method="GET")
+    try:
+        with build_opener(_HoldRedirect()).open(request, timeout=timeout_seconds) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            ctype = str(response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            raw = read_bounded(response, max_bytes + 1, timeout_seconds)
+            truncated = len(raw) > max_bytes
+            if truncated:
+                raw = raw[:max_bytes]
+            return status, ctype, None, raw, truncated
+    except HTTPError as exc:
+        code = int(exc.code or 0)
+        if code in (301, 302, 303, 307, 308):
+            loc = exc.headers.get("Location") if exc.headers else None
+            return code, "", (loc.strip() if isinstance(loc, str) and loc.strip() else None), b"", False
+        raise _http_error(exc) from None
+
+
 def check_https_origin(url: str) -> None:
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.netloc or parts.username or parts.password or parts.fragment:

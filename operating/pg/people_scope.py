@@ -84,6 +84,7 @@ Stdlib and psycopg.
 """
 
 from __future__ import annotations
+from operating.crypto import cells as _cells
 
 import argparse
 from collections import Counter
@@ -165,16 +166,21 @@ def context(environ: Mapping[str, str] | None = None) -> dict[str, Any] | None:
 # ``sender_parties._CELLS`` (the step's current-value read) in Postgres' shape, over the
 # objects of a list by index: their versions, those versions' current sources, the cells
 # of the read's fields (the step's rows, columns and filters; ``_values`` drops a None)
-_CELLS_PG = (
-    "SELECT v.object_id, v.l1_handle, v.markings AS vmarks, k.markings AS kmarks, "
-    "coalesce(s.digest, v.digest) AS digest, coalesce(s.lineage, v.lineage) AS lineage, "
-    "s.recorded_at, c.field, f.field_path, c.value AS value "
-    "FROM unnest(%s::text[]) o(object_id) "
-    "JOIN ontology.object_versions v ON v.object_id = o.object_id "
-    "JOIN ontology.value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-    "JOIN ontology.value_cells c ON c.src = s.src AND c.field = ANY(%s::int[]) "
-    "JOIN ontology.value_kinds k ON k.kind = c.kind "
-    "JOIN ontology.value_fields f ON f.field = c.field")
+def _cells_pg() -> str:
+    """``_CELLS`` in Postgres' shape (value cells through ``cells.relation``: the switch read
+    per call)."""
+    return (
+            "SELECT v.object_id, v.l1_handle, v.markings AS vmarks, k.markings AS kmarks, "
+            "coalesce(s.digest, v.digest) AS digest, coalesce(s.lineage, v.lineage) AS lineage, "
+            "s.recorded_at, c.field, f.field_path, c.value AS value "
+            "FROM unnest(%s::text[]) o(object_id) "
+            "JOIN ontology.object_versions v ON v.object_id = o.object_id "
+            "JOIN ontology.value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
+            f"JOIN {_cells.relation()} c ON c.src = s.src AND c.field = ANY(%s::int[]) "
+            "JOIN ontology.value_kinds k ON k.kind = c.kind "
+            "JOIN ontology.value_fields f ON f.field = c.field")
+
+
 _CELLS_FIELDS = re.compile(r"WHERE lf\.field IN \(([0-9]+(?:,[0-9]+)*)\) AND "
                            r"s\.superseded_at IS NULL$")
 
@@ -250,7 +256,7 @@ class ObjectsConnection(SplitConnection):
                     _CELLS.format(fields=found.group(1)).split()) or tuple(params or ()):
                 raise Refused("people_scope_cells_read_unknown")
             cur = native(self.pg)
-            cur.execute(_CELLS_PG, (list(self.objects),
+            cur.execute(_cells_pg(), (list(self.objects),
                                     [int(f) for f in found.group(1).split(",")]))
             self.cell_reads += 1
             self.reads += 1

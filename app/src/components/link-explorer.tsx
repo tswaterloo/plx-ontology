@@ -1,12 +1,13 @@
 "use client";
 
-import { ArrowUpRight, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronRight } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { getExplore } from "@/lib/api";
+import { exploreReadPath, getExplore, peekFresh, prefetchExplore, prefetchRecordHref } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { objectHref, safeHref, typeLabel } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import type { Explore, ExploreNode } from "@/lib/types";
 import { SectionTitle } from "./record/parts";
 
@@ -34,11 +35,13 @@ function Legend() {
 
 function NodeButton({ n, onWalk }: { n: ExploreNode; onWalk: (n: ExploreNode) => void }) {
   const firm = n.tier === "firm";
+  const href = nodeHref(n);
   return (
     <li className="flex items-stretch gap-1">
       <button
         type="button"
         onClick={() => onWalk(n)}
+        {...hoverPrefetchProps(`exp-walk:${n.type}:${n.object_id}`, () => prefetchExplore?.(n.type, n.object_id))}
         data-tier={n.tier}
         aria-label={`${n.label}, ${typeLabel(n.type)}, ${firm ? "firm link" : "suggested link"}. Show what it links to`}
         className={cn(
@@ -52,7 +55,12 @@ function NodeButton({ n, onWalk }: { n: ExploreNode; onWalk: (n: ExploreNode) =>
           {!firm && " · suggested"}
         </span>
       </button>
-      <Link href={nodeHref(n)} className="flex shrink-0 items-center rounded-lg px-2 text-faint hover:bg-hover hover:text-fg" aria-label={`Open ${n.label}`}>
+      <Link
+        href={href}
+        {...hoverPrefetchProps(`exp-open:${href}`, () => prefetchRecordHref?.(href))}
+        className="flex shrink-0 items-center rounded-lg px-2 text-faint hover:bg-hover hover:text-fg"
+        aria-label={`Open ${n.label}`}
+      >
         <ArrowUpRight className="size-4" aria-hidden />
       </Link>
     </li>
@@ -65,7 +73,7 @@ function NodeButton({ n, onWalk }: { n: ExploreNode; onWalk: (n: ExploreNode) =>
  * is as this reader, so a record they may not see is not shown, and a trimmed walk is said
  * in words with no count.
  */
-export function LinkExplorer({ type, id, label }: { type: string; id: string; label: string }) {
+export function LinkExplorer({ type, id, label, compact = false }: { type: string; id: string; label: string; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const [trail, setTrail] = useState<Step[]>([{ type, id, label }]);
   const [data, setData] = useState<Explore | null>(null);
@@ -81,6 +89,12 @@ export function LinkExplorer({ type, id, label }: { type: string; id: string; la
 
   useEffect(() => {
     if (!open) return;
+    const cached = peekFresh?.<Explore>(exploreReadPath(here.type, here.id)) ?? null;
+    if (cached) {
+      setData(cached);
+      setError(null);
+      return;
+    }
     const c = new AbortController();
     setData(null);
     setError(null);
@@ -97,16 +111,27 @@ export function LinkExplorer({ type, id, label }: { type: string; id: string; la
 
   if (!open)
     return (
-      <section data-testid="explorer">
-        <SectionTitle>Links</SectionTitle>
-        <button type="button" onClick={() => setOpen(true)} className="cursor-pointer rounded-lg border border-border px-3 py-1.5 text-[13px] hover:bg-hover" data-testid="explorer-open">
+      <section className="min-w-0 pt-1" data-testid="explorer">
+        {!compact && <SectionTitle>Links</SectionTitle>}
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          {...hoverPrefetchProps(`exp-root:${type}:${id}`, () => prefetchExplore?.(type, id))}
+          className="btn btn-sm btn-soft max-w-full"
+          data-testid="explorer-open"
+        >
           Explore what this links to
+          <ChevronRight className="size-3.5 shrink-0" aria-hidden />
         </button>
       </section>
     );
 
   return (
-    <section data-testid="explorer" aria-live="polite">
+    <section
+      data-testid="explorer"
+      aria-live="polite"
+      className="plx-panel-animate rounded-[12px] border border-border/70 bg-surface/40 p-3.5"
+    >
       <SectionTitle aside={<button type="button" onClick={() => setOpen(false)} className="cursor-pointer text-[12px] text-muted hover:text-fg">Close</button>}>Links</SectionTitle>
       <nav aria-label="Path walked" className="mb-2 flex flex-wrap items-center gap-1 text-[12px] text-muted" data-testid="explorer-trail">
         {trail.map((s, i) => (

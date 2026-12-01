@@ -228,6 +228,34 @@ class StoredDrillDoor(unittest.TestCase):
                 c.execute("DELETE FROM ontology.people_excluded_objects WHERE object_id = %s", (oid,))
                 mv.build(self.dsn, self.dsn, ["invoices_issued"])
 
+    def test_stored_series_dated_and_snapshot_matches_live_and_insight_result(self):
+        from operator_api import insights as ins
+        full = self._grant(FULL)
+        with psycopg.connect(self.dsn) as c:
+            for mid in ("revenue", "orders_booked", "batches_on_hold", "receivables_overdue_net"):
+                m = M.typed().get(mid)
+                if m is None or m["view"] not in self.views:
+                    continue
+                got = mv.stored_series(c, ots.Door(full.grant), mid, seconds=5.0)
+                if got is None:
+                    continue
+                self.assertEqual(got["source"], "stored")
+                self.assertIn("value", got["columns"])
+                if m.get("date"):
+                    self.assertEqual(got["columns"][0], "month")
+                else:
+                    self.assertNotIn("month", got["columns"])
+                spec = next((s for s in ins.declared() if s.id == f"{ins.MEASURE_TILE}{mid}"), None)
+                self.assertIsNotNone(spec)
+                read = {
+                    "got": got,
+                    "read_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                }
+                res = ins.result(None, SimpleNamespace(key="test"), spec, (True, (), ()),
+                                 read=read, stored=True)
+                self.assertEqual(res.id, spec.id)
+                self.assertEqual(res.row_count, len(got["rows"]))
+
     def test_new_unregistered_col_class_refuses_measure_values_view(self):
         with psycopg.connect(self.dsn, autocommit=True) as c:
             (ccid,) = c.execute(

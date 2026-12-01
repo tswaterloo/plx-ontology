@@ -25,7 +25,7 @@ def registered() -> list[Mapping[str, Any]]:
     from operating import alert_kinds
     reg = alert_kinds.registry()
     kinds = {k["kind"] for k in reg.get("kinds") or () if k.get("surface") == "data_health"}
-    return [t for t in reg.get("types") or () if t.get("kind") in kinds]
+    return [t for t in reg.get("types") or () if t.get("kind") in kinds and not t.get("retired")]
 
 
 def summary(view: Any) -> m.DataHealth:

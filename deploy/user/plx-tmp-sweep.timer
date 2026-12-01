@@ -2,7 +2,7 @@
 Description=PLX temp directory sweep (hourly)
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*-*-* *:47:00
 Persistent=true
 RandomizedDelaySec=300
 

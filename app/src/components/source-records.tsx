@@ -1,19 +1,44 @@
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getSourceRecords } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 import { listNames, plural, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { fixBrokenSingular } from "@/lib/record";
 import type { SourceRecords } from "@/lib/types";
 
 type Row = NonNullable<SourceRecords["records"]>[number];
+
+const BARE_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
+
+function rowKindLabel(row: Row, name: string): string {
+  const rawKind = fixBrokenSingular(typeLabel(row.record.type));
+  if (rawKind === "Person" && BARE_DOMAIN_RE.test(name.trim())) return "Email domain";
+  return rawKind;
+}
+
+function cleanRowLink(kind: string, link: string | null | undefined): string | null {
+  if (!link) return null;
+  let text = fixBrokenSingular(link.trim());
+  if (!text) return null;
+  // Strip duplicated leading kind prefix ("Attachment attached to" beside kind "Attachment")
+  const escaped = kind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  text = text.replace(new RegExp(`^${escaped}\\s+`, "i"), "").trim();
+  if (!text || text.toLowerCase() === kind.toLowerCase()) return null;
+  if (/^attached to$/i.test(text)) return "Attached to this email";
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 
 /** The records citing a source, read as the reader may (null while reading; "failed" when it couldn't be read). */
 export function useSourceRecords(handle: string): SourceRecords | null | "failed" {
   const [got, setGot] = useState<SourceRecords | null | "failed">(null);
   useEffect(() => {
+    if (!handle.trim()) {
+      setGot(null);
+      return;
+    }
     const c = new AbortController();
     setGot(null);
     getSourceRecords(handle, c.signal)
@@ -46,22 +71,36 @@ export function citedLine(got: SourceRecords): string | null {
 function RecordRow({ row }: { row: Row }) {
   const href = safeHref(row.record.open_url);
   const name = recordLabel(row.record.type, row.record.label);
+  const kind = rowKindLabel(row, name);
+  const linkText = cleanRowLink(kind, row.link);
   const inner = (
-    <>
-      <span className="w-[84px] shrink-0 truncate text-[12px] leading-4 text-muted">{typeLabel(row.record.type)}</span>
-      <span className="min-w-0 flex-1 truncate text-[13px] leading-5 font-medium">{name}</span>
-      {row.link && <span className="shrink-0 text-[12px] leading-4 text-faint">{row.link}</span>}
-      {href && <ArrowUpRight className="size-3.5 shrink-0 text-faint" aria-hidden />}
-    </>
+    <div className="flex w-full items-start justify-between gap-2">
+      <div className="min-w-0 flex-1">
+        <span className="block break-words text-[13px] leading-5 font-medium text-fg">{name}</span>
+        <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11.5px] leading-4 text-muted">
+          <span>{kind}</span>
+          {linkText && (
+            <>
+              <span aria-hidden className="text-faint">·</span>
+              <span className="break-words text-faint">{linkText}</span>
+            </>
+          )}
+        </span>
+      </div>
+      {href && <ArrowUpRight className="mt-1 size-3.5 shrink-0 text-faint" aria-hidden />}
+    </div>
   );
   return (
     <li>
       {href ? (
-        <Link href={href} className="-mx-2 flex items-center gap-2 rounded-[3px] px-2 py-1 hover:bg-hover">
+        <Link
+          href={href}
+          className="block rounded-xl border border-border/60 bg-bg/70 px-3 py-2 transition-colors hover:border-border-strong hover:bg-hover"
+        >
           {inner}
         </Link>
       ) : (
-        <span className="flex items-center gap-2 py-1">{inner}</span>
+        <span className="block rounded-xl border border-border/60 bg-bg/50 px-3 py-2">{inner}</span>
       )}
     </li>
   );
@@ -95,8 +134,8 @@ export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "faile
       {records.length === 0 && <p className="text-[12px] leading-4 text-muted">No record you can open cites it.</p>}
       {from.length > 0 && (
         <>
-          <h3 className="mt-1 text-[11px] leading-4 tracking-[0.02em] text-faint">Read into</h3>
-          <ul data-testid="source-records-from">
+          <h3 className="mt-1 mb-1.5 text-[11px] leading-4 tracking-[0.02em] text-faint">Read into</h3>
+          <ul className="space-y-1.5" data-testid="source-records-from">
             {from.map((r) => (
               <RecordRow key={r.record.object_id} row={r} />
             ))}
@@ -105,8 +144,8 @@ export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "faile
       )}
       {linked.length > 0 && (
         <>
-          <h3 className="mt-2 text-[11px] leading-4 tracking-[0.02em] text-faint">Linked to {from.length > 0 ? "those" : "it"}</h3>
-          <ul data-testid="source-records-linked">
+          <h3 className="mt-3 mb-1.5 text-[11px] leading-4 tracking-[0.02em] text-faint">Linked to {from.length > 0 ? "those" : "it"}</h3>
+          <ul className="space-y-1.5" data-testid="source-records-linked">
             {linked.map((r) => (
               <RecordRow key={r.record.object_id} row={r} />
             ))}

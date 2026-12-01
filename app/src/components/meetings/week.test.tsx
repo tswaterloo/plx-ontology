@@ -4,9 +4,10 @@ import type { UpcomingMeeting } from "@/lib/types";
 import { cleanMeetingAgenda, hourSpan, layoutDay, weekBounds } from "./calendar";
 import { Week } from "./upcoming";
 
-// local-time fixtures: Wednesday 2026-11-11 is "now"
-const now = new Date(2026, 10, 11, 10, 0);
-const at = (d: number, h: number, mi = 0) => new Date(2026, 10, d, h, mi).toISOString();
+// America/Toronto (EST, UTC-5 in Nov) fixtures: Wednesday 2026-11-11 is "now"
+const now = new Date("2026-11-11T10:00:00-05:00");
+const at = (d: number, h: number, mi = 0) =>
+  new Date(`2026-11-${String(d).padStart(2, "0")}T${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}:00-05:00`).toISOString();
 const mt = (id: string, start: string, end: string | null, extra: Partial<UpcomingMeeting> = {}) =>
   ({ object: { object_id: id, type: "Meeting", label: id, open_url: `/m/${id}` }, start, end, parties: [], open_items: [], ...extra }) as unknown as UpcomingMeeting;
 

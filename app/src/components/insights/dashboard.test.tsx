@@ -45,11 +45,12 @@ vi.mock("@/lib/api", () => ({
   pauseAssistWorkflow: (...a: unknown[]) => pauseAssistWorkflow(...a),
   resumeAssistWorkflow: (...a: unknown[]) => resumeAssistWorkflow(...a),
   deleteAssistWorkflow: (...a: unknown[]) => deleteAssistWorkflow(...a),
+  getInsightNews: () => Promise.resolve({ items: [] }),
+  putAwayInsightNews: () => Promise.resolve(),
 }));
 
-vi.mock("@/components/insights/ask-here", () => ({ InsightsAsk: () => <div data-testid="insights-ask" /> }));
-
 import { AnswerCharts } from "@/components/answer-chart";
+import { CreateInsightModal } from "@/components/insights/create-insight-modal";
 import { PinnedHere } from "@/components/insights/pinned";
 import { InsightsDashboard, cellText, chartPointCount, moved, ScheduleControl, TOP, placed, askAbout, grouped, monitorLine, tellMeWhenHref, topOf } from "./dashboard";
 
@@ -127,8 +128,14 @@ describe("a measure's tile", () => {
     render(<InsightsDashboard list={one} onChanged={vi.fn()} />);
     await waitFor(() => expect(screen.getByTestId("verified-pill-measure_revenue")).toBeTruthy());
     expect(screen.getByTestId("verified-pill-measure_revenue")).toHaveTextContent("Finance");
-    expect(screen.getByTestId("verified-pill-measure_revenue")).toHaveTextContent("v78103d58");
+    // the definition's version is in the pill's tooltip, not shown as a hash beside the title
     fireEvent.click(screen.getByText("Details"));
+    await waitFor(() => expect(screen.getByTestId("technical-lineage-toggle-measure_revenue")).toBeTruthy());
+    // Plain-English definition shown in Details without raw version hash
+    expect(screen.getByTestId("insight-definition")).toHaveTextContent("Net line revenue on posted sales invoices.");
+    expect(screen.getByTestId("insight-definition")).not.toHaveTextContent("v78103d58");
+    // Raw version metadata is inside the collapsible Technical SQL & lineage drawer
+    fireEvent.click(screen.getByTestId("technical-lineage-toggle-measure_revenue"));
     await waitFor(() => expect(screen.getByTestId("measure-definition-measure_revenue")).toBeTruthy());
     expect(screen.getByTestId("measure-definition-measure_revenue")).toHaveTextContent(
       "Revenue invoiced (agreed definition): Net line revenue on posted sales invoices. Owner Finance, definition v78103d58, set 23 Nov 2026.");
@@ -136,13 +143,14 @@ describe("a measure's tile", () => {
 });
 
 describe("a tile shows its work", () => {
-  it("lists the views and filters its statement reads; a filter taken out reads the tile again as the reader, and Reset reads it as it is", async () => {
+  it("lists the views and filters its statement reads inside Technical SQL & lineage; a filter taken out reads the tile again as the reader, and Reset reads it as it is", async () => {
     const work = { views: ["emails", "staff"], more_filters: 2, filters: [{ index: 0, text: "sent_at >= now() - interval '28 days'" }, { index: 1, text: "NOT is_bulk" }] };
     getInsight.mockImplementation((id: string) => Promise.resolve({ ...result(id), work }));
     readInsightFiltered.mockReset().mockResolvedValue({ ...result("team_output"), rows: [["B. Person", "40"]], drawn: null, work: { ...work, filters: [] } });
     render(<InsightsDashboard list={{ ...list, items: [list.items[0]] }} onChanged={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole("img", { name: "Work sent per person" })).toBeTruthy());
     fireEvent.click(screen.getByText("Details"));
+    fireEvent.click(screen.getByTestId("technical-lineage-toggle-team_output"));
     const shown = screen.getByTestId("insight-work-team_output");
     expect(shown).toHaveTextContent("Reads emails, staff");
     expect(shown).toHaveTextContent("2 further filters are in the whole query (Show query)");
@@ -181,7 +189,7 @@ describe("a measure tile's stated exclusions", () => {
       { parameter: "other", says: "in another system", n: null, value: null, why: "too slow" }] };
     render(<InsightsDashboard list={list} onChanged={vi.fn()} feed={{ s7: { result: late } }} streaming={false} />);
     await waitFor(() => expect(screen.getByTestId("excluded-s7-bc_only").textContent).toBe("1 more held only in Business Central"));
-    expect(screen.getByTestId("excluded-s7-other").textContent).toMatch(/Not counted: what is in another system \(too slow\)/);
+    expect(screen.getByTestId("excluded-s7-other").textContent).toMatch(/Not included: in another system \(too slow\)/);
   });
 });
 
@@ -324,14 +332,14 @@ describe("insights dashboard", () => {
     expect(screen.queryByText(/Pin all/)).toBeNull();
   });
 
-  it("lists the agreed measures in Ontology & Measures with their definitions and a question to try each in Ask", () => {
+  it("lists the agreed measures in Ontology & Measures with their definitions and a question to try each in Ask", async () => {
     const measures = [{ id: "revenue", name: "Revenue invoiced", definition: "Net line revenue on posted sales invoices.", owner: "Finance", unit: "money", source: "sales_invoice_lines",
       dimensions: ["customer", "month"], period: "last 30 days by invoice_date", ask: "Why did revenue change last month?" }];
     render(<InsightsDashboard list={{ ...list, measures }} onChanged={() => {}} />);
     // No redundant Measures accordion dumped at the bottom of the Dashboard tab
     expect(screen.queryByText("Show all 1")).toBeNull();
     fireEvent.click(screen.getByTestId("tab-ontology"));
-    expect(screen.getByTestId("measures-catalog-table")).toHaveTextContent("Net line revenue on posted sales invoices.");
+    expect(await screen.findByTestId("measures-catalog-table")).toHaveTextContent("Net line revenue on posted sales invoices.");
     fireEvent.click(screen.getByTestId("subtab-ontology-graph"));
     expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Net line revenue on posted sales invoices.");
     const askLink = screen.getByTestId("inspector-ask-btn");
@@ -569,7 +577,7 @@ describe("a chart pinned from the question box on Insights", () => {
 });
 
 describe("the checked line", () => {
-  it("shows a reconciliation or a difference, never a line that only says there is nothing to check against", async () => {
+  it("keeps reconciliation checks off the visible card face and shows them inside Details -> Technical SQL & lineage", async () => {
     const one = { ...list, items: [list.items[0]] };
     const withChecked = (checked: { status: string; says: string }) => ({ ...result("team_output"), checked }) as InsightResult;
     const { unmount } = render(<InsightsDashboard list={one} onChanged={vi.fn()} feed={{ team_output: { result: withChecked({ status: "not_checked", says: "no second figure to set it against" }) } }} streaming={false} />);
@@ -577,7 +585,54 @@ describe("the checked line", () => {
     expect(screen.queryByTestId("checked-team_output")).toBeNull();
     unmount();
     render(<InsightsDashboard list={one} onChanged={vi.fn()} feed={{ team_output: { result: withChecked({ status: "reconciles", says: "The months add up." }) } }} streaming={false} />);
+    await waitFor(() => expect(screen.getByRole("img", { name: "Work sent per person" })).toBeTruthy());
+    // Never dumped on the visible card face
+    expect(screen.queryByTestId("checked-team_output")).toBeNull();
+    fireEvent.click(screen.getByText("Details"));
+    fireEvent.click(screen.getByTestId("technical-lineage-toggle-team_output"));
     await waitFor(() => expect(screen.getByTestId("checked-team_output")).toHaveTextContent("Checked: The months add up."));
+  });
+
+  it("renders both CAD and USD in measureView headline KPI and faceted panels without silently dropping USD", async () => {
+    const revTile: InsightList["items"][number] = {
+      ...base,
+      id: "measure_revenue",
+      title: "Revenue invoiced",
+      group: "Measures: Finance",
+      chart: null,
+      measure: {
+        id: "revenue",
+        name: "Revenue invoiced",
+        definition: "Net line revenue on posted sales invoices.",
+        owner: "Finance",
+        version: "vf6ccff47",
+        defined_on: "2026-11-23",
+      },
+    };
+    const revResult: InsightResult = {
+      ...revTile,
+      sql: "SELECT month, revenue_currency, value FROM rev",
+      columns: ["month", "revenue_currency", "value"],
+      rows: [
+        ["2026-10-01", "CAD", "3861209.11"],
+        ["2026-11-01", "CAD", "3000000.00"],
+        ["2026-10-01", "USD", "2983481.36"],
+        ["2026-11-01", "USD", "2000000.00"],
+        ["2026-11-01", "", "0"],
+      ],
+      people: [null, null, null, null, null],
+      row_count: 5,
+      truncated: false,
+      as_of: "2026-11-28",
+      read_at: "2026-11-28T10:00:00Z",
+      drawn: null,
+      checked: { status: "reconciles", says: "The months add up: CAD 6,861,209.11, USD 4,983,481.36." },
+    } as InsightResult;
+    render(<InsightsDashboard list={{ ...list, items: [revTile] }} onChanged={vi.fn()} feed={{ measure_revenue: { result: revResult } }} streaming={false} />);
+    await waitFor(() => expect(screen.getByTestId("kpi-bento-summary")).toBeTruthy());
+    expect(screen.getByTestId("kpi-bento-summary")).toHaveTextContent("CAD $6.86M · USD $4.98M");
+    // Reconciliation string is never dumped on the visible card face
+    expect(screen.queryByTestId("checked-measure_revenue")).toBeNull();
   });
 });
 
@@ -700,7 +755,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     await waitFor(() => expect(screen.getByTestId("kpi-bento-summary")).toBeTruthy());
     expect(screen.getByTestId("insight-kpi_rev").getAttribute("data-bento-size")).toBe("s");
     expect(screen.getByTestId("verified-pill-kpi_rev")).toHaveTextContent("Finance");
-    expect(screen.getByTestId("verified-pill-kpi_rev")).toHaveTextContent("v1");
+    expect(screen.getByTestId("verified-pill-kpi_rev").getAttribute("title")).toContain("v1");
     expect(screen.getByTestId("resize-handle-kpi_rev")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("sql-trigger-kpi_rev"));
@@ -769,7 +824,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Revenue invoiced");
 
     fireEvent.click(screen.getByTestId("tab-monitors"));
-    expect(screen.getByTestId("monitors-tab-panel")).toHaveTextContent("Scheduled triggers");
+    expect(await screen.findByTestId("monitors-tab-panel")).toHaveTextContent("Scheduled triggers");
     await waitFor(() => expect(screen.getByTestId("benchmarks-panel")).toBeTruthy());
     expect(screen.queryByTestId("genie-15-capabilities")).toBeNull();
     fireEvent.click(screen.getByTestId("subtab-accuracy"));
@@ -805,7 +860,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(screen.getByTestId("tile-view-toggle-rev_trend")).toHaveTextContent("Chart");
   });
 
-  it("starts with a curated 6-tile executive canvas for large libraries and toggles widgets via the library drawer without a Show all dump", () => {
+  it("starts with a curated 6-tile executive canvas for large libraries and toggles widgets via the library drawer without a Show all dump", async () => {
     const bigItems = Array.from({ length: 12 }, (_, idx) => ({
       ...base,
       id: `tile_${idx + 1}`,
@@ -819,7 +874,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(document.querySelectorAll('section[id^="insight-"]').length).toBe(6);
 
     fireEvent.click(screen.getByTestId("open-widget-library"));
-    const drawer = screen.getByTestId("widget-library-drawer");
+    const drawer = await screen.findByTestId("widget-library-drawer");
     expect(drawer).toBeTruthy();
     expect(drawer).not.toHaveTextContent("Show all (12)");
     fireEvent.click(screen.getByTestId("library-toggle-tile_7"));
@@ -856,5 +911,86 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     // Filter views by search query
     fireEvent.change(screen.getByTestId("all-views-search"), { target: { value: "Metric View 24" } });
     expect(document.querySelectorAll("section[data-bento-size]").length).toBe(1);
+  });
+
+  it("exposes all 15 chart types plus Auto, refresh schedule, alert trigger, and Home/Canvas pinning in CreateInsightModal", async () => {
+    saveInsight.mockResolvedValue({
+      ...list.items[0],
+      id: "custom_sched_1",
+      title: "Custom Heatmap",
+      saved: true,
+    });
+    const onAddTile = vi.fn();
+    const onCreated = vi.fn();
+    const onOpenTrigger = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <CreateInsightModal
+        open
+        onClose={onClose}
+        items={list.items}
+        measures={[]}
+        initialMode="custom"
+        allowPinToHome
+        onOpenTrigger={onOpenTrigger}
+        onAddTile={onAddTile}
+        onCreated={onCreated}
+      />,
+    );
+
+    // All 15 chart kinds + Auto are selectable
+    for (const kind of [
+      "auto", "bar", "horizontal_bar", "stacked_bar", "line", "area",
+      "pie", "donut", "combo", "waterfall", "funnel", "scatter",
+      "heatmap", "histogram", "kpi", "table",
+    ]) {
+      expect(screen.getByTestId(`create-insight-chart-${kind}`)).toBeInTheDocument();
+    }
+
+    // Choose Heatmap, Both (Canvas + Home), Daily schedule, and custom SQL
+    fireEvent.change(screen.getByTestId("create-insight-custom-prompt"), {
+      target: { value: "Defects by shift and week" },
+    });
+    fireEvent.click(screen.getByTestId("create-insight-chart-heatmap"));
+    fireEvent.click(screen.getByTestId("create-insight-dest-both"));
+    fireEvent.change(screen.getByTestId("create-insight-schedule"), { target: { value: "daily" } });
+    expect(screen.getByTestId("create-insight-notify")).toBeInTheDocument();
+
+    // Alert rule trigger button forwards prompt cleanly
+    fireEvent.click(screen.getByTestId("create-insight-attach-alert"));
+    expect(onOpenTrigger).toHaveBeenCalledWith("Defects by shift and week");
+
+    // Save custom SQL with schedule + heatmap + pin to Home
+    fireEvent.click(screen.getByRole("button", { name: /Have SQL/i }));
+    fireEvent.change(screen.getByTestId("create-insight-custom-sql"), {
+      target: { value: "SELECT week, shift, defects FROM biz.qa_defects" },
+    });
+    fireEvent.click(screen.getByTestId("create-insight-submit"));
+
+    await waitFor(() => expect(saveInsight).toHaveBeenCalledWith(
+      expect.objectContaining({
+        schedule: "daily",
+        notify: "new_rows",
+        chart: expect.objectContaining({ kind: "heatmap" }),
+      }),
+    ));
+    expect(onAddTile).toHaveBeenCalledWith("custom_sched_1", { size: "m", chartKind: "heatmap" });
+    const homePins = JSON.parse(window.localStorage.getItem("workbench.home.pins") || "[]");
+    expect(homePins).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ insight: "custom_sched_1", view: { chartKind: "heatmap" } }),
+      ]),
+    );
+  });
+
+  it("crossfades smoothly via chart-view-swap when toggling between Chart and Table views", async () => {
+    const one: InsightList = { ...list, items: [list.items[0]] };
+    render(<InsightsDashboard list={one} onChanged={vi.fn()} feed={{ team_output: { result: result("team_output") } }} streaming={false} />);
+    await waitFor(() => expect(screen.getByTestId("chart-body-team_output")).toBeInTheDocument());
+    expect(screen.getByTestId("chart-body-team_output").closest(".chart-view-swap")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Table" }));
+    expect(screen.getByTestId("tile-table-team_output").closest(".chart-view-swap")).toBeTruthy();
   });
 });

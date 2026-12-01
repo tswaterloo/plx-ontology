@@ -1,8 +1,35 @@
 import type { UpcomingMeeting } from "@/lib/types";
 
-/** A local calendar day key, YYYY-MM-DD, in the browser's own zone. */
+export const MEETING_TZ = "America/Toronto";
+
+const PARTS_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: MEETING_TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** Calendar date and wall-clock hour/minute of `d` in America/Toronto (matching Home). */
+export function zonedParts(d: Date): { year: number; month: number; day: number; hour: number; minute: number } {
+  const parts = PARTS_FMT.formatToParts(d);
+  const num = (t: Intl.DateTimeFormatPartTypes) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  const hour = num("hour");
+  return {
+    year: num("year"),
+    month: num("month"),
+    day: num("day"),
+    hour: hour === 24 ? 0 : hour,
+    minute: num("minute"),
+  };
+}
+
+/** A calendar day key, YYYY-MM-DD, in America/Toronto. */
 export function dayKey(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const { year, month, day } = zonedParts(d);
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 export function startOf(m: UpcomingMeeting): Date | null {
@@ -21,14 +48,14 @@ export interface Day {
   meetings: UpcomingMeeting[];
 }
 
-/** Meetings grouped by local day, soonest first; a meeting without a readable start is dropped. */
+/** Meetings grouped by America/Toronto day, soonest first; a meeting without a readable start is dropped. */
 export function byDay(meetings: UpcomingMeeting[]): Day[] {
   const days = new Map<string, Day>();
   for (const m of meetings) {
     const s = startOf(m);
     if (!s) continue;
     const key = dayKey(s);
-    const day = days.get(key) ?? { key, date: new Date(s.getFullYear(), s.getMonth(), s.getDate()), meetings: [] };
+    const day = days.get(key) ?? { key, date: new Date(`${key}T12:00:00Z`), meetings: [] };
     day.meetings.push(m);
     days.set(key, day);
   }
@@ -37,24 +64,31 @@ export function byDay(meetings: UpcomingMeeting[]): Day[] {
   return out;
 }
 
-/** The Monday of the week holding `d` (local). */
+/** The Monday of the America/Toronto week holding `d` (anchored at noon UTC). */
 export function mondayOf(d: Date): Date {
-  const out = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  out.setDate(out.getDate() - ((out.getDay() + 6) % 7));
-  return out;
+  const anchor = new Date(`${dayKey(d)}T12:00:00Z`);
+  const dow = (anchor.getUTCDay() + 6) % 7;
+  return new Date(anchor.getTime() - dow * 86_400_000);
 }
 
 export function addDays(d: Date, n: number): Date {
-  const out = new Date(d);
-  out.setDate(out.getDate() + n);
-  return out;
+  return new Date(d.getTime() + n * 86_400_000);
 }
 
-const TIME = new Intl.DateTimeFormat("en-CA", { hour: "numeric", minute: "2-digit", hour12: true });
+const TIME = new Intl.DateTimeFormat("en-CA", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: MEETING_TZ });
 
-/** "9:30 a.m." as "9:30 AM"; the locale's dotted meridiem is set plainly. */
+/** "9:30 a.m." as "9:30 AM" in America/Toronto; the locale's dotted meridiem is set plainly. */
 export function clock(d: Date): string {
   return TIME.format(d).replace(/a\.m\./i, "AM").replace(/p\.m\./i, "PM");
+}
+
+/** Whole-hour ruler label ("7 AM", "12 PM", "6 PM") without local-TZ Date drift. */
+export function hourLabel(h: number): string {
+  const h24 = ((h % 24) + 24) % 24;
+  if (h24 === 0) return "12 AM";
+  if (h24 < 12) return `${h24} AM`;
+  if (h24 === 12) return "12 PM";
+  return `${h24 - 12} PM`;
 }
 
 /** Minutes between start and end; null when either is unreadable or the end comes first. */
@@ -101,16 +135,27 @@ export function relative(m: UpcomingMeeting, now: Date): string | null {
 export function dayTitle(d: Date, now: Date): string {
   const today = dayKey(now);
   const key = dayKey(d);
-  const name = d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" }).replace("Sept", "Sep");
+  const name = d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short", timeZone: MEETING_TZ }).replace("Sept", "Sep");
   if (key === today) return `Today · ${name}`;
   if (key === dayKey(addDays(now, 1))) return `Tomorrow · ${name}`;
   return name;
 }
 
+export function readablePersonName(raw: string): string {
+  const s = raw.trim();
+  if (!s.includes("@")) return s;
+  const local = s.split("@")[0].replace(/[._-]+/g, " ").trim();
+  if (!local) return s;
+  return local
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
+
 /** People on the invitation (organizer first), as the list shows them: a few names then a count. */
 export function peopleLine(m: UpcomingMeeting, shown = 3): { names: string[]; more: number } {
   const all = [m.organizer, ...(m.attendees ?? [])].filter((p): p is NonNullable<typeof p> => !!p && p.role !== "resource");
-  return { names: all.slice(0, shown).map((p) => p.name), more: Math.max(0, all.length - shown) };
+  return { names: all.slice(0, shown).map((p) => readablePersonName(p.name)), more: Math.max(0, all.length - shown) };
 }
 
 /** The outside organisations on the invitation, by their address domain. */
@@ -146,10 +191,12 @@ export function hourSpan(meetings: UpcomingMeeting[]): { first: number; last: nu
   for (const m of meetings) {
     const s = startOf(m);
     if (!s || m.all_day) continue;
-    first = Math.min(first, s.getHours());
+    const sp = zonedParts(s);
+    first = Math.min(first, sp.hour);
     const e = endOf(m);
     const end = e && e > s ? e : new Date(s.getTime() + 30 * 60000);
-    last = Math.max(last, dayKey(end) === dayKey(s) ? Math.min(24, end.getHours() + (end.getMinutes() > 0 ? 1 : 0)) : 24);
+    const ep = zonedParts(end);
+    last = Math.max(last, dayKey(end) === dayKey(s) ? Math.min(24, ep.hour + (ep.minute > 0 ? 1 : 0)) : 24);
   }
   return { first, last };
 }

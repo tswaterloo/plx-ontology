@@ -702,15 +702,18 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
             f"{held_class_sql()})" + "".join(f" AND ({c})" for c in also))
 
 
-def held_class_sql() -> str:
-    """The row condition of every guarded v2 view over ``t``: its class held, or (a document-
-    resolved class) held and its handle not among the reader's hidden documents. One definition:
-    ``view_ddl`` and ``hidden_count_ddl`` both read it."""
-    return (f"{_in('t.access_class', HELD, 'plx.classes')} OR ("
-            f"{_in('t.access_class', DHELD, 'plx.dclasses')} AND "
-            "NULLIF(current_setting('plx.d_hidden', true), '') IS NOT NULL AND t.handle IS NOT "
-            "NULL AND NOT (t.handle IN (SELECT unnest(NULLIF(current_setting('plx.d_hidden', "
-            "true), '')::text[]))))")
+def held_class_sql(a: str = "t") -> str:
+    """The row condition of every guarded v2 view over the row alias ``a``: its class held, or
+    (a document-resolved class) held and its handle not among the reader's hidden documents. One
+    definition: ``view_ddl``, ``hidden_count_ddl`` and the tables' row-level policy
+    (``operating.pg.rls``, ``a`` the table's own name) all read it."""
+    if not _SAFE.match(a):
+        raise ValueError(f"not a row alias: {a!r}")
+    return (f"{_in(f'{a}.access_class', HELD, 'plx.classes')} OR ("
+            f"{_in(f'{a}.access_class', DHELD, 'plx.dclasses')} AND "
+            f"NULLIF(current_setting('plx.d_hidden', true), '') IS NOT NULL AND {a}.handle IS "
+            f"NOT NULL AND NOT ({a}.handle IN (SELECT unnest(NULLIF(current_setting("
+            "'plx.d_hidden', true), '')::text[]))))")
 
 
 def hidden_count_ddl(table: str, src: str, dst: str, *, group: Sequence[str],
@@ -936,18 +939,25 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
     # statement: Postgres compares each element against the whole array linearly, and a
     # full reader's ~6,400 keys over ~9,300 classes took 1.3 s, paid by every new session's
     # first business read. Same rule: every key and every marking set of a class held.
-    key_held, set_held = set(keys), set(sets)
-    for cid, dms in ((cid, dms) for cid, aks, rms, dms in pg.execute(
+    # Avoid per-row set() allocations over ~38k classes and hoist token_set once.
+    key_held, set_held, token_set = set(keys), set(sets), set(tokens)
+    for cid, aks, rms, dms in pg.execute(
             f"SELECT id, audience_keys, rec_marks, doc_marks FROM {schema}.{CLASSES} "
-            "WHERE NOT blocked ORDER BY 1").fetchall()
-            if set(aks or ()) <= key_held and set(rms or ()) <= set_held):
-        dms = set(dms or ())
-        if UNREADABLE in dms and callable(hidden_docs):
-            hidden_docs, docs_known = hidden_docs()
+            "WHERE NOT blocked ORDER BY 1").fetchall():
+        if aks and not all(k in key_held for k in aks):
+            continue
+        if rms and not all(m in set_held for m in rms):
+            continue
+        if not dms:
+            classes.append(cid)
+            continue
         if UNREADABLE in dms:
-            if holds_every_doc or (docs_known and (dms - {UNREADABLE}) <= set(tokens)):
+            if callable(hidden_docs):
+                hidden_docs, docs_known = hidden_docs()
+            if holds_every_doc or (docs_known and all(
+                    d == UNREADABLE or d in token_set for d in dms)):
                 dclasses.append(cid)
-        elif holds_every_doc or dms <= set(tokens):
+        elif holds_every_doc or all(d in token_set for d in dms):
             classes.append(cid)
     hidden = sorted({d for d in hidden_docs if isinstance(d, str)}) if not callable(
         hidden_docs) else []
@@ -955,7 +965,7 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
         f"SELECT DISTINCT handle FROM {schema}.{LINEAGE} WHERE object_ids && %s::text[] "
         "OR read_ids && %s::text[]", (hidden, hidden)).fetchall()}) if (
             hidden and dclasses) else []
-    held_sets, key_set, token_set = set(sets), set(keys), set(tokens)
+    held_sets, key_set = set_held, key_held
     masks: dict[str, list[int]] = {}
     marked: dict[int, frozenset[str]] = {}
     for cid, marks, needs in pg.execute(

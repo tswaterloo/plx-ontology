@@ -17,26 +17,42 @@ import {
   Sparkles,
   Workflow,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
+import dynamic from "next/dynamic";
 import Link from "next/link";
+import { Switch } from "glisse";
+import { GlassSelect, SlideSeg } from "@/app/(w)/glass";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cleanChatTitle } from "@/components/ask-chats";
+import { FormFill } from "@/components/autopilot/form-fill";
 import { Button } from "@/components/ui/button";
+import { LoadProblem } from "@/components/ui/notice";
+import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { Toolbar } from "@/components/ui/toolbar";
 import {
   getAskChats,
   getAssistJobs,
   getInsights,
   getSharePointFolders,
+  peekAskChats,
+  peekFresh,
+  peekSessionFresh,
   type AssistJob,
   type SharePointFolderInfo,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { documentPortPayload, portToAsk } from "@/lib/ask-port";
+import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
-import type { AskChat, InsightInfo } from "@/lib/types";
+import { hoverPrefetchProps } from "@/lib/prefetch";
+import type { AskChat, InsightInfo, InsightList } from "@/lib/types";
 import { DeliverableArtwork } from "./deliverable-artwork";
-import { SharePointUploadPopover } from "./sharepoint-upload-popover";
+
+const loadSharePointUploadPopover = () => import("./sharepoint-upload-popover");
+const SharePointUploadPopover = dynamic(() =>
+  loadSharePointUploadPopover().then((m) => m.SharePointUploadPopover),
+);
 
 export type ArtifactFormatFilter = "all" | "Sheet" | "Doc" | "Slides" | "Chart" | "Workflow";
 export type ArtifactViewMode = "grid" | "list";
@@ -135,7 +151,7 @@ export const STUDIO_FORMATS: readonly StudioFormatOption[] = [
   },
   {
     id: "charts",
-    title: "Live Chart / Report",
+    title: "Live Chart",
     extension: "Chart",
     label: "Chart",
     shortLabel: "Chart",
@@ -189,10 +205,18 @@ const STARTER_PROMPTS: readonly { label: string; format: StudioFormatId; domain:
 const DELIVERABLE_CHAT_PATTERN =
   /\.(xlsx|docx|pptx|pdf|csv)\b|\b(workbook|spreadsheet|excel|powerpoint|slide\s*deck|slides|presentation|report|brief|memo|sop|purchase\s+order|po\s+draft|customer\s+quote|quote\s+for|tracker|chart|breakdown|export)\b/i;
 
+const RAW_TEST_PROMPT_PATTERN =
+  /^(?:send\s+(?:a\s+one-line|an?)\s+(?:test\s+)?email\b|one\s+short\s+two-line\s+email\b|smoke\s+test|canary\s+test|test\s+prompt)\b|\btest\s+email\s+to\s+\S+@\S+/i;
+
+const NON_DELIVERABLE_CHAT_PATTERN =
+  /^about\s+the\s+insights?\s+chart\b/i;
+
 /** Returns true only when an Ask conversation title indicates a real generated deliverable/file/chart. */
 export function isDeliverableChat(chat: Pick<AskChat, "title">): boolean {
   const title = (chat.title ?? "").trim();
   if (!title) return false;
+  if (RAW_TEST_PROMPT_PATTERN.test(title)) return false;
+  if (NON_DELIVERABLE_CHAT_PATTERN.test(title)) return false;
   return DELIVERABLE_CHAT_PATTERN.test(title);
 }
 
@@ -230,6 +254,50 @@ export function formatDeliverableTitle(raw: string, keepQuestion = false): strin
   if (!collapsed) return "Untitled deliverable";
   if (keepQuestion) return collapsed;
   return collapsed.replace(/\?+$/, "").trim() || collapsed;
+}
+
+const STUDIO_PROMPT_PREFIX_RE =
+  /^(?:Build an Excel spreadsheet \(\.xlsx\) with formulas for |Create a formatted Word document \(\.docx\) for |Create a PowerPoint presentation \(\.pptx\) summarizing |Create an interactive chart and breakdown of |Create a structured deliverable for )/i;
+
+/** Clean a deliverable Ask chat title without chopping mid-quote; prefer explicit filenames when present. */
+export function formatDeliverableChatTitle(raw: string, named: boolean): string {
+  const collapsed = (raw || "").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "Untitled deliverable";
+  const stripUnmatchedQuote = (text: string): string => {
+    const quoteCount = (text.match(/"/g) ?? []).length;
+    if (quoteCount % 2 === 1) {
+      return text.replace(/"[^"]*$/, "").trim() || text.replace(/"/g, "").trim();
+    }
+    return text;
+  };
+  if (named) {
+    const base = collapsed.replace(/^["'“”]+|["'“”]+$/g, "").trim() || collapsed;
+    return stripUnmatchedQuote(base);
+  }
+  // If an explicit filename (e.g. Q4_Margin_Review.xlsx) is embedded in a long prompt, surface it cleanly
+  const fileMatch = /\b([A-Za-z0-9][A-Za-z0-9._-]{2,64}\.(?:xlsx|docx|pptx|pdf|csv))\b/i.exec(collapsed);
+  if (fileMatch && collapsed.length > 60) {
+    return fileMatch[1].trim();
+  }
+  // If the chat came from our creation studio prompt, strip boilerplate wrapper and keep clean full title
+  if (STUDIO_PROMPT_PREFIX_RE.test(collapsed)) {
+    let body = collapsed
+      .replace(STUDIO_PROMPT_PREFIX_RE, "")
+      .replace(/\.\s*Prepare a SharePoint upload draft.*$/i, "")
+      .replace(/\s*\((?:Operations|Purchasing|Finance|Quality|Sales)\s+team\)\s*$/i, "")
+      .replace(/^["'“”]+|["'“”]+$/g, "")
+      .trim();
+    if (body) {
+      if (body.length > 84) {
+        const cut = body.slice(0, 84);
+        const space = cut.lastIndexOf(" ");
+        body = (space > 40 ? cut.slice(0, space) : cut).replace(/["'“”.,;:-]+$/, "").trim();
+      }
+      return body.charAt(0).toUpperCase() + body.slice(1);
+    }
+  }
+  const cleaned = cleanChatTitle(collapsed, false);
+  return stripUnmatchedQuote(cleaned);
 }
 
 function readPinnedIds(): Set<string> {
@@ -384,17 +452,30 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
   const router = useRouter();
   const promptInputRef = useRef<HTMLTextAreaElement>(null);
 
+  const cachedChats = peekAskChats?.()?.chats ?? null;
+  const cachedCharts =
+    (peekFresh?.<InsightList>("/api/insights") ?? peekSessionFresh?.<InsightList>("/api/insights"))?.items ?? null;
+  const cachedJobs =
+    (peekFresh?.<{ jobs?: AssistJob[] }>("/api/assist/jobs") ??
+      peekSessionFresh?.<{ jobs?: AssistJob[] }>("/api/assist/jobs"))?.jobs ?? null;
+  const cachedFolders = peekFresh?.<{ folders?: SharePointFolderInfo[] }>("/api/sharepoint/folders")?.folders;
+  const hasCachedInitial = useRef(Boolean(cachedChats || cachedCharts || cachedJobs));
+
   const [formatFilter, setFormatFilter] = useState<ArtifactFormatFilter>("all");
   const [view, setView] = useState<ArtifactViewMode>("grid");
   const [query, setQuery] = useState("");
   const [includeAskThreads, setIncludeAskThreads] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !hasCachedInitial.current);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadRound, setReloadRound] = useState(0);
 
-  const [chats, setChats] = useState<AskChat[]>([]);
-  const [charts, setCharts] = useState<InsightInfo[]>([]);
-  const [jobs, setJobs] = useState<AssistJob[]>([]);
-  const [spFolders, setSpFolders] = useState<SharePointFolderInfo[]>(FALLBACK_SHAREPOINT_FOLDERS);
+  const [chats, setChats] = useState<AskChat[]>(() => cachedChats ?? []);
+  const [charts, setCharts] = useState<InsightInfo[]>(() => cachedCharts ?? []);
+  const [jobs, setJobs] = useState<AssistJob[]>(() => cachedJobs ?? []);
+  const [spFolders, setSpFolders] = useState<SharePointFolderInfo[]>(() =>
+    Array.isArray(cachedFolders) && cachedFolders.length > 0 ? cachedFolders : FALLBACK_SHAREPOINT_FOLDERS,
+  );
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
   const [uploadTarget, setUploadTarget] = useState<GalleryArtifact | null>(null);
 
@@ -422,15 +503,32 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
 
   useEffect(() => {
     const ctl = new AbortController();
-    setLoading(true);
+    if (!hasCachedInitial.current || reloadRound > 0) setLoading(true);
+    setLoadError(null);
+    // Load SharePoint folders independently so a slow SharePoint discovery query never blocks
+    // initial gallery paint / LCP.
+    getSharePointFolders(ctl.signal)
+      .then((spRes) => {
+        if (!ctl.signal.aborted && Array.isArray(spRes?.folders) && spRes.folders.length > 0) {
+          setSpFolders(spRes.folders);
+        }
+      })
+      .catch(() => undefined);
     Promise.allSettled([
       getAskChats(undefined, ctl.signal),
       getInsights(ctl.signal),
       getAssistJobs(ctl.signal),
-      getSharePointFolders(ctl.signal),
     ])
-      .then(([chatsRes, insightsRes, jobsRes, spRes]) => {
+      .then(([chatsRes, insightsRes, jobsRes]) => {
         if (ctl.signal.aborted) return;
+        const allFailed =
+          chatsRes.status === "rejected" &&
+          insightsRes.status === "rejected" &&
+          jobsRes.status === "rejected";
+        if (allFailed) {
+          setLoadError(plainError(chatsRes.reason));
+          return;
+        }
         if (chatsRes.status === "fulfilled" && Array.isArray(chatsRes.value?.chats)) {
           setChats(chatsRes.value.chats);
         }
@@ -440,15 +538,12 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
         if (jobsRes.status === "fulfilled" && Array.isArray(jobsRes.value?.jobs)) {
           setJobs(jobsRes.value.jobs);
         }
-        if (spRes.status === "fulfilled" && Array.isArray(spRes.value?.folders) && spRes.value.folders.length > 0) {
-          setSpFolders(spRes.value.folders);
-        }
       })
       .finally(() => {
         if (!ctl.signal.aborted) setLoading(false);
       });
     return () => ctl.abort();
-  }, []);
+  }, [reloadRound]);
 
   const togglePin = useCallback((id: string) => {
     setPinnedIds((prev) => {
@@ -538,20 +633,24 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
       });
     }
 
-    // 2. Assist jobs ONLY if they produced real prepared deliverables/pieces
+    // 2. Assist jobs ONLY if they produced real prepared deliverables/pieces (filter out internal test-email jobs)
     for (const job of jobs) {
       const preparedCount = (job.pieces ?? []).filter((p) => p.status === "prepared").length;
       if (preparedCount === 0) continue;
+      const rawJobTitle = (job.summary || job.text || "").trim();
+      if (RAW_TEST_PROMPT_PATTERN.test(rawJobTitle) || RAW_TEST_PROMPT_PATTERN.test((job.text || "").trim())) {
+        continue;
+      }
       const id = `assist:${job.job_id}`;
       const subtitleText = `${preparedCount} prepared ${preparedCount === 1 ? "deliverable" : "deliverables"}`;
       items.push({
         id,
-        title: formatDeliverableTitle(job.summary || job.text || "Assist deliverable"),
+        title: formatDeliverableTitle(rawJobTitle || "Assist deliverable"),
         subtitle: subtitleText,
         subtitleParts: [subtitleText],
         type: "Workflow",
         date: job.requested_at || null,
-        href: "/assist",
+        href: `/assist?job=${encodeURIComponent(job.job_id)}`,
         openLabel: "Open in Assist",
         sourceKind: "assist",
         pinned: pinnedIds.has(id),
@@ -559,10 +658,25 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
     }
 
     // 3. Ask chats ONLY when they represent real files/reports/charts, unless user opts into all threads
-    for (const chat of chats) {
+    // Deduplicate repeated deliverable titles (e.g. multiple runs of the same memo prompt) keeping newest/pinned first.
+    const sortedChats = [...chats].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const ta = a.last_at ? Date.parse(a.last_at) || 0 : 0;
+      const tb = b.last_at ? Date.parse(b.last_at) || 0 : 0;
+      return tb - ta;
+    });
+    const seenChatTitles = new Set<string>();
+    for (const chat of sortedChats) {
       const isRealDeliverable = isDeliverableChat(chat);
       if (!isRealDeliverable && !includeAskThreads) continue;
       const id = `chat:${chat.conversation_id}`;
+      const cleanTitle = formatDeliverableChatTitle(chat.title || "Untitled thread", Boolean(chat.named));
+      const artType = inferChatArtifactType(chat.title || "");
+      const dedupeKey = `${artType}\0${cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()}`;
+      if (!includeAskThreads && !chat.pinned && !pinnedIds.has(id) && seenChatTitles.has(dedupeKey)) {
+        continue;
+      }
+      seenChatTitles.add(dedupeKey);
       const qCount = typeof chat.questions === "number" && Number.isFinite(chat.questions) ? chat.questions : 1;
       const subtitleParts = [
         isRealDeliverable ? "Generated in Ask" : "Ask thread",
@@ -570,10 +684,10 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
       ];
       items.push({
         id,
-        title: cleanChatTitle(chat.title || "Untitled thread", Boolean(chat.named)),
+        title: cleanTitle,
         subtitle: subtitleParts.join(" "),
         subtitleParts,
-        type: inferChatArtifactType(chat.title || ""),
+        type: artType,
         date: chat.last_at || null,
         href: `/ask?c=${encodeURIComponent(chat.conversation_id)}`,
         openLabel: "Open in Ask",
@@ -604,6 +718,8 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
     });
   }, [allArtifacts, formatFilter, query]);
 
+  const [studioMode, setStudioMode] = useState<"create" | "form">("create");
+
   const paged = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
   const remaining = Math.max(0, filtered.length - paged.length);
 
@@ -617,30 +733,56 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
   ];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg" data-testid="artifacts-studio">
-      <Toolbar heading title="Artifacts" />
+    <div className="wn flex min-h-0 flex-1 flex-col" data-testid="artifacts-studio">
+      <Toolbar heading title="Deliverables" />
       {intro}
 
-      <div className="mx-auto w-full max-w-[1160px] flex-1 space-y-9 px-4 py-6 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-[1160px] flex-1 space-y-7 px-4 py-6 sm:px-6 lg:px-8">
         {/* Editorial Visual Showcase + Prompt-First "Create a deliverable" Studio */}
         <section
           aria-labelledby="create-deliverable-heading"
           data-testid="create-deliverable-studio"
-          className="space-y-4"
+          className="card space-y-4 p-5 sm:p-6"
         >
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2
-              id="create-deliverable-heading"
-              className="text-[18px] font-semibold tracking-[-0.02em] text-fg"
-            >
-              Create a deliverable
-            </h2>
-            <span className="text-[12.5px] text-faint">
-              Pick a format or describe any custom workbook, brief, deck, quote, or export
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-baseline gap-3">
+              <h2
+                id="create-deliverable-heading"
+                className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--w-ink)]"
+              >
+                {studioMode === "form" ? "Fill a form" : "Create a deliverable"}
+              </h2>
+              <span className="text-[13px] text-[var(--w-ink-3)]">
+                {studioMode === "form"
+                  ? "Auto-fill a Word, Excel, or PDF form from a single verified record"
+                  : "Pick a format or describe any custom workbook, brief, deck, quote, or export"}
+              </span>
+            </div>
+            <SlideSeg
+              small
+              label="Studio mode"
+              value={studioMode}
+              onChange={setStudioMode}
+              options={[
+                ["create", "Create deliverable"],
+                ["form", "Fill a form"],
+              ] as const}
+            />
           </div>
 
-          {/* 5 Bespoke Editorial Dark-Mode Document Preview Cards */}
+          {studioMode === "form" ? (
+            <div
+              className="plx-panel-animate rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs [&>section]:border-t-0 [&>section]:pt-0 [&_[data-testid='form-fill']>div:first-child]:hidden"
+              data-testid="artifacts-form-fill-panel"
+            >
+              <SafeBoundary label="Fill a form">
+                <FormFill />
+              </SafeBoundary>
+            </div>
+          ) : (
+            <>
+
+          {/* 5 Bespoke Document Preview Cards */}
           <div
             role="radiogroup"
             aria-label="Deliverable format showcase"
@@ -660,24 +802,13 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
                   onClick={() => selectFormatCard(fmt, true)}
                   className={cn(
                     "group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border text-left transition-[border-color,background-color,box-shadow] duration-150",
-                    "bg-[#141519] text-[#F1F5F9]",
+                    "bg-bg text-fg",
                     active
-                      ? "liquid-glass-active border-white/25 shadow-[0_10px_28px_-10px_rgba(0,0,0,0.65),inset_0_1px_0.5px_rgba(255,255,255,0.38)] ring-1 ring-white/20"
-                      : "border-white/10 hover:border-white/22 hover:shadow-[0_10px_22px_-12px_rgba(0,0,0,0.55)]",
+                      ? "border-accent shadow-sm ring-1 ring-accent/30"
+                      : "border-border/80 hover:border-border-strong hover:shadow-sm",
                   )}
                 >
-                  {/* Specular Liquid Glass Top Edge Catchlight */}
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "pointer-events-none absolute inset-x-0 top-0 h-px transition-opacity",
-                      active
-                        ? "bg-white/30 opacity-100"
-                        : "bg-white/15 opacity-30 group-hover:opacity-70",
-                    )}
-                  />
-
-                  <div className="aspect-[220/124] w-full overflow-hidden border-b border-white/[0.07] bg-[#141519] p-1.5">
+                  <div className="aspect-[220/124] w-full overflow-hidden border-b border-border/70 bg-bg-subtle p-1.5">
                     <div className="h-full w-full transition-opacity duration-200 group-hover:opacity-95">
                       <DeliverableArtwork id={fmt.id} active={active} />
                     </div>
@@ -685,14 +816,14 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
 
                   <div className="flex flex-1 flex-col justify-between gap-1 px-3 py-2.5">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-[#F8FAFC]">
+                      <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-fg">
                         {fmt.title}
                       </span>
-                      <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#CBD5E1]">
+                      <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted">
                         {fmt.extension}
                       </span>
                     </div>
-                    <p className="line-clamp-2 text-[11.5px] leading-[1.45] text-[#94A3B8]">
+                    <p className="line-clamp-3 text-[12px] leading-[1.45] text-muted">
                       {fmt.subtitle}
                     </p>
                   </div>
@@ -705,7 +836,7 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
           <form
             onSubmit={submitCreate}
             data-testid="studio-composer-dock"
-            className="rounded-xl border border-border/80 bg-surface dark:bg-[#14161b] p-4 shadow-sm transition-colors duration-150 focus-within:border-border-strong"
+            className="rounded-xl border border-border/80 bg-surface p-4 shadow-sm transition-colors duration-150 focus-within:border-border-strong"
           >
             <label htmlFor="artifact-prompt-input" className="sr-only">
               Describe what you want to create
@@ -739,46 +870,32 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[12px] text-muted">
-                  <span className="sr-only">Team domain</span>
-                  <select
-                    aria-label="Team domain"
-                    value={domain}
-                    onChange={(e) => {
-                      const next = e.target.value as PetraDomain;
-                      setDomain(next);
-                      setDomainTouched(true);
-                      if (sharePointFolder.startsWith("Shared Documents/")) {
-                        setSharePointFolder(`Shared Documents/${next}`);
-                      }
-                    }}
-                    data-testid="artifact-domain-select"
-                    className="h-8 cursor-pointer rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-colors duration-150 hover:border-border-strong focus:border-accent/60 focus:outline-none"
-                  >
-                    {PETRA_DOMAINS.map((d) => (
-                      <option key={d} value={d} className="bg-raised text-fg">
-                        {d}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <GlassSelect
+                  label="Team domain"
+                  testId="artifact-domain-select"
+                  value={domain}
+                  options={PETRA_DOMAINS.map((d) => [d, d] as const)}
+                  onChange={(next) => {
+                    setDomain(next);
+                    setDomainTouched(true);
+                    if (sharePointFolder.startsWith("Shared Documents/")) {
+                      setSharePointFolder(`Shared Documents/${next}`);
+                    }
+                  }}
+                />
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={sharePointEnabled}
-                  onClick={() => setSharePointEnabled((v) => !v)}
+                <label
                   data-testid="artifact-sharepoint-toggle"
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150 cursor-pointer",
-                    sharePointEnabled
-                      ? "border-border-strong bg-surface-2 text-fg"
-                      : "border-border bg-bg text-muted hover:border-border-strong hover:text-fg",
-                  )}
+                  className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-2 text-[12px] font-medium text-muted hover:text-fg"
                 >
                   <FolderUp className="size-3.5" aria-hidden />
                   <span>Save to SharePoint</span>
-                </button>
+                  <Switch
+                    checked={sharePointEnabled}
+                    onCheckedChange={(next) => setSharePointEnabled(next)}
+                    aria-label="Save to SharePoint"
+                  />
+                </label>
 
                 <Button
                   type="submit"
@@ -854,9 +971,12 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
             )}
           </form>
 
-          {/* Clean unboxed quick-start prompt links */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-[12.5px]" data-testid="studio-starter-links">
-            <span className="text-[12px] text-faint">Quick start:</span>
+          {/* Clean quick-start prompt bar on crisp studio card */}
+          <div
+            className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[12px] border border-border/70 bg-bg/90 px-4 py-2.5 text-[12.5px] shadow-xs"
+            data-testid="studio-starter-links"
+          >
+            <span className="text-[12px] font-medium text-faint">Quick start:</span>
             {STARTER_PROMPTS.map((starter) => (
               <button
                 key={starter.label}
@@ -877,13 +997,15 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
               </button>
             ))}
           </div>
+            </>
+          )}
         </section>
 
         {/* Deliverables Gallery */}
         <section
           aria-labelledby="gallery-heading"
           data-testid="artifacts-gallery"
-          className="space-y-4 border-t border-border pt-7"
+          className="card space-y-4 p-5 sm:p-6"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-baseline gap-2.5">
@@ -973,40 +1095,28 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
             </div>
           </div>
 
-          {/* Liquid Glass format filter */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="group"
-              aria-label="Filter by format"
-              className="liquid-glass-pill inline-flex flex-wrap items-center gap-0.5 rounded-lg p-0.5"
-              data-testid="artifacts-format-filter"
-            >
-              {formatFilters.map((f) => {
-                const active = formatFilter === f.id;
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setFormatFilter(f.id)}
-                    data-testid={`artifacts-format-${f.id.toLowerCase()}`}
-                    className={cn(
-                      "inline-flex h-7 items-center rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
-                      active ? "liquid-glass-active" : "text-muted hover:text-fg",
-                    )}
-                  >
-                    {f.label}
-                  </button>
-                );
-              })}
-            </div>
+          {/* Glisse Liquid Glass format filter */}
+          <div className="flex flex-wrap items-center justify-between gap-2" data-testid="artifacts-format-filter">
+            <SlideSeg
+              small
+              label="Filter by format"
+              value={formatFilter}
+              onChange={setFormatFilter}
+              options={formatFilters.map((f) => [f.id, f.label] as const)}
+            />
           </div>
+
+          {loadError && !loading && (
+            <div className="mb-3" data-testid="artifacts-error">
+              <LoadProblem message={loadError} onRetry={() => setReloadRound((n) => n + 1)} />
+            </div>
+          )}
 
           {loading ? (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3" aria-busy="true" data-testid="artifacts-loading">
               {[0, 1, 2, 3, 4, 5].map((idx) => (
-                <div key={idx} className="overflow-hidden rounded-xl border border-border/80 bg-surface dark:bg-[#14161b]">
-                  <div className="h-[76px] border-b border-border/60 bg-bg-subtle dark:bg-[#111317] p-3">
+                <div key={idx} className="overflow-hidden rounded-xl border border-border/80 bg-surface">
+                  <div className="h-[76px] border-b border-border/60 bg-bg-subtle p-3">
                     <div className="h-full w-full rounded bg-surface-2/60 skeleton-shimmer" />
                   </div>
                   <div className="space-y-2.5 p-4">
@@ -1019,7 +1129,7 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
             </div>
           ) : filtered.length === 0 ? (
             <div
-              className="flex flex-col items-center justify-center border-y border-border px-6 py-12 text-center"
+              className="flex flex-col items-center justify-center rounded-[14px] border border-border/70 bg-bg/95 px-6 py-12 text-center shadow-xs"
               data-testid="artifacts-empty"
             >
               <Sparkles className="mb-2.5 size-4 text-muted" strokeWidth={1.8} aria-hidden />
@@ -1052,10 +1162,10 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
                 <article
                   key={item.id}
                   data-testid="artifact-card"
-                  className="group flex flex-col overflow-hidden rounded-xl border border-border/80 bg-surface dark:bg-[#14161b] transition-[border-color] duration-150 hover:border-border-strong"
+                  className="group flex flex-col overflow-hidden rounded-[14px] border border-border/70 bg-bg/95 shadow-xs transition-[border-color,box-shadow,transform] duration-150 hover:border-border-strong hover:shadow-sm"
                 >
                   {/* Visual Format Preview Header Strip */}
-                  <div className="relative h-[76px] w-full overflow-hidden border-b border-border/70 bg-bg-subtle dark:bg-[#111317] text-fg">
+                  <div className="relative h-[76px] w-full overflow-hidden border-b border-border/70 bg-bg-subtle text-fg">
                     <DeliverableShelfPreview type={item.type} />
                     <button
                       type="button"
@@ -1106,6 +1216,9 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
                       <button
                         type="button"
                         onClick={() => setUploadTarget(item)}
+                        {...hoverPrefetchProps("artifacts:sp-popover", () => {
+                          void loadSharePointUploadPopover();
+                        })}
                         data-testid="artifact-save-sharepoint"
                         aria-label={`Save ${item.title} to SharePoint`}
                         title="Save to SharePoint"
@@ -1115,14 +1228,40 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
                         <span>SharePoint</span>
                       </button>
 
-                      <Link
-                        href={item.href}
-                        aria-label={`${item.openLabel}: ${item.title}`}
-                        className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[12px] font-medium text-fg transition-colors duration-150 hover:bg-surface-2"
-                      >
-                        <span>Open</span>
-                        <ArrowUpRight className="size-3.5 text-muted" aria-hidden />
-                      </Link>
+                      <div className="flex items-center gap-1">
+                        <Link
+                          href="/ask?port=1"
+                          onClick={() =>
+                            portToAsk(
+                              documentPortPayload({
+                                title: item.title,
+                                kind: item.type,
+                                subtitle: item.subtitleParts.join(" · "),
+                                backHref: "/artifacts",
+                                excerpt: item.subtitleParts.join(" · ") || undefined,
+                                metadata: [
+                                  { label: "Format", value: item.type },
+                                  ...(item.date ? [{ label: "Date", value: formatDate(item.date, { short: true }) }] : []),
+                                ],
+                              }),
+                            )
+                          }
+                          data-testid="artifact-open-in-ask"
+                          aria-label={`Ask about ${item.title}`}
+                          title="Open in Ask"
+                          className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-fg"
+                        >
+                          <span>Ask</span>
+                        </Link>
+                        <Link
+                          href={item.href}
+                          aria-label={`${item.openLabel}: ${item.title}`}
+                          className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[12px] font-medium text-fg transition-colors duration-150 hover:bg-surface-2"
+                        >
+                          <span>Open</span>
+                          <ArrowUpRight className="size-3.5 text-muted" aria-hidden />
+                        </Link>
+                      </div>
                     </div>
                   </div>
                 </article>
@@ -1130,41 +1269,46 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
             </div>
           ) : (
             <div
-              className="divide-y divide-border border-y border-border"
+              className="plx-panel-animate divide-y divide-border overflow-hidden rounded-[14px] border border-border/70 bg-bg/95 shadow-xs"
               data-testid="artifacts-list"
             >
               {paged.map((item) => (
                 <div
                   key={item.id}
                   data-testid="artifact-row"
-                  className="flex flex-wrap items-center gap-3 px-2 py-3 transition-colors hover:bg-row-on"
+                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-row-on sm:grid-cols-[minmax(0,1fr)_72px_auto] md:grid-cols-[minmax(0,1fr)_72px_72px_104px_28px_184px]"
                 >
-                  <ArtifactTypeIcon type={item.type} className="size-4 shrink-0 text-muted" />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13.5px] font-medium text-fg">{item.title}</p>
-                    {item.subtitleParts.length > 0 && (
-                      <p className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-muted">
-                        {item.subtitleParts.map((part, idx) => (
-                          <span key={`${part}-${idx}`}>{part}</span>
-                        ))}
-                      </p>
-                    )}
+                  <div className="flex min-w-0 items-center gap-3">
+                    <ArtifactTypeIcon type={item.type} className="size-4 shrink-0 text-muted" />
+                    <div className="min-w-0 flex-1">
+                      <p className="line-clamp-1 text-[13.5px] font-medium text-fg" title={item.title}>{item.title}</p>
+                      {item.subtitleParts.length > 0 && (
+                        <p className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-muted">
+                          {item.subtitleParts.map((part, idx) => (
+                            <span key={`${part}-${idx}`}>{part}</span>
+                          ))}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  <span className="text-[12px] font-medium text-muted">
+                  <span className="hidden truncate text-[12px] font-medium text-muted sm:block">
                     {item.type}
                   </span>
-                  <span className="num hidden w-20 text-right text-[12px] text-faint sm:inline">
+                  <span className="num hidden truncate text-right text-[12px] text-faint md:block">
                     {item.date ? formatDate(item.date, { short: true }) : "Saved"}
                   </span>
                   <button
                     type="button"
                     onClick={() => setUploadTarget(item)}
+                    {...hoverPrefetchProps("artifacts:sp-popover", () => {
+                      void loadSharePointUploadPopover();
+                    })}
                     data-testid="artifact-save-sharepoint"
                     aria-label={`Save ${item.title} to SharePoint`}
                     title="Save to SharePoint"
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg"
+                    className="hidden h-7 cursor-pointer items-center justify-center gap-1 rounded-md border border-border px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg md:inline-flex"
                   >
-                    <FolderUp className="size-3" aria-hidden />
+                    <FolderUp className="size-3 shrink-0" aria-hidden />
                     <span>SharePoint</span>
                   </button>
                   <button
@@ -1172,17 +1316,63 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
                     onClick={() => togglePin(item.id)}
                     aria-label={item.pinned ? `Unpin ${item.title}` : `Pin ${item.title}`}
                     title={item.pinned ? "Unpin" : "Pin"}
-                    className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg cursor-pointer"
+                    className="hidden size-7 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg cursor-pointer md:inline-flex"
                   >
                     {item.pinned ? <PinOff className="size-3.5" aria-hidden /> : <Pin className="size-3.5" aria-hidden />}
                   </button>
-                  <Link
-                    href={item.href}
-                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-fg transition-colors hover:bg-surface-2"
-                  >
-                    <span>{item.openLabel}</span>
-                    <ArrowUpRight className="size-3 text-muted" aria-hidden />
-                  </Link>
+                  <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => setUploadTarget(item)}
+                      aria-label={`Save ${item.title} to SharePoint`}
+                      title="Save to SharePoint"
+                      className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-border text-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg md:hidden"
+                    >
+                      <FolderUp className="size-3" aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePin(item.id)}
+                      aria-label={item.pinned ? `Unpin ${item.title}` : `Pin ${item.title}`}
+                      title={item.pinned ? "Unpin" : "Pin"}
+                      className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg cursor-pointer md:hidden"
+                    >
+                      {item.pinned ? <PinOff className="size-3.5" aria-hidden /> : <Pin className="size-3.5" aria-hidden />}
+                    </button>
+                    {item.sourceKind !== "chat" && (
+                      <Link
+                        href="/ask?port=1"
+                        onClick={() =>
+                          portToAsk(
+                            documentPortPayload({
+                              title: item.title,
+                              kind: item.type,
+                              subtitle: item.subtitleParts.join(" · "),
+                              backHref: "/artifacts",
+                              excerpt: item.subtitleParts.join(" · ") || undefined,
+                              metadata: [
+                                { label: "Format", value: item.type },
+                                ...(item.date ? [{ label: "Date", value: formatDate(item.date, { short: true }) }] : []),
+                              ],
+                            }),
+                          )
+                        }
+                        data-testid="artifact-open-in-ask"
+                        aria-label={`Ask about ${item.title}`}
+                        title="Open in Ask"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                      >
+                        <span>Ask</span>
+                      </Link>
+                    )}
+                    <Link
+                      href={item.href}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-fg transition-colors hover:bg-surface-2"
+                    >
+                      <span>{item.openLabel}</span>
+                      <ArrowUpRight className="size-3 text-muted" aria-hidden />
+                    </Link>
+                  </div>
                 </div>
               ))}
             </div>

@@ -2,6 +2,7 @@
 
 import { StoredAge } from "@/components/ui/stored-age";
 import { useRead } from "@/lib/use-read";
+import { viewingAs } from "@/lib/view-as";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -27,7 +28,7 @@ function when(seconds: number): string {
 
 /** Your recurring instructions: when each runs, its last run, and change, pause or stop. */
 export function RecurringView() {
-  const { data, error, retry: reload, at } = useRead<RecurringInstructions>("/api/instructions/recurring", getRecurring);
+  const { data, error, retry: reload, at } = useRead<RecurringInstructions>("/api/instructions/recurring", getRecurring, !viewingAs());
   return (
     <section className="mt-6" data-testid="recurring-instructions">
       <h2 className="mb-2 text-[13px] font-medium">Your recurring instructions</h2>

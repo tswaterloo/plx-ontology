@@ -137,4 +137,13 @@ describe("late list", () => {
     expect(screen.getByTestId("late-glance")).toHaveTextContent("3 no supplier date");
     expect(screen.getByTestId("late-glance")).not.toHaveTextContent("date to check");
   });
+
+  it("renders a single Home back link and formats bare ISO dates inside reasons consistently", async () => {
+    serve(2, [], (p) => ({ ...p, reason: "Due 2026-06-24 with no receipt" }));
+    render(<LatePage />);
+    await screen.findByTestId("late-table");
+    expect(screen.getAllByRole("link", { name: /^Home$/i })).toHaveLength(1);
+    expect(within(rows()[0]).getByTestId("late-next").textContent).toContain("24 Jun");
+    expect(within(rows()[0]).getByTestId("late-next").textContent).not.toContain("2026-06-24");
+  });
 });

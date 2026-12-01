@@ -5,7 +5,7 @@
 
 import { ApiError, apiErrorFrom, incidentOf } from "./errors";
 import { quiet, quietly } from "./quiet";
-import { writeEpoch } from "./use-read";
+import { readAhead, registerFreshPeeker, rereadActive, writeEpoch } from "./use-read";
 import { DOOR_HEADER, forgetAnswer, isSettledAnswer, noteAnswerHeaders, noteOwnWrite, rememberAnswer } from "./read-store";
 import { onSessionReset } from "./session-cache";
 import { SseParser } from "./sse";
@@ -21,6 +21,9 @@ import type { AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, Rec
   ActionsLog,
   AlertPlaybook,
   AskEvent,
+  AskOptionalityCatalog,
+  AskOptionalityResolution,
+  AskOptionalityResolveRequest,
   AskRequest,
   AuthConfig,
   Briefing,
@@ -124,10 +127,28 @@ export function setTokenProvider(p: TokenProvider | null) {
 let authPending = false;
 let authSettledP: Promise<void> | null = null;
 let authSettle: (() => void) | null = null;
+const unauthorizedListeners = new Set<() => void>();
+/** Notifies the auth layer when a settled session starts receiving 401 responses (e.g. expired Entra token). */
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+function notifyUnauthorized(): void {
+  for (const fn of [...unauthorizedListeners]) {
+    try {
+      fn();
+    } catch {
+      // never break caller error handling
+    }
+  }
+}
 /** The auth layer starts its sign-in check: a 401 before `settleAuth` may be a read sent too early. */
 export function beginAuthCheck(): void {
   if (authPending) return;
   authPending = true;
+  principalResolved = false;
   authSettledP = new Promise<void>((r) => (authSettle = r));
 }
 /** The auth layer has chosen cookie or token (the provider is set or deliberately absent). */
@@ -135,6 +156,18 @@ export function settleAuth(): void {
   authPending = false;
   authSettle?.();
   authSettle = null;
+}
+function waitForAuthSettled(maxMs = 5000): Promise<void> {
+  if (!authPending || !authSettledP) return Promise.resolve();
+  let t: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    authSettledP,
+    new Promise<void>((resolve) => {
+      t = setTimeout(resolve, maxMs);
+    }),
+  ]).finally(() => {
+    if (t !== undefined) clearTimeout(t);
+  });
 }
 
 async function headers(extra: Record<string, string>): Promise<Record<string, string>> {
@@ -169,7 +202,9 @@ export const IDLE_STALL_MS = 120_000;
 /** `res` with its body watched: each chunk restarts the idle clock; a stall (the request was
  * aborted by the clock) errors the body as "connection_stalled". */
 function watchBody(res: Response, restart: () => void, stop: () => void, wasStalled: () => boolean): Response {
-  if (!res.body) {
+  // Null-body statuses (204, 205, 304) cannot be passed to `new Response(stream, { status })`
+  // in Chromium (throws TypeError even when fetch exposes a non-null empty ReadableStream).
+  if (!res.body || res.status === 204 || res.status === 205 || res.status === 304) {
     stop();
     return res;
   }
@@ -243,15 +278,20 @@ export function afterPageReads(most = 2500): Promise<void> {
   });
 }
 
-async function call(path: string, init: RequestInit & { json?: unknown; ahead?: boolean } = {}): Promise<Response> {
-  const { json, ahead, ...rest } = init;
+async function call(path: string, init: RequestInit & { json?: unknown; ahead?: boolean; ifNoneMatch?: string } = {}): Promise<Response> {
+  const { json, ahead, ifNoneMatch, ...rest } = init;
   const method = (rest.method ?? "GET").toUpperCase();
   if (method !== "GET") {
     autopilotLast = null;
     writesSent += 1;
     paneKept.clear();
+    freshReads.clear();
+    etagCache.clear();
+    clearSessionFresh();
     insightsKept.clear();
+    insightsPrefetched = null;
     askChatsKept.clear();
+    askChatsPrefetchedAt.clear();
     recordAhead.clear();
     noteOwnWrite(path);
   }
@@ -292,14 +332,18 @@ async function call(path: string, init: RequestInit & { json?: unknown; ahead?: 
           ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
           ...as,
           ...(ahead ? { "X-PLX-Ahead": "1" } : {}),
+          ...(method === "GET" && ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
         }),
         body: json !== undefined ? JSON.stringify(json) : rest.body,
       });
     const tokenBefore = tokenProvider !== null;
     res = await send();
     if (res.status === 401 && method === "GET" && !tokenBefore && authPending && authSettledP) {
-      await authSettledP;
+      await waitForAuthSettled(5000);
       if (tokenProvider) res = await send();   // sent too early for Microsoft mode: once more, with the token
+    }
+    if (res.status === 401 && !authPending && path.startsWith("/api/") && !path.startsWith("/api/auth/") && path !== "/api/me") {
+      notifyUnauthorized();
     }
   } catch (e) {
     stop();
@@ -313,6 +357,11 @@ async function call(path: string, init: RequestInit & { json?: unknown; ahead?: 
   // the door value and any refused-session mark come before the body is used (`read-store.ts`)
   if (path.startsWith("/api/")) noteAnswerHeaders(res.headers);
   if (method !== "GET") noteOwnWrite(path); // a read that finished while the write was out may carry the older answer
+  if (res.status === 304 && method === "GET" && ifNoneMatch) {
+    stop();
+    void res.body?.cancel?.().catch(() => undefined);
+    return res;
+  }
   const watched = watchBody(res, restart, stop, () => stalled && !rest.signal?.aborted);
   if (!res.ok) throw await apiErrorFrom(watched);
   return watched;
@@ -337,12 +386,311 @@ const PANE_KEPT_MOST = 24;
 const paneKept = new Map<string, { at: number; got: unknown }>();
 onSessionReset(() => paneKept.clear());
 
-function getPaneRead<T>(path: string, signal?: AbortSignal): Promise<T> {
+// Short-lived in-memory GET cache + in-flight deduplication across route switches and concurrent
+// components (Sidebar + Home + Assist + Insights). Scoped by `readKey(path)` (includes viewingAs),
+// invalidated immediately on any non-GET write (`writesSent`) and on sign-out (`onSessionReset`),
+// and never caches unsettled (`reading: true` / `stale_since`) responses.
+const FRESH_KEPT_MOST = 128;
+const freshReads = new Map<string, { at: number; ttl: number; got: unknown }>();
+// In-memory ETag validator cache for conditional GET (`If-None-Match` -> 304 Not Modified, 0 wire bytes).
+// Strictly scoped by `readKey(path)` (includes viewingAs), cleared on sign-out and non-GET writes,
+// and never stores unsettled (`reading: true` / `stale_since`) responses. Disk-cache `no-store` stays intact.
+const ETAG_KEPT_MOST = 128;
+const etagCache = new Map<string, { etag: string; text: string; body: unknown; door: string | null }>();
+const SESSION_CACHE_PREFIX = "plx.fresh-session.v1 ";
+const SESSION_ETAG_PREFIX = "plx.etag-session.v1 ";
+const SESSION_CACHE_MAX_CHARS = 256_000;
+let freshFetchRef: unknown = null;
+function syncFreshFetch(): void {
+  const cur = typeof fetch === "function" ? fetch : null;
+  if (freshFetchRef !== cur) {
+    freshReads.clear();
+    paneKept.clear();
+    etagCache.clear();
+    freshFetchRef = cur;
+  }
+}
+function clearSessionFresh(except?: { principal: string }): void {
+  if (typeof window === "undefined") return;
+  try {
+    for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+      const k = window.sessionStorage.key(i);
+      if (!k?.startsWith(SESSION_CACHE_PREFIX) && !k?.startsWith(SESSION_ETAG_PREFIX)) continue;
+      let keep = false;
+      if (except) {
+        try {
+          keep = (JSON.parse(window.sessionStorage.getItem(k) ?? "null") as { principal?: unknown } | null)?.principal === except.principal;
+        } catch {
+          keep = false;
+        }
+      }
+      if (!keep) window.sessionStorage.removeItem(k);
+    }
+  } catch {
+    // private window / quota
+  }
+}
+function readSessionEtag(path: string): { etag: string; text: string; body: unknown; door: string | null } | undefined {
+  if (typeof window === "undefined" || !bundlePrincipal) return undefined;
+  try {
+    const as = viewingAs()?.key ?? "";
+    const raw = window.sessionStorage.getItem(`${SESSION_ETAG_PREFIX}${as} ${path}`);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { principal?: unknown; as?: unknown; etag?: unknown; text?: unknown; door?: unknown } | null;
+    if (!parsed || parsed.principal !== bundlePrincipal || parsed.as !== as || typeof parsed.etag !== "string" || typeof parsed.text !== "string") {
+      return undefined;
+    }
+    const body = JSON.parse(parsed.text) as unknown;
+    return { etag: parsed.etag, text: parsed.text, body, door: typeof parsed.door === "string" ? parsed.door : null };
+  } catch {
+    return undefined;
+  }
+}
+function writeSessionEtag(path: string, etag: string, text: string, door: string | null): void {
+  if (typeof window === "undefined" || !bundlePrincipal || text.length > SESSION_CACHE_MAX_CHARS) return;
+  try {
+    const as = viewingAs()?.key ?? "";
+    const serialized = JSON.stringify({ principal: bundlePrincipal, as, etag, text, door });
+    if (serialized.length <= SESSION_CACHE_MAX_CHARS) {
+      window.sessionStorage.setItem(`${SESSION_ETAG_PREFIX}${as} ${path}`, serialized);
+    }
+  } catch {
+    // private window / quota
+  }
+}
+function readSessionFreshEntry<T>(path: string, ttlMs: number): { got: T; at: number } | undefined {
+  if (typeof window === "undefined" || !bundlePrincipal) return undefined;
+  try {
+    const as = viewingAs()?.key ?? "";
+    const raw = window.sessionStorage.getItem(`${SESSION_CACHE_PREFIX}${as} ${path}`);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { at?: unknown; principal?: unknown; as?: unknown; got?: unknown } | null;
+    if (!parsed || parsed.principal !== bundlePrincipal || parsed.as !== as || typeof parsed.at !== "number" || Date.now() - parsed.at >= ttlMs || parsed.got === undefined) {
+      return undefined;
+    }
+    return { got: parsed.got as T, at: parsed.at };
+  } catch {
+    return undefined;
+  }
+}
+function readSessionFresh<T>(path: string, ttlMs: number): T | undefined {
+  return readSessionFreshEntry<T>(path, ttlMs)?.got;
+}
+function writeSessionFresh(path: string, got: unknown): void {
+  if (typeof window === "undefined" || !bundlePrincipal || !isSettledAnswer(got)) return;
+  try {
+    const as = viewingAs()?.key ?? "";
+    const text = JSON.stringify({ at: Date.now(), principal: bundlePrincipal, as, got });
+    if (text.length <= SESSION_CACHE_MAX_CHARS) window.sessionStorage.setItem(`${SESSION_CACHE_PREFIX}${as} ${path}`, text);
+  } catch {
+    // private window / quota
+  }
+}
+onSessionReset(() => {
+  freshReads.clear();
+  etagCache.clear();
+  clearSessionFresh();
+});
+
+export function peekFresh<T>(path: string): T | undefined {
+  syncFreshFetch();
+  const key = readKey(path);
+  const hit = freshReads.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.at >= hit.ttl) {
+    freshReads.delete(key);
+    return undefined;
+  }
+  return hit.got as T;
+}
+
+/** Synchronous principal-scoped peek into sessionStorage (also warms in-memory freshReads on hit). */
+export function peekSessionFresh<T>(path: string, ttlMs = 120_000): T | undefined {
+  const mem = peekFresh<T>(path);
+  if (mem !== undefined) return mem;
+  const entry = readSessionFreshEntry<T>(path, ttlMs);
+  if (!entry) return undefined;
+  seedFresh(path, entry.got, Math.max(1000, ttlMs - (Date.now() - entry.at)), entry.at);
+  return entry.got;
+}
+
+let shellHydrated = false;
+export function markShellHydrated(): void {
+  shellHydrated = true;
+}
+
+export function isSsrHydratingInBrowser(): boolean {
+  return !shellHydrated && typeof document !== "undefined" && document.documentElement.hasAttribute("data-os");
+}
+
+export function peekPane<T>(path: string): T | undefined {
+  syncFreshFetch();
+  const key = `pane ${readKey(path)}`;
+  const hit = paneKept.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.at >= PANE_REUSE_MS) {
+    paneKept.delete(key);
+    return undefined;
+  }
+  return hit.got as T;
+}
+
+registerFreshPeeker((path: string, opts?: { allowSessionStorage?: boolean }) => {
+  syncFreshFetch();
+  const key = readKey(path);
+  const hit = freshReads.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) {
+    return { value: hit.got, at: hit.at, fresh: true };
+  }
+  const paneHit = paneKept.get(`pane ${key}`);
+  if (paneHit && Date.now() - paneHit.at < PANE_REUSE_MS) {
+    return { value: paneHit.got, at: paneHit.at, fresh: true };
+  }
+  if (opts?.allowSessionStorage === false || isSsrHydratingInBrowser()) return null;
+  const entry = readSessionFreshEntry<unknown>(path, 120_000);
+  if (entry) {
+    const age = Date.now() - entry.at;
+    seedFresh(path, entry.got, Math.max(1000, 120_000 - age), entry.at);
+    return { value: entry.got, at: entry.at, fresh: age < 30_000 };
+  }
+  return null;
+});
+
+function seedFresh(path: string, got: unknown, ttlMs: number, at = Date.now()): void {
+  syncFreshFetch();
+  if (!isSettledAnswer(got)) return;
+  const key = readKey(path);
+  freshReads.delete(key);
+  freshReads.set(key, { at, ttl: ttlMs, got });
+  while (freshReads.size > FRESH_KEPT_MOST) {
+    const first = freshReads.keys().next().value;
+    if (first === undefined) break;
+    freshReads.delete(first);
+  }
+}
+
+function hasSessionFreshCandidate(path: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const as = viewingAs()?.key ?? "";
+    return window.sessionStorage.getItem(`${SESSION_CACHE_PREFIX}${as} ${path}`) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function getSessionFresh<T>(path: string, ttlMs: number, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
+  const key = readKey(path);
+  const hit = freshReads.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.got as T);
+  const storedNow = readSessionFreshEntry<T>(path, ttlMs);
+  if (storedNow !== undefined) {
+    seedFresh(path, storedNow.got, Math.max(1000, ttlMs - (Date.now() - storedNow.at)), storedNow.at);
+    return Promise.resolve(storedNow.got);
+  }
+  const run = async (): Promise<T> => {
+    if (!bundlePrincipal && !principalResolved && hasSessionFreshCandidate(path)) {
+      await waitForPrincipal(signal);
+    }
+    const stored = readSessionFreshEntry<T>(path, ttlMs);
+    if (stored !== undefined) {
+      seedFresh(path, stored.got, Math.max(1000, ttlMs - (Date.now() - stored.at)), stored.at);
+      return stored.got;
+    }
+    const before = writesSent;
+    const read = shared(`fresh ${key}`, (s) => getJson<T>(path, s, ahead), signal);
+    read.then(
+      (got) => {
+        if (writesSent !== before) return;
+        seedFresh(path, got, ttlMs);
+        writeSessionFresh(path, got);
+      },
+      () => undefined,
+    );
+    return read;
+  };
+  return run();
+}
+
+function getSessionFreshRead<T extends { reading?: boolean | null }>(path: string, ttlMs: number, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
+  if (!bundleMayAnswer(path)) {
+    const key = readKey(path);
+    const hit = freshReads.get(key);
+    if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.got as T);
+    const storedNow = readSessionFreshEntry<T>(path, ttlMs);
+    if (storedNow !== undefined) {
+      seedFresh(path, storedNow.got, Math.max(1000, ttlMs - (Date.now() - storedNow.at)), storedNow.at);
+      return Promise.resolve(storedNow.got);
+    }
+  }
+  return shared(`sfr ${readKey(path)}`, async (sharedSignal) => {
+    if (!bundleMayAnswer(path) && !bundlePrincipal && !principalResolved && hasSessionFreshCandidate(path)) {
+      await waitForPrincipal(sharedSignal);
+      const stored = readSessionFreshEntry<T>(path, ttlMs);
+      if (stored !== undefined) {
+        seedFresh(path, stored.got, Math.max(1000, ttlMs - (Date.now() - stored.at)), stored.at);
+        return stored.got;
+      }
+    }
+    const before = writesSent;
+    const read = getRead<T>(path, sharedSignal, ahead);
+    read.then(
+      (got) => {
+        if (writesSent !== before || got?.reading) return;
+        seedFresh(path, got, ttlMs);
+        writeSessionFresh(path, got);
+      },
+      () => undefined,
+    );
+    return read;
+  }, signal);
+}
+
+function getFresh<T>(path: string, ttlMs: number, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
+  const key = readKey(path);
+  const hit = freshReads.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.got as T);
+  const before = writesSent;
+  const read = shared(`fresh ${key}`, (s) => getJson<T>(path, s, ahead), signal);
+  read.then(
+    (got) => {
+      if (writesSent !== before) return;
+      seedFresh(path, got, ttlMs);
+    },
+    () => undefined,
+  );
+  return read;
+}
+
+function getFreshRead<T extends { reading?: boolean | null }>(path: string, ttlMs: number, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
+  if (!bundleMayAnswer(path)) {
+    const key = readKey(path);
+    const hit = freshReads.get(key);
+    if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.got as T);
+  }
+  const before = writesSent;
+  const read = getRead<T>(path, signal, ahead);
+  read.then(
+    (got) => {
+      if (writesSent !== before || got?.reading) return;
+      seedFresh(path, got, ttlMs);
+    },
+    () => undefined,
+  );
+  return read;
+}
+
+function getPaneRead<T>(path: string, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
   const key = `pane ${readKey(path)}`;
   const hit = paneKept.get(key);
   if (hit && Date.now() - hit.at < PANE_REUSE_MS) return Promise.resolve(hit.got as T);
   const before = writesSent;
-  const read = shared(key, (s) => getJson<T>(path, s), signal);
+  const read = shared(key, (s) => getJson<T>(path, s, ahead), signal);
   read.then(
     (got) => {
       if (writesSent !== before) return;   // read across a write: never kept
@@ -355,6 +703,53 @@ function getPaneRead<T>(path: string, signal?: AbortSignal): Promise<T> {
     () => undefined,
   );
   return read;
+}
+
+async function fetchJson<T>(path: string, signal?: AbortSignal, ahead = false): Promise<T> {
+  syncFreshFetch();
+  const etagKey = path.startsWith("/api/") ? readKey(path) : null;
+  let cachedEtag = etagKey ? etagCache.get(etagKey) : undefined;
+  if (!cachedEtag && etagKey) {
+    const fromSession = readSessionEtag(path);
+    if (fromSession) {
+      etagCache.set(etagKey, fromSession);
+      cachedEtag = fromSession;
+    }
+  }
+  let res: Response;
+  const began = writeEpoch();
+  try {
+    res = await call(path, { signal, ahead, ifNoneMatch: cachedEtag?.etag });
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) {
+      if (etagKey) etagCache.delete(etagKey);
+      forgetAnswer(path); // a kept answer for a record that is gone
+    }
+    throw e;
+  }
+  if (res.status === 304 && cachedEtag) {
+    const freshDoor = res.headers.get(DOOR_HEADER) ?? cachedEtag.door;
+    if (began === writeEpoch()) rememberAnswer(path, cachedEtag.text, freshDoor, cachedEtag.body);
+    return cachedEtag.body as T;
+  }
+  const text = await res.text();
+  const body = JSON.parse(text) as T;
+  const door = res.headers.get(DOOR_HEADER);
+  if (began === writeEpoch()) {
+    rememberAnswer(path, text, door, body); // not an answer read before a change of yours
+    const etag = res.headers.get("etag");
+    if (etagKey && etag && isSettledAnswer(body)) {
+      etagCache.delete(etagKey);
+      etagCache.set(etagKey, { etag, text, body, door });
+      while (etagCache.size > ETAG_KEPT_MOST) {
+        const first = etagCache.keys().next().value;
+        if (first === undefined) break;
+        etagCache.delete(first);
+      }
+      writeSessionEtag(path, etag, text, door);
+    }
+  }
+  return body;
 }
 
 async function getJson<T>(path: string, signal?: AbortSignal, ahead = false): Promise<T> {
@@ -375,18 +770,12 @@ async function getJson<T>(path: string, signal?: AbortSignal, ahead = false): Pr
       if (got?.ok && got.body !== undefined) return got.body as T;
     }
   }
-  let res: Response;
-  const began = writeEpoch();
-  try {
-    res = await call(path, { signal, ahead });
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 404) forgetAnswer(path); // a kept answer for a record that is gone
-    throw e;
+  // Single-flight deduplication for concurrent identical GETs across panels, tabs, and prefetches.
+  // Typed autocomplete lookups (`/api/suggest`) keep their caller's direct AbortSignal.
+  if (path.startsWith("/api/") && !path.startsWith("/api/suggest")) {
+    return shared(`get ${readKey(path)}`, (s) => fetchJson<T>(path, s, ahead), signal);
   }
-  const text = await res.text();
-  const body = JSON.parse(text) as T;
-  if (began === writeEpoch()) rememberAnswer(path, text, res.headers.get(DOOR_HEADER), body); // not an answer read before a change of yours
-  return body;
+  return fetchJson<T>(path, signal, ahead);
 }
 
 /** One GET of an API path, as the page's own read of it (the route table's loader: read-ahead, warm-up).
@@ -406,8 +795,8 @@ export const READING_MOST_MS = 300_000;
  * re-asked every ~2.5 s for a read that did not finish, so Home never finished loading). */
 export function readingDelay(attempt: number, waited: number): number {
   const cap = waited > READING_POLL_MS * 20 ? READING_POLL_MS * 4
-    : waited > READING_POLL_MS * 10 ? READING_POLL_MS * 2 : READING_POLL_MS;
-  return Math.min(cap, Math.round(400 * 1.6 ** attempt));
+    : waited > READING_POLL_MS * 5 ? READING_POLL_MS * 2 : READING_POLL_MS;
+  return Math.min(cap, Math.round(500 * 1.7 ** attempt));
 }
 
 /** Waits `ms`, or until the tab is shown again when it is hidden (a hidden tab asks nothing). */
@@ -521,6 +910,7 @@ async function pollRead<T extends { reading?: boolean | null }>(path: string, si
   const start = Date.now();
   const until = start + READING_MOST_MS;
   for (let attempt = 0; ; attempt++) {
+    if (signal.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
     // Home's first reads come in one answer (startHomeBundle); a part that is still being
     // read, or no bundle, goes on to the part's own request below
     // (awaited only for a bundled read: an await here would end `quietly`'s scope before the
@@ -528,7 +918,7 @@ async function pollRead<T extends { reading?: boolean | null }>(path: string, si
     const bundled = attempt === 0 && bundleMayAnswer(path) ? await bundlePart<T>(path, signal) : null;
     if (bundled && !bundled.reading) return bundled;
     const got = await (background && !ahead ? quietly(() => getJson<T>(path, signal, false)) : getJson<T>(path, signal, ahead));
-    if (!got.reading) return got;
+    if (!got.reading || ahead) return got;
     const now = Date.now();
     if (now >= until) throw new ApiError(503, "busy");
     await pause(Math.min(readingDelay(attempt, now - start), until - now), signal);
@@ -581,6 +971,34 @@ function bundleStorageKey(): string {
 // known). A kept bundle names the principal and the view-as target it was read for and is never
 // shown, nor written, for any other; with no principal known nothing is shown or kept.
 let bundlePrincipal: string | null = null;
+let principalResolved = false;
+const principalWaiters = new Set<() => void>();
+function notifyPrincipalWaiters(): void {
+  principalResolved = true;
+  for (const fn of [...principalWaiters]) fn();
+  principalWaiters.clear();
+}
+function waitForPrincipal(signal?: AbortSignal): Promise<void> {
+  if (bundlePrincipal !== null || principalResolved) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      if (t !== undefined) clearTimeout(t);
+      principalWaiters.delete(done);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (t !== undefined) clearTimeout(t);
+      principalWaiters.delete(done);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    principalWaiters.add(done);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    t = setTimeout(done, 400);
+  });
+}
 function clearKeptBundles(except?: { principal: string }): void {
   try {
     for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
@@ -608,11 +1026,24 @@ export function setBundlePrincipal(principal: string | null): void {
   // first known principal (null -> P): the bundle asked before it was known was the session's own
   // and stays; every other change drops it
   if (was !== principal && !(was === null && principal !== null)) {
+    const under = [...inflight.values()];
+    inflight.clear();
+    for (const e of under) e.ctl.abort();
     bundleFresh = null;
     bundleKept = null;
     bundleGiven.clear();
+    freshReads.clear();
+    paneKept.clear();
+    insightsKept.clear();
+    insightsPrefetched = null;
+    askChatsKept.clear();
+    askChatsPrefetchedAt.clear();
   }
-  if (typeof window !== "undefined") clearKeptBundles(principal ? { principal } : undefined);
+  if (typeof window !== "undefined") {
+    clearKeptBundles(principal ? { principal } : undefined);
+    clearSessionFresh(principal ? { principal } : undefined);
+  }
+  notifyPrincipalWaiters();
 }
 
 function readKeptBundle(now = Date.now()): Bundle | null {
@@ -731,15 +1162,29 @@ function takeEarly(name: string, signal?: AbortSignal): Promise<EarlyAnswer> | n
   delete early[name];
   if (typeof early.at !== "number" || Date.now() - early.at > EARLY_MOST_MS) return null;
   if (!signal) return read;
-  // the caller's cancel ends its wait (the read itself is already sent)
+  // the caller's cancel ends its wait (the read itself is already sent); if this caller aborts
+  // before the early response settles (e.g. Sidebar unmounting/re-running while Home is about to
+  // mount), put the in-flight promise back so the next caller reuses it instead of double-fetching
+  let settled = false;
   return new Promise<EarlyAnswer>((resolve, reject) => {
-    const abort = () => reject(new DOMException("Aborted", "AbortError"));
+    const abort = () => {
+      if (!settled) {
+        const cur = (window as unknown as { __plxEarly?: Record<string, unknown> }).__plxEarly;
+        if (cur && cur === (early as unknown) && !(name in cur)) cur[name] = read;
+      }
+      reject(new DOMException("Aborted", "AbortError"));
+    };
     if (signal.aborted) return abort();
     signal.addEventListener("abort", abort, { once: true });
     read.then((a) => {
+      settled = true;
       signal.removeEventListener("abort", abort);
       resolve(a);
-    }, reject);
+    }, (err) => {
+      settled = true;
+      signal.removeEventListener("abort", abort);
+      reject(err);
+    });
   });
 }
 onSessionReset(() => {
@@ -870,7 +1315,12 @@ export interface OpsQueue {
 
 /** The reliability alarms' last pass: the owner and the Team readers (403 for every other reader). */
 export function getOpsAlarms(signal?: AbortSignal, ahead = false): Promise<OpsAlarms> {
-  return shared(`json ${readKey("/api/ops/status")}`, (s) => getJson<OpsAlarms>("/api/ops/status", s, ahead), signal);
+  const before = writesSent;
+  const read = shared(`json ${readKey("/api/ops/status")}`, (s) => getJson<OpsAlarms>("/api/ops/status", s, ahead), signal);
+  read.then((got) => {
+    if (writesSent === before) writeSessionFresh("/api/ops/status", got);
+  }, () => undefined);
+  return read;
 }
 
 /** Whether a reliability problem is open, from the small read (`?summary=1`: `{configured, open: n}`
@@ -885,12 +1335,12 @@ export async function getOpsProblemOpen(signal?: AbortSignal): Promise<boolean> 
 }
 
 export function getHome(signal?: AbortSignal): Promise<HomeResponse> {
-  return getRead<HomeResponse>("/api/home", signal);
+  return getSessionFreshRead<HomeResponse>("/api/home", 60_000, signal);
 }
 
 /** Home's unified Needs-you list: every source merged and ranked server-side, never cut. */
 export function getHomeNeeds(signal?: AbortSignal): Promise<HomeNeeds> {
-  return getRead<HomeNeeds>("/api/home/needs", signal);
+  return getSessionFreshRead<HomeNeeds>("/api/home/needs", 30_000, signal);
 }
 
 export type HomeItemStateValue = "open" | "closed" | "snoozed";
@@ -913,7 +1363,7 @@ export async function setHomeItemState(
 
 /** The sidebar's numbers (late count, the suppliers with the most, recent questions, as-of): small and kept per reader. */
 export function getSidebar(signal?: AbortSignal): Promise<SidebarResponse> {
-  return getRead<SidebarResponse>("/api/sidebar", signal);
+  return getSessionFreshRead<SidebarResponse>("/api/sidebar", 30_000, signal);
 }
 
 /** Your briefing: the top events routed to you, every other one counted by type, with the digest preview. */
@@ -931,20 +1381,20 @@ export function getBriefingItems(
   signal?: AbortSignal,
 ): Promise<BriefingItems> {
   const q = new URLSearchParams({ event_type: eventType, offset: String(offset), limit: "25", view });
-  return getJson<BriefingItems>(`/api/briefing/items?${q}`, signal);
+  return getFresh<BriefingItems>(`/api/briefing/items?${q}`, 20_000, signal);
 }
 
 /** The first page of several event types' items of your briefing in one request (Home's groups). */
 export function getBriefingPages(eventTypes: string[], view: BriefingView = "all", signal?: AbortSignal): Promise<BriefingPages> {
   const q = new URLSearchParams({ limit: "25", view });
   for (const t of eventTypes) q.append("event_type", t);
-  return getJson<BriefingPages>(`/api/briefing/pages?${q}`, signal);
+  return getFresh<BriefingPages>(`/api/briefing/pages?${q}`, 20_000, signal);
 }
 
 /** The records one check could not judge that you may read (a data note's list), a page at a time. */
 export function getBriefingUnjudged(check: string, reason: string, offset = 0, signal?: AbortSignal): Promise<BriefingUnjudged> {
   const q = new URLSearchParams({ check, reason, offset: String(offset), limit: "50" });
-  return getJson<BriefingUnjudged>(`/api/briefing/unjudged?${q}`, signal);
+  return getFresh<BriefingUnjudged>(`/api/briefing/unjudged?${q}`, 20_000, signal);
 }
 
 /** Marks your briefing seen: the next "since your last visit" starts now. */
@@ -966,7 +1416,7 @@ export async function setWatcherItemState(
 
 /** Your follows, alert rules and alerts, as your grant shows them now. */
 export function getWatchlist(signal?: AbortSignal, ahead = false): Promise<Watchlist> {
-  return getJson<Watchlist>("/api/watch", signal, ahead);
+  return getFresh<Watchlist>("/api/watch", 30_000, signal, ahead);
 }
 
 /** Follow a record you can open (its page's object id), or stop following it. */
@@ -999,7 +1449,7 @@ export async function markAlertsRead(alertIds: string[]): Promise<WatchReadResul
 /** Every late purchase order you may see, a page at a time, longest late first ("show all"). */
 /** Every data-health check: the findings you may see and how many are on records you may not open. */
 export function getDataHealth(signal?: AbortSignal): Promise<DataHealth> {
-  return getJson<DataHealth>("/api/data-health", signal);
+  return getSessionFresh<DataHealth>("/api/data-health", 30_000, signal);
 }
 
 /** One check's findings from `offset` (the page after those listed), as this reader may see them. */
@@ -1009,7 +1459,7 @@ export function getDataHealthPage(check: string, offset: number, signal?: AbortS
 
 /** Every list Records offers (one per business view the reader's door serves). */
 export function getRecordViews(signal?: AbortSignal): Promise<RecordViews> {
-  return getJson<RecordViews>("/api/records/views", signal);
+  return getSessionFresh<RecordViews>("/api/records/views", 120_000, signal);
 }
 
 type RecordListRead = { filters?: Record<string, string>; q?: string; sort?: string; direction?: string; offset?: number; facets?: boolean };
@@ -1031,7 +1481,7 @@ export function getRecordList(
   f: RecordListRead,
   signal?: AbortSignal,
 ): Promise<RecordList> {
-  return getJson<RecordList>(recordListPath(view, f), signal);
+  return getSessionFresh<RecordList>(recordListPath(view, f), 20_000, signal);
 }
 
 /** Where the findings download as a spreadsheet (all checks, or one). */
@@ -1046,16 +1496,16 @@ export function getFeeds(signal?: AbortSignal): Promise<FeedStates> {
 
 export function getLateList(offset = 0, signal?: AbortSignal, limit = 25, stale = false): Promise<LateList> {
   const n = Math.min(100, Math.max(1, Math.floor(limit)));
-  return getRead<LateList>(`/api/late?offset=${Math.max(0, Math.floor(offset))}&limit=${n}${stale ? "&stale=true" : ""}`, signal);
+  return getSessionFreshRead<LateList>(`/api/late?offset=${Math.max(0, Math.floor(offset))}&limit=${n}${stale ? "&stale=true" : ""}`, 30_000, signal);
 }
 
 /** Which purchase order: the handle a late list row carries (its first source), or the page's object id. */
 export type PoKey = { handle?: string | null; object_id?: string | null };
 
 /** Whether a person closed this order in the Workbench (who, when, why, what came after). */
-export async function getPoClosure(key: PoKey, signal?: AbortSignal): Promise<PoClosure> {
+export function getPoClosure(key: PoKey, signal?: AbortSignal): Promise<PoClosure> {
   const q = key.handle ? `handle=${encodeURIComponent(key.handle)}` : `object_id=${encodeURIComponent(key.object_id ?? "")}`;
-  return (await (await call(`/api/purchase-orders/closure?${q}`, { signal })).json()) as PoClosure;
+  return getFresh<PoClosure>(`/api/purchase-orders/closure?${q}`, 20_000, signal);
 }
 
 /** Close the order for everyone, in the Workbench only (nothing is written to the source system). */
@@ -1070,7 +1520,7 @@ export async function reopenPo(key: PoKey): Promise<PoClosure> {
 
 /** What needs you and what to do: ranked suggestions, each with how we know, a draft and the actions it offers. */
 export function getSuggestions(signal?: AbortSignal, ahead = false): Promise<Suggestions> {
-  return getRead<Suggestions>("/api/suggestions", signal, ahead);
+  return getFreshRead<Suggestions>("/api/suggestions", 30_000, signal, ahead);
 }
 
 /** One card action as it would be done: the exact payload and request, its checks; nothing is done. */
@@ -1117,26 +1567,30 @@ export function getActionStates(signal?: AbortSignal): Promise<ActionStates> {
 
 /** One alert's ready-to-use next steps (drafts, links, the change to make in the source system). */
 export function getAlertPlaybook(alertId: string, signal?: AbortSignal): Promise<AlertPlaybook> {
-  return getJson<AlertPlaybook>(`/api/alerts/${encodeURIComponent(alertId)}/playbook`, signal);
+  return getFresh<AlertPlaybook>(`/api/alerts/${encodeURIComponent(alertId)}/playbook`, 30_000, signal);
 }
 
 /** The record types a meeting prep brief is prepared for (any other fails closed, no request). */
 export const BRIEF_TYPES: readonly string[] = ["CalendarEvent", "Meeting", "Customer", "Supplier"];
 
+export function meetingBriefPath(type: string, id: string): string {
+  return `/api/brief/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
+}
+
 /** The meeting prep brief of a calendar event, meeting, customer or supplier. */
-export function getMeetingBrief(type: string, id: string, signal?: AbortSignal): Promise<Brief> {
-  return getJson<Brief>(`/api/brief/${encodeURIComponent(type)}/${encodeURIComponent(id)}`, signal);
+export function getMeetingBrief(type: string, id: string, signal?: AbortSignal, ahead = false): Promise<Brief> {
+  return getFresh<Brief>(meetingBriefPath(type, id), 60_000, signal, ahead);
 }
 
 /** Department and week labour hours (hr / ops-management readers only). */
 export function getLabour(signal?: AbortSignal, everyWeek = false): Promise<LabourPage> {
   // the last 12 weeks by default (`older` says more are held); every week on request
-  return getJson<LabourPage>(everyWeek ? "/api/labour?weeks=0" : "/api/labour", signal);
+  return getSessionFresh<LabourPage>(everyWeek ? "/api/labour?weeks=0" : "/api/labour", 30_000, signal);
 }
 
 /** The weekly review of the week holding `week` (YYYY-MM-DD; default last week). */
-export function getWeeklyReview(week?: string, signal?: AbortSignal): Promise<Brief> {
-  return getJson<Brief>(`/api/brief/weekly${week ? `?week=${encodeURIComponent(week)}` : ""}`, signal);
+export function getWeeklyReview(week?: string, signal?: AbortSignal, ahead = false): Promise<Brief> {
+  return getFresh<Brief>(`/api/brief/weekly${week ? `?week=${encodeURIComponent(week)}` : ""}`, 60_000, signal, ahead);
 }
 
 /** The record types a document pack is made for (``operating.document_pack.EXPECTED``). */
@@ -1144,24 +1598,32 @@ export const PACK_TYPES = ["SalesOrder", "CustomerPurchaseOrder", "SalesInvoice"
 
 /** The documents a party usually asks for about one record, with a drafted reply (never sent here). */
 export function getRecordPack(type: string, id: string, signal?: AbortSignal): Promise<RecordPack> {
-  return getJson<RecordPack>(`/api/record-pack/${encodeURIComponent(type)}/${encodeURIComponent(id)}`, signal);
+  return getFresh<RecordPack>(`/api/record-pack/${encodeURIComponent(type)}/${encodeURIComponent(id)}`, 30_000, signal);
+}
+
+export function meetingFollowUpPath(meetingId: string): string {
+  return `/api/meetings/follow-up/${encodeURIComponent(meetingId)}`;
 }
 
 /** A recorded meeting's follow-up (only for its organiser and attendees). */
-export function getMeetingFollowUp(meetingId: string, signal?: AbortSignal): Promise<MeetingFollowUpResponse> {
-  return getJson<MeetingFollowUpResponse>(`/api/meetings/follow-up/${encodeURIComponent(meetingId)}`, signal);
+export function getMeetingFollowUp(meetingId: string, signal?: AbortSignal, ahead = false): Promise<MeetingFollowUpResponse> {
+  return getFresh<MeetingFollowUpResponse>(meetingFollowUpPath(meetingId), 30_000, signal, ahead);
+}
+
+export function myActionItemsPath(person?: string | null): string {
+  const q = person ? `?person=${encodeURIComponent(person)}` : "";
+  return `/api/meetings/action-items${q}`;
 }
 
 /** My action items from recorded meetings (or one person's, for meetings I organised). */
-export function getMyActionItems(person?: string | null, signal?: AbortSignal): Promise<MyActionItemsResponse> {
-  const q = person ? `?person=${encodeURIComponent(person)}` : "";
-  return getJson<MyActionItemsResponse>(`/api/meetings/action-items${q}`, signal);
+export function getMyActionItems(person?: string | null, signal?: AbortSignal, ahead = false): Promise<MyActionItemsResponse> {
+  return getFresh<MyActionItemsResponse>(myActionItemsPath(person), 30_000, signal, ahead);
 }
 
 /** Every pending approval on your alert list, by who it waits on, with a drafted nudge each. */
 /** The alert registry: each alert type's measured precision, kind and default. */
 export function getAlertKinds(signal?: AbortSignal): Promise<AlertKinds> {
-  return getJson<AlertKinds>("/api/alert-kinds", signal);
+  return getFresh<AlertKinds>("/api/alert-kinds", 60_000, signal);
 }
 
 // Your own "needs my reply" list: only your mailbox and one-to-one chats; drafts are sent
@@ -1171,12 +1633,12 @@ export function getReplies(signal?: AbortSignal): Promise<ReplyTriage> {
 }
 
 /** The autopilot area: prepared items you may see, per workflow scores, state and switches. */
-export function getAutopilot(signal?: AbortSignal): Promise<AutopilotArea> {
+export function getAutopilot(signal?: AbortSignal, ahead = false): Promise<AutopilotArea> {
   const key = readKey("/api/autopilot");
   const last = autopilotLast;
   if (last && last.key === key && Date.now() - last.at < AUTOPILOT_REUSE_MS) return Promise.resolve(last.area);
   const before = writesSent;
-  const read = getJson<AutopilotArea>("/api/autopilot", signal);
+  const read = getFresh<AutopilotArea>("/api/autopilot", AUTOPILOT_REUSE_MS, signal, ahead);
   // an answer read across a write is not kept
   read.then((area) => void (writesSent === before && (autopilotLast = { key, at: Date.now(), area })), () => undefined);
   return read;
@@ -1218,6 +1680,12 @@ export type PreparedItem = {
   learned?: string[];
   /** Your preferences and memory the draft applied (DraftUse). */
   used_for_draft?: { memory?: { id: number; kind?: string | null; text?: string | null }[]; related?: { id: number; kind?: string | null; text?: string | null }[]; template?: { id: number; name?: string | null; doc_type?: string | null } | null } | null;
+  /** Planned next operational act (reply, forward, prepare_document, system_write, ask_person, nothing). */
+  next_act?: string | null;
+  /** Staged dry-run system changes prepared for this item (confirmed on their own card). */
+  prepared_writes?: { prepared_id?: string | null; system?: string | null; operation?: string | null; summary?: string | null; status?: string | null; dry_run?: boolean | null }[];
+  /** Proactively prepared research reports, spreadsheets, or draft documents ready to download. */
+  prepared_documents?: { file_id?: string | null; name?: string | null; kind?: string | null; download_url?: string | null; summary?: string | null }[];
 };
 
 /** Something to do by hand: which system, which record, what to do (nothing is written). */
@@ -1257,34 +1725,93 @@ export type AssistJob = {
 };
 export type AssistJobs = { jobs: AssistJob[]; status: "ok" | "not_run"; reason: string };
 
-export function getAssistJobs(signal?: AbortSignal): Promise<AssistJobs> {
-  return getJson<AssistJobs>("/api/assist/jobs", signal);
+const ASSIST_CACHE_PATHS = [
+  "/api/autopilot/drafts",
+  "/api/autopilot/drafts?all_ages=true",
+  "/api/assist/jobs",
+  "/api/sidebar",
+  "/api/suggestions",
+  "/api/actions/state",
+  "/api/home/needs",
+] as const;
+
+/** Immediately drop all cached Assist, Drafts, Suggestions, Home, and Sidebar reads so
+ *  navigating away and back never resurrects acted-on items and sidebar counts stay synced. */
+export function invalidateAssistCaches(): void {
+  const as = viewingAs()?.key ?? "";
+  for (const p of ASSIST_CACHE_PATHS) {
+    const key = readKey(p);
+    freshReads.delete(key);
+    etagCache.delete(key);
+    paneKept.delete(`pane ${key}`);
+    forgetAnswer(p);
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem(`${SESSION_CACHE_PREFIX}${as} ${p}`);
+        window.sessionStorage.removeItem(`${SESSION_ETAG_PREFIX}${as} ${p}`);
+      } catch {
+        // private window / quota
+      }
+      const early = (window as unknown as { __plxEarly?: Record<string, unknown> }).__plxEarly;
+      if (early && `r:${p}` in early) {
+        delete early[`r:${p}`];
+      }
+    }
+  }
+  noteOwnWrite("/api/autopilot/drafts");
+  rereadActive();
+}
+
+export function getAssistJobs(signal?: AbortSignal, fresh = false): Promise<AssistJobs> {
+  if (fresh) return getJson<AssistJobs>("/api/assist/jobs", signal);
+  return getSessionFresh<AssistJobs>("/api/assist/jobs", 30_000, signal);
 }
 export async function requestAssistJob(text: string): Promise<AssistJob> {
-  return (await (await call("/api/assist/jobs", { method: "POST", json: { text } })).json()) as AssistJob;
+  const res = (await (await call("/api/assist/jobs", { method: "POST", json: { text } })).json()) as AssistJob;
+  invalidateAssistCaches();
+  return res;
 }
 export async function stopAssistJob(jobId: string): Promise<AssistJob> {
-  return (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" })).json()) as AssistJob;
+  const res = (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" })).json()) as AssistJob;
+  invalidateAssistCaches();
+  return res;
 }
-export async function decideAssistPiece(jobId: string, n: number, body: { decision: "approved" | "dismissed" | "edited"; text?: string; edits?: Record<string, Record<string, string>> }): Promise<AssistJob> {
-  return (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/decision`, { method: "POST", json: body })).json()) as AssistJob;
+export async function decideAssistPiece(
+  jobId: string,
+  n: number,
+  body: { decision: "approved" | "dismissed" | "edited"; text?: string; edits?: Record<string, Record<string, string | string[]>> },
+): Promise<AssistJob> {
+  const res = (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/decision`, { method: "POST", json: body })).json()) as AssistJob;
+  invalidateAssistCaches();
+  return res;
 }
 /** Review one proposed change of a piece: prepared as you (read from its system); confirm it on the card. */
 export async function prepareAssistChange(jobId: string, n: number, index: number): Promise<PreparedWrite> {
-  return (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/changes/${index}/prepare`, { method: "POST" })).json()) as PreparedWrite;
+  const res = (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/changes/${index}/prepare`, { method: "POST" })).json()) as PreparedWrite;
+  invalidateAssistCaches();
+  return res;
 }
 
 /** A person's own repeatable Assist workflows (``/api/assist/workflows``): schedule, event or on demand. */
 export type AssistWorkflowTriggerKind = "schedule" | "event" | "manual";
+export type AssistWorkflowAutonomyMode = "off" | "confirm" | "auto";
+export type AssistWorkflowActiveWindow = {
+  days?: string[];
+  start?: string;
+  end?: string;
+  start_hour?: number;
+  end_hour?: number;
+};
 export type AssistWorkflowRun = {
   job_id: string; triggered_at: string; kind: "fired" | "run_now"; trigger_note: string; job?: AssistJob | null;
 };
 export type AssistWorkflow = {
   workflow_id: string; name: string; instruction: string; trigger_kind: AssistWorkflowTriggerKind;
   trigger: Record<string, unknown>; trigger_summary: string; source_kind: "plain_language" | "routine" | "template";
-  source_ref: string; status: "active" | "paused" | "stopped"; pause_reason: string;
-  created_at: string; updated_at: string; next_run_at?: string | null; last_fired_at?: string | null;
-  consecutive_failures: number; backoff_until?: string | null; last_error: string; runs: AssistWorkflowRun[];
+  source_ref: string; status: "active" | "paused" | "stopped"; autonomy_mode?: AssistWorkflowAutonomyMode;
+  pause_reason: string; created_at: string; updated_at: string; next_run_at?: string | null;
+  last_fired_at?: string | null; consecutive_failures: number; backoff_until?: string | null;
+  last_error: string; runs: AssistWorkflowRun[];
 };
 export type AssistWorkflowTemplate = {
   template_id: string; name: string; description: string; trigger_kind: AssistWorkflowTriggerKind;
@@ -1293,7 +1820,8 @@ export type AssistWorkflowTemplate = {
 export type AssistMinedRoutine = {
   routine_id: string; kind: string; description: string; trigger: Record<string, unknown>;
   mined: Record<string, unknown>; validated: Record<string, unknown>; status: string;
-  suggested_name: string; suggested_trigger_summary: string;
+  suggested_name: string; suggested_trigger_kind?: AssistWorkflowTriggerKind;
+  suggested_trigger?: Record<string, unknown>; suggested_trigger_summary: string;
 };
 export type AssistWorkflows = {
   workflows: AssistWorkflow[]; routines: AssistMinedRoutine[]; templates: AssistWorkflowTemplate[];
@@ -1302,15 +1830,27 @@ export type AssistWorkflows = {
 export type AssistWorkflowParsed = {
   name: string; instruction: string; trigger_kind: AssistWorkflowTriggerKind;
   trigger: Record<string, unknown>; trigger_summary: string;
+  autonomy_mode?: AssistWorkflowAutonomyMode;
 };
 export type AssistWorkflowCreate = {
   plain_text?: string; template_id?: string; routine_id?: string; name?: string; instruction?: string;
   trigger_kind?: AssistWorkflowTriggerKind; trigger?: Record<string, unknown>;
+  autonomy_mode?: AssistWorkflowAutonomyMode;
+};
+export type AssistWorkflowDryRunRequest = {
+  name?: string; instruction: string; trigger_kind: AssistWorkflowTriggerKind;
+  trigger: Record<string, unknown>; autonomy_mode?: AssistWorkflowAutonomyMode;
+};
+export type AssistWorkflowDryRunResult = {
+  ok: boolean; trigger_kind: AssistWorkflowTriggerKind; trigger: Record<string, unknown>;
+  trigger_summary: string; autonomy_mode: AssistWorkflowAutonomyMode;
+  next_run_at?: string | null; in_active_window: boolean; matched_count: number;
+  matches: { note: string; detail: string }[]; summary: string;
 };
 export type AssistWorkflowRunResult = { workflow: AssistWorkflow; job: AssistJob };
 
 export function getAssistWorkflows(signal?: AbortSignal): Promise<AssistWorkflows> {
-  return getJson<AssistWorkflows>("/api/assist/workflows", signal);
+  return getSessionFresh<AssistWorkflows>("/api/assist/workflows", 30_000, signal);
 }
 export async function parseAssistWorkflow(text: string): Promise<AssistWorkflowParsed> {
   return (await (await call("/api/assist/workflows/parse", { method: "POST", json: { text } })).json()) as AssistWorkflowParsed;
@@ -1318,8 +1858,25 @@ export async function parseAssistWorkflow(text: string): Promise<AssistWorkflowP
 export async function createAssistWorkflow(body: AssistWorkflowCreate): Promise<AssistWorkflow> {
   return (await (await call("/api/assist/workflows", { method: "POST", json: body })).json()) as AssistWorkflow;
 }
-export async function updateAssistWorkflow(id: string, body: { name?: string; instruction?: string; trigger_kind?: AssistWorkflowTriggerKind; trigger?: Record<string, unknown> }): Promise<AssistWorkflow> {
+export async function updateAssistWorkflow(
+  id: string,
+  body: {
+    name?: string;
+    instruction?: string;
+    trigger_kind?: AssistWorkflowTriggerKind;
+    trigger?: Record<string, unknown>;
+    autonomy_mode?: AssistWorkflowAutonomyMode;
+  },
+): Promise<AssistWorkflow> {
   return (await (await call(`/api/assist/workflows/${encodeURIComponent(id)}`, { method: "PATCH", json: body })).json()) as AssistWorkflow;
+}
+export async function dryRunAssistWorkflow(
+  idOrDraft: string | AssistWorkflowDryRunRequest,
+): Promise<AssistWorkflowDryRunResult> {
+  if (typeof idOrDraft === "string") {
+    return (await (await call(`/api/assist/workflows/${encodeURIComponent(idOrDraft)}/dry-run`, { method: "POST" })).json()) as AssistWorkflowDryRunResult;
+  }
+  return (await (await call("/api/assist/workflows/dry-run", { method: "POST", json: idOrDraft })).json()) as AssistWorkflowDryRunResult;
 }
 export async function pauseAssistWorkflow(id: string): Promise<AssistWorkflow> {
   return (await (await call(`/api/assist/workflows/${encodeURIComponent(id)}/pause`, { method: "POST" })).json()) as AssistWorkflow;
@@ -1358,7 +1915,7 @@ export type DraftList = { items: PreparedItem[]; never_senders?: string[]; older
 
 /** Your open work, newest first (the one list Home reads too); the last 14 days unless ``allAges``. */
 export async function getAutopilotDrafts(signal?: AbortSignal, allAges = false, ahead = false): Promise<DraftList> {
-  return getJson<DraftList>(allAges ? "/api/autopilot/drafts?all_ages=true" : "/api/autopilot/drafts", signal, ahead);
+  return getFresh<DraftList>(allAges ? "/api/autopilot/drafts?all_ages=true" : "/api/autopilot/drafts", 30_000, signal, ahead);
 }
 
 /** Ask for this item's draft now; it is prepared and the list shows it when ready. */
@@ -1373,7 +1930,7 @@ export async function setNeverSender(sender: string, never: boolean): Promise<{ 
 
 /** Whom an alert on your list can be passed to: a key and a name each. */
 export function getAutopilotColleagues(signal?: AbortSignal): Promise<ViewAsPeople> {
-  return getJson<ViewAsPeople>("/api/autopilot/colleagues", signal);
+  return getFresh<ViewAsPeople>("/api/autopilot/colleagues", 60_000, signal);
 }
 
 /** Pass an alert on your list to a colleague: on their list too, only to set aside there. */
@@ -1404,7 +1961,16 @@ export async function replyFromLine(itemId: string, line: string): Promise<Autop
 
 /** Accept, edit, reject or snooze an item of yours (accept: a recorded dry run unless live). */
 export async function decideAutopilotItem(itemId: string, body: AutopilotDecisionRequest): Promise<AutopilotItem> {
-  return (await (await call(`/api/autopilot/items/${encodeURIComponent(itemId)}/decision`, { method: "POST", json: body })).json()) as AutopilotItem;
+  const res = (await (await call(`/api/autopilot/items/${encodeURIComponent(itemId)}/decision`, { method: "POST", json: body })).json()) as AutopilotItem;
+  invalidateAssistCaches();
+  return res;
+}
+
+/** Reopen a previously done, dismissed, or snoozed Assist/Autopilot item so it returns to the active queue. */
+export async function reopenAutopilotItem(itemId: string, _reason = "undo"): Promise<{ ok: boolean }> {
+  await setHomeItemState(itemId.startsWith("matter:") ? itemId : `matter:${itemId}`, "open");
+  invalidateAssistCaches();
+  return { ok: true };
 }
 
 /** An order or PO you prepared, held until its checks are settled. */
@@ -1431,7 +1997,9 @@ export async function preparedStep(
 ): Promise<PreparedWrite> {
   const path = `/api/prepared/${encodeURIComponent(preparedId)}/${step}`;
   const init = step === "confirm" ? { method: "POST", json: { confirm: true, preview_hash: previewHash } } : { method: "POST" };
-  return (await (await call(path, init)).json()) as PreparedWrite;
+  const res = (await (await call(path, init)).json()) as PreparedWrite;
+  invalidateAssistCaches();
+  return res;
 }
 
 /** A drafted document's upload to SharePoint: before and after, re-checked as you now. */
@@ -1483,7 +2051,7 @@ export async function setAutopilotGlobal(globalOff: boolean): Promise<AutopilotS
 
 /** One workflow: trigger, conditions, actions, gate, mode, caught and missed, history. */
 export function getAutopilotWorkflow(workflow: string, signal?: AbortSignal): Promise<AutopilotWorkflowDetail> {
-  return getJson<AutopilotWorkflowDetail>(`/api/autopilot/workflows/${encodeURIComponent(workflow)}`, signal);
+  return getFresh<AutopilotWorkflowDetail>(`/api/autopilot/workflows/${encodeURIComponent(workflow)}`, 20_000, signal);
 }
 
 /** Owner only: a workflow's mode (off, suggest, draft, auto with approval, watch). */
@@ -1493,7 +2061,7 @@ export async function setAutopilotMode(workflow: string, mode: AutopilotMode, ro
 
 /** The triggers, conditions and actions the builder offers. */
 export function getAutopilotCatalog(signal?: AbortSignal): Promise<AutopilotCatalog> {
-  return getJson<AutopilotCatalog>("/api/autopilot/catalog", signal);
+  return getFresh<AutopilotCatalog>("/api/autopilot/catalog", 120_000, signal);
 }
 
 /** Owner only: keep a drafted workflow (it starts in Draft mode, never live). */
@@ -1508,12 +2076,12 @@ export async function replayAutopilotWorkflow(workflow: string, days: number): P
 
 /** The workflows that run on a schedule. */
 export function getAutopilotSchedules(signal?: AbortSignal): Promise<AutopilotSchedules> {
-  return getJson<AutopilotSchedules>("/api/autopilot/schedules", signal);
+  return getFresh<AutopilotSchedules>("/api/autopilot/schedules", 30_000, signal);
 }
 
 /** Owner only: the write path's audit log, newest first. */
-export function getAutopilotAudit(signal?: AbortSignal): Promise<AutopilotAudit> {
-  return getJson<AutopilotAudit>("/api/autopilot/audit", signal);
+export function getAutopilotAudit(signal?: AbortSignal, ahead = false): Promise<AutopilotAudit> {
+  return getFresh<AutopilotAudit>("/api/autopilot/audit", 20_000, signal, ahead);
 }
 
 /** Owner only: undo a live action once through its recorded inverse. */
@@ -1523,17 +2091,17 @@ export async function undoAutopilotAction(key: string): Promise<AutopilotAudit> 
 
 // The Team view: everyone for the owner and the named Team readers, else only your own row.
 export function getTeam(signal?: AbortSignal): Promise<TeamView> {
-  return getJson<TeamView>("/api/team", signal);
+  return getSessionFresh<TeamView>("/api/team", 30_000, signal);
 }
 
 /** Open threads awaiting reply, tasks and alerts per team; per person your own and the teams the owner granted you. */
 export function getWorkload(signal?: AbortSignal): Promise<Workload> {
-  return getJson<Workload>("/api/workload", signal);
+  return getSessionFresh<Workload>("/api/workload", 30_000, signal);
 }
 
 /** The owner's grant sheet: each person's team and the teams they see per person (403 for everyone else). */
 export function getWorkloadGrants(signal?: AbortSignal): Promise<WorkloadGrantSheet> {
-  return getJson<WorkloadGrantSheet>("/api/workload/grants", signal);
+  return getSessionFresh<WorkloadGrantSheet>("/api/workload/grants", 30_000, signal);
 }
 
 /** The owner saves the whole assignment (entries for people the sheet never shows are kept by the server). */
@@ -1541,50 +2109,67 @@ export async function setWorkloadGrants(body: WorkloadGrants): Promise<WorkloadG
   return (await (await call("/api/workload/grants", { method: "POST", json: body })).json()) as WorkloadGrants;
 }
 
+export function teamPersonPath(key: string): string {
+  return `/api/team/${encodeURIComponent(key)}`;
+}
+
 // One person's drill-down (404 for a person you may not open).
-export function getTeamPerson(key: string, signal?: AbortSignal): Promise<TeamPersonDetail> {
-  return getJson<TeamPersonDetail>(`/api/team/${encodeURIComponent(key)}`, signal);
+export function getTeamPerson(key: string, signal?: AbortSignal, ahead = false): Promise<TeamPersonDetail> {
+  return getFresh<TeamPersonDetail>(teamPersonPath(key), 30_000, signal, ahead);
 }
 
 
 // An item's label and artwork changes from your own alert list.
 export function getLabelChanges(objectId: string, signal?: AbortSignal): Promise<LabelChanges> {
-  return getJson<LabelChanges>(`/api/label-changes/${encodeURIComponent(objectId)}`, signal);
+  return getFresh<LabelChanges>(`/api/label-changes/${encodeURIComponent(objectId)}`, 30_000, signal);
 }
 
 export function getLabelRevisions(objectId: string, signal?: AbortSignal): Promise<LabelRevisions> {
-  return getJson<LabelRevisions>(`/api/label-revisions/${encodeURIComponent(objectId)}`, signal);
+  return getFresh<LabelRevisions>(`/api/label-revisions/${encodeURIComponent(objectId)}`, 30_000, signal);
 }
 
 export function getApprovals(signal?: AbortSignal): Promise<ApprovalsQueue> {
-  return getRead<ApprovalsQueue>("/api/approvals", signal);
+  return getSessionFreshRead<ApprovalsQueue>("/api/approvals", 30_000, signal);
 }
 
 /** Calendar events in the next 14 days, each with its brief link. */
 export function getUpcomingMeetings(signal?: AbortSignal): Promise<UpcomingMeetings> {
-  return getRead<UpcomingMeetings>("/api/brief/meetings", signal);
+  return getSessionFreshRead<UpcomingMeetings>("/api/brief/meetings", 60_000, signal);
 }
 
 /** Your confirmed actions, newest first. */
-export function getActionsLog(signal?: AbortSignal): Promise<ActionsLog> {
-  return getJson<ActionsLog>("/api/actions/log", signal);
+export function getActionsLog(signal?: AbortSignal, ahead = false): Promise<ActionsLog> {
+  return getFresh<ActionsLog>("/api/actions/log", 20_000, signal, ahead);
 }
 
 export function suggest(q: string, signal?: AbortSignal, limit = 8): Promise<SuggestResponse> {
   const n = Math.max(1, Math.min(20, Math.floor(limit)));
-  return getJson<SuggestResponse>(`/api/suggest?q=${encodeURIComponent(q.slice(0, 100))}&limit=${n}`, signal);
+  const path = `/api/suggest?q=${encodeURIComponent(q.slice(0, 100))}&limit=${n}`;
+  const hit = peekFresh<SuggestResponse>(path);
+  if (hit !== undefined) return Promise.resolve(hit);
+  if (signal) {
+    return getJson<SuggestResponse>(path, signal).then((v) => {
+      seedFresh(path, v, 30_000);
+      return v;
+    });
+  }
+  return getFresh<SuggestResponse>(path, 30_000);
 }
 
-/** A business record page (customer, chain, supplier account; PO or customer order). */
-export function bizPage(kind: BizKind, key: { h?: string; chain?: string; record?: string }, signal?: AbortSignal, reuse = false): Promise<BizPage> {
+export function bizPagePath(kind: BizKind, key: { h?: string; chain?: string; record?: string }): string {
   const q = new URLSearchParams({ kind });
   // identifiers whole: a cut handle is another handle (the server refuses one past its bound)
   if (key.h) q.set("h", key.h);
   if (key.chain) q.set("chain", key.chain);
   // a record id: the page of the row it was read into (404 when the door has none)
   if (key.record && !key.h) q.set("record", key.record);
-  const path = `/api/biz/page?${q.toString()}`;
-  return reuse ? getPaneRead<BizPage>(path, signal) : getJson<BizPage>(path, signal);
+  return `/api/biz/page?${q.toString()}`;
+}
+
+/** A business record page (customer, chain, supplier account; PO or customer order). */
+export function bizPage(kind: BizKind, key: { h?: string; chain?: string; record?: string }, signal?: AbortSignal, reuse = true, ahead = false): Promise<BizPage> {
+  const path = bizPagePath(kind, key);
+  return reuse ? getPaneRead<BizPage>(path, signal, ahead) : getJson<BizPage>(path, signal, ahead);
 }
 
 /** Projection type names (PurchaseOrder, SalesOrder, ...). Anything else fails closed. */
@@ -1598,30 +2183,94 @@ export function isObjectType(t: string): boolean {
 // read if it asks within AHEAD_RECORD_MS, so a click lands on a read already under way or done.
 // Kept for the person who hovered only (key: view-as), dropped on any write and a sign-out; the
 // server decides what each read returns as it does for any other read.
-const AHEAD_RECORD_MS = 5000;
-const recordAhead = new Map<string, { at: number; read: Promise<unknown> }>();
-onSessionReset(() => recordAhead.clear());
-function takeAhead<T>(path: string): Promise<T> | null {
+const AHEAD_RECORD_MS = 15_000;
+const AHEAD_RECORD_MAX = 4;
+const recordAhead = new Map<string, { at: number; read: Promise<unknown>; ctl: AbortController }>();
+export function cancelPrefetchRecords(): void {
+  const pending = [...recordAhead.values()];
+  recordAhead.clear();
+  for (const e of pending) e.ctl.abort();
+}
+onSessionReset(cancelPrefetchRecords);
+function takeAhead<T>(path: string, signal?: AbortSignal): Promise<T> | null {
   const k = readKey(path);
   const hit = recordAhead.get(k);
   if (!hit) return null;
   recordAhead.delete(k);
-  return Date.now() - hit.at < AHEAD_RECORD_MS ? (hit.read as Promise<T>) : null;
+  if (Date.now() - hit.at >= AHEAD_RECORD_MS) {
+    hit.ctl.abort();
+    return null;
+  }
+  if (!signal) return hit.read as Promise<T>;
+  if (signal.aborted) {
+    hit.ctl.abort(signal.reason);
+    return null;
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      hit.ctl.abort(signal.reason);
+      reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    (hit.read as Promise<T>).then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
+
+const RECORD_PREFETCH_DOOR_KIND: Readonly<Record<string, BizKind>> = {
+  PurchaseOrder: "purchase_order",
+  SalesOrder: "sales_order",
+  Customer: "customer",
+  Supplier: "supplier",
+  Product: "product",
+  Batch: "batch",
+  SupplierInvoice: "supplier_invoice",
+  PurchaseInvoice: "supplier_invoice",
+  RelSageApOpenDocument: "supplier_invoice",
+};
 
 /** Read a record's page ahead (its link is hovered or focused), once; a failure is dropped. */
 export function prefetchRecord(type: string, id: string): void {
-  if (!isObjectType(type) || !id || id.length > 700) return;
+  if (shouldSkipPrefetch() || !isObjectType(type) || !id || id.length > 700) return;
+  const doorKind = RECORD_PREFETCH_DOOR_KIND[type];
+  if (doorKind && id.startsWith(`${type}:`)) {
+    warmPaneJson(bizPagePath(doorKind, { record: id }));
+  }
+  const now = Date.now();
+  for (const [key, item] of recordAhead) {
+    if (now - item.at >= AHEAD_RECORD_MS) {
+      recordAhead.delete(key);
+      item.ctl.abort();
+    }
+  }
   const base = `/api/object/${type}/${encodeURIComponent(id)}`;
-  const reads: [string, () => Promise<unknown>][] = [
-    [`${base}?quick=1&core=1`, () => getJson<ObjectPage>(`${base}?quick=1&core=1`)],
-    [`${base}?quick=1`, () => getRead<ObjectPage>(`${base}?quick=1`)],
+  const corePath = `${base}?quick=1&core=1`;
+  const quickPath = `${base}?quick=1`;
+  const reads: [string, (signal: AbortSignal) => Promise<unknown>][] = [
+    [corePath, (s) => shared(readKey(corePath), (ss) => getJson<ObjectPage>(corePath, ss, true), s)],
+    [quickPath, (s) => shared(readKey(quickPath), (ss) => getJson<ObjectPage>(quickPath, ss, true), s)],
   ];
   for (const [path, run] of reads) {
     const k = readKey(path);
     const have = recordAhead.get(k);
-    if (have && Date.now() - have.at < AHEAD_RECORD_MS) continue;
-    const entry = { at: Date.now(), read: run() };
+    if (have && now - have.at < AHEAD_RECORD_MS) continue;
+    while (recordAhead.size >= AHEAD_RECORD_MAX) {
+      const oldest = recordAhead.keys().next().value;
+      if (oldest === undefined) break;
+      const old = recordAhead.get(oldest);
+      recordAhead.delete(oldest);
+      old?.ctl.abort();
+    }
+    const ctl = new AbortController();
+    const entry = { at: now, ctl, read: run(ctl.signal) };
     recordAhead.set(k, entry);
     entry.read.catch(() => {
       if (recordAhead.get(k) === entry) recordAhead.delete(k);
@@ -1629,12 +2278,22 @@ export function prefetchRecord(type: string, id: string): void {
   }
 }
 
+/** Warm a friendly record link (/po/106001, /customer/..., /supplier/...) on hover or pointerdown:
+ * starts the object reads AND the suggest lookup in parallel so opening has zero waterfall. */
+export function prefetchFriendlyRecord(type: string, ref: string): void {
+  if (!isObjectType(type) || !ref || ref.length > 100) return;
+  prefetchRecord(type, ref);
+  void suggest(ref, undefined, 10).catch(() => undefined);
+}
+
 /** A record's page; `quick`: a first read without the checks (`complete` false) to show
  * while the full page is read. */
-export function getObject(type: string, id: string, signal?: AbortSignal, quick = false): Promise<ObjectPage> {
+export function getObject(type: string, id: string, signal?: AbortSignal, quick = false, bypassCache = false): Promise<ObjectPage> {
   if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
   const path = `/api/object/${type}/${encodeURIComponent(id)}${quick ? "?quick=1" : ""}`;
-  return (quick && !signal?.aborted ? takeAhead<ObjectPage>(path) : null) ?? getRead<ObjectPage>(path, signal);
+  const ahead = quick && !bypassCache && !signal?.aborted ? takeAhead<ObjectPage>(path, signal) : null;
+  if (!ahead) return getRead<ObjectPage>(path, signal);
+  return ahead.then((page) => (page?.reading ? getRead<ObjectPage>(path, signal) : page));
 }
 
 /** A record's core read: its own details only (`core`, status "reading"), served before the
@@ -1642,30 +2301,37 @@ export function getObject(type: string, id: string, signal?: AbortSignal, quick 
 export function getObjectCore(type: string, id: string, signal?: AbortSignal): Promise<ObjectPage> {
   if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
   const path = `/api/object/${type}/${encodeURIComponent(id)}?quick=1&core=1`;
-  return (!signal?.aborted ? takeAhead<ObjectPage>(path) : null) ?? getJson<ObjectPage>(path, signal);
+  return (!signal?.aborted ? takeAhead<ObjectPage>(path, signal) : null) ?? shared(readKey(path), (s) => getJson<ObjectPage>(path, s), signal);
+}
+
+export function exploreReadPath(type: string, id: string): string {
+  return `/api/explore/${type}/${encodeURIComponent(id)}`;
 }
 
 /** A record's neighbours one hop out, by kind of link, as this reader may see them (the
  * link explorer). Walking on is this call for a neighbour. */
-export function getExplore(type: string, id: string, signal?: AbortSignal): Promise<Explore> {
+export function getExplore(type: string, id: string, signal?: AbortSignal, ahead = false): Promise<Explore> {
   if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
-  return getJson<Explore>(`/api/explore/${type}/${encodeURIComponent(id)}`, signal);
+  return getFresh<Explore>(exploreReadPath(type, id), 30_000, signal, ahead);
+}
+
+export function historyReadPath(type: string, id: string, cursor?: string | null): string {
+  const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+  if (type === "PurchaseOrder") return `/api/page/history/${encodeURIComponent(id)}${qs}`;
+  return `/api/history/${type}/${encodeURIComponent(id)}${qs}`;
 }
 
 /** A record's change log, newest first, a page at a time (`cursor`: the page before's
  * `next_cursor`), as this reader may read it. */
-export function getHistory(type: string, id: string, cursor?: string | null, signal?: AbortSignal): Promise<RecordHistory> {
+export function getHistory(type: string, id: string, cursor?: string | null, signal?: AbortSignal, ahead = false): Promise<RecordHistory> {
   if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
-  const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-  // a purchase order's tab is read from the served store (one stored read; same shape)
-  if (type === "PurchaseOrder") return getJson<RecordHistory>(`/api/page/history/${encodeURIComponent(id)}${qs}`, signal);
-  return getJson<RecordHistory>(`/api/history/${type}/${encodeURIComponent(id)}${qs}`, signal);
+  return getFresh<RecordHistory>(historyReadPath(type, id, cursor), 30_000, signal, ahead);
 }
 
 /** The record as recorded at a date (its end) or an ISO time with zone. */
 export function getAsOf(type: string, id: string, at: string, signal?: AbortSignal): Promise<RecordAsOf> {
   if (!isObjectType(type) || !id || id.length > 700 || !/^\d{4}-\d{2}-\d{2}/.test(at)) return Promise.reject(new ApiError(404, "not_found"));
-  return getJson<RecordAsOf>(`/api/as-of/${type}/${encodeURIComponent(id)}?at=${encodeURIComponent(at)}`, signal);
+  return getFresh<RecordAsOf>(`/api/as-of/${type}/${encodeURIComponent(id)}?at=${encodeURIComponent(at)}`, 60_000, signal);
 }
 
 /** The slow sections of a record's page, read after its quick first read and merged in
@@ -1685,9 +2351,7 @@ export function getObjectSection(section: SectionName, type: string, id: string,
 
 export type ImpactChange = { kind: "delay"; days: number } | { kind: "out_of_stock" } | { kind: "customer_lost" } | { kind: "price_change"; percent: string };
 
-/** A record's Impact panel, read on demand: what-if (a change walked downstream) or why. */
-export function getImpact(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange, signal?: AbortSignal): Promise<ImpactPanel> {
-  if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
+export function impactReadPath(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange): string {
   const q = new URLSearchParams();
   if (mode === "what_if" && change) {
     q.set("change", change.kind);
@@ -1695,7 +2359,13 @@ export function getImpact(mode: "what_if" | "why", type: string, id: string, cha
     if (change.kind === "price_change") q.set("percent", change.percent);
   }
   const qs = q.toString();
-  return getJson<ImpactPanel>(`/api/object-impact/${mode}/${type}/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`, signal);
+  return `/api/object-impact/${mode}/${type}/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`;
+}
+
+/** A record's Impact panel, read on demand: what-if (a change walked downstream) or why. */
+export function getImpact(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange, signal?: AbortSignal, ahead = false): Promise<ImpactPanel> {
+  if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
+  return getFresh<ImpactPanel>(impactReadPath(mode, type, id, change), 30_000, signal, ahead);
 }
 
 /** `page` with one section merged, as the full page (no `quick`) carries it. */
@@ -1722,16 +2392,20 @@ export function mergeSection(page: ObjectPage, s: ObjectSection): ObjectPage {
   return page;
 }
 
-export function getSource(handle: string, textOffset = 0, signal?: AbortSignal): Promise<SourceView> {
-  if (!handle || handle.length < 3 || handle.length > 2000) return Promise.reject(new ApiError(404, "not_found"));
+export function sourceReadPath(handle: string, textOffset = 0): string {
   const off = Number.isSafeInteger(textOffset) && textOffset > 0 ? `&text_offset=${textOffset}` : "";
-  return getJson<SourceView>(`/api/source?handle=${encodeURIComponent(handle)}${off}`, signal);
+  return `/api/source?handle=${encodeURIComponent(handle)}${off}`;
+}
+
+export function getSource(handle: string, textOffset = 0, signal?: AbortSignal, ahead = false): Promise<SourceView> {
+  if (!handle || handle.length < 3 || handle.length > 2000) return Promise.reject(new ApiError(404, "not_found"));
+  return getFresh<SourceView>(sourceReadPath(handle, textOffset), 60_000, signal, ahead);
 }
 
 /** The records citing a source, as this reader may read them (404 when the source isn't theirs to open). */
 export function getSourceRecords(handle: string, signal?: AbortSignal): Promise<SourceRecords> {
   if (!handle || handle.length < 3 || handle.length > 2000) return Promise.reject(new ApiError(404, "not_found"));
-  return getJson<SourceRecords>(`/api/source/records?handle=${encodeURIComponent(handle)}`, signal);
+  return getFresh<SourceRecords>(`/api/source/records?handle=${encodeURIComponent(handle)}`, 30_000, signal);
 }
 
 /** The app's version, attached to every piece of feedback (never anything else about the browser). */
@@ -1767,18 +2441,18 @@ export async function getFeedback(
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(filters)) if (v !== undefined && v !== "") q.set(k, String(v));
   const tail = q.toString();
-  return (await (await call(`/api/feedback${tail ? `?${tail}` : ""}`, { signal })).json()) as FeedbackList;
+  return getSessionFresh<FeedbackList>(`/api/feedback${tail ? `?${tail}` : ""}`, 30_000, signal);
 }
 
 /** What Ask and Genie asked for that nothing defines, most asked first (the owner and the admins only). */
 export function getGaps(signal?: AbortSignal): Promise<GapList> {
-  return getJson<GapList>("/api/answers/gaps", signal);
+  return getSessionFresh<GapList>("/api/answers/gaps", 30_000, signal);
 }
 
 /** Candidate shared measure definitions captured from usage or proposed for review. */
 export function getMeasureCandidates(status?: MeasureCandidateStatus, signal?: AbortSignal): Promise<MeasureCandidateList> {
   const tail = status ? `?status=${encodeURIComponent(status)}` : "";
-  return getJson<MeasureCandidateList>(`/api/measures/candidates${tail}`, signal);
+  return getSessionFresh<MeasureCandidateList>(`/api/measures/candidates${tail}`, 30_000, signal);
 }
 
 /** Propose a saved chart, accepted answer, or SQL statement as a shared measure definition. */
@@ -1801,7 +2475,7 @@ export async function dismissMeasureCandidate(id: string, body?: MeasureCandidat
 
 /** How the Ask has been doing per day: answers, failures, time and steps (the owner and the admins only). */
 export function getObserved(signal?: AbortSignal): Promise<AskObserved> {
-  return getJson<AskObserved>("/api/answers/observed", signal);
+  return getSessionFresh<AskObserved>("/api/answers/observed", 30_000, signal);
 }
 
 /** Every answer feedback entry of a status, paged through whole (the server pages by 200). */
@@ -1957,6 +2631,35 @@ export async function stopAskRun(conversationId: string): Promise<AskRunStop> {
 
 export type { AskActiveRun };
 
+/**
+ * GET /api/ask/optionality: dynamic Ask modes, slash commands, playbooks/skills,
+ * MCP source scopes, and display formats permitted for the current reader.
+ */
+export async function askOptionality(department?: string, signal?: AbortSignal): Promise<AskOptionalityCatalog> {
+  const qs = department ? `?department=${encodeURIComponent(department)}` : "";
+  const path = `/api/ask/optionality${qs}`;
+  return getSessionFresh<AskOptionalityCatalog>(path, 120_000, signal);
+}
+
+/**
+ * POST /api/ask/optionality/resolve: expand an Ask slash command / optionality bundle.
+ */
+export async function resolveAskOptionality(
+  req: AskOptionalityResolveRequest,
+  signal?: AbortSignal,
+): Promise<AskOptionalityResolution> {
+  viewAsHeader("/api/ask/optionality/resolve", "POST");
+  const res = await fetch("/api/ask/optionality/resolve", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: await headers({ "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw await apiErrorFrom(res);
+  return (await res.json()) as AskOptionalityResolution;
+}
+
 // ---- the work log (operator_api.work_log): everything you did or received, in one place ----
 
 export interface WorkLogFilters {
@@ -1979,30 +2682,41 @@ export function workLogPath(filters: WorkLogFilters = {}): string {
   const tail = q.toString();
   return `/api/work-log${tail ? `?${tail}` : ""}`;
 }
-export function getWorkLog(filters: WorkLogFilters = {}, signal?: AbortSignal): Promise<WorkLogPage> {
-  return getJson<WorkLogPage>(workLogPath(filters), signal);
+export function getWorkLog(filters: WorkLogFilters = {}, signal?: AbortSignal, ahead = false): Promise<WorkLogPage> {
+  return getFresh<WorkLogPage>(workLogPath(filters), 20_000, signal, ahead);
 }
 
 /** The time the Workbench saved you each week (the owner may ask for everyone's): an estimate with its method. */
 /** Your autopilot scorecard per day: prepared, accepted, edited, rejected. */
-export function getAutopilotDays(days = 14, signal?: AbortSignal): Promise<AutopilotScorecard> {
-  return getJson<AutopilotScorecard>(`/api/work-log/autopilot-days?days=${days}`, signal);
+export function getAutopilotDays(days = 14, signal?: AbortSignal, ahead = false): Promise<AutopilotScorecard> {
+  return getFresh<AutopilotScorecard>(`/api/work-log/autopilot-days?days=${days}`, 30_000, signal, ahead);
 }
 
 /** The Trust page: freshness, answer scores, alert precision, autopilot, switches. */
 export function getTrust(signal?: AbortSignal): Promise<TrustPage> {
-  return getJson<TrustPage>("/api/trust", signal);
+  const before = writesSent;
+  const read = getJson<TrustPage>("/api/trust", signal);
+  read.then((got) => {
+    if (writesSent === before) writeSessionFresh("/api/trust", got);
+  }, () => undefined);
+  return read;
 }
 
 export function getTimeSaved(everyone = false, signal?: AbortSignal): Promise<TimeSaved> {
-  return getJson<TimeSaved>(`/api/time-saved${everyone ? "?everyone=true" : ""}`, signal);
+  return getSessionFresh<TimeSaved>(`/api/time-saved${everyone ? "?everyone=true" : ""}`, 30_000, signal);
 }
 
 const threadPath = (thread: string) => `/api/work-log/threads/${thread.split("/").map(encodeURIComponent).join("/")}`;
 
 /** One of your threads and what continuing it reopens. */
 export function getWorkThread(thread: string, signal?: AbortSignal): Promise<WorkLogThread> {
-  return getJson<WorkLogThread>(threadPath(thread), signal);
+  return getFresh<WorkLogThread>(threadPath(thread), 30_000, signal);
+}
+
+/** Hover-prefetch a conversation thread so switching chats in the Ask sidebar opens instantaneously. */
+export function prefetchWorkThread(thread: string): void {
+  if (!thread || shouldSkipPrefetch()) return;
+  warmFreshJson(threadPath(thread), 30_000);
 }
 
 // Hot-tier cache for the unfiltered Ask chats list (per session and view-as, dropped on sign-out,
@@ -2010,10 +2724,60 @@ export function getWorkThread(thread: string, signal?: AbortSignal): Promise<Wor
 // at once and revalidates quietly in the background without blocking `ready`.
 const askChatsKept = new Map<string, AskChats>();
 const askChatsRefreshing = new Set<string>();
+const askChatsPrefetchedAt = new Map<string, { at: number; writes: number }>();
 onSessionReset(() => {
   askChatsKept.clear();
   askChatsRefreshing.clear();
+  askChatsPrefetchedAt.clear();
 });
+
+/** Quietly warm unfiltered Ask chats on hover/focus intent without disturbing active reads. */
+function prefetchAskChats(): Promise<void> {
+  const key = readKey("/api/ask/chats");
+  const pref = askChatsPrefetchedAt.get(key);
+  if (askChatsKept.has(key) && pref && pref.writes === writesSent && Date.now() - pref.at < 30_000) {
+    return Promise.resolve();
+  }
+  const stored = readSessionFreshEntry<AskChats>("/api/ask/chats", 60_000);
+  if (stored) {
+    askChatsKept.set(key, stored.got);
+    askChatsPrefetchedAt.set(key, { at: stored.at, writes: writesSent });
+    return Promise.resolve();
+  }
+  const slotKey = readKey("/api/ask/chats");
+  if (prefetchActive.has(slotKey) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) {
+    return Promise.resolve();
+  }
+  const ctl = new AbortController();
+  prefetchActive.set(slotKey, ctl);
+  const before = writesSent;
+  return shared(`chats ${key}`, (s) => getJson<AskChats>("/api/ask/chats", s, true), ctl.signal)
+    .then((got) => {
+      if (writesSent === before && key === readKey("/api/ask/chats")) {
+        askChatsKept.set(key, got);
+        askChatsPrefetchedAt.set(key, { at: Date.now(), writes: before });
+        writeSessionFresh("/api/ask/chats", got);
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      if (prefetchActive.get(slotKey) === ctl) prefetchActive.delete(slotKey);
+    });
+}
+
+/** Synchronous peek of the unfiltered Ask chats list (in-memory or principal-scoped sessionStorage). */
+export function peekAskChats(): AskChats | undefined {
+  const key = readKey("/api/ask/chats");
+  const hit = askChatsKept.get(key);
+  if (hit) return hit;
+  if (isSsrHydratingInBrowser()) return undefined;
+  const stored = readSessionFreshEntry<AskChats>("/api/ask/chats", 60_000);
+  if (stored) {
+    askChatsKept.set(key, stored.got);
+    return stored.got;
+  }
+  return undefined;
+}
 
 /** Your Ask conversations, pinned first then the most recent; ``q`` searches their names and questions. */
 export async function getAskChats(q?: string, signal?: AbortSignal): Promise<AskChats> {
@@ -2024,13 +2788,21 @@ export async function getAskChats(q?: string, signal?: AbortSignal): Promise<Ask
   const key = readKey("/api/ask/chats");
   const hit = askChatsKept.get(key);
   if (hit) {
+    const pref = askChatsPrefetchedAt.get(key);
+    if (pref && pref.writes === writesSent && Date.now() - pref.at < 30_000) {
+      // Freshly prefetched moments ago: serve cleanly across all mounted consumers until TTL/write
+      return hit;
+    }
     if (!askChatsRefreshing.has(key)) {
       askChatsRefreshing.add(key);
       const before = writesSent;
       void getJson<AskChats>("/api/ask/chats", undefined, true)
         .then(
           (fresh) => {
-            if (writesSent === before && key === readKey("/api/ask/chats")) askChatsKept.set(key, fresh);
+            if (writesSent === before && key === readKey("/api/ask/chats")) {
+              askChatsKept.set(key, fresh);
+              writeSessionFresh("/api/ask/chats", fresh);
+            }
           },
           () => undefined,
         )
@@ -2038,9 +2810,17 @@ export async function getAskChats(q?: string, signal?: AbortSignal): Promise<Ask
     }
     return hit;
   }
+  const stored = readSessionFreshEntry<AskChats>("/api/ask/chats", 60_000);
+  if (stored) {
+    askChatsKept.set(key, stored.got);
+    return stored.got;
+  }
   const before = writesSent;
-  const got = await getJson<AskChats>("/api/ask/chats", signal);
-  if (writesSent === before && key === readKey("/api/ask/chats")) askChatsKept.set(key, got);
+  const got = await shared(`chats ${key}`, (s) => getJson<AskChats>("/api/ask/chats", s), signal);
+  if (writesSent === before && key === readKey("/api/ask/chats")) {
+    askChatsKept.set(key, got);
+    writeSessionFresh("/api/ask/chats", got);
+  }
   return got;
 }
 
@@ -2065,6 +2845,8 @@ export function warmAsk(): void {
       viewAsHeader("/api/ask/warm", "POST");
       const res = await fetch("/api/ask/warm", { method: "POST", credentials: "same-origin", headers: await headers({}) });
       if (res.status === 403 || res.status === 405) warmAskRefused = true;
+      // Release the HTTP/2 stream & response buffer immediately (body is not needed on focus warm-up).
+      void res.body?.cancel();
     } catch { // guard-ok: best-effort session warm-up on focus, never disrupts typing
       return;
     }
@@ -2098,8 +2880,8 @@ export function getMemory(signal?: AbortSignal): Promise<MemoryItems> {
 }
 
 /** The people you work with most and your conversations going, from your own mailbox. */
-export function getMemoryPeople(signal?: AbortSignal): Promise<MemoryPeople> {
-  return getJson<MemoryPeople>("/api/memory/people", signal);
+export function getMemoryPeople(signal?: AbortSignal, ahead = false): Promise<MemoryPeople> {
+  return getFresh<MemoryPeople>("/api/memory/people", 30_000, signal, ahead);
 }
 
 /** Keep something in your own words, or correct one of your items (id). */
@@ -2124,7 +2906,7 @@ export async function forgetMemory(id: number): Promise<void> {
 
 /** The insights you may see: the built-ins, then the ones you pinned or saved. */
 export function getInsights(signal?: AbortSignal): Promise<InsightList> {
-  return getJson<InsightList>("/api/insights", signal);
+  return getSessionFresh<InsightList>("/api/insights", 60_000, signal);
 }
 
 /** How many tiles the one-response dashboard sends whole (about the first screen); the rest are
@@ -2141,7 +2923,12 @@ export type InsightsLine =
 /** What the dashboard showed last (per person and view-as): the next visit draws it at once,
  * then reads again and replaces it. Dropped on sign-out, any write and a view-as change. */
 const insightsKept = new Map<string, { list: InsightList; tiles: Record<string, InsightResult> }>();
-onSessionReset(() => insightsKept.clear());
+let insightsPrefetched: { as: string; idsKey: string; at: number; writes: number; lines: InsightsLine[] } | null = null;
+const INSIGHTS_PREFETCH_TTL_MS = 30_000;
+onSessionReset(() => {
+  insightsKept.clear();
+  insightsPrefetched = null;
+});
 const insightsKeptKey = () => viewingAs()?.key ?? "";
 export function keptInsights(): { list: InsightList; tiles: Record<string, InsightResult> } | undefined {
   return insightsKept.get(insightsKeptKey());
@@ -2157,6 +2944,7 @@ export function keepInsights(list: InsightList, tiles: Record<string, InsightRes
  * it runs gets the lines already read, then the rest. It stops only when the session ends. */
 interface InsightsRun {
   as: string;
+  idsKey: string;
   lines: InsightsLine[];
   listeners: Set<(line: InsightsLine) => void>;
   result: Promise<void>;
@@ -2169,10 +2957,13 @@ onSessionReset(() => {
   insightsRun = null;
 });
 
-async function readInsightsStream(run: InsightsRun, background = false): Promise<void> {
-  // the first INSIGHTS_EAGER tiles come with their stored value; every other tile reads its own
-  // when it nears the view (the page was 484 KB for 40 charts drawn at once)
-  const res = await call(`/api/insights/all/stream?eager=${INSIGHTS_EAGER}`, { signal: run.ctl.signal, ahead: background });
+async function readInsightsStream(run: InsightsRun, background = false, ids?: readonly string[]): Promise<void> {
+  // Stream the exact visible canvas tile IDs when known so every chart on screen arrives in
+  // one parallel response instead of falling through to N follow-up GET /api/insights/{id} calls.
+  const qs = ids !== undefined
+    ? `/api/insights/all/stream?eager=${INSIGHTS_EAGER}&ids=${encodeURIComponent(ids.join(","))}`
+    : `/api/insights/all/stream?eager=${INSIGHTS_EAGER}`;
+  const res = await call(qs, { signal: run.ctl.signal, ahead: background });
   if (!res.body) throw new ApiError(502, "invalid_response");
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -2185,6 +2976,14 @@ async function readInsightsStream(run: InsightsRun, background = false): Promise
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const got = JSON.parse(line) as InsightsLine;
+      if ("list" in got) {
+        seedFresh("/api/insights", got.list, 60_000);
+        writeSessionFresh("/api/insights", got.list);
+      } else if (got.result) {
+        const p = `/api/insights/${encodeURIComponent(got.id)}`;
+        seedFresh(p, got.result, 60_000);
+        writeSessionFresh(p, got.result);
+      }
       run.lines.push(got);
       for (const f of [...run.listeners]) f(got);
     }
@@ -2197,13 +2996,14 @@ async function readInsightsStream(run: InsightsRun, background = false): Promise
   feed(dec.decode() + "\n");
 }
 
-export function streamInsights(on: (line: InsightsLine) => void, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+function startInsightsRun(forceBackground = false, ids?: readonly string[]): InsightsRun {
+  const as = viewingAs()?.key ?? "";
+  const idsKey = ids !== undefined ? ids.join(",") : "*";
   let run = insightsRun;
-  if (!run || run.over || run.as !== (viewingAs()?.key ?? "")) {
-    const background = keptInsights() !== undefined;
-    const made: InsightsRun = { as: viewingAs()?.key ?? "", lines: [], listeners: new Set(), result: Promise.resolve(), ctl: new AbortController(), over: false };
-    made.result = readInsightsStream(made, background).finally(() => {
+  if (!run || run.over || run.as !== as || run.idsKey !== idsKey) {
+    const background = forceBackground || keptInsights() !== undefined;
+    const made: InsightsRun = { as, idsKey, lines: [], listeners: new Set(), result: Promise.resolve(), ctl: new AbortController(), over: false };
+    made.result = readInsightsStream(made, background, ids).finally(() => {
       made.over = true;
       if (insightsRun === made) insightsRun = null;
     });
@@ -2211,7 +3011,45 @@ export function streamInsights(on: (line: InsightsLine) => void, signal?: AbortS
     insightsRun = made;
     run = made;
   }
-  const r = run;
+  return run;
+}
+
+/** Quietly warm the Insights dashboard stream in background without firing deferred tile 425 storms. */
+export function prefetchInsights(ids?: readonly string[]): Promise<void> {
+  const as = viewingAs()?.key ?? "";
+  if (as) return Promise.resolve();
+  const idsKey = ids !== undefined ? ids.join(",") : "*";
+  if (insightsPrefetched && insightsPrefetched.as === as && insightsPrefetched.idsKey === idsKey && insightsPrefetched.writes === writesSent && Date.now() - insightsPrefetched.at < INSIGHTS_PREFETCH_TTL_MS) {
+    return Promise.resolve();
+  }
+  const before = writesSent;
+  const run = startInsightsRun(true, ids);
+  return run.result
+    .then(() => {
+      if (writesSent !== before || (viewingAs()?.key ?? "") !== as) return;
+      let list: InsightList | null = null;
+      const tiles: Record<string, InsightResult> = {};
+      for (const line of run.lines) {
+        if ("list" in line) list = line.list;
+        else if (line.result) tiles[line.id] = line.result;
+      }
+      if (list) {
+        keepInsights(list, tiles);
+        insightsPrefetched = { as, idsKey, at: Date.now(), writes: before, lines: [...run.lines] };
+      }
+    })
+    .catch(() => undefined);
+}
+
+export function streamInsights(on: (line: InsightsLine) => void, signal?: AbortSignal, ids?: readonly string[]): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+  const as = viewingAs()?.key ?? "";
+  const idsKey = ids !== undefined ? ids.join(",") : "*";
+  if (insightsPrefetched && insightsPrefetched.as === as && insightsPrefetched.idsKey === idsKey && insightsPrefetched.writes === writesSent && Date.now() - insightsPrefetched.at < INSIGHTS_PREFETCH_TTL_MS) {
+    for (const line of insightsPrefetched.lines) on(line);
+    return Promise.resolve();
+  }
+  const r = startInsightsRun(false, ids);
   for (const line of [...r.lines]) on(line);
   r.listeners.add(on);
   return new Promise<void>((resolve, reject) => {
@@ -2286,12 +3124,19 @@ export function insightFillDelay(attempt: number): number {
 /** One insight as you read it (kept from your read of the last few minutes; `again`: read
  * now): its statement, rows, chart and the people they name. */
 export async function getInsight(id: string, signal?: AbortSignal, again = false, onStored?: InsightStoredHandler): Promise<InsightResult> {
-  // the server never reads a tile in this request: a stored value comes back at once with its
-  // read time; one with nothing stored yet says so (425, `insight_filling`) while its read runs
-  // in the background, and is asked for again with polite backoff (1.5s -> 3s) up to 90s of
-  // visible time until it is stored. A Refresh gets the stored value at once (`onStored`, so it
-  // stays drawn) and is asked for again until a newer one is stored. Polling pauses while hidden.
+  // the server never reads a tile in a normal dashboard load: a stored value comes back at once
+  // with its read time; one with nothing stored yet says so (425, `insight_filling`) while its
+  // read runs in the background. A tile Refresh (`again=true` with `onStored`) draws the stored
+  // value at once and polls until a newer one is stored. An explicit live run (`again=true`
+  // without `onStored`, such as Triggers/Accuracy "Run now") passes `live=true` so the server
+  // executes the query live and returns the fresh result immediately with true elapsed latency.
+  const basePath = `/api/insights/${encodeURIComponent(id)}`;
+  if (!again) {
+    const cached = peekFresh<InsightResult>(basePath) ?? peekSessionFresh<InsightResult>(basePath, 60_000);
+    if (cached) return cached;
+  }
   const background = quiet();
+  const live = again && !onStored;
   let refreshing = again;
   let old: string | undefined;
   let fillingAttempt = 0;
@@ -2301,9 +3146,15 @@ export async function getInsight(id: string, signal?: AbortSignal, again = false
     let delayMs = INSIGHT_FILL_POLL_MS;
     let countTowardWindow = false;
     try {
-      const path = `/api/insights/${encodeURIComponent(id)}${refreshing ? "?again=true" : ""}`;
-      const got = await (background ? quietly(() => getJson<InsightResult>(path, signal)) : getJson<InsightResult>(path, signal));
-      if (!again || !got.read_at || (old !== undefined && got.read_at !== old)) return got;
+      const query = live ? "?again=true&live=true" : refreshing ? "?again=true" : "";
+      const path = `${basePath}${query}`;
+      const fetchOne = (s?: AbortSignal) => (background ? quietly(() => getJson<InsightResult>(path, s)) : getJson<InsightResult>(path, s));
+      const got = await (!refreshing && !live ? shared(`insight ${readKey(basePath)}`, fetchOne, signal) : fetchOne(signal));
+      if (live || !again || !got.read_at || (old !== undefined && got.read_at !== old)) {
+        seedFresh(basePath, got, 60_000);
+        writeSessionFresh(basePath, got);
+        return got;
+      }
       if (old === undefined) {
         old = got.read_at;
         onStored?.(got);
@@ -2383,6 +3234,61 @@ export async function saveInsight(body: InsightSave): Promise<InsightInfo> {
   return (await res.json()) as InsightInfo;
 }
 
+export interface InsightAnswerSaveItem {
+  title: string;
+  sql?: string | null;
+  measure?: string | null;
+  by?: string | null;
+  chart?: Record<string, unknown> | null;
+}
+
+export interface InsightAnswerSavePayload {
+  title: string;
+  summary?: string;
+  question?: string;
+  items: InsightAnswerSaveItem[];
+}
+
+export interface InsightAnswerPageOut {
+  id: string;
+  title: string;
+  summary?: string | null;
+  question?: string | null;
+  created_at?: string | null;
+  items: InsightInfo[];
+}
+
+/** Save a whole Ask answer (title, summary, charts/queries) as one Insights page for this reader. */
+export async function saveInsightAnswer(body: InsightAnswerSavePayload): Promise<InsightAnswerPageOut> {
+  const res = await call("/api/insights/save-answer", { method: "POST", json: body });
+  return (await res.json()) as InsightAnswerPageOut;
+}
+
+/** List saved Ask answer pages owned by the signed-in reader. */
+export function getInsightPages(signal?: AbortSignal): Promise<{ pages: InsightAnswerPageOut[] }> {
+  return getFresh<{ pages: InsightAnswerPageOut[] }>("/api/insights/pages", 30_000, signal);
+}
+
+/** Delete one saved Ask answer page owned by the signed-in reader. */
+export async function deleteInsightPage(pageId: string): Promise<void> {
+  await call(`/api/insights/pages/${encodeURIComponent(pageId)}`, { method: "DELETE" });
+}
+
+export type InsightWatchCreate = {
+  measure: string;
+  schedule: "hourly" | "daily" | "weekly";
+  above?: number;
+  below?: number;
+  move_pct?: number;
+  days?: number;
+};
+
+/** Create a deterministic SQL threshold or percent-move monitor over a governed measure. */
+export async function createMeasureWatch(body: InsightWatchCreate): Promise<InsightInfo> {
+  const res = await call("/api/insights/watch", { method: "POST", json: body });
+  return (await res.json()) as InsightInfo;
+}
+
 /** A chart you were shown as a file (Excel with a live chart over its rows, PowerPoint, Word or PDF). */
 export async function chartFile(chart: unknown, format: "xlsx" | "pptx" | "docx" | "pdf"): Promise<Blob> {
   const res = await call("/api/charts/file", { method: "POST", json: { chart, format } });
@@ -2408,7 +3314,7 @@ export async function setInsightSchedule(id: string, body: InsightSchedule): Pro
 
 /** What your scheduled insights found that came to you (counts only; open one to read it live). */
 export function getInsightNews(signal?: AbortSignal): Promise<InsightNewsList> {
-  return getJson<InsightNewsList>("/api/insight-news", signal);
+  return getSessionFresh<InsightNewsList>("/api/insight-news", 30_000, signal);
 }
 
 /** Put one away: it leaves Home. */
@@ -2420,7 +3326,7 @@ export async function putAwayInsightNews(runId: string): Promise<void> {
 
 /** Your templates and those shared with you or a role of yours, with the types, fields and roles. */
 export function getTemplates(signal?: AbortSignal, docType?: TemplateDocType): Promise<TemplateList> {
-  return getJson<TemplateList>(`/api/templates${docType ? `?doc_type=${encodeURIComponent(docType)}` : ""}`, signal);
+  return getFresh<TemplateList>(`/api/templates${docType ? `?doc_type=${encodeURIComponent(docType)}` : ""}`, 30_000, signal);
 }
 
 /** The questionnaire answers we gave that any customer may get, ranked against `question`;
@@ -2454,12 +3360,12 @@ export async function fillTemplate(id: number, record?: string | null): Promise<
 
 /** The kinds of document learned from your own sent documents (re-learned daily). */
 export function getLearnedTemplates(signal?: AbortSignal): Promise<LearnedTemplates> {
-  return getJson<LearnedTemplates>("/api/templates/learned", signal);
+  return getFresh<LearnedTemplates>("/api/templates/learned", 60_000, signal);
 }
 
 /** The templates to offer when you start a document of this type. */
 export function suggestTemplates(docType: TemplateDocType, signal?: AbortSignal): Promise<TemplateSuggestions> {
-  return getJson<TemplateSuggestions>(`/api/templates/suggest?doc_type=${encodeURIComponent(docType)}`, signal);
+  return getFresh<TemplateSuggestions>(`/api/templates/suggest?doc_type=${encodeURIComponent(docType)}`, 30_000, signal);
 }
 
 /** Your recurring instructions ("every Monday ..."); only yours. */
@@ -2527,7 +3433,7 @@ export interface SharePointUploadResponse {
 
 /** Known SharePoint document library folders for saving deliverables. */
 export function getSharePointFolders(signal?: AbortSignal): Promise<SharePointFoldersResponse> {
-  return getJson<SharePointFoldersResponse>("/api/sharepoint/folders", signal);
+  return getSessionFresh<SharePointFoldersResponse>("/api/sharepoint/folders", 300_000, signal);
 }
 
 /** Generate or locate an artifact file and upload to SharePoint (or queue an Assist approval draft). */
@@ -2536,4 +3442,307 @@ export async function uploadArtifactToSharePoint(
 ): Promise<SharePointUploadResponse> {
   const res = await call("/api/artifacts/sharepoint-upload", { method: "POST", json: body });
   return (await res.json()) as SharePointUploadResponse;
+}
+
+// ---- Predictive route data prefetcher (pointer-hover/focus intent only, capped <= 2 in flight) ----
+
+const VIEW_AS_PREFETCH_ROUTES = new Set(["/", "/assist", "/meetings"]);
+const PREFETCH_MAX_INFLIGHT = 2;
+const prefetchActive = new Map<string, AbortController>();
+onSessionReset(() => {
+  for (const ctl of prefetchActive.values()) ctl.abort();
+  prefetchActive.clear();
+});
+
+/** True when the browser indicates a metered or slow connection where background prefetching should pause. */
+export function shouldSkipPrefetch(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (!conn) return false;
+  if (conn.saveData) return true;
+  return conn.effectiveType === "slow-2g" || conn.effectiveType === "2g";
+}
+
+function warmSessionJson(path: string, ttlMs: number): void {
+  if (peekSessionFresh(path, ttlMs) !== undefined) return;
+  const k = readKey(path);
+  if (prefetchActive.has(k) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) return;
+  const ctl = new AbortController();
+  prefetchActive.set(k, ctl);
+  void getSessionFresh(path, ttlMs, ctl.signal, true)
+    .catch(() => undefined)
+    .finally(() => {
+      if (prefetchActive.get(k) === ctl) prefetchActive.delete(k);
+    });
+}
+
+function warmReadAheadJson(path: string): void {
+  const k = readKey(path);
+  if (prefetchActive.has(k) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) return;
+  const ctl = new AbortController();
+  prefetchActive.set(k, ctl);
+  readAhead(path, (s) => {
+    if (ctl.signal.aborted) return Promise.reject(ctl.signal.reason);
+    const onAbort = () => ctl.abort();
+    s.addEventListener("abort", onAbort, { once: true });
+    return readPath(path, ctl.signal, true).finally(() => {
+      s.removeEventListener("abort", onAbort);
+      if (prefetchActive.get(k) === ctl) prefetchActive.delete(k);
+    });
+  });
+}
+
+/** Quietly warm lightweight cached GET APIs for a nav route on explicit hover/focus intent
+ * (`X-PLX-Ahead: 1`, strictly capped at <= 2 concurrent requests, never calling heavy/425 endpoints). */
+function savedCanvasInsightIds(): string[] | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const raw = window.localStorage.getItem("plx.insights.bento.v1");
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { canvasIds?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.canvasIds) || parsed.canvasIds.length > 16) return undefined;
+    return parsed.canvasIds.filter((x): x is string => typeof x === "string");
+  } catch {
+    return undefined;
+  }
+}
+
+function warmFreshJson(path: string, ttlMs: number): void {
+  if (shouldSkipPrefetch() || peekFresh(path) !== undefined) return;
+  const k = readKey(path);
+  if (prefetchActive.has(k) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) return;
+  const ctl = new AbortController();
+  prefetchActive.set(k, ctl);
+  void getFresh(path, ttlMs, ctl.signal, true)
+    .catch(() => undefined)
+    .finally(() => {
+      if (prefetchActive.get(k) === ctl) prefetchActive.delete(k);
+    });
+}
+
+function warmPaneJson(path: string): void {
+  if (shouldSkipPrefetch() || peekPane(path) !== undefined) return;
+  const k = readKey(path);
+  if (prefetchActive.has(k) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) return;
+  const ctl = new AbortController();
+  prefetchActive.set(k, ctl);
+  void getPaneRead(path, ctl.signal, true)
+    .catch(() => undefined)
+    .finally(() => {
+      if (prefetchActive.get(k) === ctl) prefetchActive.delete(k);
+    });
+}
+
+/** Quietly warm a source email/Teams/SharePoint/record preview on hover/focus intent. */
+export function prefetchSource(handle: string | null | undefined): void {
+  if (!handle || handle.length < 3 || handle.length > 2000) return;
+  warmFreshJson(sourceReadPath(handle, 0), 60_000);
+}
+
+/** Quietly warm a meeting prep brief on hover/focus intent. */
+export function prefetchMeetingBrief(type: string, id: string): void {
+  if (!type || !id || !BRIEF_TYPES.includes(type)) return;
+  warmFreshJson(meetingBriefPath(type, id), 60_000);
+}
+
+/** Quietly warm a Meetings secondary tab on hover/focus intent. */
+export function prefetchMeetingsTab(view: "upcoming" | "weekly" | "follow-ups", person?: string | null): void {
+  if (shouldSkipPrefetch()) return;
+  if (view === "upcoming") {
+    warmSessionJson("/api/brief/meetings", 60_000);
+  } else if (view === "weekly") {
+    warmFreshJson("/api/brief/weekly", 60_000);
+  } else if (view === "follow-ups") {
+    warmFreshJson(myActionItemsPath(person), 30_000);
+  }
+}
+
+/** Quietly warm a recorded meeting follow-up page on hover/focus intent. */
+export function prefetchMeetingFollowUp(meetingId: string): void {
+  if (!meetingId) return;
+  warmFreshJson(meetingFollowUpPath(meetingId), 30_000);
+}
+
+/** Quietly warm an Assist secondary tab on hover/focus intent. */
+export function prefetchAssistTab(tab: string): void {
+  if (shouldSkipPrefetch()) return;
+  switch (tab) {
+    case "suggestions":
+      if (peekFresh("/api/suggestions") === undefined) {
+        void getSuggestions(undefined, true).catch(() => undefined);
+      }
+      warmPaneJson("/api/actions/state");
+      break;
+    case "workflows":
+      warmSessionJson("/api/assist/workflows", 30_000);
+      break;
+    case "memory":
+      warmPaneJson("/api/memory");
+      warmFreshJson("/api/memory/people", 30_000);
+      break;
+    case "log":
+      warmFreshJson(workLogPath({ limit: 80 }), 20_000);
+      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
+      break;
+    case "actions":
+      warmFreshJson("/api/actions/log", 20_000);
+      break;
+    case "scorecard":
+      warmFreshJson("/api/work-log/autopilot-days?days=14", 30_000);
+      warmSessionJson("/api/time-saved", 30_000);
+      break;
+    case "audit":
+      warmFreshJson("/api/autopilot/audit", 20_000);
+      break;
+    case "switches":
+      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
+      warmPaneJson("/api/teams/connection");
+      break;
+    case "automations":
+      warmSessionJson("/api/assist/workflows", 30_000);
+      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
+      warmPaneJson("/api/teams/connection");
+      break;
+    case "history":
+      warmFreshJson(workLogPath({ limit: 80 }), 20_000);
+      warmFreshJson("/api/actions/log", 20_000);
+      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
+      break;
+    default:
+      break;
+  }
+}
+
+/** Quietly warm a Team person drill-down sheet on hover/focus intent. */
+export function prefetchTeamPerson(key: string): void {
+  if (!key) return;
+  warmFreshJson(teamPersonPath(key), 30_000);
+}
+
+/** Quietly warm a record's History tab on hover/focus intent. */
+export function prefetchRecordHistory(type: string, id: string): void {
+  if (!isObjectType(type) || !id || id.length > 700) return;
+  warmFreshJson(historyReadPath(type, id), 30_000);
+}
+
+/** Quietly warm a record's Link Explorer neighbours on hover/focus intent. */
+export function prefetchExplore(type: string, id: string): void {
+  if (!isObjectType(type) || !id || id.length > 700) return;
+  warmFreshJson(exploreReadPath(type, id), 30_000);
+}
+
+/** Quietly warm a record's Impact panel on hover/focus intent. */
+export function prefetchImpact(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange): void {
+  if (!isObjectType(type) || !id || id.length > 700) return;
+  warmFreshJson(impactReadPath(mode, type, id, change), 30_000);
+}
+
+/** Quietly warm a Records list view / quick filter / page on hover/focus intent. */
+export function prefetchRecordList(view: string, f: RecordListRead = {}): void {
+  if (!view) return;
+  warmSessionJson(recordListPath(view, f), 20_000);
+}
+
+/** Quietly warm a business door page (/api/biz/page) on hover/focus intent. */
+export function prefetchBizPage(kind: BizKind, key: { h?: string; chain?: string; record?: string }): void {
+  warmPaneJson(bizPagePath(kind, key));
+}
+
+/** Quietly warm any internal record/order/meeting href on hover/focus intent. */
+export function prefetchRecordHref(href: string | null | undefined): void {
+  if (!href || shouldSkipPrefetch()) return;
+  const trimmed = href.trim();
+  if (!trimmed.startsWith("/")) return;
+  try {
+    const u = new URL(trimmed, "http://x");
+    const path = u.pathname;
+    const obj = /^\/object\/([A-Za-z][A-Za-z0-9_]{0,59})\/([^/]+)\/?$/.exec(path);
+    if (obj) {
+      prefetchRecord(obj[1], decodeURIComponent(obj[2]));
+      return;
+    }
+    const friendly = /^\/(po|order|customer|supplier|product|batch)\/([^/]+)\/?$/.exec(path);
+    if (friendly) {
+      const map: Record<string, string> = {
+        po: "PurchaseOrder",
+        order: "SalesOrder",
+        customer: "Customer",
+        supplier: "Supplier",
+        product: "Product",
+        batch: "Batch",
+      };
+      prefetchFriendlyRecord(map[friendly[1]], decodeURIComponent(friendly[2]));
+      return;
+    }
+    if (path === "/order" || path === "/account") {
+      const kind = u.searchParams.get("kind") as BizKind | null;
+      const h = u.searchParams.get("h") ?? undefined;
+      const chain = u.searchParams.get("chain") ?? undefined;
+      if (kind && (h || chain)) prefetchBizPage(kind, { h, chain });
+      return;
+    }
+    const mtg = /^\/meetings\/([^/]+)\/?$/.exec(path);
+    if (mtg) {
+      prefetchMeetingFollowUp(decodeURIComponent(mtg[1]));
+    }
+  } catch {
+    // ignore malformed href
+  }
+}
+
+export function prefetchRouteData(href: string): void {
+  if (shouldSkipPrefetch()) return;
+  const route = href.split(/[?#]/)[0] || "/";
+  if (viewingAs() && !VIEW_AS_PREFETCH_ROUTES.has(route)) return;
+
+  switch (route) {
+    case "/":
+      warmSessionJson("/api/home", 60_000);
+      warmSessionJson("/api/assist/jobs", 30_000);
+      break;
+    case "/ask":
+      warmSessionJson("/api/home", 60_000);
+      void prefetchAskChats();
+      break;
+    case "/assist":
+      warmSessionJson("/api/assist/jobs", 30_000);
+      warmSessionJson("/api/assist/workflows", 30_000);
+      break;
+    case "/insights": {
+      const ids = savedCanvasInsightIds();
+      if (ids !== undefined) {
+        void prefetchInsights(ids);
+      } else {
+        warmSessionJson("/api/insights", 60_000);
+      }
+      break;
+    }
+    case "/artifacts":
+      warmSessionJson("/api/sharepoint/folders", 300_000);
+      warmSessionJson("/api/insights", 60_000);
+      break;
+    case "/records":
+      warmSessionJson("/api/records/views", 120_000);
+      warmSessionJson("/api/records/list?view=purchase_orders&q=&offset=0&facets=true", 20_000);
+      break;
+    case "/quality":
+      warmSessionJson("/api/records/list?view=batches&q=&offset=0&facets=true&sort=realized_date&direction=desc", 20_000);
+      break;
+    case "/meetings":
+      warmSessionJson("/api/brief/meetings", 60_000);
+      break;
+    case "/team":
+      warmSessionJson("/api/team", 30_000);
+      warmSessionJson("/api/workload", 30_000);
+      break;
+    case "/data-health":
+      warmSessionJson("/api/data-health", 30_000);
+      warmReadAheadJson("/api/trust");
+      break;
+    case "/ops":
+      warmReadAheadJson("/api/ops/status");
+      break;
+    default:
+      break;
+  }
 }

@@ -49,10 +49,12 @@ Evidence label of tests: ``isolated-fixture``.
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from operating.cited_reads import CitedReads, text_of
@@ -388,11 +390,14 @@ def declared_links() -> frozenset[str] | None:
 # ------------------------------------------------------------------------------- alerts
 
 def _cite_handles(gap: Mapping[str, Any]) -> list[str]:
-    out = []
+    out: list[str] = []
     for group in gap.get("groups") or ():
         for cite in group or ():
             if isinstance(cite, (list, tuple)) and cite and isinstance(cite[0], str):
                 out.append(cite[0])
+    for cite in gap.get("citations") or ():
+        if isinstance(cite, str) and cite:
+            out.append(cite)
     return list(dict.fromkeys(out))
 
 
@@ -414,13 +419,107 @@ def alert_label(kind: str) -> str:
         return kind.replace("_", " ")
 
 
-def _alert_rows(gaps: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+_BRIEF_RECHECK_NOTE_RE = re.compile(
+    r"\s*\(not rechecked since the rules changed[^)]*\)", re.IGNORECASE,
+)
+_BRIEF_RAW_TABLES: tuple[tuple[Any, str], ...] = (
+    (re.compile(r"\bSage\s+Oe\s+invoice\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales invoices"),
+    (re.compile(r"\bSage\s+Oe\s+order\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales orders"),
+    (re.compile(r"\bSage\s+Ar\s+customers?\b", re.IGNORECASE), "Sage customers"),
+    (re.compile(r"\bSage\s+Po\s+purchase\s+order(?:s|\s+header|\s+detail)?\b", re.IGNORECASE), "Sage purchase orders"),
+    (re.compile(r"\bsage\.oe_inv_[hd]\b", re.IGNORECASE), "Sage sales invoices"),
+    (re.compile(r"\bsage\.oe_ord_[hd]\b", re.IGNORECASE), "Sage sales orders"),
+)
+
+
+def _clean_brief_prose(text: Any) -> str:
+    """Strip internal rule-recheck annotations and raw ERP table names from Weekly Review
+    and brief prose."""
+    out = str(text or "").strip()
+    if not out:
+        return ""
+    out = _BRIEF_RECHECK_NOTE_RE.sub("", out)
+    for pat, repl in _BRIEF_RAW_TABLES:
+        out = pat.sub(repl, out)
+    return " ".join(out.split()).strip()
+
+
+def _alert_subject_from_gap(g: Mapping[str, Any], reads: Any = None) -> str:
+    """Build a concrete, human-readable subject identifier (batch code, assembly order,
+    product, customer, PO/SO number) for a Weekly Review / brief alert row so rows never
+    render anonymously as 10 identical generic alert labels."""
+    parts: list[str] = []
+    ev = g.get("event") if isinstance(g.get("event"), Mapping) else {}
+    subj = str(g.get("subject_label") or "").strip()
+    oid = g.get("object_id") if isinstance(g.get("object_id"), str) else None
+
+    for key, prefix in (
+        ("batch_code", "Batch "),
+        ("lot_number", "Lot "),
+        ("assembly_order", "AO "),
+        ("assembly_number", "AO "),
+        ("work_order", "WO "),
+        ("po_number", "PO "),
+        ("order_number", "SO "),
+        ("invoice_number", "Invoice "),
+        ("document_number", "Doc "),
+    ):
+        val = str(ev.get(key) or "").strip()
+        if val:
+            label = val if val.lower().startswith(prefix.strip().lower()) else f"{prefix}{val}"
+            parts.append(label)
+            break
+
+    if not parts and subj:
+        parts.append(subj)
+    elif not parts and oid:
+        if reads is not None and callable(getattr(reads, "label", None)):
+            try:
+                resolved_label = str(reads.label(oid)[0] or "").strip()
+                if resolved_label and resolved_label != oid:
+                    parts.append(resolved_label)
+            except Exception:  # noqa: BLE001 - fall back to object_id tail
+                pass
+        if not parts and ":" in oid:
+            otype, tail = oid.split(":", 1)
+            code = tail.rsplit(":", 1)[-1].strip()
+            if code and not re.fullmatch(r"[0-9a-f-]{24,36}", code, re.I):
+                parts.append(f"{otype} {code}" if otype in ("Batch", "Lot") and not code.lower().startswith(otype.lower()) else code)
+
+    product = str(ev.get("product") or ev.get("item_name") or ev.get("product_name") or "").strip()
+    customer = str(ev.get("customer") or ev.get("customer_name") or "").strip()
+    supplier = str(ev.get("supplier") or ev.get("supplier_name") or "").strip()
+    primary_low = " ".join(parts).lower()
+    if product and product.lower() not in primary_low:
+        parts.append(product)
+    party = customer or supplier
+    if party and party.lower() not in " ".join(parts).lower():
+        parts.append(party)
+    return " — ".join(p for p in parts if p)
+
+
+def _alert_rows(gaps: Iterable[Mapping[str, Any]], reads: Any = None) -> list[dict[str, Any]]:
     ranked = sorted(gaps, key=lambda g: (
         PRIORITY.get(str((g.get("follow_up") or {}).get("priority")), 3),
         -int((g.get("follow_up") or {}).get("days_late") or 0), str(g.get("id"))))
-    return [_row(alert_label(str(g.get("kind"))), detail=_clip(g.get("summary"), 300),
-                 object_id=g.get("object_id") if isinstance(g.get("object_id"), str) else None,
-                 sources=_cite_handles(g)) for g in ranked]
+    out: list[dict[str, Any]] = []
+    for g in ranked:
+        kind_lbl = alert_label(str(g.get("kind")))
+        detail = _clean_brief_prose(_clip(g.get("summary"), 300))
+        subj = _alert_subject_from_gap(g, reads=reads) if reads is not None else ""
+        if subj:
+            label = subj if subj.lower() in detail.lower() else f"{kind_lbl}: {subj}"
+            if kind_lbl.lower() in subj.lower():
+                label = subj
+        else:
+            label = kind_lbl
+        out.append(_row(
+            _clip(label, MAX_TEXT) or kind_lbl,
+            detail=detail,
+            object_id=g.get("object_id") if isinstance(g.get("object_id"), str) else None,
+            sources=_cite_handles(g),
+        ))
+    return out
 
 
 UNREAD_NOTE = ("Your alert list could not be read, so nothing is shown here; this section "
@@ -440,11 +539,13 @@ def alerts_read(alerts: Mapping[str, Any] | None, reads: "Reads") -> bool:
 
 def _alert_section(key: str, title: str, gaps: Iterable[Mapping[str, Any]], read: bool, *,
                    limit: int | None = None, note: str | None = None,
-                   figures: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                   figures: list[dict[str, Any]] | None = None,
+                   reads: Any = None) -> dict[str, Any]:
     if not read:
         return _section(key, title, [], state="unread", note=UNREAD_NOTE)
-    rows = _alert_rows(gaps)
-    return _section(key, title, rows[:limit] if limit else rows, note=note, figures=figures)
+    rows = _alert_rows(gaps, reads=reads)
+    return _section(key, title, rows[:limit] if limit else rows,
+                    note=_clean_brief_prose(note) if note else note, figures=figures)
 
 
 def gate_alerts(gaps: list[Mapping[str, Any]], decide: Decide | None
@@ -464,11 +565,20 @@ def gate_alerts(gaps: list[Mapping[str, Any]], decide: Decide | None
 
 def visible_alerts(alerts: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
     """The reader's trimmed inbox alerts (already decided for this reader), only well-formed
-    ones carrying a citation."""
+    ones carrying a citation, excluding tiny sub-floor ``customer_demand_drop`` accounts."""
     if not isinstance(alerts, Mapping) or alerts.get("status") != "read":
         return []
-    return [g for g in alerts.get("gaps") or () if isinstance(g, Mapping)
-            and isinstance(g.get("kind"), str) and _cite_handles(g)]
+    from operating.pg.alerts import is_below_demand_drop_floor
+    out: list[Mapping[str, Any]] = []
+    for g in alerts.get("gaps") or ():
+        if not (isinstance(g, Mapping) and isinstance(g.get("kind"), str) and _cite_handles(g)):
+            continue
+        if is_below_demand_drop_floor(
+            rule=g.get("kind"), kind=g.get("kind"), text=g.get("summary") or "",
+        ):
+            continue
+        out.append(g)
+    return out
 
 
 # ------------------------------------------------------------------------ people guard
@@ -1465,7 +1575,7 @@ def upcoming_meetings_pg(pg: Any, held: Iterable[str], *,
         "SELECT handle, object_ids, start_at, end_at, subject, organizer, attendees, "
         "location, is_cancelled, is_online, is_organizer, is_all_day, ical_uid, "
         "mailbox, audience_keys, rec_marks, customers, suppliers "
-        "FROM biz.meetings "
+        f"FROM {_comms_rel('meetings', named=True)} "
         "WHERE start_at >= %s AND start_at < %s "
         "AND COALESCE(excluded, false) = false "
         "AND COALESCE(is_cancelled, false) = false "
@@ -1481,6 +1591,9 @@ def upcoming_meetings_pg(pg: Any, held: Iterable[str], *,
          location, is_cancelled, is_online, is_organizer, is_all_day, ical_uid,
          mailbox, audience_keys, rec_marks, customers, suppliers) = r
         if is_cancelled or start_at is None:
+            continue
+        subj_low = str(subject or "").strip().lower()
+        if subj_low.startswith(("canceled:", "cancelled:")):
             continue
         auds = [str(a) for a in (audience_keys or ()) if a]
         if not auds or not all(may_read(a) for a in auds):
@@ -1707,10 +1820,30 @@ def _delta(now: Decimal | int | None, before: Decimal | int | None) -> str | Non
                                                 change.quantize(Decimal(1)), "f")
 
 
+def _sql_row_cells(row: Any) -> Sequence[Any] | None:
+    """Extract positional cell values from either a live ``plx.sql`` row dict
+    (``{"cite": ..., "cells": [...]}``) or a raw list/tuple row."""
+    if isinstance(row, Mapping):
+        cells = row.get("cells")
+        return cells if isinstance(cells, (list, tuple)) else None
+    if isinstance(row, (list, tuple)):
+        return row
+    return None
+
+
+def _sql_cell_value(cell: Any) -> Any:
+    if isinstance(cell, bool) or cell is None:
+        return cell
+    if isinstance(cell, Mapping) and "untrusted_text" in cell:
+        return cell.get("untrusted_text")
+    return cell
+
+
 def _on_time_sql(reads: Reads, start: date, end: date) -> dict[str, Any] | None:
-    """Read weekly shipments on-time counts in one door-guarded ``plx.sql`` statement over
-    the typed ``shipments`` view (PLAN-P2-A5). Returns None when ``plx.sql`` or the
-    ``shipments`` view is unavailable so ``_on_time`` falls back to ``plx.find``."""
+    """Read weekly shipments on-time counts in door-guarded ``plx.sql`` over the typed
+    ``shipments`` view (PLAN-P2-A5), following ``continue.next`` pagination so full weeks
+    are counted accurately. Returns None when ``plx.sql`` or the ``shipments`` view is
+    unavailable so ``_on_time`` falls back to ``plx.find``."""
     out = reads.call("plx.sql", {
         "sql": (f"SELECT ship_date, required_date, on_time, handle FROM shipments "
                 f"WHERE ship_date >= '{start.isoformat()}' AND ship_date < '{end.isoformat()}' "
@@ -1729,25 +1862,48 @@ def _on_time_sql(reads: Reads, start: date, end: date) -> dict[str, Any] | None:
     except ValueError:
         return None
     on, late, undated, sources, late_sources = 0, 0, 0, [], []
-    for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) <= max(i_on, i_handle):
-            continue
-        verdict = row[i_on]
-        handle = row[i_handle] if isinstance(row[i_handle], str) else None
-        if verdict is None:
-            undated += 1
-        elif verdict in (True, "true", "t", 1):
-            on += 1
-            if handle:
-                sources.append(handle)
-        elif verdict in (False, "false", "f", 0):
-            late += 1
-            if handle:
-                sources.append(handle)
-                late_sources.append(handle)
-        else:
-            undated += 1
-    partial = bool(out.get("truncated") or out.get("more") or reads.cited.over())
+    partial = False
+    page_out: Mapping[str, Any] = out
+    for _page in range(25):
+        page_rows = page_out.get("rows")
+        if not isinstance(page_rows, list):
+            partial = True
+            break
+        for row in page_rows:
+            cells = _sql_row_cells(row)
+            if cells is None or len(cells) <= max(i_on, i_handle):
+                continue
+            verdict = _sql_cell_value(cells[i_on])
+            raw_handle = _sql_cell_value(cells[i_handle])
+            handle = raw_handle if isinstance(raw_handle, str) and raw_handle else None
+            if verdict is None:
+                undated += 1
+            elif verdict in (True, "true", "t", 1, "1"):
+                on += 1
+                if handle:
+                    sources.append(handle)
+            elif verdict in (False, "false", "f", 0, "0"):
+                late += 1
+                if handle:
+                    sources.append(handle)
+                    late_sources.append(handle)
+            else:
+                undated += 1
+        cont = page_out.get("continue")
+        nxt = cont.get("next") if isinstance(cont, Mapping) else None
+        if not isinstance(nxt, Mapping) or not nxt.get("page"):
+            partial = bool(page_out.get("truncated") or page_out.get("more") or reads.cited.over())
+            break
+        if reads.cited.over():
+            partial = True
+            break
+        nxt_out = reads.call("plx.sql", dict(nxt))
+        if not isinstance(nxt_out, Mapping) or nxt_out.get("error"):
+            partial = True
+            break
+        page_out = nxt_out
+    else:
+        partial = True
     return {"on_time": on, "late": late, "undated": undated, "partial": partial,
             "sources": sources, "late_sources": late_sources}
 
@@ -1827,12 +1983,155 @@ def _pct(part: int, whole: int) -> Decimal | None:
     return (Decimal(part) * 100 / Decimal(whole)).quantize(Decimal("0.1"))
 
 
+def _sql_handles(value: Any) -> list[str]:
+    raw = _sql_cell_value(value)
+    if isinstance(raw, (list, tuple)):
+        return [h for h in raw if isinstance(h, str) and h]
+    return []
+
+
+_COUNT_SQL_VIEW: dict[tuple[str, str], tuple[str, str]] = {
+    ("SalesOrder", "order_date"): ("sales_orders", "COALESCE(of_record, true)"),
+    ("Shipment", "ship_date"): ("shipments", "NOT COALESCE(pilot, false)"),
+    ("SalesInvoice", "invoice_date"): ("sales_invoices", "NOT COALESCE(pilot, false)"),
+}
+
+
+def _counts_sql(reads: Reads, object_type: str, prop: str,
+                before: date, start: date, end: date
+                ) -> tuple[tuple[int, list[str], bool], tuple[int, list[str], bool]] | None:
+    """Count records in ``[start, end)`` and ``[before, start)`` in ONE door-guarded
+    ``plx.sql`` statement over the typed business views (avoiding two multi-second
+    ``plx.aggregate`` EAV scans). Returns ``None`` when ``plx.sql`` or the view is
+    unavailable so the caller falls back to ``_count``."""
+    spec = _COUNT_SQL_VIEW.get((object_type, prop))
+    if spec is None or reads.cited.over():
+        return None
+    view, extra = spec
+    s0, s1, s2 = before.isoformat(), start.isoformat(), end.isoformat()
+    out = reads.call("plx.sql", {
+        "sql": (
+            f"SELECT count(*) FILTER (WHERE {prop} >= '{s1}' AND {prop} < '{s2}') AS now_n, "
+            f"count(*) FILTER (WHERE {prop} >= '{s0}' AND {prop} < '{s1}') AS prev_n, "
+            f"(array_agg(handle ORDER BY {prop} DESC, handle) "
+            f"FILTER (WHERE {prop} >= '{s1}' AND {prop} < '{s2}'))[1:{MAX_SOURCES}] AS now_h, "
+            f"(array_agg(handle ORDER BY {prop} DESC, handle) "
+            f"FILTER (WHERE {prop} >= '{s0}' AND {prop} < '{s1}'))[1:{MAX_SOURCES}] AS prev_h "
+            f"FROM {view} WHERE {prop} >= '{s0}' AND {prop} < '{s2}' AND {extra}"
+        )
+    })
+    if not isinstance(out, Mapping) or out.get("error"):
+        return None
+    rows = out.get("rows")
+    if not isinstance(rows, list) or len(rows) != 1:
+        return None
+    cells = _sql_row_cells(rows[0])
+    if cells is None or len(cells) < 4:
+        return None
+    now_v = _decimal(_sql_cell_value(cells[0]))
+    prev_v = _decimal(_sql_cell_value(cells[1]))
+    if now_v is None or prev_v is None:
+        return None
+    return (
+        (int(now_v), _sql_handles(cells[2]), False),
+        (int(prev_v), _sql_handles(cells[3]), False),
+    )
+
+
+def _sums_sql(reads: Reads, before: date, start: date, end: date
+              ) -> tuple[dict[str, tuple[Decimal, list[str]]],
+                         dict[str, tuple[Decimal, list[str]]]] | None:
+    """Sum ``SalesInvoice.total`` by currency for ``[start, end)`` and ``[before, start)``
+    in ONE door-guarded ``plx.sql`` statement over ``sales_invoices``. Falls back to
+    ``_sums`` when ``plx.sql`` is unavailable or any row's amount is masked/NULL."""
+    if reads.cited.over():
+        return None
+    s0, s1, s2 = before.isoformat(), start.isoformat(), end.isoformat()
+    out = reads.call("plx.sql", {
+        "sql": (
+            f"SELECT CASE WHEN invoice_date >= '{s1}' THEN 'now' ELSE 'prev' END AS bucket, "
+            "upper(btrim(total_currency)) AS cur, "
+            "sum(total) AS total, "
+            "count(*) FILTER (WHERE total IS NULL) AS hidden_cnt, "
+            f"(array_agg(handle ORDER BY invoice_date DESC, handle))[1:{MAX_SOURCES}] AS handles "
+            f"FROM sales_invoices WHERE invoice_date >= '{s0}' AND invoice_date < '{s2}' "
+            "AND NOT COALESCE(pilot, false) GROUP BY 1, 2"
+        )
+    })
+    if not isinstance(out, Mapping) or out.get("error"):
+        return None
+    rows = out.get("rows")
+    if not isinstance(rows, list):
+        return None
+    this: dict[str, tuple[Decimal, list[str]]] = {}
+    last: dict[str, tuple[Decimal, list[str]]] = {}
+    for row in rows:
+        cells = _sql_row_cells(row)
+        if cells is None or len(cells) < 5:
+            return None
+        bucket = _sql_cell_value(cells[0])
+        cur = _clip(_sql_cell_value(cells[1]), 3)
+        total = _decimal(_sql_cell_value(cells[2]))
+        hidden = _decimal(_sql_cell_value(cells[3]))
+        if hidden is not None and int(hidden) > 0:
+            return None   # masked/unknown amount: let plx.aggregate decide faithfully
+        if not isinstance(cur, str) or len(cur) != 3:
+            continue
+        if total is None:
+            return None
+        handles = _sql_handles(cells[4])
+        target = this if bucket == "now" else last
+        prev = target.get(cur.upper(), (Decimal(0), []))
+        target[cur.upper()] = (prev[0] + total, prev[1] + handles)
+    return this, last
+
+
+def _cash_aging_sql(reads: Reads, view: str, label: str) -> list[dict[str, Any]] | None:
+    """Sum open aged AR/AP balances by currency in ONE door-guarded ``plx.sql`` statement
+    over ``customer_balances`` or ``supplier_balances``. Returns ``None`` to fall back to
+    ``plx.aggregate`` if ``plx.sql`` fails or any row's balance is masked."""
+    if reads.cited.over():
+        return None
+    out = reads.call("plx.sql", {
+        "sql": (
+            "SELECT upper(btrim(amount_due_currency)) AS cur, "
+            "sum(amount_due) AS total, "
+            "count(*) FILTER (WHERE amount_due IS NULL) AS hidden_cnt, "
+            f"(array_agg(handle ORDER BY amount_due DESC NULLS LAST, handle))[1:{MAX_SOURCES}] AS handles "
+            f"FROM {view} GROUP BY 1 ORDER BY 1"
+        )
+    })
+    if not isinstance(out, Mapping) or out.get("error"):
+        return None
+    rows = out.get("rows")
+    if not isinstance(rows, list):
+        return None
+    figs: list[dict[str, Any]] = []
+    for row in rows:
+        cells = _sql_row_cells(row)
+        if cells is None or len(cells) < 4:
+            return None
+        cur = _clip(_sql_cell_value(cells[0]), 3)
+        total = _decimal(_sql_cell_value(cells[1]))
+        hidden = _decimal(_sql_cell_value(cells[2]))
+        if hidden is not None and int(hidden) > 0:
+            return None
+        if isinstance(cur, str) and len(cur) == 3 and total is not None:
+            figs.append(_figure(label, _money(total), unit="money",
+                                currency=cur.upper(), sources=_sql_handles(cells[3])))
+    return figs
+
+
 def _cash(reads: Reads, today: date) -> list[dict[str, Any]]:
     figures = []
-    for otype, label in (("AgedReceivable", "Owed to us (aged receivables)"),
-                         ("AgedPayable", "We owe (aged payables)")):
+    for otype, view, label in (("AgedReceivable", "customer_balances", "Owed to us (aged receivables)"),
+                               ("AgedPayable", "supplier_balances", "We owe (aged payables)")):
         if reads.cited.over():
             break
+        via_sql = _cash_aging_sql(reads, view, label)
+        if via_sql is not None:
+            figures.extend(via_sql)
+            continue
         out = reads.call("plx.aggregate", {"object_type": otype, "group_by": ["currency"],
                                            "measure": {"op": "sum", "property": "balance_due"}})
         if _failed(reads, otype, out):
@@ -1887,8 +2186,12 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
     for label, otype, prop in (("Orders booked", "SalesOrder", "order_date"),
                                ("Orders shipped", "Shipment", "ship_date"),
                                ("Invoices issued", "SalesInvoice", "invoice_date")):
-        now_n, last_n = _count(reads, otype, prop, start, end), \
-            _count(reads, otype, prop, before, start)
+        via_sql = _counts_sql(reads, otype, prop, before, start, end)
+        if via_sql is not None:
+            now_n, last_n = via_sql
+        else:
+            now_n, last_n = _count(reads, otype, prop, start, end), \
+                _count(reads, otype, prop, before, start)
         partial |= bool((now_n and now_n[2]) or (last_n and last_n[2]))
         figures.append(_figure(label, str(now_n[0]) if now_n else None, unit="records",
                                previous=str(last_n[0]) if last_n else None,
@@ -1899,8 +2202,12 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
                                      "at least this many (a partial count)" if now_n[2]
                                      else None)))
     if reads.finance():
-        this, last = (_sums(reads, "SalesInvoice", "invoice_date", "total_amount", start, end),
-                      _sums(reads, "SalesInvoice", "invoice_date", "total_amount", before, start))
+        sums_sql = _sums_sql(reads, before, start, end)
+        if sums_sql is not None:
+            this, last = sums_sql
+        else:
+            this, last = (_sums(reads, "SalesInvoice", "invoice_date", "total_amount", start, end),
+                          _sums(reads, "SalesInvoice", "invoice_date", "total_amount", before, start))
         for currency in sorted(set(this or {}) | set(last or {})):
             a, b = (this or {}).get(currency), (last or {}).get(currency)
             figures.append(_figure(f"Invoiced ({currency})", _money(a[0]) if a else
@@ -1962,29 +2269,29 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
                       f", compared with the week of {before.isoformat()}."),
         _alert_section("late_pos", "Late purchase orders (open now)", late_pos, inbox,
                        figures=[_figure("Late purchase orders", str(len(late_pos)),
-                                        unit="records")] if late_pos else []),
+                                        unit="records")] if late_pos else [], reads=reads),
         _alert_section("slips", "Top slips and their reasons", slips, inbox, limit=TOP_ALERTS,
-                       note="Each reason is the alert's own cited summary."),
+                       note="Each reason is the alert's own cited summary.", reads=reads),
         _alert_section("alert_flow", "Alerts opened and closed", [
             g for g in every if _in_week(g.get("first_seen"), start, end)], inbox,
             limit=TOP_ALERTS, figures=flow,
-            note="Counted over your alert list; the rows are alerts first seen this week."),
-        _alert_section("top_alerts", "Top alerts", top, inbox, limit=TOP_ALERTS),
+            note="Counted over your alert list; the rows are alerts first seen this week.", reads=reads),
+        _alert_section("top_alerts", "Top alerts", top, inbox, limit=TOP_ALERTS, reads=reads),
         (_alert_section("cash", "Cash, AR and AP aging", aging, inbox,
                         figures=_cash(reads, today),
-                        note="Aged balances as captured now, and the aging alerts open now.")
+                        note="Aged balances as captured now, and the aging alerts open now.", reads=reads)
          if reads.finance() else _finance_marked("cash", "Cash, AR and AP aging")),
         (_alert_section("margin", "Margin movers", margin, inbox,
                         note=("Margin signals from the margin and price alerts open now; a "
                               "per-week margin figure needs a per-week cost basis the store "
-                              "does not hold yet."))
+                              "does not hold yet."), reads=reads)
          if reads.finance() else _finance_marked("margin", "Margin movers")),
-        _alert_section("suppliers", "Supplier reliability", suppliers, inbox),
+        _alert_section("suppliers", "Supplier reliability", suppliers, inbox, reads=reads),
         (_withheld("commitments_missed", "Promises missed") if blocked else
-         _alert_section("commitments_missed", "Promises missed", missed, inbox)),
+         _alert_section("commitments_missed", "Promises missed", missed, inbox, reads=reads)),
         (_withheld("asks", "Top customer asks") if blocked else
-         _alert_section("asks", "Top customer asks", asks, inbox, limit=TOP_ALERTS)),
-        _alert_section("quality", "Quality holds", quality, inbox),
+         _alert_section("asks", "Top customer asks", asks, inbox, limit=TOP_ALERTS, reads=reads)),
+        _alert_section("quality", "Quality holds", quality, inbox, reads=reads),
     ]
     sections = finish(sections, decide, reads)
     return {"schema": WEEKLY_SCHEMA, "kind": "weekly",

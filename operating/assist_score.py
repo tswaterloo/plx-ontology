@@ -18,6 +18,7 @@ from pathlib import Path
 import sys
 import tempfile
 from typing import Any, Iterable, Mapping, Optional, Sequence
+from operating.crypto import app_seal
 
 MESSAGE_ACT_KINDS = frozenset({"reply", "forward", "new_message", "send_document", "attach", "follow_up"})
 
@@ -352,11 +353,13 @@ def fetch_from_postgres(dsn: str, *, days: int = 7) -> tuple[list[dict[str, Any]
     since = datetime.now(timezone.utc) - timedelta(days=days)
     with psycopg.connect(dsn, row_factory=dict_row, options="-c default_transaction_read_only=on") as conn:
         with conn.cursor() as cur:
+            from operating.crypto import comms
+            comms.attach(conn)   # the session's keys: the plan is opened in the statement
             cur.execute(
-                """
+                f"""
                 SELECT matter_id, owner_person, kind, subject_key, sources, basis_at,
                        next_act, counterpart, state, plan, plan_status
-                FROM assist.matters
+                FROM {app_seal.relation("assist.matters", named=True)}
                 WHERE basis_at >= %s
                   AND next_act IS NOT NULL
                   AND next_act <> 'nothing'

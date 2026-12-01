@@ -954,11 +954,32 @@ class WarmMixin:
                 checks.submit(reader, decide, priority=ACCESS_WARM_PRIORITY)
         return True
 
+    def _dispatch_me_warm(self, reader: Reader) -> None:
+        """Run ``me()``'s read-ahead / prewarm / remember hooks on a deduplicated background
+        thread per reader so ``GET /api/me`` returns immediately (< 5 ms)."""
+        key = getattr(reader, "key", None) or id(reader)
+        with self._lock:
+            inflight = self.__dict__.setdefault("_me_warm_inflight", set())
+            if key in inflight:
+                return
+            inflight.add(key)
+
+        def _run() -> None:
+            try:
+                for fn in (self.warm, self._warm_access, self._prewarm_agent,
+                           self.remember_reader):
+                    try:
+                        fn(reader)
+                    except Exception:  # noqa: BLE001 - background warm never fails /api/me
+                        pass
+            finally:
+                with self._lock:
+                    inflight.discard(key)
+
+        threading.Thread(target=_run, name="plx-me-warm", daemon=True).start()
+
     def me(self, reader: Reader) -> m.Me:
-        self.warm(reader)   # every app load asks who is reading: read ahead for them
-        self._warm_access(reader)
-        self._prewarm_agent(reader)
-        self.remember_reader(reader)
+        self._dispatch_me_warm(reader)   # every app load asks who is reading: warm in background
         s = reader.session
         return m.Me(display_name=reader.display_name, email=reader.email,
                     principal=",".join(sorted(s.principals)), auth=reader.mode,
@@ -1088,8 +1109,34 @@ class WarmMixin:
         each call)."""
         handles = tuple(handles)
         ttl = getattr(self, "freshness_seconds", 0)
-        if base is not None or handles or not ttl:
+        if not ttl:
             return self._freshness(base, handles=handles)
+        if base is not None or handles:
+            # Reuse the reader- and record-independent TTL-cached base freshness instead
+            # of re-reading host.sqlite / capture stores / derived_code on every record open.
+            fresh = self.freshness()
+            store = (base or {}).get("store") or {}
+            built = store.get("built_at") if isinstance(store, Mapping) else None
+            if fresh.as_of is None and isinstance(built, str) and built:
+                return self._freshness(base, handles=handles)
+            if handles and fresh.documents is not None:
+                served, digest = self._served_store()
+                docs = (documents_pending(served, digest, handles, state_dir=self.state_dir)
+                        if served else None)
+                label = fresh.label
+                if label and docs is not None and docs.this_record and not fresh.documents.this_record:
+                    doc_part = (
+                        f"; {docs.files} document{'s' if docs.files != 1 else ''} not read yet"
+                        if docs.files is not None else
+                        f"; documents of {docs.records} record"
+                        f"{'s' if docs.records != 1 else ''} not read yet"
+                    )
+                    if doc_part in label:
+                        label = label.replace(
+                            doc_part, doc_part + "; this record's document fields are pending", 1
+                        )
+                return fresh.model_copy(update={"documents": docs, "label": label})
+            return fresh
         bucket = (str(self.state_dir), int(self.clock().timestamp() // ttl))
         with self._lock:
             held = self.__dict__.get("_freshness_held")

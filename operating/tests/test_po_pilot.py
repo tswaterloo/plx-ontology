@@ -41,11 +41,14 @@ class PilotPurchaseOrder(unittest.TestCase):
             self.assertIs((held or "") == "bc", is_bc_pilot_po(held), held)
 
     def test_every_late_po_check_and_the_lead_time_tile_use_the_one_fragment(self):
-        for rule in ("po_late", "po_due", "po_undated"):
+        for rule in ("po_due", "po_undated"):
             self.assertIn(bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)
+        # Genuinely overdue BC-only POs (e.g. PO100109) are INCLUDED in po_late and late PO reads
+        self.assertNotIn("NOT " + bc_pilot_po_sql(), alerts.RULES["po_late"].select)
         for name in ("late_po_count", "late_po_list", "late_po_suppliers"):
-            self.assertIn(bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
+            self.assertNotIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
         for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
+            self.assertNotIn("NOT " + bc_pilot_po_sql("p"), pr.QUERIES[name].sql, name)
             self.assertIn(bc_pilot_po_sql("p"), pr.QUERIES[name].sql, name)
         tiles = json.loads((ROOT / "operator_api/insights_builtin.json").read_text())["insights"]
         lead = next(t for t in tiles if t["id"] == "supplier_lead_time")["sql"]

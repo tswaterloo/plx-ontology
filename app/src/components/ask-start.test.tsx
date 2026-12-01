@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@/components/shell", () => ({
+vi.mock("@/lib/home-load", () => ({
   loadHome: vi.fn().mockResolvedValue({ needs_attention: { late_pos: [], at_risk: [] } }),
 }));
 
@@ -25,31 +25,47 @@ vi.mock("@/lib/api", async (orig) => ({
   }),
 }));
 
-import { ASK_SPACES, AskStart, spaceById, type AskSpaceId } from "./ask-start";
+import { ASK_SPACES, AskStart, spaceById, SpaceSwitcher, type AskSpaceId } from "./ask-start";
+import { AskCommandBar, DEFAULT_OPTIONALITY_STATE } from "./ask-command-bar";
 
 function Harness({ onAsk, draftQuery = "" }: { onAsk: (q: string, objectId?: string) => void; draftQuery?: string }) {
   const [spaceId, setSpaceId] = useState<AskSpaceId>("all");
   return (
     <AskStart onAsk={onAsk} spaceId={spaceId} onSpaceChange={setSpaceId} draftQuery={draftQuery}>
-      <div data-testid="composer-slot" />
+      <div data-testid="composer-slot">
+        <AskCommandBar
+          value={DEFAULT_OPTIONALITY_STATE}
+          onChange={vi.fn()}
+          slot="compact"
+          scopes={ASK_SPACES}
+          scopeId={spaceId}
+          onScopeChange={(id) => setSpaceId(id as AskSpaceId)}
+        />
+      </div>
     </AskStart>
   );
 }
 
-describe("Genie Spaces switcher in AskStart", () => {
-  it("renders all 6 Petra spaces with Liquid Glass styling, updates starters and scope hint on switch, and uses zero em dashes", async () => {
+describe("De-bloated AskStart and compact Scope dropdown", () => {
+  it("keeps the AskStart hero uncluttered (no 6-tab bar) while exposing all 6 Petra spaces in the composer Scope dropdown", async () => {
     const onAsk = vi.fn();
     render(<Harness onAsk={onAsk} />);
 
-    const switcher = screen.getByTestId("genie-spaces");
-    expect(switcher.className).toContain("liquid-glass-pill");
-    expect(screen.getByTestId("space-pill-all").className).toContain("liquid-glass-active");
+    // No noisy 6-button department tab strip above the composer
+    expect(screen.queryByTestId("genie-spaces")).toBeNull();
+    expect(screen.getByTestId("ask-greeting")).toHaveTextContent("Ask Workbench");
+
+    const scopeBtn = screen.getByTestId("ask-scope-trigger");
+    expect(scopeBtn).toHaveTextContent("Scope:All Petra");
+    await userEvent.click(scopeBtn);
+
+    const popover = screen.getByTestId("ask-scope-popover");
     for (const space of ASK_SPACES) {
       expect(screen.getByTestId(`space-pill-${space.id}`)).toHaveTextContent(space.label);
     }
+    expect(popover.textContent).not.toContain("\u2014");
 
     await userEvent.click(screen.getByTestId("space-pill-finance"));
-    expect(screen.getByTestId("space-pill-finance").className).toContain("liquid-glass-active");
     expect(screen.getByTestId("ask-greeting")).toHaveTextContent("Ask Finance");
     expect(screen.getByTestId("space-scope-hint")).toHaveTextContent("General ledger, margins, AR aging, and AP payables");
     expect(screen.getByTestId("ask-starters")).toHaveTextContent("Which customers have overdue AR invoices?");
@@ -57,12 +73,20 @@ describe("Genie Spaces switcher in AskStart", () => {
     await userEvent.click(screen.getByRole("button", { name: "Which customers have overdue AR invoices?" }));
     expect(onAsk).toHaveBeenCalledWith("Which customers have overdue AR invoices?", undefined);
 
+    await userEvent.click(screen.getByTestId("ask-scope-trigger"));
     await userEvent.click(screen.getByTestId("space-pill-quality"));
     expect(screen.getByTestId("ask-starters")).toHaveTextContent("Which open shipments are waiting on a COA?");
     expect(screen.getAllByTestId("ask-starter-card")).toHaveLength(4);
     expect(screen.getAllByTestId("starter-tag").every((el) => el.textContent === "Quality")).toBe(true);
     expect(spaceById("quality").promptPrefix).toContain("Quality");
-    expect(switcher.textContent).not.toContain("\u2014");
+  });
+
+  it("keeps exported SpaceSwitcher working with Liquid Glass styling for standalone callers", () => {
+    const onChange = vi.fn();
+    render(<SpaceSwitcher value="all" onChange={onChange} />);
+    const switcher = screen.getByTestId("genie-spaces");
+    expect(switcher.className).toContain("liquid-glass-pill");
+    expect(screen.getByTestId("space-pill-all").className).toContain("liquid-glass-active");
   });
 
   it("shows live quick-jump matches for recent chats and workflow skills as the user types", async () => {

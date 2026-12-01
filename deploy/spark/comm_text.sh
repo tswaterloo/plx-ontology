@@ -22,13 +22,14 @@ PY
   ) || { echo "comm_text: cannot read sha from $root/RELEASE.json" >&2; exit 2; }
 fi
 [ -n "$sha" ] || { echo "comm_text: empty sha" >&2; exit 2; }
-host=${SPARK_HOST:-s7d3d}
+host=${SPARK_HOST:-sb4ec}
 back="$out/back"
 mkdir -p -m 700 "$out" "$back"
 rm -f "$back/rows.jsonl.gz"
 # compute on the Spark, read-only against its hot standby: the scan and the aggregation
 # are the Spark's, never the box's
-SPARK_SKIP_LOGIN_CHECK=1 "$here/spark_run.sh" --host "$host" --sha "$sha" --state none --pg standby \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-6} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-50} \
+  "$here/spark_run.sh" --host "$host" --sha "$sha" --state none --pg standby \
   --name plx-comm-text --out "$back" -- \
   /data/venv/bin/python3 -m operating.pg.comm_text compute --file "$back/rows.jsonl.gz"
 spark_rc=$?

@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from operating import declared_schema as _schemas
+from operating.crypto import app_seal
 from operating.declared_schema import reply_drafts as _REPLY_DRAFTS
 
 DIR = "reply-drafts"
@@ -134,6 +135,8 @@ class Kept:
                "ask": str(fields.get("ask") or ""),
                "options": json.dumps(list(fields.get("options") or ()), ensure_ascii=False),
                "why": str(fields.get("why") or ""), "seconds": fields.get("seconds")}
+        row = app_seal.seal_row(app_seal.STATE_REPLY_DRAFTS,   # on: the texts sealed
+                                {**row, "owner": bare(owner), "object_id": object_id})
         with self._lock:
             conn = self._open()
             try:
@@ -165,6 +168,10 @@ class Kept:
         finally:
             conn.close()
         want = set(ids) if ids is not None else None
+        if app_seal.reading():   # the owners' rows only (the door above), then opened
+            got = [(o, i, st, k, *(app_seal.open_one(app_seal.STATE_REPLY_DRAFTS, c, f"{o}|{i}", v)
+                                   for c, v in zip(("body", "ask", "options", "why"), rest[:4])),
+                    rest[4]) for o, i, st, k, *rest in got]
         out: dict[str, dict[str, Any]] = {}
         for owner, oid, state, kind, body, ask, options, why, at in got:
             if want is not None and oid not in want:

@@ -43,6 +43,7 @@ Stdlib and psycopg.
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 from collections import Counter
@@ -346,7 +347,10 @@ def recompute(dsn: str, *, work: str | Path | None = None, now: float | None = N
     if ctx is None:
         return {"pending": False, "declared": False}
     watched = list(ctx["types"]) + list(sp.PARTY_TYPES)
-    with psycopg.connect(dsn, connect_timeout=10) as pg0, pg0.cursor() as cur0:
+    party_types = set(sp.PARTY_TYPES)
+    run_max = _run_max(environ)
+    timeout = ps.statement_ms(environ)
+    with psycopg.connect(dsn, connect_timeout=10, autocommit=True) as pg0, pg0.cursor() as cur0:
         cur0.execute("SELECT to_regclass('ontology.store_meta') IS NOT NULL")
         if not cur0.fetchone()[0]:
             return {"pending": False}
@@ -360,15 +364,62 @@ def recompute(dsn: str, *, work: str | Path | None = None, now: float | None = N
             cur0.execute("INSERT INTO ontology.store_meta (key, value) VALUES (%s, %s) "
                          "ON CONFLICT (key) DO NOTHING",
                          (STATE, json.dumps({"through": newest, "set_by": "first_run"})))
-            pg0.commit()
             return {"pending": False, "started": newest}
         if not ps._touched(cur0, state["through"], watched, limit=1):
             return {"pending": False}
+        # Pre-check whether any watched object actually needs judging BEFORE instantiating
+        # _Session (which loads the full 31k+ party directory, ~18s). Party-only deltas
+        # with zero linked messages advance the mark cleanly without loading Directory.
+        _newest0, touched0 = ps._due(cur0, state["through"], watched, run_max)
+        parties0 = [o for o in touched0 if o.split(":", 1)[0] in party_types]
+        objects0 = {o for o in touched0 if o.split(":", 1)[0] in ctx["types"]}
+        if not objects0 and parties0:
+            objects0 = linked_to(cur0, parties0, ctx["link_types"])
+        if not objects0:
+            cur0.execute("BEGIN")
+            try:
+                t_lock = time.monotonic()
+                ps.lock(cur0, timeout)
+                cur0.execute("SET LOCAL jit = off")
+                state = _state(cur0)
+                if "through" not in state:
+                    cur0.execute("ROLLBACK")
+                    return {"pending": False}
+                newest, touched = ps._due(cur0, state["through"], watched, run_max)
+                remaining = newest < int(ps._newest(cur0) or 0)
+                parties = [o for o in touched if o.split(":", 1)[0] in party_types]
+                objects = {o for o in touched if o.split(":", 1)[0] in ctx["types"]}
+                if not objects and parties:
+                    objects = linked_to(cur0, parties, ctx["link_types"])
+                if not objects:
+                    _set_state(cur0, newest)
+                    cur0.execute("COMMIT")
+                    return {
+                        "mode": "incremental",
+                        "remaining": remaining,
+                        "layer": None,
+                        "lock_seconds": round(time.monotonic() - t_lock, 1),
+                        "touched": len(touched),
+                        "parties_touched": len(parties),
+                        "objects": 0,
+                        "directory": 0,
+                        "links": {},
+                        "counts": {},
+                        "ends": [],
+                        "seconds": round(time.monotonic() - started, 1),
+                    }
+                # New judgeable objects arrived before the lock: fall through to _Session.
+                cur0.execute("ROLLBACK")
+            except BaseException:
+                try:
+                    cur0.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
     folder = Path(tempfile.mkdtemp(prefix=".sender-scope-", dir=work))
     report: dict[str, Any] = {"mode": "incremental"}
     totals: Counter = Counter()
     counts: Counter = Counter()
-    timeout = ps.statement_ms(environ)
     s = _Session(dsn, folder, timeout)
     try:
         cur = s.cur
@@ -380,9 +431,8 @@ def recompute(dsn: str, *, work: str | Path | None = None, now: float | None = N
         if "through" not in state:   # a load in between
             cur.execute("ROLLBACK")
             return {"pending": False}
-        newest, touched = ps._due(cur, state["through"], watched, _run_max(environ))
+        newest, touched = ps._due(cur, state["through"], watched, run_max)
         report["remaining"] = newest < int(ps._newest(cur) or 0)
-        party_types = set(sp.PARTY_TYPES)
         parties = [o for o in touched if o.split(":", 1)[0] in party_types]
         objects = {o for o in touched if o.split(":", 1)[0] in ctx["types"]}
         if parties:   # a party record replaced: the messages linked to it judged again
@@ -486,14 +536,14 @@ def since_objects(dsn: str, since: str, types: Sequence[str]) -> list[str]:
     out: set[str] = set()
     with psycopg.connect(dsn, connect_timeout=10) as pg, pg.cursor() as cur:
         if sp.MESSAGE_TYPE in types:
-            cur.execute("SELECT object_ids[1] FROM biz.emails WHERE received_at >= %s",
+            cur.execute(f"SELECT object_ids[1] FROM {_comms_rel('emails', named=True)} WHERE received_at >= %s",
                         (since,))
             out.update(r[0] for r in cur.fetchall() if r[0])
         meetings = [t for t in types if t != sp.MESSAGE_TYPE]
         if meetings:
             cur.execute("SELECT to_regclass('biz.meetings') IS NOT NULL")
             if cur.fetchone()[0]:
-                cur.execute("SELECT unnest(object_ids) FROM biz.meetings WHERE start_at >= %s",
+                cur.execute(f"SELECT unnest(object_ids) FROM {_comms_rel('meetings', named=True)} WHERE start_at >= %s",
                             (since,))
                 out.update(r[0] for r in cur.fetchall()
                            if r[0] and r[0].split(":", 1)[0] in meetings)

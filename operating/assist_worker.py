@@ -21,6 +21,8 @@ The plan tier (what the person would do, from their precedents) and unasked draf
 people come with AS5/AS6's later steps.
 Evidence: isolated-fixture (``operating/tests/test_assist_worker.py``); live-unverified."""
 from __future__ import annotations
+from operating.crypto import app_seal
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import datetime as dt
@@ -37,16 +39,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+
 LOG = logging.getLogger(__name__)
 SCHEMA = "assist"
 LOCK = 41050
 PARALLEL = 3
 FEATURE = "assist_worker"
 
-_REQUESTED = f"""
+def _requested_sql() -> str:
+    """The matters asked for (their sealed columns opened: ``app_seal.relation``)."""
+    return f"""
 SELECT m.matter_id, m.owner_person, m.kind, m.sources->'readings'->-1->>0 AS source,
        r.handles, rq.at, m.title, m.detail, m.counterpart, m.basis_at, pl.line AS person_line
-FROM {SCHEMA}.matters m
+FROM {app_seal.relation("assist.matters")} m
 JOIN LATERAL (SELECT max(l.at) AS at FROM {SCHEMA}.matter_log l
               WHERE l.matter_id = m.matter_id AND l.what = 'requested') rq ON rq.at IS NOT NULL
 LEFT JOIN LATERAL (SELECT l.detail->>'line' AS line FROM {SCHEMA}.matter_log l
@@ -58,17 +63,19 @@ LEFT JOIN {SCHEMA}.readings r ON jsonb_typeof(m.sources->'readings') = 'array'
 WHERE m.state = 'open' AND rq.at > coalesce(m.plan_at, '-infinity'::timestamptz)
 ORDER BY rq.at"""
 
-_OIDS = ("SELECT handle, object_ids[1] FROM biz.emails WHERE handle = ANY(%s) UNION ALL "
-         "SELECT handle, object_ids[1] FROM biz.teams_messages WHERE handle = ANY(%s)")
+_OIDS = (f"SELECT handle, object_ids[1] FROM {_comms_rel('emails', named=True)} WHERE handle = ANY(%s) UNION ALL "
+         f"SELECT handle, object_ids[1] FROM {_comms_rel('teams_messages', named=True)} WHERE handle = ANY(%s)")
 
 # the channel of a reply by the basis message's source; a record matter (a task, an approval) has none
 _CHANNELS = {"emails": "mail", "teams_messages": "teams"}
 
-_DONE = f"""
+def _done_sql() -> str:
+    """Write the drafted plans (sealed under the owner's scope when the switch is on)."""
+    return f"""
 WITH v AS (SELECT * FROM jsonb_to_recordset(%(v)s::jsonb) AS x(matter text, status text,
     reason text, plan jsonb, seconds double precision, usd text)),
 upd AS (UPDATE {SCHEMA}.matters m SET
-          plan = CASE WHEN v.status = 'failed' THEN m.plan ELSE v.plan END,
+          plan = CASE WHEN v.status = 'failed' THEN m.plan ELSE {app_seal.sealed_sql("v.plan", "assist.matters", "plan", "m")} END,
           plan_status = CASE WHEN v.status = 'failed' AND m.plan_status IN ('drafted', 'needs_you')
                              THEN m.plan_status ELSE v.status END,
           plan_reason = v.reason, plan_ver = 1, plan_at = now(),
@@ -90,7 +97,7 @@ SELECT count(*) FROM upd"""
 def requested(pg: Any) -> list[dict[str, Any]]:
     """The open matters asked for, oldest request first, each with its basis message's record
     id (``oid``; None when there is no message record: said when it is served)."""
-    cur = pg.execute(_REQUESTED)
+    cur = pg.execute(_requested_sql())
     cols = [d.name for d in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     handles = sorted({h for r in rows for h in (r["handles"] or ())})
@@ -247,7 +254,9 @@ def run_queue(pg: Any, draft: Callable[..., Sequence[Mapping[str, Any]]], *,
                       "reason": res["reason"], "plan": res["plan"], "usd": usd,
                       "seconds": round(time.monotonic() - t0, 1)}
             with write:
-                pg.execute(_DONE, {"v": json.dumps([result]), "host": host or platform.node(),
+                from operating import assist_matters
+                assist_matters.prepare_keys(pg)
+                pg.execute(_done_sql(), {"v": json.dumps([result]), "host": host or platform.node(),
                                    "model": model() if callable(model) else model})
                 count[res["status"]] = count.get(res["status"], 0) + 1
 

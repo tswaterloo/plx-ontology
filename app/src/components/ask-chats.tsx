@@ -1,14 +1,15 @@
 "use client";
 
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { Ellipsis, EyeOff, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Search, X } from "lucide-react";
+import { Ellipsis, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Search, X } from "@/lib/icons";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getAskChats, updateAskChat } from "@/lib/api";
+import { getAskChats, peekAskChats, prefetchWorkThread, updateAskChat } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
 import { useShortcut } from "@/lib/platform";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useAskRunning } from "@/lib/thread";
 import type { AskChat, AskChats } from "@/lib/types";
 
@@ -326,21 +327,28 @@ function ChatListSkeleton() {
  * relative timestamps in the right column and a Liquid Glass hover action pill that fades cleanly
  * without ever colliding with title text.
  */
+/** Session-local fallback cache so a live chat that just finished streaming never vanishes from Today if the server index lags. */
+const SESSION_CHATS = new Map<string, AskChat>();
+/** Chats whose live stream completed locally in this session so stale server `running: true` flags never keep the spinner stuck. */
+const SESSION_FINISHED = new Set<string>();
+
 export function AskChatList({
   current,
+  liveChats,
   refreshKey,
   onNew,
   onCollapse,
   className,
 }: {
   current?: string | null;
+  liveChats?: AskChat[];
   refreshKey?: unknown;
   onNew: () => void;
   onCollapse?: () => void;
   className?: string;
 }) {
   const [q, setQ] = useState("");
-  const [list, setList] = useState<AskChats | null>(null);
+  const [list, setList] = useState<AskChats | null>(() => peekAskChats?.() ?? null);
   const [problem, setProblem] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -350,8 +358,56 @@ export function AskChatList({
   const { mod } = useShortcut();
   const newChatShortcut = mod === "⌘" ? "⌘⇧O" : "Ctrl+Shift+O";
 
+  const { runningIds, runningChats } = useAskRunning();
+
+  // Remember live/running chats in this browser session so completing a stream never wipes them from the sidebar
+  // and immediately clears `running: false` the instant streaming finishes.
+  useEffect(() => {
+    const activeIds = new Set<string>(runningIds);
+    for (const rc of runningChats) {
+      activeIds.add(rc.conversation_id);
+      SESSION_FINISHED.delete(rc.conversation_id);
+      const existing = SESSION_CHATS.get(rc.conversation_id);
+      SESSION_CHATS.set(rc.conversation_id, {
+        conversation_id: rc.conversation_id,
+        title: rc.title || existing?.title || "New chat",
+        named: existing?.named ?? false,
+        pinned: existing?.pinned ?? false,
+        questions: Math.max(1, existing?.questions ?? 1),
+        last_at: rc.started_at || existing?.last_at || new Date().toISOString(),
+        running: true,
+      });
+    }
+    if (liveChats) {
+      for (const lc of liveChats) {
+        if (!lc.conversation_id) continue;
+        const isRunning = Boolean(lc.running || activeIds.has(lc.conversation_id));
+        if (isRunning) {
+          activeIds.add(lc.conversation_id);
+          SESSION_FINISHED.delete(lc.conversation_id);
+        } else {
+          SESSION_FINISHED.add(lc.conversation_id);
+        }
+        const existing = SESSION_CHATS.get(lc.conversation_id);
+        SESSION_CHATS.set(lc.conversation_id, {
+          ...existing,
+          ...lc,
+          pinned: existing?.pinned ?? lc.pinned,
+          running: isRunning,
+        });
+      }
+    }
+    for (const [id, sc] of SESSION_CHATS.entries()) {
+      if (sc.running && !activeIds.has(id)) {
+        SESSION_FINISHED.add(id);
+        SESSION_CHATS.set(id, { ...sc, running: false });
+      }
+    }
+  }, [runningIds, runningChats, liveChats]);
+
   useEffect(() => {
     const c = new AbortController();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     // a search waits for the typing to pause; the first read and a refresh go at once
     const t = setTimeout(
       () =>
@@ -359,6 +415,15 @@ export function AskChatList({
           (got) => {
             setList(got);
             setProblem(null);
+            // If the server list has not indexed the just-finished current chat yet, re-check once gently.
+            if (!q && current && got.available !== false && !got.chats.some((x) => x.conversation_id === current)) {
+              retryTimer = setTimeout(() => {
+                if (c.signal.aborted) return;
+                getAskChats("", c.signal).then((again) => {
+                  if (!c.signal.aborted) setList(again);
+                }, () => undefined);
+              }, 1500);
+            }
           },
           (e) => {
             if (!c.signal.aborted) setProblem(plainError(e));
@@ -368,12 +433,23 @@ export function AskChatList({
     );
     return () => {
       clearTimeout(t);
+      if (retryTimer) clearTimeout(retryTimer);
       c.abort();
     };
-  }, [q, refreshKey]);
+  }, [q, refreshKey, current]);
 
   const change = useCallback(
     (chat: AskChat, body: { name?: string; pinned?: boolean; deleted?: boolean }) => {
+      if (body.deleted) {
+        SESSION_CHATS.delete(chat.conversation_id);
+      } else if (SESSION_CHATS.has(chat.conversation_id)) {
+        const prev = SESSION_CHATS.get(chat.conversation_id)!;
+        SESSION_CHATS.set(chat.conversation_id, {
+          ...prev,
+          ...(body.name !== undefined ? { title: body.name, named: true } : {}),
+          ...(body.pinned !== undefined ? { pinned: body.pinned } : {}),
+        });
+      }
       updateAskChat(chat.conversation_id, body).then(
         (got) => {
           setProblem(null);
@@ -388,15 +464,24 @@ export function AskChatList({
     [q, current, onNew],
   );
 
-  const { runningIds, runningChats } = useAskRunning();
   const baseChats = list?.chats ?? [];
   const mergedChats: AskChat[] = (() => {
-    const out = baseChats.map((c) => (runningIds.has(c.conversation_id) ? { ...c, running: true } : c));
-    if (q.trim()) return out;
+    const liveById = new Map<string, AskChat>();
+    for (const lc of liveChats ?? []) {
+      if (lc.conversation_id) liveById.set(lc.conversation_id, lc);
+    }
+    const out = baseChats.map((c) => {
+      if (runningIds.has(c.conversation_id)) return { ...c, running: true };
+      const live = liveById.get(c.conversation_id);
+      if (live !== undefined) return { ...c, running: Boolean(live.running) };
+      if (SESSION_FINISHED.has(c.conversation_id)) return { ...c, running: false };
+      return c;
+    });
     const seenIds = new Set(out.map((c) => c.conversation_id));
     const extras: AskChat[] = [];
     for (const rc of runningChats) {
       if (seenIds.has(rc.conversation_id)) continue;
+      seenIds.add(rc.conversation_id);
       extras.push({
         conversation_id: rc.conversation_id,
         title: rc.title,
@@ -407,7 +492,24 @@ export function AskChatList({
         running: true,
       });
     }
-    return extras.length ? [...extras, ...out] : out;
+    for (const lc of liveChats ?? []) {
+      if (!lc.conversation_id || seenIds.has(lc.conversation_id)) continue;
+      seenIds.add(lc.conversation_id);
+      extras.push({ ...lc, running: Boolean(lc.running || runningIds.has(lc.conversation_id)) });
+    }
+    for (const sc of SESSION_CHATS.values()) {
+      if (seenIds.has(sc.conversation_id)) continue;
+      seenIds.add(sc.conversation_id);
+      const isRunning = runningIds.has(sc.conversation_id) || Boolean(liveById.get(sc.conversation_id)?.running);
+      extras.push({ ...sc, running: isRunning });
+    }
+    const combined = extras.length ? [...extras, ...out] : out;
+    const needle = q.trim().toLowerCase();
+    if (!needle) return combined;
+    return combined.filter((c) => {
+      const cleaned = cleanChatTitle(c.title, c.named).toLowerCase();
+      return cleaned.includes(needle) || c.title.toLowerCase().includes(needle);
+    });
   })();
   const chats = mergedChats;
   const pinned = chats.filter((c) => c.pinned).sort(newestFirst);
@@ -655,6 +757,11 @@ function ChatRow({
     >
       <Link
         href={`/ask?c=${encodeURIComponent(chat.conversation_id)}`}
+        {...(!active && !chat.running
+          ? hoverPrefetchProps(`ask-chat:${chat.conversation_id}`, () =>
+              prefetchWorkThread?.(`ask:${chat.conversation_id}`),
+            )
+          : {})}
         className="flex h-full min-w-0 flex-1 items-center gap-2 px-2.5 text-[13px] leading-5"
         aria-current={active ? "page" : undefined}
         title={tooltipLines.join("\n")}
@@ -674,7 +781,7 @@ function ChatRow({
         <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
         {age && (
           <span
-            className="shrink-0 text-[11px] font-normal text-faint tabular-nums transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0 has-[[data-state=open]]:opacity-0"
+            className="shrink-0 text-[11px] font-normal text-faint tabular-nums group-hover:hidden group-focus-within:hidden group-has-[[data-state=open]]:hidden"
             data-testid="chat-row-age"
           >
             {age}
@@ -682,18 +789,12 @@ function ChatRow({
         )}
       </Link>
 
-      {/* Smooth right-edge fade + compact Liquid Glass hover action pill so icons never collide with title text */}
+      {/* Dedicated flex action slot on hover/focus so action icons never overlap chat title text */}
       <div
-        className={cn(
-          "pointer-events-none absolute inset-y-0 right-0 flex items-center pl-6 pr-1 opacity-0 transition-opacity duration-150",
-          "group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100",
-          active
-            ? "bg-row-on"
-            : "bg-hover",
-        )}
+        className="hidden shrink-0 items-center gap-0.5 pr-1 group-hover:flex group-focus-within:flex group-has-[[data-state=open]]:flex"
         data-testid="chat-row-actions"
       >
-        <div className="liquid-glass-pill flex items-center gap-0.5 rounded-md p-0.5">
+        <div className="flex items-center gap-0.5 rounded-md">
           {count && count > 1 && onToggle ? (
             <button
               type="button"
@@ -707,27 +808,6 @@ function ChatRow({
               <span className="num">{count}</span>
             </button>
           ) : null}
-          <button
-            type="button"
-            onClick={() => onMenu("pin")}
-            aria-label={chat.pinned ? `Unpin ${displayTitle}` : `Pin ${displayTitle}`}
-            title={chat.pinned ? "Unpin" : "Pin"}
-            className={cn(
-              "inline-flex size-5 items-center justify-center rounded text-faint hover:bg-surface-2 hover:text-fg cursor-pointer",
-              chat.pinned && "text-fg",
-            )}
-          >
-            <Pin className="size-3" strokeWidth={2} aria-hidden />
-          </button>
-          <button
-            type="button"
-            onClick={() => onMenu("delete")}
-            aria-label={`Hide ${displayTitle}`}
-            title="Hide"
-            className="inline-flex size-5 items-center justify-center rounded text-faint hover:bg-surface-2 hover:text-fg cursor-pointer"
-          >
-            <EyeOff className="size-3" strokeWidth={2} aria-hidden />
-          </button>
           <Menu.Root>
             <Menu.Trigger
               className="inline-flex size-5 items-center justify-center rounded text-faint hover:bg-surface-2 hover:text-fg cursor-pointer"

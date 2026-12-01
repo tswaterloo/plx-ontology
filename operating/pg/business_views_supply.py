@@ -145,7 +145,7 @@ def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
 BATCH_PROPS = ("batch_code", "lot_number", "batch_number", "status", "quality_status",
                "scheduled_date", "realized_date", "released_at", "planned_quantity",
-               "produced_quantity", "production_line", "po_number", "tested_by",
+               "produced_quantity", "production_line", "po_number", "order_list", "tested_by",
                "checked_by", "qc_ph_24h", "qc_viscosity_24h", "qc_tpc_yeast")
 BATCH_PRODUCT_LINK = "Batch.makes_bulk"
 QC_COLS = (("qc_ph_24h", "pH after 24 h"), ("qc_viscosity_24h", "viscosity after 24 h"),
@@ -179,9 +179,12 @@ def hold_of(status: str | None) -> bool | None:
        ("realized_date", "date", "the day it was made"),
        ("released_date", "date", "the day QC released it"),
        ("planned_quantity", "numeric", "planned quantity"),
+       ("planned_quantity_unit", "text", "unit of planned_quantity"),
        ("produced_quantity", "numeric", "produced quantity"),
+       ("produced_quantity_unit", "text", "unit of produced_quantity"),
        ("production_line", "text", "production line or pot"),
        ("po_number", "text", "customer PO it is made for"),
+       ("order_list", "text", "sales orders linked to this batch"),
        *((c, "text", d) for c, d in QC_COLS),
        ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it")],
       reads=("Batch", "Product"), memos=("products",))
@@ -196,9 +199,14 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "lot_number", "lot_number")
         product = name_linked(row, [e for r in thing.members for e in makes.get(r.object_id, ())],
                               pthings, "product")
+        prod_uom = None
         if product is not None:
             if fill(row, product, "item_code", "code") is None:
                 fill(row, product, "item_code", "erp_code")
+            uom_cell, _ = pick(product, "uom")
+            if uom_cell is None:
+                uom_cell, _ = pick(product, "bc_base_uom")
+            prod_uom = _text(uom_cell.value) if uom_cell is not None else None
         else:
             row.values["item_code"] = None
         fill(row, thing, "status", "status")
@@ -212,8 +220,20 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "realized_date", "realized_date", to_date)
         fill(row, thing, "released_date", "released_at", to_date)
         for column in ("planned_quantity", "produced_quantity"):
-            fill(row, thing, column, column, to_decimal)
-        for column in ("production_line", "po_number", "tested_by", "checked_by",
+            cell, rec = pick(thing, column)
+            val = to_decimal(cell.num if cell is not None and cell.num is not None
+                             else (cell.value if cell is not None else None))
+            if val is not None and cell is not None:
+                row.read(cell, column, val, rec=rec)
+                unit = _text(cell.unit) or prod_uom
+                if unit:
+                    row.read(cell, f"{column}_unit", unit, rec=rec)
+                else:
+                    row.values[f"{column}_unit"] = None
+            else:
+                row.read(None, column)
+                row.values[f"{column}_unit"] = None
+        for column in ("production_line", "po_number", "order_list", "tested_by", "checked_by",
                        *(c for c, _d in QC_COLS)):
             fill(row, thing, column, column)
         yield row
@@ -383,8 +403,8 @@ PO_PROPS = ("po_number", "fm_po_number", "sage_po_number", "order_date", "expect
             "requisitioner", "incoterms", "tracking_number", "status", "fm_status",
             "bc_status", "sage_is_complete")
 PO_LINE_PROPS = ("ordered_quantity", "received_quantity", "invoiced_quantity", "unit_price",
-                 "line_total", "uom", "description", "item_code", "bc_expected_receipt_date",
-                 "line_type")
+                 "line_total", "bc_direct_unit_cost", "bc_amount_excluding_tax", "fm_item_cost",
+                 "uom", "description", "item_code", "bc_expected_receipt_date", "line_type")
 
 
 @dataclass
@@ -701,7 +721,7 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
              "Supplier"),
-      memos=("suppliers", "purchase_orders"))
+      memos=("suppliers", "purchase_orders"), version=2)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -743,7 +763,7 @@ def _lines_total(row: Row, po: Purchase, lines: Mapping[str, Rec], held: Counter
     order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
     amount, codes, used = Decimal(0), set(), []
     for rec, link_marks in shown:
-        cell = rec.cell("line_total")
+        cell = rec.cell("line_total") or rec.cell("bc_amount_excluding_tax")
         got = to_decimal(cell.num if cell is not None and cell.num is not None
                          else cell.value if cell is not None else None)
         code = (to_currency(cell.currency) if cell is not None else None) or order_cur
@@ -778,12 +798,13 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     for prop in ("fm_po_number", "sage_po_number"):
         if fill(row, thing, "supplier_po_number", prop) is not None:
             break
-    party_handle(row, "supplier", name_linked(
+    sup = party_handle(row, "supplier", name_linked(
         row, [e for r in thing.members for e in ordered_from.get(r.object_id, ())],
         things, "supplier"))
     if row.values.get("supplier") is None:
         fill(row, thing, "supplier", "vendor_name")
-    fill(row, thing, "vendor_number", "vendor_number")
+    if fill(row, thing, "vendor_number", "vendor_number") is None and sup is not None:
+        fill(row, sup, "vendor_number", "code")
     _stated_order_date(row, thing)
     read = po.read
     need = read.need
@@ -804,27 +825,32 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         if isinstance(cited, Mapping) and cited.get("l1_handle"):
             row.cites["promised_date"] = [cited["l1_handle"], cited.get("field_path")
                                          or cited.get("property") or ""]
-    # the first copy stating a non-zero total (a Portal header is zeroed on some copies)
+    # the first copy stating a non-zero total (a Portal header is zeroed on some copies);
+    # fall back to another member's currency or lines_total when the header omits currency or
+    # states 0 while every line is priced.
     _lines_total(row, po, lines, held)
+    fallback_cur = pick(thing, "currency")
     for rec in thing.members:
         cell = rec.cell("total_cost")
         amount = to_decimal(cell.num if cell and cell.num is not None else
                             cell.value if cell else None)
         if amount:
-            money(row, "total", cell, rec, (rec.cell("currency"), rec))
-            break
+            cur_pair = (rec.cell("currency"), rec) if rec.cell("currency") is not None else fallback_cur
+            money(row, "total", cell, rec, cur_pair)
+            if row.values.get("total") is not None:
+                break
     else:
         money_of(row, thing, "total", "total_cost")
-        if row.values.get("lines_total"):
-            # no copy states a total above 0 (the Portal leaves a header at 0 until it is
-            # costed): the order is worth its lines, said as such (total_basis)
-            row.values["total"] = row.values["lines_total"]
-            row.values["total_currency"] = row.values["lines_total_currency"]
-            for col in ("total", "total_currency"):
-                row.cites[col] = row.cites["lines_total"]
-                row.col_marks.pop(col, None)
-                row.derive(col, row, "lines_total")
-            row.values["total_basis"] = "lines"
+    if (row.values.get("total") is None or row.values.get("total") == 0) and row.values.get("lines_total"):
+        # no copy states a priced non-zero total (the Portal leaves a header at 0 until it is
+        # costed, or omits currency on the header copy): the order is worth its lines, said as such
+        row.values["total"] = row.values["lines_total"]
+        row.values["total_currency"] = row.values["lines_total_currency"]
+        for col in ("total", "total_currency"):
+            row.cites[col] = row.cites["lines_total"]
+            row.col_marks.pop(col, None)
+            row.derive(col, row, "lines_total")
+        row.values["total_basis"] = "lines"
     row.values.setdefault("total_basis", "header" if row.values.get("total") is not None
                           else None)
     if fill(row, thing, "purchaser", "purchaser_code") is None:
@@ -852,14 +878,16 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier"),
-      memos=("suppliers", "purchase_orders"))
+             "Supplier", "Product"),
+      memos=("suppliers", "purchase_orders", "products"), version=2)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
     found = {r.object_id: r for p in model["orders"].values() for r in p.thing.members}
     ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
     lines, held = _held_lines(rd, model)
+    products, pthings = product_things(rd)
+    for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
     for top, po in model["orders"].items():
         if not po.lines:
             continue
@@ -877,14 +905,29 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                                ("supplier_handle", "supplier_handle")))
             row.marks.add(link_marks or "[]")
             row.values["po_handle"] = head.handle
-            fill(row, lthing, "item_code", "item_code")
+            if fill(row, lthing, "item_code", "item_code") is None:
+                product = name_linked(row, for_item.get(ln, []), pthings, "item_code", "code")
+                if row.values.get("item_code") is None and product is not None:
+                    fill(row, product, "item_code", "erp_code")
             fill(row, lthing, "description", "description")
             for column in ("ordered_quantity", "received_quantity", "invoiced_quantity"):
                 fill(row, lthing, column, column, to_decimal)
-            fill(row, lthing, "uom", "uom")
+            if fill(row, lthing, "uom", "uom") is None:
+                qcell, qrec = pick(lthing, "ordered_quantity")
+                unit_val = _text(qcell.unit) if qcell is not None and qcell.unit else None
+                if unit_val is not None and qcell is not None:
+                    row.read(qcell, "uom", unit_val.upper(), rec=qrec)
             cur = (carrier.cell("currency"), carrier)
-            money(row, "unit_price", *pick(lthing, "unit_price"), cur)
-            money(row, "line_total", *pick(lthing, "line_total"), cur)
+            up_cell, up_rec = pick(lthing, "unit_price")
+            if up_cell is None:
+                up_cell, up_rec = pick(lthing, "bc_direct_unit_cost")
+            if up_cell is None:
+                up_cell, up_rec = pick(lthing, "fm_item_cost")
+            money(row, "unit_price", up_cell, up_rec, cur)
+            lt_cell, lt_rec = pick(lthing, "line_total")
+            if lt_cell is None:
+                lt_cell, lt_rec = pick(lthing, "bc_amount_excluding_tax")
+            money(row, "line_total", lt_cell, lt_rec, cur)
             fill(row, lthing, "expected_date", "bc_expected_receipt_date", to_date)
             yield row
 

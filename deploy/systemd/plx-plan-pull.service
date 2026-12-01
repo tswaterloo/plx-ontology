@@ -27,7 +27,14 @@ ExecStart=/data/venv/bin/python3 -m operating.pg.plan_sections_pull --dir plx-ru
 # start limit the unit stays failed: the host's alarm (OnFailure of every plx- unit) says so
 Restart=on-failure
 RestartSec=20
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=25
+IOWeight=25
+MemoryHigh=768M
 MemoryMax=1G
+MemorySwapMax=256M
 UMask=0077
 
 [Install]

@@ -1,8 +1,8 @@
 [Unit]
-Description=PLX sheet readings daily at 02:40 ET
+Description=PLX sheet readings daily at 02:50 ET
 
 [Timer]
-OnCalendar=*-*-* 02:40:00 America/New_York
+OnCalendar=*-*-* 02:50:00 America/New_York
 Persistent=true
 RandomizedDelaySec=300
 

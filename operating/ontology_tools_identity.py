@@ -659,13 +659,49 @@ def _tested_marks(prop: Mapping[str, Any], binding: str,
     return marks if stated == columns else None
 
 
+_SEARCHED_ARRAY_LIMITS: dict[str, tuple[int, int]] = {
+    "sources": (8, 64),
+    "scopes": (16, 200),
+    "queries": (16, 200),
+}
+
+
+def _bound_searched(searched: Mapping[str, Any]
+                    ) -> tuple[dict[str, Any] | None, dict[str, int]]:
+    """Normalize ``gap.searched`` to contract limits (deduplicated, order-preserving).
+    Returns ``(bounded_dict, omitted_counts)``, or ``(None, {})`` when no valid
+    ``sources`` remain since the contract requires at least one source."""
+    bounded: dict[str, Any] = {}
+    omitted: dict[str, int] = {}
+    for key, (max_items, max_chars) in _SEARCHED_ARRAY_LIMITS.items():
+        raw = searched.get(key)
+        if not raw:
+            continue
+        deduped = list(dict.fromkeys(
+            item[:max_chars] for item in raw if isinstance(item, str) and item
+        ))
+        if deduped:
+            bounded[key] = deduped[:max_items]
+            if len(deduped) > max_items:
+                omitted[key] = len(deduped) - max_items
+    if not bounded.get("sources"):
+        return None, {}
+    for key in ("since", "until"):
+        val = searched.get(key)
+        if isinstance(val, str) and val:
+            bounded[key] = val
+    return bounded, omitted
+
+
 def _gap(state: str, reason: str, subject: str, detail: str | None = None,
          searched: Mapping[str, Any] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"state": state, "reason": reason, "subject": subject[:700]}
     if detail:
         out["detail"] = detail[:600]
     if searched:
-        out["searched"] = dict(searched)
+        bounded, _ = _bound_searched(searched)
+        if bounded is not None:
+            out["searched"] = bounded
     return out
 
 

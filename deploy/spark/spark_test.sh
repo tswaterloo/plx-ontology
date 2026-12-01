@@ -51,7 +51,7 @@ if [ -n "$app" ]; then   # the app's typecheck + vitest on a Spark: nothing runs
   GIT_SSH_COMMAND="ssh -F $ssh_cfg" git -C "$repo" push -q -f $h:plx-tests/repo.git "$sha:refs/plx/$sha" || { echo "push to $h failed" >&2; exit 96; }
   f="$here/spark_app_remote.sh"; rh=$(sha256sum "$f" | cut -c1-12)
   scp -q -F $ssh_cfg "$f" $h:plx-tests/.spark_app_remote.$rh.$$ && $R "mv -f ~/plx-tests/.spark_app_remote.$rh.$$ ~/plx-tests/spark_app_remote.$rh.sh" || { echo "copy to $h failed" >&2; exit 96; }
-  $R "pin=; systemd-run --user --scope -q true >/dev/null 2>&1 && pin='systemd-run --user --scope -q -p CPUWeight=100 -p MemoryMax=8G --'; \$pin bash ~/plx-tests/spark_app_remote.$rh.sh $sha $appwhat 2>&1" | tee "$log"
+  $R "pin=; systemd-run --user --scope -q true >/dev/null 2>&1 && pin='systemd-run --user --scope -q -p CPUWeight=100 -p MemoryHigh=6G -p MemoryMax=8G -p MemorySwapMax=512M -- choom -n 800 --'; \$pin bash ~/plx-tests/spark_app_remote.$rh.sh $sha $appwhat 2>&1" | tee "$log"
   exit "${PIPESTATUS[0]}"
 fi
 tmpd=$(mktemp -d); run_file=""
@@ -120,8 +120,10 @@ run_host() {  # <host> <shard index>
   [ ! -s "$skip" ] || idenv="$idenv SKIP=\$HOME/plx-tests/skip-${sha:0:10}-$$.txt"
   # 11-18 owner (NO THROTTLING): no nice, no taskset, no core cap. The host's cores, load and free memory now. The memory guard
   # stays: workers bounded by MemAvailable less a reserve (the GPU shares it), and the run's scope capped there.
-  local probe cores load mem scope w pin busy memw cap cw budget per=${SPARK_WORKER_GB:-2} keep=${SPARK_MEM_RESERVE_GB:-16}
-  [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=2; [[ "$keep" =~ ^[0-9]+$ ]] || keep=16   # a bad setting: the default
+  local probe cores load mem scope w pin busy memw cap high cw budget per=${SPARK_WORKER_GB:-2} keep_default=20
+  [ "$h" != sb4ec ] || keep_default=24   # sb4ec: protect unified GPU LLM + standby PG + WAL archive + oldmail-store
+  local keep=${SPARK_MEM_RESERVE_GB:-$keep_default}
+  [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=2; [[ "$keep" =~ ^[0-9]+$ ]] || keep=$keep_default   # a bad setting: the default
   probe=$($R 'echo "$(nproc) $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/ {print int(\$2/1048576)}" /proc/meminfo) $(systemd-run --user --scope -q -p CPUWeight=100 true >/dev/null 2>&1 && echo 1 || echo 0)"' 2>/dev/null)
   read -r cores load mem scope _ <<< "$probe"
   if ! [[ "$cores" =~ ^[1-9][0-9]*$ && "$load" =~ ^[0-9]+(\.[0-9]+)?$ && "$mem" =~ ^[0-9]+$ && "$scope" =~ ^[01]$ ]]; then
@@ -138,8 +140,9 @@ run_host() {  # <host> <shard index>
   pin=""
   if [ "$scope" = 1 ]; then
     cap=$budget; [ "$cap" -ge "$per" ] || cap=$per
+    high=$(( cap * 85 / 100 )); [ "$high" -ge 1 ] || high=1
     # oom_score_adj 800: a test run is killed before the host's standby (11-22 OOM on s7d3d)
-    pin="systemd-run --user --scope -q -p CPUWeight=$cw -p MemoryMax=${cap}G -- choom -n 800 --"
+    pin="systemd-run --user --scope -q -p CPUWeight=$cw -p MemoryHigh=${high}G -p MemoryMax=${cap}G -p MemorySwapMax=512M -- choom -n 800 --"
   fi
   echo "host $h: $cores cores, load $load, ${mem} GB free -> $w workers${pin:+, CPU weight $cw, memory cap ${cap:-} GB}"
   $R "$idenv $shard $pin bash ~/plx-tests/r-$rh/spark_test_remote.sh $sha $w ${mods[*]+${mods[*]}}"

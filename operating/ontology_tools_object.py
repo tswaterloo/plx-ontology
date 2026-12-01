@@ -140,7 +140,22 @@ class ObjectSteps:
         gaps: list[dict] = []
         itypes = self.schema.identity_link_types() if self.schema is not None else frozenset()
         handles: dict[str, str | None] = {}
-        for row in rows:
+        corrob_cited: dict[int, set[str] | None] = {}
+        all_cited: set[str] = set()
+        for idx, row in enumerate(rows):
+            forward = row["from_object"] == object_id
+            other = row["to_object"] if forward else row["from_object"]
+            if other not in visible or row["tier"] != "corroborated":
+                continue
+            if row["link_type"] not in itypes and not _LINK_TYPE.match(row["link_type"]):
+                continue
+            reason = json.loads(row["reason"])
+            cited = corroboration_objects(self.store.conn, reason, handles)
+            corrob_cited[idx] = cited
+            if cited:
+                all_cited.update(cited)
+        visible_cited = set(self._visible_versions(scope, all_cited)) if all_cited else set()
+        for idx, row in enumerate(rows):
             forward = row["from_object"] == object_id
             other = row["to_object"] if forward else row["from_object"]
             if other not in visible:
@@ -151,12 +166,10 @@ class ObjectSteps:
                     # A corroborated identity (a purchase-order twin) as this reader may
                     # see it (ontology.mentions.reader_view): the lead it rests on when it
                     # may not read the supplier record its corroboration cites.
-                    reason = json.loads(row["reason"])
-                    cited = corroboration_objects(self.store.conn, reason, handles)
+                    cited = corrob_cited.get(idx)
                     shown, kept, why_not = reader_view(
                         edge["tier"], edge["reason"], edge["why_not"],
-                        cited is not None and cited <= set(self._visible_versions(scope,
-                                                                                  cited)))
+                        cited is not None and cited <= visible_cited)
                     edge.update(tier=shown, reason=kept, why_not=why_not[:16])
                 if edge is not None and detailed:
                     edge = self._trim_citations(scope, edge, {object_id, other})
@@ -174,9 +187,8 @@ class ObjectSteps:
                 # The reader's view of the link (ontology.mentions.reader_view): a lead when
                 # it may not read what the corroboration cites.
                 reason = json.loads(row["reason"])
-                cited = corroboration_objects(self.store.conn, reason, handles)
-                tier = reader_view(tier, reason, [], cited is not None and cited <= set(
-                    self._visible_versions(scope, cited)))[0]
+                cited = corrob_cited.get(idx)
+                tier = reader_view(tier, reason, [], cited is not None and cited <= visible_cited)[0]
             counted.setdefault((row["link_type"], "forward" if forward else "reverse"),
                                []).append((tier, row))
         # A document's repeated mentions of one record are one link (``mention_pair_key``).

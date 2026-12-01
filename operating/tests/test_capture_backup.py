@@ -91,6 +91,47 @@ class CaptureBackupTest(unittest.TestCase):
             handle.write(b"x")
         self.assertIn("digest:files.tar.zst", self.cb.restore_test()[1]["problems"])
 
+    def test_sealing_on_reseals_every_piece_and_the_restore_test_opens_them(self) -> None:
+        """PLX_CAPTURE_BACKUP_ENCRYPT=on: every piece (stores, blob shards, files) is written
+        sealed, held plain shards included; the restore test opens and checks each; a sealed
+        piece under another piece's name, or no recipient, fails it; a bad switch writes
+        nothing."""
+        from operating.crypto import filestream
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        os.environ["PLX_CRYPTO_LOCAL_DEV"] = "1"
+        recipient = filestream.dev_keygen(self.tmp / "keys")
+        before = json.loads((self.root / "manifest.json").read_text())
+        os.environ.update({"PLX_CAPTURE_BACKUP_ENCRYPT": "maybe",
+                           "PLX_CAPTURE_BACKUP_RECIPIENT": str(recipient)})
+        code, out = self.cb.backup()
+        self.assertEqual(code, 4)
+        self.assertTrue(out["refused"].startswith("seal_config:"))
+        self.assertEqual(json.loads((self.root / "manifest.json").read_text()), before)
+        os.environ["PLX_CAPTURE_BACKUP_ENCRYPT"] = "on"
+        with self.stage_free:
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["kept"], out["written"]), (0, 0, 5), out)
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        self.assertTrue(all(p.get("sealed") for p in manifest["pieces"].values()))
+        for key in manifest["pieces"]:
+            data = (self.root / key).read_bytes()
+            self.assertTrue(data.startswith(b"PLXF"), key)
+            self.assertNotIn(b"\x28\xb5\x2f\xfd", data[:200])   # no bare zstd frame header
+        code, checked = self.cb.restore_test()
+        self.assertEqual((code, checked["problems"], checked["checked"]), (0, [], 5), checked)
+        with self.stage_free:   # sealed and unchanged: the shards are kept as they are
+            self.assertEqual(self.cb.backup()[1]["kept"], 2)
+        del os.environ["PLX_CAPTURE_BACKUP_RECIPIENT"]
+        self.assertEqual(self.cb.restore_test()[1]["problems"], ["sealed_no_recipient"])
+        os.environ["PLX_CAPTURE_BACKUP_RECIPIENT"] = str(recipient)
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        mail, feedback = "db/mail-capture.sqlite.zst", "db/feedback.sqlite.zst"
+        shutil.copy(self.root / mail, self.root / feedback)   # one sealed piece under another's name
+        manifest["pieces"][feedback]["sha256"] = self.cb._sha256(self.root / feedback)
+        (self.root / "manifest.json").write_text(json.dumps(manifest))
+        self.assertIn(f"unreadable:{feedback}", self.cb.restore_test()[1]["problems"])
+
     def test_a_piece_that_would_break_the_floor_is_skipped_and_fails_the_test(self) -> None:
         os.environ["PLX_CAPTURE_BACKUP_MIN_FREE_GB"] = "10"
         (self.blobs / "bb" / "bb03.z").write_bytes(os.urandom(300_000))   # over the margin
@@ -274,6 +315,28 @@ class CaptureBackupTest(unittest.TestCase):
         self.assertEqual((code, out["skipped"]),
                          (3, {key: "snapshot_failed:store_replaced"}), out)
         self.assertEqual((self.root / key).read_bytes(), held)
+
+    def test_off_runs_the_script_alone_with_nothing_else_installed(self) -> None:
+        """The unit runs the installed script alone (python3 -I, only its own folder on the
+        path). Switch unset: backup and restore-test work and import no sealing code."""
+        import subprocess
+        import sys
+        alone = self.tmp / "installed"
+        alone.mkdir()
+        shutil.copy(SCRIPT, alone / "capture_backup.py")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PLX_CAPTURE_BACKUP_ENCRYPT")
+               and not k.startswith("PLX_CAPTURE_BACKUP_RECIPIENT")}
+        env.pop("PYTHONPATH", None)
+        for command in ("backup", "restore-test"):
+            run = subprocess.run([sys.executable, "-I", str(alone / "capture_backup.py"), command],
+                                 env=env, cwd=self.tmp, capture_output=True, text=True, timeout=300)
+            self.assertNotIn("ModuleNotFoundError", run.stderr)
+            self.assertNotIn("filestream", run.stderr + run.stdout)
+            self.assertEqual(run.returncode, 0, (command, run.stdout[-600:], run.stderr[-600:]))
+        self.assertIsNone(self.cb.configure_seal())   # and a bad value is still refused
+        with mock.patch.dict(os.environ, {"PLX_CAPTURE_BACKUP_ENCRYPT": "maybe"}):
+            with self.assertRaises(ValueError):
+                self.cb.configure_seal()
 
     WRITER = """
 import os, sqlite3, sys, time

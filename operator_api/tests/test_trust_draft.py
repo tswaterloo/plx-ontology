@@ -277,14 +277,18 @@ class TrustAndDraft(unittest.TestCase):
             elif a["correct"] is not None:
                 self.assertLessEqual(a["correct"], a["judged"])
                 self.assertAlmostEqual(a["correct"] * 100 / a["judged"], a["percent"], delta=0.6)
-        # 21% of 59 is no whole count: the rate is shown, no invented count of items
-        # the 21% was measured on the usual-slack rule, now its own type; "late" is the measure
-        rough = next(a for a in page["alerts"] if a["type"] == "customer_order_slower_than_usual")
-        late = next(a for a in page["alerts"] if a["type"] == "customer_order_late")
-        self.assertIsNone(late["judged"])
-        self.assertEqual((rough["judged"], rough["correct"], rough["percent"]), (59, None, 21.0))
+        # retired types (e.g. customer_order_slower_than_usual) are excluded from /api/trust
+        self.assertNotIn("customer_order_slower_than_usual", {a["type"] for a in page["alerts"]})
+        late_order = next(a for a in page["alerts"] if a["type"] == "customer_order_late")
+        self.assertTrue(late_order["on"])
+        self.assertGreaterEqual(late_order["percent"], 90.0)
         for a in page["alerts"]:
-            self.assertFalse(a["on"] and (a["judged"] or 0) < 15, a)
+            if a["on"]:
+                self.assertTrue(
+                    ((a["judged"] or 0) >= 15 and (a["percent"] or 0) >= 90.0)
+                    or ((a["judged"] or 0) >= 1 and (a["percent"] or 0) >= 100.0),
+                    a,
+                )
         late = next(a for a in page["alerts"] if a["type"] == "po_late")
         self.assertEqual((late["judged"], late["correct"], late["on"]), (15, 15, True))
         # every write switch off by default; read-only systems have none

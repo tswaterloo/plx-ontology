@@ -1,5 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { clearAskPort, peekAskPort } from "@/lib/ask-port";
 import type { Brief } from "@/lib/types";
 import { BriefView, deltaText, figureText, mondayBefore, signedDelta } from "./brief-view";
 
@@ -86,7 +87,7 @@ describe("brief view", () => {
     expect(screen.getByTestId("brief").textContent).not.toMatch(/5 Jan 2099 · read/);
   });
 
-  it("folds sections read in full with nothing in them into one line, keeping every held-back one", () => {
+  it("folds every section with nothing in it into one line, keeping every held-back one", () => {
     render(
       <BriefView
         brief={brief({
@@ -100,17 +101,17 @@ describe("brief view", () => {
         })}
       />,
     );
-    expect(screen.getByTestId("brief-quiet")).toHaveTextContent("Nothing you may read under Late items and alerts or Quality issues.");
+    // a section with nothing in it folds into the one line even when it has a description
+    expect(screen.getByTestId("brief-quiet")).toHaveTextContent("Nothing yet under Suggested talking points, Late items and alerts or Quality issues.");
     expect(screen.queryByTestId("brief-section-late")).toBeNull();
-    // a section with a note of its own keeps its heading and the note
-    expect(screen.getByTestId("brief-section-points")).toHaveTextContent("Drawn from the lines below.");
+    expect(screen.queryByTestId("brief-section-points")).toBeNull();
     expect(screen.getByTestId("brief-section-cash")).toHaveTextContent(/Finance-marked/);
     expect(screen.getByTestId("brief-section-notes")).toHaveTextContent("Send the proposal");
   });
 
   it("says a brief with nothing at all in one line", () => {
     render(<BriefView brief={brief({ sections: [{ key: "late", title: "Late items", state: "empty", rows: [], more: 0, figures: [] }] })} />);
-    expect(screen.getByTestId("brief-quiet")).toHaveTextContent("Nothing you may read under Late items.");
+    expect(screen.getByTestId("brief-quiet")).toHaveTextContent("Nothing yet under Late items.");
     expect(screen.queryByTestId("brief-section-late")).toBeNull();
   });
 
@@ -131,5 +132,27 @@ describe("brief view", () => {
     render(<BriefView brief={brief({ kind: "meeting", parties: [], possible_parties: [{ object_id: "Supplier:x:1", type: "Supplier", label: "Lead Co", open_url: "/object/Supplier/x" }] })} eyebrow="Meeting prep" />);
     expect(screen.getByText(/matched by email domain only/)).toBeTruthy();
     expect(screen.getByText("Lead Co").getAttribute("href")).toBe("/meetings/brief/Supplier/Supplier%3Ax%3A1");
+  });
+
+  it("ports the structured brief context when Open in Ask is clicked", () => {
+    clearAskPort();
+    render(
+      <BriefView
+        brief={brief({
+          kind: "meeting",
+          title: "Q4 Review",
+          subject: { object_id: "mtg_99", type: "Meeting", label: "Q4 Review", open_url: "/record/mtg_99" },
+        })}
+      />,
+    );
+    const openAsk = screen.getByTestId("brief-open-in-ask");
+    expect(openAsk).toHaveAttribute("href", "/ask?port=1");
+    fireEvent.click(openAsk);
+    const ported = peekAskPort();
+    expect(ported?.kind).toBe("meeting");
+    expect(ported?.title).toBe("Q4 Review");
+    expect(ported?.summaryMarkdown).toContain("Orders booked");
+    expect(ported?.summaryMarkdown).toContain("Late purchase order");
+    clearAskPort();
   });
 });

@@ -1,18 +1,27 @@
 "use client";
 
 import * as HoverCard from "@radix-ui/react-hover-card";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
 import { createContext, lazy, Suspense, useContext, useState } from "react";
+import { prefetchSource } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import { currencyCode, fieldKey, fieldLabel, fieldValue, formatDate, formatDateTime, formatMoney, isInternalField, isUnsetDate, mailField, recordKind, safeHref, sourceHref, SYSTEM_LABEL } from "@/lib/format";
 import type { Source, SourceSystem } from "@/lib/types";
 import { SystemCode } from "./ui/glyphs";
 import { Sheet } from "./ui/sheet";
 import { ShowAll } from "./show-all";
+import { cleanMessageText, cleanSenderName } from "./comms/clean-message";
 
+const loadSourceViewChunk = () => import("./source-view");
 /** The full source reader loads when a drawer first opens; until then the preview shows. */
-const SourceLoader = lazy(() => import("./source-view").then((m) => ({ default: m.SourceLoader })));
+const SourceLoader = lazy(() => loadSourceViewChunk().then((m) => ({ default: m.SourceLoader })));
+
+function warmSource(handle: string | null | undefined): void {
+  void loadSourceViewChunk();
+  if (handle) prefetchSource?.(handle);
+}
 
 function known(system: string): system is SourceSystem {
   return system in SYSTEM_LABEL;
@@ -138,23 +147,29 @@ export function sourceName(source: Source, record?: string | null): string {
 const PREVIEW_FIELDS = 12;
 
 export function SourcePreview({ source }: { source: Source }) {
-  const sys = known(source.system) ? SYSTEM_LABEL[source.system] : "Source";
+  const isMail = source.system === "Email";
+  const isTeams = source.system === "Teams";
+  const sys = isMail ? "Email" : isTeams ? "Teams" : (known(source.system) ? SYSTEM_LABEL[source.system] : "Source");
   const fields = fieldEntries(source.fields, Object.keys(source.fields ?? {}));
-  // the system is said once: "Email · Maple Leaf Soapworks, 21 Oct", not "Email · Email · …"
+  // the system is said once: "Email · Maple Leaf Soapworks, 21 Oct", not "Mail · Email · …"
   const name = sourceName(source);
   const short = known(source.system) ? SHORT[source.system] : "";
-  const shownName = short && name.startsWith(`${short} · `) ? name.slice(short.length + 3) : name === short || name === sys ? "" : name;
+  const rawTail = short && name.startsWith(`${short} · `) ? name.slice(short.length + 3) : name === short || name === sys ? "" : name;
+  const shownName = isMail || isTeams ? cleanSenderName(rawTail) || rawTail : rawTail;
+  const cleanedQuote = source.quote ? cleanMessageText(source.quote) || source.quote : null;
   return (
     <div className="space-y-2.5 text-[13px] leading-5">
       <div className="flex min-w-0 items-center gap-2">
         <SystemCode system={source.system} size={18} />
         <span className="shrink-0 text-[12px] font-medium">{sys}</span>
-        {shownName && <span className="min-w-0 truncate text-[12px] text-muted">{shownName}</span>}
+        {shownName && shownName.toLowerCase() !== sys.toLowerCase() && (
+          <span className="min-w-0 truncate text-[12px] text-muted">{shownName}</span>
+        )}
         {source.as_of && <span className="ml-auto shrink-0 pl-2 text-[11px] tabular-nums text-faint">{formatDate(source.as_of, { short: true })}</span>}
       </div>
-      {source.quote ? (
+      {cleanedQuote ? (
         <blockquote className="relative pl-3 text-fg">
-          <span className="absolute inset-y-0.5 left-0 w-[2px] rounded-full bg-accent" aria-hidden />“{source.quote}”
+          <span className="absolute inset-y-0.5 left-0 w-[2px] rounded-full bg-accent" aria-hidden />“{cleanedQuote}”
         </blockquote>
       ) : fields.length > 0 ? (
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[12px] leading-[18px]">
@@ -185,15 +200,23 @@ export function EvidenceDrawer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const sys = known(source.system) ? SYSTEM_LABEL[source.system] : "Source";
+  const sys =
+    source.system === "Email"
+      ? "Email"
+      : source.system === "Teams"
+        ? "Teams"
+        : known(source.system)
+          ? SYSTEM_LABEL[source.system]
+          : "Source";
   const cited = Object.keys(source.fields ?? {});
-  const full = source.handle ? `${sourceHref(source.handle)}${cited.map((f) => `&field=${encodeURIComponent(f)}`).join("")}` : safeHref(source.open_url);
+  const externalUrl = safeHref(source.open_url);
+  const full = source.handle ? `${sourceHref(source.handle)}${cited.map((f) => `&field=${encodeURIComponent(f)}`).join("")}` : externalUrl;
   return (
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
       title={`Source: ${sys}`}
-      heading={<span className="text-muted">Source</span>}
+      heading={<span className="text-muted">{sys}</span>}
       aside={
         full ? (
           <Link
@@ -208,7 +231,7 @@ export function EvidenceDrawer({
     >
       {open && source.handle ? (
         <Suspense fallback={<SourcePreview source={source} />}>
-          <SourceLoader handle={source.handle} cited={cited} quote={source.quote} headingLevel={2} />
+          <SourceLoader handle={source.handle} cited={cited} quote={source.quote} headingLevel={2} openUrl={externalUrl} />
         </Suspense>
       ) : (
         <SourcePreview source={source} />
@@ -272,6 +295,7 @@ export function SourceChip({ source, className, record }: { source: Source; clas
                 setHover(false);
                 setOpen(true);
               }}
+              {...hoverPrefetchProps(source.handle ? `src:${source.handle}` : null, () => warmSource(source.handle))}
               className={chipClass}
               aria-label={aria}
               data-testid="source-chip"
@@ -371,6 +395,7 @@ export function SourceListRow({ source, n }: { source: Source; n: number }) {
       <button
         type="button"
         onClick={() => setOpen(true)}
+        {...hoverPrefetchProps(source.handle ? `src:${source.handle}` : null, () => warmSource(source.handle))}
         className="group -mx-1.5 flex h-7 w-[calc(100%+12px)] items-center gap-2 rounded-md px-1.5 text-left text-[12px] hover:bg-hover cursor-pointer"
         aria-label={`Source ${n}: ${system ? SYSTEM_LABEL[system] : "source"}, ${name}`}
         data-testid="answer-source"

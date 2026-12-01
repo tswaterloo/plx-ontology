@@ -229,7 +229,7 @@ def _listed(lines: list[str]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for n, line in enumerate(lines):
         text = line.strip(" |\t")
-        if not text or len(text) > 200 or _TOTAL.search(text) or _MAIL.search(text):
+        if not text or len(text) > 1000 or _TOTAL.search(text) or _MAIL.search(text):
             continue
         priced = _per_unit(text)
         rest = priced["rest"] if priced else text

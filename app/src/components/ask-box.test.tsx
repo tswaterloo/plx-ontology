@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ASK_SKILLS, AskBox, mentionAt, slashAt, SUGGEST_DEBOUNCE_MS } from "./ask-box";
+import { DEFAULT_OPTIONALITY_STATE, type AskOptionalityState } from "./ask-command-bar";
 import { resetWarmAsk } from "@/lib/api";
 
 const push = vi.fn();
@@ -372,11 +374,11 @@ describe("AskBox autocomplete", () => {
     expect(form.className).toContain("focus-within:border-fg/30");
     expect(form.className).not.toContain("border-accent");
     expect(screen.queryByTestId("composer-space-badge")).toBeNull();
-    expect(screen.getByRole("combobox")).toHaveAttribute("placeholder", "Ask a question, @ for objects, / for skills...");
+    expect(screen.getByRole("combobox")).toHaveAttribute("placeholder", "Ask a question, @ for customers, POs, or orders, / for skills...");
     expect(screen.getByTestId("composer-shortcut-hint")).toHaveTextContent("Enter to send");
 
     rerender(<AskBox onSubmit={vi.fn()} attachable deepable spaceLabel="Finance" busy onStop={vi.fn()} />);
-    expect(screen.getByTestId("composer-shortcut-hint")).toHaveTextContent("Cmd+Enter to steer");
+    expect(screen.getByTestId("composer-shortcut-hint")).toHaveTextContent(/(?:Cmd\+Enter|⌘\s*↵|Ctrl\s*↵) to steer/);
   });
 
   it("opens the interactive / skills menu, filters by query, supports keyboard navigation, and inserts clean prompt text", () => {
@@ -411,5 +413,67 @@ describe("AskBox autocomplete", () => {
     fireEvent.keyDown(box, { key: "ArrowDown" });
     fireEvent.mouseDown(screen.getByTestId("skill-option-margin-check"));
     expect(box.value).toContain("low or negative gross margin");
+  });
+
+  it("wires de-bloated AskCommandBar cleanly into AskBox when optionality props are supplied", () => {
+    const states: AskOptionalityState[] = [];
+    const scopeChanges: string[] = [];
+    function Controlled() {
+      const [opt, setOpt] = useState<AskOptionalityState>(DEFAULT_OPTIONALITY_STATE);
+      const [scopeId, setScopeId] = useState("all");
+      return (
+        <AskBox
+          onSubmit={vi.fn()}
+          attachable
+          deepable
+          optionality={opt}
+          onOptionalityChange={(next) => {
+            states.push(next);
+            setOpt(next);
+          }}
+          scopes={[
+            { id: "all", label: "All Petra", hint: "Across Petra" },
+            { id: "finance", label: "Finance", hint: "Margins and AR" },
+          ]}
+          scopeId={scopeId}
+          onScopeChange={(next) => {
+            scopeChanges.push(next);
+            setScopeId(next);
+          }}
+        />
+      );
+    }
+    const { container } = render(<Controlled />);
+
+    expect(screen.getByTestId("ask-command-bar-slot")).toBeInTheDocument();
+    expect(screen.queryByTestId("skills-menu-btn")).toBeNull();
+    expect(container.innerHTML).not.toContain("rounded-full");
+
+    // De-bloated footer shows compact Tools, Scope, and Mode pills without inline Commands/Playbooks/Sources/Format buttons
+    expect(screen.getByTestId("ask-tools-trigger")).toBeInTheDocument();
+    expect(screen.getByTestId("ask-scope-trigger")).toHaveTextContent("Scope:All Petra");
+    expect(screen.getByTestId("ask-mode-trigger")).toHaveTextContent("Auto");
+    expect(screen.queryByTestId("slash-menu-trigger")).toBeNull();
+
+    // Switching department scope from the single Scope dropdown pill
+    fireEvent.click(screen.getByTestId("ask-scope-trigger"));
+    fireEvent.click(screen.getByTestId("space-pill-finance"));
+    expect(scopeChanges).toEqual(["finance"]);
+    expect(screen.getByTestId("ask-scope-trigger")).toHaveTextContent("Scope:Finance");
+
+    const box = screen.getByRole("combobox") as HTMLTextAreaElement;
+    type(box, "/br");
+    expect(screen.getByTestId("slash-command-popover")).toBeInTheDocument();
+    expect(screen.getByTestId("skills-menu")).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByTestId("slash-option-brief"));
+    expect(box.value).toBe("/brief ");
+    expect(states[states.length - 1]?.mode).toBe("deep");
+
+    // Redundant bottom Deep research switch is hidden when AskCommandBar owns modes
+    expect(screen.queryByTestId("deep-toggle")).toBeNull();
+    fireEvent.click(screen.getByTestId("ask-mode-trigger"));
+    fireEvent.click(screen.getByTestId("ask-mode-auto"));
+    expect(states[states.length - 1]?.mode).toBe("auto");
   });
 });

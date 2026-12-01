@@ -1,7 +1,7 @@
 "use client";
 
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { Activity, Bot, BookMarked, Bookmark, ChartColumn, CircleHelp, Database, FileText, History, Inbox, Layers, MessageCircle, MoreHorizontal, Pin, RefreshCw, Search, TriangleAlert, Users, type LucideIcon } from "lucide-react";
+import { Activity, Bot, BookMarked, Bookmark, ChartColumn, CircleHelp, Database, FileText, History, Inbox, Layers, MessageCircle, MoreHorizontal, Pin, RefreshCw, Search, TriangleAlert, Users, X, type LucideIcon } from "@/lib/icons";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -14,7 +14,7 @@ import { cn } from "@/lib/cn";
 import { useShortcut } from "@/lib/platform";
 import { setSavedNotice, useSaved, useSavedNotice } from "@/lib/saved";
 import { useAskRunning } from "@/lib/thread";
-import { usePins, type PinnedPage, type PinReader } from "@/lib/pins";
+import { unpinPage, usePins, type PinnedPage, type PinReader } from "@/lib/pins";
 import { readAllLate } from "@/lib/late";
 import { aheadProps, warmStoredRoutes } from "@/lib/route-reads";
 import { onSessionReset } from "@/lib/session-cache";
@@ -22,7 +22,6 @@ import type { HomeResponse, LatePo, SidebarResponse } from "@/lib/types";
 import { PlaceIcon, SystemCode } from "./ui/glyphs";
 import { RequireAuth, useAuth } from "./auth";
 import { afterReady, resetReady, watchReady } from "@/lib/ready";
-import { ThemeToggle } from "./theme";
 import { Pending } from "./ui/skeleton";
 import { ViewAsBar } from "./view-as";
 
@@ -58,12 +57,12 @@ export function CubeMark({ className }: { className?: string }) {
  */
 export function Logo({ className }: { className?: string }) {
   return (
-    <span className={cn("inline-flex items-center gap-[0.5em] font-mark text-[14px] leading-5 text-fg", className)}>
+    <span className={cn("inline-flex items-center gap-[0.5em] font-mark text-[14px] leading-5 text-foreground", className)}>
       <CubeMark />
       <span data-wm="rest" className="inline-flex items-baseline">
         <span className="font-semibold tracking-[-0.04em]">PLX</span>
-        <span className="px-[0.12em] font-medium text-brand-slash" aria-hidden>/</span>
-        <span className="text-[0.93em] font-normal tracking-[-0.01em] text-muted">workbench</span>
+        <span className="px-[0.12em] font-medium text-primary" aria-hidden>/</span>
+        <span className="text-[0.93em] font-normal tracking-[-0.01em] text-muted-foreground">workbench</span>
       </span>
     </span>
   );
@@ -372,7 +371,7 @@ export const NAV_SECTIONS: NavSection[] = [
   { key: "artifacts", href: "/artifacts", label: "Artifacts", place: "/artifacts", icon: Layers, holds: [], group: "main", children: [] },
   {
     key: "records", href: "/records", label: "Data", place: "/records", icon: Database,
-    holds: ["/orders", "/customers", "/suppliers", "/products", "/more", "/po", "/ao", "/order", "/customer", "/account", "/supplier", "/object", "/source"],
+    holds: ["/orders", "/customers", "/suppliers", "/products", "/more", "/po", "/ao", "/order", "/customer", "/account", "/supplier", "/object", "/source", "/quality"],
     group: "main", children: [],
   },
   { key: "team", href: "/team", label: "Team", place: "/team", icon: Users, holds: [], group: "main", grant: true, children: [] },
@@ -1020,21 +1019,38 @@ export function sidebarPins(pins: PinnedPage[], me: NavReader): PinnedPage[] {
   return pins.filter((p) => !fixed.has(p.href.split("#")[0]));
 }
 
-/** The person's pinned pages in the sidebar (their role's defaults until they change them). */
+/** The person's pinned pages in the sidebar. */
 function PinnedNav({ me }: { me: (PinReader & NonNullable<NavReader>) | null }) {
-  const { pins: all, defaults } = usePins(me);
+  const saved = useSaved();
+  const { pins: all } = usePins(me);
   const pins = sidebarPins(all, me);
   if (!pins.length) return null;
   return (
-    <SidebarSection title={defaults ? "Pinned for your role" : "Pinned"}>
+    <SidebarSection title="Pinned">
       <div className="space-y-px" data-testid="nav-pinned">
         <ShowAll items={pins} first={8} noun="pinned">{(p) => (
-          <Link key={p.href} href={p.href} className="flex h-8 items-center gap-2.5 rounded-md px-2 text-[13px] text-fg/90 hover:bg-hover">
-            <span className="flex size-5 shrink-0 items-center justify-center" aria-hidden>
-              <Pin className="size-3.5 text-muted" strokeWidth={2} />
-            </span>
-            <span className="truncate">{p.label}</span>
-          </Link>
+          <div key={p.href} className="group/pin relative flex items-center">
+            <Link
+              href={p.href}
+              title={p.label}
+              className="flex min-h-8 min-w-0 flex-1 items-center gap-2.5 rounded-md py-1 pr-7 pl-2 text-[13px] text-fg/90 hover:bg-hover"
+            >
+              <span className="flex size-5 shrink-0 items-center justify-center" aria-hidden>
+                <Pin className="size-3.5 text-muted" strokeWidth={2} />
+              </span>
+              <span className="min-w-0 flex-1 line-clamp-2 leading-tight break-words">{p.label}</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => unpinPage(p.href, saved, me)}
+              aria-label={`Unpin ${p.label}`}
+              title="Remove pin"
+              data-testid="unpin-page"
+              className="absolute right-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted opacity-0 transition-opacity hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/pin:opacity-100 group-focus-within/pin:opacity-100 [@media(hover:none)]:opacity-100"
+            >
+              <X className="size-3.5" strokeWidth={2} aria-hidden />
+            </button>
+          </div>
         )}</ShowAll>
       </div>
     </SidebarSection>
@@ -1239,14 +1255,6 @@ function AccountMenuContent({ name, email, onViewAs }: { name: string; email?: s
         <DevBanner className="px-2 py-1" />
         <Menu.Separator className="my-1.5 h-px bg-border" />
         <Menu.Group>
-          <Menu.Label className={labelClass}>Appearance</Menu.Label>
-          <div className="flex items-center justify-between px-2 py-1">
-            <span className="text-meta text-muted">Theme</span>
-            <ThemeToggle />
-          </div>
-        </Menu.Group>
-        <Menu.Separator className="my-1.5 h-px bg-border" />
-        <Menu.Group>
           <Menu.Label className={labelClass}>Workspace</Menu.Label>
           <Menu.Item onSelect={() => router.push("/memory")} className={itemClass} data-testid="memory-open">
             Memory
@@ -1436,7 +1444,7 @@ function MobileTitleBar() {
 }
 
 /** Pages that draw their own Toolbar; the shell adds no phone title bar over them.*/
-export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/activity", "/feedback", "/assist", "/ops", "/work-log", "/templates", "/memory", "/help", "/orders", "/customers", "/suppliers", "/products", "/more", "/records", "/account", "/order", "/insights", "/artifacts", "/data-health"];
+export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/records", "/account", "/order", "/insights", "/artifacts", "/data-health", "/quality"];
 
 /** What the content area holds until the sign-in is read: drawn in the server's HTML too, so a
  * slow first load never shows an empty page (it fades in after 600 ms, so a fast one never flickers). */

@@ -71,12 +71,16 @@ class GenieMcpTests(unittest.TestCase):
         tools_resp = _rpc(client, "tools/list")
         self.assertEqual(tools_resp.status_code, 200)
         names = [t["name"] for t in tools_resp.json()["result"]["tools"]]
-        self.assertEqual(names, ["genie_list_measures", "genie_run_measure", "genie_list_views"])
+        self.assertEqual(
+            names,
+            ["genie_list_measures", "genie_run_measure", "genie_list_views", "genie_space_context"],
+        )
 
         res_list = _rpc(client, "resources/list")
         self.assertEqual(res_list.status_code, 200)
         uris = [r["uri"] for r in res_list.json()["result"]["resources"]]
         self.assertIn("genie://measures", uris)
+        self.assertIn("genie://space", uris)
 
         res_read = _rpc(client, "resources/read", {"uri": "genie://measures"})
         self.assertEqual(res_read.status_code, 200)
@@ -85,9 +89,46 @@ class GenieMcpTests(unittest.TestCase):
         parsed = json.loads(contents[0]["text"])
         self.assertIn("measures", parsed)
 
+        space_read = _rpc(client, "resources/read", {"uri": "genie://space"})
+        self.assertEqual(space_read.status_code, 200)
+        space_parsed = json.loads(space_read.json()["result"]["contents"][0]["text"])
+        self.assertIn("measures_count", space_parsed)
+        self.assertIn("sample_questions", space_parsed)
+        self.assertIn("instructions", space_parsed)
+
         bad_res = _rpc(client, "resources/read", {"uri": "genie://unknown"})
         self.assertEqual(bad_res.status_code, 200)
         self.assertEqual(bad_res.json()["error"]["code"], -32602)
+
+    def test_genie_space_context_includes_reader_instructions(self) -> None:
+        backend = MockBackend()
+
+        class _FakeMemory:
+            def list(self, who, decide=None):
+                return [
+                    {"id": 1, "kind": "instruction", "text": "Fiscal year starts Jan 1."},
+                    {"id": 2, "kind": "preference", "text": "Split CAD and USD totals."},
+                    {"id": 3, "kind": "commitment", "text": "Call supplier Friday."},
+                ]
+
+        backend.memory = _FakeMemory()  # type: ignore[attr-defined]
+        app = create_app(
+            backend,
+            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+            secure_cookie=False,
+        )
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post("/api/auth/dev-login", json={}).status_code == 200
+
+        resp = _rpc(client, "tools/call", {"name": "genie_space_context", "arguments": {}})
+        self.assertEqual(resp.status_code, 200)
+        result = resp.json()["result"]
+        self.assertFalse(result["isError"])
+        data = json.loads(result["content"][0]["text"])
+        self.assertEqual(len(data["instructions"]), 2)
+        self.assertEqual(data["instructions"][0]["text"], "Fiscal year starts Jan 1.")
+        self.assertIsInstance(data["sample_questions"], list)
+        self.assertGreaterEqual(data["views_count"], 0)
 
     def test_genie_list_measures_and_views(self) -> None:
         client = _signed_in()
@@ -190,6 +231,105 @@ class GenieMcpTests(unittest.TestCase):
         bad_method = _rpc(client, "tools/write", {})
         self.assertEqual(bad_method.status_code, 200)
         self.assertEqual(bad_method.json()["error"]["code"], -32601)
+
+    def test_genie_run_measure_forwards_why_forecast_and_unusual(self) -> None:
+        backend = MockBackend()
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeView:
+            def _call(self, tool: str, arguments: dict) -> dict:
+                calls.append((tool, dict(arguments)))
+                return {"rows": [{"month": "2026-12", "value": 99}], "sql": "SELECT 99"}
+
+        class _FakeWorker:
+            def run(self, reader, fn, *, timeout=None):
+                return fn(_FakeView())
+
+        backend.reads = _FakeWorker()  # type: ignore[attr-defined]
+        app = create_app(
+            backend,
+            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+            secure_cookie=False,
+        )
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post("/api/auth/dev-login", json={}).status_code == 200
+
+        tools_resp = _rpc(client, "tools/list")
+        run_tool = next(t for t in tools_resp.json()["result"]["tools"] if t["name"] == "genie_run_measure")
+        props = run_tool["inputSchema"]["properties"]
+        for key in ("why", "forecast", "unusual"):
+            self.assertIn(key, props)
+
+        resp = _rpc(
+            client,
+            "tools/call",
+            {
+                "name": "genie_run_measure",
+                "arguments": {"id": "revenue", "why": True, "unusual": True, "forecast": 3},
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["result"]["isError"])
+        self.assertEqual(
+            calls,
+            [("plx.sql", {"measure": "revenue", "why": True, "unusual": True, "forecast": 3})],
+        )
+
+    def test_genie_list_views_uses_reader_door_worker(self) -> None:
+        backend = MockBackend()
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeView:
+            def _call(self, tool: str, arguments: dict) -> dict:
+                calls.append((tool, dict(arguments)))
+                if arguments.get("describe") is True:
+                    return {
+                        "views": {
+                            "sales_invoices": "Posted sales invoices. Columns: invoice_id, net_amount",
+                            "purchase_orders": "Open purchase orders. Columns: po_number, supplier",
+                        }
+                    }
+                return {
+                    "views": {
+                        "sales_invoices": {
+                            "about": "Posted sales invoices.",
+                            "columns": {"invoice_id": "text: id", "net_amount": "numeric: net"},
+                        }
+                    },
+                    "sample": {"rows_you_can_read": 5, "rows": [{"invoice_id": "INV-1"}]},
+                }
+
+        class _FakeWorker:
+            def __init__(self) -> None:
+                self.readers: list[object] = []
+
+            def run(self, reader, fn, *, timeout=None):
+                self.readers.append(reader)
+                return fn(_FakeView())
+
+        worker = _FakeWorker()
+        backend.reads = worker  # type: ignore[attr-defined]
+        app = create_app(
+            backend,
+            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+            secure_cookie=False,
+        )
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post("/api/auth/dev-login", json={}).status_code == 200
+
+        v_resp = _rpc(client, "tools/call", {"name": "genie_list_views", "arguments": {}})
+        self.assertEqual(v_resp.status_code, 200)
+        self.assertEqual(len(worker.readers), 1)
+        v_data = json.loads(v_resp.json()["result"]["content"][0]["text"])
+        self.assertEqual([v["name"] for v in v_data["views"]], ["purchase_orders", "sales_invoices"])
+
+        one_resp = _rpc(client, "tools/call", {"name": "genie_list_views", "arguments": {"view": "sales_invoices"}})
+        self.assertEqual(one_resp.status_code, 200)
+        one_data = json.loads(one_resp.json()["result"]["content"][0]["text"])
+        self.assertEqual(one_data["views"][0]["name"], "sales_invoices")
+        self.assertIn("columns", one_data["views"][0])
+        self.assertEqual(one_data["sample"]["rows_you_can_read"], 5)
+        self.assertEqual(calls, [("plx.sql", {"describe": True}), ("plx.sql", {"describe": "sales_invoices"})])
 
 
 if __name__ == "__main__":

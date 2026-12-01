@@ -1,15 +1,17 @@
 "use client";
 
-import { Activity, CalendarClock, ChevronDown, Clock3, MessageCircle, Search, Users, X } from "lucide-react";
+import { Activity, CalendarClock, ChevronDown, Clock3, MessageCircle, Search, Users, X } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { LoadProblem } from "@/components/ui/notice";
 import { Sheet } from "@/components/ui/sheet";
 import { Pending } from "@/components/ui/skeleton";
-import { getInsight, getTeamPerson } from "@/lib/api";
+import { getInsight, getTeamPerson, peekFresh, prefetchRecordHref, teamPersonPath } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
+import { HOVER_PREFETCH_MS, hoverPrefetchProps } from "@/lib/prefetch";
+import { onSessionReset } from "@/lib/session-cache";
 import { readAhead as keepAhead, useRead } from "@/lib/use-read";
 import { eastern, isBeforeToday } from "@/lib/format";
 import type { InsightResult, TeamItem, TeamPerson, TeamPersonDetail, TeamTrackerWeek, TeamView } from "@/lib/types";
@@ -59,7 +61,10 @@ function lastWeek(p: TeamPerson): TeamTrackerWeek | undefined {
 }
 
 function weekOf(iso: string): string {
-  return new Date(`${iso}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  if (!iso) return "";
+  const d = new Date(`${iso}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Toronto" });
 }
 
 function counts(p: TeamPerson, period: Period): Record<string, number> {
@@ -79,9 +84,18 @@ function outputMix(p: TeamPerson, period: Period): { comms: number; docs: number
   return { comms, docs, erp, sum: comms + docs + erp };
 }
 
+function stripEmailSuffix(name: string): string {
+  return name
+    .replace(/\s*\([^)]*@[^)]*\)\s*/g, " ")
+    .replace(/\s*<[^>]*@[^>]*>\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function initialsOf(name: string): string {
-  const parts = displayName(name)
+  const parts = stripEmailSuffix(displayName(name))
     .replace(/@.*/, "")
+    .replace(/[^A-Za-z0-9\s._-]+/g, " ")
     .split(/[\s._-]+/)
     .filter(Boolean);
   if (parts.length === 0) return "?";
@@ -114,7 +128,7 @@ function Figure({ n, strong }: { n: number | undefined; strong?: boolean }) {
   return n ? (
     <span className={cn("num", strong && "font-semibold text-fg")}>{n.toLocaleString("en-US")}</span>
   ) : (
-    <span className="text-faint/45" aria-label="none">-</span>
+    <span className="text-muted" aria-label="none">-</span>
   );
 }
 
@@ -127,7 +141,7 @@ function OutputBar({
   maxTotal: number;
   thick?: boolean;
 }) {
-  const heightCls = thick ? "h-3 w-full" : "h-2 w-24";
+  const heightCls = thick ? "h-3 w-full" : "h-2 w-16";
   if (mix.sum <= 0 || maxTotal <= 0) {
     return (
       <div className={cn(heightCls, "overflow-hidden rounded-xs bg-surface-2")} aria-hidden>
@@ -152,7 +166,7 @@ function OutputBar({
 }
 
 function Spark({ values, className }: { values: number[]; className?: string }) {
-  const w = 84, h = 18;
+  const w = 68, h = 18;
   const max = Math.max(1, ...values);
   const step = values.length > 1 ? w / (values.length - 1) : w;
   const pts = values.map((v, i) => `${(i * step).toFixed(1)},${(h - 1 - (v / max) * (h - 3)).toFixed(1)}`).join(" ");
@@ -169,7 +183,7 @@ const AXIS = [0, 6, 12, 18, 23];
 function Hours({ hours, tall }: { hours: number[] | undefined; tall?: boolean }) {
   const list = hours?.length === 24 ? hours : Array(24).fill(0);
   const max = Math.max(1, ...list);
-  const h = tall ? 40 : 16, bw = tall ? 10 : 2.5, gap = tall ? 3 : 0.8;
+  const h = tall ? 40 : 16, bw = tall ? 10 : 2.1, gap = tall ? 3 : 0.6;
   const w = 24 * (bw + gap);
   return (
     <svg width={w} height={tall ? h + 14 : h} aria-hidden data-testid={tall ? "team-hours" : undefined}>
@@ -207,8 +221,11 @@ function Select({ label, value, onChange, options, testId }: { label: string; va
 }
 
 function displayName(name: string | null | undefined): string {
-  const s = (name ?? "").trim();
-  if (!s || s.includes("@") || s !== s.toLowerCase()) return s;
+  const raw = (name ?? "").trim();
+  if (!raw) return "";
+  const stripped = stripEmailSuffix(raw);
+  const s = stripped || raw;
+  if (s.includes("@") || s !== s.toLowerCase()) return s;
   return s.replace(/\b([a-z])/g, (m) => m.toUpperCase());
 }
 
@@ -239,13 +256,17 @@ export function readPlannerAhead(): void {
 
 const readAheadKeys = new Set<string>();
 let readAheadTimer: ReturnType<typeof setTimeout> | undefined;
+onSessionReset(() => {
+  clearTimeout(readAheadTimer);
+  readAheadKeys.clear();
+});
 function readAhead(key: string) {
   clearTimeout(readAheadTimer);
   if (readAheadKeys.has(key)) return;
   readAheadTimer = setTimeout(() => {
     readAheadKeys.add(key);
     getTeamPerson(key).catch(() => readAheadKeys.delete(key));
-  }, 250);
+  }, HOVER_PREFETCH_MS);
 }
 const readAheadStop = () => clearTimeout(readAheadTimer);
 
@@ -379,6 +400,8 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
   const maxOutput = useMemo(() => Math.max(1, ...rows.map((p) => outputMix(p, period).sum)), [rows, period]);
 
   const activePeople = rows.filter((p) => total(p, period) > 0).length;
+  const filteredTeamCount = useMemo(() => new Set(rows.map((p) => cleanCsv(p.team)).filter(Boolean)).size, [rows]);
+  const anyMeetings = useMemo(() => people.some((p) => (counts(p, period).meetings ?? 0) > 0), [people, period]);
   const totalOutputs = sum((p) => total(p, period));
   const totalMail = sum((p) => counts(p, period).mail_sent ?? 0);
   const totalTeams = sum((p) => counts(p, period).teams ?? 0);
@@ -417,7 +440,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
 
   const head = (key: SortKey, label: string, title: string, className?: string) => (
     <th key={key} scope="col" title={title} aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : undefined}
-      className={cn("h-9 whitespace-nowrap px-2.5 py-2 font-medium", className)}>
+      className={cn("h-9 whitespace-nowrap px-1.5 py-2 font-medium", className)}>
       <button type="button" data-tap="inline" onClick={() => setSort((s) => ({ key, desc: s.key === key ? !s.desc : key !== "name" && key !== "team" }))}
         className={cn("cursor-pointer transition-colors duration-150 hover:text-fg", sort.key === key && "font-semibold text-fg")}>
         {label}{sort.key === key ? (sort.desc ? " ↓" : " ↑") : ""}
@@ -445,7 +468,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
   }
 
   return (
-    <div className="space-y-5" data-testid="team-dashboard">
+    <div className="min-w-0 max-w-full space-y-5" data-testid="team-dashboard">
       {/* Compact Header Bar: Liquid Glass Period Switcher + Team / Role / System Filters + Inline Search */}
       <div className="flex flex-wrap items-center gap-2.5">
         <div
@@ -540,13 +563,15 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
             </span>
           </dd>
           <dd className="mt-0.5 text-[11.5px] text-faint">
-            {teams.length > 0 ? `${teams.length} departments represented` : "Individual activity scope"}
+            {teams.length > 0
+              ? `${filteredTeamCount.toLocaleString("en-US")} ${filteredTeamCount === 1 ? "department" : "departments"} represented`
+              : "Individual activity scope"}
           </dd>
         </div>
 
         <div className="py-3.5 lg:px-5 tabular-nums">
           <dt className="flex items-center justify-between text-[12px] font-medium text-muted">
-            <span>Human outputs</span>
+            <span>Team activity</span>
             <Activity className="size-3.5 text-accent" aria-hidden />
           </dt>
           <dd className="mt-1 text-[24px] leading-7 font-semibold tracking-[-0.02em] text-fg">
@@ -567,7 +592,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
           <dt className="flex items-center justify-between text-[12px] font-medium text-muted">
             <span>Backlog health</span>
             <span className="num text-[11.5px] font-normal text-faint">
-              {totalClosed} closed
+              {totalClosed.toLocaleString("en-US")} closed
             </span>
           </dt>
           <dd className="mt-1 flex items-baseline gap-2">
@@ -593,12 +618,16 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
             <Clock3 className="size-3.5 text-faint" aria-hidden />
           </dt>
           <dd className="mt-1 text-[24px] leading-7 font-semibold tracking-[-0.02em] text-fg">
-            {minutes(medianReply) || <span className="text-faint/45" aria-label="none">-</span>}
+            {minutes(medianReply) || <span className="text-muted" aria-label="none">-</span>}
           </dd>
           <dd className="mt-0.5 text-[11.5px] text-faint">
-            {totalMeetings > 0
-              ? `${totalMeetings.toLocaleString("en-US")} meetings recorded`
-              : "Calendar meetings not connected"}
+            {rows.length === 0
+              ? "No matching people"
+              : totalMeetings > 0
+                ? `${totalMeetings.toLocaleString("en-US")} meetings recorded`
+                : anyMeetings
+                  ? "No meetings in current filter"
+                  : "Calendar meetings not connected"}
           </dd>
         </div>
       </dl>
@@ -668,7 +697,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                         >
                           <span
                             className={cn(
-                              "inline-flex size-6 shrink-0 items-center justify-center rounded-full text-[10.5px] font-semibold tracking-tight",
+                              "inline-flex size-6 shrink-0 items-center justify-center rounded-[999px] text-[10.5px] font-semibold tracking-tight",
                               AVATAR_MONO,
                             )}
                             aria-hidden
@@ -718,7 +747,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 <div className="pr-3">
                   <dt className="text-[11.5px] text-faint">Median reply</dt>
                   <dd className="mt-0.5 text-[16px] font-semibold text-fg">
-                    {minutes(medianReply) || <span className="text-faint/45" aria-label="none">-</span>}
+                    {minutes(medianReply) || <span className="text-muted" aria-label="none">-</span>}
                   </dd>
                 </div>
                 <div className="px-3">
@@ -745,7 +774,11 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 <ul className="divide-y divide-border/60" data-testid="team-watchlist">
                   {watchlist.map((p) => {
                     const replyMins = replyOf(p, period);
-                    const openItems = p.alerts + p.tasks;
+                    const openAlerts = p.alerts + p.tasks;
+                    const plannerTasks = tasksOf(p);
+                    const queueParts: string[] = [];
+                    if (plannerTasks > 0) queueParts.push(`${plannerTasks} ${plannerTasks === 1 ? "task" : "tasks"}`);
+                    if (openAlerts > 0) queueParts.push(`${openAlerts} ${openAlerts === 1 ? "alert" : "alerts"}`);
                     return (
                       <li key={p.key}>
                         <button
@@ -757,7 +790,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                         >
                           <span
                             className={cn(
-                              "inline-flex size-6 shrink-0 items-center justify-center rounded-full text-[10.5px] font-semibold tracking-tight",
+                              "inline-flex size-6 shrink-0 items-center justify-center rounded-[999px] text-[10.5px] font-semibold tracking-tight",
                               AVATAR_MONO,
                             )}
                             aria-hidden
@@ -773,20 +806,16 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                                 {p.awaiting_reply} {p.awaiting_reply === 1 ? "reply" : "replies"}
                               </span>
                             ) : (
-                              <span className="text-faint/45" aria-label="none">-</span>
+                              <span className="text-muted" aria-label="none">-</span>
                             )}
                           </span>
-                          {openItems > 0 && (
+                          {queueParts.length > 0 && (
                             <span className="num shrink-0 text-[12px] text-muted">
-                              {p.alerts > 0 && p.tasks === 0
-                                ? `${p.alerts} ${p.alerts === 1 ? "alert" : "alerts"}`
-                                : p.tasks > 0 && p.alerts === 0
-                                  ? `${p.tasks} ${p.tasks === 1 ? "task" : "tasks"}`
-                                  : `${openItems} open items`}
+                              {queueParts.join(" · ")}
                             </span>
                           )}
                           <span className="num w-14 shrink-0 text-right text-[12px] text-muted">
-                            {minutes(replyMins) || <span className="text-faint/45" aria-label="none">-</span>}
+                            {minutes(replyMins) || <span className="text-muted" aria-label="none">-</span>}
                           </span>
                         </button>
                       </li>
@@ -800,7 +829,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
       )}
 
       {/* Full-Width Sortable People Table */}
-      <div className="space-y-2">
+      <div className="min-w-0 max-w-full space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-faint">
           <span>Select any person to open their activity timeline, channels, partners, and open items.</span>
           {data.scope !== "everyone" && (
@@ -821,14 +850,14 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
           )}
         </div>
 
-        <div className="overflow-x-auto border-y border-border/70">
-          <table className="w-full border-collapse text-[13px]" data-testid="team-table">
-            <thead className="sticky top-0 z-10 bg-bg-subtle text-left text-[12px] text-muted">
+        <div className="min-w-0 w-full max-w-full overflow-x-auto overscroll-x-contain border-y border-border/70 pb-1.5 [scrollbar-width:thin]">
+          <table className="w-full border-collapse text-[12.5px]" data-testid="team-table">
+            <thead className="sticky top-0 z-10 bg-bg-subtle text-left text-[11.5px] text-muted">
               <tr className="border-b border-border/70">
-                {head("name", "Person", "Name", "min-w-[204px] pl-4")}
+                {head("name", "Person", "Name", "min-w-[136px] max-w-[192px] pl-2.5")}
                 {teams.length > 0 && head("team", "Team", "Team, from the owner's assignment, the directory or the role the work shows")}
                 {head("total", "All", "Everything they did in the period except mail received", "text-right")}
-                <th scope="col" className="h-9 whitespace-nowrap px-2.5 py-2 font-medium" title="Output mix across Comms, Docs/Planner, and ERP/Ops">
+                <th scope="col" className="h-9 whitespace-nowrap px-1.5 py-2 font-medium" title="Output mix across Comms, Docs/Planner, and ERP/Ops">
                   Output mix
                 </th>
                 {has.week && head("week", "Week", "Work done this week so far (Monday on): everything but mail received", "text-right")}
@@ -838,8 +867,8 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 {has.tasks && head("tasks", "Tasks", "Open Planner tasks assigned to them", "text-right")}
                 {has.alerts && head("alerts", "Alerts", "Other open alerts on them, stuck or overdue tasks among them", "text-right")}
                 {has.reply && head("reply", "Median", "Median time to reply to a message addressed to them", "text-right")}
-                {has.trend && <th scope="col" className="h-9 whitespace-nowrap px-2.5 py-2 font-medium" title="Everything they did per day, last 28 days">28-day trend</th>}
-                {has.hours && <th scope="col" className="h-9 whitespace-nowrap px-2.5 py-2 pr-4 font-medium" title="Messages sent per hour of the day, Eastern time, last 28 days">Busiest hours</th>}
+                {has.trend && <th scope="col" className="h-9 min-w-[74px] whitespace-nowrap px-1.5 py-2 font-medium" title="Everything they did per day, last 28 days">28-day trend</th>}
+                {has.hours && <th scope="col" className="h-9 min-w-[82px] whitespace-nowrap px-1.5 py-2 pr-2.5 font-medium" title="Messages sent per hour of the day, Eastern time, last 28 days">Busiest hours</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
@@ -857,23 +886,23 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                   onFocus={() => readAhead(p.key)}
                   className="cursor-pointer transition-colors duration-150 hover:bg-row-on"
                 >
-                  <td className="py-2.5 pl-4 pr-2">
-                    <div className="flex items-center gap-2.5">
+                  <td className="max-w-[192px] py-2 pl-2.5 pr-1.5">
+                    <div className="flex min-w-0 items-center gap-2">
                       <span
                         className={cn(
-                          "inline-flex size-8 shrink-0 items-center justify-center rounded-full text-[11.5px] font-semibold tracking-tight",
+                          "inline-flex size-7 shrink-0 items-center justify-center rounded-[999px] text-[11px] font-semibold tracking-tight",
                           AVATAR_MONO,
                         )}
                         aria-hidden
                       >
                         {initialsOf(p.name)}
                       </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
                           <button
                             type="button"
                             data-tap="inline"
-                            className="truncate text-left text-[13.5px] font-medium text-fg hover:underline"
+                            className="truncate text-left text-[13px] font-medium text-fg hover:underline"
                             onClick={(e) => {
                               e.stopPropagation();
                               setOpen(p.key);
@@ -882,13 +911,13 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                             {displayName(p.name)}
                           </button>
                           {p.self && (
-                            <span className="text-[11px] font-medium text-faint">
+                            <span className="shrink-0 text-[11px] font-medium text-faint">
                               you
                             </span>
                           )}
                         </div>
                         {pr.length > 0 && (
-                          <div className="mt-0.5 truncate text-[12px] text-muted" data-testid="team-roles">
+                          <div className="mt-0.5 truncate text-[11.5px] text-muted" data-testid="team-roles" title={pr.join(", ")}>
                             {pr.join(", ")}
                           </div>
                         )}
@@ -896,19 +925,19 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     </div>
                   </td>
                   {teams.length > 0 && (
-                    <td className="whitespace-nowrap px-2.5 py-2 text-[12.5px] text-muted">
-                      {cleanCsv(p.team) || <span className="text-faint/45" aria-label="none">-</span>}
+                    <td className="max-w-[112px] truncate whitespace-nowrap px-1.5 py-2 text-[12px] text-muted" title={cleanCsv(p.team) || undefined}>
+                      {cleanCsv(p.team) || <span className="text-muted" aria-label="none">-</span>}
                     </td>
                   )}
-                  <td className="px-2.5 py-2 text-right">
+                  <td className="px-1.5 py-2 text-right">
                     <Figure n={total(p, period)} strong />
                   </td>
-                  <td className="px-2.5 py-2">
+                  <td className="px-1.5 py-2">
                     <OutputBar mix={mix} maxTotal={maxOutput} />
                   </td>
                   {has.week && (
                     <td
-                      className="whitespace-nowrap px-2.5 py-2 text-right"
+                      className="whitespace-nowrap px-1.5 py-2 text-right"
                       data-testid="team-week"
                       title={lastWeek(p) ? `Last week: ${lastWeek(p)!.done.toLocaleString("en-US")}` : undefined}
                     >
@@ -916,21 +945,21 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     </td>
                   )}
                   {savedShown && (
-                    <td className="whitespace-nowrap px-2.5 py-2 text-right num">
-                      {thisWeek(p)?.saved_minutes ? minutes(thisWeek(p)!.saved_minutes) : <span className="text-faint/45" aria-label="none">-</span>}
+                    <td className="whitespace-nowrap px-1.5 py-2 text-right num">
+                      {thisWeek(p)?.saved_minutes ? minutes(thisWeek(p)!.saved_minutes) : <span className="text-muted" aria-label="none">-</span>}
                     </td>
                   )}
                   {shown.map((ch) => (
-                    <td key={ch.key} className={cn("px-2.5 py-2 text-right", system === ch.system && "bg-surface-2/50")}>
+                    <td key={ch.key} className={cn("px-1.5 py-2 text-right", system === ch.system && "bg-surface-2/50")}>
                       <Figure n={c[ch.key]} />
                     </td>
                   ))}
                   {has.awaiting_reply && (
-                    <td className="px-2.5 py-2 text-right">
+                    <td className="px-1.5 py-2 text-right">
                       {p.awaiting_reply ? (
                         <span
                           className={cn(
-                            "num text-[13px]",
+                            "num text-[12.5px]",
                             p.awaiting_reply > 5 ? "font-semibold text-risk" : "font-medium text-fg",
                           )}
                         >
@@ -942,15 +971,15 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     </td>
                   )}
                   {has.tasks && (
-                    <td className="px-2.5 py-2 text-right" title={planner?.get(p.key)?.overdue ? `${planner.get(p.key)!.overdue} past due` : undefined}>
+                    <td className="px-1.5 py-2 text-right" title={planner?.get(p.key)?.overdue ? `${planner.get(p.key)!.overdue} past due` : undefined}>
                       <Figure n={tasksOf(p)} />
                     </td>
                   )}
-                  {has.alerts && <td className="px-2.5 py-2 text-right"><Figure n={p.alerts + p.tasks} /></td>}
-                  {has.reply && <td className="whitespace-nowrap px-2.5 py-2 text-right num text-fg">{minutes(replyOf(p, period)) || <span className="text-faint/45" aria-label="none">-</span>}</td>}
-                  {has.trend && <td className="px-2.5 py-2"><Spark values={p.trend ?? []} /></td>}
+                  {has.alerts && <td className="px-1.5 py-2 text-right"><Figure n={p.alerts + p.tasks} /></td>}
+                  {has.reply && <td className="whitespace-nowrap px-1.5 py-2 text-right num text-fg">{minutes(replyOf(p, period)) || <span className="text-muted" aria-label="none">-</span>}</td>}
+                  {has.trend && <td className="px-1.5 py-2"><Spark values={p.trend ?? []} /></td>}
                   {has.hours && (
-                    <td className="whitespace-nowrap px-2.5 py-2 pr-4" title={busiest(p.hours) ? `Busiest: ${busiest(p.hours)}` : undefined}>
+                    <td className="min-w-[82px] whitespace-nowrap px-1.5 py-2 pr-2.5" title={busiest(p.hours) ? `Busiest: ${busiest(p.hours)}` : undefined}>
                       <span className="inline-flex flex-col items-start gap-0.5">
                         <Hours hours={p.hours} />
                         <span className="num text-[11px] leading-3 text-muted">{busiest(p.hours)}</span>
@@ -1038,6 +1067,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
           key={open}
           personKey={open}
           fallbackPerson={people.find((p) => p.key === open) ?? accounts.find((a) => a.key === open)}
+          plannerTasks={planner ? (planner.get(open)?.open ?? 0) : null}
           onClose={closeSheet}
           onOpen={setOpen}
         />
@@ -1077,9 +1107,9 @@ export function WeekTracker({ weeks, waiting }: { weeks: TeamTrackerWeek[]; wait
                 <td className="whitespace-nowrap py-2 pr-2.5 text-fg">{weekOf(w.week)}{w.partial && <span className="ml-1.5 text-[11.5px] text-muted">to {weekOf(w.to)}</span>}</td>
                 <td className={cn(cell, "font-medium text-fg")}>{w.done.toLocaleString("en-US")}</td>
                 <td className={cell}>{w.received.toLocaleString("en-US")}</td>
-                <td className={cell}>{w.closed ?? 0}</td>
-                <td className={cn(cell, "whitespace-nowrap")}>{w.reply_minutes != null ? <>{minutes(w.reply_minutes)}<span className="ml-1 text-[12px] text-muted">({w.replies})</span></> : <span className="text-faint/45" aria-label="none">-</span>}</td>
-                {saved && <td className={cn(cell, "pr-0")}>{w.saved_minutes ? minutes(w.saved_minutes) : <span className="text-faint/45" aria-label="none">-</span>}</td>}
+                <td className={cell}>{(w.closed ?? 0).toLocaleString("en-US")}</td>
+                <td className={cn(cell, "whitespace-nowrap")}>{w.reply_minutes != null ? <>{minutes(w.reply_minutes)}<span className="ml-1 text-[12px] text-muted">({w.replies})</span></> : <span className="text-muted" aria-label="none">-</span>}</td>
+                {saved && <td className={cn(cell, "pr-0")}>{w.saved_minutes ? minutes(w.saved_minutes) : <span className="text-muted" aria-label="none">-</span>}</td>}
               </tr>
             ))}
           </tbody>
@@ -1091,38 +1121,64 @@ export function WeekTracker({ weeks, waiting }: { weeks: TeamTrackerWeek[]; wait
 }
 
 function dayLabel(iso: string): string {
-  return new Date(`${iso}T12:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }).replace("Sept", "Sep");
+  if (!iso) return "";
+  const d = new Date(`${iso}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "America/Toronto" }).replace("Sept", "Sep");
 }
 
 function PersonSheet({
   personKey,
   fallbackPerson,
+  plannerTasks = null,
   onClose,
   onOpen,
 }: {
   personKey: string;
   fallbackPerson?: TeamPerson;
+  plannerTasks?: number | null;
   onClose: () => void;
   onOpen: (key: string) => void;
 }) {
-  const [data, setData] = useState<TeamPersonDetail | null>(null);
+  const peekCached = (key: string): TeamPersonDetail | null => {
+    const path = teamPersonPath?.(key) ?? `/api/team/${encodeURIComponent(key)}`;
+    return peekFresh?.<TeamPersonDetail>(path) ?? null;
+  };
+  const [data, setData] = useState<TeamPersonDetail | null>(() => peekCached(personKey));
   const [error, setError] = useState<unknown>(null);
   const [round, setRound] = useState(0);
   useEffect(() => {
     const ctl = new AbortController();
-    setData(null);
+    const cached = round === 0 ? peekCached(personKey) : null;
+    setData(cached);
     setError(null);
-    getTeamPerson(personKey, ctl.signal).then(setData, (e) => { if (!ctl.signal.aborted) setError(e); });
+    getTeamPerson(personKey, ctl.signal).then(
+      (res) => {
+        if (!ctl.signal.aborted) setData(res);
+      },
+      (e) => {
+        if (!ctl.signal.aborted) setError(e);
+      },
+    );
     return () => ctl.abort();
   }, [personKey, round]);
-  const p = data?.person;
-  const shownName = p ? displayName(p.name) : fallbackPerson ? displayName(fallbackPerson.name) : "Person";
+  const p = data?.person ?? fallbackPerson;
+  const hydrating = !data && !error;
+  const shownName = p ? displayName(p.name) : "Person";
   const effectiveHours = (p?.hours ?? []).some((n) => n > 0) ? p?.hours : fallbackPerson?.hours;
   const effectiveTrend = (p?.trend ?? []).some((n) => n > 0) ? p?.trend : fallbackPerson?.trend;
+  // Reconcile open counts with the exact table row formula:
+  // Replies = awaiting_reply, Tasks = Planner open tasks (when loaded), Alerts = alerts + tasks
   const summaryCountFor = (bucket: TeamItem["bucket"]): number => {
     if (!p) return 0;
     if (bucket === "awaiting_reply") return Math.max(p.awaiting_reply ?? 0, fallbackPerson?.awaiting_reply ?? 0);
-    if (bucket === "tasks") return Math.max(p.tasks ?? 0, fallbackPerson?.tasks ?? 0);
+    if (bucket === "tasks") {
+      if (plannerTasks !== null) return plannerTasks;
+      return Math.max(p.tasks ?? 0, fallbackPerson?.tasks ?? 0);
+    }
+    if (plannerTasks !== null) {
+      return Math.max((p.alerts ?? 0) + (p.tasks ?? 0), (fallbackPerson?.alerts ?? 0) + (fallbackPerson?.tasks ?? 0));
+    }
     return Math.max(p.alerts ?? 0, fallbackPerson?.alerts ?? 0);
   };
   const roleParts = p ? [cleanCsv(p.team), ...formatRoleList(p.roles, p.team)].filter(Boolean) : [];
@@ -1132,8 +1188,9 @@ function PersonSheet({
       open
       onOpenChange={(o) => !o && onClose()}
       title={shownName}
+      heading={<span className="text-muted">{p?.shared ? "Shared account" : "Team member"}</span>}
       className="sm:w-[min(720px,calc(100vw-16px))]"
-      bodyClassName="pb-24"
+      bodyClassName="!pb-12"
       footer={
         p ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -1157,16 +1214,19 @@ function PersonSheet({
         ) : undefined
       }
     >
-      {error ? (
+      {error && !p ? (
         <LoadProblem message={plainError(error)} onRetry={() => setRound((n) => n + 1)} />
-      ) : !data || !p ? (
+      ) : !p ? (
         <Pending label="Reading activity" />
       ) : (
-        <div className="space-y-6 pb-16" data-testid="team-person">
+        <div className="space-y-6 pb-10" data-testid="team-person">
+          {error ? (
+            <LoadProblem message={plainError(error)} onRetry={() => setRound((n) => n + 1)} />
+          ) : null}
           <div className="flex items-center gap-3.5">
             <span
               className={cn(
-                "inline-flex size-11 shrink-0 items-center justify-center rounded-full text-[14px] font-semibold tracking-tight",
+                "inline-flex size-11 shrink-0 items-center justify-center rounded-[999px] text-[14px] font-semibold tracking-tight",
                 AVATAR_MONO,
               )}
               aria-hidden
@@ -1196,37 +1256,39 @@ function PersonSheet({
               {CHANNELS.filter((c) => (p.d28?.[c.key] ?? 0) > 0).map((c) => (
                 <div key={c.key} title={c.title}>
                   <dt className="text-muted">{c.short}</dt>
-                  <dd className="num mt-0.5 text-[18px] font-semibold text-fg">{p.d28?.[c.key]}</dd>
+                  <dd className="num mt-0.5 text-[18px] font-semibold text-fg">{(p.d28?.[c.key] ?? 0).toLocaleString("en-US")}</dd>
                 </div>
               ))}
               <div title="Median time to reply, last 28 days">
                 <dt className="text-muted">Median reply</dt>
-                <dd className="num mt-0.5 text-[18px] font-semibold text-fg">{minutes(p.reply_minutes_28) || "none yet"}</dd>
+                <dd className="num mt-0.5 text-[18px] font-semibold text-fg">{minutes(p.reply_minutes_28) || "None yet"}</dd>
               </div>
             </dl>
           </section>
 
           {(p.weeks ?? []).length > 0 && (
-            <section className="cv-auto cv-tile border-t border-border pt-5 space-y-3">
+            <section className="border-t border-border pt-5 space-y-3">
               <h3 className="text-[13.5px] font-semibold text-fg">Week by week</h3>
               <WeekTracker weeks={p.weeks ?? []} waiting={{ replies: summaryCountFor("awaiting_reply"), tasks: summaryCountFor("tasks"), alerts: summaryCountFor("alerts") }} />
             </section>
           )}
 
-          <section className="cv-auto cv-tile border-t border-border pt-5 space-y-3">
+          <section className="border-t border-border pt-5 space-y-3">
             <h3 className="text-[13.5px] font-semibold text-fg">Each day, last 28 days</h3>
-            <Timeline days={data.timeline ?? []} fallbackTrend={effectiveTrend} />
+            <Timeline days={data?.timeline ?? []} fallbackTrend={effectiveTrend} />
           </section>
 
           {BUCKETS.map((b) => {
-            const items = (data.items ?? []).filter((it) => it.bucket === b.key);
+            const items = (data?.items ?? []).filter((it) => it.bucket === b.key);
             const knownCount = Math.max(items.length, summaryCountFor(b.key));
             return (
               <section key={b.key} className="border-t border-border pt-5 space-y-2">
                 <h3 className="text-[12.5px] font-medium text-muted">
-                  {b.label} <span className="num ml-1">{knownCount}</span>
+                  {b.label} <span className="num ml-1">{knownCount.toLocaleString("en-US")}</span>
                 </h3>
-                {items.length === 0 ? (
+                {hydrating ? (
+                  <p className="text-[12.5px] text-muted" role="status">Reading open items...</p>
+                ) : items.length === 0 ? (
                   knownCount > 0 ? (
                     <p className="text-[12.5px] text-muted" data-testid={`team-bucket-scoped-${b.key}`}>
                       Open item details appear when scoped to your view.
@@ -1242,6 +1304,9 @@ function PersonSheet({
                         it.channel === "teams" ? "Teams" : it.channel === "mail" ? "Mail" : null,
                         b.key !== "awaiting_reply" && it.waiting_on ? `answered by ${it.waiting_on}` : null,
                       ].filter((v): v is string => Boolean(v));
+                      const recHref = it.record_id && it.record_type
+                        ? `/object/${encodeURIComponent(it.record_type)}/${encodeURIComponent(it.record_id)}`
+                        : null;
                       return (
                         <li key={it.id} className="flex items-baseline gap-3 py-2 transition-colors duration-150 hover:bg-row-on" data-testid="team-item">
                           <span className="num w-9 shrink-0 text-right text-muted">{it.age_days == null ? "" : `${it.age_days}d`}</span>
@@ -1255,10 +1320,11 @@ function PersonSheet({
                               </span>
                             )}
                           </span>
-                          {it.record_id && it.record_type && (
+                          {recHref && (
                             <Link
                               className="shrink-0 font-medium text-[12.5px] text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg"
-                              href={`/object/${encodeURIComponent(it.record_type)}/${encodeURIComponent(it.record_id)}`}
+                              href={recHref}
+                              {...hoverPrefetchProps(`team-rec:${recHref}`, () => prefetchRecordHref?.(recHref))}
                               onClick={onClose}
                             >
                               Open
@@ -1272,20 +1338,22 @@ function PersonSheet({
               </section>
             );
           })}
-          {data.items_unread && <p className="text-[12.5px] text-risk" data-testid="team-items-unread">Their open items could not be read just now. The counts above stand; open the person again in a moment.</p>}
-          {data.withheld > 0 && <p className="text-[12.5px] text-muted" data-testid="team-withheld">{data.withheld} more not shown: marked, or not open to you.</p>}
+          {data?.items_unread && <p className="text-[12.5px] text-risk" data-testid="team-items-unread">Their open items could not be read just now. The counts above stand; open the person again in a moment.</p>}
+          {(data?.withheld ?? 0) > 0 && <p className="text-[12.5px] text-muted" data-testid="team-withheld">{data!.withheld.toLocaleString("en-US")} more not shown: marked, or not open to you.</p>}
 
           <div className="grid gap-6 border-t border-border pt-5 sm:grid-cols-2">
             <section className="min-w-0 space-y-2">
               <h3 className="text-[12.5px] font-medium text-muted">Works most with</h3>
-              {(data.partners ?? []).length === 0 ? <p className="text-[12.5px] text-muted">Nobody on record.</p> : (
+              {hydrating ? (
+                <p className="text-[12.5px] text-muted" role="status">Reading collaborators...</p>
+              ) : (data?.partners ?? []).length === 0 ? <p className="text-[12.5px] text-muted">Nobody on record.</p> : (
                 <ul className="space-y-1.5 text-[13px]">
                   {(() => {
                     const countOf = (x: { n?: number; count?: number }) => {
                       const raw = x.n ?? x.count ?? 0;
                       return Number.isFinite(raw) ? raw : 0;
                     };
-                    const partners = data.partners ?? [];
+                    const partners = data?.partners ?? [];
                     const top = Math.max(1, ...partners.map((x) => countOf(x as { n?: number; count?: number })));
                     return partners.map((x) => {
                       const count = countOf(x as { n?: number; count?: number });
@@ -1298,6 +1366,9 @@ function PersonSheet({
                               data-tap="inline"
                               title={x.name}
                               className="min-w-0 flex-1 max-w-[160px] truncate text-left text-fg hover:underline cursor-pointer"
+                              onPointerEnter={() => readAhead(x.key!)}
+                              onPointerLeave={readAheadStop}
+                              onFocus={() => readAhead(x.key!)}
                               onClick={() => onOpen(x.key!)}
                             >
                               {displayName(x.name)}
@@ -1306,7 +1377,7 @@ function PersonSheet({
                             <span className="min-w-0 flex-1 max-w-[160px] truncate text-fg" title={x.name}>{displayName(x.name)}</span>
                           )}
                           <span className="h-1.5 shrink-0 rounded-sm bg-accent/75" style={{ width: `${barPx}px` }} />
-                          <span className="num shrink-0 text-[12px] text-muted">{count}</span>
+                          <span className="num shrink-0 text-[12px] text-muted">{count.toLocaleString("en-US")}</span>
                         </li>
                       );
                     });

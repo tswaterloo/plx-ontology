@@ -1850,6 +1850,44 @@ class ToolPathTests(unittest.TestCase):
                                                           "sources": ["graph_mail"]}, fx.OPS))
         self.assertEqual([d["citation"] for d in out["documents"]], [fx.A1_H])
 
+    def test_hybrid_documents_forwards_source_scoped_kinds_and_caps_relaxation_passes(self):
+        from operating import ontology_tools_evidence as ote
+        from operating.search import plug
+
+        fx = self.fx
+        tools = self.tools()
+        seen_kinds: list[tuple[str, ...]] = []
+        orig_ranked = plug.ranked
+
+        def spy_ranked(*args, **kwargs):
+            seen_kinds.append(tuple(kwargs.get("kinds") or ()))
+            return orig_ranked(*args, **kwargs)
+
+        with mock.patch.object(plug, "ranked", side_effect=spy_ranked):
+            fx.ok(self, "plx.documents", tools.call(
+                "plx.documents", {"query": "packaging proposal review",
+                                  "sources": ["sharepoint"]}, fx.FULL))
+        self.assertTrue(seen_kinds)
+        self.assertEqual(seen_kinds[0], ("sharepoint", "sheet_row", "map_stage", "list_item"))
+        self.assertNotIn("mail", seen_kinds[0])
+        self.assertNotIn("attachment", seen_kinds[0])
+
+        # Long 10-word prose query with zero exact matches must NOT run 10 sequential
+        # _document_text_hits scans: bounded to 1 initial pass + RELAX_MAX_PASSES (3)
+        calls: list[list[str]] = []
+        orig_text_hits = tools._document_text_hits
+
+        def spy_text_hits(scope, tokens, families, snippets, *, deadline=None):
+            calls.append(list(tokens))
+            return orig_text_hits(scope, tokens, families, snippets, deadline=deadline)
+
+        long_query = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet")
+        with mock.patch.object(tools, "_document_text_hits", side_effect=spy_text_hits):
+            fx.ok(self, "plx.documents", tools.call(
+                "plx.documents", {"query": long_query, "sources": ["sharepoint"]}, fx.FULL))
+        # 1 full-query pass + at most RELAX_MAX_PASSES (3) relaxation passes = 4 max
+        self.assertLessEqual(len(calls), 1 + ote.RELAX_MAX_PASSES)
+
 
 if __name__ == "__main__":
     unittest.main()

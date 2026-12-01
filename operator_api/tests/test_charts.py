@@ -295,7 +295,7 @@ class KindsTest(unittest.TestCase):
         rows = [[f"c{i}", str(i)] for i in range(1, 21)]
         (c,) = drawn({"type": "pie", "x": "customer", "y": ["v"]}, ("customer", "v"), rows)
         self.assertEqual(len(c["labels"]), ch.MAX_PIE_SLICES)
-        self.assertEqual(c["labels"][-1], "All others (13)")
+        self.assertEqual(c["labels"][-1], f"All others ({len(rows) - (ch.MAX_PIE_SLICES - 1)})")
         self.assertEqual(sum(c["series"][0]["values"]), sum(range(1, 21)))   # nothing lost
 
     def test_histogram_counts_every_row_once(self):

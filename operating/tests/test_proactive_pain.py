@@ -121,9 +121,16 @@ class PainAlerts(Engine):
         # Portal headers read 0 over unpriced lines)
         w = World()
         shipped_order(w, day(20), total="0")
+        # BC-only pilot order is skipped (Sage is the billing system of record)
+        bc_so = w.obj("SalesOrder", {"order_number": "SO100102", "status": "Open"},
+                      binding="bc.sales_orders", audience="api:orders")
+        bc_sh = w.obj("Shipment", {"ship_date": day(20), "shipment_number": "S-SHPT1"},
+                      binding="bc.sales_shipments", audience="api:shipments")
+        w.link("Shipment.ships", bc_sh, bc_so)
         self.run_rules(w)
         (gap,) = self.kinds(pb.SHIPPED_UNBILLED)
         self.assertNotIn("amount", gap["event"])
+        self.assertNotEqual(gap["object_id"], bc_so)
 
     def test_shipped_not_invoiced_needs_a_grant_on_every_invoice_audience(self):
         w = World()

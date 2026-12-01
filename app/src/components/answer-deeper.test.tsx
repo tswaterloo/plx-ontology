@@ -26,6 +26,8 @@ describe("Deep research", () => {
   it("asks a finished answer's question again, thought through", async () => {
     const deeper = vi.fn();
     render(<AnswerCard turn={done()} onDeeper={deeper} />);
+    const more = screen.queryByTestId("answer-more-actions");
+    if (more) await userEvent.click(more);
     await userEvent.click(screen.getByRole("button", { name: "Deep research" }));
     expect(deeper).toHaveBeenCalledTimes(1);
   });

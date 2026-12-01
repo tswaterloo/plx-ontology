@@ -207,6 +207,41 @@ class AListOfHandlesIsDecidedInBatchesTest(unittest.TestCase):
                     self.assertTrue(all(v for h, v in out.items() if h != MAIL_X))
 
 
+    def test_batches_read_only_their_new_names_and_decide_the_same(self):
+        """A record's links are read ahead in batches of 500 (``_visible_versions``); each
+        batch reads only the names the call has not read, never all of them again (a person
+        with ~550,000 links re-sent every name so far with each of 1,100 batches, 11-29),
+        and every handle is decided as one read ahead of them all decides it."""
+        from operating.case_tools_host_citations import page_build
+        handles = [f"graph-mail://box-ok/msg-{i}" for i in range(9)] + [MAIL_X]
+
+        def run(batches):
+            host = _host()
+            host._in_call = True
+            versions = mock.Mock(side_effect=_served)
+            host.runtime.employee_gate = mock.Mock(return_value=mock.Mock(principals=frozenset({"p"})))
+            with mock.patch("operating.ontology_tools_evidence.RuntimeCitations"), \
+                    mock.patch("operating.employee_permissions.reader_unrestricted", return_value=True), \
+                    mock.patch("operating.employee_permissions.reader_owner", return_value=False), \
+                    mock.patch.object(people_excluded, "excluded", return_value=SET), \
+                    mock.patch.object(people_excluded, "latest_versions", versions), \
+                    mock.patch.object(people_excluded.Excluded, "withheld", _held), \
+                    page_build():
+                gate = host._item_gate(None)
+                for batch in batches:
+                    gate.prefetch("who", batch)
+                out = {h: gate("who", h) for h in handles}
+            return out, [set(c.args[0]) for c in versions.call_args_list]
+
+        whole, _ = run([handles])
+        batched, reads = run([handles[:4], handles[2:7], handles[7:], handles[:3]])
+        self.assertEqual(batched, whole)
+        self.assertFalse(batched[MAIL_X])
+        self.assertEqual(len(reads), 3)   # the last batch held nothing new: no read
+        for i, read in enumerate(reads):
+            self.assertFalse(read & set().union(*reads[:i]))   # never a name read before
+
+
 class SetTests(unittest.TestCase):
     def setUp(self):
         people_excluded.forget()

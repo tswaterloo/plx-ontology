@@ -79,6 +79,7 @@ ACTION_WORDS = {
     "answer_request": "Draft the answer with documents", "delay_impact": "Show the delay's "
     "impact and draft the replies", "approval_recommendation": "Recommend approve or hold",
     "task_prepare": "Prepare the task's first step", "ledger_answer": "Answer from the ledger",
+    "qc_entry": "Prepare the batch QC result entry",
     "qc_impact": "Show the QC hold's impact", "reply_prep": "Draft the reply",
     "meeting_followup": "Draft the follow-ups and action items", "question_prepare":
     "Prepare the answer to an agent's question", "rd_status_update": "Draft the R&D "

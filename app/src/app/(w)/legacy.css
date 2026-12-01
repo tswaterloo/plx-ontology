@@ -1,0 +1,384 @@
+/* The bridge for the pages kept from before the rebuild: their token names, given the new tinted
+   palette inside the new shell, plus the few component classes they still use. Light only. */
+[data-dir="w"], :root[data-w] {
+  --chrome: #eaf3f5;
+  --canvas: #f2f8fa;
+  --bg: #ffffff;
+  --bg-subtle: #f5fafb;
+  --sidebar: #eaf3f5;
+  --surface: #edf5f7;
+  --surface-2: #e2eff3;
+  --raised: #ffffff;
+  --hover: rgb(12 52 68 / 0.048);
+  --list: #f2f8fa;
+  --row-on: #e4f1f5;
+  --lift: 0 1px 2px rgb(17 19 24 / 0.04), 0 0 0 1px rgb(17 19 24 / 0.08);
+  --shadow-card-val: 0 1px 2px rgb(17 19 24 / 0.04), 0 2px 6px -2px rgb(17 19 24 / 0.03);
+  --selected: rgb(10 98 201 / 0.08);
+  --selected-strong: #0a62c9;
+  --fg: #17181c;
+  --fg-muted: #3c3f47;
+  --fg-faint: #585c66;
+  --border: rgb(40 36 30 / 0.1);
+  --border-strong: rgb(40 36 30 / 0.17);
+  --rule-ink: rgb(17 19 24 / 0.12);
+  --control-border: rgb(17 19 24 / 0.18);
+  --accent: #0a62c9;
+  --accent-fill: #0a62c9;
+  --accent-fill-hover: #0852a9;
+  --accent-text: #0a62c9;
+  --accent-fg: #ffffff;
+  --accent-soft: rgb(10 98 201 / 0.08);
+  --ring: #0a62c9;
+  --nav-on: rgb(40 36 30 / 0.06);
+  --brand-slash: #0a62c9;
+  --cube-right: #0a62c9;
+  --live: #0d9488;
+  --shadow: 0 0 0 1px rgb(17 19 24 / 0.08), 0 8px 24px -6px rgb(17 19 24 / 0.12);
+  --shadow-sm: 0 1px 2px rgb(17 19 24 / 0.05), 0 0 0 1px rgb(17 19 24 / 0.06);
+  --late: #c83a31;
+  --late-soft: rgb(200 58 49 / 0.045);
+  --late-line: rgb(200 58 49 / 0.18);
+  --risk: #a66516;
+  --risk-soft: rgb(166 101 22 / 0.05);
+  --risk-line: rgb(166 101 22 / 0.18);
+  --ok: #1d7a4f;
+  --ok-soft: rgb(29 122 79 / 0.045);
+  --ok-line: rgb(29 122 79 / 0.18);
+  --suspect: #b45622;
+  --suspect-soft: rgb(180 86 34 / 0.045);
+  --suspect-line: rgb(180 86 34 / 0.18);
+  --new: #1d5fb8;
+  --new-soft: rgb(29 95 184 / 0.045);
+  --new-line: rgb(29 95 184 / 0.18);
+  --neutral: #3f4652;
+  --neutral-soft: rgb(17 19 24 / 0.04);
+  --neutral-line: rgb(17 19 24 / 0.12);
+  --dot-late: #c83a31;
+  --dot-risk: #c2781a;
+  --dot-ok: #1d7a4f;
+  --dot-neutral: #6b7280;
+  --fs-display: 22px;
+  --lh-display: 28px;
+  --fs-title: 15px;
+  --lh-title: 20px;
+  --fs-answer: 14px;
+  --lh-answer: 22px;
+  --fs-stat: 17px;
+  --lh-stat: 22px;
+  --place-work: var(--fg-muted);
+  --place-late: var(--fg-muted);
+  --place-watching: var(--fg-muted);
+  --place-ask: var(--fg-muted);
+  --place-autopilot: var(--fg-muted);
+  --place-meetings: var(--fg-muted);
+  --place-team: var(--fg-muted);
+  --place-activity: var(--fg-muted);
+  --place-feedback: var(--fg-muted);
+  --sys-bc: #0d9488;
+  --sys-portal: #0369a1;
+  --sys-mail: #0284c7;
+  --sys-teams: #0f766e;
+  --sys-file: #5d6675;
+  --sys-mc: #d97706;
+  --sys-sage: #059669;
+  --sys-fm: #e11d48;
+  --sys-bc-ink: #0f766e;
+  --sys-portal-ink: #0369a1;
+  --sys-mail-ink: #0369a1;
+  --sys-teams-ink: #0f766e;
+  --sys-file-ink: #3f4652;
+  --sys-mc-ink: #b45309;
+  --sys-sage-ink: #047857;
+  --sys-fm-ink: #be123c;
+  --font-host: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", var(--font-w), system-ui, sans-serif;
+  --font-ui: var(--font-host);
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", var(--font-w), system-ui, sans-serif;
+  --font-mark: var(--font-display);
+  --font-serif: var(--font-display);
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --muted: var(--fg-muted);
+  background: var(--canvas);
+  color: var(--fg);
+}
+[data-dir="w"] h1, [data-dir="w"] h2 { font-family: var(--font-display); }
+[data-dir="w"] * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+[data-dir="w"] ::placeholder { color: var(--fg-faint); opacity: 1; }
+.bg-accent.text-accent-fg:not(:disabled) {
+  background-color: var(--accent-fill);
+}
+.bg-accent.text-accent-fg:hover:not(:disabled) {
+  background-color: var(--accent-fill-hover);
+}
+.text-accent {
+  color: var(--accent-text);
+}
+
+/* True Apple WWDC25 Optical Liquid Glass: Snell's-law SVG displacement refraction +
+   Cauchy RGB chromatic dispersion via #plx-liquid-glass / #plx-liquid-lens / #plx-liquid-surface
+   (auto-mounted in #lg-defs by lib/liquid-glass-optics.ts), crystal-clear non-milky core,
+   razor-sharp Fresnel specular meniscus, and crisp multi-layer CSS fallback on Safari/Firefox. */
+.liquid-glass-pill {
+  background-color: rgba(255, 255, 255, 0.56);
+  background-image:
+    radial-gradient(ellipse 84% 72% at 50% 48%, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.12) 100%),
+    linear-gradient(162deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0.14) 48%, rgba(232, 246, 255, 0.24) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.62);
+  -webkit-backdrop-filter: blur(8px) saturate(170%) brightness(1.03);
+  backdrop-filter: blur(8px) saturate(170%) brightness(1.03);
+  box-shadow:
+    inset 0 1.25px 0.75px rgba(255, 255, 255, 0.96),
+    inset 1px 0 0.75px rgba(255, 255, 255, 0.72),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.48),
+    inset 0 -2px 5px rgba(10, 28, 52, 0.05),
+    0 0 0 0.5px rgba(15, 23, 42, 0.10),
+    0 8px 22px -8px rgba(15, 32, 58, 0.16);
+}
+
+.liquid-glass-active {
+  background-color: rgba(255, 255, 255, 0.78);
+  background-image:
+    radial-gradient(120px circle at 26% 18%, rgba(255, 255, 255, 0.68), rgba(255, 255, 255, 0.18) 58%, transparent 100%),
+    radial-gradient(ellipse 76% 68% at 50% 50%, rgba(255, 255, 255, 0.54) 0%, rgba(255, 255, 255, 0.22) 74%, rgba(255, 255, 255, 0.14) 100%);
+  color: #090d16;
+  text-shadow: 0 0.5px 1.5px rgba(255, 255, 255, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  -webkit-backdrop-filter: blur(4px) saturate(175%) brightness(1.05);
+  backdrop-filter: blur(4px) saturate(175%) brightness(1.05);
+  box-shadow:
+    inset 0 1.5px 0.75px rgba(255, 255, 255, 0.98),
+    inset 1px 0 0.75px rgba(255, 255, 255, 0.80),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.58),
+    inset 0 -2px 4px rgba(10, 28, 52, 0.06),
+    0 0 0 0.5px rgba(15, 23, 42, 0.11),
+    0 5px 14px -4px rgba(15, 32, 58, 0.18);
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.liquid-glass-dock {
+  background-color: rgba(255, 255, 255, 0.72);
+  background-image:
+    radial-gradient(ellipse 84% 74% at 50% 50%, rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.16) 100%),
+    linear-gradient(156deg, rgba(255, 255, 255, 0.38) 0%, rgba(255, 255, 255, 0.16) 50%, rgba(228, 244, 255, 0.24) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.64);
+  -webkit-backdrop-filter: blur(10px) saturate(172%) brightness(1.03);
+  backdrop-filter: blur(10px) saturate(172%) brightness(1.03);
+  box-shadow:
+    inset 0 1.25px 0.75px rgba(255, 255, 255, 0.96),
+    inset 1px 0 0.75px rgba(255, 255, 255, 0.72),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.48),
+    inset 0 -2px 6px rgba(10, 28, 52, 0.06),
+    0 0 0 0.5px rgba(15, 23, 42, 0.11),
+    0 14px 34px -10px rgba(15, 32, 58, 0.18);
+}
+
+.liquid-glass-surface {
+  background-color: transparent;
+  background-image:
+    radial-gradient(ellipse 86% 78% at 50% 50%, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.10) 100%),
+    linear-gradient(156deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.05) 52%, rgba(232, 245, 255, 0.14) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.48);
+  -webkit-backdrop-filter: blur(4px) saturate(168%) brightness(1.02);
+  backdrop-filter: blur(4px) saturate(168%) brightness(1.02);
+  box-shadow:
+    inset 0 1.25px 0.75px rgba(255, 255, 255, 0.95),
+    inset 1px 0 0.75px rgba(255, 255, 255, 0.70),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.46),
+    inset 0 -2px 5px rgba(10, 28, 52, 0.06),
+    0 0 0 0.5px rgba(15, 23, 42, 0.10),
+    0 12px 32px -10px rgba(15, 32, 58, 0.18);
+}
+
+/* Pure GPU-composited crystal glass (Glisse handles optical WebGL refraction cleanly;
+   never stack legacy SVG url(#plx-liquid-*) displacement filters here). */
+
+@supports not (backdrop-filter: blur(12px)) {
+  .liquid-glass-pill,
+  .liquid-glass-dock,
+  .liquid-glass-surface {
+    background-color: var(--raised);
+  }
+  .liquid-glass-active {
+    background-color: var(--surface-2);
+  }
+}
+
+/* A list row reached with j / k clears the sticky pane header. */
+[data-row-link] {
+  scroll-margin-top: 48px;
+  scroll-margin-bottom: 12px;
+}
+
+/* A placeholder bar: subtle rounded shimmer. */
+.skeleton {
+  background: var(--surface-2);
+  border-radius: 6px;
+  animation: skeleton-pulse 1.5s ease-in-out infinite;
+}
+
+/* Phone width (390 px): nothing makes the page scroll sideways, and every control that is not
+   a link inside a sentence is at least 40 px to tap. */
+@media (max-width: 640px) {
+  html, body {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+  main, [data-testid] {
+    min-width: 0;
+  }
+  img, svg, video, pre, table {
+    max-width: 100%;
+  }
+  pre {
+    overflow-x: auto;
+  }
+  button:not(p button, [data-tap="inline"]),
+  [role="tab"],
+  [role="button"],
+  input:not([type="checkbox"], [type="radio"]),
+  select,
+  a.btn {
+    min-height: 40px;
+  }
+  button:not(p button, [data-tap="inline"]),
+  [role="tab"] {
+    min-width: 40px;
+  }
+}
+
+/* Numeric figures (counts, totals, dates, days) use crisp sans-serif with tabular digits. */
+
+
+/* A chart is drawn 640 units wide and shrunk to the phone's width (about 0.55): its 10-11 unit
+   tick labels came out near 6 px. On a phone they are drawn larger in the chart's own units,
+   so they read at about 9 px; chart text meant to be large is left as drawn. */
+@media (max-width: 639px) {
+  svg[data-chart-svg] text[font-size="10"],
+  svg[data-chart-svg] text[font-size="11"] {
+    font-size: 16px;
+  }
+}
+
+/* W7: sections and rows far below the fold are laid out and painted when they come near
+   (content-visibility). Every one still exists in the DOM, is found by the browser's find and
+   scrolls into view; nothing is cut. The size given is only the placeholder height before then. */
+.cv-auto {
+  content-visibility: auto;
+}
+.cv-row {
+  contain-intrinsic-size: auto 64px;
+  /* paint containment clips at the box: the row's 1px lift and 2px focus ring are drawn inside it */
+  padding: 3px;
+  margin: -3px;
+}
+.cv-tile {
+  contain-intrinsic-size: auto 280px;
+}
+
+/* Charts draw in on first sight only (ChartView sets data-draw="in" once per chart): bars grow
+   from their baseline, lines draw along their length, values and dots fade up. Reduced motion
+   is cut to nothing by the rule at the top of this file. */
+@keyframes chart-grow { from { transform: scaleY(0); } to { transform: none; } }
+@keyframes chart-grow-x { from { transform: scaleX(0); } to { transform: none; } }
+@keyframes chart-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes chart-fade { from { opacity: 0; } to { opacity: 1; } }
+[data-draw="in"] .chart-bar { transform-box: fill-box; transform-origin: center bottom; animation: chart-grow 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+[data-draw="in"] .chart-bar-h { transform-box: fill-box; transform-origin: left center; animation: chart-grow-x 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+[data-draw="in"] .chart-line { stroke-dasharray: 1; animation: chart-draw 480ms ease-out both; }
+[data-draw="in"] .chart-value { animation: chart-fade 260ms ease-out 300ms both; }
+
+/* A placeholder's gentle shimmer: a slow brightness pulse, no travelling gradient. */
+@keyframes skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+.skeleton-shimmer { animation: skeleton-pulse 1.4s ease-in-out infinite; }
+
+/* Insights Bento & Genie smooth entrance / panel / drawer transitions (reduced motion handled globally above). */
+@keyframes plx-tile-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes plx-panel-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes plx-drawer-in {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.plx-tile-animate { animation: plx-tile-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.plx-panel-animate { animation: plx-panel-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.plx-drawer-animate { animation: plx-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+
+/* Readable sizes for the pages kept from before the rebuild: their small arbitrary sizes are raised
+   to the new floor (13px for metadata, 14 to 15px for body). The rebuilt pages carry .wn and keep
+   their own scale. */
+[data-dir="w"] :is(.text-\[10px\], .text-\[10\.5px\], .text-\[11px\], .text-\[11\.5px\]):not(.wn, .wn *) { font-size: 13px; line-height: 18px; }
+[data-dir="w"] :is(.text-\[12px\], .text-\[12\.5px\]):not(.wn, .wn *) { font-size: 13.5px; line-height: 20px; }
+[data-dir="w"] :is(.text-\[13px\], .text-\[13\.5px\]):not(.wn, .wn *) { font-size: 14.5px; line-height: 21px; }
+[data-dir="w"] :is(.text-\[14px\], .text-\[14\.5px\]):not(.wn, .wn *) { font-size: 15px; line-height: 22px; }
+
+/* ---- Ask, rebuilt on the page's own styles ---- */
+/* an input inside a box that draws its own focus ring shows that ring, not a second one */
+[data-dir="w"] [class*="focus-within:"] :is(textarea, input):focus-visible { outline: none; }
+[data-dir="w"] [class*="focus-within:ring"]:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--w-accent) 22%, transparent); border-color: color-mix(in srgb, var(--w-accent) 55%, var(--w-line)); }
+
+/* small section labels read as words, never as tracked capitals */
+[data-dir="w"] .proof-label { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--w-ink-2); }
+
+/* the question as asked */
+[data-dir="w"] .ask-q { border-radius: 18px 18px 6px 18px; background: var(--w-well); padding: 10px 16px; font-size: 15.5px; line-height: 23px; font-weight: 500; color: var(--w-ink); }
+
+/* Thought process: a quiet line that opens, not a box */
+[data-dir="w"] .thought { border-radius: 12px; }
+[data-dir="w"] .thought-summary { display: inline-flex; max-width: 100%; align-items: center; gap: 8px; height: 32px; padding: 0 10px 0 8px; margin-left: -8px; border-radius: 10px; font-size: 14px; cursor: pointer; list-style: none; user-select: none; transition: background-color 140ms var(--ease-out); }
+[data-dir="w"] .thought-summary:hover { background: var(--w-hover); }
+[data-dir="w"] .thought[open] { background: var(--w-canvas); box-shadow: inset 0 0 0 1px var(--w-line); padding: 6px 16px 14px; margin: 0 -16px; }
+[data-dir="w"] .thought[open] .thought-summary { margin-left: -8px; }
+[data-dir="w"] .thought-body { padding-top: 8px; font-size: 14px; line-height: 21px; }
+
+/* a result the answer made (a table, a chart, a document) */
+[data-dir="w"] .artifact-card { border-color: var(--w-line); background: var(--w-canvas); box-shadow: var(--w-shadow-1); transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out); }
+[data-dir="w"] .artifact-card:hover { border-color: var(--w-line-2); }
+[data-dir="w"] .artifact-card[data-active] { border-color: color-mix(in srgb, var(--w-accent) 55%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--w-accent) 12%, transparent); }
+[data-dir="w"] .artifact-card[data-active] .btn { color: var(--w-accent); }
+[data-dir="w"] .artifact-glyph { display: inline-grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; border-radius: 10px; background: var(--w-accent); color: var(--w-on-accent); }
+
+/* answer tables: words for headers, the rule under the header, record numbers you can open */
+[data-dir="w"] .answer-table thead tr { border-bottom: 1px solid var(--w-line-2); }
+[data-dir="w"] .answer-table tbody tr { border-bottom: 1px solid var(--w-line); }
+[data-dir="w"] .answer-table tbody tr:hover { background: var(--w-hover); }
+[data-dir="w"] .rec-link { color: var(--w-accent); font-weight: 550; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--w-accent) 30%, transparent); text-underline-offset: 3px; cursor: pointer; border-radius: 4px; }
+[data-dir="w"] .rec-link:hover { text-decoration-color: currentColor; }
+
+/* the check's working, one block per query */
+[data-dir="w"] .proof { display: grid; gap: 10px; }
+[data-dir="w"] .proof-group { border-radius: 12px; background: var(--w-page); padding: 12px 14px; }
+[data-dir="w"] .proof-head { font-size: 14px; line-height: 20px; color: var(--w-ink-2); }
+[data-dir="w"] .proof-head b { color: var(--w-ink); font-weight: 600; }
+[data-dir="w"] .proof-facts { margin-top: 8px; display: grid; gap: 4px; }
+[data-dir="w"] .proof-facts > div { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 12px; font-size: 14px; line-height: 21px; }
+[data-dir="w"] .proof-facts dt { color: var(--w-ink-2); }
+[data-dir="w"] .proof-facts dd { color: var(--w-ink); display: flex; flex-wrap: wrap; column-gap: 16px; }
+[data-dir="w"] .proof-pair > span { color: var(--w-ink-2); }
+[data-dir="w"] .proof-pair b { font-weight: 600; }
+[data-dir="w"] .proof-sql { margin-top: 6px; }
+[data-dir="w"] .proof-sql summary { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 550; color: var(--w-ink-2); cursor: pointer; list-style: none; }
+[data-dir="w"] .proof-sql summary::-webkit-details-marker { display: none; }
+[data-dir="w"] .proof-sql[open] summary svg { rotate: 90deg; }
+[data-dir="w"] .proof-sql summary svg { transition: rotate 140ms var(--ease-out); }
+[data-dir="w"] .proof-sql pre { margin-top: 6px; white-space: pre-wrap; overflow-x: auto; border-radius: 8px; background: var(--w-canvas); padding: 10px 12px; font: 12.5px/19px var(--font-mono, ui-monospace, monospace); color: var(--w-ink); }
+[data-dir="w"] .proof-other { display: grid; gap: 4px; font-size: 14px; color: var(--w-ink-2); }
+
+/* the answer's actions fit one line: the right/wrong marks are named for screen readers and by their tooltips */
+[data-dir="w"] [data-testid="simple-answer-footer"] [data-testid="feedback"] > button > span { display: none; }
+
+/* the thread is wide enough for a table; its sentences stay at a reading length */
+[data-dir="w"] .ask-frame [data-testid="simple-answer"] :is(p, ul, ol):not(table *, .proof *, details *) { max-width: 76ch; }
+/* a table wider than the thread scrolls, and its edge shows there is more */
+[data-dir="w"] .table-scroll {
+  background:
+    linear-gradient(to right, var(--w-canvas) 30%, transparent) left / 32px 100% no-repeat local,
+    linear-gradient(to left, var(--w-canvas) 30%, transparent) right / 32px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--w-ink) 14%, transparent), transparent) left / 12px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--w-ink) 14%, transparent), transparent) right / 12px 100% no-repeat scroll;
+}

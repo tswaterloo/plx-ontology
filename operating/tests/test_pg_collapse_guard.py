@@ -127,6 +127,47 @@ class CollapseGuardTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT value FROM ontology.store_meta WHERE key = "
                                   "'steps_digest'"), [("steps:served",)])
 
+    def test_full_unfold_step_layer_applies_and_clears_c04_marks(self):
+        from ontology import step_migrate as sm
+        from ontology.project import open_generation
+        from ontology.store import StoreBuilder
+        from operating.pg import ontology_migrate as om
+        from operating.pg.ontology_load import ORDER
+        self.collapse()
+        self.assertTrue(self.collapsed())
+        self.sql("INSERT INTO ontology.load_state (name, value) VALUES ('generation', %s) "
+                 "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+                 (json.dumps({"content_digest": "c"}),))
+        for table in ORDER:
+            self.sql("INSERT INTO ontology.load_state (name, value) VALUES (%s, '{}') "
+                     "ON CONFLICT DO NOTHING", (f"table:{table}",))
+        self.sql("INSERT INTO ontology.store_meta (key, value) VALUES ('steps_digest', "
+                 "'steps:served') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+        work = Path(tempfile.mkdtemp())
+        layer = work / "full-unfold.sqlite"
+        b = StoreBuilder(layer, foreign_keys=False)
+        open_generation(b)
+        owned = [
+            {"step": "mentions", "prefix": "mention:", "end": "mention;", "from": None},
+            {"step": "unique_mentions", "prefix": "crb-mid:", "end": "crb-mid;", "from": None},
+            {"step": "task_ids", "prefix": "crb-mcid:", "end": "crb-mcid;", "from": None},
+            {"step": "sender_parties", "prefix": "sendparty:", "end": "sendparty;", "from": None},
+        ]
+        c = b.connection
+        c.execute(f"CREATE TABLE {sm.TABLE} (key TEXT PRIMARY KEY, value TEXT)")
+        for k, v in {"id": "L-full", "from": "steps:served", "to": "steps:new", "unit": None,
+                     "steps": ["mentions", "sender_parties", "task_ids", "unique_mentions"],
+                     "owned": owned, "scope": [], "delta_mark": 0}.items():
+            c.execute(f"INSERT INTO {sm.TABLE} VALUES (?, ?)", (k, json.dumps(v)))
+        saved = b.keep_as_part()
+        saved.replace(layer)
+        out = om.apply_migration(None, self.dsn, steps=layer)
+        self.assertTrue(out["applied"], out)
+        self.assertFalse(self.collapsed())
+        self.assertGreater(out["steps"].get("collapse_cleared", 0), 0)
+        self.assertEqual(self.sql("SELECT value FROM ontology.store_meta WHERE key = "
+                                  "'steps_digest'"), [("steps:new",)])
+
 
 class CollapsePlanTests(unittest.TestCase):
     def test_the_plan_refuses_a_rerun_that_is_not_occurrence_aware(self):

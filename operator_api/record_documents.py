@@ -22,6 +22,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from operating.limits import cut
 from . import models as m
 from .serving import object_url
 
@@ -138,7 +139,7 @@ def _issue_rows(rows, names, page):
         if rep is not None:
             figures.append(m.DocFigure(label="Reported by", value=rep.label))
         out.append(m.DocRow(
-            title=str(r.get("title") or kind)[:200],
+            title=cut(str(r.get("title") or kind), 600).text,
             dated=r.get("dated"), status=kind, tone="bad" if kind != "Issue" else "warn",
             # the title is the message's own subject or task title: the link says what it is
             source=source.model_copy(update={"label": SOURCE_WORDS.get(str(r.get("source")),
@@ -249,7 +250,8 @@ def _answer_rows(rows, names, page):
         cited = _cited(r)
         specific = r.get("scope") == "customer_specific"
         out.append(m.DocRow(
-            title=str(r.get("question") or "")[:300], detail=str(r.get("answer") or "")[:500],
+            title=cut(str(r.get("question") or ""), 1000).text,
+            detail=cut(str(r.get("answer") or ""), 2400).text,
             dated=r.get("answered"),
             status="For this customer only" if specific else "Any customer",
             source=names.ref(r.get("document"), cited=True),

@@ -46,14 +46,58 @@ def _iso(v: Any) -> str:
     return v.isoformat() if isinstance(v, dt.datetime) else str(v or "")
 
 
-def _templates() -> list[m.AssistWorkflowTemplate]:
+_ROLE_TEMPLATE_PRIORITY: dict[str, tuple[str, ...]] = {
+    "purchasing": (
+        "late-pos-weekly", "po-goes-late", "reconcile-supplier-invoices",
+        "qa-coa-followup", "daily-morning-brief",
+    ),
+    "customer_service": (
+        "customer-order-status-digest", "uninvoiced-shipments-check",
+        "mail-from-sender", "qc-hold-impact", "daily-morning-brief",
+    ),
+    "finance_ap": (
+        "reconcile-supplier-invoices", "ap-ar-overdue-review",
+        "late-pos-weekly", "po-goes-late", "daily-morning-brief",
+    ),
+    "finance": (
+        "ap-ar-overdue-review", "uninvoiced-shipments-check",
+        "reconcile-supplier-invoices", "daily-morning-brief",
+    ),
+    "quality": (
+        "qc-hold-impact", "qa-coa-followup", "daily-morning-brief",
+        "mc-question-prep",
+    ),
+    "production": (
+        "qc-hold-impact", "late-pos-weekly", "customer-order-status-digest",
+        "daily-morning-brief", "mc-question-prep",
+    ),
+    "engineering": (
+        "daily-morning-brief", "mc-question-prep", "teams-from-sender",
+        "mail-from-sender",
+    ),
+}
+
+
+def _templates(backend: Any = None, reader: Optional[Reader] = None) -> list[m.AssistWorkflowTemplate]:
     from operating import assist_workflows as aw
-    return [m.AssistWorkflowTemplate(
+    items = [m.AssistWorkflowTemplate(
         template_id=t["template_id"], name=t["name"], description=t["description"],
         trigger_kind=t["trigger_kind"], trigger=dict(t["trigger"]),
         trigger_summary=aw.describe_trigger(t["trigger_kind"], t["trigger"]),
         instruction=t["instruction"],
     ) for t in aw.TEMPLATES]
+    if reader is None:
+        return items
+    try:
+        from .home_needs import reader_primary_role
+        role = reader_primary_role(backend, reader)
+    except Exception:  # noqa: BLE001 - role ordering is best-effort
+        role = None
+    priority = _ROLE_TEMPLATE_PRIORITY.get(role or "")
+    if not priority:
+        return items
+    rank = {tid: idx for idx, tid in enumerate(priority)}
+    return sorted(items, key=lambda t: (rank.get(t.template_id, len(priority)), 0))
 
 
 def _load_jobs(pg: Any, job_ids: Sequence[str]) -> dict[str, m.AssistJob]:
@@ -97,7 +141,9 @@ def shown(wf: Mapping[str, Any], jobs: Mapping[str, m.AssistJob],
         workflow_id=wf["workflow_id"], name=wf["name"], instruction=wf["instruction"],
         trigger_kind=wf["trigger_kind"], trigger=dict(wf["trigger"]),
         trigger_summary=wf["trigger_summary"], source_kind=wf["source_kind"],
-        source_ref=wf["source_ref"], status=wf["status"], pause_reason=wf["pause_reason"],
+        source_ref=wf["source_ref"], status=wf["status"],
+        autonomy_mode=wf.get("autonomy_mode") or "confirm",
+        pause_reason=wf["pause_reason"],
         created_at=_iso(wf["created_at"]), updated_at=_iso(wf["updated_at"]),
         next_run_at=_iso(nxt) if nxt else None,
         last_fired_at=_iso(wf["last_fired_at"]) if wf.get("last_fired_at") else None,
@@ -144,7 +190,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     def workflows_list(who: Reader = Depends(reader)) -> m.AssistWorkflows:
         """Your workflows (with their runs), your mined routines, and starter templates."""
         from operating import assist_workflows as aw
-        templates = _templates()
+        templates = _templates(backend, who)
         pool = _pool(backend)
         if pool is None:
             return m.AssistWorkflows(templates=templates, status="not_run",
@@ -169,6 +215,8 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                 trigger=dict(r.get("trigger") or {}), mined=dict(r.get("mined") or {}),
                 validated=dict(r.get("validated") or {}), status=r.get("status") or "candidate",
                 suggested_name=built["name"],
+                suggested_trigger_kind=built["trigger_kind"],
+                suggested_trigger=dict(built["trigger"]),
                 suggested_trigger_summary=aw.describe_trigger(built["trigger_kind"], built["trigger"]),
             ))
         return m.AssistWorkflows(
@@ -241,12 +289,15 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         else:
             trigger_kind = trigger_kind or "manual"
 
+        autonomy_mode = body.autonomy_mode or "confirm"
+
         try:
             with pool.connection() as pg:
                 wid = aw.create(
                     pg, person, name=name, instruction=instruction,
                     trigger_kind=trigger_kind, trigger=trigger,
                     source_kind=source_kind, source_ref=source_ref,
+                    autonomy_mode=autonomy_mode,
                 )
         except ValueError as exc:
             raise UserFacing("invalid_request", str(exc), 422) from None
@@ -256,10 +307,65 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
             raise
         return _one_shown(pool, wid)
 
+    @app.post("/api/assist/workflows/dry-run", response_model=m.AssistWorkflowDryRunResult, tags=["actions"],
+              responses=_ERR)
+    def workflow_dry_run_preview(
+        body: m.AssistWorkflowDryRunRequest, who: Reader = Depends(reader),
+    ) -> m.AssistWorkflowDryRunResult:
+        """Read-only test of an unsaved workflow switch blueprint."""
+        from operating import assist_workflows as aw
+        ids = _person_ids(backend, who)
+        pool = _pool(backend)
+        try:
+            if pool is not None:
+                with pool.connection() as pg:
+                    got = aw.dry_run_workflow(
+                        pg, ids[0],
+                        name=body.name or "",
+                        instruction=body.instruction,
+                        trigger_kind=body.trigger_kind,
+                        trigger=body.trigger,
+                        autonomy_mode=body.autonomy_mode,
+                    )
+            else:
+                got = aw.dry_run_workflow(
+                    None, ids[0],
+                    name=body.name or "",
+                    instruction=body.instruction,
+                    trigger_kind=body.trigger_kind,
+                    trigger=body.trigger,
+                    autonomy_mode=body.autonomy_mode,
+                )
+        except ValueError as exc:
+            raise UserFacing("invalid_request", str(exc), 422) from None
+        return m.AssistWorkflowDryRunResult(**got)
+
+    @app.post("/api/assist/workflows/{workflow_id}/dry-run", response_model=m.AssistWorkflowDryRunResult,
+              tags=["actions"], responses=_ERR)
+    def workflow_dry_run_existing(
+        workflow_id: str, who: Reader = Depends(reader),
+    ) -> m.AssistWorkflowDryRunResult:
+        """Read-only test of an existing saved workflow switch."""
+        from operating import assist_workflows as aw
+        wf, _ids = _mine(backend, who, workflow_id)
+        try:
+            with _pool(backend).connection() as pg:
+                got = aw.dry_run_workflow(
+                    pg, wf["person"],
+                    name=wf["name"],
+                    instruction=wf["instruction"],
+                    trigger_kind=wf["trigger_kind"],
+                    trigger=wf["trigger"],
+                    autonomy_mode=wf.get("autonomy_mode") or "confirm",
+                )
+        except ValueError as exc:
+            raise UserFacing("invalid_request", str(exc), 422) from None
+        return m.AssistWorkflowDryRunResult(**got)
+
     @app.patch("/api/assist/workflows/{workflow_id}", response_model=m.AssistWorkflow, tags=["actions"],
                responses=_ERR)
     def workflow_update(workflow_id: str, body: m.AssistWorkflowUpdate, who: Reader = Depends(reader)) -> m.AssistWorkflow:
-        """Edit a workflow's name, instruction or trigger."""
+        """Edit a workflow's name, instruction, trigger, or autonomy mode."""
         from operating import assist_workflows as aw
         wf, _ids = _mine(backend, who, workflow_id)
         if wf["status"] == "stopped":
@@ -272,6 +378,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                     instruction=body.instruction,
                     trigger_kind=body.trigger_kind,
                     trigger=body.trigger,
+                    autonomy_mode=body.autonomy_mode,
                 )
         except ValueError as exc:
             msg = str(exc)

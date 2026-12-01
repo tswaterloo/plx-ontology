@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { getMemoryPeople } from "@/lib/api";
+import { getMemoryPeople, peekFresh } from "@/lib/api";
 import { useViewingAs } from "@/components/view-as";
 import { eastern } from "@/lib/format";
 import type { MemoryPeople } from "@/lib/types";
@@ -23,7 +23,7 @@ function askAbout(q: string): string {
  * the mail cannot be read, never a guess.
  */
 export function MemoryPeopleSection() {
-  const [data, setData] = useState<MemoryPeople | null>(null);
+  const [data, setData] = useState<MemoryPeople | null>(() => peekFresh?.<MemoryPeople>("/api/memory/people") ?? null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const c = new AbortController();

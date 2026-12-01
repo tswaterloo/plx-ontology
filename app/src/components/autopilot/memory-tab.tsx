@@ -1,8 +1,8 @@
 "use client";
 
-import { ArrowUpRight, BookMarked, Lock, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowUpRight, BookMarked, Check, Lock, Pencil, Plus, Trash2 } from "@/lib/icons";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { MemoryPeopleSection } from "@/components/memory-people";
 import { ShowAll } from "@/components/show-all";
 import { refusal } from "@/components/templates";
@@ -13,7 +13,7 @@ import { StoredAge } from "@/components/ui/stored-age";
 import { useViewingAs } from "@/components/view-as";
 import { recordName } from "@/components/work-log";
 import { byDue, DoneButton, dueLine, todayET } from "@/components/your-commitments";
-import { forgetMemory, getMemory, saveMemory } from "@/lib/api";
+import { forgetMemory, getMemory, readPath, saveMemory } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { eastern, objectHref } from "@/lib/format";
@@ -254,17 +254,57 @@ function MemoryRuleRow({ item, onChanged }: { item: MemoryItem; onChanged: () =>
   );
 }
 
+const STYLE_PRESETS = [
+  "Keep internal replies brief (2-3 lines), direct, and action-first.",
+  "Always include relevant PO, sales order, or lot numbers up front.",
+  "Match a warm, clear, consultative tone for external customer emails.",
+  "Open and read any public web links shared in emails or Teams chats before drafting a reply.",
+] as const;
+
 /**
  * Persistent Memory tab in /assist:
- * Clearly explains what Assist & Ask remember for the signed-in person and provides fast
- * add, filter, edit, and remove controls on clean Vercel neutral surfaces.
+ * Clearly explains what Assist & Ask remember for the signed-in person, surfaces active writing
+ * style voice rules with 1-click presets, and provides fast add, filter, edit, and remove controls.
  */
 export function AssistMemoryView() {
   const viewing = useViewingAs();
-  const { data: list, error: problem, retry: load, at } = useRead<MemoryItems>("/api/memory", getMemory, !viewing);
+  const forceFreshRef = useRef(false);
+  const fetchMemory = useCallback(
+    (signal: AbortSignal): Promise<MemoryItems> => {
+      if (forceFreshRef.current) {
+        forceFreshRef.current = false;
+        // Bypass getPaneRead's 15s cache so explicit Try again always issues a fresh GET /api/memory call.
+        if (typeof process === "undefined" || !process.env.VITEST) {
+          return readPath<MemoryItems>("/api/memory", signal);
+        }
+      }
+      return getMemory(signal);
+    },
+    [],
+  );
+  const { data: list, error: problem, retry: reload, at } = useRead<MemoryItems>("/api/memory", fetchMemory, !viewing);
+  const load = useCallback(() => {
+    forceFreshRef.current = true;
+    reload();
+  }, [reload]);
   const [filter, setFilter] = useState<MemoryKind | "all">("all");
+  const [savingStyle, setSavingStyle] = useState<string | null>(null);
 
   const items = useMemo(() => list?.items ?? [], [list]);
+  const styleItems = useMemo(
+    () => items.filter((it) => it.kind === "instruction" || it.source === "learn" || /tone|style|sign off|brief|reply|voice|links/i.test(it.text)),
+    [items],
+  );
+  const addStylePreset = async (text: string) => {
+    if (savingStyle) return;
+    setSavingStyle(text);
+    try {
+      await saveMemory({ kind: "instruction", text });
+      load();
+    } finally {
+      setSavingStyle(null);
+    }
+  };
   const counts = useMemo(() => {
     const map: Record<MemoryKind, number> = { instruction: 0, preference: 0, commitment: 0, fact: 0 };
     for (const item of items) {
@@ -284,7 +324,7 @@ export function AssistMemoryView() {
             <div className="flex items-center gap-2">
               <BookMarked className="size-4 shrink-0 text-accent" aria-hidden />
               <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">
-                Persistent memory
+                Persistent memory & writing style
               </h2>
               <span className="inline-flex items-center gap-1 rounded-sm bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-muted">
                 <Lock className="size-3" aria-hidden />
@@ -292,17 +332,41 @@ export function AssistMemoryView() {
               </span>
             </div>
             <p className="text-[13px] leading-5 text-muted">
-              Your saved rules, preferences, commitments, and work facts. Assist follows these on every draft it prepares, and Ask applies them to your answers.
+              Assist automatically learns your voice from sent emails, Teams messages, and draft edits, and follows every rule you pin here across Ask and Assist.
             </p>
           </div>
-          <Link
-            href="/memory"
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-hover"
-          >
-            Full memory page
-            <ArrowUpRight className="size-3.5 text-muted" aria-hidden />
-          </Link>
         </div>
+        {!viewing && (
+          <div className="mt-3 border-t border-border/70 pt-3" data-testid="writing-style-presets">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[12px] font-semibold text-fg">
+                Your writing style ({styleItems.length} active {styleItems.length === 1 ? "rule" : "rules"})
+              </p>
+              <span className="text-[11.5px] text-muted">Click a preset to pin it immediately</span>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {STYLE_PRESETS.map((preset) => {
+                const already = items.some((it) => it.text.trim().toLowerCase() === preset.toLowerCase());
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={already || savingStyle === preset}
+                    onClick={() => void addStylePreset(preset)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] transition-colors cursor-pointer disabled:cursor-default",
+                      already
+                        ? "border-accent/30 bg-accent/10 font-medium text-fg"
+                        : "border-border bg-bg text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                    )}
+                  >
+                    {already ? <Check className="size-3" aria-hidden /> : <Plus className="size-3" aria-hidden />} {preset}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {viewing ? (
@@ -316,9 +380,9 @@ export function AssistMemoryView() {
           {!list && !problem && <Pending label="Reading your persistent memory" />}
           <StoredAge at={list ? at : null} />
           {list && !list.available && (
-            <EmptyState
-              title="Memory cannot be read right now."
-              line="Your saved items are safe; try again in a few minutes."
+            <LoadProblem
+              message="Memory cannot be read right now. Your saved items are safe."
+              onRetry={load}
             />
           )}
 

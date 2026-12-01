@@ -229,6 +229,124 @@ class Extractors(unittest.TestCase):
         self.assertEqual(s["people"][oid(2)]["systems"]["sharepoint"], {"changed": 1})
         self.assertEqual((by["sharepoint"]["actions"], by["sharepoint"]["unresolved"]), (5, 3))
 
+    def test_directory_from_state_attributes_bc_portal_and_sage_via_staff_and_app_user(self):
+        # Regression test: BC (purchaser/salesperson when systemCreatedBy is absent/nil),
+        # Portal (public.app_user id -> email and unique staff names), and Sage (uppercase
+        # FIRSTL / 8-char truncated usernames) resolve cleanly via mail-capture + org-capture
+        # + app_user while ambiguous names stay unresolved and excluded people stay withheld.
+        recent = (TODAY - timedelta(days=3)).isoformat()
+        (self.state / "mail-capture").mkdir()
+        mdb = sqlite3.connect(self.state / "mail-capture" / "capture.db")
+        mdb.executescript(
+            "CREATE TABLE mailboxes (mailbox_id TEXT PRIMARY KEY, upn TEXT, identities TEXT, "
+            "resources TEXT, source_acl TEXT, first_captured_at TEXT, identity_checked_at TEXT);"
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+            "CREATE TABLE tenant_listing (address TEXT PRIMARY KEY, object_id TEXT, kind TEXT);"
+        )
+        staff_rows = [
+            (oid(1), "avery@synth.example", "Avery Lindqvist"),
+            (oid(2), "bea.okafor@synth.example", "Bea Okafor"),
+            (oid(3), "chris.alpha@synth.example", "Chris Alpha"),
+            (oid(4), "chris.beta@synth.example", "Chris Beta"),
+            (EXCL, "gone@synth.example", "Gone Person"),
+        ]
+        now_iso = "2030-01-02T12:00:00+00:00"
+        for o, email, _name in staff_rows:
+            mdb.execute("INSERT INTO mailboxes VALUES (?, ?, ?, '[]', '{}', ?, ?)",
+                        (o, email, json.dumps([email]), now_iso, now_iso))
+        mdb.execute("INSERT INTO meta VALUES ('tenant_listing_at', ?)", (now_iso,))
+        mdb.commit()
+        mdb.close()
+
+        (self.state / "org-capture").mkdir()
+        odb = sqlite3.connect(self.state / "org-capture" / "capture.db")
+        odb.execute("CREATE TABLE versions (kind TEXT, payload TEXT, superseded_at TEXT, "
+                    "missing_from_source_since TEXT)")
+        for o, email, name in staff_rows:
+            odb.execute(
+                "INSERT INTO versions VALUES ('org_user', ?, NULL, NULL)",
+                (json.dumps({"row": {"object_id": o, "upn": email, "display_name": name,
+                                     "manager_state": "none"}}),),
+            )
+        odb.commit()
+        odb.close()
+
+        # Portal app_user + Portal records using app_user.id and first name; Sage using FIRSTL & 8-char
+        smdb = sqlite3.connect(self.state / "case-runtime" / "source-mirror.sqlite")
+        smdb.execute("DELETE FROM relation_state")
+        smdb.execute("DELETE FROM row_current")
+        rels = {
+            "public.app_user": (
+                ["id", "email"],
+                [{"id": "usr_avery_1", "email": "avery@synth.example"},
+                 {"id": "usr_gone_9", "email": "gone@synth.example"}],
+            ),
+            "public.app_purchase_order": (
+                ["created_at", "created_by", "po_number"],
+                [{"created_at": recent + "T10:00:00", "created_by": "usr_avery_1", "po_number": "PO-10"},
+                 {"created_at": recent + "T11:00:00", "created_by": "usr_gone_9", "po_number": "PO-11"}],
+            ),
+            "public.app_batch_record": (
+                ["date_tested", "tested_by"],
+                [{"date_tested": recent, "tested_by": "Bea Okafor"},
+                 {"date_tested": recent, "tested_by": "Chris"}],  # ambiguous first name -> unresolved
+            ),
+            "sage.oe_invoice_header": (
+                ["audtdate", "enteredby", "ordnumber"],
+                [{"audtdate": recent.replace("-", ""), "enteredby": "AVERYL  ", "ordnumber": "SO-10"},
+                 {"audtdate": recent.replace("-", ""), "enteredby": "BEAOKAFO", "ordnumber": "SO-11"},
+                 {"audtdate": recent.replace("-", ""), "enteredby": "GONEP   ", "ordnumber": "SO-12"}],
+            ),
+        }
+        for rel, (cols, rows) in rels.items():
+            smdb.execute("INSERT INTO relation_state VALUES (?, ?)", (rel, json.dumps(cols)))
+            for r in rows:
+                smdb.execute("INSERT INTO row_current VALUES (?, ?)", (rel, json.dumps(r)))
+        smdb.commit()
+        smdb.close()
+
+        # BC records with nil systemCreatedBy/absent systemModifiedBy falling back to purchaser/salesperson
+        (self.state / "bc-capture").mkdir()
+        bcdb = sqlite3.connect(self.state / "bc-capture" / "capture.sqlite")
+        bcdb.execute("CREATE TABLE versions (path TEXT, payload TEXT)")
+        bcdb.execute(
+            "INSERT INTO versions VALUES (?, ?)",
+            ("c1/purchaseOrders/p1", json.dumps({
+                "meta": {"entity_set": "purchaseOrders"},
+                "row": {"systemCreatedBy": sa._NIL_OID, "purchaser": "avery",
+                        "lastModifiedDateTime": recent + "T12:00:00Z", "number": "PO-10"},
+            })),
+        )
+        bcdb.execute(
+            "INSERT INTO versions VALUES (?, ?)",
+            ("c1/salesOrders/s1", json.dumps({
+                "meta": {"entity_set": "salesOrders"},
+                "row": {"salesperson": "Bea Okafor",
+                        "lastModifiedDateTime": recent + "T13:00:00Z", "number": "SO-10"},
+            })),
+        )
+        bcdb.commit()
+        bcdb.close()
+
+        d = sa.directory_from_state(self.state)
+        counts, links = sa.build(self.state, since=SINCE, until=TODAY, workers=2)
+        s = sa.activity(counts, links, d, excluded, since=SINCE, until=TODAY)
+        by = {c["system"]: c for c in s["coverage"]}
+        self.assertGreater(by["bc"]["share"], 0.99)
+        self.assertEqual(by["bc"]["attributed"], 2)
+        self.assertEqual(by["portal"]["attributed"], 2)   # usr_avery_1 + Bea Okafor
+        self.assertEqual(by["portal"]["withheld"], 1)     # usr_gone_9
+        self.assertEqual(by["portal"]["unresolved"], 1)   # ambiguous "Chris"
+        self.assertEqual(by["sage"]["attributed"], 2)     # AVERYL + BEAOKAFO
+        self.assertEqual(by["sage"]["withheld"], 1)       # GONEP
+        self.assertNotIn(EXCL, json.dumps(s))
+        self.assertEqual(s["people"][oid(1)]["systems"]["bc"], {"changed": 1})
+        self.assertEqual(s["people"][oid(1)]["systems"]["portal"], {"created": 1})
+        self.assertEqual(s["people"][oid(1)]["systems"]["sage"], {"entered": 1})
+        self.assertEqual(s["people"][oid(2)]["systems"]["bc"], {"changed": 1})
+        self.assertEqual(s["people"][oid(2)]["systems"]["portal"], {"tested": 1})
+        self.assertEqual(s["people"][oid(2)]["systems"]["sage"], {"entered": 1})
+
 
 
 class SnapshotFileMode(unittest.TestCase):

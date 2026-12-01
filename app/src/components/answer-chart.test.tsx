@@ -238,7 +238,17 @@ describe("answer charts", () => {
     expect(screen.getAllByText("Save as")).toHaveLength(1);
     expect(screen.queryAllByRole("button", { name: /^(PNG|Excel|PowerPoint|Word|PDF)$/ })).toHaveLength(0);
     fireEvent.click(screen.getByLabelText("Save the chart"));
-    for (const name of ["Picture (PNG)", "Excel", "PowerPoint", "Word", "PDF"]) expect(screen.getByRole("menuitem", { name })).toBeTruthy();
+    for (const name of ["Picture (PNG)", "Excel", "PowerPoint", "Word", "PDF", "CSV", "Copy data"]) expect(screen.getByRole("menuitem", { name })).toBeTruthy();
+  });
+
+  it("shows an inline click-to-ask drill chip when clicking a bar", () => {
+    const svg = drawn(bars);
+    fireEvent.click(svg.querySelectorAll("[data-hover]")[0]);
+    const chip = screen.getByTestId("chart-drill-chip");
+    expect(chip).toHaveTextContent("CAD");
+    expect(screen.getByTestId("chart-drill-ask").getAttribute("href")).toContain("/ask?q=");
+    fireEvent.click(screen.getByLabelText("Clear selected point"));
+    expect(screen.queryByTestId("chart-drill-chip")).toBeNull();
   });
 
   it("writes dates on an axis the way the app does", () => {
@@ -290,15 +300,34 @@ describe("chart scales", () => {
 });
 
 describe("an answer's bar chart of many names", () => {
-  it("shows the first 60 and every one on Show all; a line keeps every point", () => {
-    for (const n of [1, 60, 500]) {
+  it("caps bar charts at top 12 by magnitude and shows all on toggle; a line keeps every point", () => {
+    expect(ANSWER_BARS).toBe(12);
+    for (const n of [1, 12, 98, 500]) {
       const labels = Array.from({ length: n }, (_, i) => `C${i}`);
       const bars = { kind: "bar", title: "t", labels, series: [{ name: "v", values: labels.map((_, i) => i) }] } as unknown as AskChart;
       const cut = firstBars(bars);
       expect(cut.labels).toHaveLength(Math.min(n, ANSWER_BARS));
       expect(cut.series[0].values).toHaveLength(Math.min(n, ANSWER_BARS));
+      if (n > ANSWER_BARS) {
+        // Highest-magnitude bar comes first (not the 0-value first index)
+        expect(cut.labels[0]).toBe(`C${n - 1}`);
+        expect(cut.series[0].values[0]).toBe(n - 1);
+      }
       expect(firstBars({ ...bars, kind: "line" } as AskChart).labels).toHaveLength(n);
     }
+    const bigLabels = Array.from({ length: 98 }, (_, i) => `Customer ${i + 1}`);
+    const bigChart: AskChart = {
+      kind: "bar",
+      title: "Receivables by customer",
+      x: "customer",
+      labels: bigLabels,
+      series: [{ name: "owed", values: bigLabels.map((_, i) => (i + 1) * 100) }],
+      as_of: null,
+    };
+    render(<AnswerCharts charts={[bigChart]} />);
+    expect(screen.getByText(/Showing top 12 of 98/)).toBeInTheDocument();
+    expect(screen.getByTestId("chart-all")).toHaveTextContent("Show all 98");
+    cleanup();
   });
 });
 

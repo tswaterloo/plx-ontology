@@ -547,6 +547,142 @@ class _Votes:
             self.texts[k][value] = text
 
 
+_DECISION_AUTOPILOT_LABELS = {
+    "assistant": "prepared drafts",
+    "job_approval": "job approval",
+    "approval_request": "approval requests",
+    "qc_hold": "QC holds",
+    "po_late": "late purchase orders",
+    "mc_question": "Mission Control questions",
+    "teams_chat": "Teams chats",
+    "teams_group": "Teams group chats",
+    "teams_reply": "Teams replies",
+    "email_reply": "email replies",
+    "mail_reply": "email replies",
+    "planner_task": "Planner tasks",
+    "meeting_brief": "meeting briefs",
+    "customer_po": "customer PO items",
+    "supplier_eta_receiving": "supplier follow-ups",
+    "ar_collections": "receivables follow-ups",
+    "invoice_entry": "invoice entry",
+    "qc_entry": "QC entry",
+    "shipment_posting": "shipment posting",
+    "cash_application": "cash application",
+}
+_DECISION_CHANNEL_LABELS = {
+    "mail": "email",
+    "email": "email",
+    "teams": "Teams",
+    "mc": "Mission Control",
+    "planner": "Planner",
+    "system": "system alerts",
+}
+_DECISION_SIDE_LABELS = {
+    "internal": "colleagues",
+    "external": "outside contacts",
+    "outside": "outside contacts",
+    "customer": "customers",
+    "supplier": "suppliers",
+}
+_SOURCE_SYSTEM_LABELS = {
+    "bc": "Business Central",
+    "business_central": "Business Central",
+    "mc": "Mission Control",
+    "mission_control": "Mission Control",
+    "teams": "Teams",
+    "mail": "email",
+    "email": "email",
+    "sharepoint": "SharePoint",
+    "portal": "the Portal",
+    "sage": "Sage",
+    "planner": "Planner",
+}
+_RAW_DECISION_TUPLE_RE = re.compile(
+    r"^(Usually (?:acts on|leaves) prepared items)\s*\(([^)]+)\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _format_decision_text(raw_key: str, value: str) -> str:
+    """Format a decision lesson key (``decision:<autopilot>[|<channel>[|<side>]]``) into
+    clean plain English, skipping ``unknown`` placeholder tokens and mapping internal slugs."""
+    tail = raw_key.split(":", 1)[1] if ":" in raw_key else raw_key
+    parts = [p.strip().lower().replace(" ", "_") for p in re.split(r"[|,]", tail)]
+    # Skip placeholder tokens ('unknown', 'none', '')
+    clean_parts = [p for p in parts if p and p not in ("unknown", "none")]
+    if not clean_parts:
+        return ""
+    verb = "Usually acts on" if value == "act" else "Usually leaves"
+    if len(clean_parts) == 1:
+        slug = clean_parts[0]
+        label = _DECISION_AUTOPILOT_LABELS.get(slug, slug.replace("_", " "))
+        if slug == "assistant":
+            return f"{verb} {label}"
+        return f"{verb} prepared items ({label})"
+    auto_slug = clean_parts[0]
+    auto_label = _DECISION_AUTOPILOT_LABELS.get(auto_slug, auto_slug.replace("_", " "))
+    channel_label = ""
+    side_label = ""
+    extras: list[str] = []
+    for tok in clean_parts[1:]:
+        if not channel_label and tok in _DECISION_CHANNEL_LABELS:
+            channel_label = _DECISION_CHANNEL_LABELS[tok]
+        elif not side_label and tok in _DECISION_SIDE_LABELS:
+            side_label = _DECISION_SIDE_LABELS[tok]
+        else:
+            extras.append(tok.replace("_", " "))
+    subject = auto_label if auto_slug in _DECISION_AUTOPILOT_LABELS else f"prepared items ({auto_label})"
+    if channel_label and channel_label.lower() not in subject.lower():
+        subject += f" in {channel_label}"
+    if side_label:
+        subject += f" with {side_label}"
+    if extras:
+        subject += f" ({', '.join(extras)})"
+    return f"{verb} {subject}"
+
+
+def clean_lesson_text(kind: str, key: str, value: str, text: str) -> str:
+    """Ensure stored or freshly-rendered lesson text never exposes raw ``unknown`` enum
+    tuples like ``(job_approval, unknown, unknown)`` or ``(assistant, teams, internal)``."""
+    raw = str(text or "").strip()
+    if kind == "decision" and key.startswith("decision:"):
+        rebuilt = _format_decision_text(key, value)
+        if rebuilt:
+            return rebuilt
+        return ""
+    if raw and kind == "decision":
+        m_raw = _RAW_DECISION_TUPLE_RE.match(raw)
+        if m_raw:
+            inferred_val = "act" if "acts on" in m_raw.group(1).lower() else "ignore"
+            rebuilt = _format_decision_text("decision:" + m_raw.group(2), inferred_val)
+            if rebuilt:
+                return rebuilt
+            return ""
+    return raw
+
+
+def clean_memory_item_text(source: Any, kind: Any, subject: Any, text: Any) -> str:
+    """Clean stored ``memory.item`` text on read so legacy learned decision preferences
+    (e.g. ``Usually acts on prepared items (job_approval, unknown, unknown)`` or
+    ``(teams reply, teams, internal)``) always appear in clean plain English."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    src = str(source or "").strip().lower()
+    k = str(kind or "").strip().lower()
+    subj = str(subject or "").strip()
+    if src == "learn" and k == "preference":
+        if subj.startswith("learn.decision."):
+            key = subj[len("learn.decision."):]
+            inferred_val = "ignore" if raw.lower().startswith("usually leaves") else "act"
+            return clean_lesson_text("decision", key, inferred_val, raw)
+        m_raw = _RAW_DECISION_TUPLE_RE.match(raw)
+        if m_raw:
+            inferred_val = "act" if "acts on" in m_raw.group(1).lower() else "ignore"
+            return clean_lesson_text("decision", "decision:" + m_raw.group(2), inferred_val, raw)
+    return raw
+
+
 def _text_of(kind: str, key: str, value: str, extra: str = "") -> str:
     if kind == "style" and key.startswith(("side:", "sender:")):
         scope, base = key.split(":", 1)[0], key.rsplit(":", 1)[1]
@@ -570,17 +706,21 @@ def _text_of(kind: str, key: str, value: str, extra: str = "") -> str:
         if key.startswith("drop:"):
             return f"Takes out: \"{extra}\""
     if kind == "source":
-        system = key.split(":", 1)[1]
+        raw_sys = key.split(":", 1)[1].strip().lower()
+        if not raw_sys or raw_sys == "unknown":
+            return ""
+        system = _SOURCE_SYSTEM_LABELS.get(raw_sys, raw_sys.replace("_", " "))
         return (f"Finds answers from {system} useful" if value == "good"
                 else f"Often finds answers from {system} unhelpful")
     if kind == "decision":
-        what = key.split(":", 1)[1].replace("|", ", ").replace("_", " ")
-        if "unknown" in what.split(", "):
-            return ""     # an old lesson written with a placeholder part: not shown
-        return (f"Usually acts on prepared items ({what})" if value == "act"
-                else f"Usually leaves prepared items ({what})")
+        if key.startswith("decision:"):
+            return _format_decision_text(key, value)
+        return ""
     if kind == "detector":
-        what = key.split(":", 1)[1].replace("_", " ")
+        raw_det = key.split(":", 1)[1].strip().lower()
+        if not raw_det or raw_det == "unknown":
+            return ""
+        what = _DECISION_AUTOPILOT_LABELS.get(raw_det, raw_det.replace("_", " "))
         return (f"Dismisses \"{what}\" alerts" if value == "dismiss"
                 else f"Finds \"{what}\" alerts useful")
     if kind == "fact":
@@ -824,8 +964,9 @@ class Ledger:
 
     def lessons(self) -> list[Lesson]:
         return [Lesson(lesson_id=r[0], scope=r[1], who=r[2], kind=r[3], key=r[4], value=r[5],
-                       text=r[6], confidence=r[7], weight=r[8], total=r[9], seen=r[10],
-                       first_at=r[11], last_at=r[12], evidence=json.loads(r[13]))
+                       text=clean_lesson_text(r[3], r[4], r[5], r[6]), confidence=r[7], weight=r[8],
+                       total=r[9], seen=r[10], first_at=r[11], last_at=r[12],
+                       evidence=json.loads(r[13]))
                 for r in self.conn.execute("SELECT * FROM lessons ORDER BY lesson_id")]
 
 
@@ -1180,9 +1321,10 @@ class Lessons:
                 conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
                 try:
                     lessons = [Lesson(lesson_id=r[0], scope=r[1], who=r[2], kind=r[3],
-                                      key=r[4], value=r[5], text=r[6], confidence=r[7],
-                                      weight=r[8], total=r[9], seen=r[10], first_at=r[11],
-                                      last_at=r[12], evidence=json.loads(r[13]))
+                                      key=r[4], value=r[5],
+                                      text=clean_lesson_text(r[3], r[4], r[5], r[6]),
+                                      confidence=r[7], weight=r[8], total=r[9], seen=r[10],
+                                      first_at=r[11], last_at=r[12], evidence=json.loads(r[13]))
                                for r in conn.execute("SELECT * FROM lessons ORDER BY lesson_id")]
                     signals = [Signal.stored(*row) for row in conn.execute(
                                    "SELECT ref, kind, person, at, data FROM signals WHERE "

@@ -579,7 +579,8 @@ def slow_moving_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             marks = (link["markings"], *((tie["markings"],) if tie else ()))
             if top not in latest or day > latest[top][0]:
                 latest[top] = (day, [row], marks, move.label)
-    costs = st.values([ITEM], [CODE, *(p for pair in UNIT_COST for p in pair)],
+    costs = st.values([ITEM], [CODE, "blocked", "active",
+                               *(p for pair in UNIT_COST for p in pair)],
                       objects=sorted(members))
     codes = pb._currencies(st, [r for e in costs.values() for rows in e["props"].values()
                                 for r in rows])
@@ -589,6 +590,15 @@ def slow_moving_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     gaps = []
     for top in sorted(stocked):
         pb._tick(st)
+        held = _members(item_root, [top])
+        # Skip blocked or inactive items (e.g. BC [DUP-AUTOSEQ] / discontinued items)
+        if any(str((pb._one((costs.get(m) or {}).get("props", {}).get("blocked")) or {})
+                   .get("value") or "").strip().lower() in ("true", "1", "yes")
+               or str((pb._one((costs.get(m) or {}).get("props", {}).get("active")) or {})
+                      .get("value") or "").strip().lower() in ("false", "0", "no")
+               for m in held):
+            counts["blocked_or_inactive"] += 1
+            continue
         qty, unit, group = stock[top]
         last = latest.get(top)
         age = (as_of - last[0]).days if last else None
@@ -604,7 +614,6 @@ def slow_moving_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             continue
         bucket = next(d for d in SLOW_DAYS if age is None or age >= d)
         counts[f"over_{bucket}"] += 1
-        held = _members(item_root, [top])
         code = _code(costs, held, (CODE,))
         label = f"Item {str(code['value']).strip()}" if code else "An item"
         stock_words = f"{pb._text(qty)} {unit or 'units'} on hand"
@@ -946,6 +955,103 @@ def assembly_component_shortfall(st: Any, as_of: date, *, gap: Callable, cites: 
     return out
 
 
+# --------------------------------------------------------------------------- lot on-hand helper
+
+LOT_ITEM_LINK = "Lot.of_item"
+COA_LOT_LINK = "CertificateOfAnalysis.for_lot"
+_LOT_TWIN_TIERS = frozenset({"verified", "reviewed", "corroborated", "lead"})
+
+
+def has_lot_item_stock(st: Any) -> bool:
+    """Whether the store links lots to products so on-hand stock can be verified."""
+    return bool(st.conn.execute(
+        "SELECT 1 FROM link_rows WHERE link_type = ? AND superseded_at IS NULL LIMIT 1",
+        (LOT_ITEM_LINK,),
+    ).fetchone())
+
+
+def lot_stock_on_hand(st: Any, lot_oids: Sequence[str], settled: Sequence[str],
+                      cites: Callable) -> dict[str, dict[str, Any]]:
+    """Resolve each ``Lot`` in ``lot_oids`` through ``Lot.of_item`` and its product's
+    ``Product.same_record_as`` cluster (settled/corroborated twins, plus exact-code-matched
+    lead twins across ERP/FileMaker) to the governing ``Product.quantity_on_hand``.
+
+    Returns ``lot_oid -> {"qty": Decimal, "unit": str | None, "code": str | None,
+    "item_root": str, "group": list, "row": dict}`` for lots with readable stock."""
+    if not lot_oids:
+        return {}
+    from . import po_status
+
+    want = set(lot_oids)
+    keep_lot = frozenset(settled)
+    lot_to_prod: dict[str, tuple[str, Any]] = {}
+    for r in st.touching(sorted(want), [LOT_ITEM_LINK]):
+        if not r[7] and r[5] in keep_lot and r[3] in want and r[3] not in lot_to_prod:
+            lot_to_prod[r[3]] = (r[4], r[6])
+    if not lot_to_prod:
+        return {}
+    frontier = {p for p, _m in lot_to_prod.values()}
+    seen = set(frontier)
+    edges: dict[str, list[tuple[str, str, Any]]] = defaultdict(list)
+    for _ in range(2):
+        if not frontier:
+            break
+        nxt: set[str] = set()
+        for r in st.touching(sorted(frontier), [pb.ITEM_TWINS]):
+            if r[7] or r[5] not in _LOT_TWIN_TIERS:
+                continue
+            edges[r[3]].append((r[4], r[5], r[6]))
+            edges[r[4]].append((r[3], r[5], r[6]))
+            if r[3] not in seen:
+                seen.add(r[3])
+                nxt.add(r[3])
+            if r[4] not in seen:
+                seen.add(r[4])
+                nxt.add(r[4])
+        frontier = nxt
+    vals = st.values([ITEM], ("quantity_on_hand", CODE), objects=sorted(seen))
+
+    def _code_of(oid: str) -> str:
+        row = pb._one(((vals.get(oid) or {}).get("props") or {}).get(CODE))
+        return str(row["value"]).strip().casefold() if row and row.get("value") is not None else ""
+
+    firm = frozenset((*settled, "corroborated"))
+    out: dict[str, dict[str, Any]] = {}
+    for lot_oid, (prod_oid, lot_mark) in lot_to_prod.items():
+        base_code = _code_of(prod_oid)
+        cluster = {prod_oid}
+        edge_marks: list[Any] = [lot_mark]
+        queue = [prod_oid]
+        while queue:
+            u = queue.pop()
+            for v, tier, mark in edges.get(u, ()):
+                if v in cluster:
+                    continue
+                if tier in firm or (base_code and _code_of(v) == base_code):
+                    cluster.add(v)
+                    edge_marks.append(mark)
+                    queue.append(v)
+        holders = [m for m in cluster if ((vals.get(m) or {}).get("props") or {}).get("quantity_on_hand")]
+        if not holders:
+            continue
+        gov = pb._governing(holders, po_status.binding_of)
+        row = pb._one(vals[gov]["props"]["quantity_on_hand"])
+        qty = pb._dec(row["value"]) if row is not None else None
+        if qty is None:
+            continue
+        code_row = _code(vals, sorted(cluster), (CODE,))
+        code_text = str(code_row["value"]).strip() if code_row and code_row.get("value") is not None else None
+        out[lot_oid] = {
+            "qty": qty,
+            "unit": unit_token(row.get("unit")),
+            "code": code_text,
+            "item_root": min(cluster),
+            "group": cites([row], *edge_marks),
+            "row": row,
+        }
+    return out
+
+
 # --------------------------------------------------------------------------- certificates
 
 def certificate_expiry(st: Any, as_of: date, *, gap: Callable, cites: Callable,
@@ -957,11 +1063,43 @@ def certificate_expiry(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     served = [(c, props) for c, props in served if props]
     if not served:
         return _blocked(result, unserved)
+    from . import stock_state
+
     skipped = skips()
     counts: Counter = Counter()
     horizon = as_of + timedelta(days=CERT_DAYS[-1])
-    seen: dict[tuple, str] = {}
-    gaps = []
+    use_stock = has_lot_item_stock(st)
+    # Build active-lot index (lot_number -> [lot_oids]) only when lot stock is served
+    active_lots_by_num: dict[str, list[str]] = defaultdict(list)
+    active_lot_set: set[str] = set()
+    if use_stock:
+        for loid, lentry in st.values(["Lot"], ("lot_number", "qc_status")).items():
+            lprops = lentry["props"]
+            lstatus = pb._one(lprops.get("qc_status"))
+            if lstatus is None or stock_state.lot_holds_stock(lstatus["value"]) is not True:
+                continue
+            lnum = pb._one(lprops.get("lot_number"))
+            active_lot_set.add(loid)
+            if lnum is not None and str(lnum.get("value") or "").strip():
+                active_lots_by_num[_fold(lnum["value"])].append(loid)
+
+    def _match_active_lots(coa_oid: str, lot_text: str,
+                           linked_lots: Mapping[str, list[str]]) -> tuple[list[str], str]:
+        direct = [l for l in linked_lots.get(coa_oid, ()) if l in active_lot_set]
+        if direct:
+            return direct, _fold(lot_text) or direct[0]
+        folded = _fold(lot_text)
+        if not folded:
+            return [], ""
+        if folded in active_lots_by_num:
+            return active_lots_by_num[folded], folded
+        if "-" in folded:
+            prefix = folded.rsplit("-", 1)[0]
+            if len(prefix) >= 6 and prefix in active_lots_by_num:
+                return active_lots_by_num[prefix], prefix
+        return [], ""
+
+    candidates: list[dict[str, Any]] = []
     for cert, props in served:
         labels = [p for p in (cert.supplier, cert.material, cert.lot) if p]
         names = [p for p in (cert.material, cert.lot) if p]   # what the certificate is of
@@ -1017,44 +1155,132 @@ def certificate_expiry(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 if ident is not None and latest.get((prop, *ident), day) > day:
                     counts["superseded"] += 1
                     continue
-                key = (cert.type, prop, day,
-                       *(_fold(r["value"]) if r else "" for r in said.values()))
-                if key in seen:
+                filled = sum(1 for r in said.values() if r is not None)
+                candidates.append({
+                    "cert": cert, "prop": prop, "oid": oid, "row": row,
+                    "day": day, "said": said, "filled": filled,
+                })
+
+    # Prefer richer certificates (material + lot + supplier) over bare duplicates
+    candidates.sort(key=lambda c: (-c["filled"], c["oid"]))
+    linked_lots: dict[str, list[str]] = defaultdict(list)
+    stock_by_lot: dict[str, dict[str, Any]] = {}
+    if use_stock and candidates:
+        coa_oids = sorted({c["oid"] for c in candidates})
+        for r in st.touching(coa_oids, [COA_LOT_LINK]):
+            if not r[7] and r[3] in coa_oids:
+                linked_lots[r[3]].append(r[4])
+        matched_lots: set[str] = set()
+        for cand in candidates:
+            cert, said = cand["cert"], cand["said"]
+            lot_r = said.get(cert.lot) if cert.lot else None
+            lot_text = str(lot_r["value"]).strip() if lot_r and lot_r.get("value") is not None else ""
+            loids, lkey = _match_active_lots(cand["oid"], lot_text, linked_lots)
+            cand["matched_lots"] = loids
+            cand["matched_lot_key"] = lkey
+            matched_lots.update(loids)
+        if matched_lots:
+            stock_by_lot = lot_stock_on_hand(st, sorted(matched_lots), settled, cites)
+
+    seen: set[tuple] = set()
+    gaps = []
+    for cand in candidates:
+        cert, prop, oid = cand["cert"], cand["prop"], cand["oid"]
+        row, day, said = cand["row"], cand["day"], cand["said"]
+        lot_r = said.get(cert.lot) if cert.lot else None
+        mat_r = said.get(cert.material) if cert.material else None
+        sup_r = said.get(cert.supplier) if cert.supplier else None
+        lot_fold = _fold(lot_r["value"]) if lot_r else ""
+        mat_fold = _fold(mat_r["value"]) if mat_r else ""
+        sup_fold = _fold(sup_r["value"]) if sup_r else ""
+        held: dict[str, Any] | None = None
+        if use_stock:
+            best = None
+            for loid in cand.get("matched_lots") or ():
+                info = stock_by_lot.get(loid)
+                if info is not None and info["qty"] > 0:
+                    if best is None or info["qty"] > best["qty"]:
+                        best = info
+            if best is None:
+                counts["not_held"] += 1
+                continue
+            held = best
+            dedupe_key = (cert.type, prop, day, "held_lot", cand["matched_lot_key"])
+            if dedupe_key in seen:
+                counts["copies"] += 1
+                continue
+            seen.add(dedupe_key)
+        else:
+            exact_key = (cert.type, prop, day, sup_fold, mat_fold, lot_fold)
+            if exact_key in seen:
+                counts["copies"] += 1
+                continue
+            if lot_fold:
+                lot_key = (cert.type, prop, day, "lot", lot_fold)
+                if lot_key in seen:
                     counts["copies"] += 1
                     continue
-                seen[key] = oid
-                counts["expiring"] += 1
-                left = (day - as_of).days
-                text = {p: str(r["value"]).strip() for p, r in said.items()
-                        if r and r.get("value") is not None and str(r["value"]).strip()}
-                what = cert.label[0].upper() + cert.label[1:]
-                if cert.material in text:
-                    what += f" for {text[cert.material]}"
-                if cert.lot in text:
-                    what += f" lot {text[cert.lot]}"
-                if cert.supplier in text:
-                    what += f" from {text[cert.supplier]}"
-                verb = "is due for review" if prop.startswith("review") else "expires"
-                made = gap(CERT_EXPIRING, CERT_RULE, oid, cert.type,
-                           f"{prop}|{day.isoformat()}",
-                           summary=f"{what} {verb} {day.isoformat()} "
-                                   f"(in {_plural(left, 'day')}, as read from the document)",
-                           missing="Is a renewed certificate on file, or does the supplier "
-                                   "need to send one before the material is used or "
-                                   "shipped?",
-                           why=f"The {cert.label} states this date (machine-read, to be "
-                               f"confirmed against the document), within {CERT_DAYS[-1]} "
-                               "days.",
-                           priority="high" if left <= CERT_DAYS[0] else "medium",
-                           about=(cert.type, prop),
-                           groups=[cites([row])],
-                           extra=cites([r for r in said.values() if r]),
-                           event={"days": left})
-                gaps.append(made)
+                seen.add(lot_key)
+                if mat_fold:
+                    seen.add((cert.type, prop, day, "mat", mat_fold))
+            elif mat_fold:
+                mat_key = (cert.type, prop, day, "mat", mat_fold)
+                if mat_key in seen:
+                    counts["copies"] += 1
+                    continue
+                seen.add(mat_key)
+            seen.add(exact_key)
+        counts["expiring"] += 1
+        left = (day - as_of).days
+        text = {p: str(r["value"]).strip() for p, r in said.items()
+                if r and r.get("value") is not None and str(r["value"]).strip()}
+        what = cert.label[0].upper() + cert.label[1:]
+        if cert.material in text:
+            what += f" for {text[cert.material]}"
+        if cert.lot in text:
+            what += f" lot {text[cert.lot]}"
+        if cert.supplier in text:
+            what += f" from {text[cert.supplier]}"
+        verb = "is due for review" if prop.startswith("review") else "expires"
+        if held is not None:
+            qty_text = f"{pb._text(held['qty'])} {held['unit'] or 'units'}"
+            summary = (f"{what} {verb} {day.isoformat()} "
+                       f"(in {_plural(left, 'day')}, {qty_text} on hand, "
+                       f"as read from the document)")
+            why = (f"The {cert.label} states this date (machine-read, to be confirmed "
+                   f"against the document), within {CERT_DAYS[-1]} days, and the lot is "
+                   f"active with {qty_text} on hand.")
+            groups = [cites([row]), held["group"]]
+            event: dict[str, Any] = {
+                "days": left,
+                "on_hand": pb._text(held["qty"]),
+                **({"unit": held["unit"]} if held["unit"] else {}),
+                **({"item_code": held["code"]} if held["code"] else {}),
+            }
+        else:
+            summary = (f"{what} {verb} {day.isoformat()} "
+                       f"(in {_plural(left, 'day')}, as read from the document)")
+            why = (f"The {cert.label} states this date (machine-read, to be confirmed "
+                   f"against the document), within {CERT_DAYS[-1]} days.")
+            groups = [cites([row])]
+            event = {"days": left}
+        made = gap(CERT_EXPIRING, CERT_RULE, oid, cert.type,
+                   f"{prop}|{day.isoformat()}",
+                   summary=summary,
+                   missing="Is a renewed certificate on file, or does the supplier "
+                           "need to send one before the material is used or "
+                           "shipped?",
+                   why=why,
+                   priority="high" if left <= CERT_DAYS[0] else "medium",
+                   about=(cert.type, prop),
+                   groups=groups,
+                   extra=cites([r for r in said.values() if r]),
+                   event=event)
+        gaps.append(made)
     out = result(gaps, not_evaluated=skipped,
                  reasons=[waiting(f) for f in dict.fromkeys(unserved)])
     out["counts"] = {k: counts.get(k, 0) for k in ("dated", "expiring", "copies",
-                                                   "superseded")}
+                                                   "superseded", "not_held")}
     return out
 
 
@@ -1304,11 +1530,14 @@ def reorder_soon(st: Any, as_of: date, *, gap: Callable, cites: Callable, result
         have = supply["on_hand"] + supply["inbound"]
         if need <= have:
             continue
-        counts["reorder_soon"] += 1
-        short = need - have
         hold = got["_holdout"]
         wape = (df._q(hold["abs_error"] / hold["actual"]) if hold and hold["actual"]
                 else None)
+        if wape is not None and Decimal(wape) > Decimal("0.50"):
+            skipped.note("forecast_error_high", [item], cause)
+            continue
+        counts["reorder_soon"] += 1
+        short = need - have
         method = got["method"].replace("_", " ")
         orders = supply["orders"]
         history_lines = sorted(latest[(item, unit)], key=lambda l: (l.day, l.records[0]),

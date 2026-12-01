@@ -1,0 +1,17 @@
+# sb4ec user unit (OFF until the switch-over). Seals every finished file of the RAM spool into
+# ~/plx-backup/wal-sealed (deploy/backup/wal_seal.py) for the backup recipient (public key only:
+# this host cannot open what it seals). A failed seal exits 1 (the alarm), the plain file stays
+# in RAM, and the loop restarts in WAL order.
+[Unit]
+Description=PLX off-box WAL archive, sealed: seal the spool into the archive
+After=plx-wal-receive-sealed.service
+
+[Service]
+ExecStartPre=/bin/mkdir -p -m 0700 /dev/shm/plx-wal-spool %h/plx-backup/wal-sealed
+ExecStart=/usr/bin/python3 -I %h/plx-backup/tools/wal_seal.py seal-loop --spool /dev/shm/plx-wal-spool --archive %h/plx-backup/wal-sealed --recipient %h/.config/plx/backup-recipient.json
+Restart=always
+RestartSec=10
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

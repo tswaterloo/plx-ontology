@@ -23,16 +23,16 @@ def _daily_rows(n: int, start: dt.date = dt.date(2026, 1, 5), value: str = "10.2
 
 class ChartTimeSeriesAggregationTest(unittest.TestCase):
     def test_under_cap_daily_series_is_not_aggregated(self):
-        rows = _daily_rows(60)
+        rows = _daily_rows(ch.MAX_TIME_POINTS)
         out = ch.build({"kind": "line", "x": "day", "y": ["revenue"]}, ("day", "revenue"), rows)
-        self.assertEqual(len(out["labels"]), 60)
+        self.assertEqual(len(out["labels"]), ch.MAX_TIME_POINTS)
         self.assertIsNone(out.get("aggregation"))
-        self.assertEqual(out["rows"], 60)
-        self.assertEqual(out["shown"], 60)
+        self.assertEqual(out["rows"], ch.MAX_TIME_POINTS)
+        self.assertEqual(out["shown"], ch.MAX_TIME_POINTS)
         m.AskChart(**out)
 
     def test_240_daily_points_aggregate_to_weekly_totals_with_disclosure(self):
-        # 2026-01-05 is a Monday -> 240 days spans 35 ISO weeks (34 full weeks + 2 days)
+        # 2026-01-05 is a Monday -> 240 days (> 180 cap) spans 35 ISO weeks (34 full weeks + 2 days)
         rows = _daily_rows(240, start=dt.date(2026, 1, 5), value="10.25")
         out = ch.build({"kind": "line", "x": "day", "y": ["revenue"]}, ("day", "revenue"), rows)
         self.assertEqual(len(out["labels"]), 35)
@@ -48,42 +48,42 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
         self.assertNotIn("\u2014", out["aggregation"])
         m.AskChart(**out)
 
-    def test_over_60_weeks_of_daily_points_aggregate_to_monthly_totals(self):
-        # 500 daily points (~72 weeks > 60 weeks) -> monthly totals
-        rows = _daily_rows(500, start=dt.date(2025, 1, 1), value="5")
+    def test_over_cap_weeks_of_daily_points_aggregate_to_monthly_totals(self):
+        # 1300 daily points (~186 weeks > MAX_TIME_POINTS weeks) -> monthly totals
+        rows = _daily_rows(1300, start=dt.date(2023, 1, 1), value="5")
         out = ch.build({"kind": "area", "x": "day", "y": ["orders"]}, ("day", "orders"), rows)
         self.assertLessEqual(len(out["labels"]), ch.MAX_TIME_POINTS)
         self.assertRegex(out["labels"][0], r"^\d{4}-\d{2}$")
         self.assertEqual(
             out["aggregation"],
-            f"500 daily points shown as {len(out['labels'])} monthly totals",
+            f"1300 daily points shown as {len(out['labels'])} monthly totals",
         )
-        self.assertAlmostEqual(sum(out["series"][0]["values"]), 2500.0, places=4)
+        self.assertAlmostEqual(sum(out["series"][0]["values"]), 6500.0, places=4)
         m.AskChart(**out)
 
-    def test_over_60_weekly_points_aggregate_to_monthly_totals(self):
-        start = dt.date(2025, 1, 6)  # Monday
-        rows = [[(start + dt.timedelta(days=7 * i)).isoformat(), "100"] for i in range(70)]
+    def test_over_cap_weekly_points_aggregate_to_monthly_totals(self):
+        start = dt.date(2023, 1, 2)  # Monday
+        rows = [[(start + dt.timedelta(days=7 * i)).isoformat(), "100"] for i in range(190)]
         out = ch.build({"kind": "bar", "x": "week", "y": ["spend"]}, ("week", "spend"), rows)
         self.assertLessEqual(len(out["labels"]), ch.MAX_TIME_POINTS)
         self.assertEqual(
             out["aggregation"],
-            f"70 weekly points shown as {len(out['labels'])} monthly totals",
+            f"190 weekly points shown as {len(out['labels'])} monthly totals",
         )
-        self.assertAlmostEqual(sum(out["series"][0]["values"]), 7000.0, places=4)
+        self.assertAlmostEqual(sum(out["series"][0]["values"]), 19000.0, places=4)
         m.AskChart(**out)
 
     def test_non_date_labels_are_never_aggregated(self):
-        rows = [[f"customer_{i}", str(i + 1)] for i in range(120)]
+        rows = [[f"customer_{i}", str(i + 1)] for i in range(220)]
         out = ch.build({"kind": "bar", "x": "customer", "y": ["total"]}, ("customer", "total"), rows)
-        self.assertEqual(len(out["labels"]), 120)
+        self.assertEqual(len(out["labels"]), 220)
         self.assertIsNone(out.get("aggregation"))
 
     def test_faceted_daily_series_aggregates_per_panel_and_discloses(self):
         start = dt.date(2026, 1, 5)
         rows = []
         for ccy in ("CAD", "USD"):
-            for i in range(90):
+            for i in range(200):
                 rows.append([(start + dt.timedelta(days=i)).isoformat(), ccy, "2"])
         out = ch.build(
             {"kind": "line", "x": "day", "y": ["revenue"], "facet": "currency"},
@@ -92,15 +92,15 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
         )
         self.assertEqual(len(out["panels"]), 2)
         for panel in out["panels"]:
-            self.assertEqual(len(panel["labels"]), 13)
-            self.assertAlmostEqual(sum(panel["series"][0]["values"]), 180.0, places=4)
-        self.assertEqual(out["aggregation"], "90 daily points shown as 13 weekly totals")
+            self.assertEqual(len(panel["labels"]), 29)
+            self.assertAlmostEqual(sum(panel["series"][0]["values"]), 400.0, places=4)
+        self.assertEqual(out["aggregation"], "200 daily points shown as 29 weekly totals")
         m.AskChart(**out)
 
     def test_null_values_in_bucket_stay_null_when_all_missing(self):
         start = dt.date(2026, 1, 5)
         rows = []
-        for i in range(70):
+        for i in range(190):
             val = None if i < 7 else "1"
             rows.append([(start + dt.timedelta(days=i)).isoformat(), val])
         out = ch.build({"kind": "line", "x": "day", "y": ["v"]}, ("day", "v"), rows)

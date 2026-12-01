@@ -218,9 +218,9 @@ class Threads(Engine):
         return self.run_engine(w, only=RULES, **options)
 
     def test_an_off_alert_type_reaches_no_reader_unless_they_switch_it_on(self):
-        # approval_waiting is off in the registry (27% wrong when last measured): the rule
-        # runs and stores its gaps, but a reader's inbox read (briefing, digest, agent
-        # tools, alerts) returns none of them and counts none as hidden
+        # approval_waiting is retired in the registry (legacy email noise superseded by
+        # mc_approval_pending): the rule may still run in tests, and a reader's inbox read
+        # returns none of its gaps and counts none as hidden, even if named in enabled.
         w, _ = self.approval_world()
         self.run_rules(w)
         self.assertTrue(self.kinds(pt.APPROVAL_KIND))                       # the rule ran
@@ -229,7 +229,7 @@ class Threads(Engine):
                              for g in self.read(include_off=False, limit=1000)["gaps"]))
         switched = self.read(kinds=[pt.APPROVAL_KIND], include_off=False,
                              enabled=["approval_waiting"])["gaps"]
-        self.assertTrue(switched)
+        self.assertEqual(switched, [])
         hidden = pe.hidden_counts(self.inbox, self.store, kinds=[pt.APPROVAL_KIND],
                                   may_read=lambda key: False, held=(), decide=lambda c: {})
         self.assertEqual(hidden.get(pt.APPROVAL_KIND, 0), 0)

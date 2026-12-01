@@ -11,7 +11,11 @@ ExecStart=%h/oldmail-embed.sh %h/oldmail-code --report-seconds 60
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=2
+Nice=10
+CPUWeight=50
+MemoryHigh=20G
 MemoryMax=24G
+MemorySwapMax=512M
 StandardOutput=append:%h/oldmail-store/embed.log
 StandardError=append:%h/oldmail-store/embed.err
 

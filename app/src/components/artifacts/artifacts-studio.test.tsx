@@ -15,7 +15,8 @@ const apiMocks = vi.hoisted(() => ({
   uploadArtifactToSharePoint: vi.fn(),
 }));
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api")>()),
   getAskChats: apiMocks.getAskChats,
   getInsights: apiMocks.getInsights,
   getAssistJobs: apiMocks.getAssistJobs,
@@ -40,6 +41,7 @@ vi.mock("@/components/ui/toolbar", () => ({
 import {
   ArtifactsStudio,
   buildCreationPrompt,
+  formatDeliverableChatTitle,
   inferChatArtifactType,
   isDeliverableChat,
   PINNED_IDS_KEY,
@@ -190,10 +192,13 @@ describe("ArtifactsStudio", () => {
     expect(screen.getAllByTestId("artifact-card")).toHaveLength(1);
     expect(screen.getByText("Open PO Landed Cost Excel Tracker")).toBeInTheDocument();
 
-    // Switch to List view
+    // Switch to List view (chat deliverable shows Open in Ask without duplicate Ask button)
     fireEvent.click(screen.getByTestId("artifacts-view-list"));
     expect(screen.getByTestId("artifacts-list")).toBeInTheDocument();
-    expect(screen.getAllByTestId("artifact-row")).toHaveLength(1);
+    const listRows = screen.getAllByTestId("artifact-row");
+    expect(listRows).toHaveLength(1);
+    expect(screen.queryByTestId("artifact-open-in-ask")).toBeNull();
+    expect(listRows[0].textContent).toContain("Open in Ask");
   });
 
   it("routes directly to Ask with real SharePoint folder context without creating fake localStorage stubs", async () => {
@@ -205,7 +210,8 @@ describe("ArtifactsStudio", () => {
     await screen.findByTestId("artifacts-empty");
 
     fireEvent.click(screen.getByTestId("showcase-card-slides"));
-    fireEvent.change(screen.getByTestId("artifact-domain-select"), { target: { value: "Finance" } });
+    fireEvent.click(screen.getByTestId("artifact-domain-select"));
+    fireEvent.click(screen.getByRole("option", { name: "Finance" }).querySelector("button")!);
     fireEvent.change(screen.getByTestId("artifact-prompt-input"), {
       target: { value: "Q4 Margin Review comparing Q3 vs Q4 by customer" },
     });
@@ -265,7 +271,7 @@ describe("ArtifactsStudio", () => {
     await screen.findAllByTestId("artifact-card");
 
     fireEvent.click(screen.getByTestId("artifact-save-sharepoint"));
-    expect(screen.getByTestId("sharepoint-upload-popover")).toBeInTheDocument();
+    expect(await screen.findByTestId("sharepoint-upload-popover")).toBeInTheDocument();
     expect(screen.getByTestId("sp-upload-folder-input")).toHaveValue("CM Operations Files/2026 Reports");
 
     fireEvent.click(screen.getByTestId("sp-upload-submit"));
@@ -345,7 +351,7 @@ describe("ArtifactsStudio", () => {
     fireEvent.click(screen.getByTestId("artifacts-show-more"));
     expect(screen.getAllByTestId("artifact-card")).toHaveLength(15);
 
-    fireEvent.click(screen.getByTestId("artifacts-format-sheet"));
+    fireEvent.click(screen.getByRole("radio", { name: "Sheets" }));
     expect(screen.getAllByTestId("artifact-card")).toHaveLength(5);
   });
 
@@ -369,5 +375,19 @@ describe("ArtifactsStudio", () => {
     render(<ArtifactsStudio />);
     await screen.findAllByTestId("artifact-card");
     expect(screen.getByText("Soapbox Shipments Overview")).toBeInTheDocument();
+
+    // Long creation prompts clean cleanly without mid-quote truncation
+    expect(
+      formatDeliverableChatTitle(
+        'Create a formatted Word document (.docx) for "Q4 supplier quality brief covering late deliveries" (Quality team)',
+        false,
+      ),
+    ).toBe("Q4 supplier quality brief covering late deliveries");
+    expect(
+      formatDeliverableChatTitle(
+        "Build an Excel spreadsheet (.xlsx) with formulas for Q4_Landed_Cost_Tracker.xlsx covering all suppliers and freight variances",
+        false,
+      ),
+    ).toBe("Q4_Landed_Cost_Tracker.xlsx");
   });
 });

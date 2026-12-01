@@ -42,14 +42,14 @@ from time import thread_time
 from typing import Any
 
 CONFLICT_REASON = "conflicting_sources"
-MAX_CONFLICTS = 5
-MAX_ABSENT_LINES = 200
-MAX_HELD_LINES = 5000
-MAX_ITEMS = 30
-MAX_SCAN_CHARS = 1_000_000
-MAX_SCAN_SECONDS = 1.0
+MAX_CONFLICTS = 15
+MAX_ABSENT_LINES = 500
+MAX_HELD_LINES = 10000
+MAX_ITEMS = 100
+MAX_SCAN_CHARS = 2_000_000
+MAX_SCAN_SECONDS = 1.5
 CACHE_ENTRIES = 32
-MAX_SNIPPET_CHARS = 240
+MAX_SNIPPET_CHARS = 600
 PART_MARK = "\n[Part: "
 
 # What the document was given, in its own words: an item "not provided" to it, and a

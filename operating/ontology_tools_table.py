@@ -563,7 +563,7 @@ def _operand(f: _Field, op: str, value: Any, given: bool) -> Any:
 
 
 _NUMBER = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
-TEXT_LIMIT = 2000
+TEXT_LIMIT = 4000
 
 
 def _source_text(value: Any, handle: Any, path: Any) -> Any:

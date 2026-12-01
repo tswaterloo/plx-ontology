@@ -1,6 +1,6 @@
 "use client";
 
-import { Bell, BellRing, Loader2 } from "lucide-react";
+import { Bell, BellRing, Loader2 } from "@/lib/icons";
 import { useEffect, useState } from "react";
 import { getWatchlist, setFollowing } from "@/lib/api";
 import { afterReady } from "@/lib/ready";

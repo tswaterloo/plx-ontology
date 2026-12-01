@@ -62,6 +62,7 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
+from operating.crypto import cells as _cells
 from operating.pg import access_classes as ac
 from operating.chunking import headers
 from operating.pg import business_views as bv
@@ -185,7 +186,7 @@ def _stage(pg: Any, where: str, excluded_ready: bool) -> None:
         # a cell marked as the record itself is no more than the record's class
         f"(k.markings = {_lit(UNMARKED)} OR k.markings = ANY(b.marks)) AS free "
         f"FROM gr_b b JOIN {ONT}.value_sources s ON s.ver = b.ver AND s.superseded_at IS NULL "
-        f"JOIN {ONT}.value_cells c ON c.src = s.src JOIN {ONT}.value_fields f ON "
+        f"JOIN {_cells.relation(f'{ONT}.value_cells')} c ON c.src = s.src JOIN {ONT}.value_fields f ON "
         f"f.field = c.field JOIN {ONT}.value_kinds k ON k.kind = c.kind "
         "ORDER BY b.rid, f.property, k.authority_rank NULLS LAST, c.field, c.value")
     nums = _arr(gv.NUMERIC_KINDS)
@@ -736,7 +737,7 @@ def build(dsn: str, schema: str | None = None, workers: int = 4, *,
 # its link type or all 25M links (11-21 live: 45-58 s, a records join timed out at 60 s).
 INDEXES = (("records", "btree", "type, access_class) INCLUDE (ai_ok, record_id"),
            ("records", "btree", "handle"), ("records", "btree", "type, record_date"),
-           ("records", "btree", "source"),
+           ("records", "btree", "source"), ("records", "btree", "system, type"),
            # a record found by its name or number (``label ILIKE '%...%'``) without a scan
            ("records", "gin", "label gin_trgm_ops"),
            # the search box's number lookup (``page_reads.FIND_SQL``): a label equal to a
@@ -850,16 +851,21 @@ def swap(pg: Any, s: str, got: Mapping[str, int], notes: Mapping[str, Any]) -> N
 
 
 def _state(pg: Any, s: str, got: Mapping[str, int], notes: Mapping[str, Any],
-           table: str = "records") -> None:
+           table: str = "records", *, seconds: float | None = None) -> None:
+    from operating.pg import view_state
     pg.execute(f"CREATE TABLE IF NOT EXISTS {s}.state (view text PRIMARY KEY, "
                "built_at text NOT NULL, digest text, rows bigint NOT NULL, "
                "seconds double precision, notes jsonb NOT NULL DEFAULT '{}')")
+    now = dt.datetime.now(dt.timezone.utc)
     rows = pg.execute(f"SELECT count(*) FROM {s}.{table}").fetchone()[0]
     pg.execute(f"INSERT INTO {s}.state (view, built_at, rows, notes) VALUES ('records', %s, "
                "%s, %s) ON CONFLICT (view) DO UPDATE SET built_at = EXCLUDED.built_at, rows = "
                "EXCLUDED.rows, notes = EXCLUDED.notes",
-               (dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), rows,
+               (now.isoformat(timespec="seconds"), rows,
                 json.dumps({**notes, "marks": dict(got)})))
+    if view_state.ready(pg, s):
+        view_state.ok(pg, s, ["records"], watermark=got.get("ver"), at=now,
+                      seconds={"records": seconds} if seconds is not None else None)
 
 
 def _probe_plan(pg: Any, *temps: str | None) -> None:
@@ -914,7 +920,8 @@ def _dead_links(dsn: str, s: str, workers: int = DEAD_WORKERS) -> list[tuple[str
                 for row in part]
 
 
-def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict[str, Any]:
+def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
+            on_progress: Callable[[], None] | None = None) -> dict[str, Any]:
     """Update the live tables in place, one transaction: records with a version recorded or
     a link changed since the last marks are read again; records removed from their source,
     newly excluded or found to be PLX's own documents since are dropped with their links.
@@ -923,14 +930,18 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
     refresh failed on the record id's unique index). ``sweep``: also every row whose store
     row is gone (a full scan, once a day: 2,516 such rows on 11-18)."""
     import psycopg
+    started = time.monotonic()
     s = schema or bv.SCHEMA
+    ping = on_progress or (lambda: None)
     with psycopg.connect(dsn, autocommit=True) as pg:
         _session(pg)
         (notes,) = pg.execute(f"SELECT notes FROM {s}.state WHERE view = 'records'").fetchone()
         since = (notes or {}).get("marks") or {}
         room(pg, 1, wal=False)   # before the transaction: never waits holding its locks
+        ping()
         _open_column(pg, s)
         dead = _dead_links(dsn, s)
+        ping()
         with pg.transaction():
             got = _marks(pg)
             lo_ver, lo_link = int(since.get("ver") or 0), int(since.get("link") or 0)
@@ -941,6 +952,7 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
                 "WHERE v.ver > %s AND v.ver <= %s UNION SELECT o.row_no FROM "
                 f"{ONT}.objects o WHERE o.row_no > %s", (lo_ver, got["ver"],
                                                         int(since.get("row") or 0)))
+            ping()
             pg.execute("DROP TABLE IF EXISTS pg_temp.gr_gone")
             pg.execute(
                 "CREATE TEMP TABLE gr_gone AS WITH d AS (DELETE FROM " + s + ".records r "
@@ -957,9 +969,12 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
                 f"{ONT}.own_issued_documents oi WHERE oi.object_id = r.record_id) AS own_doc"
                 ") SELECT * FROM d")
             gone = pg.execute("SELECT count(*) FROM gr_gone").fetchone()[0]
+            ping()
             _stage(pg, "o.row_no IN (SELECT rid FROM gr_changed) AND "
                    + types_sql(notes or {}), excluded_ready(pg))
+            ping()
             added = _insert(pg, s, "records")
+            ping()
             # links: every link of a record read again or dropped, and every link (from,
             # type, to) a new link row names, are dropped and read again from the store
             pg.execute("DROP TABLE IF EXISTS pg_temp.gr_lt, pg_temp.gr_lid")
@@ -972,6 +987,7 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
             with pg.cursor().copy("COPY gr_lt FROM STDIN") as cp:
                 for row in dead:
                     cp.write_row(row)
+            ping()
             pg.execute("DROP TABLE IF EXISTS pg_temp.gr_ldel")
             pg.execute(
                 "CREATE TEMP TABLE gr_ldel AS WITH d AS ("
@@ -981,6 +997,7 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
                 "x ON x.record_id = t.to_object WHERE f.rid = l.from_rid AND x.rid = "
                 "l.to_rid AND t.link_type = l.link_type) "
                 "RETURNING l.handle, l.access_class, l.col_class) SELECT * FROM d")
+            ping()
             _probe_plan(pg, "gr_lt", "gr_gone")
             pg.execute(
                 f"CREATE TEMP TABLE gr_lid AS SELECT l.link_id, l.link_type FROM "
@@ -990,22 +1007,27 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False) -> dict
                 "g.record_id = l.from_object UNION SELECT l.link_id, l.link_type FROM "
                 f"{ONT}.link_rows l JOIN gr_gone g ON g.record_id = l.to_object")
             _probe_plan(pg, None)
+            ping()
             linked = _link_insert(pg, s, "records", "record_links",
                                   "(l.link_id, l.link_type) IN (SELECT link_id, link_type "
                                   "FROM gr_lid)")
+            ping()
             _state(pg, s, got, {**{k: v for k, v in (notes or {}).items() if k != "marks"},
                                 "refreshed": {"dropped": gone, "read": added,
-                                              "links_read": linked}})
+                                              "links_read": linked}},
+                   seconds=round(time.monotonic() - started, 1))
             door_side(pg, s, {
                 "records": "SELECT handle FROM gr_gone UNION SELECT handle FROM "
                            f"{s}.records WHERE rid IN (SELECT rid FROM gr_changed)",
                 "record_links": "SELECT handle FROM gr_ldel UNION SELECT 'link:' || "
                                 "from_rid || '/' || link_type || '/' || to_rid FROM gr_l"})
+            ping()
             gv.mark_tables(pg, s)
             from operating.pg import door
             _views_follow_masks(pg, s)
             door.follow(pg, s, "records")
             door.follow(pg, s, "record_links")
+            ping()
             revoked = door.present(pg, s) and bool(pg.execute(
                 "SELECT EXISTS (SELECT 1 FROM gr_gone WHERE own_doc) "
                 f"OR EXISTS (SELECT 1 FROM gr_gone g JOIN {s}.records r ON r.handle = g.handle "
@@ -1082,13 +1104,15 @@ def _record_codes(dsn: str, s: str, codes: dict[str, str]) -> None:
                            (codes[table], view))
 
 
-def follow(dsn: str, day: dt.date, schema: str | None = None) -> dict[str, Any]:
+def follow(dsn: str, day: dt.date, schema: str | None = None, *,
+           on_progress: Callable[[], None] | None = None) -> dict[str, Any]:
     """The business views' refresh (``business_views.refresh``) keeps the generic door
     current: the catalog again on a new day (new types, fields and counts), then
     ``records``/``record_links`` in place by what changed. Nothing before they were first
     built (``build``)."""
     import psycopg
     s = schema or bv.SCHEMA
+    ping = on_progress or (lambda: None)
     with psycopg.connect(dsn, autocommit=True) as pg:
         if pg.execute("SELECT to_regclass(%s)", (f"{s}.state",)).fetchone()[0] is None:
             return {}
@@ -1109,13 +1133,15 @@ def follow(dsn: str, day: dt.date, schema: str | None = None) -> dict[str, Any]:
         from ontology.schema import load_schema
         from operating.ontology_tools_identity import SchemaView
         out["catalog"] = gv.build_catalog(dsn, SchemaView.from_compiled(load_schema()), s)
+        ping()
     if codes.get("records") and held.get("records") not in (None, codes["records"]):
         # a full rebuild of ``records`` is a deliberate job (hours: ``build``), never a
         # side effect of a refresh: reported once, then the new code is the baseline
         out["records_code_changed"] = ("rows written before this change keep the old "
                                        "rule until a deliberate generic_records build")
     _record_codes(dsn, s, codes)
-    out["records"] = refresh(dsn, s, sweep=new_day)
+    out["records"] = refresh(dsn, s, sweep=new_day, on_progress=ping)
+    ping()
     try:   # speed only: a failure is reported, never the refresh's
         made = ensure_indexes(dsn, s)
     except (psycopg.Error, RuntimeError) as exc:

@@ -38,14 +38,57 @@ TZ = ZoneInfo("America/New_York")
 SQL_TOOL = "plx.sql"
 DOC_TOOL = "plx.read_document"   # a table:true read is a result too (doc://<id>)
 # tools whose results back a typed figure (their text, cells and profiles)
-EVIDENCE_TOOLS = ("plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.insight",
+EVIDENCE_TOOLS = ("plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link", "plx.insight",
                   "plx.my_work", "plx.my_open_work")
 
 _REF = re.compile(r"\{\{(.*?)\}\}", re.S)
 _FENCE = re.compile(r"(```.*?(?:```|$))", re.S)
 _OPEN_TAIL = re.compile(r"\{\{(?:(?!\}\}).)*$", re.S)
 _RID = r"(?:sql|doc)://[0-9a-f]{20}"
-_COL = r'(?:"[^"]{1,63}"|[A-Za-z0-9_?][A-Za-z0-9_?]{0,62})'
+_COL = r'(?:"[^"]{1,120}"|[A-Za-z0-9_?][A-Za-z0-9_?]{0,62})'
+_UNQUOTED_COL_PREFIX = re.compile(rf"(?P<rid>{_RID})(?P<row>#row=[0-9]{{1,5}})?\.(?!\")")
+_COL_DELIM = frozenset(" \t\r\n),|+-*/")
+_SIMPLE_COL = re.compile(r"^[A-Za-z0-9_?]+$")
+
+
+def _quote_known_columns(text: str, found: Mapping[str, "Result"]) -> str:
+    """When an expression writes an unquoted column alias containing spaces or punctuation
+    (e.g. ``sql://<id>#row=0.Total revenue``) that matches a real column of that result,
+    wrap the column name in double quotes so the tokenizer reads it cleanly instead of
+    triggering a false-positive reference repair turn."""
+    if not found or "://" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    for m in _UNQUOTED_COL_PREFIX.finditer(text):
+        if m.start() < pos:
+            continue
+        res = found.get(m.group("rid"))
+        if res is None:
+            continue
+        special = sorted(
+            (c for c in res.columns if c and '"' not in c and not _SIMPLE_COL.fullmatch(c)),
+            key=len,
+            reverse=True,
+        )
+        if not special:
+            continue
+        tail = text[m.end():]
+        matched = next(
+            (c for c in special
+             if tail.startswith(c)
+             and (len(tail) == len(c) or tail[len(c)] in _COL_DELIM)),
+            None,
+        )
+        if matched is None:
+            continue
+        out.append(text[pos:m.end()])
+        out.append(f'"{matched}"')
+        pos = m.end() + len(matched)
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 _TOKEN = re.compile(
     rf"\s*(?:(?P<cell>{_RID}#row=(?P<row>[0-9]{{1,5}})\.(?P<ccol>{_COL}))"
     rf"|(?P<colref>{_RID}\.(?P<col>{_COL}))|(?P<rid>{_RID})"
@@ -221,6 +264,7 @@ def _cell_value(cell: Any) -> Value:
 
 class _Parser:
     def __init__(self, text: str, found: Mapping[str, Result], today: dt.date) -> None:
+        text = _quote_known_columns(text, found)
         self.toks: list[tuple[str, Any]] = []
         at = 0
         while at < len(text):
@@ -245,13 +289,21 @@ class _Parser:
         return kind, m
 
     @staticmethod
-    def _money(res: Result, column: str) -> bool:
+    def _money(res: Result, column: str, number: Optional[Decimal] = None) -> bool:
         """Whether the host's profile says the column is money (its source column's declared
-        kind, ``result_profile.roles``): never read from a name or a value."""
+        kind, ``result_profile.roles``, or a currency-split computed fractional column whose
+        significant precision is cents): never guessed from a column name."""
         try:
-            return res.stat(column).get("kind") == "money"
+            stat = res.stat(column)
         except RefError:
             return False
+        if stat.get("kind") == "money":
+            return True
+        if (number is not None and isinstance(stat.get("sum"), list)
+                and number != number.to_integral_value()
+                and number == number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)):
+            return True
+        return False
 
     def result(self, rid: str) -> Result:
         got = self.found.get(rid)
@@ -304,7 +356,7 @@ class _Parser:
                 raise RefError(f"row {row} of {m.group('cell').split('#', 1)[0]} was not shown "
                                "to you (page it first)")
             got = _cell_value(res.rows[row][res.col(m.group("ccol"))])
-            if got.number is not None and self._money(res, m.group("ccol")):
+            if got.number is not None and self._money(res, m.group("ccol"), got.number):
                 got = replace(got, money=True)
             if got.number is not None and not res.numeric(m.group("ccol")):
                 # a number held in a text column (a PO or item number): printed as stored
@@ -397,7 +449,7 @@ class _Parser:
             raise RefError(f"no {name} for that column")
         cell = _cell_value(raw)
         return replace(cell, money=True) if cell.number is not None \
-            and stat.get("kind") == "money" else cell
+            and self._money(res, m.group("col"), cell.number) else cell
 
 
 def _arith(a: Value, b: Value, op: str) -> Value:
@@ -469,6 +521,14 @@ def evaluate(body: str, found: Mapping[str, Result], today: dt.date) -> str:
 # ----------------------------------------------------------------------------- typed figures
 
 # the calendar's month names, read as dates (a tokenizer of dates, never a meaning)
+_DATE_DM_RANGE = re.compile(  # guard-ok: month names of a date range
+    r"(?<![\w-])(3[01]|[12][0-9]|0?[1-9])\s*[–—-]\s*(3[01]|[12][0-9]|0?[1-9])\s+"
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
+    r"(?:,?\s+((?:19|20)[0-9]{2}))?(?![\w-])")
+_DATE_MD_RANGE = re.compile(  # guard-ok: month names of a date range
+    r"(?<![\w-])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
+    r"\s+(3[01]|[12][0-9]|0?[1-9])\s*[–—-]\s*(3[01]|[12][0-9]|0?[1-9])"
+    r"(?:,?\s+((?:19|20)[0-9]{2}))?(?![\w:%])")
 _DATE_DM = re.compile(  # guard-ok: month names of a date
     r"(?<![\w-])(3[01]|[12][0-9]|0?[1-9])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|"
     r"Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s+((?:19|20)[0-9]{2}))?(?![\w-])")
@@ -496,6 +556,16 @@ def _month(word: str) -> int:
 
 def _dates_in(text: str) -> set[tuple[int, int, Optional[int]]]:
     out: set[tuple[int, int, Optional[int]]] = set()
+    for m in _DATE_DM_RANGE.finditer(text):
+        mo = _month(m.group(3))
+        y = int(m.group(4)) if m.group(4) else None
+        out.add((mo, int(m.group(1)), y))
+        out.add((mo, int(m.group(2)), y))
+    for m in _DATE_MD_RANGE.finditer(text):
+        mo = _month(m.group(1))
+        y = int(m.group(4)) if m.group(4) else None
+        out.add((mo, int(m.group(2)), y))
+        out.add((mo, int(m.group(3)), y))
     for m in _DATE_DM.finditer(text):
         out.add((_month(m.group(2)), int(m.group(1)),
                  int(m.group(3)) if m.group(3) else None))
@@ -601,8 +671,29 @@ def typed(text: str, back: Backing) -> list[str]:
         if what not in out:
             out.append(what)
     spans: list[tuple[int, int]] = []
+
+    def free(start: int, end: int) -> bool:
+        return not any(a <= start < b or a < end <= b for a, b in spans)
+
+    for rx, order in ((_DATE_DM_RANGE, "dmr"), (_DATE_MD_RANGE, "mdr")):
+        for m in rx.finditer(plain):
+            if not free(*m.span()):
+                continue
+            if order == "dmr":
+                mo = _month(m.group(3))
+                d1, d2 = int(m.group(1)), int(m.group(2))
+                y = int(m.group(4)) if m.group(4) else None
+            else:
+                mo = _month(m.group(1))
+                d1, d2 = int(m.group(2)), int(m.group(3))
+                y = int(m.group(4)) if m.group(4) else None
+            spans.append(m.span())
+            if not (back.holds_date(mo, d1, y) and back.holds_date(mo, d2, y)):
+                miss(m.group(0).strip())
     for rx, order in ((_DATE_DM, "dm"), (_DATE_MD, "md"), (_DATE_ISO, "iso")):
         for m in rx.finditer(plain):
+            if not free(*m.span()):
+                continue
             if order == "iso":
                 mo, d, y = int(m.group(2)), int(m.group(3)), int(m.group(1))
             elif order == "dm":
@@ -614,9 +705,6 @@ def typed(text: str, back: Backing) -> list[str]:
             spans.append(m.span())
             if not back.holds_date(mo, d, y):
                 miss(m.group(0).strip())
-
-    def free(start: int, end: int) -> bool:
-        return not any(a <= start < b or a < end <= b for a, b in spans)
     for m in _CODE.finditer(plain):
         if not free(*m.span()):
             continue
@@ -696,6 +784,21 @@ def source_of(body: str, found: Mapping[str, "Result"], events: Sequence[Mapping
     return "; ".join(out) or "the numbers written in the expression"
 
 
+_ONE_DECIMAL = re.compile(r"-?[0-9]+(?:,[0-9]{3})*\.[0-9]$")
+_CURR_AFTER = re.compile(r"^[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b")
+_CURR_BEFORE = re.compile(r"(?:\$|(?:\b(?:CAD|USD|EUR|GBP|AUD|CHF))[ \t]+)$")
+
+
+def _pad_currency_cents(shown: str, body: str, before: str, after: str) -> str:
+    """Pad a 1-decimal rendered currency amount (e.g. '1,160,132.1' beside 'CAD' or '$') to
+    two decimals ('1,160,132.10'), unless the reference explicitly asked for ``| N``."""
+    if not _ONE_DECIMAL.fullmatch(shown) or re.search(r"\|\s*[0-9]\s*$", body):
+        return shown
+    if _CURR_AFTER.match(after) or _CURR_BEFORE.search(before):
+        return shown + "0"
+    return shown
+
+
 def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                today: Optional[dt.date] = None, *, partial: bool = False,
                results_only: bool = False,
@@ -727,6 +830,7 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
             last = m.end()
             try:
                 shown = evaluate(m.group(1), found, today)
+                shown = _pad_currency_cents(shown, m.group(1), part[:m.start()], part[m.end():])
                 pieces.append(shown)
                 if working is not None:
                     line = f"{' '.join(m.group(1).split())} = {shown}, from " \

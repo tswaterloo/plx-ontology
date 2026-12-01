@@ -268,15 +268,28 @@ class AgentAsk:
             _PREWARMED[key] = now
 
         def run() -> None:
+            host = None
             try:
                 host = self.host_for(session)
                 host.tools()
                 agent = self.agent_for(lambda line: None)
                 agent._start_spare(host)
-                agent.warm_pool(host)   # hosts any reader's next session can bind
-            except Exception:  # noqa: BLE001 - a warm-up never fails an Ask
+                # Avoid spawning a second full pool of 300 MB MCP host processes when RAM
+                # headroom is tight; the reader's own spare host already covers their next Ask.
+                from .serving import memory_available_gb
+                avail = memory_available_gb()
+                if avail is None or avail >= 12.0:
+                    agent.warm_pool(host)   # hosts any reader's next session can bind
+            except Exception as error:  # noqa: BLE001 - a warm-up never fails an Ask
                 logging.getLogger("operator_api.ask").info(json.dumps(
-                    {"prewarm": "failed"}))
+                    {"prewarm": "failed", "error": type(error).__name__}))
+            finally:
+                close = getattr(host, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
         threading.Thread(target=run, name="ask-prewarm", daemon=True).start()
         return True
 

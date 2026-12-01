@@ -22,6 +22,11 @@ ExecStart=@PLX_CURRENT@/deploy/spark/history_resident.sh run --shard %i
 Restart=always
 RestartSec=30
 TimeoutStopSec=30
+Nice=10
+CPUWeight=20
+MemoryHigh=256M
+MemoryMax=512M
+MemorySwapMax=128M
 UMask=0077
 
 [Install]

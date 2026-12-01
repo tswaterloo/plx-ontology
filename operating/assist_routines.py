@@ -31,6 +31,7 @@ import json
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
+from operating.crypto import app_seal
 
 SCHEMA = "assist"
 HORIZON = timedelta(hours=72)
@@ -256,19 +257,22 @@ def open_from_routines(pg: Any, now: datetime) -> dict[str, int]:
         cur = pg.execute(sql, params)
         cols = [d.name for d in cur.description]
         for r in (dict(zip(cols, x)) for x in cur.fetchall()):
+            title_label = routine_title_label(r["kind"])
             rows.append({"owner": r["scope"], "kind": "routine", "subject": f"{r['routine_id']}|{r['rec']}",
                          "sources": {"routine": r["routine_id"], "records": [r["rec"]], "act_kind": r["kind"]},
                          "basis_at": r["basis_at"],
-                         "title": f"{r['kind']} for {r['rec']}",
+                         "title": f"{title_label} for {r['rec']}",
                          "detail": r["description"] or "your usual step, from what you did before",
                          "next_act": "system_write", "audiences": [], "markings": []})
     return am.upsert(pg, rows)
 
 
-_ENTERED = f"""
+def _entered_sql() -> str:
+    """Routine matters whose act was entered (the acts' fields opened: ``app_seal.relation``)."""
+    return f"""
 SELECT m.matter_id, 'entered' FROM {SCHEMA}.matters m
 WHERE m.kind = 'routine' AND m.state IN ('open', 'unverified') AND EXISTS (
-  SELECT 1 FROM {SCHEMA}.actions a WHERE a.person = m.owner_person AND a.kind = m.sources->>'act_kind'
+  SELECT 1 FROM {app_seal.relation("assist.actions")} a WHERE a.person = m.owner_person AND a.kind = m.sources->>'act_kind'
     AND a.not_human = '' AND ((a.fields->'records'->>0 = m.sources->'records'->>0 AND a.at >= m.basis_at)
                               OR ((a.at AT TIME ZONE 'UTC')::date = (m.basis_at AT TIME ZONE 'UTC')::date AND m.sources->'records'->>0 ~ '^[0-9]{{4}}-')))"""
 
@@ -277,12 +281,175 @@ def reverify(pg: Any) -> dict[str, int]:
     """A routine matter closes ``entered`` when the person's act of that kind is in the log on
     its record (clock: on its day); nothing else closes it here."""
     from operating import assist_matters as am
-    done = pg.execute(_ENTERED).fetchall()
+    done = pg.execute(_entered_sql()).fetchall()
     return am.set_states(pg, [{"matter": m, "state": "done", "reason": why} for m, why in done]) if done else {}
 
 
 WRITE_UP = ("Describe in two plain sentences what this person does and when, for the person themself. "
             "Use only the facts below. No advice.\nFACTS: {facts}")
+
+GENERIC_CLOCK_TAUTOLOGY_KINDS = frozenset({
+    "mail_sent", "email_sent", "teams_sent", "message_sent", "chat_sent",
+    "meeting_attended", "meeting_organized",
+})
+_CALENDAR_TAUTOLOGY_PAIR = frozenset({"meeting_attended", "meeting_organized"})
+_WEEKDAY_FULL = {
+    "Mon": "Monday", "Tue": "Tuesday", "Wed": "Wednesday", "Thu": "Thursday",
+    "Fri": "Friday", "Sat": "Saturday", "Sun": "Sunday",
+}
+_ROUTINE_KIND_LABELS = {
+    "mail_sent": "sending email",
+    "email_sent": "sending email",
+    "teams_sent": "sending Teams messages",
+    "sharepoint_edit": "updating SharePoint files",
+    "meeting_attended": "attending meetings",
+    "meeting_organized": "organizing meetings",
+    "planner_completed": "completing Planner tasks",
+    "planner_created": "creating Planner tasks",
+    "approval": "reviewing approvals",
+    "approval_decision": "reviewing approvals",
+    "po_created": "creating purchase orders",
+    "po_updated": "updating purchase orders",
+    "so_created": "creating sales orders",
+    "shipment_posted": "posting shipments",
+    "receipt_posted": "posting PO receipts",
+    "invoice_entry": "entering supplier invoices",
+    "qc_entry": "recording QC test results",
+    "qc_test_entered": "recording QC test results",
+    "qc_release_checked": "checking QC batch releases",
+    "qc_hold": "handling QC holds",
+    "batch_released": "releasing production batches",
+    "cash_application": "applying cash receipts",
+    "sage_oe_shipment": "posting Sage shipments",
+    "sage_po_receipt": "posting Sage PO receipts",
+    "sage_ar_receipt": "applying Sage cash receipts",
+    "sage_ar_invoice": "posting Sage sales invoices",
+    "sage_ic_adjustment": "posting Sage inventory adjustments",
+    "sage_gl_journal": "posting Sage G/L journals",
+}
+_ROUTINE_TITLE_LABELS = {
+    "mail_sent": "email follow-up",
+    "email_sent": "email follow-up",
+    "teams_sent": "Teams follow-up",
+    "sharepoint_edit": "SharePoint file update",
+    "meeting_attended": "meeting preparation",
+    "meeting_organized": "meeting setup",
+    "planner_completed": "Planner task follow-up",
+    "planner_created": "Planner task creation",
+    "approval": "approval review",
+    "approval_decision": "approval review",
+    "po_created": "purchase order creation",
+    "po_updated": "purchase order update",
+    "so_created": "sales order creation",
+    "shipment_posted": "shipment posting",
+    "receipt_posted": "PO receipt posting",
+    "invoice_entry": "supplier invoice entry",
+    "qc_entry": "QC test entry",
+    "qc_test_entered": "QC test entry",
+    "qc_release_checked": "QC release check",
+    "qc_hold": "QC hold review",
+    "batch_released": "batch release",
+    "cash_application": "cash receipt application",
+    "sage_oe_shipment": "Sage shipment posting",
+    "sage_po_receipt": "Sage PO receipt",
+    "sage_ar_receipt": "Sage cash receipt",
+    "sage_ar_invoice": "Sage sales invoicing",
+    "sage_ic_adjustment": "Sage inventory adjustment",
+    "sage_gl_journal": "Sage G/L journal entry",
+}
+
+
+def _routine_kind_label(kind: str) -> str:
+    slug = str(kind or "").strip().lower()
+    if slug in _ROUTINE_KIND_LABELS:
+        return _ROUTINE_KIND_LABELS[slug]
+    return slug.replace("_", " ") or "routine step"
+
+
+def routine_title_label(kind: str) -> str:
+    """Short human-readable noun phrase for a routine kind (used in workflow and matter titles)."""
+    slug = str(kind or "").strip().lower()
+    if slug in _ROUTINE_TITLE_LABELS:
+        return _ROUTINE_TITLE_LABELS[slug]
+    return slug.replace("_", " ") or "routine"
+
+
+def is_low_signal_routine(row: Mapping[str, Any]) -> bool:
+    """True for low-signal unactivated blank-description candidate routines:
+    - Clock-only generic communication/calendar tautologies (``mail_sent``, ``teams_sent``,
+      ``meeting_attended``, ``meeting_organized``) — everyone sends email/Teams and attends
+      meetings every week, which is not a workflow,
+    - Single-act clock flukes (``mined.acts < 2``),
+    - Self-loop chains (``X`` after ``X``, e.g. ``mail_sent`` after ``mail_sent``),
+    - Calendar-tautology chains (``meeting_attended`` <-> ``meeting_organized``),
+    - Holdout-failed candidates (``validated.fired > 0`` and ``validated.acted == 0``)."""
+    status = str(row.get("status") or "candidate").strip().lower()
+    if status != "candidate":
+        return False
+    desc = str(row.get("description") or "").strip()
+    if desc:
+        return False
+    kind = str(row.get("kind") or "").strip().lower()
+    trig = row.get("trigger") if isinstance(row.get("trigger"), Mapping) else {}
+    mined = row.get("mined") if isinstance(row.get("mined"), Mapping) else {}
+    validated = row.get("validated") if isinstance(row.get("validated"), Mapping) else {}
+    acted = int(validated.get("acted") or 0)
+    fired = int(validated.get("fired") or 0)
+    if trig.get("relation") == "clock":
+        if kind in GENERIC_CLOCK_TAUTOLOGY_KINDS:
+            return True
+        if "acts" in mined and int(mined.get("acts") or 0) < 2:
+            return True
+        if fired > 0 and acted == 0:
+            return True
+        return False
+    raw_ev = str(trig.get("event") or "").strip().lower()
+    prior_slug = raw_ev.split(":", 1)[1] if ":" in raw_ev else raw_ev
+    if prior_slug and prior_slug == kind:
+        return True
+    if {kind, prior_slug} == _CALENDAR_TAUTOLOGY_PAIR:
+        return True
+    if fired > 0 and acted == 0:
+        return True
+    return False
+
+
+def synthesize_description(row: Mapping[str, Any]) -> str:
+    """Build a concrete plain-English description for a mined routine when its stored
+    ``description`` is blank, using ``kind``, ``trigger``, ``mined``, and ``validated``."""
+    existing = str(row.get("description") or "").strip()
+    if existing:
+        return existing
+    kind_label = _routine_kind_label(str(row.get("kind") or ""))
+    trig = row.get("trigger") if isinstance(row.get("trigger"), Mapping) else {}
+    mined = row.get("mined") if isinstance(row.get("mined"), Mapping) else {}
+    validated = row.get("validated") if isinstance(row.get("validated"), Mapping) else {}
+    acts = int(mined.get("acts") or 0)
+    v_acted = int(validated.get("acted") or 0)
+    v_fired = int(validated.get("fired") or 0)
+    if trig.get("relation") == "clock":
+        wd = _WEEKDAY_FULL.get(str(trig.get("weekday") or ""), str(trig.get("weekday") or "weekdays"))
+        days = int(mined.get("days") or 0)
+        base = f"Regularly handles {kind_label} on {wd}s"
+        stats: list[str] = []
+        if acts > 0:
+            stats.append(f"{acts} {'time' if acts == 1 else 'times'}" + (f" across {days} days" if days > 1 else ""))
+        if v_fired > 0:
+            stats.append(f"confirmed on {v_acted} of {v_fired} recent {wd}s")
+        return f"{base} ({'; '.join(stats)})." if stats else f"{base}."
+    raw_ev = str(trig.get("event") or "")
+    prior_slug = raw_ev.split(":", 1)[1] if ":" in raw_ev else raw_ev
+    prior_label = _routine_kind_label(prior_slug) if prior_slug else "an earlier record update"
+    preceded = int(mined.get("preceded") or 0)
+    base = f"Follows {prior_label} with {kind_label} on the same record"
+    stats = []
+    if preceded > 0 and acts > 0:
+        stats.append(f"seen in {preceded} of {acts} cases")
+    elif acts > 0:
+        stats.append(f"seen {acts} {'time' if acts == 1 else 'times'}")
+    if v_fired > 0:
+        stats.append(f"confirmed in {v_acted} of {v_fired} recent triggers")
+    return f"{base} ({'; '.join(stats)})." if stats else f"{base}."
 
 
 def write_up(pg: Any, call: Any, routine_ids: Sequence[str]) -> dict[str, int]:

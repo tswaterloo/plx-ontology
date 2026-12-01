@@ -5,42 +5,85 @@ import {
   ArrowUp,
   BarChart3,
   Bell,
+  BookOpen,
+  Check,
   ChevronDown,
   Clock,
   Code2,
   Download,
   EyeOff,
+  FileSpreadsheet,
   GitBranch,
   GripVertical,
   HelpCircle,
   Layers,
   LayoutGrid,
+  MessageSquare,
   MoreHorizontal,
   Network,
   Plus,
   RotateCcw,
   RotateCw,
   Search,
+  Pin,
   Sparkles,
   Table2,
   TrendingDown,
+  ArrowUpRight,
   TrendingUp,
-} from "lucide-react";
+  X,
+} from "@/lib/icons";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnswerCharts, ChartSaves } from "@/components/answer-chart";
-import { saveCsv } from "@/components/charts/export";
+import { saveCsv, saveExcel } from "@/components/charts/export";
 import { cn } from "@/lib/cn";
-import { ExcelExportButton } from "@/components/excel-export-button";
 import { DefinitionLines, definitionMeta } from "@/components/definition-lines";
-import { QueryToggle, ShowWork } from "@/components/query-work";
+import { ShowWork } from "@/components/query-work";
 import { LoadProblem } from "@/components/ui/notice";
-import { WhyDidItChange } from "@/components/insights/why";
-import { BenchmarksPanel } from "@/components/insights/benchmarks-panel";
-import { CreateInsightModal, type CreateInsightLayout } from "@/components/insights/create-insight-modal";
-import { CreateTriggerModal } from "@/components/insights/create-trigger-modal";
-import { OntologyAndMeasuresPanel } from "@/components/insights/ontology-map";
-import { WidgetLibraryDrawer } from "@/components/insights/widget-library-drawer";
+import { SafeBoundary } from "@/components/ui/safe-boundary";
+import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
+import type { CreateInsightLayout } from "@/components/insights/create-insight-modal";
+import type { ResearchMode } from "@/components/insights/deep-research";
+import { SqlLineageInspector } from "@/components/insights/sql-lineage";
+import { TileFollowUpBar } from "@/components/insights/tile-follow-up";
+import {
+  consumeInsightsPort,
+  insightTilePortPayload,
+  portToAsk,
+  type InsightsPortPayload,
+} from "@/lib/ask-port";
+
+import { hoverPrefetchProps } from "@/lib/prefetch";
+
+const loadExcelExportButton = () => import("@/components/excel-export-button");
+const loadDeepResearchPanel = () => import("@/components/insights/deep-research");
+const loadGenieSpaceDrawer = () => import("@/components/insights/genie-space-drawer");
+const loadInsightsAsk = () => import("@/components/insights/ask-here");
+const loadWhyDidItChange = () => import("@/components/insights/why");
+const loadBenchmarksPanel = () => import("@/components/insights/benchmarks-panel");
+const loadCreateInsightModal = () => import("@/components/insights/create-insight-modal");
+const loadCreateTriggerModal = () => import("@/components/insights/create-trigger-modal");
+const loadMonitorsAndBriefsPanel = () => import("@/components/insights/genie-panel");
+const loadInsightNewsList = () => import("@/components/insights/news");
+const loadOntologyAndMeasuresPanel = () => import("@/components/insights/ontology-map");
+const loadWidgetLibraryDrawer = () => import("@/components/insights/widget-library-drawer");
+
+const ExcelExportButton = dynamic(() => loadExcelExportButton().then((m) => m.ExcelExportButton));
+const DeepResearchPanel = dynamic(() => loadDeepResearchPanel().then((m) => m.DeepResearchPanel));
+const GenieSpaceDrawer = dynamic(() => loadGenieSpaceDrawer().then((m) => m.GenieSpaceDrawer));
+
+const InsightsAsk = dynamic(() => loadInsightsAsk().then((m) => m.InsightsAsk));
+const WhyDidItChange = dynamic(() => loadWhyDidItChange().then((m) => m.WhyDidItChange));
+const BenchmarksPanel = dynamic(() => loadBenchmarksPanel().then((m) => m.BenchmarksPanel));
+const CreateInsightModal = dynamic(() => loadCreateInsightModal().then((m) => m.CreateInsightModal));
+const CreateTriggerModal = dynamic(() => loadCreateTriggerModal().then((m) => m.CreateTriggerModal));
+const MonitorsAndBriefsPanel = dynamic(() => loadMonitorsAndBriefsPanel().then((m) => m.MonitorsAndBriefsPanel));
+const InsightNewsList = dynamic(() => loadInsightNewsList().then((m) => m.InsightNewsList));
+const OntologyAndMeasuresPanel = dynamic(() => loadOntologyAndMeasuresPanel().then((m) => m.OntologyAndMeasuresPanel));
+const WidgetLibraryDrawer = dynamic(() => loadWidgetLibraryDrawer().then((m) => m.WidgetLibraryDrawer));
 import {
   BENTO_CHART_BOX,
   BENTO_COL_SPAN,
@@ -50,16 +93,24 @@ import {
   BENTO_SIZE_OPTIONS,
   DEFAULT_CANVAS_TILES,
   EMPTY_BENTO_STATE,
+  STARTER_CANVAS_PRESETS,
   applyBentoOrder,
+  applyChartKindOverride,
+  balanceCanvasSizes,
   clearBentoState,
+  compatibleChartKinds,
   defaultTileSize,
   extractKpiSummary,
   formatResizeBadge,
   isBentoCustomized,
+  isPercentageMetric,
   loadBentoState,
   moveIdStep,
+  normalizeInsightDomain,
   pickDefaultCanvasIds,
+  roleCanvasIds,
   reorderIds,
+  rowsToDrawnChart,
   saveBentoState,
   snapColsToBentoSize,
   snapHeightDeltaToBentoHeight,
@@ -67,14 +118,17 @@ import {
   type BentoSize,
   type BentoState,
   type KpiSummary,
+  type TileChartKind,
 } from "@/components/insights/bento-layout";
 import { ChartSkeleton } from "@/components/charts/chart-skeleton";
 import { Pending } from "@/components/ui/skeleton";
 import { deleteInsight, getInsight, proposeMeasureCandidate, readInsightFiltered, setInsightSchedule } from "@/lib/api";
+import { pinToHome } from "@/lib/home-pins";
 import { ApiError, noticeKind, plainError, tileError } from "@/lib/errors";
 import { ago, formatDate, isBeforeToday } from "@/lib/format";
 import { full, human } from "@/components/charts/scale";
 import type { InsightInfo, InsightList, InsightResult } from "@/lib/types";
+import { useGlass } from "@/app/(w)/glass";
 
 const quiet = "h-7 rounded-md border border-border px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,color] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-control hover:bg-hover active:bg-surface-2 cursor-pointer disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent";
 
@@ -94,10 +148,19 @@ export function chartPointCount(chart: Drawn, fallbackRows = 0): number {
 
 const CURRENCY_FACET = /(^|_)(currency|currency_code|ccy)$/i;
 
-/** Pure: a chart cut to its first `n` names (bars, lines and their series alike); a chart
- * with no more names than that, or of a kind with no names along an axis, as it is. */
+/** True when the chart's names run along time (months, weeks, dates): its newest end is the one that matters. */
+function timeAxis(chart: Drawn): boolean {
+  const labels = chart?.labels ?? chart?.panels?.[0]?.labels ?? [];
+  return !!(chart as Drawn & { trend?: boolean })?.trend || /(^|_)(date|day|week|month|quarter|year|period)s?$/i.test(String((chart as Drawn & { x?: string })?.x ?? ""))
+    || (labels.length > 0 && labels.every((l) => /^\d{4}-\d{2}(-\d{2})?/.test(String(l))));
+}
+
+/** Pure: a chart cut to `n` names (bars, lines and their series alike): its first n, or along
+ * time its latest n, so the plot always ends in the period its headline reports; a chart with no
+ * more names than that, or of a kind with no names along an axis, as it is. */
 export function topOf(chart: Drawn, n = TOP): Drawn {
   if (!chart || !["bar", "line", "area", "combo", "stacked_bar"].includes(chart.kind)) return chart;
+  const cut = <T,>(xs: T[]) => (timeAxis(chart) ? xs.slice(-n) : xs.slice(0, n));
   if (chart.panels?.length) {
     if (!["bar", "stacked_bar"].includes(chart.kind)) return chart;
     const needsCut = chart.panels.some((p) => (p.labels?.length ?? 0) > n);
@@ -109,8 +172,8 @@ export function topOf(chart: Drawn, n = TOP): Drawn {
           ? p
           : {
               ...p,
-              labels: (p.labels ?? []).slice(0, n),
-              series: (p.series ?? []).map((s) => ({ ...s, values: (s.values ?? []).slice(0, n) })),
+              labels: cut(p.labels ?? []),
+              series: (p.series ?? []).map((s) => ({ ...s, values: cut(s.values ?? []) })),
             },
       ),
     };
@@ -119,8 +182,8 @@ export function topOf(chart: Drawn, n = TOP): Drawn {
   if (labels.length <= n) return chart;
   return {
     ...chart,
-    labels: labels.slice(0, n),
-    series: (chart.series ?? []).map((s) => ({ ...s, values: (s.values ?? []).slice(0, n) })),
+    labels: cut(labels),
+    series: (chart.series ?? []).map((s) => ({ ...s, values: cut(s.values ?? []) })),
   };
 }
 
@@ -128,6 +191,20 @@ export function topOf(chart: Drawn, n = TOP): Drawn {
 export function askAbout(title: string): string {
   return `About the Insights chart "${title}": what changed lately, and why?`;
 }
+
+/** Re-export canonical domain normalizer for callers importing from dashboard.tsx. */
+export { normalizeInsightDomain };
+
+const DOMAIN_ORDER = [
+  "Pinned by you",
+  "Finance",
+  "Sales",
+  "Purchasing",
+  "Operations",
+  "Quality",
+  "Customers",
+  "Team",
+];
 
 function groupKey(i: InsightInfo): string {
   return i.saved ? "Pinned by you" : i.group || "Other";
@@ -174,15 +251,337 @@ const PEOPLE = new Set(["person", "who", "busiest_person"]);
 /** Pure: one cell as people read it. */
 export function cellText(cell: string | null | undefined, column: string, row: readonly (string | null)[], columns: readonly string[]): string {
   if (cell === null || cell === undefined) return "";
-  if (!/^-?\d+\.\d+$/.test(cell)) return cell;
-  const n = Number(cell);
-  if (!Number.isFinite(n)) return cell;
-  const code = row[columns.indexOf(`${column}_currency`)];
-  return full(n, /^[A-Z]{3}$/.test(code ?? "") ? code : null);
+  const trimmed = cell.trim();
+  const mo = /^(\d{4})-(\d{2})-01$/.exec(trimmed);
+  if (mo && /month|period/i.test(column)) return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(mo[2]) - 1]} ${mo[1]}`;
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
+    const nice = formatDate(trimmed);
+    if (nice && nice !== trimmed) return nice;
+  }
+  if (/^-?\d+\.\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return cell;
+    const code = row[columns.indexOf(`${column}_currency`)];
+    const hasCurrencyCode = /^[A-Z]{3}$/.test(code ?? "");
+    const isNonMoneySuffix = /(?:^|_)(pct|percent|days?|count|rate|ratio|hours?|qty|quantity|score|index|age|rank)$/i.test(column);
+    const isMoneyCol =
+      hasCurrencyCode ||
+      (!isNonMoneySuffix &&
+        /(^|_)(value|amount|total|revenue|cost|price|balance|owed|spend|overdue|past_due|due|receivable|payable|invoiced|margin|profit|credit|debit|current|bucket|ar|ap)(_|$)/i.test(column));
+    if (isMoneyCol) {
+      const formatted = n.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return hasCurrencyCode ? `${formatted} ${code}` : formatted;
+    }
+    return full(n, null);
+  }
+  return cell;
 }
 
-/** Compact inline SVG sparkline / mini-bar chart for Executive KPI Bento cards. */
-function KpiSparkline({ values, positive, label }: { values: number[]; positive: boolean | null; label: string }) {
+/** Long decimals in a sentence (sums the server wrote out in full) rounded to cents. */
+export function tidyNumbers(text: string): string {
+  return text.replace(/-?\d[\d,]*\.\d{3,}/g, (m) => { const n = Number(m.replace(/,/g, "")); return Number.isFinite(n) ? n.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : m; });
+}
+
+/** A measure the server returned as rows (value, maybe month and currency) and did not draw: as
+ *  a headline figure when it is one row per currency, else as a trend of its main currency by
+ *  month (other currencies are never summed onto the same axis). */
+/** The default canvas's mix: these counts keep their filled trend beside the bars. */
+const CANVAS_TREND = new Set(["measure_orders_booked"]);
+/** A count over months reads as bars (one bar per month); money over time keeps its trend line. */
+function countBars<T extends { kind: string; labels: unknown[]; currency?: string | null; series?: unknown[] }>(d: T, id?: string): T {
+  if ((id && CANVAS_TREND.has(id)) || !["line", "area"].includes(d.kind) || d.currency || (d.series?.length ?? 1) > 1 || /\b(CAD|USD|EUR|GBP)\b|\$/.test(JSON.stringify(d.series ?? []))) return d;
+  return d.labels.length >= 3 && d.labels.every((l) => /^\d{4}-\d{2}/.test(String(l))) ? { ...d, kind: "bar" } : d;
+}
+
+function formatCompactCurrency(v: number, cur: string | null): string {
+  const sign = v < 0 ? "-" : "";
+  const a = Math.abs(v);
+  let body: string;
+  if (a >= 1e9) body = `${(a / 1e9).toFixed(2)}B`;
+  else if (a >= 1e6) body = `${(a / 1e6).toFixed(2)}M`;
+  else if (a >= 1e4) body = `${Math.round(a / 1e3)}k`;
+  else if (a >= 1e3) body = `${Number((a / 1e3).toFixed(1))}k`;
+  else body = a.toLocaleString("en-CA", { maximumFractionDigits: 0 });
+  if (cur) return `${cur} ${sign}$${body}`;
+  return `${sign}${body}`;
+}
+
+export function measureView(item: InsightInfo, data: InsightResult): { kind: "kpi"; kpi: KpiSummary } | { kind: "chart"; drawn: Drawn; kpi?: KpiSummary } | null {
+  const cols = data.columns ?? [], rows = data.rows ?? [];
+  const vi = cols.indexOf("value");
+  if (vi < 0 || rows.length === 0) return null;
+  const mi = cols.indexOf("month"), ci = cols.findIndex((c) => /(^|_)currency$/.test(c));
+  const num = (v: unknown) => (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null);
+  const formatVal = (n: number, cur: string | null) => {
+    if (cur) return `${n.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${cur}`;
+    const isPct = isPercentageMetric(item, "value", null);
+    const text = n.toLocaleString("en-CA", { maximumFractionDigits: Math.abs(n) < 10 ? 2 : 1 });
+    return isPct ? `${text}%` : text;
+  };
+  if (mi < 0) {
+    const parts = rows
+      .map((r) => ({ v: num(r[vi]), cur: ci >= 0 ? (r[ci] ?? null) : null }))
+      .filter((x): x is { v: number; cur: string | null } => x.v !== null && (ci < 0 || Boolean(x.cur) || x.v !== 0));
+    if (!parts.length) return null;
+    parts.sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
+    return { kind: "kpi", kpi: { headline: parts.map((p) => formatVal(p.v, p.cur)).join("  ·  "), rawValue: parts[0].v, label: "Right now", deltaPct: null, deltaLabel: null, positive: null, sparkline: [], sparkLabels: [], currency: parts[0].cur, kind: "kpi" } };
+  }
+  const by = new Map<string, Map<string, number>>();
+  for (const r of rows) {
+    const v = num(r[vi]);
+    const m = String(r[mi] ?? "");
+    if (v === null || !/^\d{4}-\d{2}/.test(m)) continue;
+    const cur = ci >= 0 ? String(r[ci] ?? "").trim().toUpperCase() : "";
+    if (ci >= 0 && !cur) continue;
+    const k = by.get(cur) ?? new Map();
+    k.set(m.slice(0, 7), (k.get(m.slice(0, 7)) ?? 0) + v);
+    by.set(cur, k);
+  }
+  const entries = [...by.entries()]
+    .map(([cur, pts]) => ({
+      cur,
+      pts,
+      total: [...pts.values()].reduce((x, y) => x + y, 0),
+      absTotal: [...pts.values()].reduce((x, y) => x + Math.abs(y), 0),
+    }))
+    .filter((e) => e.absTotal > 0)
+    .sort((a, b) => b.absTotal - a.absTotal);
+  if (!entries.length) return null;
+
+  const allLabels = [...new Set(entries.flatMap((e) => [...e.pts.keys()]))].sort();
+  if (allLabels.length < 2) return null;
+
+  const latestKey = allLabels[allLabels.length - 1];
+  const latestMonth = monthWords(`${latestKey}-01`);
+  const latestTag = latestMonth
+    ? (latestMonth.running ? `So far in ${latestMonth.name}` : latestMonth.name)
+    : latestKey;
+  const compactLatestTag = latestMonth
+    ? (latestMonth.running ? `${latestMonth.shortName} MTD` : latestMonth.shortName)
+    : latestKey;
+
+  if (entries.length >= 2) {
+    const headline = entries.map((e) => formatCompactCurrency(e.total, e.cur || null)).join(" · ");
+    const latestBreakdown = entries
+      .map((e) => {
+        const v = e.pts.get(latestKey);
+        return v !== undefined ? formatCompactCurrency(v, e.cur || null) : null;
+      })
+      .filter(Boolean)
+      .join(" · ");
+    const kpi: KpiSummary = {
+      headline,
+      rawValue: entries[0].total,
+      label: latestBreakdown ? `${compactLatestTag}: ${latestBreakdown}` : "Last 12 months",
+      deltaPct: null,
+      deltaLabel: null,
+      positive: null,
+      sparkline: [],
+      sparkLabels: [],
+      currency: null,
+      kind: "series",
+    };
+    const panels = entries.map((e) => {
+      const pLabels = [...e.pts.keys()].sort();
+      return {
+        title: e.cur || "Total",
+        labels: pLabels,
+        series: [{ name: "value", values: pLabels.map((l) => e.pts.get(l) ?? null) }],
+      };
+    });
+    return {
+      kind: "chart",
+      kpi,
+      drawn: {
+        kind: "line",
+        title: item.title,
+        x: "month",
+        labels: [],
+        series: [],
+        panels,
+        currency: null,
+        open_period: latestMonth?.running ? latestKey : null,
+        spec: { kind: "line", x: "month", y: ["value"], facet: cols[ci] || "currency" },
+      } as unknown as Drawn,
+    };
+  }
+
+  const only = entries[0];
+  const labels = [...only.pts.keys()].sort();
+  if (labels.length < 2) return null;
+  const latestVal = only.pts.get(latestKey) ?? 0;
+  const kpi: KpiSummary = {
+    headline: only.cur ? formatCompactCurrency(only.total, only.cur) : only.total.toLocaleString("en-CA", { maximumFractionDigits: 1 }),
+    rawValue: only.total,
+    label: `Last 12 months · ${latestTag}: ${only.cur ? formatCompactCurrency(latestVal, only.cur) : latestVal.toLocaleString("en-CA", { maximumFractionDigits: 1 })}`,
+    deltaPct: null,
+    deltaLabel: null,
+    positive: null,
+    sparkline: labels.map((l) => only.pts.get(l) ?? 0),
+    sparkLabels: labels,
+    currency: only.cur || null,
+    kind: "series",
+  };
+  return {
+    kind: "chart",
+    kpi,
+    drawn: {
+      kind: "line",
+      title: item.title,
+      x: "month",
+      labels,
+      series: [{ name: only.cur ? `${human("value")} (${only.cur})` : human("value"), values: labels.map((l) => only.pts.get(l) ?? null) }],
+      currency: only.cur || null,
+      open_period: latestMonth?.running ? latestKey : null,
+    } as unknown as Drawn,
+  };
+}
+
+/** Polish specific built-in charts so bar ordering, series labels, and comparisons always match the title. */
+function polishTileChart(item: InsightInfo, data: InsightResult | null, drawn: Drawn | null): Drawn | null {
+  if (!drawn || !data) return drawn;
+  const cols = data.columns ?? [];
+  const rows = data.rows ?? [];
+  const toNum = (v: string | null | undefined): number | null => {
+    if (v === null || v === undefined) return null;
+    const s = v.trim();
+    if (!s || !/^-?\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  // Supplier lead time: sort descending by median days, and include prior-12m comparison bars when present
+  if (item.id === "supplier_lead_time" && drawn.kind === "bar" && !drawn.panels?.length) {
+    const supIdx = cols.indexOf("supplier");
+    const medIdx = cols.indexOf("median_days");
+    const prevIdx = cols.indexOf("median_days_before");
+    if (supIdx >= 0 && medIdx >= 0 && rows.length > 0) {
+      const parsed = rows
+        .map((r) => ({
+          supplier: (r[supIdx] ?? "").trim(),
+          recent: toNum(r[medIdx]),
+          before: prevIdx >= 0 ? toNum(r[prevIdx]) : null,
+        }))
+        .filter((x) => x.supplier && x.recent !== null)
+        .sort((a, b) => (b.recent ?? 0) - (a.recent ?? 0));
+      if (parsed.length > 0) {
+        const hasBefore = parsed.some((x) => x.before !== null);
+        return {
+          ...drawn,
+          labels: parsed.map((x) => x.supplier),
+          series: hasBefore
+            ? [
+                { name: "Last 12 months (days)", values: parsed.map((x) => x.recent) },
+                { name: "Prior 12 months (days)", values: parsed.map((x) => x.before) },
+              ]
+            : [{ name: "Median days (last 12m)", values: parsed.map((x) => x.recent) }],
+        };
+      }
+    }
+  }
+
+  // Finished goods open orders vs stock on hand: plot Open orders vs Stock on hand side-by-side (never bare "Short by")
+  if (item.id === "stock_vs_open_orders" && drawn.kind === "bar" && !drawn.panels?.length) {
+    const itemIdx = cols.indexOf("item");
+    const openIdx = cols.indexOf("open_order_pieces");
+    const handIdx = cols.indexOf("on_hand");
+    const shortIdx = cols.indexOf("short_by");
+    if (itemIdx >= 0 && openIdx >= 0 && handIdx >= 0 && rows.length > 0) {
+      const parsed = rows
+        .map((r) => ({
+          item: (r[itemIdx] ?? "").trim(),
+          open: toNum(r[openIdx]),
+          hand: toNum(r[handIdx]),
+          short: shortIdx >= 0 ? toNum(r[shortIdx]) : null,
+        }))
+        .filter((x) => x.item && !x.item.startsWith("(not mapped)") && (x.open !== null || x.hand !== null))
+        .sort((a, b) => (b.short ?? ((b.open ?? 0) - (b.hand ?? 0))) - (a.short ?? ((a.open ?? 0) - (a.hand ?? 0))));
+      if (parsed.length > 0) {
+        return {
+          ...drawn,
+          labels: parsed.map((x) => x.item),
+          series: [
+            { name: "Open orders (pcs)", values: parsed.map((x) => x.open) },
+            { name: "Stock on hand (pcs)", values: parsed.map((x) => x.hand) },
+          ],
+        };
+      }
+    }
+  }
+
+  // Multi-currency faceted charts: never let panel 0's currency suffix (e.g. "Value (CAD)")
+  // leak as a shared legend subtitle above the USD panel; each facet panel already labels its own currency.
+  if (drawn.panels && drawn.panels.length >= 2) {
+    const isCcyFacet =
+      CURRENCY_FACET.test(drawn.spec?.facet ?? "") ||
+      drawn.panels.every((p) => /^[A-Z]{3}$/.test((p.title ?? "").trim()));
+    if (isCcyFacet) {
+      const needsStrip = drawn.panels.some((p) =>
+        p.series.length === 1 && /\s*\([A-Z]{3}\)\s*$/.test(p.series[0].name),
+      );
+      if (needsStrip) {
+        return {
+          ...drawn,
+          panels: drawn.panels.map((p) => ({
+            ...p,
+            series: p.series.map((s) => ({
+              ...s,
+              name: s.name.replace(/\s*\([A-Z]{3}\)\s*$/, "").trim() || "value",
+            })),
+          })),
+        };
+      }
+    }
+  }
+
+  return drawn;
+}
+
+const COLUMN_LABEL_OVERRIDES: Record<string, string> = {
+  pos_received: "POs received",
+  median_days: "Median days",
+  median_days_before: "Prior 12m median (days)",
+  slowest_tenth_days: "90th percentile (days)",
+  drift_days: "Change (days)",
+  received_before_ordered: "Received before PO",
+  short_by: "Shortfall (pcs)",
+  open_order_pieces: "Open orders (pcs)",
+  on_hand: "Stock on hand (pcs)",
+  lead_time_days: "Lead time (days)",
+};
+
+function humanColumn(col: string): string {
+  const key = col.trim().toLowerCase();
+  if (COLUMN_LABEL_OVERRIDES[key]) return COLUMN_LABEL_OVERRIDES[key];
+  return human(col).replace(/\bPos\b/g, "POs").replace(/\bPo\b/g, "PO");
+}
+
+function isNegativeRiskTile(item: InsightInfo, data?: InsightResult | null): boolean {
+  if (/loss_below_cost|cost_looks_wrong|batches_rejected|batch_reject_rate|customers_lost/i.test(item.id)) {
+    return true;
+  }
+  const vals = [
+    ...(data?.drawn?.series ?? []).flatMap((s) => s.values),
+    ...(data?.drawn?.panels ?? []).flatMap((p) => p.series.flatMap((s) => s.values)),
+  ].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  return vals.length > 0 && vals.every((v) => v <= 0) && vals.some((v) => v < 0);
+}
+
+/** Compact interactive SVG sparkline / mini-bar chart for Executive KPI Bento cards. */
+function KpiSparkline({
+  values,
+  sparkLabels,
+  currency,
+  positive,
+  label,
+}: {
+  values: number[];
+  sparkLabels?: string[];
+  currency?: string | null;
+  positive: boolean | null;
+  label: string;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   if (values.length === 0) return null;
   const w = 136;
   const h = 38;
@@ -190,74 +589,134 @@ function KpiSparkline({ values, positive, label }: { values: number[]; positive:
   const max = Math.max(...values);
   const span = max - min || 1;
   const strokeColor = positive === false ? "var(--late)" : positive === true ? "var(--ok)" : "var(--accent)";
+  const hoveredVal = hoverIdx !== null ? values[hoverIdx] : null;
+  const hoveredLbl = hoverIdx !== null ? sparkLabels?.[hoverIdx] : null;
 
-  if (values.length === 1) {
-    return (
-      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" role="img" aria-label={label}>
-        <rect x={8} y={14} width={w - 16} height={10} rx={5} fill="var(--surface-2)" />
-        <rect x={8} y={14} width={Math.round((w - 16) * 0.72)} height={10} rx={5} fill={strokeColor} fillOpacity={0.85} />
-      </svg>
-    );
-  }
+  if (values.length < 2) return null;
 
   if (values.length <= 6) {
     const barW = Math.max(8, Math.floor((w - 8) / values.length) - 4);
     const gap = Math.floor((w - barW * values.length) / Math.max(1, values.length - 1));
     return (
-      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" role="img" aria-label={label}>
-        {values.map((v, i) => {
-          const barH = Math.max(4, Math.round(((v - min) / span) * (h - 8)) + 4);
-          const x = i * (barW + gap);
-          const isLast = i === values.length - 1;
-          return (
-            <rect
-              key={i}
-              x={x}
-              y={h - barH}
-              width={barW}
-              height={barH}
-              rx={2.5}
-              fill={strokeColor}
-              fillOpacity={isLast ? 0.95 : 0.35}
-            />
-          );
-        })}
-      </svg>
+      <div className="relative shrink-0" onMouseLeave={() => setHoverIdx(null)}>
+        {hoveredVal !== null && (
+          <div className="pointer-events-none absolute -top-6 right-0 z-10 whitespace-nowrap rounded border border-border-strong bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-fg shadow-sm tabular-nums">
+            {hoveredLbl ? `${hoveredLbl}: ` : ""}
+            {full(hoveredVal, currency)}
+          </div>
+        )}
+        <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" role="img" aria-label={label} data-draw="in">
+          {values.map((v, i) => {
+            const barH = Math.max(4, Math.round(((v - min) / span) * (h - 8)) + 4);
+            const x = i * (barW + gap);
+            const isActive = hoverIdx === i || (hoverIdx === null && i === values.length - 1);
+            return (
+              <rect
+                key={i}
+                x={x}
+                y={h - barH}
+                width={barW}
+                height={barH}
+                rx={2.5}
+                fill={strokeColor}
+                fillOpacity={isActive ? 0.95 : 0.35}
+                data-active={hoverIdx === i ? "true" : undefined}
+                style={{ "--chart-delay": `${Math.min(i * 22, 160)}ms` } as React.CSSProperties}
+                className="chart-bar cursor-pointer"
+                onMouseEnter={() => setHoverIdx(i)}
+              />
+            );
+          })}
+        </svg>
+      </div>
     );
   }
 
-  const pts = values.map((v, i) => {
-    const x = 4 + (i / (values.length - 1)) * (w - 8);
-    const y = h - 4 - ((v - min) / span) * (h - 8);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-  const lastPt = pts[pts.length - 1].split(",");
+  const coords = values.map((v, i) => ({
+    x: 4 + (i / (values.length - 1)) * (w - 8),
+    y: h - 4 - ((v - min) / span) * (h - 8),
+  }));
+  const pts = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`);
+  const activeIdx = hoverIdx ?? values.length - 1;
+  const activePt = coords[activeIdx];
   return (
-    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" role="img" aria-label={label}>
-      <polyline
-        fill="none"
-        stroke={strokeColor}
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        points={pts.join(" ")}
-      />
-      <circle cx={Number(lastPt[0])} cy={Number(lastPt[1])} r={3} fill={strokeColor} />
-    </svg>
+    <div className="relative shrink-0" onMouseLeave={() => setHoverIdx(null)}>
+      {hoveredVal !== null && (
+        <div className="pointer-events-none absolute -top-6 right-0 z-10 whitespace-nowrap rounded border border-border-strong bg-raised px-1.5 py-0.5 text-[10.5px] font-medium text-fg shadow-sm tabular-nums">
+          {hoveredLbl ? `${hoveredLbl}: ` : ""}
+          {full(hoveredVal, currency)}
+        </div>
+      )}
+      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" role="img" aria-label={label} data-draw="in">
+        <polyline
+          className="chart-spark-line"
+          pathLength={1}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth={2}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={pts.join(" ")}
+        />
+        {hoverIdx !== null && (
+          <circle cx={activePt.x} cy={activePt.y} r={6} fill="none" stroke={strokeColor} strokeOpacity={0.32} strokeWidth={2.5} className="chart-hover-ring pointer-events-none" />
+        )}
+        <circle cx={activePt.x} cy={activePt.y} r={3.2} fill={strokeColor} />
+        {coords.map((c, i) => (
+          <rect
+            key={i}
+            x={Math.max(0, c.x - w / (values.length * 2))}
+            y={0}
+            width={Math.max(6, w / values.length)}
+            height={h}
+            fill="transparent"
+            className="cursor-pointer"
+            onMouseEnter={() => setHoverIdx(i)}
+          />
+        ))}
+      </svg>
+    </div>
   );
 }
 
 /** Sleek Executive KPI summary body for 4-col KPI tiles and compact single-number measures. */
+/** "2026-11-01" or "2026-11" as people say it ("November" / "Nov"), and whether that month is still running. */
+function monthWords(s?: string | null): { name: string; shortName: string; year: string; running: boolean } | null {
+  const m = /^(\d{4})-(\d{2})(?:-01)?$/.exec((s ?? "").trim());
+  if (!m) return null;
+  const dt = new Date(`${m[1]}-${m[2]}-01T00:00:00Z`);
+  const name = new Intl.DateTimeFormat("en-CA", { month: "long", timeZone: "UTC" }).format(dt);
+  const shortName = new Intl.DateTimeFormat("en-CA", { month: "short", timeZone: "UTC" }).format(dt);
+  const cur = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", timeZone: "America/Toronto" }).format(new Date()).slice(0, 7);
+  return { name, shortName, year: m[1], running: `${m[1]}-${m[2]}` === cur };
+}
+/** The part of the company an Insights group or measure owner belongs to, for its hue. */
+function toneOfGroup(g?: string | null): string {
+  const s = (g ?? "").toLowerCase();
+  return /financ|receiv|payab|revenue|margin/.test(s) ? "finance" : /purchas|supplier/.test(s) ? "purchasing" : /qa|qc|quality/.test(s) ? "quality" : /sales|customer/.test(s) ? "sales" : /operation|production|stock|batch|warehouse/.test(s) ? "production" : /team|people|org|leader|decision|waiting/.test(s) ? "team" : "insights";
+}
+
 function KpiCardBody({ kpi, title, compact = false }: { kpi: KpiSummary; title: string; compact?: boolean }) {
+  // a month still running is never set against a finished one as a percentage (it always reads as
+  // a fall); it says "so far" and gives last month's figure instead
+  const now = monthWords(kpi.label);
+  const before = monthWords(kpi.sparkLabels?.at(-2));
+  const prevVal = kpi.sparkline?.at(-2);
+  const running = !!now?.running;
+  const words = now
+    ? running
+      ? `So far in ${now.name}${before && prevVal != null ? ` · ${before.name} ${prevVal.toLocaleString("en-CA", { maximumFractionDigits: 0 })}${kpi.currency ? ` ${kpi.currency}` : ""}` : ""}`
+      : `${now.name}${before ? ` (vs ${before.name})` : ""}`
+    : null;
   const deltaText =
-    kpi.deltaPct !== null
+    !running && kpi.deltaPct !== null
       ? `${kpi.deltaPct >= 0 ? "+" : ""}${Math.abs(kpi.deltaPct) >= 10 ? Math.round(kpi.deltaPct) : kpi.deltaPct.toFixed(1)}%`
       : null;
 
   return (
     <div
       className={cn(
-        "flex items-end justify-between gap-3",
+        "chart-kpi-enter flex items-end justify-between gap-3",
         compact ? "pb-1" : "py-1.5",
       )}
       data-testid="kpi-bento-summary"
@@ -282,54 +741,297 @@ function KpiCardBody({ kpi, title, compact = false }: { kpi: KpiSummary; title: 
               {deltaText}
             </span>
           )}
-          <span className="truncate text-muted">
-            {kpi.deltaLabel ? `${kpi.label} (${kpi.deltaLabel})` : kpi.label}
+          <span className="text-muted leading-snug">
+            {words ?? (kpi.deltaLabel ? (/[()]/.test(kpi.label + kpi.deltaLabel) ? `${kpi.label} · ${kpi.deltaLabel}` : `${kpi.label} (${kpi.deltaLabel})`) : kpi.label)}
           </span>
         </div>
       </div>
-      {!compact && <KpiSparkline values={kpi.sparkline} positive={kpi.positive} label={title} />}
+      {!compact && (
+        <KpiSparkline
+          values={kpi.sparkline}
+          sparkLabels={kpi.sparkLabels}
+          currency={kpi.currency}
+          positive={kpi.positive}
+          label={title}
+        />
+      )}
     </div>
   );
 }
 
-/** The rows behind an insight, as read now (cells as text). */
-function Rows({ data }: { data: InsightResult }) {
-  const rows = data?.rows ?? [];
-  const columns = data?.columns ?? [];
-  if (rows.length === 0) return <p className="text-[13px] text-muted">No rows you can see right now.</p>;
-  const numericCol = columns.map((_, j) => {
-    const filled = rows.map((r) => r[j]).filter((c): c is string => c !== null && c !== undefined && c.trim() !== "");
-    return filled.length > 0 && filled.every((c) => /^-?\d+(?:\.\d+)?$/.test(c.trim()));
-  });
+/** Side-by-side 2-column KPI grid for multi-currency tiles switched to KPI mode, with explicit MTD caveats. */
+function MultiCurrencyKpiGrid({ chart, title }: { chart: Drawn; title: string }) {
+  const panels = chart.panels ?? [];
+  if (panels.length === 0) return null;
   return (
-    <div className="max-h-72 overflow-auto">
-      <table className="w-full border-collapse text-left text-[12px]">
-        <thead className="sticky top-0 bg-surface text-muted">
-          <tr className="border-b border-border">
-            {columns.map((c, j) => (
-              <th key={c} className={cn("px-2 py-1.5 font-medium whitespace-nowrap", numericCol[j] && "text-right")}>
-                {human(c)}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r, i) => (
-            <tr key={i} className="border-t border-border/60 first:border-t-0 hover:bg-hover/40">
-              {r.map((c, j) => (
-                <td key={j} className={cn("px-2 py-1.5 tabular-nums", (numericCol[j] || /^-?\d+\.\d+$/.test(c ?? "")) && "text-right whitespace-nowrap")}>
-                  {PEOPLE.has(columns[j]) && c ? <Link href={`/team?person=${encodeURIComponent(data.people?.[i] || c)}`} className="hover:underline">{c}</Link> : cellText(c, columns[j], r, columns)}
-                </td>
-              ))}
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2" data-testid="multi-currency-kpi-grid">
+      {panels.map((p) => {
+        const s = p.series[0];
+        const pts: { label: string; value: number }[] = [];
+        if (s) {
+          for (let i = 0; i < p.labels.length; i++) {
+            const v = s.values[i];
+            if (typeof v === "number" && Number.isFinite(v)) {
+              pts.push({ label: p.labels[i], value: v });
+            }
+          }
+        }
+        const latest = pts[pts.length - 1] ?? null;
+        const prev = pts.length >= 2 ? pts[pts.length - 2] : null;
+        const ccy = /^[A-Z]{3}$/.test((p.title ?? "").trim()) ? p.title.trim() : chart.currency ?? null;
+        const nowWord = monthWords(latest?.label);
+        const prevWord = monthWords(prev?.label);
+        const isMtd = Boolean(nowWord?.running || (latest && chart.open_period && latest.label === chart.open_period));
+        const change = latest && prev ? latest.value - prev.value : null;
+        const deltaPct = change !== null && prev && prev.value !== 0 ? (change / Math.abs(prev.value)) * 100 : null;
+        const deltaPctText =
+          deltaPct !== null
+            ? `${deltaPct >= 0 ? "+" : "-"}${Math.abs(deltaPct).toFixed(1)}%`
+            : null;
+        const periodComparison = isMtd
+          ? prevWord
+            ? `Month-to-date vs full ${prevWord.shortName} ${prevWord.year}`
+            : "Month-to-date (partial period)"
+          : nowWord && prevWord
+            ? `${nowWord.shortName} ${nowWord.year} vs ${prevWord.shortName} ${prevWord.year}`
+            : latest && prev
+              ? `${latest.label} vs ${prev.label}`
+              : null;
+        return (
+          <div
+            key={p.title}
+            data-testid={`kpi-panel-${p.title}`}
+            className="flex flex-col justify-between gap-2 rounded-lg border border-border/70 bg-surface/35 p-3.5"
+          >
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted">
+                  {p.title}
+                </span>
+                {isMtd && (
+                  <span className="text-[11px] font-medium text-faint">
+                    {nowWord ? `${nowWord.shortName} MTD` : "Month-to-date"}
+                  </span>
+                )}
+              </div>
+              <div className="text-[24px] font-semibold leading-8 tracking-[-0.02em] text-fg tabular-nums">
+                {latest ? full(latest.value, null) : "–"}
+                {ccy && <span className="ml-1.5 text-[13px] font-normal text-muted">{ccy}</span>}
+              </div>
+              {change !== null && (
+                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[12px] tabular-nums">
+                  <span
+                    className={cn(
+                      "font-medium",
+                      isMtd
+                        ? "text-muted"
+                        : change > 0
+                          ? "text-ok"
+                          : change < 0
+                            ? "text-late"
+                            : "text-muted",
+                    )}
+                  >
+                    {`${change >= 0 ? "▲" : "▼"} ${full(Math.abs(change), null)}`}
+                    {deltaPctText ? ` (${deltaPctText})` : ""}
+                  </span>
+                  {periodComparison && (
+                    <span className="text-muted">· {periodComparison}</span>
+                  )}
+                </div>
+              )}
+            </div>
+            {pts.length >= 2 && (
+              <KpiSparkline
+                values={pts.slice(-12).map((x) => x.value)}
+                sparkLabels={pts.slice(-12).map((x) => x.label)}
+                currency={ccy}
+                positive={isMtd ? null : deltaPct === null ? null : deltaPct >= 0}
+                label={`${title} (${p.title})`}
+              />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const INTERNAL_TABLE_COLS = new Set(["row_count", "unread_cells"]);
+
+/** Interactive sortable & searchable rows table behind a tile, with instant CSV & Excel export. */
+function Rows({ data }: { data: InsightResult }) {
+  const rawColumns = useMemo(() => data?.columns ?? [], [data?.columns]);
+  const rawRows = useMemo(() => data?.rows ?? [], [data?.rows]);
+  const visibleColIndices = useMemo(() => {
+    const kept = rawColumns
+      .map((c, idx) => ({ c, idx }))
+      .filter(({ c }) => !INTERNAL_TABLE_COLS.has(c.trim().toLowerCase()))
+      .map(({ idx }) => idx);
+    return kept.length > 0 ? kept : rawColumns.map((_, idx) => idx);
+  }, [rawColumns]);
+  const columns = useMemo(
+    () => visibleColIndices.map((idx) => rawColumns[idx]),
+    [visibleColIndices, rawColumns],
+  );
+  const rows = useMemo(
+    () => rawRows.map((r) => visibleColIndices.map((idx) => r[idx] ?? null)),
+    [visibleColIndices, rawRows],
+  );
+  const [sortCol, setSortCol] = useState<number | null>(null);
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [filterText, setFilterText] = useState("");
+
+  const numericCol = useMemo(
+    () =>
+      columns.map((_, j) => {
+        const filled = rows.map((r) => r[j]).filter((c): c is string => c !== null && c !== undefined && c.trim() !== "");
+        return filled.length > 0 && filled.every((c) => /^-?\d+(?:\.\d+)?$/.test(c.trim()));
+      }),
+    [columns, rows],
+  );
+
+  const indexedRows = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    const list = rows
+      .map((r, origIdx) => ({ r, origIdx }))
+      .filter(({ r }) => (!q ? true : r.some((cell) => (cell ?? "").toLowerCase().includes(q))));
+    if (sortCol !== null && sortCol >= 0 && sortCol < columns.length) {
+      const isNum = numericCol[sortCol];
+      const mult = sortDir === "asc" ? 1 : -1;
+      list.sort((a, b) => {
+        const av = a.r[sortCol] ?? "";
+        const bv = b.r[sortCol] ?? "";
+        if (isNum) {
+          const an = Number(av);
+          const bn = Number(bv);
+          const aOk = av.trim() !== "" && Number.isFinite(an);
+          const bOk = bv.trim() !== "" && Number.isFinite(bn);
+          if (aOk && bOk) return (an - bn) * mult;
+          if (aOk) return -1;
+          if (bOk) return 1;
+        }
+        return av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" }) * mult;
+      });
+    }
+    return list;
+  }, [rows, columns.length, filterText, sortCol, sortDir, numericCol]);
+
+  if (rows.length === 0) return <p className="text-[13px] text-muted">No rows you can see right now.</p>;
+
+  const toggleSort = (colIdx: number) => {
+    if (sortCol !== colIdx) {
+      setSortCol(colIdx);
+      setSortDir(numericCol[colIdx] ? "desc" : "asc");
+    } else if (sortDir === "desc") {
+      setSortDir("asc");
+    } else {
+      setSortCol(null);
+    }
+  };
+
+  const activeRows = indexedRows.map((x) => x.r);
+
+  return (
+    <div className="chart-table-enter space-y-2" data-testid={`tile-table-${data.id}`}>
+      {(rows.length > 5 || columns.length >= 5) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {rows.length > 5 ? (
+            <label className="relative flex h-7 flex-1 min-w-[160px] max-w-xs items-center rounded-md border border-border bg-bg px-2 text-[12px] focus-within:border-border-strong">
+              <Search className="size-3 shrink-0 text-faint" strokeWidth={2} aria-hidden />
+              <input
+                type="search"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder="Filter rows"
+                aria-label={`Filter rows in ${data.title}`}
+                data-testid={`table-search-${data.id}`}
+                className="ml-1.5 min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-faint"
+              />
+              {filterText && (
+                <button
+                  type="button"
+                  onClick={() => setFilterText("")}
+                  aria-label="Clear table filter"
+                  className="text-faint hover:text-fg cursor-pointer"
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              )}
+            </label>
+          ) : (
+            <span />
+          )}
+          <span className="text-[11.5px] text-muted tabular-nums">
+            {filterText.trim()
+              ? `Showing ${activeRows.length} of ${rows.length} rows`
+              : `${rows.length} rows`}
+            {columns.length >= 5 ? ` · ${columns.length} columns (scroll →)` : ""}
+          </span>
+        </div>
+      )}
+      <div className="min-w-0 max-h-72 max-w-full overflow-x-auto overflow-y-auto overscroll-x-contain rounded-md border border-border/60 [scrollbar-width:thin]">
+        <table className="w-full border-collapse text-left text-[12px]">
+          <thead className="sticky top-0 z-10 bg-surface text-muted">
+            <tr className="border-b border-border">
+              {columns.map((c, j) => {
+                const isSorted = sortCol === j;
+                return (
+                  <th
+                    key={c}
+                    aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
+                    className={cn("px-2 py-1.5 font-medium whitespace-nowrap", numericCol[j] && "text-right")}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort(j)}
+                      data-testid={`table-sort-${data.id}-${c}`}
+                      className={cn(
+                        "inline-flex items-center gap-1 hover:text-fg cursor-pointer",
+                        isSorted && "text-fg",
+                        numericCol[j] && "flex-row-reverse",
+                      )}
+                    >
+                      <span>{humanColumn(c)}</span>
+                      {isSorted && (
+                        sortDir === "asc" ? (
+                          <ArrowUp className="size-3 shrink-0 text-accent" strokeWidth={2.2} aria-hidden />
+                        ) : (
+                          <ArrowDown className="size-3 shrink-0 text-accent" strokeWidth={2.2} aria-hidden />
+                        )
+                      )}
+                    </button>
+                  </th>
+                );
+              })}
             </tr>
-          ))}
-        </tbody>
-      </table>
-      {data.truncated && <p className="pt-1 text-[12px] text-muted">{data.total_rows ? `First ${data.row_count} of ${data.total_rows} rows.` : `Only the first ${data.row_count} rows are shown.`}</p>}
-      <div className="flex flex-wrap items-center gap-1.5 pt-2">
+          </thead>
+          <tbody>
+            {indexedRows.length === 0 ? (
+              <tr>
+                <td colSpan={columns.length} className="px-2 py-4 text-center text-[12px] text-muted">
+                  No rows match &ldquo;{filterText.trim()}&rdquo;.
+                </td>
+              </tr>
+            ) : (
+              indexedRows.map(({ r, origIdx }) => (
+                <tr key={origIdx} className="border-t border-border/60 first:border-t-0 transition-colors hover:bg-hover/40">
+                  {r.map((c, j) => (
+                    <td key={j} className={cn("px-2 py-1.5 tabular-nums", (numericCol[j] || /^-?\d+\.\d+$/.test(c ?? "")) && "text-right whitespace-nowrap")}>
+                      {PEOPLE.has(columns[j]) && c ? <Link href={`/team?person=${encodeURIComponent(data.people?.[origIdx] || c)}`} className="hover:underline">{c}</Link> : cellText(c, columns[j], r, columns)}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+      {data.truncated && <p className="pt-0.5 text-[12px] text-muted">{data.total_rows ? `First ${data.row_count} of ${data.total_rows} rows.` : `Only the first ${data.row_count} rows are shown.`}</p>}
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
         <button
           type="button"
-          onClick={() => saveCsv(columns, rows, data.title)}
+          onClick={() => saveCsv(columns, activeRows, data.title)}
           className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2 text-[12px] font-medium text-muted hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
           data-testid="csv-export-btn"
         >
@@ -344,11 +1046,11 @@ function Rows({ data }: { data: InsightResult }) {
             tables: [{
               title: data.title,
               columns,
-              rows,
+              rows: activeRows,
               sql: data.sql,
               as_of: data.as_of,
               total_rows: data.total_rows ?? null,
-              truncated: Boolean(data.truncated || (data.total_rows != null && rows.length < data.total_rows)),
+              truncated: Boolean(data.truncated || (data.total_rows != null && activeRows.length < data.total_rows)),
             }],
           })}
         />
@@ -466,7 +1168,53 @@ function TellMeWhen({ item }: { item: InsightInfo }) {
   );
 }
 
-export const NEAR_MARGIN = "900px 0px";
+export const NEAR_MARGIN = "240px 0px";
+
+export const MAX_CONCURRENT_INSIGHT_FETCHES = 4;
+let activeInsightFetches = 0;
+const insightFetchQueue: Array<() => void> = [];
+
+/** Module-level concurrency gate (max 4 simultaneous `getInsight` requests) to prevent first-open request storms. */
+export function scheduleInsightFetch<T>(signal: AbortSignal, runTask: () => Promise<T>): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  const start = (): Promise<T> => {
+    if (signal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    activeInsightFetches += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      activeInsightFetches = Math.max(0, activeInsightFetches - 1);
+      const next = insightFetchQueue.shift();
+      if (next) next();
+    };
+    return runTask().finally(release);
+  };
+  if (activeInsightFetches < MAX_CONCURRENT_INSIGHT_FETCHES) {
+    return start();
+  }
+  return new Promise<T>((resolve, reject) => {
+    const entry = () => {
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      start().then(resolve, reject);
+    };
+    const onAbort = () => {
+      const idx = insightFetchQueue.indexOf(entry);
+      if (idx >= 0) insightFetchQueue.splice(idx, 1);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    insightFetchQueue.push(entry);
+  });
+}
 
 function isTarget(id: string): boolean {
   return typeof window !== "undefined" && window.location.hash === `#insight-${id}`;
@@ -502,10 +1250,14 @@ export const InsightTile = memo(function InsightTile({
   quickDrag,
   sizeOverride,
   heightOverride,
+  chartKindOverride,
   onResize,
   onHeightResize,
+  onChartKind,
+  onSetTrigger,
   onRemoveFromCanvas,
   fillSolo,
+  measureDimensions,
 }: {
   item: InsightInfo;
   onRemoved?: () => void;
@@ -515,21 +1267,43 @@ export const InsightTile = memo(function InsightTile({
   quickDrag?: QuickDrag;
   sizeOverride?: BentoSize;
   heightOverride?: BentoHeight;
+  chartKindOverride?: TileChartKind;
   onResize?: (size: BentoSize) => void;
   onHeightResize?: (height: BentoHeight) => void;
+  onChartKind?: (kind: TileChartKind) => void;
+  onSetTrigger?: () => void;
   onRemoveFromCanvas?: () => void;
   fillSolo?: boolean;
+  measureDimensions?: readonly string[];
 }) {
   const [data, setData] = useState<InsightResult | null>(() => (streaming !== undefined && !entry?.later && entry?.result ? entry.result : null));
   const [error, setError] = useState<unknown>(() => (streaming !== undefined && !entry?.later && entry?.error ? new ApiError(entry.error.status, entry.error.code, undefined, entry.error.message) : null));
   const [open, setOpen] = useState(false);
   const [sqlDirect, setSqlDirect] = useState(false);
+  const [techLineageOpen, setTechLineageOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [whyOpen, setWhyOpen] = useState(false);
+  const [researchInitialMode, setResearchInitialMode] = useState<ResearchMode | null>(null);
+  const [queuedFollowUp, setQueuedFollowUp] = useState<string | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [pinnedHome, setPinnedHome] = useState(false);
+  const [pinToast, setPinToast] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [showAllChartKinds, setShowAllChartKinds] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState<"chart" | "table">("chart");
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [menuPos, setMenuPos] = useState<{ top?: number; bottom?: number; right: number; maxHeight: number } | null>(null);
+  const [view, setView] = useState<"chart" | "table">(() => (chartKindOverride === "table" ? "table" : "chart"));
+  useEffect(() => {
+    if (chartKindOverride === "table") setView("table");
+    else if (chartKindOverride) setView("chart");
+  }, [chartKindOverride]);
+  useEffect(() => {
+    if (!menuOpen) setShowAllChartKinds(false);
+  }, [menuOpen]);
+  useEffect(() => {
+    if (sqlDirect) setTechLineageOpen(true);
+  }, [sqlDirect]);
   const [round, setRound] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [preparing, setPreparing] = useState(() => Boolean(entry?.waiting));
@@ -542,10 +1316,56 @@ export const InsightTile = memo(function InsightTile({
   useEffect(() => {
     if (data?.work && !filtered) setWork(data.work);
   }, [data, filtered]);
+  useLayoutEffect(() => {
+    if (!menuOpen) {
+      setMenuPos(null);
+      return;
+    }
+    const place = () => {
+      const el = menuRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const estH = 640;
+      const maxMenuH = Math.min(Math.floor(vh * 0.82), estH);
+      const spaceBelow = vh - r.bottom - 16;
+      const spaceAbove = r.top - 16;
+      const neededH = Math.min(maxMenuH, 580);
+      const openBelow = spaceBelow >= neededH || spaceBelow >= spaceAbove;
+      const right = Math.min(Math.max(8, vw - r.right), Math.max(8, vw - 264));
+      if (openBelow) {
+        const avail = vh - (r.bottom + 6) - 12;
+        if (avail < neededH) {
+          setMenuPos({ bottom: 12, right, maxHeight: Math.max(240, Math.min(maxMenuH, vh - 24)) });
+        } else {
+          const top = Math.max(12, r.bottom + 6);
+          setMenuPos({ top, right, maxHeight: Math.max(240, Math.min(maxMenuH, vh - top - 12)) });
+        }
+      } else {
+        const avail = r.top - 18;
+        if (avail < neededH) {
+          setMenuPos({ top: 12, right, maxHeight: Math.max(240, Math.min(maxMenuH, vh - 24)) });
+        } else {
+          const bottom = Math.max(12, vh - r.top + 6);
+          setMenuPos({ bottom, right, maxHeight: Math.max(240, Math.min(maxMenuH, r.top - 18)) });
+        }
+      }
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [menuOpen]);
   useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+      const target = e.target as Node;
+      if (menuRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setMenuOpen(false);
@@ -559,7 +1379,7 @@ export const InsightTile = memo(function InsightTile({
   }, [menuOpen]);
 
   const here = useRef<HTMLElement>(null);
-  const fed = streaming !== undefined && round === 0 && !entry?.later;
+  const fed = streaming !== undefined && round === 0 && !entry?.later && (Boolean(entry) || streaming);
   useEffect(() => {
     if (entry?.waiting && !data) setPreparing(true);
   }, [entry?.waiting, data]);
@@ -593,12 +1413,22 @@ export const InsightTile = memo(function InsightTile({
     const onStored = Object.assign((d: InsightResult) => { setPreparing(false); setData(d); }, {
       onFilling: () => { if (!ctl.signal.aborted) setPreparing(true); },
     });
-    getInsight(item.id, ctl.signal, round > 0, onStored).then(
+    scheduleInsightFetch(ctl.signal, () => getInsight(item.id, ctl.signal, round > 0, onStored)).then(
       (d) => { setData(d); setPreparing(false); setRefreshing(false); },
       (e) => { if (!ctl.signal.aborted) { setError(e); setPreparing(false); setRefreshing(false); } },
     );
     return () => ctl.abort();
   }, [item.id, round, near, fed]);
+  // the canvas's top row shows when its tiles were last read, and can refresh them all at once
+  const readAt = data?.read_at ?? null;
+  useEffect(() => {
+    if (readAt && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("workbench:insight-read", { detail: readAt }));
+  }, [readAt]);
+  useEffect(() => {
+    const again = () => { setFiltered(false); retry(); };
+    window.addEventListener("workbench:insights-refresh", again);
+    return () => window.removeEventListener("workbench:insights-refresh", again);
+  }, [retry]);
   useEffect(() => {
     if (data && typeof window !== "undefined" && window.location.hash === `#insight-${item.id}`) {
       here.current?.scrollIntoView?.({ block: "start" });
@@ -638,8 +1468,11 @@ export const InsightTile = memo(function InsightTile({
 
   const effectiveSize: BentoSize = dragSizePreview ?? sizeOverride ?? defaultTileSize(item, data);
   const effectiveHeight: BentoHeight | undefined = dragHeightPreview ?? heightOverride;
-  const colSpanClass =
-    fillSolo && !sizeOverride && !dragSizePreview && effectiveSize === "m"
+  const wideTableActive = view === "table" && (data?.columns?.length ?? 0) >= 6;
+  const expandedFullRow = !arrange && !dragSizePreview && (open || whyOpen || wideTableActive);
+  const colSpanClass = expandedFullRow
+    ? "lg:col-span-12"
+    : fillSolo && !sizeOverride && !dragSizePreview && effectiveSize === "m"
       ? "lg:col-span-12"
       : BENTO_COL_SPAN[effectiveSize];
   const chartBoxClass = effectiveHeight ? BENTO_HEIGHT_BOX[effectiveHeight] : BENTO_CHART_BOX[effectiveSize];
@@ -691,18 +1524,154 @@ export const InsightTile = memo(function InsightTile({
   };
 
   const activeDrag = arrange ?? quickDrag;
+  const pendingScrollRef = useRef<{
+    main: HTMLElement | null;
+    mainY: number;
+    scroller: HTMLElement | null;
+    scrollerY: number;
+    winY: number;
+  } | null>(null);
+  const scrollCleanupRef = useRef<(() => void) | null>(null);
+  const [scrollGuardTick, setScrollGuardTick] = useState(0);
+
+  const restoreSavedScroll = useCallback(() => {
+    const snap = pendingScrollRef.current;
+    if (!snap || typeof window === "undefined") return;
+    if (snap.main && snap.mainY > 20 && snap.main.scrollTop < snap.mainY - 120) {
+      snap.main.scrollTop = snap.mainY;
+    }
+    if (snap.scroller && snap.scroller !== snap.main && snap.scrollerY > 20 && snap.scroller.scrollTop < snap.scrollerY - 120) {
+      snap.scroller.scrollTop = snap.scrollerY;
+    }
+    if (snap.winY > 20 && window.scrollY < snap.winY - 120) {
+      window.scrollTo({ top: snap.winY, behavior: "instant" as ScrollBehavior });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (scrollGuardTick === 0) return;
+    restoreSavedScroll();
+  }, [scrollGuardTick, restoreSavedScroll]);
+
+  useEffect(() => () => {
+    scrollCleanupRef.current?.();
+    scrollCleanupRef.current = null;
+  }, []);
+
+  const preserveScroll = useCallback((fn: () => void) => {
+    if (typeof window === "undefined") {
+      fn();
+      return;
+    }
+    scrollCleanupRef.current?.();
+    scrollCleanupRef.current = null;
+
+    const main = document.getElementById("wmain");
+    const mainY = main?.scrollTop ?? 0;
+    const winY = window.scrollY;
+    let scroller: HTMLElement | null = here.current?.parentElement ?? null;
+    while (scroller) {
+      const ov = window.getComputedStyle(scroller).overflowY;
+      if ((ov === "auto" || ov === "scroll") && scroller.scrollHeight > scroller.clientHeight + 4) break;
+      scroller = scroller.parentElement;
+    }
+    const scrollerY = scroller?.scrollTop ?? 0;
+    pendingScrollRef.current = { main, mainY, scroller, scrollerY, winY };
+    fn();
+    setScrollGuardTick((n) => n + 1);
+
+    let active = true;
+    const onScrollGuard = () => {
+      if (!active) return;
+      restoreSavedScroll();
+    };
+    const cancelGuard = () => {
+      if (!active) return;
+      active = false;
+      pendingScrollRef.current = null;
+      main?.removeEventListener("scroll", onScrollGuard);
+      window.removeEventListener("scroll", onScrollGuard);
+      window.removeEventListener("wheel", cancelGuard);
+      window.removeEventListener("touchstart", cancelGuard);
+      window.removeEventListener("keydown", onKeyGuard);
+    };
+    const onKeyGuard = (e: KeyboardEvent) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) {
+        cancelGuard();
+      }
+    };
+    main?.addEventListener("scroll", onScrollGuard, { passive: true });
+    window.addEventListener("scroll", onScrollGuard, { passive: true });
+    window.addEventListener("wheel", cancelGuard, { passive: true, once: true });
+    window.addEventListener("touchstart", cancelGuard, { passive: true, once: true });
+    window.addEventListener("keydown", onKeyGuard, { passive: true });
+
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      restoreSavedScroll();
+      raf2 = requestAnimationFrame(() => {
+        restoreSavedScroll();
+      });
+    });
+    const timer = window.setTimeout(() => {
+      cancelGuard();
+    }, 450);
+
+    scrollCleanupRef.current = () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
+      cancelGuard();
+    };
+  }, [restoreSavedScroll]);
   const kpi = useMemo(() => extractKpiSummary(item, data), [item, data]);
+  const own = useMemo(() => (data && !data.drawn && !data.not_measurable ? measureView(item, data) : null), [item, data]);
+  const synthesizedDrawn = useMemo(
+    () => (data && !data.drawn && !data.not_measurable ? rowsToDrawnChart(item, data) : null),
+    [item, data],
+  );
+  const availableChartKinds = useMemo(
+    () => compatibleChartKinds(data?.drawn ?? synthesizedDrawn, data),
+    [data, synthesizedDrawn],
+  );
+  const effectiveDrawn = useMemo(() => {
+    const rawBase = data?.drawn ?? (chartKindOverride && chartKindOverride !== "table" ? synthesizedDrawn : null);
+    const polished = polishTileChart(item, data, rawBase);
+    return polished ? applyChartKindOverride(polished, chartKindOverride) : null;
+  }, [item, data, synthesizedDrawn, chartKindOverride]);
+  const effectiveOwn = useMemo(
+    () => (own && own.kind === "chart" ? { ...own, drawn: applyChartKindOverride(own.drawn, chartKindOverride) } : own),
+    [own, chartKindOverride],
+  );
+  const resolvedChartKind = useMemo<TileChartKind>(() => {
+    if (chartKindOverride) return chartKindOverride;
+    if (view === "table") return "table";
+    const shown = effectiveOwn?.kind === "chart" ? countBars(effectiveOwn.drawn, item.id) : effectiveDrawn ? countBars(effectiveDrawn, item.id) : null;
+    if (!shown) return effectiveOwn?.kind === "kpi" || kpi?.kind === "kpi" ? "kpi" : "table";
+    if (shown.kind === "bar") {
+      if (shown.spec?.horizontal) return "horizontal_bar";
+      if (shown.spec?.stacked) return "stacked_bar";
+      return "bar";
+    }
+    return (shown.kind as TileChartKind) || "bar";
+  }, [chartKindOverride, view, effectiveOwn, effectiveDrawn, item.id, kpi]);
+  const negativeRisk = useMemo(() => isNegativeRiskTile(item, data), [item, data]);
+  const explicitNonKpiChart = Boolean(chartKindOverride && chartKindOverride !== "kpi" && chartKindOverride !== "table");
   const isPureKpiCard = Boolean(
     kpi &&
-    kpi.kind === "kpi" &&
     view === "chart" &&
-    (data?.drawn?.kind === "kpi" || (!data?.drawn && (data?.rows ?? []).length === 1 && (data?.columns ?? []).length === 1)),
+    !explicitNonKpiChart &&
+    (chartKindOverride === "kpi" ||
+      (kpi.kind === "kpi" &&
+        (effectiveDrawn?.kind === "kpi" || (!effectiveDrawn && (data?.rows ?? []).length === 1 && (data?.columns ?? []).length === 1)))),
   );
   const showCompactKpiStrip = Boolean(
     kpi &&
     view === "chart" &&
-    data?.drawn &&
-    !data.drawn.panels?.length,
+    effectiveDrawn &&
+    effectiveDrawn.kind !== "pie" &&
+    effectiveDrawn.kind !== "table" &&
+    !effectiveDrawn.panels?.length,
   );
   const domainCaption = item.measure?.owner || (item.group ? item.group.replace(/^Measures:\s*/i, "") : "");
   const hasMeasureWhy = Boolean(item.measure && item.id.startsWith("measure_") && (data?.columns ?? []).includes("month"));
@@ -710,37 +1679,44 @@ export const InsightTile = memo(function InsightTile({
   const asOfDate = data?.drawn?.as_of ?? data?.as_of ?? null;
   const isMultiPanel = Boolean(data?.drawn?.panels?.length);
   const isCurrencyFacet = isMultiPanel && CURRENCY_FACET.test(data?.drawn?.spec?.facet ?? "");
+  const isTimeSeries = Boolean(data?.drawn && timeAxis(data.drawn));
   const rowCount = data ? (data.row_count ?? data.rows?.length ?? 0) : 0;
   const totalPoints = data?.drawn ? chartPointCount(data.drawn, data.total_rows ?? rowCount) : 0;
   const isCut = Boolean(data?.drawn && topOf(data.drawn) !== data.drawn);
+  const cutWord = isTimeSeries ? "Last" : "Top";
   const countText = data
     ? isCut && !all
       ? isMultiPanel
         ? isCurrencyFacet
-          ? `Top ${TOP} per currency`
-          : `Top ${TOP} per group`
-        : `Top ${TOP} of ${totalPoints}`
+          ? `${cutWord} ${TOP} per currency`
+          : `${cutWord} ${TOP} per group`
+        : `${cutWord} ${TOP} of ${totalPoints}`
       : data.truncated
         ? data.total_rows
           ? `First ${rowCount} of ${data.total_rows} rows`
           : `First ${rowCount} rows (more not counted)`
         : `${rowCount} ${rowCount === 1 ? "row" : "rows"}`
     : "";
+  // the date the figures are as of is in the footer's tooltip and in Details; the bar keeps what changes what you see
+  const asOfTitle = asOfDate ? `As of ${formatDate(asOfDate, { short: true })}` : undefined;
+  // "Show all N" already says how many there are: the count is not said twice in the bar
   const footerMeta = [
-    asOfDate ? `As of ${formatDate(asOfDate, { short: true })}` : null,
-    countText || null,
+    // "Top 8 of 13" / "Last 8 of 13" beside "Show all 13" says the count twice; "Top 8 per currency" stays
+    isCut && view === "chart" && /^(?:Top|Last) \d+ of /.test(countText) ? null : countText || null,
     data?.read_at && (data.truncated || isBeforeToday(asOfDate)) ? `read ${ago(data.read_at)}` : null,
     refreshing ? "updating" : round > 0 && error ? "refresh failed" : null,
   ].filter(Boolean);
 
   const toggleSqlInspector = () => {
-    if (open && sqlDirect) {
-      setOpen(false);
-      setSqlDirect(false);
-    } else {
-      setOpen(true);
-      setSqlDirect(true);
-    }
+    preserveScroll(() => {
+      if (open && sqlDirect) {
+        setOpen(false);
+        setSqlDirect(false);
+      } else {
+        setOpen(true);
+        setSqlDirect(true);
+      }
+    });
   };
 
   return (
@@ -752,7 +1728,7 @@ export const InsightTile = memo(function InsightTile({
       data-flip-id={item.id}
       data-drag-target={activeDrag?.dragOver ? "true" : undefined}
       className={cn(
-        "group/tile cv-auto cv-tile relative flex min-w-0 scroll-mt-24 flex-col gap-3 rounded-xl border bg-bg p-4 transition-[border-color,opacity,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] dark:bg-[#14161b]",
+        "group/tile relative flex min-w-0 scroll-mt-24 flex-col gap-3 rounded-xl border bg-bg p-4 transition-[border-color,opacity,background-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
         colSpanClass,
         resizingNow
           ? "z-10 border-accent ring-1 ring-accent/40 select-none"
@@ -764,6 +1740,8 @@ export const InsightTile = memo(function InsightTile({
         activeDrag?.dragging && "opacity-45 ring-1 ring-accent/40",
       )}
       data-testid={`insight-${item.id}`}
+      data-tone={toneOfGroup(item.measure?.owner || item.group)}
+      style={negativeRisk ? ({ "--tone": "var(--late, #c53030)" } as React.CSSProperties) : undefined}
       aria-labelledby={`insight-${item.id}-title`}
     >
       {/* Inverted-Pyramid Tile Header: Crisp 13px Title + Domain Caption on left, subtle overflow menu on right */}
@@ -785,10 +1763,10 @@ export const InsightTile = memo(function InsightTile({
                   if (e.key === "ArrowDown" && goDown) { e.preventDefault(); goDown(); }
                 }}
                 className={cn(
-                  "mt-0.5 inline-flex size-5 shrink-0 touch-none cursor-grab items-center justify-center rounded-md text-faint transition-opacity hover:bg-hover hover:text-fg active:cursor-grabbing",
+                  "inline-flex touch-none cursor-grab items-center justify-center rounded-md text-faint transition-opacity hover:bg-hover hover:text-fg active:cursor-grabbing",
                   arrange || activeDrag.dragging
-                    ? "opacity-100 text-muted"
-                    : "opacity-0 group-hover/tile:opacity-100 focus-visible:opacity-100",
+                    ? "mt-0.5 size-5 shrink-0 opacity-100 text-muted"
+                    : "absolute top-3.5 left-0.5 size-4 opacity-0 group-hover/tile:opacity-100 focus-visible:opacity-100",
                 )}
                 data-testid={`drag-handle-${item.id}`}
               >
@@ -796,13 +1774,16 @@ export const InsightTile = memo(function InsightTile({
               </button>
             )}
             <div className="min-w-0 flex-1">
+              {domainCaption && (
+                <p className="tile-kicker">{[domainCaption, (data?.drawn?.labels ?? []).some((l) => /^\d{4}-\d{2}/.test(String(l))) ? "by month" : null].filter(Boolean).join(" · ")}</p>
+              )}
               <div className="flex items-baseline gap-2">
                 <h3
                   id={`insight-${item.id}-title`}
                   className="min-w-0 truncate text-[13px] font-semibold leading-5 tracking-[-0.01em] text-fg"
-                  title={item.title}
+                  title={item.id === "receivables_to_chase" ? item.title.replace(/oldest first to act on/i, "largest overdue first") : item.title}
                 >
-                  {item.title}
+                  {item.id === "receivables_to_chase" ? item.title.replace(/oldest first to act on/i, "largest overdue first") : item.title}
                 </h3>
                 {item.measure ? (
                   <span
@@ -810,13 +1791,8 @@ export const InsightTile = memo(function InsightTile({
                     className="hidden shrink-0 items-center gap-1.5 text-[11.5px] font-normal text-faint sm:inline-flex"
                     data-testid={`verified-pill-${item.id}`}
                   >
-                    <span>{item.measure.owner}</span>
-                    <span className="h-2.5 w-px bg-border" aria-hidden />
-                    <span className="font-mono">{item.measure.version}</span>
-                  </span>
-                ) : domainCaption ? (
-                  <span className="hidden shrink-0 text-[11.5px] font-normal text-faint sm:inline">
-                    {domainCaption}
+                    {/* the owner already heads the tile as its kicker: said once on screen, still read out here */}
+                    <span className={item.measure.owner === domainCaption ? "sr-only" : undefined}>{item.measure.owner}</span>
                   </span>
                 ) : null}
               </div>
@@ -824,6 +1800,16 @@ export const InsightTile = memo(function InsightTile({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {pinToast && (
+              <span
+                role="status"
+                data-testid={`pin-home-toast-${item.id}`}
+                className="inline-flex items-center gap-1 rounded-md border border-ok/30 bg-ok/10 px-2 py-0.5 text-[11px] font-medium text-ok"
+              >
+                <Check className="size-3 shrink-0" strokeWidth={2.2} aria-hidden />
+                Pinned to Home
+              </span>
+            )}
             {/* Customize Resize Presets in Arrange Mode */}
             {arrange && onResize && (
               <div
@@ -852,6 +1838,34 @@ export const InsightTile = memo(function InsightTile({
               </div>
             )}
 
+            {/* 1-click Pin to sidebar for this insight tile */}
+            {!arrange && (
+              <SidebarPinButton
+                id={`insight:${item.id}`}
+                label={item.title}
+                href={`/insights?i=${encodeURIComponent(item.id)}`}
+                kind="insight"
+                compact
+                iconOnly
+                testId={`tile-pin-sidebar-${item.id}`}
+                className="border-transparent bg-transparent opacity-0 hover:border-border group-hover/tile:opacity-100 focus-visible:opacity-100 aria-pressed:opacity-100 [@media(hover:none)]:opacity-100"
+              />
+            )}
+
+            {/* One-click hover remove from canvas so users can drop any unwanted chart without entering edit mode */}
+            {!arrange && onRemoveFromCanvas && (
+              <button
+                type="button"
+                aria-label={`Remove ${item.title} from canvas`}
+                title="Remove from canvas"
+                onClick={onRemoveFromCanvas}
+                data-testid={`tile-quick-remove-${item.id}`}
+                className="inline-flex size-7 items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/tile:opacity-100 cursor-pointer"
+              >
+                <X className="size-3.5" strokeWidth={2} aria-hidden />
+              </button>
+            )}
+
             {/* Clean Genie "..." overflow menu holding Why?, Layout, Export, Schedule, Definition, Remove */}
             {!arrange && (data || item.saved || onResize || onRemoveFromCanvas) && (
               <div ref={menuRef} className="relative">
@@ -871,14 +1885,52 @@ export const InsightTile = memo(function InsightTile({
                   <MoreHorizontal className="size-4" strokeWidth={2} aria-hidden />
                 </button>
 
-                {menuOpen && (
-                  <div
-                    role="menu"
-                    aria-label={`Actions for ${item.title}`}
-                    data-testid={`tile-menu-popover-${item.id}`}
-                    className="liquid-glass-dock absolute right-0 top-full z-30 mt-1.5 w-60 space-y-2 rounded-lg p-2 text-[12.5px] text-fg shadow-pop"
-                  >
-                    <div className="space-y-0.5">
+                {menuOpen &&
+                  (() => {
+                    const coreKindOrder: readonly TileChartKind[] = ["bar", "line", "area", "kpi", "table"];
+                    const coreKinds = availableChartKinds.filter((opt) => coreKindOrder.includes(opt.kind) || opt.kind === resolvedChartKind);
+                    const extraKinds = availableChartKinds.filter((opt) => !coreKinds.some((c) => c.kind === opt.kind));
+                    const shownKinds = showAllChartKinds ? availableChartKinds : coreKinds;
+                    const popover = (
+                      <div
+                        ref={popoverRef}
+                        data-dir="w"
+                        role="menu"
+                        aria-label={`Actions for ${item.title}`}
+                        data-testid={`tile-menu-popover-${item.id}`}
+                        style={{
+                          backgroundColor: "var(--bg, #ffffff)",
+                          ...(menuPos
+                            ? {
+                                ...(menuPos.top !== undefined ? { top: menuPos.top } : {}),
+                                ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : {}),
+                                right: menuPos.right,
+                                maxHeight: menuPos.maxHeight,
+                              }
+                            : {}),
+                        }}
+                        className="fixed z-50 max-h-[min(82vh,640px)] w-64 space-y-1 overflow-y-auto rounded-lg border border-border-strong bg-bg px-2 pt-2 pb-2.5 text-[12.5px] text-fg shadow-xl"
+                      >
+                    <div className="space-y-0.5 [&_a]:py-[5px] [&_button]:py-[5px]">
+                      <Link
+                        prefetch={false}
+                        role="menuitem"
+                        href="/ask?port=1"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          portToAsk(
+                            insightTilePortPayload(
+                              { id: item.id, title: item.title, group: item.group },
+                              data ?? undefined,
+                            ),
+                          );
+                        }}
+                        data-testid={`tile-open-ask-${item.id}`}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover"
+                      >
+                        <ArrowUpRight className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                        <span>Open in Ask</span>
+                      </Link>
                       {data && !data.not_measurable && (
                         hasMeasureWhy ? (
                           <button
@@ -888,6 +1940,9 @@ export const InsightTile = memo(function InsightTile({
                               setWhyOpen((v) => !v);
                               setMenuOpen(false);
                             }}
+                            {...hoverPrefetchProps(`insights-why:${item.id}`, () => {
+                              void loadWhyDidItChange();
+                            })}
                             data-testid={`why-trigger-${item.id}`}
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                           >
@@ -899,13 +1954,77 @@ export const InsightTile = memo(function InsightTile({
                             prefetch={false}
                             role="menuitem"
                             href={`/ask?q=${encodeURIComponent(askAbout(item.title))}`}
-                            onClick={() => setMenuOpen(false)}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              portToAsk(
+                                insightTilePortPayload(
+                                  { id: item.id, title: item.title, group: item.group },
+                                  data,
+                                  { autoSubmit: true, matchQuery: askAbout(item.title) },
+                                ),
+                              );
+                            }}
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover"
                           >
                             <Sparkles className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
                             <span>Investigate in Ask</span>
                           </Link>
                         )
+                      )}
+
+                      {data?.sql && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpen(true);
+                            setSqlDirect(true);
+                            setMenuOpen(false);
+                          }}
+                          data-testid={`menu-sql-${item.id}`}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                        >
+                          <Code2 className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>SQL &amp; Data</span>
+                        </button>
+                      )}
+
+                      {data && !data.not_measurable && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setOpen(true);
+                            setSqlDirect(false);
+                            setMenuOpen(false);
+                            window.setTimeout(() => {
+                              document.querySelector<HTMLInputElement>(`[data-testid="tile-followup-input-${item.id}"]`)?.focus({ preventScroll: true });
+                            }, 40);
+                          }}
+                          data-testid={`menu-followup-${item.id}`}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                        >
+                          <MessageSquare className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>Refine or drill down</span>
+                        </button>
+                      )}
+
+                      {data && !data.not_measurable && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setResearchInitialMode("forecast");
+                            setOpen(true);
+                            setSqlDirect(false);
+                            setMenuOpen(false);
+                          }}
+                          data-testid={`menu-research-${item.id}`}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                        >
+                          <TrendingUp className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>Forecast &amp; anomalies</span>
+                        </button>
                       )}
 
                       {data?.about && !data.not_measurable && (
@@ -920,6 +2039,79 @@ export const InsightTile = memo(function InsightTile({
                         >
                           <HelpCircle className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
                           <span>{infoOpen ? "Hide explanation" : "How it is calculated"}</span>
+                        </button>
+                      )}
+
+                      {data && !data.not_measurable && (data.rows?.length ?? 0) > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              saveCsv(data.columns ?? [], data.rows ?? [], data.title);
+                              setMenuOpen(false);
+                            }}
+                            data-testid={`tile-export-csv-${item.id}`}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                          >
+                            <Download className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                            <span>Export CSV</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              void saveExcel({
+                                title: data.title,
+                                tables: [{
+                                  title: data.title,
+                                  columns: data.columns ?? [],
+                                  rows: data.rows ?? [],
+                                  sql: data.sql,
+                                  as_of: data.as_of,
+                                  total_rows: data.total_rows ?? null,
+                                  truncated: Boolean(data.truncated),
+                                }],
+                              }, data.title);
+                            }}
+                            data-testid={`tile-export-xlsx-${item.id}`}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                          >
+                            <FileSpreadsheet className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                            <span>Export Excel</span>
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setFiltered(false);
+                          retry();
+                          setMenuOpen(false);
+                        }}
+                        data-testid={`tile-refresh-${item.id}`}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                      >
+                        <RotateCw className={cn("size-3.5 text-muted", refreshing && "animate-spin")} strokeWidth={2} aria-hidden />
+                        <span>Refresh live data</span>
+                      </button>
+
+                      {onSetTrigger && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSetTrigger();
+                          }}
+                          data-testid={`set-trigger-${item.id}`}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                        >
+                          <Bell className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>Set alert or trigger</span>
                         </button>
                       )}
 
@@ -963,8 +2155,48 @@ export const InsightTile = memo(function InsightTile({
                       )}
                     </div>
 
-                    {onResize && (
+                    {(onChartKind || onResize) && (
                       <div className="space-y-2 border-t border-border/70 px-1 pt-2">
+                        {onChartKind && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-faint">Chart type</span>
+                              {extraKinds.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAllChartKinds((v) => !v)}
+                                  className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+                                >
+                                  {showAllChartKinds ? "Fewer" : `+${extraKinds.length} more`}
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {shownKinds.map((opt) => {
+                                const active = resolvedChartKind === opt.kind;
+                                return (
+                                  <button
+                                    key={opt.kind}
+                                    type="button"
+                                    aria-pressed={active}
+                                    onClick={() => {
+                                      onChartKind(opt.kind);
+                                      setMenuOpen(false);
+                                    }}
+                                    data-testid={`tile-chart-kind-${item.id}-${opt.kind}`}
+                                    className={cn(
+                                      "h-6 rounded border px-1.5 text-[11px] font-medium transition-colors cursor-pointer",
+                                      active ? "border-fg bg-fg text-bg" : "border-border bg-bg text-muted hover:border-border-strong hover:text-fg",
+                                    )}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                        {onResize && (
                         <div className="flex items-center justify-between">
                           <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-faint">Width</span>
                           <div className="inline-flex items-center gap-0.5 rounded-md border border-border bg-bg p-0.5">
@@ -973,7 +2205,10 @@ export const InsightTile = memo(function InsightTile({
                                 key={opt.size}
                                 type="button"
                                 aria-pressed={effectiveSize === opt.size}
-                                onClick={() => onResize(opt.size)}
+                                onClick={() => {
+                                  onResize(opt.size);
+                                  setMenuOpen(false);
+                                }}
                                 className={cn(
                                   "h-5 rounded px-1.5 text-[11px] font-medium cursor-pointer",
                                   effectiveSize === opt.size ? "bg-fg text-bg" : "text-muted hover:text-fg",
@@ -984,6 +2219,7 @@ export const InsightTile = memo(function InsightTile({
                             ))}
                           </div>
                         </div>
+                        )}
                         {onHeightResize && (
                           <div className="flex items-center justify-between">
                             <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-faint">Height</span>
@@ -993,7 +2229,10 @@ export const InsightTile = memo(function InsightTile({
                                   key={opt.height}
                                   type="button"
                                   aria-pressed={(effectiveHeight ?? "standard") === opt.height}
-                                  onClick={() => onHeightResize(opt.height)}
+                                  onClick={() => {
+                                    onHeightResize(opt.height);
+                                    setMenuOpen(false);
+                                  }}
                                   className={cn(
                                     "h-5 rounded px-1.5 text-[11px] font-medium cursor-pointer",
                                     (effectiveHeight ?? "standard") === opt.height ? "bg-fg text-bg" : "text-muted hover:text-fg",
@@ -1010,6 +2249,23 @@ export const InsightTile = memo(function InsightTile({
 
                     {(item.saved || onRemoveFromCanvas) && (
                       <div className="border-t border-border/70 pt-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            if (pinToHome({ type: /^measure_/.test(item.id) ? "kpi" : "insight", insight: item.id, title: item.title })) {
+                              setPinnedHome(true);
+                              setPinToast(true);
+                              window.setTimeout(() => setPinToast(false), 3200);
+                            }
+                            setMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                          data-testid={`tile-pin-home-${item.id}`}
+                        >
+                          <Pin className={cn("size-3.5", pinnedHome ? "text-ok" : "text-muted")} strokeWidth={2} aria-hidden />
+                          <span>{pinnedHome ? "Pinned to Home" : "Pin to Home"}</span>
+                        </button>
                         {item.saved ? (
                           <button
                             type="button"
@@ -1039,8 +2295,10 @@ export const InsightTile = memo(function InsightTile({
                         ) : null}
                       </div>
                     )}
-                  </div>
-                )}
+                      </div>
+                    );
+                    return typeof document !== "undefined" ? createPortal(popover, document.body) : popover;
+                  })()}
               </div>
             )}
           </div>
@@ -1105,32 +2363,64 @@ export const InsightTile = memo(function InsightTile({
             </p>
           )}
           {data.not_measurable ? null : isPureKpiCard && kpi ? (
-            <KpiCardBody kpi={kpi} title={item.title} />
-          ) : data.drawn && view === "chart" ? (
-            <div className="space-y-2.5">
+            <div key={`kpi-${chartKindOverride ?? "default"}`} className="chart-view-swap">
+              <KpiCardBody kpi={kpi} title={item.title} />
+            </div>
+          ) : effectiveOwn?.kind === "kpi" && view === "chart" ? (
+            <div key={`own-kpi-${chartKindOverride ?? "default"}`} className="chart-view-swap">
+              <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} />
+            </div>
+          ) : effectiveOwn?.kind === "chart" && view === "chart" ? (
+            <div key={`own-${chartKindOverride ?? "default"}`} className="chart-view-swap space-y-2.5">
+              {effectiveOwn.kpi && effectiveOwn.drawn.kind !== "kpi" && (
+                <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} compact />
+              )}
+              {effectiveOwn.drawn.kind === "kpi" && (effectiveOwn.drawn.panels?.length ?? 0) >= 2 ? (
+                <MultiCurrencyKpiGrid chart={effectiveOwn.drawn} title={item.title} />
+              ) : (
+                <div
+                  className={cn(
+                    "pt-1 pb-0.5 [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:[paint-order:stroke] [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:stroke-bg [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:[stroke-width:4px] [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:-translate-y-1",
+                    (effectiveOwn.drawn.panels?.length ?? 0) >= 2 && "max-xl:[&_[data-chart-kind]_div.grid]:grid-cols-1",
+                    chartBoxClass,
+                  )}
+                  data-testid={`chart-body-${item.id}`}
+                >
+                  <AnswerCharts charts={[countBars(effectiveOwn.drawn, item.id)]} caption={false} hideFooter />
+                </div>
+              )}
+            </div>
+          ) : effectiveDrawn && view === "chart" && effectiveDrawn.kind !== "table" ? (
+            <div key={`drawn-${chartKindOverride ?? "default"}`} className="chart-view-swap space-y-2.5">
               {showCompactKpiStrip && kpi && <KpiCardBody kpi={kpi} title={item.title} compact />}
-              <div
-                className={cn("pt-1 pb-0.5", all ? "max-h-[28rem] overflow-y-auto" : chartBoxClass)}
-                data-testid={`chart-body-${item.id}`}
-              >
-                <AnswerCharts charts={[all ? data.drawn : topOf(data.drawn)]} caption={false} hideFooter />
-              </div>
+              {effectiveDrawn.kind === "kpi" && (effectiveDrawn.panels?.length ?? 0) >= 2 ? (
+                <MultiCurrencyKpiGrid chart={effectiveDrawn} title={item.title} />
+              ) : (
+                <div
+                  className={cn(
+                    "pt-1 pb-0.5 [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:[paint-order:stroke] [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:stroke-bg [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:[stroke-width:4px] [&_svg[data-chart-svg]:not([data-horizontal])_text.chart-value]:-translate-y-1",
+                    (effectiveDrawn.panels?.length ?? 0) >= 2 && "max-xl:[&_[data-chart-kind]_div.grid]:grid-cols-1",
+                    all ? "max-h-[28rem] overflow-y-auto" : chartBoxClass,
+                  )}
+                  data-testid={`chart-body-${item.id}`}
+                >
+                  <AnswerCharts charts={[countBars(all ? effectiveDrawn : topOf(effectiveDrawn), item.id)]} caption={false} hideFooter />
+                </div>
+              )}
             </div>
           ) : (
-            <Rows data={data} />
+            <div key={`table-${chartKindOverride ?? "default"}`} className="chart-view-swap">
+              <Rows data={data} />
+            </div>
           )}
 
           {(data.excluded ?? []).map((x) => (
             <p key={x.parameter} className="text-[12px] text-muted" data-testid={`excluded-${item.id}-${x.parameter}`}>
-              {x.n === null || x.n === undefined ? `Not counted: what is ${x.says} (${x.why ?? "not read"})` : `${x.n.toLocaleString()} more ${x.says}`}
+              {x.n === null || x.n === undefined
+                ? `Not included: ${x.says}${x.why ? ` (${x.why})` : ""}`
+                : `${x.n.toLocaleString()} more ${x.says}`}
             </p>
           ))}
-
-          {["reconciles", "differs"].includes((data as InsightResult & { checked?: { status: string } | null }).checked?.status ?? "") && (
-            <p className={`text-[12px] ${(data as InsightResult & { checked?: { status: string } | null }).checked?.status === "differs" ? "text-late" : "text-muted"}`} data-testid={`checked-${item.id}`}>
-              Checked: {(data as InsightResult & { checked?: { says: string } | null }).checked?.says}
-            </p>
-          )}
 
           {(item.fixed_dates || filtered) && (
             <p className="flex flex-wrap items-center gap-x-2 text-[12px] text-muted">
@@ -1142,13 +2432,25 @@ export const InsightTile = memo(function InsightTile({
           {/* Multi-dimension Why? attribution panel */}
           {hasMeasureWhy && whyOpen && (
             <div className="rounded-lg border border-border/70 bg-bg/70 p-3" data-testid={`why-panel-${item.id}`}>
-              <WhyDidItChange id={item.id} testId={`why-${item.id}`} autoStart />
+              <WhyDidItChange
+                id={item.id}
+                testId={`why-${item.id}`}
+                autoStart
+                currency={data?.drawn?.currency ?? null}
+              />
             </div>
           )}
 
-          {/* Quiet 1-Line Studio Footer: Show SQL | Table | Export | Metadata | Details | Refresh */}
-          <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
-            <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-faint tabular-nums">
+          {/* Quiet 1-Line Studio Footer: hidden during Customize mode so S/M/L/Full never collides with Details / Show all */}
+          {!arrange && (() => {
+            const chartForControls =
+              (effectiveDrawn && effectiveDrawn.kind !== "table" ? effectiveDrawn : null) ??
+              (effectiveOwn?.kind === "chart" ? effectiveOwn.drawn : null);
+            const hasChartView = Boolean(!data.not_measurable && (chartForControls || (data.drawn && data.drawn.kind !== "table")));
+            const exportChart = chartForControls ?? (data.drawn && data.drawn.kind !== "table" ? data.drawn : null);
+            return (
+          <footer className="tile-foot mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 pr-7" title={asOfTitle}>
+            <div className="foot-l flex flex-wrap items-center gap-1.5 text-[12px] text-faint tabular-nums">
               {data.sql && (
                 <button
                   type="button"
@@ -1162,10 +2464,10 @@ export const InsightTile = memo(function InsightTile({
                   title="Show governed SQL query"
                 >
                   <Code2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  Show SQL
+                  SQL
                 </button>
               )}
-              {data.drawn && !data.not_measurable && data.drawn.kind !== "table" && (
+              {hasChartView && (
                 <div
                   role="group"
                   aria-label={`View mode for ${item.title}`}
@@ -1175,7 +2477,7 @@ export const InsightTile = memo(function InsightTile({
                   <button
                     type="button"
                     aria-pressed={view === "chart"}
-                    onClick={() => setView("chart")}
+                    onClick={() => preserveScroll(() => setView("chart"))}
                     className={cn(
                       "inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium transition-colors cursor-pointer",
                       view === "chart" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
@@ -1188,7 +2490,7 @@ export const InsightTile = memo(function InsightTile({
                   <button
                     type="button"
                     aria-pressed={view === "table"}
-                    onClick={() => setView("table")}
+                    onClick={() => preserveScroll(() => setView("table"))}
                     className={cn(
                       "inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium transition-colors cursor-pointer",
                       view === "table" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
@@ -1200,10 +2502,10 @@ export const InsightTile = memo(function InsightTile({
                   </button>
                 </div>
               )}
-              {data.drawn && !data.not_measurable && (
-                <span className="inline-flex items-center">
+              {exportChart && !data.not_measurable && (
+                <span className="foot-export inline-flex items-center">
                   <ChartSaves
-                    chart={all ? data.drawn : topOf(data.drawn)}
+                    chart={all ? exportChart : topOf(exportChart)}
                     figure={here}
                     label="Export"
                     align="left"
@@ -1213,7 +2515,7 @@ export const InsightTile = memo(function InsightTile({
                 </span>
               )}
               {footerMeta.length > 0 && (
-                <span className="ml-1 inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className="foot-meta ml-1 inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   {footerMeta.map((meta, idx) => (
                     <span key={idx} className="inline-flex items-center gap-2">
                       {idx > 0 && <span className="h-3 w-px bg-border" aria-hidden />}
@@ -1223,31 +2525,42 @@ export const InsightTile = memo(function InsightTile({
                 </span>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="foot-r flex flex-wrap items-center gap-1">
               {isCut && view === "chart" && (
                 <button
                   type="button"
-                  className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] font-medium text-accent hover:bg-hover cursor-pointer"
-                  onClick={() => setAll((a) => !a)}
+                  className="foot-all inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] font-medium text-accent hover:bg-hover cursor-pointer"
+                  onClick={() => preserveScroll(() => setAll((a) => !a))}
                 >
-                  {all ? `Show top ${TOP}` : `Show all ${totalPoints}`}
+                  {all ? (isTimeSeries ? `Show last ${TOP}` : `Show top ${TOP}`) : `Show all ${totalPoints}`}
                 </button>
               )}
               <Link
                 prefetch={false}
                 href={`/ask?q=${encodeURIComponent(askAbout(item.title))}`}
-                className="inline-flex h-6 items-center rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg"
+                onClick={() =>
+                  portToAsk(
+                    insightTilePortPayload(
+                      { id: item.id, title: item.title, group: item.group },
+                      data ?? undefined,
+                      { autoSubmit: true, matchQuery: askAbout(item.title) },
+                    ),
+                  )
+                }
+                aria-label="Ask about this"
+                title="Ask about this chart"
+                className="foot-ask inline-flex h-6 items-center rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg"
               >
-                Ask about this
+                Ask
               </Link>
               <button
                 type="button"
                 className="inline-flex h-6 items-center rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
                 aria-expanded={open}
-                onClick={() => {
+                onClick={() => preserveScroll(() => {
                   setOpen((o) => !o);
                   setSqlDirect(false);
-                }}
+                })}
               >
                 {open ? "Hide details" : "Details"}
               </button>
@@ -1260,62 +2573,168 @@ export const InsightTile = memo(function InsightTile({
                 aria-label="Refresh"
                 title="Refresh"
                 onClick={() => { setFiltered(false); retry(); }}
-                className="inline-flex size-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                className="foot-refresh inline-flex size-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg cursor-pointer"
               >
                 <RotateCw className={cn("size-3", refreshing && "animate-spin")} strokeWidth={2} aria-hidden />
                 <span className="sr-only">Refresh</span>
               </button>
             </div>
           </footer>
+            );
+          })()}
 
-          {/* Details / Governed Definition, SQL & Filters Drawer */}
-          {open && (
-            <div className="space-y-2.5 border-t border-border/60 pt-2.5" data-testid="insight-definition">
-              {item.measure && typeof item.measure === "object" && (item.measure.name || item.measure.definition) && (
-                <div className="text-[12px] leading-5 text-muted [&_dl]:text-[12px] [&_[data-testid='verified-measure-badge']]:hidden">
-                  <DefinitionLines definitions={[item.measure]} testId={`measure-definition-${item.id}`} />
+          {/* Details / Plain-English Definition, Deep Research, Follow-up, Data Table & Collapsible Technical SQL/Lineage */}
+          {open && (() => {
+            const plainDefinition =
+              (item.measure && typeof item.measure === "object" && item.measure.definition)
+                ? item.measure.definition.trim()
+                : "";
+            const rawAbout = (data.about ?? "").trim();
+            const showAbout = Boolean(
+              !infoOpen &&
+              rawAbout &&
+              !data.not_measurable &&
+              (!plainDefinition || !rawAbout.toLowerCase().startsWith(plainDefinition.toLowerCase().slice(0, 48))),
+            );
+            const checkedObj = (data as InsightResult & { checked?: { status: string; says: string } | null }).checked ?? null;
+            const hasChecked = Boolean(checkedObj && ["reconciles", "differs"].includes(checkedObj.status));
+            return (
+            <div className="space-y-3 border-t border-border/60 pt-3" data-testid="insight-definition">
+              {/* Clean plain-English summary without raw version hashes or duplicated text */}
+              {(plainDefinition || showAbout) && (
+                <div className="space-y-1 text-[12.5px] leading-5 text-muted">
+                  {plainDefinition && (
+                    <p className="text-fg/90">
+                      {plainDefinition}
+                      {item.measure?.owner ? (
+                        <>
+                          {" "}
+                          <span className="ml-1 text-[11.5px] text-faint">
+                            ({item.measure.owner}{asOfDate ? ` · As of ${formatDate(asOfDate, { short: true })}` : ""})
+                          </span>
+                        </>
+                      ) : null}
+                    </p>
+                  )}
+                  {showAbout && <p>{rawAbout}</p>}
                 </div>
               )}
-              {!infoOpen && data.about && !data.not_measurable && (
-                <p className="text-[12.5px] leading-5 text-muted">{data.about}</p>
-              )}
-              {work && (
-                <ShowWork
-                  key={round}
-                  work={work}
-                  testId={`insight-work-${item.id}`}
-                  read={async (edits) => {
-                    setData(await readInsightFiltered(item.id, edits));
-                    setFiltered(true);
-                  }}
-                  onReset={() => {
-                    setFiltered(false);
-                    retry();
-                  }}
+
+              {/* Deep Research (Why? / Forecast / Anomalies) + Accuracy Feedback */}
+              {!data.not_measurable && (
+                <DeepResearchPanel
+                  item={item}
+                  data={data}
+                  initialMode={researchInitialMode}
+                  hasMeasureWhy={hasMeasureWhy}
+                  onAskPrompt={(prompt) => setQueuedFollowUp(prompt)}
+                  onPreserveScroll={preserveScroll}
                 />
               )}
-              {sqlDirect ? (
-                <div className="space-y-1 text-[12px]" data-testid={`insight-query-${item.id}`}>
-                  <div className="text-[11.5px] font-medium text-muted">Governed SQL query</div>
-                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-md border border-border bg-bg p-2.5 font-mono text-[11.5px] text-fg">
-                    {data.sql}
-                  </pre>
-                </div>
-              ) : (
-                <QueryToggle sql={data.sql} testId={`insight-query-${item.id}`} />
+
+              {/* Conversational Multi-Turn Follow-up Refinement Bar */}
+              {!data.not_measurable && (
+                <TileFollowUpBar
+                  item={item}
+                  data={data}
+                  dimensions={measureDimensions}
+                  onPinned={onRemoved}
+                  externalPrompt={queuedFollowUp}
+                  onConsumedExternal={() => setQueuedFollowUp(null)}
+                  hideWhyChip
+                />
               )}
+
               {data.drawn && !sqlDirect && <Rows data={data} />}
+
+              {/* Explicit Collapsible Technical SQL & Lineage Drawer (raw SQL, version hash, Postgres filters, reconciliation check) */}
+              <div className="rounded-lg border border-border/70 bg-surface/35">
+                <button
+                  type="button"
+                  aria-expanded={techLineageOpen}
+                  onClick={() => preserveScroll(() => setTechLineageOpen((v) => !v))}
+                  data-testid={`technical-lineage-toggle-${item.id}`}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-muted transition-colors hover:text-fg cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Code2 className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
+                    <span>Technical SQL &amp; lineage</span>
+                  </span>
+                  <ChevronDown
+                    className={cn("size-3.5 shrink-0 text-faint transition-transform", techLineageOpen && "rotate-180")}
+                    strokeWidth={2}
+                    aria-hidden
+                  />
+                </button>
+                {techLineageOpen && (
+                  <div className="space-y-3 border-t border-border/60 p-3" data-testid={`technical-lineage-body-${item.id}`}>
+                    {item.measure && typeof item.measure === "object" && (item.measure.name || item.measure.definition) && (
+                      <div className="text-[12px] leading-5 text-muted [&_dl]:text-[12px] [&_[data-testid='verified-measure-badge']]:hidden">
+                        <DefinitionLines definitions={[item.measure]} testId={`measure-definition-${item.id}`} />
+                      </div>
+                    )}
+                    <SqlLineageInspector
+                      item={item}
+                      data={data}
+                      sqlExpandedDefault={sqlDirect}
+                      onRefresh={() => {
+                        setFiltered(false);
+                        retry();
+                      }}
+                      refreshing={refreshing}
+                    />
+                    {hasChecked && checkedObj && (
+                      <p
+                        className={cn("text-[12px]", checkedObj.status === "differs" ? "text-late" : "text-muted")}
+                        data-testid={`checked-${item.id}`}
+                      >
+                        Checked: {tidyNumbers(checkedObj.says ?? "")}
+                      </p>
+                    )}
+                    {work && (
+                      <ShowWork
+                        key={round}
+                        work={work}
+                        testId={`insight-work-${item.id}`}
+                        read={async (edits) => {
+                          setData(await readInsightFiltered(item.id, edits));
+                          setFiltered(true);
+                        }}
+                        onReset={() => {
+                          setFiltered(false);
+                          retry();
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {onSetTrigger && (
+                <div className="flex items-center justify-end border-t border-border/60 pt-2 pr-7">
+                  <button
+                    type="button"
+                    onClick={onSetTrigger}
+                    data-testid={`details-trigger-${item.id}`}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg hover:border-border-strong hover:bg-hover cursor-pointer"
+                  >
+                    <Bell className="size-3.5 shrink-0 text-muted" strokeWidth={2} aria-hidden />
+                    Set alert or trigger
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+            );
+          })()}
         </div>
       )}
 
-      {/* Corner Drag-to-Resize Handle (pointer-only, zero conflicting onClick!) + Live Liquid Glass Ghost Badge */}
+      {/* Corner Drag-to-Resize Handle (pointer-only, separated cleanly from tile-foot via pr-7) */}
       {onResize && (
         <>
           {resizingNow && (
             <div
-              className="liquid-glass-dock pointer-events-none absolute right-3 bottom-3 z-20 inline-flex items-center gap-2 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-fg tabular-nums"
+              className="pointer-events-none absolute right-3 bottom-3 z-20 inline-flex items-center gap-2 rounded-lg border border-border-strong bg-bg px-2.5 py-1 text-[11.5px] font-medium text-fg shadow-md tabular-nums"
               data-testid={`resize-preview-${item.id}`}
             >
               <span>{formatResizeBadge(effectiveSize, effectiveHeight).replace(/\s*\u00b7\s*/g, " / ")}</span>
@@ -1330,11 +2749,11 @@ export const InsightTile = memo(function InsightTile({
             title="Drag corner to resize width and height"
             data-testid={`resize-handle-${item.id}`}
             className={cn(
-              "absolute right-1 bottom-1 inline-flex size-6 touch-none cursor-nwse-resize items-end justify-end rounded p-1 text-faint transition-opacity hover:text-fg",
+              "absolute right-1 bottom-1 inline-flex size-5 touch-none cursor-nwse-resize items-end justify-end rounded p-0.5 text-faint transition-opacity hover:text-fg",
               arrange || resizingNow ? "opacity-100 text-muted" : "opacity-0 group-hover/tile:opacity-85 focus-visible:opacity-100",
             )}
           >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden>
+            <svg width="10" height="10" viewBox="0 0 11 11" fill="none" aria-hidden>
               <path d="M10 1.5L1.5 10M10 5.5L5.5 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
           </button>
@@ -1569,7 +2988,12 @@ export function InsightsDashboard({
   onArrange,
   editing: controlledEditing,
   onEditingChange,
+  roles,
+  initialFocusId,
+  portRequest = false,
 }: {
+  /** The reader's work roles: they choose the starting canvas until the reader arranges their own. */
+  roles?: string[];
   list: InsightList;
   onChanged: () => void;
   feed?: Record<string, TileEntry>;
@@ -1577,7 +3001,10 @@ export function InsightsDashboard({
   onArrange?: (order: string[], hidden: string[]) => void;
   editing?: boolean;
   onEditingChange?: (next: boolean) => void;
+  initialFocusId?: string | null;
+  portRequest?: boolean;
 }) {
+  const tabsGlass = useGlass<HTMLDivElement>({ bezel: 10, depth: 30, blur: 3.5, saturate: 1.9, legible: 0, bright: 1.04, dispersion: 0.04 });
   const [localEditing, setLocalEditing] = useState(false);
   const editing = controlledEditing ?? localEditing;
   const toggleEditing = () => {
@@ -1588,9 +3015,40 @@ export function InsightsDashboard({
 
   const [activeTab, setActiveTab] = useState<InsightsTab>("dashboard");
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [genieSpaceOpen, setGenieSpaceOpen] = useState(false);
   const [createInsightOpen, setCreateInsightOpen] = useState(false);
+  const [portedTile, setPortedTile] = useState<InsightsPortPayload | null>(null);
+  const handledPortRef = useRef(false);
+
+  useEffect(() => {
+    if (!portRequest || handledPortRef.current) return;
+    handledPortRef.current = true;
+    const ported = consumeInsightsPort();
+    if (!ported) return;
+    setPortedTile(ported);
+    setCreateInsightOpen(true);
+  }, [portRequest]);
   const [createTriggerOpen, setCreateTriggerOpen] = useState(false);
+  const [triggerMeasureName, setTriggerMeasureName] = useState<string | undefined>(undefined);
+  const openTriggerFor = useCallback((name?: string) => {
+    setTriggerMeasureName(name);
+    setCreateTriggerOpen(true);
+  }, []);
+  const [askOpen, setAskOpen] = useState(false);
+  const [queuedAskPrompt, setQueuedAskPrompt] = useState<{ id: number; text: string } | null>(null);
+  const runSampleQuestion = useCallback((question: string) => {
+    setAskOpen(true);
+    setQueuedAskPrompt({ id: Date.now(), text: question });
+  }, []);
+  const dimensionsByMeasure = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const m of list.measures ?? []) {
+      if (m.dimensions?.length) map.set(m.id, m.dimensions);
+    }
+    return map;
+  }, [list.measures]);
   const [bento, setBento] = useState<BentoState>(() => loadBentoState());
+  const [optimisticItems, setOptimisticItems] = useState<InsightInfo[]>([]);
   const updateBento = useCallback((updater: (prev: BentoState) => BentoState) => {
     setBento((prev) => {
       const next = updater(prev);
@@ -1607,10 +3065,17 @@ export function InsightsDashboard({
   const localHiddenSet = useMemo(() => new Set(bento.hidden), [bento.hidden]);
   const activeOrder = liveDragOrder ?? bento.order;
 
+  const mergedItems = useMemo(() => {
+    if (optimisticItems.length === 0) return list.items;
+    const existing = new Set(list.items.map((it) => it.id));
+    const extras = optimisticItems.filter((it) => !existing.has(it.id));
+    return extras.length > 0 ? [...list.items, ...extras] : list.items;
+  }, [list.items, optimisticItems]);
+
   const visibleItems = useMemo(() => {
-    const remaining = list.items.filter((it) => !localHiddenSet.has(it.id));
+    const remaining = mergedItems.filter((it) => !localHiddenSet.has(it.id));
     return applyBentoOrder(remaining, activeOrder);
-  }, [list.items, localHiddenSet, activeOrder]);
+  }, [mergedItems, localHiddenSet, activeOrder]);
 
   // Curated executive canvas mode when the library spans multiple domains with >8 tiles
   const supportsCuratedCanvas = useMemo(() => {
@@ -1619,13 +3084,14 @@ export function InsightsDashboard({
     return distinctGroups.size > 1;
   }, [visibleItems]);
 
+  // the reader's work roles (given by the page) pick the starting canvas until they arrange their own
   const effectiveCanvasIds = useMemo(() => {
     if (bento.canvasIds !== undefined) {
       const validIds = new Set(visibleItems.map((it) => it.id));
       return bento.canvasIds.filter((id) => validIds.has(id));
     }
-    return pickDefaultCanvasIds(visibleItems, DEFAULT_CANVAS_TILES);
-  }, [bento.canvasIds, visibleItems]);
+    return roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
+  }, [bento.canvasIds, visibleItems, roles]);
 
   const canvasIdSet = useMemo(() => new Set(effectiveCanvasIds), [effectiveCanvasIds]);
   const canvasItems = useMemo(() => {
@@ -1633,6 +3099,14 @@ export function InsightsDashboard({
     const picked = effectiveCanvasIds.map((id) => byId.get(id)).filter((x): x is InsightInfo => Boolean(x));
     return applyBentoOrder(picked, activeOrder);
   }, [visibleItems, effectiveCanvasIds, activeOrder]);
+
+  const canvasBalancedSizes = useMemo(() => {
+    const results: Record<string, InsightResult | null | undefined> = {};
+    for (const it of canvasItems) {
+      results[it.id] = feed?.[it.id]?.result ?? null;
+    }
+    return balanceCanvasSizes(canvasItems, results, bento.sizes);
+  }, [canvasItems, feed, bento.sizes]);
 
   const combinedHiddenItems = useMemo(() => {
     const byId = new Map<string, InsightInfo>();
@@ -1666,12 +3140,22 @@ export function InsightsDashboard({
     [updateBento],
   );
 
+  const handleChartKind = useCallback(
+    (id: string, chartKind: TileChartKind) => {
+      updateBento((prev) => ({
+        ...prev,
+        chartKinds: { ...(prev.chartKinds ?? {}), [id]: chartKind },
+      }));
+    },
+    [updateBento],
+  );
+
   const handleToggleCanvasItem = useCallback(
     (item: InsightInfo) => {
       updateBento((prev) => {
-        const current = prev.canvasIds && prev.canvasIds.length > 0
+        const current = prev.canvasIds !== undefined
           ? prev.canvasIds
-          : pickDefaultCanvasIds(visibleItems, DEFAULT_CANVAS_TILES);
+          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
         const exists = current.includes(item.id);
         const nextCanvas = exists
           ? current.filter((x) => x !== item.id)
@@ -1679,17 +3163,32 @@ export function InsightsDashboard({
         return { ...prev, canvasIds: nextCanvas };
       });
     },
-    [updateBento, visibleItems],
+    [updateBento, visibleItems, roles],
   );
 
   const handleRemoveFromCanvas = useCallback(
     (id: string) => {
       updateBento((prev) => {
-        const current = prev.canvasIds && prev.canvasIds.length > 0
+        const current = prev.canvasIds !== undefined
           ? prev.canvasIds
-          : pickDefaultCanvasIds(visibleItems, DEFAULT_CANVAS_TILES);
+          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
         return { ...prev, canvasIds: current.filter((x) => x !== id) };
       });
+    },
+    [updateBento, visibleItems, roles],
+  );
+
+  const handleClearCanvas = useCallback(() => {
+    updateBento((prev) => ({ ...prev, canvasIds: [] }));
+  }, [updateBento]);
+
+  const handleApplyPreset = useCallback(
+    (presetIds: readonly string[]) => {
+      const valid = new Set(visibleItems.map((it) => it.id));
+      const picked = presetIds.filter((id) => valid.has(id));
+      if (picked.length > 0) {
+        updateBento((prev) => ({ ...prev, canvasIds: picked }));
+      }
     },
     [updateBento, visibleItems],
   );
@@ -1914,49 +3413,33 @@ export function InsightsDashboard({
   const measureGroups = allGroups.filter(([g]) => /^Measures:\s*/i.test(g));
   const totalMeasures = measureGroups.reduce((n, [, items]) => n + items.length, 0);
   const catalogMeasuresCount = Math.max((list.measures ?? []).length, totalMeasures);
-  const categoryOf = (group: string) => group.replace(/^Measures:\s*/i, "");
-  const PRIMARY_ORDER = [
-    "Pinned by you",
-    "Finance",
-    "Sales",
-    "Purchasing",
-    "Operations",
-    "Quality",
-    "Customer Service",
-    "Customers",
-    "Decisions",
-    "Team",
-  ];
-  const ALL_SECTION_ORDER = [
-    "Pinned by you",
-    "Finance",
-    "Sales",
-    "Purchasing",
-    "Operations",
-    "Quality",
-    "Customer Service",
-    "Customers",
-    "Decisions",
-    "Team",
-  ];
+  const categoryOf = (group: string) => normalizeInsightDomain(group);
   const sectionRank = (cat: string) => {
-    const idx = ALL_SECTION_ORDER.indexOf(cat);
-    return idx >= 0 ? idx : ALL_SECTION_ORDER.length;
+    const idx = DOMAIN_ORDER.indexOf(cat);
+    return idx >= 0 ? idx : DOMAIN_ORDER.length;
   };
-  const orderedGroups = useMemo(
-    () =>
-      [...allGroups].sort(([ga], [gb]) => {
-        const ra = sectionRank(categoryOf(ga));
-        const rb = sectionRank(categoryOf(gb));
-        if (ra !== rb) return ra - rb;
-        const ma = /^Measures:\s*/i.test(ga) ? 1 : 0;
-        const mb = /^Measures:\s*/i.test(gb) ? 1 : 0;
-        if (ma !== mb) return ma - mb;
-        return 0;
-      }),
+  const orderedGroups = useMemo(() => {
+    // Merge groups that map to the same canonical domain + kind (charts vs governed measures)
+    const merged = new Map<string, InsightInfo[]>();
+    for (const [g, items] of allGroups) {
+      const cat = categoryOf(g);
+      const isMeasure = /^Measures:\s*/i.test(g);
+      const key = isMeasure ? `Measures: ${cat}` : cat;
+      const existing = merged.get(key);
+      if (existing) existing.push(...items);
+      else merged.set(key, [...items]);
+    }
+    return [...merged.entries()].sort(([ga], [gb]) => {
+      const ra = sectionRank(categoryOf(ga));
+      const rb = sectionRank(categoryOf(gb));
+      if (ra !== rb) return ra - rb;
+      const ma = /^Measures:\s*/i.test(ga) ? 1 : 0;
+      const mb = /^Measures:\s*/i.test(gb) ? 1 : 0;
+      if (ma !== mb) return ma - mb;
+      return ga.localeCompare(gb);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allGroups],
-  );
+  }, [allGroups]);
   const categories = useMemo(() => {
     const seen = new Map<string, { charts: number; measures: number }>();
     for (const [g, items] of orderedGroups) {
@@ -1967,8 +3450,8 @@ export function InsightsDashboard({
       seen.set(cat, cur);
     }
     const keys = [...seen.keys()].sort((a, b) => {
-      const ia = PRIMARY_ORDER.indexOf(a);
-      const ib = PRIMARY_ORDER.indexOf(b);
+      const ia = DOMAIN_ORDER.indexOf(a);
+      const ib = DOMAIN_ORDER.indexOf(b);
       if (ia >= 0 && ib >= 0) return ia - ib;
       if (ia >= 0) return -1;
       if (ib >= 0) return 1;
@@ -2084,6 +3567,14 @@ export function InsightsDashboard({
     }, 30);
   };
 
+  const focusedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialFocusId || focusedRef.current === initialFocusId) return;
+    if (!visibleItems.some((it) => it.id === initialFocusId)) return;
+    focusedRef.current = initialFocusId;
+    jumpToTile(initialFocusId);
+  }); // eslint-disable-line react-hooks/exhaustive-deps
+
   const bentoCustom = isBentoCustomized(bento);
 
   return (
@@ -2094,6 +3585,7 @@ export function InsightsDashboard({
         data-testid="insights-view-tabs"
       >
         <div
+          ref={tabsGlass}
           role="tablist"
           aria-label="Analytics studio views"
           className="liquid-glass-pill inline-flex items-center gap-0.5 overflow-x-auto rounded-lg p-0.5"
@@ -2145,6 +3637,11 @@ export function InsightsDashboard({
             role="tab"
             aria-selected={activeTab === "ontology"}
             onClick={() => setActiveTab("ontology")}
+            {...(activeTab !== "ontology"
+              ? hoverPrefetchProps("insights-tab:ontology", () => {
+                  void loadOntologyAndMeasuresPanel();
+                })
+              : {})}
             data-testid="tab-ontology"
             className={cn(
               "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
@@ -2160,6 +3657,13 @@ export function InsightsDashboard({
             role="tab"
             aria-selected={activeTab === "monitors"}
             onClick={() => setActiveTab("monitors")}
+            {...(activeTab !== "monitors"
+              ? hoverPrefetchProps("insights-tab:monitors", () => {
+                  void loadInsightNewsList();
+                  void loadBenchmarksPanel();
+                  void loadMonitorsAndBriefsPanel();
+                })
+              : {})}
             data-testid="tab-monitors"
             className={cn(
               "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
@@ -2174,41 +3678,93 @@ export function InsightsDashboard({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1">
           {activeTab === "dashboard" && list.scope === "self" && (
-            <p className="text-[12px] text-muted">The team views show your own row only.</p>
+            <p className="mr-2 text-[12px] text-muted">The team views show your own row only.</p>
           )}
+          <button
+            type="button"
+            aria-expanded={askOpen}
+            aria-label="Ask about your numbers"
+            onClick={() => setAskOpen((v) => !v)}
+            {...hoverPrefetchProps("insights-chunk:ask", () => {
+              void loadInsightsAsk();
+            })}
+            data-testid="toggle-insights-ask"
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+              askOpen
+                ? "border-accent bg-accent-soft text-accent"
+                : "border-transparent text-muted hover:border-border hover:bg-hover hover:text-fg",
+            )}
+          >
+            <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
+            Ask
+          </button>
+          <button
+            type="button"
+            onClick={() => setGenieSpaceOpen(true)}
+            {...hoverPrefetchProps("insights-chunk:guide", () => {
+              void loadGenieSpaceDrawer();
+            })}
+            data-testid="open-genie-space"
+            title="Workspace instructions, sample questions, and glossary"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
+          >
+            <BookOpen className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
+            Guide
+          </button>
           {visibleItems.length > 0 && (
             <button
               type="button"
               onClick={() => setLibraryOpen(true)}
+              {...hoverPrefetchProps("insights-chunk:library", () => {
+                void loadWidgetLibraryDrawer();
+              })}
               data-testid="open-widget-library"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover cursor-pointer"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
             >
               <Plus className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
               Add widget
             </button>
           )}
-          <button
+          {activeTab !== "monitors" && <button
             type="button"
             onClick={() => setCreateTriggerOpen(true)}
+            {...hoverPrefetchProps("insights-chunk:trigger", () => {
+              void loadCreateTriggerModal();
+            })}
             data-testid="new-trigger-btn"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover cursor-pointer"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
           >
             <Bell className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
             Set trigger
-          </button>
+          </button>}
           <button
             type="button"
             onClick={() => setCreateInsightOpen(true)}
+            {...hoverPrefetchProps("insights-chunk:create", () => {
+              void loadCreateInsightModal();
+            })}
             data-testid="new-chart-link"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-3 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 cursor-pointer"
+            className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-3 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 cursor-pointer"
           >
-            <Sparkles className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
             New insight
           </button>
         </div>
       </div>
+
+      {askOpen && (
+        <div className="rounded-xl border border-border/80 bg-surface/60 p-4" data-testid="insights-ask-panel">
+          <SafeBoundary label="Ask about your numbers">
+            <InsightsAsk
+              onPinned={onChanged}
+              queuedPrompt={queuedAskPrompt}
+              onConsumedPrompt={() => setQueuedAskPrompt(null)}
+            />
+          </SafeBoundary>
+        </div>
+      )}
 
       {activeTab === "ontology" ? (
         <OntologyAndMeasuresPanel
@@ -2217,14 +3773,27 @@ export function InsightsDashboard({
           canvasIdSet={canvasIdSet}
           onToggleCanvas={handleToggleCanvasItem}
           onJumpToTile={jumpToTile}
+          onChanged={onChanged}
         />
       ) : activeTab === "monitors" ? (
-        <div data-testid="monitors-quality-panel">
+        <div className="space-y-8" data-testid="monitors-quality-panel">
+          <SafeBoundary label="Scheduled findings">
+            <InsightNewsList />
+          </SafeBoundary>
           <BenchmarksPanel
             list={list}
             monitorLine={monitorLine}
             onJumpToTile={jumpToTile}
           />
+          <div className="border-t border-border pt-6">
+            <SafeBoundary label="Saved briefs">
+              <MonitorsAndBriefsPanel
+                list={list}
+                monitorLine={monitorLine}
+                onJumpToTile={jumpToTile}
+              />
+            </SafeBoundary>
+          </div>
         </div>
       ) : (
         <>
@@ -2247,10 +3816,10 @@ export function InsightsDashboard({
           {effectiveCategory !== "Canvas" && (allGroups.length > 2 || supportsCuratedCanvas) && (
             <nav
               aria-label="Groups"
-              className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border bg-canvas/95 py-2"
+              className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border bg-canvas/95 py-2"
               data-testid="insight-groups"
             >
-              <div role="tablist" aria-label="Categories" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-0.5">
+              <div role="tablist" aria-label="Categories" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   role="tab"
@@ -2282,12 +3851,12 @@ export function InsightsDashboard({
                   </button>
                 ))}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="ml-auto flex shrink-0 items-center gap-2">
                 {supportsCuratedCanvas && (
                   <label className="relative flex h-7 items-center rounded-md border border-border bg-bg px-2 text-[12px] focus-within:border-border-strong">
                     <Search className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
                     <input
-                      type="search"
+                      type="text"
                       value={allViewsQuery}
                       onChange={(e) => setAllViewsQuery(e.target.value)}
                       placeholder="Filter views"
@@ -2295,6 +3864,17 @@ export function InsightsDashboard({
                       data-testid="all-views-search"
                       className="ml-1.5 w-32 bg-transparent text-fg outline-none focus-visible:outline-none placeholder:text-faint sm:w-40"
                     />
+                    {allViewsQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setAllViewsQuery("")}
+                        aria-label="Clear view filter"
+                        data-testid="all-views-search-clear"
+                        className="ml-1 inline-flex size-4 shrink-0 items-center justify-center rounded text-faint hover:text-fg cursor-pointer"
+                      >
+                        <X className="size-3" strokeWidth={2} aria-hidden />
+                      </button>
+                    )}
                   </label>
                 )}
                 {totalMeasures > 0 && (
@@ -2313,7 +3893,11 @@ export function InsightsDashboard({
                     <ChevronDown className={cn("size-3.5 text-muted transition-transform", measuresOpen && "rotate-180")} strokeWidth={2} aria-hidden />
                   </button>
                   {measuresOpen && (
-                    <div className="liquid-glass-dock absolute right-0 z-30 mt-1.5 w-[340px] max-w-[calc(100vw-2rem)] rounded-lg p-3 shadow-pop" data-testid="measures-drawer">
+                    <div
+                      style={{ backgroundColor: "var(--bg, #ffffff)" }}
+                      className="absolute right-0 z-30 mt-1.5 w-[340px] max-w-[calc(100vw-2rem)] rounded-lg border border-border-strong bg-bg p-3 shadow-xl"
+                      data-testid="measures-drawer"
+                    >
                       <label className="flex h-8 items-center gap-2 rounded-lg border border-border bg-bg/90 px-2.5 text-[12.5px] focus-within:border-accent">
                         <Search className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
                         <input
@@ -2399,62 +3983,82 @@ export function InsightsDashboard({
           {/* Unified Curated Executive Canvas OR 12-Column Responsive Bento Grid per Domain */}
           {effectiveCategory === "Canvas" ? (
             <section className="space-y-3" aria-label="Canvas" data-testid="curated-canvas">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
-                <span className="inline-flex flex-wrap items-center gap-2.5">
-                  <span className="tabular-nums">Showing {canvasItems.length} of {visibleItems.length} widgets</span>
-                  <span className="h-3 w-px bg-border" aria-hidden />
-                  <span>Drag any handle to reorder or drag bottom-right corners to resize.</span>
-                </span>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setLibraryOpen(true)}
-                    className="font-medium text-accent hover:underline cursor-pointer"
-                  >
-                    + Add from library ({visibleItems.length - canvasItems.length} available)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("ontology")}
-                    className="text-muted hover:text-fg hover:underline cursor-pointer"
-                  >
-                    Measures &amp; lineage
-                  </button>
-                </div>
-              </div>
+              <CanvasMicroRow
+                shown={canvasItems.length}
+                spare={visibleItems.length - canvasItems.length}
+                onLibrary={() => setLibraryOpen(true)}
+                onLineage={() => setActiveTab("ontology")}
+                onClear={canvasItems.length > 0 ? handleClearCanvas : undefined}
+              />
               {canvasItems.length === 0 ? (
-                <div className="rounded-lg border border-border/80 bg-surface/50 p-8 text-center space-y-2">
-                  <p className="text-[13.5px] font-medium text-fg">Your canvas is empty</p>
-                  <p className="text-[12.5px] text-muted">Pick charts or governed measures from the widget library to build your view.</p>
-                  <button
-                    type="button"
-                    onClick={() => setLibraryOpen(true)}
-                    className="mt-1 inline-flex h-8 items-center gap-1.5 rounded-md bg-fg px-3 text-[12.5px] font-medium text-bg hover:opacity-90 cursor-pointer"
-                  >
-                    <Plus className="size-3.5" aria-hidden />
-                    Add widgets
-                  </button>
+                <div className="rounded-2xl border border-border/80 bg-surface/60 p-8 text-center space-y-4" data-testid="empty-canvas-builder">
+                  <div className="space-y-1">
+                    <p className="text-[15px] font-semibold text-fg">Build your own canvas</p>
+                    <p className="text-[13px] text-muted">Start clean: pick the exact charts you care about, create a custom chart, or load an optional starter set.</p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLibraryOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-fg px-3.5 text-[12.5px] font-medium text-bg hover:opacity-90 cursor-pointer"
+                    >
+                      <Plus className="size-3.5" aria-hidden />
+                      Choose charts
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreateInsightOpen(true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-3 text-[12.5px] font-medium text-fg hover:border-border-strong hover:bg-hover cursor-pointer"
+                    >
+                      <Sparkles className="size-3.5" aria-hidden />
+                      Create custom chart
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                    <span className="text-[11.5px] text-muted mr-1">Optional starters:</span>
+                    {STARTER_CANVAS_PRESETS.map((preset) => (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        onClick={() => handleApplyPreset(preset.ids)}
+                        data-testid={`canvas-preset-${preset.key}`}
+                        className="inline-flex h-7 items-center rounded-md border border-border bg-bg px-2.5 text-[12px] text-muted transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
+                <div className="grid grid-cols-1 items-start gap-4 [overflow-anchor:none] lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
                   {canvasItems.map((it) => {
                     const pool = canvasItems.map((x) => x.id);
                     return (
-                      <InsightTile
+                      <SafeBoundary
                         key={it.id}
-                        item={it}
-                        onRemoved={onChanged}
-                        entry={feed?.[it.id]}
-                        streaming={feed ? !!streaming : undefined}
-                        arrange={arrangeOf(it, pool)}
-                        quickDrag={quickDragOf(it, pool)}
-                        sizeOverride={bento.sizes[it.id]}
-                        heightOverride={bento.heights?.[it.id]}
-                        onResize={(sz) => handleResize(it.id, sz)}
-                        onHeightResize={(h) => handleHeightResize(it.id, h)}
-                        onRemoveFromCanvas={() => handleRemoveFromCanvas(it.id)}
-                        fillSolo={canvasItems.length === 1}
-                      />
+                        label={it.title || "Insight tile"}
+                        resetKey={it.id}
+                        className="col-span-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface/70 px-4 py-3 text-[13px] text-muted"
+                      >
+                        <InsightTile
+                          item={it}
+                          onRemoved={onChanged}
+                          entry={feed?.[it.id]}
+                          streaming={feed ? !!streaming : undefined}
+                          arrange={arrangeOf(it, pool)}
+                          quickDrag={quickDragOf(it, pool)}
+                          sizeOverride={bento.sizes[it.id] ?? canvasBalancedSizes[it.id]}
+                          heightOverride={bento.heights?.[it.id]}
+                          chartKindOverride={bento.chartKinds?.[it.id]}
+                          onResize={(sz) => handleResize(it.id, sz)}
+                          onHeightResize={(h) => handleHeightResize(it.id, h)}
+                          onChartKind={(k) => handleChartKind(it.id, k)}
+                          onSetTrigger={() => openTriggerFor(it.measure?.name || it.title)}
+                          onRemoveFromCanvas={() => handleRemoveFromCanvas(it.id)}
+                          fillSolo={canvasItems.length === 1}
+                          measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                        />
+                      </SafeBoundary>
                     );
                   })}
                 </div>
@@ -2473,24 +4077,34 @@ export function InsightsDashboard({
             </div>
           ) : effectiveCategory === "All" && displayedGroups.length >= 2 && displayedGroups.some(([, items]) => items.length === 1) ? (
             <section className="space-y-3" aria-label="All dashboard widgets" data-testid="unified-bento-canvas">
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
+              <div className="grid grid-cols-1 items-start gap-4 [overflow-anchor:none] lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
                 {displayedAllItems.map((it) => {
                   const pool = displayedAllItems.map((x) => x.id);
                   return (
-                    <InsightTile
+                    <SafeBoundary
                       key={it.id}
-                      item={it}
-                      onRemoved={onChanged}
-                      entry={feed?.[it.id]}
-                      streaming={feed ? !!streaming : undefined}
-                      arrange={arrangeOf(it, pool)}
-                      quickDrag={quickDragOf(it, pool)}
-                      sizeOverride={bento.sizes[it.id]}
-                      heightOverride={bento.heights?.[it.id]}
-                      onResize={(sz) => handleResize(it.id, sz)}
-                      onHeightResize={(h) => handleHeightResize(it.id, h)}
-                      fillSolo={displayedAllItems.length === 1}
-                    />
+                      label={it.title || "Insight tile"}
+                      resetKey={it.id}
+                      className="col-span-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface/70 px-4 py-3 text-[13px] text-muted"
+                    >
+                      <InsightTile
+                        item={it}
+                        onRemoved={onChanged}
+                        entry={feed?.[it.id]}
+                        streaming={feed ? !!streaming : undefined}
+                        arrange={arrangeOf(it, pool)}
+                        quickDrag={quickDragOf(it, pool)}
+                        sizeOverride={bento.sizes[it.id]}
+                        heightOverride={bento.heights?.[it.id]}
+                        chartKindOverride={bento.chartKinds?.[it.id]}
+                        onResize={(sz) => handleResize(it.id, sz)}
+                        onHeightResize={(h) => handleHeightResize(it.id, h)}
+                        onChartKind={(k) => handleChartKind(it.id, k)}
+                        onSetTrigger={() => openTriggerFor(it.measure?.name || it.title)}
+                        fillSolo={displayedAllItems.length === 1}
+                        measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                      />
+                    </SafeBoundary>
                   );
                 })}
               </div>
@@ -2514,7 +4128,17 @@ export function InsightsDashboard({
                 const cat = categoryOf(group);
                 const catMeta = categories.find((c) => c.cat === cat);
                 const hasBoth = Boolean(catMeta && catMeta.charts > 0 && catMeta.measures > 0);
-                const unitLabel = isMeasureGroup ? (items.length === 1 ? "measure" : "measures") : (items.length === 1 ? "chart" : "charts");
+                const unfilteredGroupTotal = isMeasureGroup ? (catMeta?.measures ?? items.length) : (catMeta?.charts ?? items.length);
+                const matchedGroupTotal =
+                  visibleGroups.find(([g]) => g === group)?.[1].length ?? items.length;
+                const fullGroupTotal = allViewsNeedle ? matchedGroupTotal : unfilteredGroupTotal;
+                const unitLabel = isMeasureGroup ? (fullGroupTotal === 1 ? "measure" : "measures") : (fullGroupTotal === 1 ? "chart" : "charts");
+                const headingText =
+                  effectiveCategory !== "All" && effectiveCategory !== "Canvas" && hasBoth
+                    ? isMeasureGroup
+                      ? "Governed measures"
+                      : "Charts"
+                    : group;
                 const groupPool = items.map((x) => x.id);
                 return (
                   <section
@@ -2524,27 +4148,37 @@ export function InsightsDashboard({
                     aria-label={group}
                   >
                     <h2 className="flex items-baseline gap-2 border-b border-border/80 pb-2 text-[14.5px] font-semibold tracking-[-0.02em] text-fg">
-                      <span>{group}</span>
+                      <span>{headingText}</span>
                       <span className="num text-[12px] font-normal text-muted">
-                        {hasBoth ? `${items.length} ${unitLabel}` : items.length}
+                        {hasBoth ? `${fullGroupTotal} ${unitLabel}` : fullGroupTotal}
                       </span>
                     </h2>
-                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
+                    <div className="grid grid-cols-1 items-start gap-4 [overflow-anchor:none] lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
                       {items.map((it) => (
-                        <InsightTile
+                        <SafeBoundary
                           key={it.id}
-                          item={it}
-                          onRemoved={onChanged}
-                          entry={feed?.[it.id]}
-                          streaming={feed ? !!streaming : undefined}
-                          arrange={arrangeOf(it, groupPool)}
-                          quickDrag={quickDragOf(it, groupPool)}
-                          sizeOverride={bento.sizes[it.id]}
-                          heightOverride={bento.heights?.[it.id]}
-                          onResize={(sz) => handleResize(it.id, sz)}
-                          onHeightResize={(h) => handleHeightResize(it.id, h)}
-                          fillSolo={items.length === 1}
-                        />
+                          label={it.title || "Insight tile"}
+                          resetKey={it.id}
+                          className="col-span-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface/70 px-4 py-3 text-[13px] text-muted"
+                        >
+                          <InsightTile
+                            item={it}
+                            onRemoved={onChanged}
+                            entry={feed?.[it.id]}
+                            streaming={feed ? !!streaming : undefined}
+                            arrange={arrangeOf(it, groupPool)}
+                            quickDrag={quickDragOf(it, groupPool)}
+                            sizeOverride={bento.sizes[it.id]}
+                            heightOverride={bento.heights?.[it.id]}
+                            chartKindOverride={bento.chartKinds?.[it.id]}
+                            onResize={(sz) => handleResize(it.id, sz)}
+                            onHeightResize={(h) => handleHeightResize(it.id, h)}
+                            onChartKind={(k) => handleChartKind(it.id, k)}
+                            onSetTrigger={() => openTriggerFor(it.measure?.name || it.title)}
+                            fillSolo={items.length === 1}
+                            measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                          />
+                        </SafeBoundary>
                       ))}
                     </div>
                   </section>
@@ -2572,63 +4206,157 @@ export function InsightsDashboard({
       )}
 
       {/* Floating pointer drag indicator (zero browser screenshot ghost) */}
-      {pointerDrag && (
-        <div
-          data-testid="drag-floating-chip"
-          style={{ left: pointerDrag.x + 14, top: pointerDrag.y + 14 }}
-          className="liquid-glass-dock pointer-events-none fixed z-50 flex items-center gap-2 rounded-lg px-3 py-1.5 text-[12px] font-medium text-fg"
-        >
-          <GripVertical className="size-3.5 text-accent-text" strokeWidth={2} aria-hidden />
-          <span className="max-w-[240px] truncate">{pointerDrag.title}</span>
-        </div>
+      {pointerDrag && (() => {
+        const chip = (
+          <div
+            data-dir="w"
+            data-testid="drag-floating-chip"
+            style={{ left: pointerDrag.x + 14, top: pointerDrag.y + 14 }}
+            className="liquid-glass-dock pointer-events-none fixed z-50 flex items-center gap-2 rounded-lg px-3 py-1.5 text-[12px] font-medium text-fg"
+          >
+            <GripVertical className="size-3.5 text-accent-text" strokeWidth={2} aria-hidden />
+            <span className="max-w-[240px] truncate">{pointerDrag.title}</span>
+          </div>
+        );
+        return typeof document !== "undefined" ? createPortal(chip, document.body) : chip;
+      })()}
+
+      {libraryOpen && (
+        <WidgetLibraryDrawer
+          open={libraryOpen}
+          onClose={() => setLibraryOpen(false)}
+          allItems={visibleItems}
+          canvasIdSet={canvasIdSet}
+          onToggleCanvas={handleToggleCanvasItem}
+          onResetCurated={handleResetCurated}
+        />
       )}
 
-      <WidgetLibraryDrawer
-        open={libraryOpen}
-        onClose={() => setLibraryOpen(false)}
-        allItems={visibleItems}
-        canvasIdSet={canvasIdSet}
-        onToggleCanvas={handleToggleCanvasItem}
-        onResetCurated={handleResetCurated}
-      />
+      {genieSpaceOpen && (
+        <GenieSpaceDrawer
+          open={genieSpaceOpen}
+          onClose={() => setGenieSpaceOpen(false)}
+          list={list}
+          onRunQuestion={runSampleQuestion}
+          onJumpToTile={jumpToTile}
+        />
+      )}
 
-      <CreateInsightModal
-        open={createInsightOpen}
-        onClose={() => setCreateInsightOpen(false)}
-        items={visibleItems}
-        measures={list.measures}
-        canvasIdSet={canvasIdSet}
-        onAddTile={(tileId: string, layout?: CreateInsightLayout) => {
-          const matched = visibleItems.find((it) => it.id === tileId);
-          if (matched && !canvasIdSet.has(tileId)) {
-            handleToggleCanvasItem(matched);
-          }
-          if (layout?.size) {
-            handleResize(tileId, layout.size);
-          }
-          setActiveTab("dashboard");
-          if (supportsCuratedCanvas) setActiveCategory("Canvas");
-        }}
-        onCreated={(created, layout) => {
-          if (!canvasIdSet.has(created.id)) {
-            handleToggleCanvasItem(created);
-          }
-          if (layout?.size) {
-            handleResize(created.id, layout.size);
-          }
-          setActiveTab("dashboard");
-          if (supportsCuratedCanvas) setActiveCategory("Canvas");
-        }}
-      />
+      {createInsightOpen && (
+        <CreateInsightModal
+          open={createInsightOpen}
+          onClose={() => {
+            setCreateInsightOpen(false);
+            setPortedTile(null);
+          }}
+          items={visibleItems}
+          measures={list.measures}
+          canvasIdSet={canvasIdSet}
+          initialMode="custom"
+          initialTitle={portedTile?.title ?? ""}
+          initialPrompt={portedTile?.question || portedTile?.summary || ""}
+          initialSql={portedTile?.sql ?? ""}
+          allowPinToHome
+          onOpenTrigger={(seed) => {
+            setCreateInsightOpen(false);
+            setTriggerMeasureName(seed || undefined);
+            setCreateTriggerOpen(true);
+          }}
+          onAddTile={(tileId: string, layout?: CreateInsightLayout) => {
+            const matched = visibleItems.find((it) => it.id === tileId);
+            if (matched && !canvasIdSet.has(tileId)) {
+              handleToggleCanvasItem(matched);
+            }
+            if (layout?.size) {
+              handleResize(tileId, layout.size);
+            }
+            if (layout?.chartKind) {
+              handleChartKind(tileId, layout.chartKind);
+            }
+            setActiveTab("dashboard");
+            if (supportsCuratedCanvas) setActiveCategory("Canvas");
+          }}
+          onCreated={(created, layout) => {
+            setOptimisticItems((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]));
+            const nextPool = visibleItems.some((x) => x.id === created.id)
+              ? visibleItems
+              : [...visibleItems, created];
+            updateBento((prev) => {
+              const baseCanvas = prev.canvasIds !== undefined
+                ? prev.canvasIds
+                : roleCanvasIds(roles, nextPool, DEFAULT_CANVAS_TILES);
+              const nextCanvas = baseCanvas.includes(created.id) ? baseCanvas : [...baseCanvas, created.id];
+              return {
+                ...prev,
+                hidden: prev.hidden.filter((x) => x !== created.id),
+                canvasIds: nextCanvas,
+                sizes: layout?.size ? { ...prev.sizes, [created.id]: layout.size } : prev.sizes,
+                chartKinds: layout?.chartKind
+                  ? { ...(prev.chartKinds ?? {}), [created.id]: layout.chartKind }
+                  : prev.chartKinds,
+              };
+            });
+            onChanged();
+            setActiveTab("dashboard");
+            const nextDistinctGroups = new Set(nextPool.map((it) => groupKey(it)));
+            if (supportsCuratedCanvas || (nextPool.length > 8 && nextDistinctGroups.size > 1)) {
+              setActiveCategory("Canvas");
+            }
+          }}
+        />
+      )}
 
-      <CreateTriggerModal
-        open={createTriggerOpen}
-        onClose={() => setCreateTriggerOpen(false)}
-        measures={list.measures}
-        onCreated={() => {
-          setActiveTab("monitors");
-        }}
-      />
+      {createTriggerOpen && (
+        <CreateTriggerModal
+          open={createTriggerOpen}
+          onClose={() => {
+            setCreateTriggerOpen(false);
+            setTriggerMeasureName(undefined);
+          }}
+          measures={list.measures}
+          initialMeasureName={triggerMeasureName}
+          onCreated={() => {
+            onChanged();
+            setActiveTab("monitors");
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The canvas's top row, as on a product-analytics dashboard: how many tiles, when they were last
+ *  read (the newest read any tile reports), and Refresh all, Add from library and Lineage on the
+ *  right, quiet until pointed at. */
+function CanvasMicroRow({ shown, spare, onLibrary, onLineage, onClear }: { shown: number; spare: number; onLibrary: () => void; onLineage: () => void; onClear?: () => void }) {
+  const [latest, setLatest] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const seen = (e: Event) => {
+      const t = (e as CustomEvent<string>).detail;
+      if (typeof t === "string") { setLatest((cur) => (!cur || t > cur ? t : cur)); setBusy(false); }
+    };
+    window.addEventListener("workbench:insight-read", seen);
+    const clock = window.setInterval(() => tick((n) => n + 1), 30_000);
+    return () => { window.removeEventListener("workbench:insight-read", seen); window.clearInterval(clock); };
+  }, []);
+  return (
+    <div className="canvas-micro flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted" data-testid="canvas-micro-row">
+      <span className="tabular-nums" title="Drag a tile's handle to reorder it, or its bottom-right corner to resize it">{shown} {shown === 1 ? "tile" : "tiles"} on your canvas{spare > 0 ? ` · ${spare} available in Explore` : ""}</span>
+      <span className="flex flex-wrap items-center gap-1">
+        {latest && <span className="px-1.5 tabular-nums" title={formatDate(latest)}>Read {ago(latest)}</span>}
+        {onClear && (
+          <button type="button" className="micro-act" data-testid="clear-canvas-btn" onClick={onClear}>
+            <X className="size-3" strokeWidth={2} aria-hidden />
+            Clear canvas
+          </button>
+        )}
+        <button type="button" className="micro-act" disabled={busy} onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); window.setTimeout(() => setBusy(false), 20_000); }}>
+          <RotateCw className={cn("size-3", busy && "animate-spin")} strokeWidth={2} aria-hidden />
+          {busy ? "Refreshing" : "Refresh all"}
+        </button>
+      </span>
     </div>
   );
 }

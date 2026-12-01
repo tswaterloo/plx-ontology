@@ -1,30 +1,43 @@
 "use client";
 
 import {
+  Activity,
   AlignLeft,
   ArrowUpRight,
   BarChart3,
+  Bell,
   Check,
+  Circle,
+  CircleDot,
+  Clock,
   Code2,
   Hash,
+  Home,
+  LayoutGrid,
   LineChart,
   Loader2,
   Plus,
   Search,
   Sparkles,
   Table2,
+  TrendingUp,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
-import type { BentoSize } from "@/components/insights/bento-layout";
-import { saveInsight } from "@/lib/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { pinChartSpec, type AskChart } from "@/components/answer-chart";
+import type { BentoSize, TileChartKind } from "@/components/insights/bento-layout";
+import { ask, saveInsight } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import type { InsightInfo, InsightList, InsightSave } from "@/lib/types";
+import { pinToHome } from "@/lib/home-pins";
+import type { Answer, InsightInfo, InsightList, InsightSave } from "@/lib/types";
 
-export type CreateInsightChartKind = "bar" | "horizontal_bar" | "line" | "kpi" | "table";
+export type CreateInsightChartKind = TileChartKind;
+export type CreateInsightChartChoice = "auto" | CreateInsightChartKind;
 export type CreateInsightWidthPreset = "m" | "l" | "full";
+export type CreateInsightDestination = "canvas" | "home" | "both";
 
 export interface CreateInsightLayout {
   size: BentoSize;
@@ -41,6 +54,12 @@ export interface CreateInsightModalProps {
   onCreated?: (created: InsightInfo, layout?: CreateInsightLayout) => void;
   initialMode?: "measure" | "custom";
   initialPrompt?: string;
+  initialTitle?: string;
+  initialSql?: string;
+  initialChartKind?: CreateInsightChartChoice;
+  destinationLabel?: string;
+  allowPinToHome?: boolean;
+  onOpenTrigger?: (measureName?: string) => void;
 }
 
 const DOMAIN_ORDER = [
@@ -55,15 +74,40 @@ const DOMAIN_ORDER = [
 ];
 
 const CHART_KIND_OPTIONS: readonly {
-  id: CreateInsightChartKind;
+  id: CreateInsightChartChoice;
   label: string;
   icon: typeof BarChart3;
 }[] = [
+  { id: "auto", label: "Auto", icon: Sparkles },
   { id: "bar", label: "Bar", icon: BarChart3 },
-  { id: "horizontal_bar", label: "Horizontal bar", icon: AlignLeft },
+  { id: "horizontal_bar", label: "H-Bar", icon: AlignLeft },
+  { id: "stacked_bar", label: "Stacked", icon: BarChart3 },
   { id: "line", label: "Line", icon: LineChart },
+  { id: "area", label: "Area", icon: TrendingUp },
+  { id: "pie", label: "Pie", icon: Circle },
+  { id: "donut", label: "Donut", icon: CircleDot },
+  { id: "combo", label: "Combo", icon: LineChart },
+  { id: "waterfall", label: "Waterfall", icon: BarChart3 },
+  { id: "funnel", label: "Funnel", icon: AlignLeft },
+  { id: "scatter", label: "Scatter", icon: Activity },
+  { id: "heatmap", label: "Heatmap", icon: LayoutGrid },
+  { id: "histogram", label: "Histogram", icon: BarChart3 },
   { id: "kpi", label: "KPI", icon: Hash },
   { id: "table", label: "Table", icon: Table2 },
+];
+
+const SCHEDULE_OPTIONS: readonly [InsightInfo["schedule"], string][] = [
+  ["", "Off"],
+  ["hourly", "Hourly"],
+  ["daily", "Daily"],
+  ["weekly", "Weekly (Mon)"],
+];
+
+const NOTIFY_OPTIONS: readonly [InsightInfo["notify"], string][] = [
+  ["new_rows", "When a new row appears"],
+  ["rows", "When it has any rows"],
+  ["every_run", "Every run"],
+  ["never", "Never"],
 ];
 
 const WIDTH_PRESETS: readonly {
@@ -79,7 +123,7 @@ const WIDTH_PRESETS: readonly {
 const CUSTOM_EXAMPLES = [
   "Monthly revenue by top 10 customers",
   "Open PO value by supplier",
-  "QC hold volume by product",
+  "Late purchase orders by supplier",
   "Overdue AR balance by aging bucket",
 ] as const;
 
@@ -105,23 +149,44 @@ function domainOfTile(item: InsightInfo): string {
 }
 
 function chartKindOfTile(item?: InsightInfo): CreateInsightChartKind {
-  const spec = item?.chart as { kind?: string; horizontal?: boolean } | null | undefined;
+  const spec = item?.chart as { kind?: string; horizontal?: boolean; stacked?: boolean } | null | undefined;
   if (!spec?.kind) return "table";
   if (spec.kind === "bar" && spec.horizontal) return "horizontal_bar";
-  if (spec.kind === "line" || spec.kind === "area" || spec.kind === "combo") return "line";
+  if ((spec.kind === "bar" && spec.stacked) || spec.kind === "stacked_bar") return "stacked_bar";
+  if (spec.kind === "area") return "area";
+  if (spec.kind === "pie") return "pie";
+  if (spec.kind === "donut") return "donut";
+  if (spec.kind === "line") return "line";
+  if (spec.kind === "combo") return "combo";
+  if (spec.kind === "waterfall") return "waterfall";
+  if (spec.kind === "funnel") return "funnel";
+  if (spec.kind === "scatter") return "scatter";
+  if (spec.kind === "heatmap") return "heatmap";
+  if (spec.kind === "histogram") return "histogram";
   if (spec.kind === "kpi") return "kpi";
-  if (spec.kind === "bar" || spec.kind === "stacked_bar") return "bar";
+  if (spec.kind === "bar") return "bar";
   return "table";
 }
 
 function buildChartSpecForSave(
-  chartKind: CreateInsightChartKind,
+  chartKind: CreateInsightChartChoice,
   fallbackX = "label",
   fallbackY = "value",
 ): InsightSave["chart"] {
   if (chartKind === "table") return null;
+  if (chartKind === "auto") return { kind: "bar", x: fallbackX, y: [fallbackY] };
   if (chartKind === "kpi") return { kind: "kpi", y: [fallbackY] };
   if (chartKind === "line") return { kind: "line", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "area") return { kind: "area", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "pie") return { kind: "pie", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "donut") return { kind: "donut", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "waterfall") return { kind: "waterfall", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "funnel") return { kind: "funnel", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "scatter") return { kind: "scatter", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "heatmap") return { kind: "heatmap", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "histogram") return { kind: "histogram", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "combo") return { kind: "combo", x: fallbackX, y: [fallbackY] };
+  if (chartKind === "stacked_bar") return { kind: "bar", x: fallbackX, y: [fallbackY], stacked: true };
   if (chartKind === "horizontal_bar") {
     return { kind: "bar", x: fallbackX, y: [fallbackY], horizontal: true };
   }
@@ -187,31 +252,60 @@ export function CreateInsightModal({
   onCreated,
   initialMode = "measure",
   initialPrompt = "",
+  initialTitle = "",
+  initialSql = "",
+  initialChartKind,
+  destinationLabel = "My canvas",
+  allowPinToHome = false,
+  onOpenTrigger,
 }: CreateInsightModalProps) {
   const [mode, setMode] = useState<"measure" | "custom">(initialMode);
   const [search, setSearch] = useState("");
   const [domainFilter, setDomainFilter] = useState<string>("All");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [chartKind, setChartKind] = useState<CreateInsightChartKind>("bar");
+  const [chartKind, setChartKind] = useState<CreateInsightChartChoice>(initialChartKind ?? (initialMode === "custom" ? "auto" : "bar"));
   const [widthPreset, setWidthPreset] = useState<CreateInsightWidthPreset>("m");
+  const [destination, setDestination] = useState<CreateInsightDestination>("canvas");
+  const [schedule, setSchedule] = useState<InsightInfo["schedule"]>("");
+  const [notify, setNotify] = useState<InsightInfo["notify"]>("never");
 
   // Custom plain-English state
+  const [mounted, setMounted] = useState(false);
   const [customPrompt, setCustomPrompt] = useState(initialPrompt);
-  const [customTitle, setCustomTitle] = useState("");
-  const [showSql, setShowSql] = useState(false);
-  const [customSql, setCustomSql] = useState("");
+  const [customTitle, setCustomTitle] = useState(initialTitle);
+  const [showSql, setShowSql] = useState(Boolean(initialSql));
+  const [customSql, setCustomSql] = useState(initialSql);
   const [saving, setSaving] = useState(false);
+  const [genStatus, setGenStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const askAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => setMounted(true), []);
+  useEffect(() => () => askAbortRef.current?.abort(), []);
 
   const catalog = useMemo(() => buildSelectableCatalog(items, measures), [items, measures]);
 
   useEffect(() => {
+    askAbortRef.current?.abort();
+    askAbortRef.current = null;
     if (!open) return;
     setMode(initialMode);
-    if (initialPrompt) setCustomPrompt(initialPrompt);
+    setSearch("");
+    setDomainFilter("All");
+    setSelectedKey(null);
+    setCustomPrompt(initialPrompt);
+    setCustomTitle(initialTitle);
+    setCustomSql(initialSql);
+    setShowSql(Boolean(initialSql));
+    setChartKind(initialChartKind ?? (initialMode === "custom" ? "auto" : "bar"));
+    setWidthPreset("m");
+    setDestination("canvas");
+    setSchedule("");
+    setNotify("never");
     setError(null);
+    setGenStatus("");
     setSaving(false);
-  }, [open, initialMode, initialPrompt]);
+  }, [open, initialMode, initialPrompt, initialTitle, initialSql, initialChartKind]);
 
   useEffect(() => {
     if (!open) return;
@@ -293,41 +387,166 @@ export function CreateInsightModal({
 
   if (!open) return null;
 
+  const resolvedLayout = (): CreateInsightLayout =>
+    chartKind === "auto" ? { size: widthPreset } : { size: widthPreset, chartKind };
+
+  const deliverTile = (tileId: string, title: string, layout: CreateInsightLayout, created?: InsightInfo) => {
+    const pinHome = allowPinToHome && (destination === "home" || destination === "both");
+    const addCanvas = !allowPinToHome || destination === "canvas" || destination === "both";
+    if (pinHome) {
+      pinToHome({
+        type: layout.chartKind === "kpi" ? "kpi" : "insight",
+        insight: tileId,
+        title,
+        ...(layout.chartKind ? { view: { chartKind: layout.chartKind } } : {}),
+      });
+    }
+    if (created) onCreated?.(created, layout);
+    if (addCanvas) onAddTile(tileId, layout);
+  };
+
   const handleSelectMeasure = (entry: SelectableMeasure) => {
     setSelectedKey(entry.key);
     setChartKind(entry.defaultChartKind);
     setError(null);
   };
 
+  const generateAndSaveCustom = async (
+    rawQuestion: string,
+    preferredTitle: string,
+    fallbackX = "label",
+    fallbackY = "value",
+  ) => {
+    const cleanPrompt = rawQuestion.trim();
+    if (!cleanPrompt) return;
+    askAbortRef.current?.abort();
+    const ctl = new AbortController();
+    askAbortRef.current = ctl;
+    setSaving(true);
+    setError(null);
+    setGenStatus("Understanding your question...");
+    const layout = resolvedLayout();
+    const chartLabel = chartKind === "auto"
+      ? ""
+      : (CHART_KIND_OPTIONS.find((c) => c.id === chartKind)?.label.toLowerCase() ?? "bar");
+    const askQuestion = chartLabel
+      ? `Create a ${chartLabel} chart for: ${cleanPrompt}`
+      : cleanPrompt;
+
+    try {
+      const collectedCharts: AskChart[] = [];
+      let finalAnswer: Answer | null = null;
+      let streamError: string | null = null;
+
+      for await (const ev of ask({ question: askQuestion }, ctl.signal)) {
+        if (ctl.signal.aborted) return;
+        if (ev.event === "status") {
+          const dataObj = ev.data as { detail?: string; message?: string; label?: string };
+          const msg = dataObj.detail || dataObj.message || dataObj.label;
+          if (msg) setGenStatus(msg);
+        } else if (ev.event === "charts") {
+          for (const c of ev.data.charts ?? []) collectedCharts.push(c as AskChart);
+          setGenStatus("Preparing live query...");
+        } else if (ev.event === "answer") {
+          finalAnswer = ev.data;
+          for (const c of finalAnswer.charts ?? []) collectedCharts.push(c as AskChart);
+        } else if (ev.event === "error") {
+          streamError = ev.data.message || ev.data.code || "Could not build insight from Ask.";
+        }
+      }
+
+      if (ctl.signal.aborted) return;
+      if (streamError) {
+        setError(streamError);
+        return;
+      }
+
+      const chartWithSql = collectedCharts.find((c) => Boolean(c.sql && c.sql.trim()));
+      const citedWithSql = finalAnswer?.cited?.find((c) => Boolean(c.query && c.query.trim()));
+      const resolvedSql = (chartWithSql?.sql ?? citedWithSql?.query ?? "").trim();
+
+      if (!resolvedSql) {
+        const directMsg = finalAnswer?.direct_answer?.trim();
+        setError(
+          directMsg
+            ? `${directMsg} (No SQL query was returned. Refine your prompt, enter SQL below, or open in Ask.)`
+            : "Ask answered without a live SQL query. Refine your prompt, enter SQL below, or click Open in Ask.",
+        );
+        return;
+      }
+
+      setCustomSql(resolvedSql);
+      setGenStatus("Saving live insight...");
+
+      const derivedChart = chartKind === "auto" && chartWithSql
+        ? pinChartSpec(chartWithSql)
+        : buildChartSpecForSave(
+            chartKind,
+            chartWithSql?.x || fallbackX,
+            chartWithSql?.series?.[0]?.name || fallbackY,
+          );
+
+      const finalTitle = (
+        preferredTitle.trim()
+        || chartWithSql?.title?.trim()
+        || cleanPrompt
+      ).slice(0, 140);
+
+      const created = await saveInsight({
+        title: finalTitle,
+        question: cleanPrompt.slice(0, 2000),
+        sql: resolvedSql,
+        chart: derivedChart,
+        schedule,
+        notify: schedule ? notify : "never",
+      });
+      deliverTile(created.id, created.title, layout, created);
+      onClose();
+    } catch (e) {
+      if (!ctl.signal.aborted) setError(plainError(e));
+    } finally {
+      if (askAbortRef.current === ctl) askAbortRef.current = null;
+      setSaving(false);
+      setGenStatus("");
+    }
+  };
+
   const handleAddSelectedMeasure = async () => {
     if (!selectedEntry) return;
     setError(null);
-    const layout: CreateInsightLayout = { size: widthPreset, chartKind };
+    const layout = resolvedLayout();
 
     if (selectedEntry.tile) {
-      onAddTile(selectedEntry.tile.id, layout);
+      deliverTile(selectedEntry.tile.id, selectedEntry.title, layout);
       onClose();
       return;
     }
 
-    // Measure exists without a tile yet: create a live saved insight from its governed source SQL.
+    // Measure exists without a tile yet: create a live saved insight from its governed SQL (or via Ask).
     if (selectedEntry.measure) {
       const m = selectedEntry.measure;
-      const src = m.source ? (m.source.includes(".") ? m.source : `biz.${m.source}`) : "biz.workspace_views";
+      const sql = (m.sql ?? "").trim();
       const dim = m.dimensions?.[0] || "month";
-      const sql = `SELECT ${dim}, ${m.id} FROM ${src} GROUP BY ${dim}`;
+      if (!sql) {
+        await generateAndSaveCustom(
+          m.ask || `Show ${m.name} by ${dim}`,
+          selectedEntry.title,
+          dim,
+          "value",
+        );
+        return;
+      }
       setSaving(true);
       try {
         const created = await saveInsight({
           title: selectedEntry.title,
           question: m.ask || `Show ${m.name} by ${dim}`,
           sql,
-          chart: buildChartSpecForSave(chartKind, dim, m.id),
-          schedule: "",
-          notify: "never",
+          chart: buildChartSpecForSave(chartKind, dim, "value"),
+          schedule,
+          notify: schedule ? notify : "never",
         });
-        onCreated?.(created, layout);
-        onAddTile(created.id, layout);
+        deliverTile(created.id, created.title, layout, created);
         onClose();
       } catch (e) {
         setError(plainError(e));
@@ -341,23 +560,25 @@ export function CreateInsightModal({
     const promptText = customPrompt.trim();
     const sqlText = customSql.trim();
     if (!promptText && !sqlText) return;
-    if (!sqlText) return;
+    if (!sqlText) {
+      await generateAndSaveCustom(promptText, customTitle);
+      return;
+    }
 
     setSaving(true);
     setError(null);
-    const title = (customTitle.trim() || promptText || "Custom Insight").slice(0, 140);
-    const layout: CreateInsightLayout = { size: widthPreset, chartKind };
+    const title = (customTitle.trim() || promptText || "Custom view").slice(0, 140);
+    const layout = resolvedLayout();
     try {
       const created = await saveInsight({
         title,
         question: promptText || title,
         sql: sqlText,
         chart: buildChartSpecForSave(chartKind),
-        schedule: "",
-        notify: "never",
+        schedule,
+        notify: schedule ? notify : "never",
       });
-      onCreated?.(created, layout);
-      onAddTile(created.id, layout);
+      deliverTile(created.id, created.title, layout, created);
       onClose();
     } catch (e) {
       setError(plainError(e));
@@ -368,39 +589,55 @@ export function CreateInsightModal({
 
   const trimmedPrompt = customPrompt.trim();
   const isInstantLiveCustom = Boolean(customSql.trim());
-  const askChartLabel = CHART_KIND_OPTIONS.find((c) => c.id === chartKind)?.label.toLowerCase() ?? "bar";
+  const askChartLabel = chartKind === "auto"
+    ? ""
+    : (CHART_KIND_OPTIONS.find((c) => c.id === chartKind)?.label.toLowerCase() ?? "bar");
   const askHandoffHref = `/ask?q=${encodeURIComponent(
     trimmedPrompt
-      ? `Create a ${askChartLabel} chart for: ${trimmedPrompt}`
-      : "Create a chart I can save to My canvas",
-  )}&save_chart=1`;
+      ? (askChartLabel ? `Create a ${askChartLabel} chart for: ${trimmedPrompt}` : trimmedPrompt)
+      : `Create a chart I can save to ${destinationLabel}`,
+  )}&save_chart=1${allowPinToHome && destination !== "canvas" ? "&pin_home=1" : ""}`;
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Create insight"
-      data-testid="create-insight-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="flex max-h-[88vh] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl border border-border-strong/80 bg-raised shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_24px_60px_-16px_rgba(0,0,0,0.65)] dark:bg-[#141519]">
+  const targetDestinationText = allowPinToHome
+    ? destination === "home"
+      ? "Home"
+      : destination === "both"
+        ? `${destinationLabel} and Home`
+        : destinationLabel
+    : destinationLabel;
+
+  if (!open || !mounted) return null;
+
+  const modalTree = (
+    <div data-dir="w" className="contents">
+      <div
+        className="pointer-events-auto fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Create insight"
+        data-testid="create-insight-modal"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
+        <div
+          style={{ backgroundColor: "var(--bg, #ffffff)" }}
+          className="pointer-events-auto flex max-h-[90vh] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl border border-border-strong/80 bg-bg shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_24px_60px_-16px_rgba(0,0,0,0.65)]"
+        >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="min-w-0">
             <h2 className="font-display text-[16px] font-semibold tracking-[-0.02em] text-fg">
-              Create insight
+              Build anything for {targetDestinationText}
             </h2>
             <p className="mt-0.5 text-[12.5px] text-muted">
-              Add a governed measure directly to My canvas or build a custom chart from plain English.
+              Ask for any metric, chart, or table in plain English, or pick from governed measures.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close create insight modal"
+            aria-label="Close create view modal"
             className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-hover hover:text-fg cursor-pointer"
           >
             <X className="size-4" strokeWidth={2} aria-hidden />
@@ -408,28 +645,12 @@ export function CreateInsightModal({
         </div>
 
         {/* Liquid Glass Mode Switcher */}
-        <div className="border-b border-border/80 px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 px-5 py-3">
           <div
             role="tablist"
-            aria-label="Create insight mode"
+            aria-label="Create mode"
             className="liquid-glass-pill inline-flex w-full items-center gap-1 rounded-xl p-1 sm:w-auto"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "measure"}
-              onClick={() => {
-                setMode("measure");
-                setError(null);
-              }}
-              data-testid="create-insight-mode-measure"
-              className={cn(
-                "flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors sm:flex-none cursor-pointer",
-                mode === "measure" ? "liquid-glass-active" : "text-muted hover:text-fg",
-              )}
-            >
-              Pick a governed measure
-            </button>
             <button
               type="button"
               role="tab"
@@ -445,13 +666,68 @@ export function CreateInsightModal({
               )}
             >
               <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-              Custom chart from plain English
+              Custom with AI
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "measure"}
+              onClick={() => {
+                setMode("measure");
+                setError(null);
+              }}
+              data-testid="create-insight-mode-measure"
+              className={cn(
+                "flex-1 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors sm:flex-none cursor-pointer",
+                mode === "measure" ? "liquid-glass-active" : "text-muted hover:text-fg",
+              )}
+            >
+              Governed measures
             </button>
           </div>
+
+          {allowPinToHome && (
+            <div className="flex items-center gap-1" role="group" aria-label="Pin destination" data-testid="create-insight-destination">
+              {([
+                ["canvas", "My canvas", LayoutGrid],
+                ["home", "Home", Home],
+                ["both", "Both", Plus],
+              ] as const).map(([id, label, Icon]) => {
+                const active = destination === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setDestination(id)}
+                    data-testid={`create-insight-dest-${id}`}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
+                      active
+                        ? "border-border-strong bg-surface-2 text-fg"
+                        : "border-border/80 bg-bg/60 text-muted hover:border-border-strong hover:text-fg",
+                    )}
+                  >
+                    <Icon className="size-3 shrink-0" strokeWidth={1.9} aria-hidden />
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
+        {/* Sticky Error Banner (always visible above the fold) */}
+        {error && (
+          <div className="shrink-0 border-b border-late/30 bg-late/10 px-5 py-2.5">
+            <p role="alert" className="text-[12.5px] font-medium text-late">
+              {error}
+            </p>
+          </div>
+        )}
+
         {/* Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 max-h-[78vh] flex-1 overflow-y-auto px-5 pt-4 pb-6" style={{ scrollbarGutter: "stable" }}>
           {mode === "measure" ? (
             <div className="space-y-4">
               {/* Search + Domain Pills */}
@@ -565,14 +841,14 @@ export function CreateInsightModal({
                 <span
                   data-testid="create-insight-mode-badge"
                   className={cn(
-                    "inline-flex items-center gap-1.5 text-[12px] font-medium",
+                    "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[12px] font-medium",
                     isInstantLiveCustom
                       ? "border-ok-line/60 bg-ok-soft text-ok"
                       : "border-border-strong bg-surface text-muted",
                   )}
                 >
                   <span
-                    className={cn("size-1.5 rounded-full", isInstantLiveCustom ? "bg-dot-ok" : "bg-accent")}
+                    className={cn("size-1.5 rounded-xs", isInstantLiveCustom ? "bg-dot-ok" : "bg-accent")}
                     aria-hidden
                   />
                   {isInstantLiveCustom ? "Instant live tile" : "Custom AI query"}
@@ -615,7 +891,7 @@ export function CreateInsightModal({
                   <button
                     type="button"
                     onClick={() => {
-                      onAddTile(instantMatch.tile!.id, { size: widthPreset, chartKind });
+                      deliverTile(instantMatch.tile!.id, instantMatch.title, resolvedLayout());
                       onClose();
                     }}
                     className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90 cursor-pointer"
@@ -662,7 +938,7 @@ export function CreateInsightModal({
           )}
 
           {/* Shared Chart Type + Width Preset Controls */}
-          <div className="mt-5 grid grid-cols-1 gap-4 border-t border-border/80 pt-4 sm:grid-cols-12">
+          <div className="mt-4 grid grid-cols-1 gap-4 border-t border-border/80 pt-4 pb-8 sm:grid-cols-12">
             <div className="space-y-1.5 sm:col-span-7">
               <div className="text-[11.5px] font-medium text-muted">Chart type</div>
               <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Chart type">
@@ -691,52 +967,106 @@ export function CreateInsightModal({
               </div>
             </div>
 
-            <div className="space-y-1.5 sm:col-span-5">
-              <div className="text-[11.5px] font-medium text-muted">Canvas width</div>
-              <div className="flex items-center gap-1" role="group" aria-label="Canvas width preset">
-                {WIDTH_PRESETS.map((preset) => {
-                  const active = widthPreset === preset.id;
-                  return (
+            <div className="space-y-3 sm:col-span-5">
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-muted">Canvas width</div>
+                <div className="flex items-center gap-1" role="group" aria-label="Canvas width preset">
+                  {WIDTH_PRESETS.map((preset) => {
+                    const active = widthPreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setWidthPreset(preset.id)}
+                        data-testid={`create-insight-width-${preset.id}`}
+                        className={cn(
+                          "flex-1 rounded-md border px-2 py-1 text-center text-[12px] font-medium transition-colors cursor-pointer",
+                          active
+                            ? "border-border-strong bg-surface-2 text-fg"
+                            : "border-border/80 bg-bg/60 text-muted hover:border-border-strong hover:text-fg",
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-muted">
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="size-3 shrink-0" strokeWidth={1.9} aria-hidden />
+                    Refresh schedule
+                  </span>
+                  {onOpenTrigger && (
                     <button
-                      key={preset.id}
                       type="button"
-                      aria-pressed={active}
-                      onClick={() => setWidthPreset(preset.id)}
-                      data-testid={`create-insight-width-${preset.id}`}
-                      className={cn(
-                        "flex-1 rounded-md border px-2 py-1 text-center text-[12px] font-medium transition-colors cursor-pointer",
-                        active
-                          ? "border-border-strong bg-surface-2 text-fg"
-                          : "border-border/80 bg-bg/60 text-muted hover:border-border-strong hover:text-fg",
-                      )}
+                      onClick={() => {
+                        const seed = (mode === "custom" ? customPrompt : selectedEntry?.title) || "";
+                        onOpenTrigger(seed.trim() || undefined);
+                      }}
+                      data-testid="create-insight-attach-alert"
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent-text hover:underline cursor-pointer"
                     >
-                      {preset.label}
+                      <Bell className="size-3 shrink-0" strokeWidth={1.9} aria-hidden />
+                      Alert rule
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Refresh schedule"
+                    data-testid="create-insight-schedule"
+                    value={schedule}
+                    onChange={(e) => {
+                      const next = e.target.value as InsightInfo["schedule"];
+                      setSchedule(next);
+                      if (next && notify === "never") setNotify("new_rows");
+                    }}
+                    className="h-7 min-w-0 flex-1 rounded-md border border-border bg-bg px-2 text-[12px] text-fg"
+                  >
+                    {SCHEDULE_OPTIONS.map(([val, label]) => (
+                      <option key={val || "off"} value={val}>{label}</option>
+                    ))}
+                  </select>
+                  {schedule && (
+                    <select
+                      aria-label="Alert notification mode"
+                      data-testid="create-insight-notify"
+                      value={notify}
+                      onChange={(e) => setNotify(e.target.value as InsightInfo["notify"])}
+                      className="h-7 min-w-0 flex-1 rounded-md border border-border bg-bg px-2 text-[12px] text-fg"
+                    >
+                      {NOTIFY_OPTIONS.map(([val, label]) => (
+                        <option key={val} value={val}>{label}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               </div>
             </div>
           </div>
-
-          {error && (
-            <p role="alert" className="mt-3 text-[12.5px] text-late">
-              {error}
-            </p>
-          )}
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-3.5">
+        <div
+          style={{ backgroundColor: "var(--bg, #ffffff)" }}
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border bg-bg px-5 py-3"
+        >
           <div className="min-w-0 text-[12px] text-muted">
             {mode === "measure" && selectedEntry ? (
               <span className="truncate">
                 Selected: <strong className="font-medium text-fg">{selectedEntry.title}</strong>
               </span>
+            ) : saving && genStatus ? (
+              <span className="truncate text-fg">{genStatus}</span>
             ) : mode === "custom" ? (
               <span>
                 {isInstantLiveCustom
-                  ? "Saves immediately to your live dashboard"
-                  : "Ask generates verified SQL and offers 1-click Save to canvas"}
+                  ? `Saves immediately to ${targetDestinationText}`
+                  : `Generates SQL and saves directly to ${targetDestinationText}`}
               </span>
             ) : null}
           </div>
@@ -762,41 +1092,51 @@ export function CreateInsightModal({
                 ) : (
                   <Plus className="size-3.5" strokeWidth={2.2} aria-hidden />
                 )}
-                Add to My canvas
-              </button>
-            ) : isInstantLiveCustom ? (
-              <button
-                type="button"
-                disabled={saving || !customSql.trim()}
-                onClick={() => void handleCreateCustomSqlTile()}
-                data-testid="create-insight-submit"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              >
-                {saving ? (
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                ) : (
-                  <Plus className="size-3.5" strokeWidth={2.2} aria-hidden />
-                )}
-                Add to My canvas
+                Add to {targetDestinationText}
               </button>
             ) : (
-              <Link
-                prefetch={false}
-                href={askHandoffHref}
-                onClick={onClose}
-                data-testid="create-insight-ask-handoff"
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg hover:opacity-90",
-                  !trimmedPrompt && "pointer-events-none opacity-50",
+              <>
+                {!isInstantLiveCustom && (
+                  <Link
+                    prefetch={false}
+                    href={askHandoffHref}
+                    onClick={onClose}
+                    data-testid="create-insight-ask-handoff"
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-lg border border-border px-3 text-[12.5px] font-medium text-fg hover:border-border-strong hover:bg-hover",
+                      !trimmedPrompt && "pointer-events-none opacity-50",
+                    )}
+                  >
+                    Open in Ask
+                    <ArrowUpRight className="size-3.5" strokeWidth={2} aria-hidden />
+                  </Link>
                 )}
-              >
-                Build in Ask
-                <ArrowUpRight className="size-3.5" strokeWidth={2} aria-hidden />
-              </Link>
+                <button
+                  type="button"
+                  disabled={saving || (!customSql.trim() && !trimmedPrompt)}
+                  onClick={() => void handleCreateCustomSqlTile()}
+                  data-testid="create-insight-submit"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? (
+                    <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                  ) : (
+                    <Plus className="size-3.5" strokeWidth={2.2} aria-hidden />
+                  )}
+                  {isInstantLiveCustom
+                    ? `Add to ${targetDestinationText}`
+                    : saving
+                      ? "Creating..."
+                      : `Create & add to ${targetDestinationText}`}
+                </button>
+              </>
             )}
           </div>
         </div>
       </div>
+      </div>
     </div>
   );
+
+  return createPortal(modalTree, document.body);
 }

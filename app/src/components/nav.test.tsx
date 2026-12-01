@@ -6,11 +6,11 @@ const nav = vi.hoisted(() => ({ path: "/" }));
 vi.mock("next/navigation", () => ({ usePathname: () => nav.path, useRouter: () => ({ push: () => undefined }), useSearchParams: () => new URLSearchParams() }));
 vi.mock("@/lib/api", async (importOriginal) => ({ ...(await importOriginal<object>()), logSaved: () => Promise.resolve() }));
 import { currentChild, HELP, NAV_SECTIONS, navFor, navSectionsFor, sectionOf, SidebarNav, sidebarPins } from "./shell";
-import { defaultPins, pinsFrom, pinnable, togglePin } from "@/lib/pins";
+import { defaultPins, pinsFrom, pinnable, togglePin, unpinPage } from "@/lib/pins";
 import { clearSavedFor, setSavedUser, toggleSaved, useSaved } from "@/lib/saved";
 import { act, render, renderHook, screen } from "@testing-library/react";
 
-const ROUTES = readdirSync(join(__dirname, "../app/(app)"), { withFileTypes: true })
+const ROUTES = readdirSync(join(__dirname, "../app/(w)"), { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => `/${d.name}`);
 
@@ -162,17 +162,20 @@ describe("the sidebar drawn on every page is identical", () => {
       expect(links.filter((a) => a.getAttribute("aria-current") === "page").map((a) => a.getAttribute("href")), `${path}${hash}`).toEqual(current ? [current] : []);
       unmount();
     }
-    // every item once, nothing twice: the owner's default pins (Team's approvals, Alerts) are not repeated
+    // every item once, nothing twice, and no unsolicited role pins by default
     const hrefs = first!.map(([h]) => h);
     expect(new Set(hrefs).size).toBe(hrefs.length);
-    // the main items, then the one pin that is a view of its own (purchasing's supplier alerts)
-    expect(first!.map(([, l]) => l)).toEqual(["Home", "Assist", "Ask", "Insights", "Artifacts", "Data", "Team", "Admin", "Supplier issues"]);
-    expect(first!.map(([, l]) => l).join("|")).not.toMatch(/Watching|Memory|Templates|Approvals|Autopilot review queue|Alerts|Autopilot log|Prepared for you|Your actions|Lists|ops targets? missed/);
+    expect(first!.map(([, l]) => l)).toEqual(["Home", "Assist", "Ask", "Insights", "Artifacts", "Data", "Team", "Admin"]);
+    expect(first!.map(([, l]) => l).join("|")).not.toMatch(/Watching|Memory|Templates|Approvals|Autopilot review queue|Alerts|Autopilot log|Prepared for you|Your actions|Lists|ops targets? missed|Supplier issues/);
   });
 
   it("a pin to a place the nav already names (an item or its tab) is left out; a filtered view stays", () => {
-    const pins = [...defaultPins({ owner: true }), ...defaultPins({ roles: ["purchasing", "quality", "customer_service", "rnd"] })];
-    expect(sidebarPins(pins, { owner: true }).map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts", "/?view=reply", "/?show=alerts&for=customer_service#alerts"]);
+    const pins = [
+      { href: "/team#approvals", label: "Approvals" },
+      { href: "/?show=alerts&for=purchasing#alerts", label: "Supplier issues" },
+      { href: "/?view=reply", label: "Replies to send" },
+    ];
+    expect(sidebarPins(pins, { owner: true }).map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts", "/?view=reply"]);
     // Team is not in a plain reader's nav, so a pin to it stays theirs
     expect(sidebarPins([{ href: "/team#approvals", label: "Approvals" }], {}).map((p) => p.href)).toEqual(["/team#approvals"]);
     expect(sidebarPins([{ href: "/help", label: "Help" }, { href: "/ask", label: "Ask" }], {})).toEqual([]);
@@ -182,17 +185,19 @@ describe("the sidebar drawn on every page is identical", () => {
 describe("each page says what it is for", () => {
   it("every page outside a record opens with its one sentence (Memory and Templates have their own opening line)", () => {
     const records = new Set(["/account", "/order", "/customer", "/supplier", "/po", "/ao", "/object", "/source", "/orders", "/customers", "/suppliers", "/products", "/more", "/records"]);
-    const own = new Set(["/memory", "/templates"]);
+    const own = new Set(["/templates"]);
+    const desk = new Set(["/", "/assist", "/quality"]);
     // /my-work only opens Home now
-    const pages = ["/", ...ROUTES.filter((r) => !records.has(r) && !own.has(r))];
+    const pages = ROUTES.filter((r) => !records.has(r) && !own.has(r) && !desk.has(r));
     for (const r of pages) {
-      const src = readFileSync(join(__dirname, "../app/(app)", r === "/" ? "" : r, "page.tsx"), "utf8");
+      const src = readFileSync(join(__dirname, "../app/(w)", r === "/" ? "" : r, "page.tsx"), "utf8");
       expect(src, r).toContain(`<PageIntro path="${r}"`);
     }
     // Home's Alerts and Late POs tabs have their own line
     expect(readFileSync(join(__dirname, "home/alerts-view.tsx"), "utf8")).toContain(`<PageIntro path="/?show=alerts"`);
     expect(readFileSync(join(__dirname, "home/late-view.tsx"), "utf8")).toContain(`<PageIntro path="/?show=late"`);
-    for (const r of own) expect(readFileSync(join(__dirname, "../app/(app)", r, "page.tsx"), "utf8"), r).toMatch(/text-muted">\s*\S/);
+    for (const r of own) expect(readFileSync(join(__dirname, "../app/(w)", r, "page.tsx"), "utf8"), r).toMatch(/text-muted">\s*\S/);
+    for (const r of desk) expect(readFileSync(join(__dirname, "../app/(w)", r === "/" ? "" : r, "page.tsx"), "utf8"), r).toMatch(/<h1|<Toolbar heading/);
   });
 });
 
@@ -202,22 +207,25 @@ describe("pinned pages", () => {
     setSavedUser("employee:a");
   });
 
-  it("the owner's defaults are approvals and alerts; purchasing's are POs and supplier issues", () => {
-    expect(defaultPins({ owner: true }).map((p) => p.label)).toEqual(["Approvals waiting on others", "Alerts"]);
-    expect(defaultPins({ roles: ["purchasing"] }).map((p) => p.href)).toEqual(["/?show=late", "/?show=alerts&for=purchasing#alerts"]);
-    expect(defaultPins({ roles: ["made_up"] }).length).toBeGreaterThan(0); // an unknown role still gets a start
+  it("starts with no unsolicited default pins so users only see what they pin", () => {
+    expect(defaultPins({ owner: true })).toEqual([]);
+    expect(defaultPins({ roles: ["purchasing"] })).toEqual([]);
+    expect(defaultPins({ roles: ["made_up"] })).toEqual([]);
   });
 
-  it("the first pin writes the defaults down, so an unpinned default stays gone", () => {
+  it("pinning and 1-click unpinning update the saved pins list cleanly", () => {
     const me = { roles: ["purchasing"] };
     const items = () => renderHook(() => useSaved()).result.current;
     expect(pinsFrom(items(), me).defaults).toBe(true);
-    expect(togglePin({ href: "/?show=late", label: "Late POs" }, items(), me)).toBe(false); // unpinned
+    expect(pinsFrom(items(), me).pins).toEqual([]);
+    expect(togglePin({ href: "/?show=late", label: "Late POs" }, items(), me)).toBe(true);
     const after = pinsFrom(items(), me);
     expect(after.defaults).toBe(false);
-    expect(after.pins.map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts"]);
+    expect(after.pins.map((p) => p.href)).toEqual(["/?show=late"]);
     expect(togglePin({ href: "/ask?q=late", label: "Late asks" }, items(), me)).toBe(true);
     expect(pinsFrom(items(), me).pins.map((p) => p.href)).toContain("/ask?q=late");
+    expect(unpinPage("/?show=late", items(), me)).toBe(true);
+    expect(pinsFrom(items(), me).pins.map((p) => p.href)).toEqual(["/ask?q=late"]);
     expect(togglePin({ href: "/qc?view=audit", label: "Quality: Audit pack" }, items(), me)).toBe(false);
   });
 

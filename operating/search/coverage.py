@@ -24,6 +24,33 @@ READ_SECONDS = 60
 _LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 _READING: dict[str, threading.Event] = {}
+_HAS_INDEX: dict[str, bool] = {}
+_RETRY_ON_ERROR_SECONDS = 60.0
+
+_INDEX_CHECK_SQL = (
+    "SELECT EXISTS ("
+    "  SELECT 1 FROM pg_index i "
+    "  JOIN pg_class c ON c.oid = i.indexrelid "
+    "  JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "  WHERE n.nspname = 'search' AND c.relname = 'chunks_kind_occurred_at' "
+    "    AND i.indisvalid AND i.indisready"
+    ")"
+)
+_LATERAL_SQL = (
+    "SELECT k.kind, m.occurred_at "
+    "FROM unnest(%s::text[]) AS k(kind) "
+    "LEFT JOIN LATERAL ("
+    "  SELECT c.occurred_at FROM search.chunks c "
+    "  WHERE c.kind = k.kind "
+    "    AND c.occurred_at IS NOT NULL "
+    "    AND c.occurred_at <= now() + interval '1 hour' "
+    "  ORDER BY c.occurred_at DESC LIMIT 1"
+    ") m ON true"
+)
+_GROUP_SQL = (
+    "SELECT kind, max(occurred_at) FROM search.chunks WHERE kind = ANY(%s) "
+    "AND occurred_at <= now() + interval '1 hour' GROUP BY kind"
+)
 
 
 def coverage(dsn: str | None = None, *, wait: float | None = None) -> dict[str, str]:
@@ -51,24 +78,45 @@ def coverage(dsn: str | None = None, *, wait: float | None = None) -> dict[str, 
 
 
 def _refresh(target: str, done: threading.Event) -> None:
+    ok = True
     try:
         out = _read(target)
     except Exception:  # noqa: BLE001 - an unreadable index claims nothing
         out = {}
+        ok = False
+    now = time.monotonic()
     with _LOCK:
-        _CACHE[target] = (time.monotonic(), out)
+        prev = _CACHE.get(target)
+        if not ok and prev is not None and prev[1]:
+            # Keep last known good coverage on transient timeout/error and retry sooner
+            _CACHE[target] = (now - max(0.0, CACHE_SECONDS - _RETRY_ON_ERROR_SECONDS), prev[1])
+        else:
+            _CACHE[target] = (now, out)
         _READING.pop(target, None)
     done.set()
 
 
+def _has_kind_occurred_index(conn: Any, target: str) -> bool:
+    cached = _HAS_INDEX.get(target)
+    if cached is True:
+        return True
+    try:
+        row = conn.execute(_INDEX_CHECK_SQL).fetchone()
+        present = bool(row and row[0])
+    except Exception:  # noqa: BLE001
+        present = False
+    if present:
+        _HAS_INDEX[target] = True
+    return present
+
+
 def _read(target: str) -> dict[str, str]:
     import psycopg
+    kinds = sorted(SYSTEMS)
     with psycopg.connect(target, autocommit=True, connect_timeout=5,
                          options=f"-c statement_timeout={READ_SECONDS * 1000}") as conn:
-        rows: list[Any] = conn.execute(
-            "SELECT kind, max(occurred_at) FROM search.chunks WHERE kind = ANY(%s) "
-            "AND occurred_at <= now() + interval '1 hour' GROUP BY kind",
-            (sorted(SYSTEMS),)).fetchall()
+        sql = _LATERAL_SQL if _has_kind_occurred_index(conn, target) else _GROUP_SQL
+        rows: list[Any] = conn.execute(sql, (kinds,)).fetchall()
     out: dict[str, str] = {}
     for kind, newest in rows:
         if newest is None:

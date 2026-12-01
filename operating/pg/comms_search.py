@@ -20,6 +20,7 @@ table (GIN over ``addresses`` / ``domains`` / ``customers`` / ``suppliers``).
 in the same statement: no visible row, no text. Marked text fields are never read (fail
 closed: the row's own marks are in its unit; a field's are not)."""
 from __future__ import annotations
+from operating.crypto.comms import body_col as _body
 
 import datetime as dt
 import re
@@ -240,27 +241,34 @@ def _plan_rows(pg: Any, sql: str, params: Sequence[Any]) -> int:
 
 
 def direct_reads(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, Any],
-                 *, biz: str) -> frozenset[tuple[str, int]]:
+                 *, biz: str, whole: Mapping[str, str] | None = None,
+                 words_rows: str | None = None) -> frozenset[tuple[str, int]]:
     """The (view, tier) pairs ``search_sql`` reads from the word index at once, with no walk
     (``COMMON_MESSAGES``): tier 1 (header) of every mail and Teams view whose header index
     matches fewer messages than that; tier 0 (text) of a sidecar view whose sidecar matches
     fewer, and whose rows dated before the sidecar's ``cov`` (read the old way, by chunks)
-    are not more than that. Empty without query words or with the old test turned off."""
+    are not more than that. Empty without query words or with the old test turned off.
+    Row-level security on, the estimates are the whole table's, as with it off: ``whole``
+    (view -> the relation of its dates, ``operating.pg.rls.dates_views``) and ``words_rows``
+    (the function estimating a header word match, ``operating.pg.rls.words_rows``)."""
     if q is None or COMMON_MESSAGES <= 0:
         return frozenset()
     out: set[tuple[str, int]] = set()
     for view in views:
         if view in SEARCH_ONLY:
             continue
-        if _plan_rows(pg, f"SELECT 1 FROM {biz}.{view} b WHERE b.words @@ %s::tsquery",
-                      (q,)) < COMMON_MESSAGES:
+        header = (int(pg.execute(f"SELECT {words_rows}(%s, %s::tsquery)", (view, q)
+                                 ).fetchone()[0]) if words_rows else _plan_rows(
+            pg, f"SELECT 1 FROM {biz}.{view} b WHERE b.words @@ %s::tsquery", (q,)))
+        if header < COMMON_MESSAGES:
             out.add((view, 1))
         if view in side:
             when = VIEWS[view][1]
             text = _plan_rows(pg, "SELECT 1 FROM biz.comm_text t WHERE t.view = %s AND "
                               "t.tsv @@ %s::tsquery", (view, q))
-            older = _plan_rows(pg, f"SELECT 1 FROM {biz}.{view} b WHERE b.{when} < "
-                               "%s::timestamptz", (side[view][f"cov_{view}"],))
+            older = _plan_rows(pg, f"SELECT 1 FROM {(whole or {}).get(view) or f'{biz}.{view}'}"
+                               f" b WHERE b.{when} < %s::timestamptz",
+                               (side[view][f"cov_{view}"],))
             if text + older < COMMON_MESSAGES:
                 out.add((view, 0))
     return frozenset(out)
@@ -292,10 +300,11 @@ def _side_pieces(view: str, biz: str, when: str, ops: Sequence[tuple[str, str]],
     cov, mark = f"%(cov_{view})s", f"%(mark_{view})s"
     on_t = "".join(f" AND t.at {op} %({name})s" for op, name in ops)
     on_b = "".join(f" AND b.{when} {op} %({name})s" for op, name in ops)
+    words_pred = "" if words_from == "wm w" else " AND w.words @@ %(q)s::tsquery"
     old = ("FROM ontology.text_fields fd JOIN ontology.text_chunks c ON c.field_id = "
            "fd.field_id JOIN {src} ON w.chunk_id = c.chunk_id JOIN "
            f"{biz}.{view} b ON b.handle = fd.version_handle AND b.object_ids[1] = fd.object_id "
-           f"WHERE fd.markings = '[]'{checked}")
+           f"WHERE fd.markings = '[]'{words_pred}{checked}")
     # an old-way read below ``cov`` is skipped (a gate on the window's own parameters) when
     # the window starts at or after it
     below = ("true" if not any(name == "since" for _, name in ops)
@@ -395,7 +404,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                party_kind: str | None, since: bool, until: bool, cursor: bool,
                cursor_tier: int = 0, side: frozenset[str] = frozenset(),
                direct: frozenset[tuple[str, int]] = frozenset(),
-               teams_members: bool = False) -> str:
+               teams_members: bool = False, floor_from: Mapping[str, str] | None = None) -> str:
     """The one statement (named parameters: q, party, since, until, c_at, c_h, k, k_own,
     walk; ``k_own`` <= ``k``: the rows read of mail and Teams, ``k`` of the files and in all).
     Its rows end with ``tier`` (1: the header holds every query word; 0: the text does, or
@@ -541,6 +550,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             for stage in range(STAGES):
                 found, floor = f"found_{at}_{tier}_{stage}", f"floor_{at}_{tier}_{stage}"
                 ctes.append(_floor(floor, top, founds, fscope, biz=biz, view=view,
+                                   floor_from=(floor_from or {}).get(view),
                                    when=when, newest=newest, depth=DEEPER ** stage, kk=kk))
                 f_at, f_h = (f"(SELECT f.at FROM {floor} f)",
                              f"(SELECT f.handle FROM {floor} f)")
@@ -636,7 +646,8 @@ def attachment_sql(*, guarded: str, party_kind: str | None, since: bool, until: 
     else the word index's attachment match of the mails ``mails``
     (``attachment_mails_sql``)."""
     where = _attachment_where(party_kind, since, until)
-    piece = ("c.body, c.start, fd.sender_class, fd.version_handle AS attachment, "
+    piece = (f"{_body('c.body', 'c.chunk_id')}, c.start, fd.sender_class, "
+             "fd.version_handle AS attachment, "
              "fd.object_id AS attachment_id")
     owned = ("starts_with(fd.citation, {h} || '#attachment=') AND fd.document_kind = "
              "'attachment' AND fd.markings = '[]'")
@@ -655,7 +666,8 @@ def attachment_sql(*, guarded: str, party_kind: str | None, since: bool, until: 
                 "ORDER BY fd.citation, c.start LIMIT 1) a "
                 "ORDER BY m.at DESC, m.handle DESC LIMIT %(k)s")
     return ("WITH a AS MATERIALIZED (SELECT fd.citation, fd.document_kind, fd.markings, "
-            "fd.sender_class, fd.version_handle, fd.object_id, c.body, c.start, "
+            f"fd.sender_class, fd.version_handle, fd.object_id, {_body('c.body', 'c.chunk_id')}, "
+            "c.start, "
             "split_part(fd.citation, '#', 1) AS mail FROM ontology.chunk_words w JOIN "
             "ontology.text_chunks c ON c.chunk_id = w.chunk_id JOIN ontology.text_fields fd "
             "ON fd.field_id = c.field_id WHERE w.words @@ %(q)s::tsquery AND "
@@ -809,7 +821,8 @@ def _quoted(union: str, views: Sequence[str], biz: str, *, query: bool,
         + union
         + ") x ORDER BY x.tier DESC, x.at DESC, x.handle DESC"
         + ("" if meaning else " LIMIT %(k)s") + ") y LEFT JOIN LATERAL ("
-        "SELECT c.body, c.start, fd.sender_class FROM ontology.text_fields fd JOIN "
+        f"SELECT {_body('c.body', 'c.chunk_id')}, c.start, fd.sender_class FROM "
+        "ontology.text_fields fd JOIN "
         "ontology.text_chunks c ON c.field_id = fd.field_id LEFT JOIN ontology.chunk_words w "
         "ON w.chunk_id = c.chunk_id WHERE fd.version_handle = y.handle AND fd.object_id IN ("
         + _objects(views, biz, "y") + ") AND fd.markings = '[]' "
@@ -817,7 +830,8 @@ def _quoted(union: str, views: Sequence[str], biz: str, *, query: bool,
 
 
 def _floor(name: str, top: str | None, founds: Sequence[str], fscope: Sequence[str], *,
-           biz: str, view: str, when: str, newest: str, depth: int, kk: str) -> str:
+           biz: str, view: str, when: str, newest: str, depth: int, kk: str,
+           floor_from: str | None = None) -> str:
     """One walk stage's floor (``search_sql``), one row always: the ``walk * depth``-th
     newest row of the table in the dates (``fscope``); no such row (the table holds no
     more) is the floor below every row, with nothing under it (``more`` false). A later
@@ -826,9 +840,12 @@ def _floor(name: str, top: str | None, founds: Sequence[str], fscope: Sequence[s
     more rows lie below them;
     otherwise its floor is the one above (an empty stage) and a rare word goes straight to
     the word index. A COALESCE in a walk's own condition is not pushed into the guarded
-    (security barrier) view, so the floor's columns are never null."""
+    (security barrier) view, so the floor's columns are never null. ``floor_from``: the relation
+    the floor is read from in place of the table (row-level security on: the table-wide dates
+    view, ``operating.pg.rls.dates_views``; a floor is a date of the table, never a reader's
+    row)."""
     def read(*gate: str) -> str:
-        return (f"SELECT e.{when} AS at, e.handle FROM {biz}.{view} e WHERE "
+        return (f"SELECT e.{when} AS at, e.handle FROM {floor_from or f'{biz}.{view}'} e WHERE "
                 + " AND ".join([*gate, *fscope])
                 + f" {newest} OFFSET %(walk)s * {depth} - 1 LIMIT 1")
     if top is None:
@@ -894,17 +911,23 @@ def open_sql(views: Sequence[str], *, guarded: str, biz: str,
     return ("SELECT g.*, t.field_id, t.start, t.body, t.sender_class, t.field_path, "
             "t.text_digest FROM (" + " UNION ALL "
             .join(parts) + " LIMIT 1) g LEFT JOIN LATERAL (SELECT fd.field_id, c.start, "
-            "c.body, fd.sender_class, fd.field_path, fd.text_digest FROM ontology.text_fields fd JOIN ontology.text_chunks c "
+            f"{_body('c.body', 'c.chunk_id')}, fd.sender_class, fd.field_path, fd.text_digest "
+            "FROM ontology.text_fields fd JOIN ontology.text_chunks c "
             "ON c.field_id = fd.field_id WHERE fd.version_handle = g.handle AND fd.object_id IN ("
             + _objects(views, biz, "g") + ") AND fd.markings = '[]') "
             "t ON true ORDER BY t.field_id, t.start")
 
 
-def exists_sql(views: Sequence[str], *, biz: str) -> str:
+def exists_sql(views: Sequence[str], *, biz: str,
+               whole: Mapping[str, str] | None = None) -> str:
     """Whether a handle is a comms row at all (then ``open`` answers it, never the old
-    read): parameter h."""
+    read): parameter h. ``whole``: view -> the relation of its whole table's handles to read
+    instead (row-level security on: ``operating.pg.rls.dates_views``; under the reader's
+    policy another's message would read as no message at all)."""
+    whole = whole or {}
     return "SELECT EXISTS (" + " UNION ALL ".join(
-        f"SELECT 1 FROM {biz}.{v} WHERE handle = %(h)s" for v in views) + ")"
+        f"SELECT 1 FROM {whole.get(v) or f'{biz}.{v}'} WHERE handle = %(h)s"
+        for v in views) + ")"
 
 
 def _iso(at: Any) -> str | None:

@@ -2,9 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { getLabelRevisions } from "@/lib/api";
-import { plural } from "@/lib/format";
+import { formatDate, plural } from "@/lib/format";
 import type { LabelRevisions } from "@/lib/types";
 import { SectionTitle } from "./record/parts";
+
+const shortDay = (v?: string | null) => (v ? formatDate(v, { short: true }) || v : "");
 
 // A record's label and artwork revision history (your own alert list): each file's
 // revisions newest first, the current one (the highest you can see), who approved each and
@@ -16,9 +18,9 @@ export function LabelRevisionsView({ data }: { data: LabelRevisions }) {
     <section data-testid="label-revisions" className="space-y-2">
       <SectionTitle>Label revisions</SectionTitle>
       {onOrders.map((o) => (
-        <p key={o.id} data-testid="label-revision-on-order" className="text-[13px] text-late">
+        <p key={o.id} data-testid="label-revision-on-order" className="text-[13px] tabular-nums text-late">
           Points at {o.name ?? "a label file"} revision {o.revision}; current is {o.current}
-          {o.superseded_on ? ` (since ${o.superseded_on})` : ""}
+          {o.superseded_on ? ` (since ${shortDay(o.superseded_on)})` : ""}
         </p>
       ))}
       {data.revisions > 0 && (
@@ -30,13 +32,13 @@ export function LabelRevisionsView({ data }: { data: LabelRevisions }) {
       {(data.families ?? []).map((f) => (
         <div key={f.family} data-testid="label-revision-family" className="text-[13px]">
           <div className="font-medium">{(f.revisions ?? [])[0]?.name ?? f.family}</div>
-          <ul className="space-y-0.5">
+          <ul className="space-y-0.5 tabular-nums">
             {(f.revisions ?? []).map((r) => (
               <li key={r.id} data-testid="label-revision">
                 <span className="font-medium">{r.revision}</span>
-                {r.current ? " · current" : r.superseded_on ? ` · superseded ${r.superseded_on}` : ""}
-                {r.first_seen ? ` · first seen ${r.first_seen}` : ""}
-                {r.approved_on ? ` · approved ${r.approved_on}${r.approved_by ? ` by ${r.approved_by}` : ""}` : ""}
+                {r.current ? " · current" : r.superseded_on ? ` · superseded ${shortDay(r.superseded_on)}` : ""}
+                {r.first_seen ? ` · first seen ${shortDay(r.first_seen)}` : ""}
+                {r.approved_on ? ` · approved ${shortDay(r.approved_on)}${r.approved_by ? ` by ${r.approved_by}` : ""}` : ""}
                 {!r.approved_on && r.current && <span className="ml-1 text-risk">· no approval recorded</span>}
               </li>
             ))}

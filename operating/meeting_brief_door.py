@@ -175,6 +175,20 @@ def _match_clause(
     return "(" + " OR ".join(parts) + ")", params
 
 
+def _run_optional(pg: Any, label: str, fn: Any, default: Any = None) -> Any:
+    """Run an optional subquery inside a savepoint (when supported by ``pg``) so a
+    missing table, permission refusal, or statement timeout on one enrichment leg
+    never aborts the whole meeting brief transaction."""
+    from contextlib import nullcontext
+    tx_fn = getattr(pg, "transaction", None)
+    try:
+        with (tx_fn() if callable(tx_fn) else nullcontext()):
+            return fn()
+    except Exception as exc:  # noqa: BLE001 - optional enrichment degrades gracefully
+        LOG.warning("meeting_brief_door optional leg %s skipped: %s", label, type(exc).__name__)
+        return default
+
+
 def _read_comms_phase(
     pg: Any,
     person_schema: str,
@@ -239,11 +253,12 @@ def _read_comms_phase(
     transcripts: list[dict[str, Any]] = []
     has_any_transcript = False
     if "meeting_transcripts" in built:
-        any_row = pg.execute(
-            f"SELECT 1 FROM {person_schema}.meeting_transcripts LIMIT 1"
-        ).fetchone()
-        has_any_transcript = any_row is not None
-        if has_any_transcript:
+        def _q_transcripts() -> tuple[bool, list[dict[str, Any]]]:
+            any_row = pg.execute(
+                f"SELECT 1 FROM {person_schema}.meeting_transcripts LIMIT 1"
+            ).fetchone()
+            if any_row is None:
+                return False, []
             t_parts: list[str] = []
             t_params: dict[str, Any] = {}
             if ical_uid:
@@ -255,22 +270,29 @@ def _read_comms_phase(
             if suppliers:
                 t_parts.append("suppliers && %(suppliers)s::text[]")
                 t_params["suppliers"] = suppliers
-            if t_parts:
-                t_rows = pg.execute(
-                    f"SELECT handle, subject, meeting_start, speakers, cue_count "
-                    f"FROM {person_schema}.meeting_transcripts "
-                    f"WHERE {' OR '.join(t_parts)} "
-                    f"ORDER BY meeting_start DESC NULLS LAST LIMIT 10",
-                    t_params,
-                ).fetchall()
-                for r in t_rows:
-                    transcripts.append({
-                        "handle": r[0],
-                        "subject": r[1],
-                        "meeting_start": r[2],
-                        "speakers": list(r[3] or ()),
-                        "cue_count": r[4],
-                    })
+            if not t_parts:
+                return True, []
+            t_rows = pg.execute(
+                f"SELECT handle, subject, meeting_start, speakers, cue_count "
+                f"FROM {person_schema}.meeting_transcripts "
+                f"WHERE {' OR '.join(t_parts)} "
+                f"ORDER BY meeting_start DESC NULLS LAST LIMIT 10",
+                t_params,
+            ).fetchall()
+            return True, [
+                {
+                    "handle": r[0],
+                    "subject": r[1],
+                    "meeting_start": r[2],
+                    "speakers": list(r[3] or ()),
+                    "cue_count": r[4],
+                }
+                for r in t_rows
+            ]
+
+        got_t = _run_optional(pg, "transcripts", _q_transcripts, (False, []))
+        if got_t is not None:
+            has_any_transcript, transcripts = got_t
 
     # 2. Earlier meetings with the same counterparties or attendees
     earlier_meetings: list[dict[str, Any]] = []
@@ -293,19 +315,24 @@ def _read_comms_phase(
             e_parts.append("attendees && %(addrs)s::text[]")
             e_params["addrs"] = counterparty_addrs
         if e_parts:
-            e_rows = pg.execute(
-                f"WITH matched AS ("
-                f"  SELECT DISTINCT ON (COALESCE(NULLIF(ical_uid, ''), handle), start_at) "
-                f"    handle, subject, start_at, organizer, attendees "
-                f"  FROM {person_schema}.meetings "
-                f"  WHERE handle <> %(h)s AND NOT COALESCE(is_cancelled, false) "
-                f"    AND start_at < %(before)s AND ({' OR '.join(e_parts)}) "
-                f"  ORDER BY COALESCE(NULLIF(ical_uid, ''), handle), start_at DESC, handle"
-                f") "
-                f"SELECT handle, subject, start_at, organizer, count(*) OVER () AS total_rows "
-                f"FROM matched ORDER BY start_at DESC NULLS LAST LIMIT %(lim)s",
-                e_params,
-            ).fetchall()
+            e_rows = _run_optional(
+                pg,
+                "earlier_meetings",
+                lambda: pg.execute(
+                    f"WITH matched AS ("
+                    f"  SELECT DISTINCT ON (COALESCE(NULLIF(ical_uid, ''), handle), start_at) "
+                    f"    handle, subject, start_at, organizer, attendees "
+                    f"  FROM {person_schema}.meetings "
+                    f"  WHERE handle <> %(h)s AND NOT COALESCE(is_cancelled, false) "
+                    f"    AND start_at < %(before)s AND ({' OR '.join(e_parts)}) "
+                    f"  ORDER BY COALESCE(NULLIF(ical_uid, ''), handle), start_at DESC, handle"
+                    f") "
+                    f"SELECT handle, subject, start_at, organizer, count(*) OVER () AS total_rows "
+                    f"FROM matched ORDER BY start_at DESC NULLS LAST LIMIT %(lim)s",
+                    e_params,
+                ).fetchall(),
+                [],
+            ) or []
             for r in e_rows:
                 earlier_total = int(r[4])
                 earlier_meetings.append({
@@ -322,22 +349,27 @@ def _read_comms_phase(
         where_e, e_params = _match_clause(customers, suppliers, counterparty_addrs)
         if where_e != "false":
             e_params.update({"since": since, "lim": MAX_EMAIL_FETCH})
-            e_rows = pg.execute(
-                f"WITH matched AS ("
-                f"  SELECT DISTINCT ON (COALESCE(NULLIF(thread, ''), NULLIF(message_id, ''), handle)) "
-                f"    handle, subject, sender, received_at, left(said, {SUMMARY_MAX}) AS summary, "
-                f"    records "
-                f"  FROM {person_schema}.emails "
-                f"  WHERE {where_e} AND received_at >= %(since)s "
-                f"    AND NOT COALESCE(is_bulk, false) "
-                f"  ORDER BY COALESCE(NULLIF(thread, ''), NULLIF(message_id, ''), handle), "
-                f"    received_at DESC NULLS LAST, handle"
-                f") "
-                f"SELECT handle, subject, sender, received_at, summary, records, "
-                f"  count(*) OVER () AS total_rows "
-                f"FROM matched ORDER BY received_at DESC NULLS LAST, handle LIMIT %(lim)s",
-                e_params,
-            ).fetchall()
+            e_rows = _run_optional(
+                pg,
+                "emails",
+                lambda: pg.execute(
+                    f"WITH matched AS ("
+                    f"  SELECT DISTINCT ON (COALESCE(NULLIF(thread, ''), NULLIF(message_id, ''), handle)) "
+                    f"    handle, subject, sender, received_at, left(said, {SUMMARY_MAX}) AS summary, "
+                    f"    records "
+                    f"  FROM {person_schema}.emails "
+                    f"  WHERE {where_e} AND received_at >= %(since)s "
+                    f"    AND NOT COALESCE(is_bulk, false) "
+                    f"  ORDER BY COALESCE(NULLIF(thread, ''), NULLIF(message_id, ''), handle), "
+                    f"    received_at DESC NULLS LAST, handle"
+                    f") "
+                    f"SELECT handle, subject, sender, received_at, summary, records, "
+                    f"  count(*) OVER () AS total_rows "
+                    f"FROM matched ORDER BY received_at DESC NULLS LAST, handle LIMIT %(lim)s",
+                    e_params,
+                ).fetchall(),
+                [],
+            ) or []
             for r in e_rows:
                 emails_total = int(r[6])
                 recs = _clean_handles(r[5])
@@ -357,21 +389,26 @@ def _read_comms_phase(
         where_t, t_params = _match_clause(customers, suppliers, counterparty_addrs)
         if where_t != "false":
             t_params.update({"since": since, "lim": MAX_TEAMS_FETCH})
-            t_rows = pg.execute(
-                f"WITH matched AS ("
-                f"  SELECT DISTINCT ON (COALESCE(NULLIF(chat, ''), handle)) "
-                f"    handle, COALESCE(NULLIF(subject, ''), NULLIF(chat_topic, ''), 'Teams chat') AS title, "
-                f"    COALESCE(NULLIF(author, ''), sender) AS who, created_at, "
-                f"    left(said, {SUMMARY_MAX}) AS summary, records "
-                f"  FROM {person_schema}.teams_messages "
-                f"  WHERE {where_t} AND created_at >= %(since)s "
-                f"  ORDER BY COALESCE(NULLIF(chat, ''), handle), created_at DESC NULLS LAST, handle"
-                f") "
-                f"SELECT handle, title, who, created_at, summary, records, "
-                f"  count(*) OVER () AS total_rows "
-                f"FROM matched ORDER BY created_at DESC NULLS LAST, handle LIMIT %(lim)s",
-                t_params,
-            ).fetchall()
+            t_rows = _run_optional(
+                pg,
+                "teams",
+                lambda: pg.execute(
+                    f"WITH matched AS ("
+                    f"  SELECT DISTINCT ON (COALESCE(NULLIF(chat, ''), handle)) "
+                    f"    handle, COALESCE(NULLIF(subject, ''), NULLIF(chat_topic, ''), 'Teams chat') AS title, "
+                    f"    COALESCE(NULLIF(author, ''), sender) AS who, created_at, "
+                    f"    left(said, {SUMMARY_MAX}) AS summary, records "
+                    f"  FROM {person_schema}.teams_messages "
+                    f"  WHERE {where_t} AND created_at >= %(since)s "
+                    f"  ORDER BY COALESCE(NULLIF(chat, ''), handle), created_at DESC NULLS LAST, handle"
+                    f") "
+                    f"SELECT handle, title, who, created_at, summary, records, "
+                    f"  count(*) OVER () AS total_rows "
+                    f"FROM matched ORDER BY created_at DESC NULLS LAST, handle LIMIT %(lim)s",
+                    t_params,
+                ).fetchall(),
+                [],
+            ) or []
             for r in t_rows:
                 teams_total = int(r[6])
                 recs = _clean_handles(r[5])
@@ -392,18 +429,21 @@ def _read_comms_phase(
     ):
         union_parts: list[str] = []
         f_params: dict[str, Any] = {"since": since, "lim": MAX_FINDINGS_FETCH}
+        from operating.pg import comms_findings as _cf
+        # each finding's words opened in the statement when sealed (off: exactly as before)
+        _elements, _summary, _who = _cf.items_sql("f")
         if "emails" in built:
             w_em, p_em = _match_clause(customers, suppliers, counterparty_addrs, alias="e")
             if w_em != "false":
                 f_params.update(p_em)
                 union_parts.append(
                     f"SELECT f.said_at, i.item->>'kind' AS kind, i.item->>'topic' AS topic, "
-                    f"  i.item->>'summary' AS summary, coalesce(i.item->>'who', '') AS who, "
+                    f"  {_summary} AS summary, coalesce({_who}, '') AS who, "
                     f"  e.handle, e.subject AS title, 'email' AS channel "
                     f"FROM assist.findings_feed f "
                     f"JOIN {person_schema}.emails e ON f.source = 'emails' AND e.handle = ANY(f.handles) "
-                    f"CROSS JOIN LATERAL jsonb_array_elements(f.findings) i(item) "
-                    f"WHERE {w_em} AND f.said_at >= %(since)s "
+                    f"CROSS JOIN LATERAL {_elements} "
+                    f"WHERE {w_em} AND e.received_at >= %(since)s AND f.said_at >= %(since)s "
                     f"  AND (i.item->>'kind') IN ('decision', 'request', 'complaint')"
                 )
         if "teams_messages" in built:
@@ -412,29 +452,34 @@ def _read_comms_phase(
                 f_params.update(p_tm)
                 union_parts.append(
                     f"SELECT f.said_at, i.item->>'kind' AS kind, i.item->>'topic' AS topic, "
-                    f"  i.item->>'summary' AS summary, coalesce(i.item->>'who', '') AS who, "
+                    f"  {_summary} AS summary, coalesce({_who}, '') AS who, "
                     f"  t.handle, COALESCE(NULLIF(t.subject, ''), NULLIF(t.chat_topic, ''), 'Teams') AS title, "
                     f"  'teams' AS channel "
                     f"FROM assist.findings_feed f "
                     f"JOIN {person_schema}.teams_messages t ON f.source = 'teams_messages' "
                     f"  AND t.handle = f.handles[1] "
-                    f"CROSS JOIN LATERAL jsonb_array_elements(f.findings) i(item) "
-                    f"WHERE {w_tm} AND f.said_at >= %(since)s "
+                    f"CROSS JOIN LATERAL {_elements} "
+                    f"WHERE {w_tm} AND t.created_at >= %(since)s AND f.said_at >= %(since)s "
                     f"  AND (i.item->>'kind') IN ('decision', 'request', 'complaint')"
                 )
         if union_parts:
-            f_rows = pg.execute(
-                f"WITH raw AS ({' UNION ALL '.join(union_parts)}), "
-                f"dedup AS ("
-                f"  SELECT DISTINCT ON (kind, summary) "
-                f"    said_at, kind, topic, summary, who, handle, title, channel "
-                f"  FROM raw ORDER BY kind, summary, said_at DESC NULLS LAST, handle"
-                f") "
-                f"SELECT said_at, kind, topic, summary, who, handle, title, channel, "
-                f"  count(*) OVER () AS total_rows "
-                f"FROM dedup ORDER BY said_at DESC NULLS LAST, handle LIMIT %(lim)s",
-                f_params,
-            ).fetchall()
+            f_rows = _run_optional(
+                pg,
+                "findings",
+                lambda: pg.execute(
+                    f"WITH raw AS ({' UNION ALL '.join(union_parts)}), "
+                    f"dedup AS ("
+                    f"  SELECT DISTINCT ON (kind, summary) "
+                    f"    said_at, kind, topic, summary, who, handle, title, channel "
+                    f"  FROM raw ORDER BY kind, summary, said_at DESC NULLS LAST, handle"
+                    f") "
+                    f"SELECT said_at, kind, topic, summary, who, handle, title, channel, "
+                    f"  count(*) OVER () AS total_rows "
+                    f"FROM dedup ORDER BY said_at DESC NULLS LAST, handle LIMIT %(lim)s",
+                    f_params,
+                ).fetchall(),
+                [],
+            ) or []
             for r in f_rows:
                 findings_total = int(r[8])
                 findings.append({
@@ -1208,8 +1253,10 @@ def build(
     except DoorUnavailable:
         raise
     except (Busy, ToolError) as exc:
+        LOG.warning("meeting_brief_door unavailable for %s: %s: %s", object_id, type(exc).__name__, exc)
         raise DoorUnavailable(f"{type(exc).__name__}: {exc}") from None
     except psycopg.Error as exc:
+        LOG.warning("meeting_brief_door pg error for %s: %s", object_id, type(exc).__name__)
         raise DoorUnavailable(type(exc).__name__) from None
 
     return _assemble(

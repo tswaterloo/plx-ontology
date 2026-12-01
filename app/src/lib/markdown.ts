@@ -98,3 +98,37 @@ export function fieldPairs(text: string | null | undefined): [string, string][] 
   }
   return pairs;
 }
+
+/** One piece of an answer: prose, or a Markdown table the answer wrote. */
+export type Segment = { kind: "text"; text: string } | { kind: "table"; head: string[]; rows: string[][] };
+
+const MD_TABLE_ROW = /^\s*\|.*\|\s*$/;
+const MD_TABLE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+}
+
+/** Pure: the answer's text with each Markdown table (header row, rule row, body rows) taken out as a table. */
+export function splitTables(text: string): Segment[] {
+  const lines = text.split("\n");
+  const out: Segment[] = [];
+  let prose: string[] = [];
+  const flush = () => {
+    if (prose.join("\n").trim()) out.push({ kind: "text", text: prose.join("\n").trim() });
+    prose = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (MD_TABLE_ROW.test(lines[i]) && i + 1 < lines.length && MD_TABLE_RULE.test(lines[i + 1])) {
+      flush();
+      const head = tableCells(lines[i]);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && MD_TABLE_ROW.test(lines[i])) rows.push(tableCells(lines[i++]));
+      i--;
+      out.push({ kind: "table", head, rows });
+    } else prose.push(lines[i]);
+  }
+  flush();
+  return out;
+}

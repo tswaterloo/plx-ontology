@@ -37,7 +37,9 @@ from operating import autopilot_write_readiness as readiness
 from operating import prepared_writes as pw
 from operating import write_classes as wc
 
-SUPPORTED_SYSTEMS: tuple[str, ...] = readiness.SYSTEMS
+SUPPORTED_SYSTEMS: tuple[str, ...] = tuple(
+    dict.fromkeys(s for s in (*readiness.SYSTEMS, "portal") if s != "teams")
+)
 DRY_RUN_ONLY_SYSTEMS: frozenset[str] = frozenset({"mc"})
 CANONICAL_SYSTEMS: tuple[str, ...] = (
     "bc",
@@ -86,6 +88,7 @@ CANONICAL_TO_ADAPTER_OP: Mapping[tuple[str, str], str] = {
     ("planner", "create_task"): "task_create",
     ("planner", "update_task"): "task_update",
     ("sharepoint", "upload_document"): "file_upload",
+    ("sharepoint", "create_folder"): "create_folder",
     ("sharepoint", "replace_document"): "file_replace",
     ("sharepoint", "create_list_item"): "list_item_create",
     ("sharepoint", "update_list_item"): "list_item_update",
@@ -325,6 +328,11 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
             "upload_document": "upload_document",
             "file_upload": "upload_document",
             "upload_file": "upload_document",
+            "put_file": "upload_document",
+            "create_folder": "create_folder",
+            "folder_create": "create_folder",
+            "make_folder": "create_folder",
+            "new_folder": "create_folder",
             "replace_document": "replace_document",
             "file_replace": "replace_document",
             "replace_file": "replace_document",
@@ -336,6 +344,8 @@ def _normalize_operation(system: str, raw_op: str, about: str = "", record: str 
         if op_snake in exact_sp:
             return exact_sp[op_snake]
         src = op_low or hint
+        if "folder" in src and not any(w in src for w in ("upload", "file", "doc", "list", "item")):
+            return "create_folder"
         if "list" in src or "row" in src or "item" in src:
             return "update_list_item" if any(w in src for w in ("update", "edit", "change")) else "create_list_item"
         if "replace" in src or "overwrite" in src:
@@ -566,6 +576,10 @@ _REQUIRES_CURRENT_READ: frozenset[str] = frozenset({
     "sales_order_line_update",
     "purchase_order_delete",
     "sales_order_delete",
+    "sales-order.update",
+    "purchase-order.update",
+    "customer-contact.update",
+    "customer-location.update",
     "event_update",
     "event_respond",
     "task_update",
@@ -640,6 +654,18 @@ def _extract_step(step: Mapping[str, Any]) -> dict[str, Any]:
                     operation = canon["adapter_operation"]
             if not target_handle and canon.get("record"):
                 target_handle = canon["record"]
+    if (
+        system == "sharepoint"
+        and operation == "file_upload"
+        and (
+            any(k in change for k in ("folder_path", "create_folders", "conflict_behavior", "confirmed_replace"))
+            or "folder_path" in target
+            or not target.get("parent_id")
+        )
+    ):
+        # Canonicalize mapped "upload_document" -> "file_upload"; upgrade to the full
+        # upload_document adapter route when folder creation or conflict handling is used.
+        operation = "upload_document"
     out: dict[str, Any] = {
         "system": system,
         "operation": operation,
@@ -701,17 +727,48 @@ def classify_safety(action: Mapping[str, Any], *, item: Optional[Mapping[str, An
     return "class_a", []
 
 
+def _portal_readiness(state: Optional[Path], env: Mapping[str, str]) -> dict[str, Any]:
+    """Compute honest local readiness for Petra Portal writes (zero network I/O)."""
+    from integrations import live_source_guard as guard
+    missing: list[str] = []
+    if guard.portal_write_host(env) is None:
+        missing.append(f"Portal write URL not configured ({guard.PORTAL_URL_ENV})")
+    key = str(env.get("PORTAL_WRITE_KEY") or "").strip()
+    if not key:
+        missing.append("Portal write key not configured (PORTAL_WRITE_KEY)")
+    elif not key.startswith("plx_"):
+        missing.append("PORTAL_WRITE_KEY is not a Portal workbench_write key (plx_...)")
+    live_flag = bool(state is not None and "portal" in aw.live_systems(Path(state), env))
+    if missing:
+        return {
+            "status": "blocked",
+            "live_flag": False,
+            "dry_run_only": True,
+            "missing": missing,
+        }
+    status = "ready-live" if live_flag else "ready-dry-run"
+    return {
+        "status": status,
+        "live_flag": live_flag,
+        "dry_run_only": not live_flag,
+        "missing": [],
+    }
+
+
 def readiness_of(system: str, *, state: Optional[Path] = None,
                  environ: Optional[Mapping[str, str]] = None,
                  readiness_map: Optional[Mapping[str, Any]] = None,
                  now: Optional[datetime] = None) -> dict[str, Any]:
     """Honest adapter readiness for ``system`` from the readiness probe or injected map."""
     found = readiness_map
+    env = dict(os.environ if environ is None else environ)
     if found is None and state is not None:
-        found = readiness.read(Path(state), os.environ if environ is None else environ, now=now)
+        found = readiness.read(Path(state), env, now=now)
     systems = (found or {}).get("systems") if isinstance(found, Mapping) else None
     entry = systems.get(system) if isinstance(systems, Mapping) else None
     if not isinstance(entry, Mapping):
+        if system == "portal":
+            return _portal_readiness(state, env)
         return {
             "status": "unprobed",
             "live_flag": False,
@@ -747,7 +804,9 @@ def _target_handle(system: str, operation: str, target: Mapping[str, Any],
         return str(got["handle"])
     parts = [system]
     for key in ("document_id", "line_id", "record_id", "task_id", "gate_id",
-                "event_id", "site_id", "list_id", "item_id", "drive_id", "parent_id"):
+                "event_id", "site_id", "list_id", "item_id", "drive_id", "parent_id",
+                "id", "order_id", "release_id", "customer_id", "contact_id",
+                "location_id", "record_type"):
         val = target.get(key)
         if val:
             parts.append(f"{key}={val}")
@@ -1076,6 +1135,7 @@ def prepare_session_writes(
     """
     intents: list[dict[str, Any]] = []
     refusals: list[dict[str, Any]] = []
+    seen_intent_ids: set[str] = set()
     for raw in proposals:
         if not isinstance(raw, Mapping):
             continue
@@ -1091,7 +1151,13 @@ def prepare_session_writes(
             if canon_sys in CANONICAL_SYSTEMS:
                 system = canon_sys
         try:
-            intents.append(build_write_intent(raw, owner, **kwargs))
+            intent = build_write_intent(raw, owner, **kwargs)
+            iid = str(intent.get("intent_id") or "")
+            if iid and iid in seen_intent_ids:
+                continue
+            if iid:
+                seen_intent_ids.add(iid)
+            intents.append(intent)
         except pw.Refused as exc:
             refusals.append({
                 "system": system,

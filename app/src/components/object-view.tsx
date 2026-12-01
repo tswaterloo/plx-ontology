@@ -2,26 +2,30 @@
 
 import { PartyPulse } from "./record/party-pulse";
 import { DocumentsSection } from "@/components/record/documents";
-import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, FolderOpen, Loader2, MessageCircle } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, FolderOpen, Loader2, Mail } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { afterReady, usePageReady } from "@/lib/ready";
-import { BRIEF_TYPES, DOCUMENT_LIST_TYPES, PACK_TYPES, bizPage, getActionStates, getObject, getObjectCore, getObjectSection, getSuggestions, mergeSection, PAGE_SECTIONS } from "@/lib/api";
+import { BRIEF_TYPES, DOCUMENT_LIST_TYPES, PACK_TYPES, bizPage, bizPagePath, getActionStates, getObject, getObjectCore, getObjectSection, getSuggestions, mergeSection, PAGE_SECTIONS, peekPane, prefetchRecordHistory, prefetchRecordHref, prefetchSource } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { hoverPrefetchProps } from "@/lib/prefetch";
+import { portToAsk, recordPortPayload } from "@/lib/ask-port";
 import { useStaleRefreshOnReturn } from "@/lib/stale-refresh";
 import { custodyOf } from "@/lib/custody";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
-import { doorKey, formatDate, groupDigits, money, objectHref, plural, readable, recordLabel, safeHref, SYSTEM_LABEL, typeLabel } from "@/lib/format";
-import { activityTitle, factMap, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, type RecordHead, type Thread } from "@/lib/record";
+import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural, readable, recordLabel, safeHref, SYSTEM_LABEL, typeLabel } from "@/lib/format";
+import { activityTitle, emptyFactValue, extractMessageRecord, factMap, fixBrokenSingular, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, resolveLinkedDate, technicalFactsOf, type MessageRecordView, type RecordHead, type Thread } from "@/lib/record";
 import { rememberOpened, toggleSaved, useSaved } from "@/lib/saved";
+import { viewingAs } from "@/lib/view-as";
 import { lateness, recordState, type Shown } from "@/lib/status";
-import type { ActionResult, BizPage, Conflict, CustomerAmount, CustomerSummary, LandedCost, LateLine, KnownRecord, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectSection, PersonKnows, ProductFormula, MaterialCost, ObjectRef, OrderRow, Person, ProactiveSuggestion, Profitability, SectionName, Source, TimelineEvent, Tone } from "@/lib/types";
+import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, CustomerSummary, LandedCost, LateLine, KnownRecord, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectSection, PersonKnows, ProductFormula, MaterialCost, ObjectRef, OrderRow, Person, ProactiveSuggestion, Profitability, SectionName, Source, TimelineEvent, Tone } from "@/lib/types";
 import { conflictSentence, ConflictCard, HiddenNotice, missingText, SourceLine } from "./answer-parts";
 import { CostBreakdown, MarginHeadline, NoMargin, ProfitabilityView, SageMargin } from "./cost-breakdown";
 import { CustodyRail } from "./custody-rail";
 import { EtaCard } from "./eta-confirmed";
 import { History } from "./history";
+import { LinkedActivity } from "./linked-activity";
 import { LabelChangesSection } from "./label-changes";
 import { LabelRevisionsSection } from "./label-revisions";
 import { LinkExplorer } from "./link-explorer";
@@ -31,8 +35,10 @@ import { FollowButton } from "./follow-button";
 import { ProposalCards } from "./proposal-cards";
 import { WritePanel } from "./write-panel";
 import { DraftSheet, SuggestionActions } from "./record/next-step";
-import { Bars, dayOf, Fact, Figure, Glyph, LinkRow, MoreButton, OrderLine, Progress, Property, SectionTitle } from "./record/parts";
-import { EvidenceDrawer, SourceChip, SourceChips } from "./source-chip";
+import { Bars, dayOf, Fact, Figure, Glyph, isLongDetailValue, LinkRow, MoreButton, OrderLine, Progress, Property, SectionTitle } from "./record/parts";
+import { CleanMessageBody } from "./source-view";
+import { cleanSenderName, cleanSnippet } from "./comms/clean-message";
+import { EvidenceDrawer, SourceChip, SourceChips, sourceName } from "./source-chip";
 import { stepWords } from "./today-detail";
 import { DoneRing, lateFigure, OpenRing, StatusGlyph, SystemCode } from "./ui/glyphs";
 import { Toolbar, ToolbarButton } from "./ui/toolbar";
@@ -76,15 +82,15 @@ function useElapsed(on: boolean, restart: unknown = 0): number {
 const INSPECTOR = "bg-bg-subtle/60";
 
 /** The page's frame: the toolbar over a main column and the inspector beside it (under it below xl). */
-function Frame({ crumb, actions, main, inspector }: { crumb: ReactNode; actions?: ReactNode; main: ReactNode; inspector?: ReactNode }) {
+function Frame({ crumb, actions, pin, main, inspector }: { crumb: ReactNode; actions?: ReactNode; pin?: string | false; main: ReactNode; inspector?: ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page">
-      <Toolbar title={crumb} actions={actions} />
-      <div className={cn("grid flex-1", inspector && "xl:grid-cols-[minmax(0,1fr)_304px]")}>
-        <div className="min-w-0 px-5 pt-5 pb-12 sm:px-8 sm:pt-6">{main}</div>
+      <Toolbar title={crumb} actions={actions} pin={pin} />
+      <div className={cn("grid flex-1", inspector && "xl:grid-cols-[minmax(0,1fr)_308px]")}>
+        <div className="min-w-0 max-w-full overflow-x-clip px-5 pt-5 pb-12 sm:px-6 sm:pt-6">{main}</div>
         {inspector && (
           <aside
-            className={cn("grid min-w-0 content-start gap-5 border-t border-border px-5 py-5 sm:grid-cols-2 sm:px-6 xl:grid-cols-1 xl:border-t-0 xl:border-l xl:px-5 xl:pt-6", INSPECTOR)}
+            className={cn("grid min-w-0 max-w-full content-start gap-5 overflow-x-clip border-t border-border px-5 py-5 sm:grid-cols-2 sm:px-6 xl:grid-cols-1 xl:border-t-0 xl:border-l xl:px-5 xl:pt-6", INSPECTOR)}
             aria-label="Details"
           >
             {inspector}
@@ -98,29 +104,29 @@ function Frame({ crumb, actions, main, inspector }: { crumb: ReactNode; actions?
 function listHrefForType(type: string): string {
   switch (type) {
     case "PurchaseOrder":
-      return "/orders";
+      return "/records?kind=orders&list=purchase_orders";
     case "SalesOrder":
-      return "/orders?list=sales_orders";
+      return "/records?kind=orders&list=sales_orders";
     case "Customer":
     case "Chain":
-      return "/customers";
+      return "/records?kind=customers";
     case "Supplier":
     case "Vendor":
-      return "/suppliers";
+      return "/records?kind=suppliers";
     case "Product":
     case "Item":
     case "FgItem":
     case "Lot":
-      return "/products";
+      return "/records?kind=products";
     case "Batch":
-      return "/more?kind=production";
+      return "/records?kind=production";
     case "SalesInvoice":
     case "SupplierInvoice":
     case "PurchaseInvoice":
     case "Shipment":
     case "Receipt":
     case "SalesCreditMemo":
-      return "/more?kind=documents";
+      return "/records?kind=documents";
     case "Person":
       return "/team";
     default:
@@ -173,6 +179,7 @@ function ObjectSkeleton({ type, label, onRetry }: { type: string; label?: string
   return (
     <Frame
       crumb={<Crumb type={type} title={label} />}
+      pin={false}
       main={
         <div className="space-y-9" role="status" aria-label="Loading">
           <header className="flex gap-4">
@@ -216,32 +223,34 @@ export function LinesTable({ lines, title = "Lines" }: { lines: LateLine[]; titl
   return (
     <section data-testid="late-lines">
       <SectionTitle aside={<span className="text-[12px] text-muted">{plural(lines.length, "line")}</span>}>{title}</SectionTitle>
-      <table className="hidden w-full text-[13px] sm:table">
-        <caption className="sr-only">{title}, late first</caption>
-        <thead>
-          <tr className="h-8 border-b border-border text-left text-[12px] text-muted">
-            <th scope="col" className="pr-3 font-normal">Item</th>
-            <th scope="col" className="pr-3 text-right font-normal">Ordered</th>
-            <th scope="col" className="pl-6 font-normal">Needed by</th>
-            <th scope="col" className="text-right font-normal">Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {sorted.map((l, i) => {
-            const st = shownOf(l);
-            return (
-              <tr key={i} className="h-10 border-b border-border">
-                <td className="pr-3 font-medium">
-                  {name(l, i)} {l.sources && l.sources.length > 0 && <SourceChips sources={l.sources} max={1} />}
-                </td>
-                <td className="whitespace-nowrap pr-3 text-right tabular-nums">{l.quantity ?? ""}</td>
-                <td className="whitespace-nowrap pl-6 tabular-nums">{l.due_date ? formatDate(l.due_date) : ""}</td>
-                <td className="text-right">{st ? <StatusWord shown={st} /> : null}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      <div className="hidden overflow-x-auto sm:block">
+        <table className="w-full text-[13px]">
+          <caption className="sr-only">{title}, late first</caption>
+          <thead>
+            <tr className="h-8 border-b border-border text-left text-[12px] text-muted">
+              <th scope="col" className="pr-3 font-normal">Item</th>
+              <th scope="col" className="pr-3 text-right font-normal">Ordered</th>
+              <th scope="col" className="pl-6 font-normal">Needed by</th>
+              <th scope="col" className="text-right font-normal">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map((l, i) => {
+              const st = shownOf(l);
+              return (
+                <tr key={i} className="h-10 border-b border-border">
+                  <td className="pr-3 font-medium">
+                    {name(l, i)} {l.sources && l.sources.length > 0 && <SourceChips sources={l.sources} max={1} />}
+                  </td>
+                  <td className="whitespace-nowrap pr-3 text-right tabular-nums">{l.quantity ?? ""}</td>
+                  <td className="whitespace-nowrap pl-6 tabular-nums">{l.due_date ? formatDate(l.due_date) : ""}</td>
+                  <td className="text-right">{st ? <StatusWord shown={st} /> : null}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
       <ul className="divide-y divide-border border-y border-border sm:hidden">
         {sorted.map((l, i) => {
           const st = shownOf(l, true);
@@ -283,7 +292,11 @@ function SupplierOrders({ obj }: { obj: ObjectPage }) {
           const d = late?.days_late ?? (days && lateLabels.size === 1 ? Number(days) : null);
           return (
             <li key={p.object_id}>
-              <Link href={refHref(p)} className="group flex h-10 items-center gap-3 rounded-[3px] px-3 text-[13px] hover:bg-hover">
+              <Link
+                href={refHref(p)}
+                {...hoverPrefetchProps(`rel-po:${p.object_id}`, () => prefetchRecordHref?.(refHref(p)))}
+                className="group flex h-10 items-center gap-3 rounded-[3px] px-3 text-[13px] hover:bg-hover"
+              >
                 <span className="min-w-0 flex-1 truncate font-medium">{recordLabel(p.type, p.label)}</span>
                 {late && (
                   <span className={cn("shrink-0 text-[12px] tabular-nums", d != null ? lateFigure(d) : "text-late")}>{d != null ? `${d}d` : "Late"}</span>
@@ -309,16 +322,22 @@ function OrderTable({ title, rows, testId }: { title: string | null; rows: Order
     <div data-testid={testId}>
       {title && <h3 className="mb-1 text-[12px] leading-4 text-muted">{title}</h3>}
       <ul className="-mx-3">
-        {rows.map((r) => (
+        {rows.map((r) => {
+          const href = safeHref(r.open_url) ?? objectHref("SalesOrder", r.object_id);
+          return (
           <li key={`${r.object_id}-${r.label}`}>
-            <Link href={safeHref(r.open_url) ?? objectHref("SalesOrder", r.object_id)} className="grid h-10 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 rounded-[3px] px-3 text-[13px] hover:bg-hover sm:grid-cols-[132px_96px_minmax(0,1fr)_auto]">
+            <Link
+              href={href}
+              {...hoverPrefetchProps(`rel-so:${r.object_id}`, () => prefetchRecordHref?.(href))}
+              className="grid h-10 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 rounded-[3px] px-3 text-[13px] hover:bg-hover sm:grid-cols-[132px_96px_minmax(0,1fr)_auto]"
+            >
               <span className="min-w-0 truncate font-semibold">{r.label}</span>
               <span className="whitespace-nowrap tabular-nums text-muted max-sm:hidden">{r.date ? formatDate(r.date, { short: true }) : ""}</span>
               <span className="flex min-w-0 items-center gap-4 max-sm:hidden">
                 {r.status && <StatusWord status={recordState(r.status)} label={r.status} />}
                 {r.amount && (
-                  <span className="relative h-1.5 w-full max-w-[220px] overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--fg)_7%,transparent)]" aria-hidden>
-                    <span className="absolute inset-y-0 left-0 rounded-full bg-[color-mix(in_srgb,var(--fg)_38%,transparent)]" style={{ width: `${Math.max(3, (amountOf(r.amount) / top) * 100)}%` }} />
+                  <span className="relative h-1.5 w-full max-w-[220px] overflow-hidden rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_7%,transparent)]" aria-hidden>
+                    <span className="absolute inset-y-0 left-0 rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_38%,transparent)]" style={{ width: `${Math.max(3, (amountOf(r.amount) / top) * 100)}%` }} />
                   </span>
                 )}
               </span>
@@ -329,7 +348,8 @@ function OrderTable({ title, rows, testId }: { title: string | null; rows: Order
               )}
             </Link>
           </li>
-        ))}
+          );
+        })}
       </ul>
     </div>
   );
@@ -433,7 +453,12 @@ function ActivityRow({ e, count }: { e: TimelineEvent; count: number }) {
     <li>
       {e.source && count === 1 ? (
         <>
-          <button type="button" onClick={() => setOpen(true)} className="flex w-full items-start gap-2.5 rounded-lg px-2 py-1 text-left hover:bg-hover cursor-pointer">
+          <button
+            type="button"
+            onClick={() => setOpen(true)}
+            {...hoverPrefetchProps(e.source?.handle ? `act-src:${e.source.handle}` : null, () => prefetchSource?.(e.source?.handle))}
+            className="flex w-full items-start gap-2.5 rounded-lg px-2 py-1 text-left hover:bg-hover cursor-pointer"
+          >
             {body}
           </button>
           {open && <EvidenceDrawer source={e.source} open={open} onOpenChange={setOpen} />}
@@ -448,41 +473,192 @@ function ActivityRow({ e, count }: { e: TimelineEvent; count: number }) {
 const LINK_SYSTEM = { email: "Email", teams: "Teams", document: "File", record: "BC", task: "Portal" } as const;
 const LINK_TAG = { email: "Email", teams: "Teams", document: "File", record: "Record", task: "Task" } as const;
 
-function ThreadRow({ t }: { t: Thread }) {
+const GENERIC_THREAD_LABEL = /^(?:email message|teams message(?:\s+naming\s+this\b.*)?|message)$/i;
+
+function pickSourceField(fields: Record<string, string> | null | undefined, keys: string[]): string {
+  if (!fields) return "";
+  for (const k of keys) {
+    const v = fields[k] ?? fields[`row.${k}`];
+    if (v && v.trim() && !/^(?:null|none|undefined|\[\]|\{\})$/i.test(v.trim())) return v.trim();
+  }
+  const byLow = new Map<string, string>();
+  for (const [k, v] of Object.entries(fields)) {
+    if (!v || !v.trim()) continue;
+    const norm = k.replace(/^row\./i, "").toLowerCase();
+    if (!byLow.has(norm)) byLow.set(norm, v.trim());
+  }
+  for (const k of keys) {
+    const hit = byLow.get(k.toLowerCase());
+    if (hit && !/^(?:null|none|undefined|\[\]|\{\})$/i.test(hit)) return hit;
+  }
+  return "";
+}
+
+export interface LinkedMessageMeta {
+  sender: string;
+  channel: string;
+  snippet: string;
+  timestamp: string | null;
+  formattedTime: string | null;
+  isGenericLabel: boolean;
+}
+
+/**
+ * Resolve clean sender, channel, snippet, and timestamp from a `LinkedItem` (checking
+ * `sent_at`, `created_at`, `recorded_at`, `date`, and `source.as_of` before falling back).
+ */
+export function describeLinkedMessage(item: LinkedItem): LinkedMessageMeta {
+  const fields = item.source?.fields ?? null;
+  const rawSender =
+    pickSourceField(fields, ["from", "sender", "author", "from_name", "sender_name", "user_name"]) ||
+    (/^(?:email|teams|message)\s+from\s+(.+)$/i.exec((item.source?.label ?? "").trim())?.[1] ?? "");
+  const sender = cleanSenderName(rawSender);
+  const channel = pickSourceField(fields, ["channel_name", "channel", "chat_topic", "chat_name", "team_name", "chat"]);
+  const rawSnippet =
+    item.source?.quote ||
+    pickSourceField(fields, ["body_preview", "snippet", "excerpt", "preview", "summary", "body", "text", "message", "content"]);
+  const snippet = cleanSnippet(rawSnippet, 140);
+  const timestamp =
+    item.at ||
+    pickSourceField(fields, ["sent_at", "received_at", "created_at", "created_date_time", "recorded_at", "date", "timestamp"]) ||
+    item.source?.as_of ||
+    null;
+
+  let formattedTime: string | null = null;
+  if (timestamp) {
+    const d = new Date(timestamp);
+    if (!Number.isNaN(d.getTime()) && /T\d{2}:\d{2}/.test(timestamp)) {
+      const datePart = formatDate(timestamp, { short: true }).replace(/ \d{4}$/, "");
+      const timePart = d.toLocaleTimeString("en-CA", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: "America/Toronto",
+      });
+      formattedTime = `${datePart}, ${timePart}`;
+    } else {
+      formattedTime = formatDate(timestamp, { short: true }).replace(/ \d{4}$/, "");
+    }
+  }
+
+  return {
+    sender,
+    channel,
+    snippet,
+    timestamp,
+    formattedTime,
+    isGenericLabel: GENERIC_THREAD_LABEL.test((item.label ?? "").trim()),
+  };
+}
+
+function normalizeSubjectForCompare(s: string): string {
+  return s
+    .replace(/^(?:(?:RE|FW|FWD|AW|TR)\s*:\s*)+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function ThreadRow({ t }: { t: Thread }) {
   const [open, setOpen] = useState<LinkedItem | null>(null);
   const [expanded, setExpanded] = useState(false);
   const tag = LINK_TAG[t.kind] ?? "Message";
-  const first = t.items[0];
-  const subject = /^email message$/i.test(t.subject) ? "(no subject)" : t.subject;
+  const metas = t.items.map((item) => ({ item, meta: describeLinkedMessage(item) }));
+  // Newest first when timestamps are available
+  metas.sort((a, b) => (b.meta.timestamp ?? "").localeCompare(a.meta.timestamp ?? ""));
+  const lead = metas[0];
+  const first = lead?.item ?? t.items[0];
+  const latestTs = t.latest || lead?.meta.timestamp || null;
+
+  const isGenericSubject = GENERIC_THREAD_LABEL.test(t.subject.trim());
+  let displaySubject = /^email message$/i.test(t.subject.trim()) ? "(no subject)" : t.subject;
+  if (isGenericSubject && lead) {
+    const parts: string[] = [];
+    if (lead.meta.sender && lead.meta.channel) parts.push(`${lead.meta.sender} in ${lead.meta.channel}`);
+    else if (lead.meta.sender) parts.push(lead.meta.sender);
+    else if (lead.meta.channel) parts.push(lead.meta.channel);
+    if (lead.meta.snippet) parts.push(`“${lead.meta.snippet}”`);
+    if (parts.length > 0) displaySubject = parts.join(" — ");
+  }
+
+  const parentNorm = normalizeSubjectForCompare(t.subject);
+  const uniqueSenders = [...new Set(metas.map((m) => m.meta.sender).filter(Boolean))];
+  const leadChannel = metas.find((m) => m.meta.channel)?.meta.channel ?? "";
+  const leadSnippet = !isGenericSubject ? (lead?.meta.snippet ?? "") : "";
+
   return (
-    <li>
+    <li data-testid="thread-row">
       <button
         type="button"
         onClick={() => (t.count > 1 ? setExpanded((v) => !v) : setOpen(first))}
+        {...hoverPrefetchProps(t.count === 1 && first?.source?.handle ? `thr-src:${first.source.handle}` : null, () => prefetchSource?.(first?.source?.handle))}
         className="flex w-full items-start gap-3 rounded-[3px] px-3 py-2 text-left hover:bg-hover cursor-pointer"
         aria-expanded={t.count > 1 ? expanded : undefined}
       >
         <SystemCode system={first?.source?.system ?? LINK_SYSTEM[t.kind]} size={20} className="mt-px" />
         <span className="min-w-0 flex-1">
-          <span className="line-clamp-2 text-[13px] leading-5 font-medium">{subject}</span>
-          <span className="block text-[12px] leading-4 text-muted">
-            {tag}
-            {t.count > 1 ? `, ${t.count} messages` : ""}
+          <span className="line-clamp-2 text-[13px] leading-5 font-medium">{displaySubject}</span>
+          {leadSnippet && (
+            <span className="block truncate text-[12px] leading-4 text-fg/75">{leadSnippet}</span>
+          )}
+          <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[12px] leading-4 text-muted">
+            <span>{tag}</span>
+            {leadChannel && !displaySubject.includes(leadChannel) && (
+              <>
+                <span aria-hidden>·</span>
+                <span className="truncate max-w-[160px]">{leadChannel}</span>
+              </>
+            )}
+            {uniqueSenders.length > 0 && !displaySubject.startsWith(uniqueSenders[0]) && (
+              <>
+                <span aria-hidden>·</span>
+                <span className="truncate max-w-[200px]">
+                  {uniqueSenders.slice(0, 2).join(", ")}
+                  {uniqueSenders.length > 2 ? ` +${uniqueSenders.length - 2}` : ""}
+                </span>
+              </>
+            )}
+            {t.count > 1 && (
+              <>
+                <span aria-hidden>·</span>
+                <span>{t.count} messages</span>
+              </>
+            )}
           </span>
         </span>
-        {t.latest && <span className="shrink-0 pt-0.5 text-[12px] leading-4 tabular-nums text-muted">{formatDate(t.latest, { short: true })}</span>}
+        {latestTs && <span className="shrink-0 pt-0.5 text-[12px] leading-4 tabular-nums text-muted">{formatDate(latestTs, { short: true })}</span>}
         {t.count > 1 && <ChevronDown className={cn("mt-0.5 size-4 shrink-0 text-faint transition-transform", expanded && "rotate-180")} aria-hidden />}
       </button>
       {expanded && (
-        <ul className="mb-1 ml-[44px] space-y-px border-l border-border pl-2">
-          {t.items.map((l, i) => (
-            <li key={i}>
-              <button type="button" onClick={() => setOpen(l)} className="flex w-full gap-3 rounded-md px-2 py-1 text-left text-[13px] hover:bg-hover cursor-pointer">
-                <span className="w-14 shrink-0 tabular-nums text-muted">{l.at ? formatDate(l.at, { short: true }).replace(/ \d{4}$/, "") : "Undated"}</span>
-                <span className="min-w-0 truncate">{l.label}</span>
-              </button>
-            </li>
-          ))}
+        <ul className="mb-1 ml-[44px] space-y-px border-l border-border pl-2" data-testid="thread-children">
+          {metas.map(({ item: l, meta }, i) => {
+            const labelMatchesParent = normalizeSubjectForCompare(l.label) === parentNorm;
+            const senderLabel = meta.sender || (meta.channel ? meta.channel : "");
+            const snippetText =
+              meta.snippet ||
+              (!labelMatchesParent && !meta.isGenericLabel ? l.label : "") ||
+              (senderLabel ? "" : `Message ${i + 1}`);
+            return (
+              <li key={l.source?.handle ? `${l.source.handle}-${i}` : i}>
+                <button
+                  type="button"
+                  onClick={() => setOpen(l)}
+                  {...hoverPrefetchProps(l.source?.handle ? `thr-src:${l.source.handle}` : null, () => prefetchSource?.(l.source?.handle))}
+                  data-testid="thread-child-row"
+                  className="flex w-full items-baseline gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] leading-[18px] hover:bg-hover cursor-pointer"
+                >
+                  {senderLabel && (
+                    <span className="max-w-[140px] shrink-0 truncate font-medium text-fg">{senderLabel}</span>
+                  )}
+                  {senderLabel && snippetText && <span className="shrink-0 text-faint" aria-hidden>·</span>}
+                  <span className="min-w-0 flex-1 truncate text-fg/80">{snippetText || `Message ${i + 1}`}</span>
+                  <span className="shrink-0 pl-2 text-[11.5px] tabular-nums text-muted">
+                    {meta.formattedTime ?? "Date unavailable"}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
       {open && <EvidenceDrawer source={open.source} open={!!open} onOpenChange={(o) => !o && setOpen(null)} />}
@@ -495,8 +671,18 @@ function linkedCount(n: number, countedAll: boolean): string {
   return countedAll ? words : `at least ${words}`;
 }
 
-function Linked({ items, withheld = 0, unavailable = 0, countedAll = true }: {
-  items: LinkedItem[]; withheld?: number; unavailable?: number; countedAll?: boolean;
+function Linked({
+  items,
+  withheld = 0,
+  unavailable = 0,
+  countedAll = true,
+  title = "Conversations (Mail & Teams)",
+}: {
+  items: LinkedItem[];
+  withheld?: number;
+  unavailable?: number;
+  countedAll?: boolean;
+  title?: string;
 }) {
   const [all, setAll] = useState(false);
   const threads = groupLinked(items);
@@ -504,8 +690,18 @@ function Linked({ items, withheld = 0, unavailable = 0, countedAll = true }: {
   const shown = all ? threads : threads.slice(0, 8);
   return (
     <section data-testid="linked">
-      <SectionTitle aside={threads.length > 8 ? <MoreButton onClick={() => setAll((v) => !v)} expanded={all}>{all ? "Fewer" : `All ${threads.length}`}</MoreButton> : threads.length > 0 ? <span className="text-[12px] text-muted">{threads.reduce((n, t) => n + t.count, 0)}</span> : undefined}>
-        Messages and documents
+      <SectionTitle
+        aside={
+          threads.length > 8 ? (
+            <MoreButton onClick={() => setAll((v) => !v)} expanded={all}>
+              {all ? "Fewer" : `All ${threads.length}`}
+            </MoreButton>
+          ) : threads.length > 0 ? (
+            <span className="text-[12px] text-muted">{threads.reduce((n, t) => n + t.count, 0)}</span>
+          ) : undefined
+        }
+      >
+        {title}
       </SectionTitle>
       <ul className="-mx-3 grid gap-x-4 2xl:grid-cols-2">
         {shown.map((t) => (
@@ -526,20 +722,51 @@ function Linked({ items, withheld = 0, unavailable = 0, countedAll = true }: {
   );
 }
 
+function readableEmailName(raw: string): string {
+  const s = raw.trim();
+  if (!s.includes("@")) return s;
+  const local = s.split("@")[0].replace(/[._-]+/g, " ").trim();
+  if (!local) return s;
+  return local
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
+
 function People({ people }: { people: Person[] }) {
   if (people.length === 0) return null;
   return (
     <section data-testid="people">
       <SectionTitle>People</SectionTitle>
       <ul className="space-y-2.5">
-        {people.map((p, i) => (
-          <li key={i} className="flex items-center gap-2.5">
-            <span className="min-w-0">
-              <span className="block truncate text-[13px] leading-[18px] font-medium">{p.name}</span>
-              <span className="block truncate text-[12px] leading-4 text-muted">{[p.role, p.organisation].filter(Boolean).join(" · ")}</span>
-            </span>
-          </li>
-        ))}
+        {people.map((p, i) => {
+          const display = readableEmailName(p.name);
+          const isEmail = p.name.includes("@");
+          const initials = display
+            .split(/\s+/)
+            .filter(Boolean)
+            .slice(0, 2)
+            .map((w) => w[0]?.toUpperCase() ?? "")
+            .join("") || "?";
+          return (
+            <li key={i} className="flex items-center gap-2.5">
+              <span
+                aria-hidden
+                className="inline-flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-border bg-surface text-[11px] font-semibold text-muted"
+              >
+                {initials}
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-[13px] leading-[18px] font-medium" title={isEmail ? p.name : undefined}>
+                  {display}
+                </span>
+                <span className="block truncate text-[12px] leading-4 text-muted">
+                  {[p.role, p.organisation].filter(Boolean).join(" · ")}
+                </span>
+              </span>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
@@ -680,16 +907,16 @@ function FormulaCard({ f }: { f: ProductFormula | null }) {
 function RelatedGroup({ g }: { g: ReturnType<typeof groupRelated>[number] }) {
   const [open, setOpen] = useState(false);
   return (
-    <div>
+    <div className="min-w-0">
       <p className="mb-0.5 text-[12px] text-muted">
         {plainLinkedHeading(g.label)}
-        {g.items.reduce((n, x) => n + x.times, 0) + g.unnamed > 1 && <span className="ml-1.5 tabular-nums text-faint">{g.items.reduce((n, x) => n + x.times, 0) + g.unnamed}</span>}
+        {g.items.reduce((n, x) => n + x.times, 0) + g.unnamed > 1 && <>{" "}<span className="ml-1 tabular-nums text-faint">{g.items.reduce((n, x) => n + x.times, 0) + g.unnamed}</span></>}
       </p>
-      <ul className="-mx-2">
+      <ul className="min-w-0 space-y-0.5">
         {g.items.slice(0, open ? undefined : 6).map((r) => (
-          <li key={r.object_id}>
+          <li key={r.object_id} className="min-w-0">
             <LinkRow href={refHref(r)} aside={r.times > 1 ? <span className="text-[12px] text-muted">×{r.times}</span> : undefined}>
-              {recordLabel(r.type, readable(r.label))}
+              {cleanLineLabel(recordLabel(r.type, readable(r.label)))}
             </LinkRow>
           </li>
         ))}
@@ -719,8 +946,8 @@ function RelatedCard({ refs }: { refs: ObjectRef[] }) {
         {accounting.length > 0 && (
           <details className="rounded-md border border-border bg-surface/40 px-3 py-2" data-testid="accounting-records">
             <summary className="cursor-pointer select-none text-[12px] font-medium text-muted hover:text-fg">
-              Accounting records
-              <span className="ml-1.5 tabular-nums text-faint">{accounting.length}</span>
+              Accounting records{" "}
+              <span className="ml-1 tabular-nums text-faint">{accounting.length}</span>
             </summary>
             <div className="mt-2.5 space-y-3 border-t border-border pt-2.5">
               {accounting.map((g) => (
@@ -762,16 +989,16 @@ function LinkGroupRows({ s: section, max, evidence, suggested = true }: { s: Lin
   const unopened = folded.filter((r) => !r.possible).reduce((n, r) => n + (r.times ?? 1), 0);
   const unopenedPossible = folded.filter((r) => r.possible).reduce((n, r) => n + (r.times ?? 1), 0);
   return (
-    <div data-testid={`link-group-${s.group.link_type}`}>
+    <div className="min-w-0" data-testid={`link-group-${s.group.link_type}`}>
       <p className="mb-0.5 text-[12px] text-muted">
         {plainLinkedHeading(s.heading)}
-        {count > 1 && <span className="ml-1.5 num text-faint">{count}</span>}
+        {count > 1 && <>{" "}<span className="ml-1 num text-faint">{count}</span></>}
       </p>
-      <ul className="-mx-2">
+      <ul className="min-w-0 space-y-0.5">
         {shown.map((r) => (
-          <li key={r.object_id}>
+          <li key={r.object_id} className="min-w-0">
             <LinkRow href={refHref(r)} aside={(r.times ?? 1) > 1 ? <span className="text-[12px] text-muted">×{r.times}</span> : <TierNote tier={r.tier} possible={r.possible} />}>
-              {recordLabel(r.type, readable(r.label))}
+              {cleanLineLabel(recordLabel(r.type, readable(r.label)))}
             </LinkRow>
             {evidence && (r.evidence ?? []).length > 0 && (
               <div className="mb-1 flex flex-wrap items-center gap-1.5 px-2 text-[12px] text-muted" data-testid="link-evidence">
@@ -834,8 +1061,8 @@ function LinkGroupsCard({ sections }: { sections: LinkSection[] }) {
         {accounting.length > 0 && (
           <details className="rounded-md border border-border bg-surface/40 px-3 py-2" data-testid="accounting-records">
             <summary className="cursor-pointer select-none text-[12px] font-medium text-muted hover:text-fg">
-              Accounting records
-              <span className="ml-1.5 tabular-nums text-faint">{accounting.length}</span>
+              Accounting records{" "}
+              <span className="ml-1 tabular-nums text-faint">{accounting.length}</span>
             </summary>
             <div className="mt-2.5 space-y-3 border-t border-border pt-2.5">
               {accounting.map((s) => (
@@ -860,11 +1087,78 @@ function SourcedValue({ source, children }: { source?: Source; children: ReactNo
   if (!source?.handle) return <>{children}</>;
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)} className="cursor-pointer text-left hover:underline decoration-border-strong underline-offset-2" title={`From ${source.label}`}>
+      <button type="button" onClick={() => setOpen(true)} className="max-w-full min-w-0 cursor-pointer text-left break-words [overflow-wrap:anywhere] hover:underline decoration-border-strong underline-offset-2" title={`From ${source.label}`}>
         {children}
       </button>
       {open && <EvidenceDrawer source={source} open={open} onOpenChange={setOpen} />}
     </>
+  );
+}
+
+function MessagePeople({ label, people, fold = 3 }: { label: string; people: string[]; fold?: number }) {
+  const [expanded, setExpanded] = useState(false);
+  if (people.length === 0) return null;
+  const shown = expanded || people.length <= fold ? people : people.slice(0, fold);
+  return (
+    <div className="grid grid-cols-[64px_minmax(0,1fr)] items-start gap-2">
+      <dt className="text-[12px] leading-5 text-muted">{label}</dt>
+      <dd className="min-w-0 break-words [overflow-wrap:anywhere] text-fg/90">
+        {shown.join(", ")}
+        {people.length > fold && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            className="ml-1.5 text-[12px] font-medium text-muted underline decoration-border-strong underline-offset-2 hover:text-fg cursor-pointer"
+          >
+            {expanded ? "fewer" : `+${people.length - fold} more`}
+          </button>
+        )}
+      </dd>
+    </div>
+  );
+}
+
+/** Executive message reader card for Email, MailMessage, and Message records. */
+function MessageRecordCard({ msg }: { msg: MessageRecordView }) {
+  return (
+    <section className="rounded-xl border border-border/80 bg-surface/40 p-5" data-testid="message-record-card">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+        <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-muted">
+          <Mail className="size-3.5" strokeWidth={2} aria-hidden />
+          {msg.kind === "email" ? "Email" : "Teams"}
+        </span>
+        {msg.when && <span className="text-[12px] tabular-nums text-muted">{msg.when}</span>}
+      </div>
+      <dl className="space-y-1.5 border-t border-border/60 pt-3 text-[13px] leading-5">
+        {msg.sender && (
+          <div className="grid grid-cols-[64px_minmax(0,1fr)] items-start gap-2">
+            <dt className="text-[12px] leading-5 text-muted">From</dt>
+            <dd className="min-w-0 font-medium break-words [overflow-wrap:anywhere] text-fg">{msg.sender}</dd>
+          </div>
+        )}
+        <MessagePeople label="To" people={msg.to} fold={3} />
+        <MessagePeople label="Cc" people={msg.cc} fold={2} />
+        <MessagePeople label="Bcc" people={msg.bcc} fold={2} />
+        {msg.subject && (
+          <div className="grid grid-cols-[64px_minmax(0,1fr)] items-start gap-2">
+            <dt className="text-[12px] leading-5 text-muted">Subject</dt>
+            <dd className="min-w-0 font-medium break-words [overflow-wrap:anywhere] text-fg">{msg.subject}</dd>
+          </div>
+        )}
+      </dl>
+      <div className="mt-4 border-t border-border/60 pt-4 space-y-3">
+        {msg.body ? (
+          <CleanMessageBody
+            text={msg.body}
+            isEmail={msg.kind === "email"}
+            isTeams={msg.kind !== "email"}
+          />
+        ) : (
+          <p className="text-[13px] text-muted">No message preview on record.</p>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -1089,11 +1383,14 @@ function MarginCard({ p, order, objectId, revenue, choices = [] }: { p: Profitab
 /** The record types whose page reads a formula section (the API's FORMULA_TYPES). */
 const FORMULA_TYPES: readonly string[] = ["Product", "FgItem"];
 
+const MESSAGE_RECORD_RE = /^(?:Email|MailMessage|EmailMessage)$/i;
+
 const SECTION_WORDS: Record<SectionName, string> = { late: "late lines", people: "people", landed_cost: "landed cost", trail: "evidence", margin: "margin", knows: "what they work on", documents: "sheets and mail", formula: "formula" };
 
 /** "lateness, people and how we know": the sections named in reading order. */
-export function sectionWords(names: ReadonlySet<SectionName>): string {
-  const words = PAGE_SECTIONS.filter((n) => names.has(n)).map((n) => SECTION_WORDS[n]);
+export function sectionWords(names: ReadonlySet<SectionName>, recordType?: string): string {
+  const isMessage = Boolean(recordType && MESSAGE_RECORD_RE.test(recordType));
+  const words = PAGE_SECTIONS.filter((n) => names.has(n) && !(isMessage && n === "late")).map((n) => SECTION_WORDS[n]);
   return words.length < 2 ? (words[0] ?? "") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }
 
@@ -1136,13 +1433,50 @@ function sourceNameOf(sources: Source[]): string {
   return systems.length === 1 ? String(systems[0]) : "the source";
 }
 
-function factSources(obj: ObjectPage): Source[] {
-  const seen = new Set<string>();
+/** Strip redundant double-prefixes like "SO OR1000154542" -> "OR1000154542" or "PO PO100597" -> "PO100597". */
+export function cleanOrderTitle(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^SO\s+(?=(?:OR|SO)[- ]?\d)/i, "")
+    .replace(/^PO\s+(?=PO[- ]?\d)/i, "");
+}
+
+/** Deduplicate repeated "Line N: Line N · ..." prefixes on order line facts and link labels. */
+function cleanLineLabel(label: string, value?: string): string {
+  if (value !== undefined) {
+    const m = /^(Line\s+\d+)$/i.exec(label.trim());
+    if (m) {
+      const stripped = value.trim().replace(new RegExp(`^${m[1]}\\s*[:·\\-]?\\s*`, "i"), "").trim();
+      return stripped || value;
+    }
+    return value;
+  }
+  return label.replace(/^(Line\s+\d+)\s*[:·-]\s*\1(?:\s*[:·-]\s*|\s+)/i, "$1 · ");
+}
+
+/** Normalize a source handle by stripping trailing snapshot revision suffixes ("@abc123-456"). */
+function baseSourceHandle(handle: string | null | undefined): string {
+  if (!handle) return "";
+  return handle.replace(/@[^@/]+$/, "").trim().toLowerCase();
+}
+
+function factSources(obj: ObjectPage, recordTitle?: string | null): Source[] {
+  const seenHandle = new Set<string>();
+  const seenDisplay = new Set<string>();
+  const seenRendered = new Set<string>();
   const out: Source[] = [];
   for (const s of (obj.facts ?? []).flatMap((f) => f.sources ?? [])) {
-    const key = s.handle ?? s.open_url ?? `${s.system}${s.label}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const sys = (s.system ?? "").toLowerCase();
+    const normHandle = baseSourceHandle(s.handle);
+    const normLabel = fixBrokenSingular(s.label ?? "").trim().toLowerCase();
+    const displayKey = `${sys}\0${normLabel}`;
+    const handleKey = normHandle ? `${sys}\0${normHandle}` : (s.open_url ?? displayKey);
+    const rendered = sourceName(s.label ? { ...s, label: fixBrokenSingular(s.label) } : s, recordTitle).trim().toLowerCase();
+    const renderedKey = `${sys}\0${rendered}`;
+    if (seenHandle.has(handleKey) || (normLabel && seenDisplay.has(displayKey)) || (rendered && seenRendered.has(renderedKey))) continue;
+    seenHandle.add(handleKey);
+    if (normLabel) seenDisplay.add(displayKey);
+    if (rendered) seenRendered.add(renderedKey);
     out.push(s);
   }
   return out;
@@ -1343,18 +1677,209 @@ export function withDoor(head: RecordHead, door: BizPage | null | undefined): Re
 }
 
 const PRIMARY_SECTIONS = new Set<SectionName>(["late", "trail"]);
+const ORDER_TRAIL_TYPES = new Set(["PurchaseOrder", "SalesOrder", "AssemblyOrder", "ManufacturingOrder"]);
+const LATE_PRIMARY_TYPES = new Set(["PurchaseOrder", "SalesOrder", "Supplier", "Vendor"]);
+
+// Module-level ref-counted in-flight deduplication PLUS a 15-second bounded LRU response memo
+// cache (max 64 entries, keyed by viewer + key) so concurrent mounts, StrictMode cycles, and
+// sequential remounts within 15s reuse the resolved payload in 0ms (bypassed on explicit Retry).
+type InFlight<T> = {
+  promise: Promise<T>;
+  ctl: AbortController;
+  refs: number;
+};
+
+type MemoEntry<T> = {
+  value: T;
+  at: number;
+};
+
+const MEMO_TTL_MS = 15_000;
+const MEMO_MAX_ENTRIES = 64;
+
+const inFlightQuick = new Map<string, InFlight<ObjectPage>>();
+const inFlightCore = new Map<string, InFlight<ObjectPage>>();
+const inFlightSection = new Map<string, InFlight<ObjectSection>>();
+const inFlightDoor = new Map<string, InFlight<BizPage>>();
+
+const memoQuick = new Map<string, MemoEntry<ObjectPage>>();
+const memoCore = new Map<string, MemoEntry<ObjectPage>>();
+const memoSection = new Map<string, MemoEntry<ObjectSection>>();
+const memoDoor = new Map<string, MemoEntry<BizPage>>();
+
+let lastFetchRef: unknown = null;
+
+function syncFetchEpoch(): void {
+  const cur = typeof globalThis !== "undefined" ? globalThis.fetch : null;
+  if (cur !== lastFetchRef) {
+    lastFetchRef = cur;
+    memoQuick.clear();
+    memoCore.clear();
+    memoSection.clear();
+    memoDoor.clear();
+  }
+}
+
+export function clearObjectViewCache(): void {
+  memoQuick.clear();
+  memoCore.clear();
+  memoSection.clear();
+  memoDoor.clear();
+}
+
+function viewerCachePrefix(): string {
+  return viewingAs()?.key ?? "self";
+}
+
+function readMemo<T>(memo: Map<string, MemoEntry<T>>, key: string): T | undefined {
+  syncFetchEpoch();
+  const hit = memo.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.at > MEMO_TTL_MS) {
+    memo.delete(key);
+    return undefined;
+  }
+  // LRU bump: re-insert as newest
+  memo.delete(key);
+  memo.set(key, hit);
+  return hit.value;
+}
+
+function writeMemo<T>(memo: Map<string, MemoEntry<T>>, key: string, value: T): void {
+  syncFetchEpoch();
+  if (memo.has(key)) memo.delete(key);
+  memo.set(key, { value, at: Date.now() });
+  while (memo.size > MEMO_MAX_ENTRIES) {
+    const oldest = memo.keys().next().value;
+    if (oldest === undefined) break;
+    memo.delete(oldest);
+  }
+}
+
+function subscribeInFlight<T>(
+  map: Map<string, InFlight<T>>,
+  memo: Map<string, MemoEntry<T>>,
+  key: string,
+  start: (signal: AbortSignal) => Promise<T>,
+  bypass = false,
+): { promise: Promise<T>; release: () => void } {
+  const fullKey = `${viewerCachePrefix()}\0${key}`;
+  if (!bypass) {
+    const cached = readMemo(memo, fullKey);
+    if (cached !== undefined) {
+      return { promise: Promise.resolve(cached), release: () => {} };
+    }
+  }
+  if (bypass) {
+    const ctl = new AbortController();
+    const p = start(ctl.signal).then((res) => {
+      writeMemo(memo, fullKey, res);
+      return res;
+    });
+    return { promise: p, release: () => ctl.abort() };
+  }
+  let entry = map.get(fullKey);
+  if (!entry || entry.ctl.signal.aborted) {
+    const ctl = new AbortController();
+    const created: InFlight<T> = {
+      ctl,
+      refs: 0,
+      promise: start(ctl.signal)
+        .then((res) => {
+          writeMemo(memo, fullKey, res);
+          return res;
+        })
+        .finally(() => {
+          if (map.get(fullKey) === created) map.delete(fullKey);
+        }),
+    };
+    map.set(fullKey, created);
+    entry = created;
+  }
+  entry.refs += 1;
+  let released = false;
+  const held = entry;
+  return {
+    promise: held.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      held.refs = Math.max(0, held.refs - 1);
+      if (held.refs === 0) {
+        queueMicrotask(() => {
+          if (held.refs === 0) {
+            if (map.get(fullKey) === held) map.delete(fullKey);
+            held.ctl.abort();
+          }
+        });
+      }
+    },
+  };
+}
+
+/** Cleans truncated FileMaker debug fragments ("FileMaker items:.. Rule", dangling "; FileMaker") and broken singulars in evidence text. */
+function cleanEvidenceText(text: string): string {
+  if (!text) return text;
+  return fixBrokenSingular(
+    text
+      .replace(/\s*\(the FileMaker import seeds 0\)/gi, "")
+      .replace(/[,;]\s*FileMaker items:[\s\S]*$/i, "")
+      .replace(/\bFileMaker items:\.+\s*/gi, "")
+      .replace(/;\s*FileMaker\b[^.]*$/i, "")
+      .replace(/\.\s*\.\s*/g, ". ")
+      .replace(/\s{2,}/g, " ")
+      .trim(),
+  );
+}
+
+function sanitizeTrail(trail: ObjectPage["trail"]): ObjectPage["trail"] {
+  if (!trail) return trail;
+  return {
+    ...trail,
+    steps: trail.steps
+      ? trail.steps.map((s) => ({
+          ...s,
+          title: s.title ? cleanEvidenceText(s.title) : s.title,
+          detail: s.detail ? cleanEvidenceText(s.detail) : s.detail,
+        }))
+      : trail.steps,
+    trails: (trail.trails ?? []).map((t) => ({
+      ...t,
+      verdict: t.verdict ? cleanEvidenceText(t.verdict) : t.verdict,
+      steps: (t.steps ?? []).map((s) => ({
+        ...s,
+        title: s.title ? cleanEvidenceText(s.title) : s.title,
+        detail: s.detail ? cleanEvidenceText(s.detail) : s.detail,
+      })),
+      not_found: (t.not_found ?? []).map((nf) => ({
+        ...nf,
+        what: nf.what ? cleanEvidenceText(nf.what) : nf.what,
+        where_it_would_live: nf.where_it_would_live ? cleanEvidenceText(nf.where_it_would_live) : nf.where_it_would_live,
+      })),
+    })),
+  };
+}
 
 function LazySectionGate({
   name,
   title,
   hint,
   onLoad,
+  autoLoad = false,
 }: {
   name: SectionName;
   title: string;
   hint: string;
   onLoad: (name: SectionName) => void;
+  autoLoad?: boolean;
 }) {
+  const load = useRef(onLoad);
+  load.current = onLoad;
+  useEffect(() => {
+    if (!autoLoad) return;
+    const t = setTimeout(() => load.current(name), 800);
+    return () => clearTimeout(t);
+  }, [name, autoLoad]);
   return (
     <div className="flex flex-wrap items-center justify-between gap-2" data-testid={`lazy-section-${name}`}>
       <div>
@@ -1364,10 +1889,10 @@ function LazySectionGate({
       <button
         type="button"
         onClick={() => onLoad(name)}
-        className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-surface-2 cursor-pointer"
+        className="btn btn-sm btn-soft"
       >
-        <ChevronRight className="size-3.5 text-muted" aria-hidden />
         <span>Load {title.toLowerCase()}</span>
+        <ChevronRight className="size-3.5" aria-hidden />
       </button>
     </div>
   );
@@ -1405,6 +1930,8 @@ export function ObjectView({
   const [sectionStale, setSectionStale] = useState<string | null>(null);
   const [failed, setFailed] = useState<ReadonlySet<SectionName>>(new Set());
   const [openedLazy, setOpenedLazy] = useState<ReadonlySet<SectionName>>(new Set());
+  const [labelRevisionsOpen, setLabelRevisionsOpen] = useState(false);
+  useEffect(() => setLabelRevisionsOpen(false), [type, id]);
   // the proactive engine's card for this record, when it drafted one, and its action's state
   const [card, setCard] = useState<ProactiveSuggestion | null>(null);
   const [cardState, setCardState] = useState<ActionResult | null>(null);
@@ -1417,16 +1944,31 @@ export function ObjectView({
   const requestedSecRef = useRef(new Set<SectionName>());
   const objRef = useRef<ObjectPage | null>(null);
   objRef.current = obj;
+  const mountCtlRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const ctl = new AbortController();
+    mountCtlRef.current = ctl;
+    return () => {
+      ctl.abort();
+      if (mountCtlRef.current === ctl) mountCtlRef.current = null;
+    };
+  }, [type, id]);
   /**
    * Read the record. `quiet` is the follow-up read of a page served stale: the page stays on
    * screen and is replaced when the fresh read lands, and a failed quiet read leaves it be.
    */
-  const load = useCallback((quiet = false) => {
+  const hasDoorRef = useRef(!!given);
+  hasDoorRef.current = !!given;
+  const hasDoorPropRef = useRef(given !== undefined);
+  hasDoorPropRef.current = given !== undefined;
+  const load = useCallback((quiet = false, fresh = false) => {
     // The core read (the record's own details) shows first; the quick read (its status,
     // timeline, links and documents) replaces it when it lands, and each slow section
     // (lateness, people, landed cost, how we know, margin) is its own call, started as soon
     // as either read names the record, a skeleton in its place until it lands.
-    const c = new AbortController();
+    let cancelled = false;
+    const cleanups: (() => void)[] = [];
+    const readKey = `${type}\0${id}`;
     if (!quiet) {
       setError(null);
       setNotFound(false);
@@ -1444,13 +1986,23 @@ export function ObjectView({
     const landed: ObjectSection[] = quiet ? [...landedRef.current.values()] : [];
     let quickIn = false;
     let started = false;
+    const sectionCleanups: (() => void)[] = [];
     const sections = (first: ObjectPage) => {
       if (started) return;
       started = true;
       // the margin is a customer's or a sales order's only
       // what a person corresponds about is a person's only; the sheets-and-mail lists a customer's, supplier's or item's; a formula is a product's
-      const applicable = PAGE_SECTIONS.filter((n) => (n !== "margin" || first.type === "Customer" || first.type === "SalesOrder") && (n !== "knows" || first.type === "Person") && (n !== "documents" || DOCUMENT_LIST_TYPES.includes(first.type)) && (n !== "formula" || FORMULA_TYPES.includes(first.type)));
-      const names = lazySections ? applicable.filter((n) => PRIMARY_SECTIONS.has(n)) : applicable;
+      // email / mail records do not have purchase/sales late lines
+      const isMessageRecord = MESSAGE_RECORD_RE.test(first.type);
+      const applicable = PAGE_SECTIONS.filter((n) => (n !== "late" || !isMessageRecord) && (n !== "margin" || first.type === "Customer" || first.type === "SalesOrder") && (n !== "knows" || first.type === "Person") && (n !== "documents" || DOCUMENT_LIST_TYPES.includes(first.type)) && (n !== "formula" || FORMULA_TYPES.includes(first.type)));
+      const names = lazySections
+        ? applicable.filter((n) => {
+            if (!PRIMARY_SECTIONS.has(n)) return false;
+            if (n === "late") return LATE_PRIMARY_TYPES.has(first.type);
+            if (n === "trail") return ORDER_TRAIL_TYPES.has(first.type);
+            return true;
+          })
+        : applicable;
       if (!quiet) setPending(new Set(names));
       else setFailed(new Set());
       // a quiet read asks again only for the sections the server last answered stale
@@ -1462,9 +2014,12 @@ export function ObjectView({
       if (quiet && waiting === 0) setSectionStale(null);
       for (const name of ask) {
         requestedSecRef.current.add(name);
-        getObjectSection(name, first.type, first.object_id, c.signal)
+        const secKey = `${name}\0${first.type}\0${first.object_id}`;
+        const sub = subscribeInFlight(inFlightSection, memoSection, secKey, (sig) => getObjectSection(name, first.type, first.object_id, sig), quiet || fresh);
+        sectionCleanups.push(sub.release);
+        sub.promise
           .then((sec) => {
-            if (c.signal.aborted) return;
+            if (cancelled) return;
             if (sec.stale_since) {
               oldest = !oldest || sec.stale_since < oldest ? sec.stale_since : oldest;
               if (!quiet) setSectionStale((t) => (!t || sec.stale_since! < t ? sec.stale_since! : t));
@@ -1476,10 +2031,10 @@ export function ObjectView({
             setObj((o) => (o ? mergeSection(o, sec) : o));
           })
           .catch(() => {
-            if (!c.signal.aborted) setFailed((f) => new Set(f).add(name));
+            if (!cancelled) setFailed((f) => new Set(f).add(name));
           })
           .finally(() => {
-            if (c.signal.aborted) return;
+            if (cancelled) return;
             if (!quiet)
               setPending((p) => {
                 const n = new Set(p);
@@ -1490,11 +2045,18 @@ export function ObjectView({
           });
       }
     };
-    if (!quiet)
+    // Whenever a fast business-table door is provided/in-flight (`given !== undefined`), skip
+    // `?quick=1&core=1` so the ~20ms door paints immediately without 2x worker contention.
+    // For record kinds without a door (`given === undefined`), keep fast `?core=1` (~360ms) so
+    // the header and core facts paint immediately instead of waiting 1.4-4s for `?quick=1`'s timeline.
+    const skipCore = quiet || hasDoorRef.current || hasDoorPropRef.current;
+    if (!skipCore) {
       // a core read that fails says nothing: the quick read answers (or reports the problem)
-      getObjectCore(type, id, c.signal)
+      const coreSub = subscribeInFlight(inFlightCore, memoCore, readKey, (sig) => getObjectCore(type, id, sig), fresh);
+      cleanups.push(coreSub.release);
+      coreSub.promise
         .then((core) => {
-          if (c.signal.aborted || quickIn) return;
+          if (cancelled || quickIn) return;
           // the reader's whole page already kept: it is the answer, no section is asked for
           if (!core.core && core.complete !== false) {
             setObj(core);
@@ -1504,9 +2066,12 @@ export function ObjectView({
           sections(core);
         })
         .catch(() => undefined);
-    getObject(type, id, c.signal, true)
+    }
+    const quickSub = subscribeInFlight(inFlightQuick, memoQuick, readKey, (sig) => getObject(type, id, sig, true, quiet || fresh), quiet || fresh);
+    cleanups.push(quickSub.release);
+    quickSub.promise
       .then((first) => {
-        if (c.signal.aborted) return;
+        if (cancelled) return;
         quickIn = true;
         if (quiet) {
           setError(null);
@@ -1520,7 +2085,7 @@ export function ObjectView({
           if (quiet) setSectionStale(null);
           else if (started) {
             // started on the core read: the whole page holds every section already
-            c.abort();
+            for (const fn of sectionCleanups) fn();
             setPending(new Set());
             setFailed(new Set());
             setSectionStale(null);
@@ -1531,13 +2096,17 @@ export function ObjectView({
         sections(first);
       })
       .catch((e) => {
-        if (c.signal.aborted || quiet) return;
+        if (cancelled || quiet) return;
         if (e instanceof ApiError && e.status === 404) setNotFound(true);
         setBusy(noticeKind(e) === "busy");
         const msg = plainError(e);
         setError(/took too long|^Timed out/.test(msg) ? `This ${typeLabel(type).toLowerCase()} timed out. Try again in a minute.` : msg);
       });
-    return () => c.abort();
+    return () => {
+      cancelled = true;
+      for (const fn of cleanups) fn();
+      for (const fn of sectionCleanups) fn();
+    };
   }, [type, id, lazySections]);
 
   const loadLazySection = useCallback((name: SectionName) => {
@@ -1553,8 +2122,10 @@ export function ObjectView({
       next.delete(name);
       return next;
     });
-    getObjectSection(name, page.type, page.object_id)
+    const signal = mountCtlRef.current?.signal;
+    getObjectSection(name, page.type, page.object_id, signal)
       .then((sec) => {
+        if (signal?.aborted) return;
         landedRef.current.set(name, sec);
         if (sec.stale_since) {
           staleSecRef.current.add(name);
@@ -1563,10 +2134,12 @@ export function ObjectView({
         setObj((o) => (o ? mergeSection(o, sec) : o));
       })
       .catch(() => {
+        if (signal?.aborted) return;
         requestedSecRef.current.delete(name);
         setFailed((f) => new Set(f).add(name));
       })
       .finally(() => {
+        if (signal?.aborted) return;
         setPending((p) => {
           const next = new Set(p);
           next.delete(name);
@@ -1582,7 +2155,7 @@ export function ObjectView({
   useEffect(() => {
     const quiet = quietNext.current;
     quietNext.current = false;
-    return load(quiet);
+    return load(quiet, attempt > 0);
   }, [load, attempt]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   const refreshStale = useCallback(() => {
@@ -1594,9 +2167,11 @@ export function ObjectView({
       return;
     }
     // only sections are stale: read those sections, merge each in, read nothing else
+    const signal = mountCtlRef.current?.signal;
     for (const name of [...staleSecRef.current]) {
-      getObjectSection(name, page.type, page.object_id)
+      getObjectSection(name, page.type, page.object_id, signal)
         .then((sec) => {
+          if (signal?.aborted) return;
           landedRef.current.set(name, sec);
           if (sec.stale_since) staleSecRef.current.add(name);
           else staleSecRef.current.delete(name);
@@ -1645,28 +2220,35 @@ export function ObjectView({
     };
   }, [objectId, objType]);
 
-  // One page per record: a page opened by a reference (/po/PO100523, /customer/DIVE11) reads
-  // the business tables' page of the record it resolved to, as /object and Home's pane do, so
-  // every path to one record shows the same total, status and lines. A route that reads it
-  // itself passes `door` (null while it reads): no second read.
-  const [ownDoor, setOwnDoor] = useState<BizPage | null>(null);
-  const itemDoorKind = objType ? ({ Product: "product", Batch: "batch", SupplierInvoice: "supplier_invoice", PurchaseInvoice: "supplier_invoice", RelSageApOpenDocument: "supplier_invoice" } as const)[objType] : undefined;
+  // One page per record: read the fast business-table door (~20 ms) immediately from `(type, id)`
+  // when available (without waiting for slow `?quick=1` to finish first), falling back to `(objType, objectId)`.
+  // A route that reads the door itself passes `door` (`given !== undefined`): no second read.
+  const effectiveType = objType ?? type;
+  const effectiveId = objectId ?? id;
+  const itemDoorKind = effectiveType ? ({ Product: "product", Batch: "batch", SupplierInvoice: "supplier_invoice", PurchaseInvoice: "supplier_invoice", RelSageApOpenDocument: "supplier_invoice" } as const)[effectiveType] : undefined;
   const ownKey =
-    given === undefined && objectId && objType
-      ? (doorKey(null, objType, objectId) ?? (itemDoorKind && objectId.startsWith(`${objType}:`) && objectId.length <= 700 ? { kind: itemDoorKind, record: objectId } : null))
+    given === undefined && effectiveId && effectiveType
+      ? (doorKey(null, effectiveType, effectiveId) ?? (itemDoorKind && effectiveId.startsWith(`${effectiveType}:`) && effectiveId.length <= 700 ? { kind: itemDoorKind, record: effectiveId } : null))
       : null;
+  const [ownDoor, setOwnDoor] = useState<BizPage | null>(() => (ownKey?.record ? peekPane?.<BizPage>(bizPagePath(ownKey.kind, { record: ownKey.record })) ?? null : null));
   useEffect(() => {
-    setOwnDoor(null);
-    if (!ownKey?.record) return;
-    const c = new AbortController();
+    const seed = ownKey?.record ? peekPane?.<BizPage>(bizPagePath(ownKey.kind, { record: ownKey.record })) ?? null : null;
+    setOwnDoor(seed);
+    if (!ownKey?.record || seed) return;
+    let cancelled = false;
     // no business page for it (404) or a failed read: the record's own page stands, as on /object
     // a page of another kind, or not shaped as one, is no door for this record (fails closed)
     const kind = ownKey.kind;
-    bizPage(kind, { record: ownKey.record }, c.signal).then(
-      (p) => !c.signal.aborted && p?.kind === kind && Array.isArray(p.facts) && Array.isArray(p.sections) && setOwnDoor(p),
+    const doorCacheKey = `${kind}\0${ownKey.record}`;
+    const sub = subscribeInFlight(inFlightDoor, memoDoor, doorCacheKey, (sig) => bizPage(kind, { record: ownKey.record }, sig, true));
+    sub.promise.then(
+      (p) => !cancelled && p?.kind === kind && Array.isArray(p.facts) && Array.isArray(p.sections) && setOwnDoor(p),
       () => undefined,
     );
-    return () => c.abort();
+    return () => {
+      cancelled = true;
+      sub.release();
+    };
   }, [ownKey?.kind, ownKey?.record]);
   const door = given ?? ownDoor;
 
@@ -1685,7 +2267,11 @@ export function ObjectView({
 
   // Render fast business-table door immediately when available instead of blocking behind ObjectSkeleton.
   if (!obj && door) {
-    const doorAskLabel = door.title || routeLabel || recordLabel(type, id);
+    const doorTitle = cleanOrderTitle(door.title || "") || routeLabel || recordLabel(type, id);
+    const doorAskLabel = doorTitle;
+    const doorTypeName = typeLabel(type);
+    const doorSub = (door.subtitle ?? "").trim();
+    const showDoorSub = !!doorSub && doorSub.toLowerCase() !== doorTypeName.toLowerCase();
     const doorActions = (
       <>
         <ToolbarButton
@@ -1698,56 +2284,85 @@ export function ObjectView({
           <span className="max-sm:sr-only">{isSaved ? "Saved" : "Save"}</span>
         </ToolbarButton>
         <Link
-          href={`/ask?q=${encodeURIComponent(`What's the latest on ${doorAskLabel}?`)}`}
-          className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
+          href="/ask?port=1"
+          onClick={() =>
+            portToAsk(
+              recordPortPayload({
+                type,
+                objectId: id,
+                label: doorAskLabel,
+                backHref: objectHref(type, id),
+                suggestedPrompts: [`What's the latest on ${doorAskLabel}?`],
+              }),
+            )
+          }
+          data-testid="record-open-in-ask"
+          className="liquid-glass-surface ml-1 inline-flex h-8 items-center gap-1 rounded-md border border-border/80 px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[13px]"
+          title={`Open ${doorAskLabel} in Ask`}
         >
-          <MessageCircle strokeWidth={2} aria-hidden />
-          <span className="max-sm:sr-only">Ask</span>
+          <span className="max-sm:sr-only">Open in Ask</span>
+          <ArrowUpRight strokeWidth={2} aria-hidden />
         </Link>
       </>
     );
+    const doorMeta = (door.facts ?? [])
+      .slice(0, 8)
+      .map((f) => ({ label: f.label, value: f.value.text ?? f.value.day ?? f.value.number ?? (f.value.money ? money(f.value.money) : "") }))
+      .filter((x) => x.value);
     return (
       <Frame
-        crumb={<Crumb type={type} title={door.title} />}
+        crumb={<Crumb type={type} title={doorTitle} />}
         actions={doorActions}
+        pin={doorAskLabel}
         main={
           <>
             <div className="space-y-5 pb-5" data-testid="door-instant-view">
               <div className="space-y-1.5">
                 <span className="inline-flex items-center rounded-md border border-border bg-bg-subtle px-2 py-0.5 text-[11px] font-medium text-muted" data-testid="record-kind-badge">
-                  {typeLabel(type)}
+                  {doorTypeName}
                 </span>
                 <h1 className="text-[24px] leading-[30px] font-semibold tracking-[-0.025em] text-fg" data-testid="object-title">
-                  {door.title}
+                  {doorTitle}
                 </h1>
-                {door.subtitle && <p className="text-[13px] text-muted">{door.subtitle}</p>}
-                {error ? (
-                  <p className="mt-2 text-[12px] text-muted" role="status" data-testid="door-ontology-error">
-                    Showing live ERP tables. Ontology links could not load right now.{" "}
+                {showDoorSub && <p className="text-[13px] text-muted">{doorSub}</p>}
+                {error && !notFound ? (
+                  <p className="mt-2 text-[12px] text-muted" role="status" data-testid="door-enrichment-error">
+                    Showing live business records. Additional linked messages and history could not load right now.{" "}
                     <button type="button" onClick={retry} className="font-medium text-fg underline decoration-border-strong underline-offset-2 cursor-pointer">
                       Try again
                     </button>
                   </p>
-                ) : (
+                ) : !error ? (
                   <p className="mt-2 inline-flex items-center gap-1.5 text-[12px] text-muted" role="status" data-testid="door-enriching">
                     <Loader2 className="size-3 shrink-0 animate-spin text-muted" aria-hidden />
                     Loading linked messages, timeline, and status checks...
                   </p>
-                )}
+                ) : null}
               </div>
               <div className="border-t border-border/60 pt-5">
-                <BizArticle page={door} />
+                <BizArticle page={{ ...door, subtitle: null }} />
               </div>
             </div>
           </>
         }
         inspector={
-          <section className="space-y-1.5">
-            <SectionTitle>Ontology links</SectionTitle>
-            <p className="text-[12.5px] text-muted">
-              {error ? "Additional ontology links are unavailable right now." : "Loading linked records, people, and activity..."}
-            </p>
-          </section>
+          notFound ? (
+            <AskNext
+              type={type}
+              objectId={id}
+              label={doorTitle}
+              party={door.facts.find((f) => /^(?:Customer|Supplier)$/i.test(f.label))?.value.text ?? null}
+              backHref={objectHref(type, id)}
+              metadata={doorMeta}
+            />
+          ) : (
+            <section className="space-y-1.5">
+              <SectionTitle>Linked activity</SectionTitle>
+              <p className="text-[12.5px] text-muted">
+                {error ? "Additional linked messages and activity could not be loaded right now." : "Loading linked records, people, and activity..."}
+              </p>
+            </section>
+          )
         }
       />
     );
@@ -1798,24 +2413,37 @@ export function ObjectView({
     (r) => !(isCustomer && r.type === "SalesOrder") && !(isSupplier && r.type === "PurchaseOrder") && r.object_id !== (counterpart as ObjectRef | null)?.object_id,
   );
   const lines = isSupplier ? [] : (obj.late_lines ?? []).filter((l) => !/^PO number:/i.test(l.line));
-  const sources = factSources(obj);
+  const sources = factSources(obj, head.title);
   const generic = !isPo && !isParty && !isAo && !isSalesOrder;
   // a minor record (an order line, a product) shows its numbers as figures, the rest as details
   const numeric = (v: string) => /^-?\$?[\d,]+(?:\.\d+)?(?:\s[A-Z]{3})?$/.test(v.trim());
   // a rate, a count or a number field is a detail, never the page's headline figure ("Exchange rate 1")
-  const factFigures = generic && !obj.type_label ? head.keyFacts.filter((k) => k.value && numeric(k.value) && !/\b(?:rate|count|number|no)\b/i.test(k.label) && !identifierLabel(k.label)).slice(0, 5) : [];
+  const factFigures = generic && !obj.type_label ? head.keyFacts.filter((k) => k.value && numeric(k.value) && !/^0\d+$/.test(k.value.trim()) && !/\b(?:rate|count|number|no)\b/i.test(k.label) && !identifierLabel(k.label)).slice(0, 5) : [];
   // a purchase order's Details keep only what the header and figures do not already say: a
   // fact whose words are a status badge's, or the currency the total's unit already names
   const saidInHeader = (k: { label: string; value: string }) => {
     if (!isPo) return false;
     const v = k.value.trim().toLowerCase();
     if (k.label === "Currency") {
+      // Never show a malformed non-ISO value (e.g. a cached line description) as Currency,
+      // and hide Currency when the Total figure already displays the same ISO unit.
+      if (!/^[a-z]{3}$/.test(v)) return true;
       const unit = head.stats.find((st) => st.label.startsWith("Total"))?.caption;
       return !!unit && v === unit.trim().toLowerCase();
     }
     return head.badges.some((b) => v.includes(b.label.trim().toLowerCase()));
   };
-  const facts = head.keyFacts.filter((k) => k.value && !factFigures.includes(k) && !saidInHeader(k));
+  const messageCard = extractMessageRecord(obj);
+  const technicalFacts = technicalFactsOf(obj);
+  const facts = head.keyFacts.filter(
+    (k) =>
+      k.value &&
+      !emptyFactValue(k.value) &&
+      !isRawGuid(k.value) &&
+      !messageCard?.shownLabels.has(k.label.toLowerCase()) &&
+      !factFigures.includes(k) &&
+      !saidInHeader(k),
+  );
   const trail = obj.trail?.trails?.[0];
   const trailPending = pending.has("trail");
   // the records one hop away by link kind (a server without them: the related list)
@@ -1832,7 +2460,9 @@ export function ObjectView({
   // the figures: a purchase order's total and receipt over its order line; a sales order's
   // total and dates; every other record its head's figures
   const f = factMap(obj.facts);
-  const got = isPo ? receivedOf(trail) : null;
+  const doorLines = door?.sections.find((s) => s.key === "lines" && s.rows.length > 0) ?? null;
+  const trailGot = isPo ? receivedOf(trail) : null;
+  const got = isPo ? receivedAcrossLines(doorLines, trailGot) : null;
   const total = head.stats.find((s) => s.label.startsWith("Total"));
   const so = isSalesOrder ? salesFigures(obj) : null;
   const ordered = isPo ? dayOf(f.get("order_date")?.value ?? f.get("document_date")?.value) : (so?.ordered ?? null);
@@ -1843,12 +2473,36 @@ export function ObjectView({
   const needed = isPo ? dayOf(neededIso) : (so?.needed ?? null);
   // a supplier whose lateness was not established is not said to have none late
   const unknownLate = isSupplier && obj.status?.state === "not_established" && !(obj.late_lines ?? []).length;
-  const otherStats = isPo ? head.stats.filter((s) => !/^(Total\b.*|Received|Needed by|Ordered)$/.test(s.label)) : head.stats.filter((s) => !(unknownLate && s.label === "Late"));
+  const statStem = (label: string) => label.trim().toLowerCase().replace(/\s+(?:quantity|qty|amount|value)$/, "");
+  const factStems = new Set(factFigures.map((k) => statStem(k.label)));
+  const rawOtherStats = isPo ? head.stats.filter((s) => !/^(Total\b.*|Received|Needed by|Ordered)$/.test(s.label)) : head.stats.filter((s) => !(unknownLate && s.label === "Late"));
+  const otherStats = rawOtherStats.filter((s) => !factStems.has(statStem(s.label)));
   const revenue = isCustomer ? (obj.customer?.revenue ?? []) : [];
 
-  // a supplier is known by its code under its name
-  const subline = head.subline ?? (isSupplier ? (head.keyFacts.find((k) => k.label === "Code")?.value || null) : null);
+  // a supplier is known by its code under its name; never repeat the title verbatim as its own subline
+  const rawSubline = head.subline ?? (isSupplier ? (head.keyFacts.find((k) => k.label === "Code")?.value || null) : null);
+  const subline = rawSubline && rawSubline.trim().toLowerCase() !== head.title.trim().toLowerCase() ? rawSubline : null;
   const askQ = isAo ? `Why did ${head.askLabel} fall short?` : `What's the latest on ${head.askLabel}?`;
+  const recordPortMeta = facts.slice(0, 8).map((k) => ({ label: k.label, value: k.value }));
+  const recordPortSummary = [
+    head.lead ? head.lead : null,
+    facts.length > 0 ? facts.slice(0, 8).map((x) => `- ${x.label}: ${x.value}`).join("\n") : null,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  const buildRecordPort = (extra?: { autoSubmit?: boolean; matchQuery?: string; suggestedPrompts?: string[] }) =>
+    recordPortPayload({
+      type: obj.type,
+      objectId: obj.object_id,
+      label: head.askLabel || head.title || recordLabel(obj.type, obj.label),
+      party: counterpart?.label ?? null,
+      subtitle: subline ?? (head.lead || null),
+      backHref: objectHref(obj.type, obj.object_id),
+      metadata: recordPortMeta,
+      summaryMarkdown: recordPortSummary || undefined,
+      linkedRecords: (obj.related ?? []).slice(0, 8).map((r) => ({ object_id: r.object_id, type: r.type, label: r.label })),
+      ...extra,
+    });
   const actions = (
     <>
       <ToolbarButton aria-pressed={isSaved} onClick={() => toggleSaved({ key, kind: "object", label: head.askLabel, href: objectHref(type, id) })} className={cn(isSaved && "text-fg")} title={isSaved ? "Saved" : "Save"}>
@@ -1857,12 +2511,14 @@ export function ObjectView({
       </ToolbarButton>
       <FollowButton objectId={obj.object_id} />
       <Link
-        href={`/ask?q=${encodeURIComponent(askQ)}&object=${encodeURIComponent(obj.object_id)}`}
-        className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
-        title={isAo ? "Ask why it fell short" : `Ask about ${head.askLabel}`}
+        href="/ask?port=1"
+        onClick={() => portToAsk(buildRecordPort({ suggestedPrompts: isAo ? [askQ] : undefined }))}
+        data-testid="record-open-in-ask"
+        className="liquid-glass-surface ml-1 inline-flex h-8 items-center gap-1 rounded-md border border-border/80 px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[13px]"
+        title={`Open ${head.askLabel} in Ask`}
       >
-        <MessageCircle strokeWidth={2} aria-hidden />
-        <span className="max-sm:sr-only">{isAo ? "Ask why" : "Ask"}</span>
+        <span className="max-sm:sr-only">Open in Ask</span>
+        <ArrowUpRight strokeWidth={2} aria-hidden />
       </Link>
       {BRIEF_TYPES.includes(type) && (
         <Link
@@ -1880,7 +2536,7 @@ export function ObjectView({
           href="#documents"
           className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
           title="Gather the documents a customer or supplier asks for, with a drafted reply"
-          data-testid="record-pack"
+          data-testid="record-pack-jump"
         >
           <FolderOpen strokeWidth={2} aria-hidden />
           <span className="max-sm:sr-only">Documents</span>
@@ -1894,7 +2550,13 @@ export function ObjectView({
     </>
   );
 
-  const kindBadgeLabel = obj.type_label ?? (invoiceDoor ? "Supplier invoice" : typeLabel(obj.type));
+  const cleanTypeLabel = obj.type_label ? fixBrokenSingular(obj.type_label) : null;
+  const kindBadgeLabel = cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : typeLabel(obj.type));
+  const resolvedLinked: LinkedItem[] = (obj.linked ?? []).map((item) => {
+    const at = resolveLinkedDate(item, obj.timeline);
+    return at && at !== item.at ? { ...item, at } : item;
+  });
+  const cleanedTrail = sanitizeTrail(obj.trail);
   const counterpartHref =
     counterpart && "object_id" in counterpart && counterpart.object_id
       ? refHref(counterpart as ObjectRef)
@@ -1907,11 +2569,7 @@ export function ObjectView({
     <StaleNote since={staleSince} onReturn className="mb-3" />
     <header className="flex gap-4 sm:gap-5">
       <div className="min-w-0 flex-1">
-        <div className="mb-1.5 flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center rounded-md bg-bg-subtle px-2 py-0.5 text-[11px] font-medium text-muted ring-1 ring-inset ring-border" data-testid="record-kind-badge">
-            {kindBadgeLabel}
-          </span>
-        </div>
+        <span className="sr-only" data-testid="record-kind-badge">{kindBadgeLabel}</span>
         <h1 className="flex flex-wrap items-baseline gap-x-2.5 break-words" data-testid="object-title">
           <span className={cn("font-semibold tracking-[-0.025em] tabular-nums", isParty ? "text-[26px] leading-[32px]" : "text-[24px] leading-[30px]")}>{head.title}</span>
           {counterpart && (
@@ -1965,12 +2623,15 @@ export function ObjectView({
           </p>
         )}
         {isCustomer && <SameName obj={obj} />}
-        {(pending.size > 0 || walking) && (
-          <p className="mt-2 inline-flex items-center gap-1.5 text-[12px] leading-4 text-muted" role="status" data-testid="checking" data-pending="">
-            <Loader2 className="size-3 shrink-0 animate-spin text-muted" aria-hidden />
-            Loading {walking ? `its status, history and links${pending.size > 0 ? `; ${sectionWords(pending)}` : ""}` : sectionWords(pending)}...
-          </p>
-        )}
+        {(pending.size > 0 || walking) && (() => {
+          const pendingText = sectionWords(pending, obj.type);
+          return (
+            <p className="mt-2 inline-flex items-center gap-1.5 text-[12px] leading-4 text-muted" role="status" data-testid="checking" data-pending="">
+              <Loader2 className="size-3 shrink-0 animate-spin text-muted" aria-hidden />
+              Loading {walking ? `its status, history and links${pendingText ? `; ${pendingText}` : ""}` : pendingText || "details"}...
+            </p>
+          );
+        })()}
         {doorError && !door && (
           <p className="mt-2 text-[12px] leading-4 text-muted" role="status" data-testid="door-load-error">
             Business table details could not be loaded ({doorError}).{" "}
@@ -1981,14 +2642,17 @@ export function ObjectView({
             )}
           </p>
         )}
-        {pending.size === 0 && failed.size > 0 && (
-          <p className="mt-2 text-[12px] leading-4 text-muted" role="status" data-testid="checks-failed">
-            Couldn&apos;t load {sectionWords(failed)}.{" "}
-            <button type="button" onClick={retry} className="font-medium text-fg underline decoration-border-strong underline-offset-2 cursor-pointer">
-              Try again
-            </button>
-          </p>
-        )}
+        {pending.size === 0 && failed.size > 0 && (() => {
+          const failedText = sectionWords(failed, obj.type);
+          return (
+            <p className="mt-2 text-[12px] leading-4 text-muted" role="status" data-testid="checks-failed">
+              Couldn&apos;t load {failedText || "some sections"}.{" "}
+              <button type="button" onClick={retry} className="font-medium text-fg underline decoration-border-strong underline-offset-2 cursor-pointer">
+                Try again
+              </button>
+            </p>
+          );
+        })()}
       </div>
     </header>
     </>
@@ -1998,13 +2662,17 @@ export function ObjectView({
   const showSoTotal = !!so?.total && !hasDoorValue;
   const hasFigures = factFigures.length > 0 || !!total || !!got || ordered != null || needed != null || showSoTotal || otherStats.length > 0 || revenue.length > 0;
   const figures = hasFigures && (
-    <section className="space-y-6" data-testid="detail-stats">
-      <div className="flex flex-wrap gap-x-12 gap-y-5 empty:hidden">
+    <section className="space-y-4 rounded-[14px] border border-border/70 bg-surface/50 px-5 py-4" data-testid="detail-stats">
+      <div className="flex flex-wrap gap-x-10 gap-y-4 empty:hidden">
         {(isPo ? total : null) && <Figure label={total!.label} value={total!.value} unit={total!.caption} />}
         {showSoTotal && <Figure label={so!.totalLabel} value={so!.total!.replace(/\s+[A-Z]{3}$/, "")} unit={/[A-Z]{3}$/.exec(so!.total!)?.[0]} source={so!.totalSource} />}
         {so && so.needed == null && so.ordered != null && <Figure label="Ordered" value={formatDate(new Date(so.ordered).toISOString().slice(0, 10))} />}
         {got && (
-          <Figure label="Received" value={got.lines ? got.got : `${got.got} of ${got.of}`} unit={got.lines ? `${got.lines} lines short` : got.uom}>
+          <Figure
+            label="Received"
+            value={got.lines ? got.got : `${got.got} of ${got.of}`}
+            unit={got.lines ? `${got.lines} lines short` : got.linesCaption ? [got.uom, got.linesCaption].filter(Boolean).join(" · ") : got.uom}
+          >
             {got.pct != null && <Progress pct={got.pct} />}
           </Figure>
         )}
@@ -2014,12 +2682,31 @@ export function ObjectView({
             <div className="skeleton h-6 w-24" />
           </div>
         )}
-        {factFigures.map((k) => (
-          <Figure key={k.label} label={k.label} value={grouped(k.value.replace(/\s+[A-Z]{3}$/, ""))} unit={/\s([A-Z]{3})$/.exec(k.value)?.[1]} />
-        ))}
+        {factFigures.map((k) => {
+          const isDaysLate = /^days?\s*late$/i.test(k.label.trim());
+          const lateNum = isDaysLate ? Number(k.value.trim().replace(/[^\d.-]/g, "")) : NaN;
+          const urgentLate = Number.isFinite(lateNum) && lateNum > 0;
+          return (
+            <Figure
+              key={k.label}
+              label={k.label}
+              value={grouped(k.value.replace(/\s+[A-Z]{3}$/, ""))}
+              unit={/\s([A-Z]{3})$/.exec(k.value)?.[1]}
+              status={urgentLate ? "late" : undefined}
+              days={urgentLate ? lateNum : null}
+            />
+          );
+        })}
         {otherStats.map((s) => {
           const m = /^(.*?)\s+([A-Z]{3})$/.exec(s.value);
-          return <Figure key={s.label} label={s.label} value={m ? m[1] : s.value} unit={m ? m[2] : undefined} status={s.status} days={s.status === "late" ? 90 : null} source={s.source}>{s.caption && <p className="mt-0.5 max-w-[220px] truncate text-[12px] leading-4 text-muted">{s.caption}</p>}</Figure>;
+          const rawVal = m ? m[1] : s.value;
+          const displayVal = !identifierLabel(s.label) && !/^0\d+$/.test(rawVal.trim()) && /^-?\$?\d+(?:\.\d+)?$/.test(rawVal.trim()) ? grouped(rawVal) : rawVal;
+          const isDaysLate = /^days?\s*late$/i.test(s.label.trim());
+          const lateNum = isDaysLate ? Number(rawVal.trim().replace(/[^\d.-]/g, "")) : NaN;
+          const urgentLate = Number.isFinite(lateNum) && lateNum > 0;
+          const status = s.status ?? (urgentLate ? "late" : undefined);
+          const days = urgentLate ? lateNum : s.status === "late" ? 90 : null;
+          return <Figure key={s.label} label={s.label} value={displayVal} unit={m ? m[2] : undefined} status={status} days={days} source={s.source}>{s.caption && <p className="mt-0.5 max-w-[220px] truncate text-[12px] leading-4 text-muted">{s.caption}</p>}</Figure>;
         })}
         {revenue.map((r, i) => (
           <div key={i} data-testid={i === 0 ? "revenue" : undefined}>
@@ -2040,7 +2727,7 @@ export function ObjectView({
           />
         </div>
       )}
-      {isPo && trailPending && <div className="skeleton h-[6px] rounded-full" />}
+      {isPo && trailPending && <div className="skeleton h-[6px] rounded-[999px]" />}
     </section>
   );
 
@@ -2059,7 +2746,6 @@ export function ObjectView({
   // an item's or a batch's page over the business tables (stock from the stock view, its
   // batches or QC readings) stands in for the record's raw field list
   const itemDoor = door && (door.kind === "product" || door.kind === "batch" || door.kind === "supplier_invoice") ? door : null;
-  const doorLines = door?.sections.find((s) => s.key === "lines" && s.rows.length > 0) ?? null;
   const doorAccount = (door?.sections ?? []).filter((s) => ["owed", "invoices", "years", "same_name"].includes(s.key) && s.rows.length > 0);
 
   const tabs = (
@@ -2082,6 +2768,7 @@ export function ObjectView({
           role="tab"
           aria-selected={tab === t}
           onClick={() => setTab(t)}
+          {...hoverPrefetchProps(t === "history" && tab !== "history" ? `rec-hist:${obj.type}:${obj.object_id}` : null, () => prefetchRecordHistory?.(obj.type, obj.object_id))}
           className={cn("-mb-px cursor-pointer border-b-2 px-2.5 py-1.5 transition-colors focus-visible:outline-none focus-visible:text-fg", tab === t ? "border-accent font-medium text-fg" : "border-transparent text-muted hover:text-fg")}
           data-testid={`tab-${t}`}
         >
@@ -2094,8 +2781,9 @@ export function ObjectView({
   if (tab === "history")
     return (
       <Frame
-        crumb={<Crumb type={obj.type} typeName={obj.type_label ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />}
+        crumb={<Crumb type={obj.type} typeName={cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />}
         actions={actions}
+        pin={head.askLabel || head.title}
         main={
           <>
             <div className="space-y-4 pb-5">
@@ -2138,6 +2826,11 @@ export function ObjectView({
             {pending.has("late") ? <SectionSkeleton name="late" title="Lines" lines={3} /> : <LinesTable lines={lines} />}
           </div>
         )
+      )}
+      {messageCard && (
+        <div className={mainCard}>
+          <MessageRecordCard msg={messageCard} />
+        </div>
       )}
       <div className={mainCard}>
         <OnRecord obj={obj} />
@@ -2218,7 +2911,7 @@ export function ObjectView({
         </div>
       ) : (
         <div className={mainCard}>
-          <EvidenceTrailCard trail={obj.trail} inPage showNext={!(isPo || isAo)} showEta={!isPo} />
+          <EvidenceTrailCard trail={cleanedTrail} inPage showNext={!(isPo || isAo)} showEta={!isPo} />
         </div>
       )}
       {custody && (
@@ -2238,11 +2931,18 @@ export function ObjectView({
       ) : pending.has("landed_cost") ? (
         isPo && <SectionSkeleton name="landed_cost" title="Landed cost" lines={0} />
       ) : (
-        obj.landed_cost && obj.landed_cost.status !== "not_established" && (
+        obj.landed_cost && obj.landed_cost.status !== "not_established" ? (
           <div className={mainCard}>
             <LandedCostCard lc={obj.landed_cost} />
           </div>
-        )
+        ) : isPo && (openedLazy.has("landed_cost") || obj.landed_cost?.status === "not_established") ? (
+          <div className={mainCard}>
+            <section data-testid="landed-cost-empty">
+              <SectionTitle>Landed cost</SectionTitle>
+              <p className="text-[13px] text-muted">No landed cost entries recorded for this purchase order.</p>
+            </section>
+          </div>
+        ) : null
       )}
       {FORMULA_TYPES.includes(obj.type) && (
         <div className={mainCard}>
@@ -2265,39 +2965,101 @@ export function ObjectView({
           <FulfilmentCard sections={links.fulfilment} />
         </div>
       )}
-      {(isCustomer || isSalesOrder) && (
-        <div className={mainCard}>
-          {walking ? <WalkSkeleton part="timeline" title="History" lines={4} /> : <History events={obj.timeline ?? []} linked={obj.linked ?? []} partial={hiddenSome(obj)} />}
-        </div>
-      )}
-      {!walking && <ImpactCard type={obj.type} id={obj.object_id} />}
-      {DOCUMENT_LIST_TYPES.includes(obj.type) && (
-        <div className={mainCard}>
-          {lazySections && obj.complete === false && !openedLazy.has("documents") && !obj.documents ? (
-            <LazySectionGate
-              name="documents"
-              title="Sheets and mail"
-              hint="Load linked spreadsheets, PDFs, and email attachments."
-              onLoad={loadLazySection}
-            />
-          ) : pending.has("documents") ? (
-            <SectionSkeleton name="documents" title="Sheets and mail" lines={3} />
-          ) : (
-            <DocumentLists docs={obj.documents} />
-          )}
-        </div>
-      )}
-      {PACK_TYPES.includes(obj.type) && (
-        <div className={mainCard}>
-          <DocumentsSection type={obj.type} id={obj.object_id} />
-        </div>
-      )}
-      <div className={mainCard}>
-        {walking ? <WalkSkeleton part="linked" title="Messages and documents" lines={3} /> : <Linked items={obj.linked ?? []} withheld={obj.linked_withheld ?? 0} unavailable={obj.linked_unavailable ?? 0} countedAll={obj.linked_counted_all ?? true} />}
-      </div>
+      {(() => {
+        const conversationLinked = resolvedLinked.filter((l) => l.kind === "email" || l.kind === "teams");
+        const nonConversationLinked = resolvedLinked.filter((l) => l.kind !== "email" && l.kind !== "teams");
+        const historyEvents =
+          conversationLinked.length > 0
+            ? (obj.timeline ?? []).filter((e) => e.system !== "Email" && e.system !== "Teams")
+            : (obj.timeline ?? []);
+        const hasHistorySection = isCustomer || isSalesOrder || isPo;
+        const linkedForSection = hasHistorySection ? conversationLinked : resolvedLinked;
+        const linkedTitle =
+          linkedForSection.every((l) => l.kind === "email" || l.kind === "teams")
+            ? "Conversations (Mail & Teams)"
+            : "Conversations & documents";
+        return (
+          <>
+            {hasHistorySection && (
+              <div className={mainCard}>
+                {walking ? (
+                  <WalkSkeleton part="timeline" title="History" lines={4} />
+                ) : isPo && !historyEvents.length && !resolvedLinked.length ? (
+                  <LinkedActivity type={obj.type} id={obj.object_id} />
+                ) : (
+                  <History
+                    events={historyEvents}
+                    linked={nonConversationLinked}
+                    partial={hiddenSome(obj)}
+                    title="History"
+                  />
+                )}
+              </div>
+            )}
+            {!walking && (
+              <div className={mainCard}>
+                <ImpactCard type={obj.type} id={obj.object_id} />
+              </div>
+            )}
+            {DOCUMENT_LIST_TYPES.includes(obj.type) && (
+              <div className={mainCard}>
+                {lazySections && obj.complete === false && !openedLazy.has("documents") && !obj.documents ? (
+                  <LazySectionGate
+                    name="documents"
+                    title="Sheets and mail"
+                    hint="Load linked spreadsheets, PDFs, and email attachments."
+                    onLoad={loadLazySection}
+                  />
+                ) : pending.has("documents") ? (
+                  <SectionSkeleton name="documents" title="Sheets and mail" lines={3} />
+                ) : (
+                  <DocumentLists docs={obj.documents} />
+                )}
+              </div>
+            )}
+            {PACK_TYPES.includes(obj.type) && (
+              <div className={mainCard}>
+                <DocumentsSection type={obj.type} id={obj.object_id} />
+              </div>
+            )}
+            <div className={mainCard}>
+              {walking ? (
+                <WalkSkeleton part="linked" title="Conversations (Mail & Teams)" lines={3} />
+              ) : (
+                <Linked
+                  items={linkedForSection}
+                  withheld={obj.linked_withheld ?? 0}
+                  unavailable={obj.linked_unavailable ?? 0}
+                  countedAll={obj.linked_counted_all ?? true}
+                  title={linkedTitle}
+                />
+              )}
+            </div>
+          </>
+        );
+      })()}
       {obj.type === "Product" && <LabelChangesSection objectId={obj.object_id} />}
       {["Product", "Customer", "SalesOrder", "AssemblyOrder"].includes(obj.type) && (
-        <LabelRevisionsSection objectId={obj.object_id} />
+        lazySections && !labelRevisionsOpen ? (
+          <div className={mainCard}>
+            <div className="flex flex-wrap items-center justify-between gap-2" data-testid="lazy-section-label-revisions">
+              <div>
+                <h2 className="text-[13.5px] font-semibold text-fg">Label revisions</h2>
+                <p className="text-[12px] text-muted">Check artwork and label file revisions on demand.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLabelRevisionsOpen(true)}
+                className="btn btn-sm btn-soft"
+              >
+                <span>Load label revisions</span>
+                <ChevronRight className="size-3.5" aria-hidden />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <LabelRevisionsSection objectId={obj.object_id} />
+        )
       )}
       {showNotOnRecord && notOnRecord.length > 0 && (
         <details className="group" data-testid="not-found">
@@ -2341,7 +3103,7 @@ export function ObjectView({
   const railCard = "border-t border-border/60 pt-4 first:border-t-0 first:pt-0";
   const inspector = (
     <>
-      {facts.length > 0 && !itemDoor && (
+      {(facts.length > 0 || technicalFacts.length > 0) && !itemDoor && (
       <section className={railCard} data-testid="summary">
         {obj.type_label ? (
           // a raw source table (the schema gives it a business name): its fields are the source's own
@@ -2350,35 +3112,63 @@ export function ObjectView({
             <summary className="cursor-pointer text-[12px] text-muted">Fields as {sourceNameOf(sources)} names them ({facts.length})</summary>
             <dl className="mt-2">
               {facts.map((k) => (
-                <Property key={k.label} label={k.label}>
+                <Property key={k.label} label={k.label} stacked={isLongDetailValue(k.label, k.value)}>
                   <SourcedValue source={k.source}>{k.value}</SourcedValue>
                 </Property>
               ))}
             </dl>
           </details>
         ) : null}
-        {!obj.type_label && <SectionTitle>Details</SectionTitle>}
-          {!obj.type_label && <dl>
+        {!obj.type_label && facts.length > 0 && <SectionTitle>Details</SectionTitle>}
+        {!obj.type_label && facts.length > 0 && (
+          <dl>
             {facts.map((k) => {
-              const linkTo = detailHrefOf(k.label, k.value);
+              const displayValue = cleanLineLabel(k.label, k.value);
+              const linkTo = detailHrefOf(k.label, displayValue);
+              const isDaysLate = /^days?\s*late$/i.test(k.label.trim());
+              const lateNum = isDaysLate ? Number(displayValue.trim().replace(/[^\d.-]/g, "")) : NaN;
+              const urgentLate = Number.isFinite(lateNum) && lateNum > 0;
               return (
-                <Property key={k.label} label={k.label}>
-                  {k.status && k.status !== "neutral" ? (
+                <Property key={k.label} label={k.label} stacked={isLongDetailValue(k.label, displayValue)}>
+                  {urgentLate ? (
+                    <span
+                      className={cn(
+                        "inline-flex items-center rounded-md px-1.5 py-0.5 tabular-nums",
+                        lateNum > 14 ? "bg-late/10 font-semibold text-late" : "bg-risk/12 font-medium text-risk",
+                      )}
+                      data-testid="days-late-urgent"
+                    >
+                      <SourcedValue source={k.source}>{displayValue}</SourcedValue>
+                    </span>
+                  ) : k.status && k.status !== "neutral" ? (
                     <span>
                       <StatusGlyph status={k.status} size={12} className="mr-1.5 inline-block align-[-1px]" />
-                      {k.value}
+                      {displayValue}
                     </span>
                   ) : linkTo ? (
                     <Link href={linkTo} className="text-accent hover:underline">
-                      {k.value}
+                      {displayValue}
                     </Link>
                   ) : (
-                    <SourcedValue source={k.source}>{k.value}</SourcedValue>
+                    <SourcedValue source={k.source}>{displayValue}</SourcedValue>
                   )}
                 </Property>
               );
             })}
-          </dl>}
+          </dl>
+        )}
+        {technicalFacts.length > 0 && (
+          <details className={facts.length > 0 || obj.type_label ? "mt-3 border-t border-border/60 pt-2.5" : undefined} data-testid="technical-details">
+            <summary className="cursor-pointer text-[12px] text-muted hover:text-fg">Technical details ({technicalFacts.length})</summary>
+            <dl className="mt-2">
+              {technicalFacts.map((k) => (
+                <Property key={k.label} label={k.label}>
+                  <SourcedValue source={k.source}>{k.value}</SourcedValue>
+                </Property>
+              ))}
+            </dl>
+          </details>
+        )}
       </section>
       )}
       {lazySections && obj.complete === false && !openedLazy.has("people") && (obj.people ?? []).length === 0 ? (
@@ -2388,11 +3178,21 @@ export function ObjectView({
             title="People"
             hint="Load contacts and owners."
             onLoad={loadLazySection}
+            autoLoad={isPo}
           />
         </div>
-      ) : (pending.has("people") || (obj.people ?? []).length > 0) && (
+      ) : (pending.has("people") || (obj.people ?? []).length > 0 || openedLazy.has("people")) && (
         <div className={railCard}>
-          {pending.has("people") ? <SectionSkeleton name="people" title="People" lines={2} /> : <People people={obj.people ?? []} />}
+          {pending.has("people") ? (
+            <SectionSkeleton name="people" title="People" lines={2} />
+          ) : (obj.people ?? []).length > 0 ? (
+            <People people={obj.people ?? []} />
+          ) : (
+            <section data-testid="people-empty">
+              <SectionTitle>People</SectionTitle>
+              <p className="text-[13px] text-muted">No linked contacts on record.</p>
+            </section>
+          )}
         </div>
       )}
       {obj.type === "Person" && (
@@ -2412,9 +3212,9 @@ export function ObjectView({
         )
       )}
       {(walking || byLink || otherRelated.length > 0) && (
-        <div className={cn(railCard, "space-y-4 empty:hidden")}>
+        <div className={cn(railCard, "flex min-w-0 flex-col gap-3 empty:hidden")}>
           {walking ? <WalkSkeleton part="links" title="Linked records" lines={3} /> : byLink ? <LinkGroupsCard sections={links.linked} /> : <RelatedCard refs={otherRelated} />}
-          <LinkExplorer type={obj.type} id={obj.object_id} label={head.title} />
+          <LinkExplorer type={obj.type} id={obj.object_id} label={head.title} compact />
         </div>
       )}
       {!(walking || byLink || otherRelated.length > 0) && (
@@ -2432,7 +3232,7 @@ export function ObjectView({
                   <li key={i} className="flex items-center gap-2.5 text-[13px]">
                     <SystemCode system={src.system} size={18} />
                     <span className="min-w-0 truncate">
-                      <SourceChip source={src} record={head.title} />
+                      <SourceChip source={src.label ? { ...src, label: fixBrokenSingular(src.label) } : src} record={head.title} />
                     </span>
                   </li>
                 )}</ShowAll>
@@ -2445,13 +3245,21 @@ export function ObjectView({
       {/* a record whose header holds every fact: the questions asked next about its kind, not the header again */}
       {!walking && facts.length === 0 && sources.length === 0 && (obj.people ?? []).length === 0 && !byLink && otherRelated.length === 0 && (
         <div className={railCard}>
-          <AskNext type={obj.type} objectId={obj.object_id} label={head.title || recordLabel(obj.type, obj.label)} party={counterpart?.label ?? null} />
+          <AskNext
+            type={obj.type}
+            objectId={obj.object_id}
+            label={head.title || recordLabel(obj.type, obj.label)}
+            party={counterpart?.label ?? null}
+            backHref={objectHref(obj.type, obj.object_id)}
+            metadata={recordPortMeta}
+            summaryMarkdown={recordPortSummary || undefined}
+          />
         </div>
       )}
     </>
   );
 
-  return <Frame crumb={<Crumb type={obj.type} typeName={obj.type_label ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />} actions={actions} main={main} inspector={inspector} />;
+  return <Frame crumb={<Crumb type={obj.type} typeName={cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />} actions={actions} pin={head.askLabel || head.title} main={main} inspector={inspector} />;
 }
 
 /** "2505" -> "2,505"; anything that is not a bare number as given. */
@@ -2477,6 +3285,57 @@ function neededOf(obj: ObjectPage): string | null {
   }
   const m = /needed-by date (\d{4}-\d{2}-\d{2})|requested-by date (\d{4}-\d{2}-\d{2})/.exec(t?.verdict ?? "");
   return m ? (m[1] ?? m[2]) : null;
+}
+
+/**
+ * Aggregate received vs ordered across all PO lines from the business-table door when the PO has
+ * multiple lines (so a partial receipt on Line 1 never silently omits Line 2 from the hero card).
+ */
+export function receivedAcrossLines(
+  doorLines: BizTable | null | undefined,
+  trailGot: ReturnType<typeof receivedOf>,
+): (NonNullable<ReturnType<typeof receivedOf>> & { linesCaption?: string }) | null {
+  if (!doorLines || doorLines.rows.length <= 1) return trailGot;
+  const ordIdx = doorLines.columns.findIndex((c) => /^ordered$/i.test(c.trim()));
+  const recIdx = doorLines.columns.findIndex((c) => /^received$/i.test(c.trim()));
+  if (ordIdx < 0 || recIdx < 0) return trailGot;
+  const unitIdx = doorLines.columns.findIndex((c) => /^(?:unit|uom)$/i.test(c.trim()));
+  let totalOrd = 0;
+  let totalRec = 0;
+  let countedLines = 0;
+  let shortLines = 0;
+  const units = new Set<string>();
+  for (const row of doorLines.rows) {
+    const oRaw = row[ordIdx]?.number ?? row[ordIdx]?.text;
+    const rRaw = row[recIdx]?.number ?? row[recIdx]?.text;
+    const o = oRaw != null ? Number(String(oRaw).replace(/,/g, "")) : NaN;
+    const r = rRaw != null ? Number(String(rRaw).replace(/,/g, "")) : 0;
+    if (!Number.isFinite(o) || o <= 0) continue;
+    const rec = Number.isFinite(r) ? r : 0;
+    countedLines += 1;
+    totalOrd += o;
+    totalRec += rec;
+    if (rec < o) shortLines += 1;
+    if (unitIdx >= 0) {
+      const u = (row[unitIdx]?.text ?? "").trim().toLowerCase();
+      if (u) units.add(u);
+    }
+  }
+  if (countedLines <= 1 || totalOrd <= 0) return trailGot;
+  // Only replace or augment when we actually have receipt progress or trailGot was showing a single-line subset
+  if (!trailGot && totalRec <= 0) return null;
+  if (units.size > 1) {
+    return { got: "Partly", of: "", uom: "", pct: null, lines: shortLines || countedLines };
+  }
+  const fmtQty = (n: number) => n.toLocaleString("en-CA", { maximumFractionDigits: 2 });
+  const uom = units.size === 1 ? [...units][0] : (trailGot?.uom ?? "");
+  return {
+    got: fmtQty(totalRec),
+    of: fmtQty(totalOrd),
+    uom,
+    pct: Math.round((totalRec / totalOrd) * 100),
+    linesCaption: `${countedLines} lines`,
+  };
 }
 
 /** Fallback needed-by date from the PO's business page: its header fact, its line-derived fact,

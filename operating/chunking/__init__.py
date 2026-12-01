@@ -72,11 +72,15 @@ class Chunk:
 
 
 def content_sha(header: str, body: str) -> str:
-    return hashlib.sha256((header + "\n\n" + body).encode("utf-8")).hexdigest()
+    """Plain SHA-256 today; keyed (HMAC, search class) with sealed search on:
+    ``operating.sealed_search.content_hash``."""
+    from operating.sealed_search import content_hash
+    return content_hash.digest((header + "\n\n" + body).encode("utf-8"))
 
 
 def body_sha(body: str) -> str:
-    return hashlib.sha256(" ".join(body.split()).casefold().encode("utf-8")).hexdigest()
+    from operating.sealed_search import content_hash
+    return content_hash.digest(" ".join(body.split()).casefold().encode("utf-8"))
 
 
 def chunk_id(kind: str, *parts: str) -> str:

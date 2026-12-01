@@ -276,20 +276,109 @@ def customer_draft(*, order_label: str, required: str | None, eta: Mapping[str, 
             "review": "Confirm the new date with Purchasing before sending."}
 
 
+_MARGIN_SUMMARY_FULL_RE = re.compile(
+    r"\bOrder\s+([A-Za-z0-9_.-]+)\s+for\s+(.+?)\s+lost\s+([\d,]+(?:\.\d+)?)\s+([A-Z]{3})\s+on\s+item\s+cost(?::\s*(.+))?",
+    re.IGNORECASE,
+)
+_MARGIN_SUMMARY_SHORT_RE = re.compile(
+    r"\bOrder\s+([A-Za-z0-9_.-]+)\s+lost\s+([\d,]+(?:\.\d+)?)\s+([A-Z]{3})\s+on\s+item\s+cost(?::\s*(.+))?",
+    re.IGNORECASE,
+)
+_MARGIN_ORDER_ONLY_RE = re.compile(
+    r"\bOrder\s+([A-Za-z0-9_.-]+)(?:\s+for\s+(.+?))?\s+lost\s+",
+    re.IGNORECASE,
+)
+
+
+def _is_placeholder_label(label: str) -> bool:
+    s = (label or "").strip()
+    if not s or s.lower() in ("record", "order", "sales order", "salesorder"):
+        return True
+    if "://" in s or s.startswith(("SalesOrder:", "PurchaseOrder:")):
+        return True
+    return False
+
+
+def _extract_margin_details(
+    members: Sequence[Mapping[str, Any]],
+    label: str,
+) -> tuple[str, str | None, dict[str, Any] | None, str | None]:
+    """Extract (order_label, customer, money, why) from margin_review alert members so
+    SQL-backed ``negative_margin`` items always carry the real SO number, customer name,
+    and dollar loss instead of blank/raw-handle labels."""
+    order_no: str | None = None
+    customer: str | None = None
+    parsed_money: dict[str, Any] | None = None
+    why_text: str | None = None
+    for m in members:
+        text = str(m.get("summary") or m.get("why") or "").strip()
+        if not text:
+            continue
+        if why_text is None:
+            why_text = str(m.get("why") or "").strip() or text
+        match = _MARGIN_SUMMARY_FULL_RE.search(text)
+        if match:
+            order_no = order_no or match.group(1).strip()
+            customer = customer or match.group(2).strip()
+            if parsed_money is None:
+                parsed_money = {
+                    "value": match.group(3).replace(",", ""),
+                    "currency": match.group(4).upper(),
+                    "basis": "item_cost",
+                }
+            if match.group(5) and m.get("why") is None:
+                why_text = match.group(5).strip()
+            break
+        match_short = _MARGIN_SUMMARY_SHORT_RE.search(text)
+        if match_short:
+            order_no = order_no or match_short.group(1).strip()
+            if parsed_money is None:
+                parsed_money = {
+                    "value": match_short.group(2).replace(",", ""),
+                    "currency": match_short.group(3).upper(),
+                    "basis": "item_cost",
+                }
+            if match_short.group(4) and m.get("why") is None:
+                why_text = match_short.group(4).strip()
+            break
+        match_ord = _MARGIN_ORDER_ONLY_RE.search(text)
+        if match_ord:
+            order_no = order_no or match_ord.group(1).strip()
+            if match_ord.group(2):
+                customer = customer or match_ord.group(2).strip()
+    effective = label
+    if order_no and (_is_placeholder_label(label) or (
+        order_no.upper().startswith(("OR", "SO")) and label.strip().upper() != order_no.upper()
+    )):
+        effective = order_no
+    elif _is_placeholder_label(label):
+        for m in members:
+            cand = str(m.get("subject_label") or "").strip()
+            if cand and not _is_placeholder_label(cand):
+                effective = cand
+                break
+        if _is_placeholder_label(effective):
+            effective = order_no or "Sales order"
+    return effective, customer, parsed_money, why_text
+
+
 def margin_note(*, order_label: str, amount: Mapping[str, Any] | None, why: str | None,
-                cited: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+                cited: Sequence[Mapping[str, Any]],
+                customer: str | None = None) -> dict[str, Any]:
     """An internal note to Sales and Finance about an order that lost money (never sent)."""
     loss = (f" lost {amount['value']} {amount['currency']} on item cost"
             if amount and not amount.get("suspect") else " lost money on item cost")
-    body = [f"Order {order_label}{loss}."]
+    who = f" for {customer}" if customer else ""
+    body = [f"Order {order_label}{who}{loss}."]
     if why:
         body += ["", f"Why: {why}"]
     body += ["", "Please review the item's price against its current cost before this "
                  "customer's next order."]
+    subj_tail = f" ({customer})" if customer else ""
     return {"status": DRAFT_STATUS, "sent": False, "channel": "internal_note",
             "audience": "internal", "to": {"name": "Sales and Finance", "address": None,
                                            "basis": "internal"},
-            "subject": f"Margin alert: {order_label}"[:200], "body": "\n".join(body)[:2000],
+            "subject": f"Margin alert: {order_label}{subj_tail}"[:200], "body": "\n".join(body)[:2000],
             "facts": list(cited)}
 
 
@@ -441,8 +530,10 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
         if isinstance(po.get("verdict"), str):
             reason(po["verdict"])
         if eta and eta["answer"] != "unknown":
+            eta_body = str(eta.get("text") or "").strip()
             reason(f"ETA confirmed? {eta['answer']}"
-                   + (f", {eta['when']}" if eta.get("when") else "") + f". {eta['text']}",
+                   + (f", {eta['when']}" if eta.get("when") else "")
+                   + (f". {eta_body}" if eta_body else "."),
                    eta.get("source"))
         nxt = po.get("next_action")
         if isinstance(nxt, Mapping) and nxt.get("text"):
@@ -575,14 +666,25 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
         draft = customer_draft(order_label=label, required=required, eta=None, cited=cited)
     elif kind == "margin_review":
         handle = next((h for h in lead.get("citations") or () if isinstance(h, str)), None)
+        label, margin_customer, parsed_money, margin_why = _extract_margin_details(own, label)
+        if money is None and parsed_money is not None:
+            money = parsed_money
         if money and handle:
             cite("loss", f"{money['value']} {money['currency']}", handle)
-        draft = margin_note(order_label=label, amount=money, why=lead.get("why"), cited=cited)
+        draft = margin_note(order_label=label, amount=money, why=margin_why,
+                            cited=cited, customer=margin_customer)
     if eta is not None and eta["answer"] == "unknown" and po is not None:
         missing.append("No delivery date confirmed by the supplier yet.")
     if money and money.get("suspect"):
         missing.append(f"The order total looks wrong in the source ({money['suspect']}); "
                        "it is not used to rank.")
+    if not action_text.strip():
+        _default_actions = {
+            "vendor_chase": "Follow up with the supplier for a confirmed delivery date.",
+            "customer_update": "Update the customer with current order status and expected timing.",
+            "margin_review": "Review pricing and cost variance before proceeding.",
+        }
+        action_text = _default_actions.get(kind, "Review and decide the next step.")
     confidence = _confidence(po, eta, money, kind, lead)
     headline = _headline(kind, label, days, eta, orders_affected, etype, risk_days)
     return {"id": str(lead.get("id")), "kind": kind, "event_types":

@@ -6,7 +6,8 @@ OnBootSec=5min
 OnUnitInactiveSec=1min
 AccuracySec=10s
 # a calendar beat too, so a stopped chain of runs starts again by itself
-OnCalendar=*:0/15
+OnCalendar=*:4/15
+RandomizedDelaySec=45
 Persistent=true
 
 [Install]

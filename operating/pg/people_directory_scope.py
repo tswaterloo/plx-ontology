@@ -78,6 +78,7 @@ Stdlib and psycopg.
 """
 
 from __future__ import annotations
+from operating.crypto import cells as _cells
 
 import argparse
 from collections import Counter
@@ -546,7 +547,7 @@ def naming(cur: Any, ctx: Mapping[str, Any], addresses: Sequence[str], counts: C
         if not words:
             continue
         query = " & ".join("'" + w.replace("'", "''") + "'" for w in words)
-        cur.execute("SELECT DISTINCT v.object_id FROM ontology.value_cells c "
+        cur.execute(f"SELECT DISTINCT v.object_id FROM {_cells.relation()} c "
                     "JOIN ontology.value_sources s ON s.src = c.src AND s.superseded_at IS NULL "
                     "JOIN ontology.object_versions v ON v.ver = s.ver AND "
                     "v.superseded_at IS NULL WHERE c.field = ANY(%s) AND c.value_num IS NULL "
@@ -589,7 +590,7 @@ def _addresses_of(cur: Any, persons: Sequence[str]) -> dict[str, str]:
     several is left out)."""
     cur.execute("SELECT v.object_id, c.value FROM ontology.object_versions v JOIN "
                 "ontology.value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL JOIN "
-                "ontology.value_cells c ON c.src = s.src JOIN ontology.value_fields f ON "
+                f"{_cells.relation()} c ON c.src = s.src JOIN ontology.value_fields f ON "
                 "f.field = c.field AND f.property = 'addresses' WHERE v.object_id = ANY(%s) "
                 "AND v.superseded_at IS NULL", (list(persons),))
     found: dict[str, set[str]] = {}

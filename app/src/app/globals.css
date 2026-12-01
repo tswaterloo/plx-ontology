@@ -1,333 +1,607 @@
+/* PLX Workbench design system (Gate 2 lock, 2026-11-26). Rules and reasons: /DESIGN.md.
+   Mercury-derived: one calm paper plane, a slightly heavier sidebar, dark ink, one blue for
+   action and selection, state colours only for state. Shadcn primitives read these names. */
 @import "tailwindcss";
-@import "./tokens.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Tokens live in tokens.css. */
-@theme inline {
-  --animate-fade-in: fade-in 120ms ease-out both;
+:root {
+  color-scheme: light only;
+  /* surfaces */
+  --background: #fbfbfa;      /* canvas */
+  --card: #ffffff;            /* sheets: tables, panels */
+  --sidebar: #f4f4f2;         /* heavier than content (Apple: material weight = hierarchy) */
+  --popover: #ffffff;
+  --muted: #f3f3f1;           /* wells, hover */
+  --secondary: #f3f3f1;
+  --accent: #eef3fc;          /* selection tint */
+  /* ink */
+  --foreground: #1e1f24;
+  --ink-2: #4a4c54;           /* secondary text, 8.2:1 on white */
+  --muted-foreground: #696b73;/* meta text, 5.1:1 on white */
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --accent-foreground: #17489f;
+  /* lines */
+  --border: #e8e8e4;
+  --border-strong: #d6d6d1;
+  --input: #d6d6d1;
+  /* action */
+  --primary: #1d5bd8;
+  --primary-hover: #174bb4;
+  --primary-press: #133e95;
+  --primary-foreground: #ffffff;
+  --ring: #1d5bd8;
+  /* state: used only where a state is meant */
+  --late: #b93d12;
+  --late-soft: #fcefe9;
+  --risk: #925c06;
+  --risk-soft: #fbf3e2;
+  --ok: #267046;
+  --ok-soft: #eaf5ee;
+  --destructive: #b42318;
+  /* depth: only floating things cast shadows */
+  --shadow-float: 0 0 0 0.5px rgb(30 31 36 / 0.08), 0 8px 24px -8px rgb(30 31 36 / 0.18);
+  --shadow-overlay: 0 0 0 0.5px rgb(30 31 36 / 0.1), 0 24px 64px -16px rgb(30 31 36 / 0.32);
+  --scrim: rgb(30 31 36 / 0.16);
+  /* materials (overlays only, over content) */
+  --material-thick: rgb(255 255 255 / 0.82);
+  --radius: 8px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --spring: linear(0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 20.6%, 1.043 24.4%, 1.035 28.4%, 1.007 38.3%, 0.998 51.8%, 1);
+}
 
-  @keyframes fade-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
+.dark {
+  color-scheme: dark;
+  --background: #141518;
+  --card: #1a1b1f;
+  --sidebar: #111215;
+  --popover: #1f2025;
+  --muted: #22242a;
+  --secondary: #22242a;
+  --accent: #1c2a44;
+  --foreground: #ececee;
+  --ink-2: #c3c4ca;
+  --muted-foreground: #9a9ca4;
+  --accent-foreground: #a9c4f5;
+  --border: #2a2c33;
+  --border-strong: #383b44;
+  --input: #383b44;
+  --primary: #5b8def;
+  --primary-hover: #7aa3f3;
+  --primary-press: #4a7ddf;
+  --primary-foreground: #0d1220;
+  --ring: #5b8def;
+  --late: #f0875f;
+  --late-soft: #3a2119;
+  --risk: #e3b158;
+  --risk-soft: #372a12;
+  --ok: #6fca93;
+  --ok-soft: #16301f;
+  --destructive: #f07a70;
+  --shadow-float: 0 0 0 0.5px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --shadow-overlay: 0 0 0 0.5px rgb(255 255 255 / 0.1), 0 24px 64px -16px rgb(0 0 0 / 0.7);
+  --scrim: rgb(0 0 0 / 0.4);
+  --material-thick: rgb(31 32 37 / 0.84);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-press: var(--primary-press);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-ink-2: var(--ink-2);
+  --color-late: var(--late);
+  --color-late-soft: var(--late-soft);
+  --color-risk: var(--risk);
+  --color-risk-soft: var(--risk-soft);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+
+  --font-sans: var(--font-ui), "Segoe UI", system-ui, sans-serif;
+
+  /* five sizes, no more */
+  --text-meta: 13px;
+  --text-meta--line-height: 18px;
+  --text-body: 14px;
+  --text-body--line-height: 21px;
+  --text-title: 16px;
+  --text-title--line-height: 22px;
+  --text-page: 22px;
+  --text-page--line-height: 28px;
+  --text-figure: 30px;
+  --text-figure--line-height: 34px;
+
+  --radius-sm: 6px;   /* controls */
+  --radius-md: 8px;   /* panels */
+  --radius-lg: 12px;  /* overlays */
+  --radius-xl: 12px;
+
+  --shadow-float: var(--shadow-float);
+  --shadow-overlay: var(--shadow-overlay);
+  --ease-ui: var(--ease);
 }
 
 @layer base {
-  html {
-    -webkit-text-size-adjust: 100%;
-    text-rendering: optimizeLegibility;
+  * { border-color: var(--border); }
+  html, body { overflow-x: clip; }
+  html { background: var(--background); -webkit-text-size-adjust: 100%; }
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 21px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    background: var(--canvas);
   }
-  body {
-    background: var(--canvas);
-    color: var(--fg);
-    font-family: var(--font-sans);
-    font-size: 14.5px;
-    line-height: 23px;
-    letter-spacing: 0;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-    font-variant-numeric: lining-nums tabular-nums;
-  }
-  h1, h2 {
-    font-family: var(--font-display);
-  }
-  /* thin, quiet scrollbars inside panes, as a desktop app draws them */
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: var(--border-strong) transparent;
-  }
-  :focus-visible {
-    outline: 1.5px solid var(--ring);
-    outline-offset: 2px;
-    border-radius: 3px;
-  }
-  /* controls feel alive: crisp 150ms micro-interactions with physical ease-out */
-  button, a, summary, select, input, [role="button"], [role="tab"] {
-    transition: color 150ms cubic-bezier(0.2, 0, 0, 1), background-color 150ms cubic-bezier(0.2, 0, 0, 1), border-color 150ms cubic-bezier(0.2, 0, 0, 1), opacity 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1), transform 150ms cubic-bezier(0.2, 0, 0, 1);
-  }
-  button:not(:disabled), [role="button"], [role="tab"], summary, select {
-    cursor: pointer;
-  }
-  ::selection {
-    background: var(--accent-soft);
-  }
-  a {
-    text-underline-offset: 2px;
-  }
-  ::placeholder {
-    color: var(--fg-faint);
-    opacity: 1;
-  }
+  h1, h2, h3 { text-wrap: balance; letter-spacing: -0.012em; }
+  ::selection { background: rgb(29 91 216 / 0.18); }
+  input, textarea { caret-color: var(--primary); }
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; transition-property: none; }
+  a { text-underline-offset: 3px; }
+  button:not(:disabled), [role="button"], [role="tab"], summary { cursor: pointer; }
+  * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 }
+
+@utility figures { font-variant-numeric: tabular-nums; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-property: color, background-color, border-color, opacity !important;
+  }
+  .plx-card-lift:hover,
+  .plx-card-lift:active,
+  [data-dir="w"] a.card:hover,
+  [data-dir="w"] a.card:active,
+  [data-dir="w"] .card[role="button"]:hover,
+  [data-dir="w"] .card[role="button"]:active,
+  .chart-bar,
+  .chart-bar-h,
+  .chart-funnel-bar,
+  .chart-slice,
+  .chart-dot,
+  .chart-cell,
+  .chart-line,
+  .chart-area,
+  .chart-spark-line,
+  .chart-value,
+  .chart-kpi-enter,
+  .chart-table-enter,
+  .chart-view-swap,
+  .chart-tooltip,
+  .chart-crosshair,
+  .chart-hover-ring,
+  [data-dir="w"] .desk > .mod {
+    animation: none !important;
+    transform: none !important;
+    transition-property: color, background-color, border-color, opacity !important;
   }
 }
-
-/* Windows draws text with ClearType and no font smoothing: thin greys come out faint, so body
-   text is a touch heavier and the two text greys a touch darker there. */
-:root[data-os="win"] body {
-  font-weight: 430;
-}
-:root[data-os="win"] {
-  --fg-muted: #353c47;
-  --fg-faint: #505866;
-}
-:root[data-os="win"].dark {
-  --fg-muted: #b2b7c2;
-  --fg-faint: #848a96;
+@media (prefers-reduced-transparency: reduce) {
+  :root { --material-thick: var(--popover); }
 }
 
-/* Monochrome primary solid buttons (#111318 / #ffffff on light, #f3f4f6 / #0f1012 on dark)
-   paired with editorial steel-blue accent text links (--accent-text). */
-.bg-accent.text-accent-fg {
-  background-color: var(--accent-fill);
-}
-.bg-accent.text-accent-fg:hover:not(:disabled) {
-  background-color: var(--accent-fill-hover);
-}
-.text-accent {
-  color: var(--accent-text);
+/* GPU-composited micro-interactions (transform & opacity only, zero layout thrash) */
+@keyframes fade-in {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
-/* True Apple WWDC25/26 Liquid Glass optics: SVG displacement refraction via #plx-liquid-glass
-   and #plx-liquid-lens (mounted in layout.tsx) with graceful blur fallback, translucent
-   multi-stop optical sheen, and crisp specular top/left catchlight rims. */
-.liquid-glass-pill {
-  background-color: rgba(240, 243, 248, 0.84);
-  background-image: repeating-linear-gradient(180deg, rgba(248, 250, 252, 0.92) 0%, rgba(236, 240, 246, 0.80) 52%, rgba(240, 243, 248, 0.86) 100%);
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.02);
-  backdrop-filter: blur(24px) saturate(185%) brightness(1.02);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.06),
-    inset 1px 0 0 rgba(255, 255, 255, 0.78),
-    0 2px 8px rgba(15, 23, 42, 0.06),
-    0 1px 2px rgba(15, 23, 42, 0.04);
-}
-.dark .liquid-glass-pill {
-  background-color: rgba(255, 255, 255, 0.035);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.04) 48%, rgba(255, 255, 255, 0.02) 100%);
-  border-color: rgba(255, 255, 255, 0.14);
-  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.34),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
-    inset 1px 0 0 rgba(255, 255, 255, 0.12),
-    0 12px 30px -10px rgba(0, 0, 0, 0.54),
-    0 2px 6px -1px rgba(0, 0, 0, 0.30);
+@keyframes plx-page-enter {
+  from { opacity: 0; transform: translate3d(0, 5px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
-.liquid-glass-active {
-  background-color: #ffffff;
-  background-image: repeating-linear-gradient(180deg, #ffffff 0%, rgba(248, 250, 252, 0.94) 100%);
-  color: #111318;
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 1),
-    inset 1px 0 0 rgba(255, 255, 255, 0.92),
-    0 1px 4px rgba(15, 23, 42, 0.10),
-    0 3px 10px -3px rgba(15, 23, 42, 0.08);
-  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.dark .liquid-glass-active {
-  background-color: rgba(255, 255, 255, 0.13);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.10) 50%, rgba(255, 255, 255, 0.06) 100%);
-  color: #f8f9fb;
-  border-color: rgba(255, 255, 255, 0.28);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.48),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-    inset 1px 0 0 rgba(255, 255, 255, 0.20),
-    0 5px 16px -4px rgba(0, 0, 0, 0.48),
-    0 1px 3px rgba(0, 0, 0, 0.28);
+@keyframes plx-dialog-enter {
+  from { opacity: 0; transform: translate3d(0, 6px, 0) scale3d(0.985, 0.985, 1); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale3d(1, 1, 1); }
 }
 
-.liquid-glass-dock {
-  background-color: rgba(255, 255, 255, 0.76);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(255, 255, 255, 0.66) 50%, rgba(255, 255, 255, 0.74) 100%);
-  border: 1px solid rgba(17, 19, 24, 0.12);
-  -webkit-backdrop-filter: blur(24px) saturate(190%) brightness(1.03);
-  backdrop-filter: blur(24px) saturate(190%) brightness(1.03);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(17, 19, 24, 0.06),
-    inset 1px 0 0 rgba(255, 255, 255, 0.72),
-    0 14px 34px -10px rgba(17, 19, 24, 0.18);
-}
-.dark .liquid-glass-dock {
-  background-color: rgba(23, 25, 30, 0.66);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.035) 50%, rgba(255, 255, 255, 0.015) 100%);
-  border-color: rgba(255, 255, 255, 0.15);
-  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.30),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
-    inset 1px 0 0 rgba(255, 255, 255, 0.11),
-    0 18px 42px -12px rgba(0, 0, 0, 0.64);
+@keyframes plx-drawer-enter {
+  from { opacity: 0; transform: translate3d(18px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
-.liquid-glass-surface {
-  background-color: rgba(255, 255, 255, 0.78);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.90) 0%, rgba(255, 255, 255, 0.72) 52%, rgba(255, 255, 255, 0.78) 100%);
-  border: 1px solid rgba(17, 19, 24, 0.11);
-  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.02);
-  backdrop-filter: blur(24px) saturate(185%) brightness(1.02);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.94),
-    inset 0 -1px 0 rgba(17, 19, 24, 0.05),
-    inset 1px 0 0 rgba(255, 255, 255, 0.70),
-    0 14px 36px -12px rgba(17, 19, 24, 0.14);
-}
-.dark .liquid-glass-surface {
-  background-color: rgba(24, 26, 31, 0.62);
-  background-image: repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.03) 48%, rgba(255, 255, 255, 0.015) 100%);
-  border-color: rgba(255, 255, 255, 0.14);
-  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  backdrop-filter: blur(24px) saturate(185%) brightness(1.06);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.28),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
-    inset 1px 0 0 rgba(255, 255, 255, 0.10),
-    0 18px 42px -12px rgba(0, 0, 0, 0.60);
+@keyframes plx-tab-underline {
+  from { opacity: 0; transform: scaleX(0.35); }
+  to { opacity: 1; transform: scaleX(1); }
 }
 
-@supports (backdrop-filter: url(#plx-liquid-glass)) {
-  .liquid-glass-pill,
-  .liquid-glass-dock {
-    backdrop-filter: url(#plx-liquid-glass) blur(16px) saturate(190%) brightness(1.08);
-  }
-  .liquid-glass-surface,
-  .liquid-glass-active {
-    backdrop-filter: url(#plx-liquid-lens) blur(16px) saturate(190%) brightness(1.08);
-  }
+.plx-page-enter,
+#wmain > * {
+  animation: plx-page-enter 180ms var(--ease) both;
 }
 
-@supports not (backdrop-filter: blur(12px)) {
-  .liquid-glass-pill,
-  .liquid-glass-dock,
-  .liquid-glass-surface {
-    background-color: var(--raised);
-  }
-  .liquid-glass-active {
-    background-color: var(--surface-2);
-  }
+[role="dialog"][data-state="open"],
+[data-radix-popper-content-wrapper] [data-state="open"] {
+  animation: plx-dialog-enter 180ms var(--ease) both;
+  will-change: transform, opacity;
 }
 
-/* A list row reached with j / k clears the sticky pane header. */
-[data-row-link] {
-  scroll-margin-top: 48px;
-  scroll-margin-bottom: 12px;
+.plx-drawer-enter,
+[data-dir="w"] .sheet[data-state="open"] {
+  animation: plx-drawer-enter 220ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  will-change: transform, opacity;
 }
 
-/* A placeholder bar: subtle rounded shimmer. */
+.plx-tab-underline::after,
+[data-dir="w"] .queues > button[aria-selected="true"]::after,
+[role="tab"][aria-selected="true"]::after {
+  transform-origin: center;
+  animation: plx-tab-underline 180ms var(--ease) both;
+}
+
+.plx-card-lift,
+[data-dir="w"] a.card,
+[data-dir="w"] .card[role="button"] {
+  transition: transform 180ms var(--ease), opacity 160ms var(--ease);
+}
+
+.plx-card-lift:hover,
+[data-dir="w"] a.card:hover,
+[data-dir="w"] .card[role="button"]:hover {
+  transform: translate3d(0, -1.5px, 0);
+}
+
+.plx-card-lift:active,
+[data-dir="w"] a.card:active,
+[data-dir="w"] .card[role="button"]:active {
+  transform: translate3d(0, 0, 0) scale3d(0.992, 0.992, 1);
+}
+
+/* 60fps GPU-composited chart animations (transform, opacity, stroke-dashoffset only; zero layout thrash) */
+@keyframes plx-bar-rise {
+  from { opacity: 0; transform: scaleY(0.05); }
+  to { opacity: 1; transform: scaleY(1); }
+}
+
+@keyframes plx-bar-grow-x {
+  from { opacity: 0; transform: scaleX(0.05); }
+  to { opacity: 1; transform: scaleX(1); }
+}
+
+@keyframes plx-line-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes plx-area-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes plx-slice-in {
+  from { opacity: 0; transform: scale(0.86); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes plx-dot-pop {
+  from { opacity: 0; transform: scale(0.25); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes plx-cell-pop {
+  from { opacity: 0; transform: scale(0.82); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes plx-kpi-up {
+  from { opacity: 0; transform: translate3d(0, 7px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes plx-chart-swap {
+  from { opacity: 0; transform: translate3d(0, 4px, 0) scale3d(0.992, 0.992, 1); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale3d(1, 1, 1); }
+}
+
+@keyframes plx-tip-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes plx-ring-in {
+  from { opacity: 0; transform: scale(0.65); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.chart-bar {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-bar {
+  animation: plx-bar-rise 460ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-bar[data-active="true"] {
+  transform: translate3d(0, -1px, 0) scaleY(1.022);
+}
+
+.chart-bar-h {
+  transform-box: fill-box;
+  transform-origin: left center;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-bar-h {
+  animation: plx-bar-grow-x 460ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-bar-h[data-active="true"] {
+  transform: scaleX(1.014);
+}
+
+.chart-funnel-bar {
+  transform-box: fill-box;
+  transform-origin: center center;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-funnel-bar {
+  animation: plx-bar-grow-x 460ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-funnel-bar[data-active="true"] {
+  transform: scaleX(1.03);
+}
+
+[data-draw="in"] .chart-line {
+  stroke-dasharray: 1;
+  animation: plx-line-draw 600ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+[data-draw="in"] .chart-area {
+  animation: plx-area-fade 480ms cubic-bezier(0.22, 1, 0.36, 1) 140ms both;
+}
+.chart-spark-line {
+  stroke-dasharray: 1;
+  animation: plx-line-draw 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+[data-draw="in"] .chart-value {
+  animation: plx-area-fade 280ms cubic-bezier(0.22, 1, 0.36, 1) calc(var(--chart-delay, 0ms) + 220ms) both;
+}
+
+.chart-slice {
+  transform-origin: var(--slice-ox, 50%) var(--slice-oy, 50%);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-slice {
+  animation: plx-slice-in 480ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-slice[data-active="true"] {
+  transform: scale(1.03);
+}
+
+.chart-dot {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-dot {
+  animation: plx-dot-pop 380ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-dot[data-active="true"] {
+  transform: scale(1.22);
+}
+
+.chart-cell {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-draw="in"] .chart-cell {
+  animation: plx-cell-pop 340ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+.chart-cell[data-active="true"] {
+  transform: scale(1.06);
+}
+
+.chart-hover-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: plx-ring-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-crosshair {
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease-out;
+}
+
+.chart-tooltip {
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease-out;
+  animation: plx-tip-fade 120ms ease-out both;
+  will-change: transform, opacity;
+}
+
+.chart-kpi-enter {
+  animation: plx-kpi-up 340ms cubic-bezier(0.22, 1, 0.36, 1) var(--chart-delay, 0ms) both;
+}
+
+.chart-table-enter {
+  animation: plx-kpi-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-view-swap {
+  animation: plx-chart-swap 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Base skeleton bars (available on /signin and error boundaries outside the (w) layout too) */
+@keyframes plx-skeleton-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
 .skeleton {
-  background: var(--surface-2);
+  background: var(--border);
   border-radius: 6px;
-  animation: skeleton-pulse 1.5s ease-in-out infinite;
+  animation: plx-skeleton-pulse 1.5s ease-in-out infinite;
 }
 
-/* Phone width (390 px): nothing makes the page scroll sideways, and every control that is not
-   a link inside a sentence is at least 40 px to tap. */
-@media (max-width: 640px) {
-  html, body {
-    max-width: 100%;
-    overflow-x: hidden;
+/* Smooth Home module reorder & drag feedback */
+[data-dir="w"] .desk > .mod {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out;
+}
+[data-dir="w"] .desk[data-editing] .mod[data-dragging] {
+  transform: scale3d(0.985, 0.985, 1);
+}
+
+/* tokens kept for the pages from before the rebuild */
+@theme inline {
+  --color-chrome: var(--chrome);
+  --color-canvas: var(--canvas);
+  --color-bg: var(--bg);
+  --color-bg-subtle: var(--bg-subtle);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-list: var(--list);
+  --color-row-on: var(--row-on);
+  --color-selected: var(--selected);
+  --color-selected-strong: var(--selected-strong);
+  --color-fg: var(--fg);
+  --color-faint: var(--fg-faint);
+  --color-rule: var(--rule-ink);
+  --color-control: var(--control-border);
+  --color-accent-fill: var(--accent-fill);
+  --color-accent-text: var(--accent-text);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-nav-on: var(--nav-on);
+  --color-brand-slash: var(--brand-slash);
+  --color-cube-right: var(--cube-right);
+  --color-live: var(--live);
+  --color-late-line: var(--late-line);
+  --color-risk-line: var(--risk-line);
+  --color-ok-line: var(--ok-line);
+  --color-suspect: var(--suspect);
+  --color-suspect-soft: var(--suspect-soft);
+  --color-suspect-line: var(--suspect-line);
+  --color-new: var(--new);
+  --color-new-soft: var(--new-soft);
+  --color-new-line: var(--new-line);
+  --color-neutral: var(--neutral);
+  --color-neutral-soft: var(--neutral-soft);
+  --color-neutral-line: var(--neutral-line);
+  --color-dot-late: var(--dot-late);
+  --color-dot-risk: var(--dot-risk);
+  --color-dot-ok: var(--dot-ok);
+  --color-dot-neutral: var(--dot-neutral);
+  --color-good: var(--ok);
+  --color-good-soft: var(--ok-soft);
+  --color-warn: var(--risk);
+  --color-warn-soft: var(--risk-soft);
+  --color-bad: var(--late);
+  --color-bad-soft: var(--late-soft);
+  --color-info: var(--new);
+  --color-info-soft: var(--new-soft);
+  --font-display: var(--font-jakarta), var(--font-host), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: var(--font-sans);
+  --font-mark: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --shadow-card: var(--shadow-card-val);
+  --shadow-pop: var(--shadow);
+  --shadow-sm: var(--shadow-sm);
+  --shadow-lift: var(--lift);
+  --radius: 6px;
+  --radius-xs: 3px;
+  --radius-2xl: 10px;
+  --radius-3xl: 12px;
+  --text-display: var(--fs-display);
+  --text-display--line-height: var(--lh-display);
+  --text-display--font-weight: 600;
+  --text-display--letter-spacing: -0.02em;
+  --text-title--font-weight: 600;
+  --text-answer: 15px;
+  --text-answer--line-height: 24px;
+  --text-answer--font-weight: 400;
+  --text-section: 14.5px;
+  --text-section--line-height: 21px;
+  --text-section--font-weight: 600;
+  --text-row: 14px;
+  --text-row--line-height: 21px;
+  --text-label: 13px;
+  --text-label--line-height: 18px;
+  --text-label--font-weight: 500;
+  --text-stat: var(--fs-stat);
+  --text-stat--line-height: var(--lh-stat);
+  --text-stat--font-weight: 600;
+  --text-eyebrow: 12px;
+  --text-eyebrow--line-height: 16px;
+  --text-eyebrow--font-weight: 600;
+  --animate-fade-in: fade-in 120ms ease-out both;
+}
+
+/* ===================== Apple WWDC25 Optical Liquid Glass Utilities (Light & Dark) ===================== */
+.liquid-glass-fab,
+.liquid-glass-bar {
+  position: relative;
+  border-radius: 9999px;
+  background-color: transparent;
+  background-image:
+    radial-gradient(120px circle at var(--lg-x, 26%) var(--lg-y, 18%), rgb(255 255 255 / 0.36), rgb(255 255 255 / 0.05) 56%, transparent 100%),
+    radial-gradient(ellipse 78% 68% at 50% 50%, rgb(255 255 255 / 0.24) 0%, rgb(255 255 255 / 0.05) 100%);
+  -webkit-backdrop-filter: blur(2.4px) saturate(1.72) brightness(1.03);
+  backdrop-filter: blur(2.4px) saturate(1.72) brightness(1.03);
+  box-shadow:
+    inset 0 1.25px 0.75px rgb(255 255 255 / 0.95),
+    inset 1px 0 0.75px rgb(255 255 255 / 0.72),
+    inset 0 -1px 1px rgb(255 255 255 / 0.48),
+    inset 0 -2px 5px rgb(10 28 52 / 0.07),
+    0 0 0 0.5px rgb(15 28 48 / 0.13),
+    0 10px 26px -8px rgb(15 34 60 / 0.22);
+}
+
+.liquid-glass-fab::before,
+.liquid-glass-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(135deg, rgb(255 255 255 / 0.96) 0%, rgb(255 255 255 / 0.34) 22%, rgb(255 255 255 / 0.03) 50%, rgb(255 255 255 / 0.30) 78%, rgb(255 255 255 / 0.90) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+@supports (backdrop-filter: url(#plx-liquid-lens)) {
+  .liquid-glass-fab {
+    backdrop-filter: url(#plx-liquid-lens) blur(1px) saturate(1.75) brightness(1.04);
   }
-  main, [data-testid] {
-    min-width: 0;
-  }
-  img, svg, video, pre, table {
-    max-width: 100%;
-  }
-  pre {
-    overflow-x: auto;
-  }
-  button:not(p button, [data-tap="inline"]),
-  [role="tab"],
-  [role="button"],
-  input:not([type="checkbox"], [type="radio"]),
-  select,
-  a.btn {
-    min-height: 40px;
-  }
-  button:not(p button, [data-tap="inline"]),
-  [role="tab"] {
-    min-width: 40px;
+  .liquid-glass-bar {
+    backdrop-filter: url(#plx-liquid-glass) blur(2.2px) saturate(1.70) brightness(1.03);
   }
 }
 
-/* Numeric figures (counts, totals, dates, days) use crisp sans-serif with tabular digits. */
-@utility num {
-  font-family: var(--font-sans);
-  font-variant-numeric: lining-nums tabular-nums;
-}
+/* Light-only Liquid Glass lock: never darken pills, docks, or composer under OS dark preference */
 
-/* A chart is drawn 640 units wide and shrunk to the phone's width (about 0.55): its 10-11 unit
-   tick labels came out near 6 px. On a phone they are drawn larger in the chart's own units,
-   so they read at about 9 px; chart text meant to be large is left as drawn. */
-@media (max-width: 639px) {
-  svg[data-chart-svg] text[font-size="10"],
-  svg[data-chart-svg] text[font-size="11"] {
-    font-size: 16px;
+@media (prefers-reduced-transparency: reduce) {
+  .liquid-glass-pill,
+  .liquid-glass-active,
+  .liquid-glass-dock,
+  .liquid-glass-surface,
+  .liquid-glass-fab,
+  .liquid-glass-bar {
+    background-image: none !important;
+    background-color: var(--popover) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 }
-
-/* W7: sections and rows far below the fold are laid out and painted when they come near
-   (content-visibility). Every one still exists in the DOM, is found by the browser's find and
-   scrolls into view; nothing is cut. The size given is only the placeholder height before then. */
-.cv-auto {
-  content-visibility: auto;
-}
-.cv-row {
-  contain-intrinsic-size: auto 64px;
-  /* paint containment clips at the box: the row's 1px lift and 2px focus ring are drawn inside it */
-  padding: 3px;
-  margin: -3px;
-}
-.cv-tile {
-  contain-intrinsic-size: auto 280px;
-}
-
-/* Charts draw in on first sight only (ChartView sets data-draw="in" once per chart): bars grow
-   from their baseline, lines draw along their length, values and dots fade up. Reduced motion
-   is cut to nothing by the rule at the top of this file. */
-@keyframes chart-grow { from { transform: scaleY(0); } to { transform: none; } }
-@keyframes chart-grow-x { from { transform: scaleX(0); } to { transform: none; } }
-@keyframes chart-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
-@keyframes chart-fade { from { opacity: 0; } to { opacity: 1; } }
-[data-draw="in"] .chart-bar { transform-box: fill-box; transform-origin: center bottom; animation: chart-grow 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-[data-draw="in"] .chart-bar-h { transform-box: fill-box; transform-origin: left center; animation: chart-grow-x 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-[data-draw="in"] .chart-line { stroke-dasharray: 1; animation: chart-draw 480ms ease-out both; }
-[data-draw="in"] .chart-value { animation: chart-fade 260ms ease-out 300ms both; }
-
-/* A placeholder's gentle shimmer: a slow brightness pulse, no travelling gradient. */
-@keyframes skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
-.skeleton-shimmer { animation: skeleton-pulse 1.4s ease-in-out infinite; }
-
-/* Insights Bento & Genie smooth entrance / panel / drawer transitions (reduced motion handled globally above). */
-@keyframes plx-tile-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@keyframes plx-panel-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@keyframes plx-drawer-in {
-  from { opacity: 0; transform: translateX(18px); }
-  to { opacity: 1; transform: translateX(0); }
-}
-.plx-tile-animate { animation: plx-tile-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-.plx-panel-animate { animation: plx-panel-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-.plx-drawer-animate { animation: plx-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }

@@ -153,11 +153,13 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 
 from ontology import identifiers
 from ontology.json_contract import validate
 from ontology.text_index import chunk_text, query_terms
+from operating.crypto.comms import body_col as _body
 from ontology.types import Actor
 from operating import ontology_tools as ot
 from operating import ontology_tools_identity
@@ -198,6 +200,26 @@ NEVER_AUTHORITY = tt.NEVER_AUTHORITY
 # Audience-key prefixes (store_ddl docstring) of document records and their source family.
 DOCUMENT_FAMILIES = {"mail": "graph_mail", "sharepoint": "sharepoint", "original": "original",
                      "teams": "teams"}
+# Document family -> search.chunks kinds for hybrid retrieval, so source-scoped searches
+# (e.g. sources=['sharepoint']) retrieve 100% in-scope candidates instead of filling top-K
+# with emails/attachments and discarding them.
+_HYBRID_KINDS: dict[str, tuple[str, ...]] = {
+    "mail": ("mail", "attachment", "sheet_row", "map_stage"),
+    "sharepoint": ("sharepoint", "sheet_row", "map_stage", "list_item"),
+    "teams": ("teams",),
+    "original": ("original",),
+}
+
+
+def _hybrid_kinds(families: Sequence[str] | None) -> tuple[str, ...] | None:
+    if not families:
+        return None
+    kinds: list[str] = []
+    for family in families:
+        for kind in _HYBRID_KINDS.get(family, ()):
+            if kind not in kinds:
+                kinds.append(kind)
+    return tuple(kinds) or None
 # Searched when a call names no sources: Teams messages only when asked for (``sources``).
 DEFAULT_DOCUMENT_SOURCES = ("graph_mail", "sharepoint", "original")
 _FAMILY_OF_SOURCE = {source: prefix for prefix, source in DOCUMENT_FAMILIES.items()}
@@ -254,8 +276,8 @@ SHARED_MAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
     "yahoo.com", "yahoo.ca", "icloud.com", "me.com", "aol.com", "proton.me",
     "protonmail.com", "gmx.com", "mail.com", "qq.com", "163.com", "126.com"})
-DEFAULT_READ_CHARS = 8000
-SNIPPET_CHARS = 300
+DEFAULT_READ_CHARS = 20_000
+MENTION_SNIPPET_CHARS = 600
 _SCHEME_FAMILY = {"graph-mail": "mail", "sharepoint": "sharepoint", "original": "original",
                   "api": "api", "bc": "bc"}
 # Why a matching captured original is not openable (``original_not_openable`` gaps).
@@ -1359,22 +1381,30 @@ class EvidenceTools:
 
     def _visible_links(self, scope: Any, object_ids: Sequence[str], extra: str = "",
                        params: Mapping[str, Any] | None = None,
-                       cap: int = LINK_SCAN_CAP) -> list[sqlite3.Row]:
+                       cap: int = LINK_SCAN_CAP, *,
+                       from_only: bool = False, to_only: bool = False) -> list[sqlite3.Row]:
         """Links touching ``object_ids`` the reader may see at T (live, markings held,
         every evidence handle passes the item gate, both ends visible)."""
         gate = scope.gate
+        if from_only and not to_only:
+            end_pred = "l.from_object IN (SELECT value FROM json_each(:ids))"
+        elif to_only and not from_only:
+            end_pred = "l.to_object IN (SELECT value FROM json_each(:ids))"
+        else:
+            end_pred = ("(l.from_object IN (SELECT value FROM json_each(:ids)) "
+                        "OR l.to_object IN (SELECT value FROM json_each(:ids)))")
         # the links first, by id, then their ends and gates (``TraverseTools._link_pages``:
         # joined in one statement, a large reach was hash-joined to every object and spilled)
         rows = self.traverse._link_pages(
             scope,
-            f"""(l.from_object IN (SELECT value FROM json_each(:ids))
-                 OR l.to_object IN (SELECT value FROM json_each(:ids)))
+            f"""{end_pred}
                 AND {tt._live('l')} AND l.markings IN (SELECT value FROM json_each(:marks))
                 {extra}""",
             # the links by id first, materialized (joined to their ends in one plan the planner
             # re-read and gated each link once per end: 4x on a batch's documents)
             f"""WITH page_links AS MATERIALIZED (
                     SELECT l.* FROM links l WHERE l.link_id IN (SELECT value FROM json_each(:link_ids))
+                    AND l.link_type IN (SELECT value FROM json_each(:link_types))
                     AND {tt._live('l')} AND l.markings IN (SELECT value FROM json_each(:marks))
                     AND NOT EXISTS (SELECT 1 FROM json_each(l.evidence_handles) h WHERE NOT {gate}(h.value))
                     {extra})
@@ -1713,8 +1743,16 @@ class EvidenceTools:
             query = arguments.get("query")
             if isinstance(query, str) and plug.enabled() and "as_known_at" not in arguments:
                 # Hybrid retrieval runs before the store lock (``_with_gate``) is taken;
-                # its objects are gated under it with every other id.
-                plug.prefetch(self.traverse.policy, actor, self.base._item_allowed, query)
+                # its objects are gated under it with every other id. Pass source-scoped
+                # kinds so e.g. sources=['sharepoint'] retrieves only in-scope candidates.
+                sources = list(arguments.get("sources") or DEFAULT_DOCUMENT_SOURCES)
+                if arguments.get("participant") is not None:
+                    sources = ["graph_mail"]
+                families = sorted(_FAMILY_OF_SOURCE[s] for s in sources if s in _FAMILY_OF_SOURCE)
+                store_families = [f for f in families if f != "original"]
+                kinds = _hybrid_kinds(store_families)
+                plug.prefetch(self.traverse.policy, actor, self.base._item_allowed, query,
+                              kinds=kinds)
             return self._documents_paged(arguments, actor, search_state)
 
     def _documents_paged(self, arguments: Mapping[str, Any], actor: Actor,
@@ -1746,49 +1784,65 @@ class EvidenceTools:
         if (arguments.get("since") and since is None) or (arguments.get("until")
                                                           and until is None):
             raise ToolError("invalid_input", "since/until is not a valid date or timestamp")
-        state = self._with_gate(actor, lambda gate: self._documents_in(
-            arguments, actor, gate, sources, since, until, pinned, tenant))
-        documents, gaps, scope_info = state
-        # A page continues only the ranking it was cut from: a change of search mode or
-        # order mid-pagination is an error, never an empty "complete" page.
-        mode = search_state["mode"]
-        if arguments.get("cursor"):
-            plug.check_cursor_mode(cursor_mode, mode)
-        fallback = plug.fallback_gap(f"query:{' '.join(str(arguments.get('query')).split())}")
-        if fallback is not None:
-            gaps.insert(0, fallback)
-        if "original" in sources:
-            originals, original_gaps = self._original_documents(
-                arguments, actor, scope_info, since, until)
-            seen = {d["citation"] for d in documents}
-            documents.extend(d for d in originals if d["citation"] not in seen)
-            gaps.extend(original_gaps)
-            if any(g["reason"] == "scan_cap" for g in original_gaps):
-                # an originals scan stopped at its cap: the list is cut on its last page
-                # too, as a stored-document scan cut is (``completeness`` below)
-                scope_info["scan_cut"] = True
-        documents = self._search_marked(documents, actor)
-        if scope_info["bare"] is not None and scope_info["bare"]["readings"]:
-            gaps.insert(0, _reading_gap(arguments["query"], scope_info["bare"]["readings"],
-                                         sources))
-        if participant is not None:
-            # "The last email with them": the date alone orders, newest first.
-            documents.sort(key=lambda doc: _document_order(dict(doc, _prior=0.0)))
+        doc_cache = ontology_tools_policy.snapshot_doc_pages()
+        cached_state = None
+        if arguments.get("cursor") and doc_cache is not None and pinned is not None:
+            want_mode = cursor_mode or "index"
+            if (want_mode == "index") == (not plug.enabled()):
+                ckey = (id(self), fingerprint, pinned[0], want_mode, tuple(sources))
+                cached_state = doc_cache.get(ckey)
+        if cached_state is not None:
+            documents, gaps, scope_info = (
+                cached_state[0], list(cached_state[1]), dict(cached_state[2])
+            )
+            mode = cursor_mode or "index"
         else:
-            rule = _prioritize(documents, arguments.get("query"))
-            if rule is None and documents:
-                gaps.append(_gap("unknown", "ranking_weights_unreadable", "plx.documents",
-                                 "the search weights could not be read; the documents are "
-                                 "in date order, newest first, without the authority order"))
-            documents.sort(key=_document_order)
+            state = self._with_gate(actor, lambda gate: self._documents_in(
+                arguments, actor, gate, sources, since, until, pinned, tenant))
+            documents, gaps, scope_info = state
+            mode = search_state["mode"]
+            # A page continues only the ranking it was cut from: a change of search mode or
+            # order mid-pagination is an error, never an empty "complete" page.
+            if arguments.get("cursor"):
+                plug.check_cursor_mode(cursor_mode, mode)
+            fallback = plug.fallback_gap(f"query:{' '.join(str(arguments.get('query')).split())}")
+            if fallback is not None:
+                gaps.insert(0, fallback)
+            if "original" in sources:
+                originals, original_gaps = self._original_documents(
+                    arguments, actor, scope_info, since, until)
+                seen = {d["citation"] for d in documents}
+                documents.extend(d for d in originals if d["citation"] not in seen)
+                gaps.extend(original_gaps)
+                if any(g["reason"] == "scan_cap" for g in original_gaps):
+                    # an originals scan stopped at its cap: the list is cut on its last page
+                    # too, as a stored-document scan cut is (``completeness`` below)
+                    scope_info["scan_cut"] = True
+            documents = self._search_marked(documents, actor)
+            if scope_info["bare"] is not None and scope_info["bare"]["readings"]:
+                gaps.insert(0, _reading_gap(arguments["query"], scope_info["bare"]["readings"],
+                                             sources))
+            if participant is not None:
+                # "The last email with them": the date alone orders, newest first.
+                documents.sort(key=lambda doc: _document_order(dict(doc, _prior=0.0)))
+            else:
+                rule = _prioritize(documents, arguments.get("query"))
+                if rule is None and documents:
+                    gaps.append(_gap("unknown", "ranking_weights_unreadable", "plx.documents",
+                                     "the search weights could not be read; the documents are "
+                                     "in date order, newest first, without the authority order"))
+                documents.sort(key=_document_order)
+            if doc_cache is not None and len(documents) > arguments.get("limit", DEFAULT_LIMIT):
+                ckey = (id(self), fingerprint, scope_info["at"], mode, tuple(sources))
+                doc_cache[ckey] = (documents, list(gaps), dict(scope_info))
         limit = arguments.get("limit", DEFAULT_LIMIT)
         total = len(documents)
-        page = documents[offset:offset + limit]
+        page = [dict(d) for d in documents[offset:offset + limit]]
         more = offset + limit < total
         cursor = (ot._write_cursor(offset + limit, scope_info["at"], fingerprint, mode)
                   if more else None)
         stored = [doc for doc in page if "_object" in doc]
-        if stored:
+        if stored and not ontology_tools_policy.page_mentions_skipped():
             # Bounded: mention spans (some re-read through the citation reader) are
             # resolved for the returned page only, at the same time as the listing.
             gaps.extend(self._with_gate(actor, lambda gate: self._page_mentions(
@@ -2299,10 +2353,24 @@ class EvidenceTools:
         # each; past the scan cap together (or one document past it) read alone as before
         ids = [doc["_object"] for doc in page]
         whole = LINK_SCAN_CAP * len(ids)
+        m_extra = "AND l.binding_kind = 'mention'"
+        m_params: dict[str, Any] | None = None
+        if len(ids) > 1 and self.schema is not None and getattr(self.store.conn, "postgres", False):
+            doc_otypes = {oid.split(":", 1)[0] for oid in ids if ":" in oid}
+            if doc_otypes and all(ot in self.schema.object_types for ot in doc_otypes):
+                mention_lts = sorted(
+                    lt for lt, spec in self.schema.link_types.items()
+                    if spec.get("from") in doc_otypes
+                    and any(isinstance(b, Mapping) and b.get("kind") == "mention"
+                            for b in (spec.get("bindings") or ()))
+                )
+                if mention_lts:
+                    m_extra = ("AND l.binding_kind = 'mention' "
+                               "AND l.link_type IN (SELECT value FROM json_each(:mention_lts))")
+                    m_params = {"mention_lts": json.dumps(mention_lts)}
         links = self._visible_links(
-            scope, ids, "AND l.binding_kind = 'mention' "
-            "AND l.from_object IN (SELECT value FROM json_each(:ids))",
-            cap=whole) if len(ids) > 1 else None
+            scope, ids, m_extra, params=m_params, cap=whole, from_only=True
+        ) if len(ids) > 1 else None
         links = None if links is not None and len(links) > whole else links
         by_doc: dict[str, list] = {}
         for row in links or ():   # (only the page's documents' own links were read)
@@ -2379,9 +2447,55 @@ class EvidenceTools:
         cut = False
         if not families:
             return out, cut
+        doc_types: set[str] | None = None
+        if self.schema is not None and getattr(self.store.conn, "postgres", False):
+            fam_set = set(families)
+            doc_types = {
+                ot for ot, keys in self.traverse._audiences().items()
+                if any(_family(k) in fam_set for k in keys)
+            }
         frontier = list(ids)
         for _hop in range(2):
-            rows = self._visible_links(scope, frontier)
+            # Hop 2 walks from already-found documents to related documents (e.g. an
+            # email's attachments or a file's container members); mention links point from
+            # documents to business records (orders, batches, POs), and person links point
+            # to Person objects, never to documents — skipping them avoids scanning tens of
+            # thousands of spreadsheet mentions on every record open.
+            hop_extra = (
+                "AND l.binding_kind <> 'mention' "
+                "AND l.link_type NOT IN ('Email.addressed_to_person', 'Email.sent_by_person')"
+                if _hop == 1 else ""
+            )
+            hop_params: dict[str, Any] = {}
+            hop_from_only = False
+            hop_to_only = False
+            if doc_types is not None and self.schema is not None:
+                frontier_types = {oid.split(":", 1)[0] for oid in frontier if ":" in oid}
+                if frontier_types and all(ft in self.schema.object_types for ft in frontier_types):
+                    skip_lts = (
+                        {"Email.addressed_to_person", "Email.sent_by_person"}
+                        if _hop == 1 else set()
+                    )
+                    allowed_specs = [
+                        (lt, spec) for lt, spec in self.schema.link_types.items()
+                        if lt not in skip_lts and (
+                            (spec.get("from") in frontier_types and spec.get("to") in doc_types)
+                            or (spec.get("to") in frontier_types and spec.get("from") in doc_types)
+                        )
+                    ]
+                    if not allowed_specs:
+                        break
+                    allowed_lts = sorted(lt for lt, _ in allowed_specs)
+                    any_from = any(spec.get("from") in frontier_types for _, spec in allowed_specs)
+                    any_to = any(spec.get("to") in frontier_types for _, spec in allowed_specs)
+                    hop_from_only = any_from and not any_to
+                    hop_to_only = any_to and not any_from
+                    hop_extra = f"{hop_extra} AND l.link_type IN (SELECT value FROM json_each(:doc_link_types))"
+                    hop_params["doc_link_types"] = json.dumps(allowed_lts)
+            rows = self._visible_links(
+                scope, frontier, extra=hop_extra, params=hop_params or None,
+                from_only=hop_from_only, to_only=hop_to_only,
+            )
             if len(rows) > LINK_SCAN_CAP:
                 rows, cut = rows[:LINK_SCAN_CAP], True  # guard-ok: declared scan bound; the cut is counted and stated in completeness as scan_cap
             found = set()
@@ -2503,13 +2617,16 @@ class EvidenceTools:
                 if not matched:
                     break
             out |= matched or set()
+            from operating.search import plug
             text_hits: set[str] = set()
             if prose:
-                text_hits, text_cut = self._document_text_hits(scope, words, families,
-                                                               snippets)
+                init_deadline = (time.monotonic() + TEXT_SCAN_SECONDS
+                                 if plug.enabled() else None)
+                text_hits, text_cut = self._document_text_hits(
+                    scope, words, families, snippets, deadline=init_deadline)
                 out |= text_hits
                 cut |= text_cut
-            hybrid = self._hybrid_documents(scope, query) if prose else []
+            hybrid = self._hybrid_documents(scope, query, families) if prose else []
             for rank, object_id in enumerate(hybrid, start=1):
                 if ranked_only is not None and object_id not in out:
                     ranked_only.add(object_id)
@@ -2518,14 +2635,23 @@ class EvidenceTools:
                     ranks.setdefault(object_id, rank)
             # Hybrid hits never stand in for these leads: a document holding all but
             # one word (a use case's own map) is listed beside what meaning found.
+            # Bounded to RELAX_MAX_PASSES rarest words and RELAX_TOTAL_SECONDS total
+            # (RELAX_PASS_SECONDS per pass) so long prose queries never trigger N
+            # sequential multi-minute PG scans, falling back cleanly to hybrid results.
             if (not matched and not text_hits and prose
                     and len(words) >= RELAX_MIN_WORDS):
-                # No document holds every word: the documents whose text holds all but
-                # one, each word left out in turn, are leads, and the answer says which
-                # words no listed document was required to hold.
-                for index, word in enumerate(words):
+                drop_order = self._rarest_first(words, table="chunk_text")[:RELAX_MAX_PASSES]
+                relax_deadline = time.monotonic() + RELAX_TOTAL_SECONDS
+                for word in drop_order:
+                    now = time.monotonic()
+                    if now >= relax_deadline:
+                        cut = True
+                        break
+                    index = words.index(word)
+                    pass_deadline = min(relax_deadline, now + RELAX_PASS_SECONDS)
                     hits, more = self._document_text_hits(
-                        scope, words[:index] + words[index + 1:], families, snippets)
+                        scope, words[:index] + words[index + 1:], families, snippets,
+                        deadline=pass_deadline)
                     cut |= more
                     if hits:
                         out |= hits
@@ -2543,7 +2669,7 @@ class EvidenceTools:
         if not prose and out and ranks is not None:
             # A query naming an identifier is answered by it, never by search's other
             # hits; with hybrid search on, its order ranks the documents already found.
-            hybrid = [oid for oid in self._hybrid_documents(scope, query) if oid in out]
+            hybrid = [oid for oid in self._hybrid_documents(scope, query, families) if oid in out]
             for rank, object_id in enumerate(hybrid, start=1):
                 ranks.setdefault(object_id, rank)
         return out, pairs, bare, cut, relaxed
@@ -2596,18 +2722,21 @@ class EvidenceTools:
                     out.append(oid)
         return out, cut
 
-    def _hybrid_documents(self, scope: Any, query: str) -> list[str]:
+    def _hybrid_documents(self, scope: Any, query: str,
+                          families: Sequence[str] | None = None) -> list[str]:
         """Object ids hybrid search ranks for ``query``, best first (``PLX_SEARCH=hybrid``
         and a read about now; else none). The caller gates every one."""
         from operating.search import plug
         if not plug.enabled() or not plug.is_now(scope.at, self.base.clock()):
             return []
+        kinds = _hybrid_kinds(families)
         hits = plug.ranked(self.traverse.policy, scope.actor, self.base._item_allowed,
-                           query).hits
+                           query, kinds=kinds).hits
         return [h["object_id"] for h in hits][:DOC_SCAN_CAP]  # guard-ok: declared scan bound; the cut is counted and stated in completeness as scan_cap
 
     def _document_text_hits(self, scope: Any, tokens: Sequence[str], families: Sequence[str],
-                            snippets: dict[str, dict[str, Any]]) -> tuple[set[str], bool]:
+                            snippets: dict[str, dict[str, Any]], *,
+                            deadline: float | None = None) -> tuple[set[str], bool]:
         """Documents whose captured text (the word index ``plx.find`` searches,
         ``ontology/text_index.py``: a file's, a message body's or an attachment page's)
         holds every word of ``tokens``, and whether the scan was cut. The same rows a
@@ -2615,6 +2744,8 @@ class EvidenceTools:
         its markings held, the item gate on that version (all in SQL, before the cap).
         A query the index cannot read is a cut scan (nothing is claimed absent). The
         snippet quotes the matched text, cited to the field (and page) it was read from."""
+        if deadline is not None and time.monotonic() >= deadline:
+            return set(), True
         keys = [key for key in scope.audience_keys if _family(key) in families]
         if not keys:
             return set(), False   # no audience of these families: no chunk could be kept
@@ -2640,7 +2771,8 @@ class EvidenceTools:
             WHERE t.chunk_id IN (SELECT value FROM json_each(:ids))
             AND o.audience_key IN (SELECT value FROM json_each(:aud))
             ORDER BY t.chunk_id"""
-        scan = f"""SELECT fd.object_id, fd.version_handle, fd.citation, fd.field_path, t.body,
+        scan = f"""SELECT fd.object_id, fd.version_handle, fd.citation, fd.field_path,
+                    {_body('t.body', 't.chunk_id')},
                     o.audience_key
                     FROM text_chunks t
                     JOIN text_fields fd ON fd.field_id = t.field_id
@@ -2649,15 +2781,18 @@ class EvidenceTools:
                     AND v.object_id = fd.object_id
                     WHERE t.chunk_id IN (SELECT value FROM json_each(:ids)) AND {readable}
                     ORDER BY t.chunk_id LIMIT :cap"""
+        timed_out = False
         try:
             # The families' audiences only: another family's chunk never takes a slot of
             # the cap nor pays for the item gate.
-            with self._matched_chunks(words, families) as matched:
+            with self._matched_chunks(words, families, deadline=deadline) as matched:
                 rows = self._capped_scan(scope, matched, scan, ahead, params,
-                                         conn=self.store.chunk_conn)
+                                         conn=self.store.chunk_conn, deadline=deadline)
+                if deadline is not None and time.monotonic() >= deadline and len(rows) <= DOC_SCAN_CAP:
+                    timed_out = True
         except sqlite3.OperationalError:
-            return set(), True   # an index this store lacks, or a query it cannot read
-        cut = len(rows) > DOC_SCAN_CAP
+            return set(), True   # an index this store lacks, or a query it cannot read / timed out
+        cut = timed_out or len(rows) > DOC_SCAN_CAP
         out: set[str] = set()
         # a payroll or HR-confidential document's text is never read for a reader without
         # finance and pii (``operating.search.document_marks.readable_text``)
@@ -2671,7 +2806,8 @@ class EvidenceTools:
                     row["field_path"])
         return out, cut
 
-    def _matched_chunks(self, words: str, families: Sequence[str]
+    def _matched_chunks(self, words: str, families: Sequence[str], *,
+                        deadline: float | None = None
                         ) -> contextlib.AbstractContextManager[Iterator[int]]:
         """The ids, ascending, of the chunks matching ``words`` (``StoreReader.word_rows``): those
         in the chunk runs of ``families`` when they are known (``_chunk_runs``), else every
@@ -2690,10 +2826,17 @@ class EvidenceTools:
             def keep(chunk: int) -> bool:
                 at = bisect.bisect_right(lows, chunk) - 1
                 return at >= 0 and chunk <= highs[at]
+        if deadline is not None:
+            try:
+                return self.store.word_rows("chunk_text", words, spans, keep=keep,
+                                            deadline=deadline)
+            except TypeError:
+                pass
         return self.store.word_rows("chunk_text", words, spans, keep=keep)
 
     def _capped_scan(self, scope: Any, matched: Iterator[int], scan: str, ahead: str,
-                     params: Mapping[str, Any], *, conn: Any = None) -> list[Any]:
+                     params: Mapping[str, Any], *, conn: Any = None,
+                     deadline: float | None = None) -> list[Any]:
         """The rows of ``scan`` (its candidates the ids ``:ids``, in their ascending order,
         ``LIMIT :cap``) over the word index's matches ``matched``, up to
         ``DOC_SCAN_CAP + 1`` rows: the rows one scan joining the index's match would
@@ -2703,6 +2846,8 @@ class EvidenceTools:
         (``_read_ahead``, ``ahead`` over the same ``:ids``)."""
         rows: list[Any] = []
         while len(rows) <= DOC_SCAN_CAP:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             want = DOC_SCAN_CAP + 1 - len(rows)
             ids = list(itertools.islice(matched, want))
             if not ids:
@@ -2862,13 +3007,33 @@ class EvidenceTools:
             return None
         return list(merge_runs(run for runs in spans if runs is not None for run in runs))
 
-    def _rarest_first(self, tokens: Sequence[str]) -> list[str]:
-        """``tokens`` in the order of the matches the store's value word index is
-        estimated to hold for each (fewest first; ``word_estimate``), as given where it
-        cannot say."""
-        estimate = getattr(self.store, "word_estimate", None)
-        if estimate is None or len(tokens) < 2:
+    def _rarest_first(self, tokens: Sequence[str], *, table: str = "value_text") -> list[str]:
+        """``tokens`` in the order of the matches the store's word index is estimated to
+        hold for each (fewest first; ``word_estimate``, or on SQLite ``chunk_text`` a fast
+        presence probe so absent words sort first), as given where it cannot say."""
+        if len(tokens) < 2:
             return list(tokens)
+        estimate = getattr(self.store, "word_estimate", None)
+        if estimate is None:
+            if table != "chunk_text":
+                return list(tokens)
+            sized = []
+            for at, token in enumerate(tokens):
+                terms = query_terms([token])
+                guess: float = 1.0
+                if terms:
+                    term = terms[0]
+                    expr = '"' + term.replace('"', '""') + '"' + (
+                        "" if any(c.isdigit() for c in term) else "*")
+                    try:
+                        hit = self.store.chunk_conn.execute(
+                            "SELECT 1 FROM chunk_text WHERE chunk_text MATCH :w LIMIT 1",
+                            {"w": expr}).fetchone()
+                        guess = 0.0 if hit is None else 1.0
+                    except Exception:  # noqa: BLE001 - no FTS5 table: order as given
+                        guess = 1.0
+                sized.append((guess, at, token))
+            return [token for _guess, _at, token in sorted(sized)]
         sized = []
         for at, token in enumerate(tokens):
             terms = query_terms([token])
@@ -2876,7 +3041,7 @@ class EvidenceTools:
             if terms:
                 term = terms[0]
                 try:
-                    guess = estimate("value_text", '"' + term.replace('"', '""') + '"'
+                    guess = estimate(table, '"' + term.replace('"', '""') + '"'
                                      + ("" if any(c.isdigit() for c in term) else "*"))
                 except Exception:  # noqa: BLE001 - no estimate: the order as given
                     guess = None
@@ -3713,8 +3878,13 @@ STOP_WORDS = frozenset({
     "there", "these", "they", "this", "those", "was", "were", "what", "when", "where",
     "which", "who", "whom", "whose", "why", "will", "with", "would", "you", "your"})
 # A query of at least this many words that no document holds whole is searched again with
-# each word left out in turn (``partial_word_match``).
+# at most RELAX_MAX_PASSES rarest words left out in turn (``partial_word_match``), bounded
+# by RELAX_TOTAL_SECONDS / RELAX_PASS_SECONDS so long prose queries never stall on PG.
 RELAX_MIN_WORDS = 3
+RELAX_MAX_PASSES = 3
+RELAX_PASS_SECONDS = 4.5
+RELAX_TOTAL_SECONDS = 5.0
+TEXT_SCAN_SECONDS = 8.0
 
 
 # The whole mention list of each document a ``plx.documents`` call summarised, by citation,
@@ -3861,8 +4031,8 @@ def _window(text: Any, token: str, handle: str, field_path: str) -> dict[str, An
     if not isinstance(text, str):
         return None
     at = text.casefold().find(token.casefold())
-    start = max(0, at - SNIPPET_CHARS // 2) if at >= 0 else 0
-    piece = text[start:start + SNIPPET_CHARS]
+    start = max(0, at - MENTION_SNIPPET_CHARS // 2) if at >= 0 else 0
+    piece = text[start:start + MENTION_SNIPPET_CHARS]
     return _envelope(piece, handle, field_path, cut=len(piece) < len(text))
 
 
@@ -3878,8 +4048,8 @@ def _text_snippet(citation: str, text_view: Mapping[str, Any], words: Sequence[s
         found = re.search(r"(?<![^\W_])" + re.escape(word), folded)
         if found is None:
             continue
-        start = max(0, found.start() - SNIPPET_CHARS // 2)
-        piece = text[start:start + SNIPPET_CHARS]
+        start = max(0, found.start() - MENTION_SNIPPET_CHARS // 2)
+        piece = text[start:start + MENTION_SNIPPET_CHARS]
         handle = _page_citation(citation, text_view.get("pages") or [], found.start())
         return _envelope(piece, handle, cut=len(piece) < len(text))
     return None

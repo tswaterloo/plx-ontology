@@ -7,7 +7,7 @@
 import Link from "next/link";
 import { kindSections } from "@/lib/record-kinds";
 import type { ObjectPage } from "@/lib/types";
-import { Property, SectionTitle } from "./parts";
+import { isLongDetailValue, Property, SectionTitle } from "./parts";
 
 export function KindSections({ obj }: { obj: ObjectPage }) {
   const sections = kindSections(obj);
@@ -24,7 +24,7 @@ export function KindSections({ obj }: { obj: ObjectPage }) {
           ) : (
             <dl>
               {s.rows.map((r, i) => (
-                <Property key={`${r.label}-${r.value}-${i}`} label={r.label}>
+                <Property key={`${r.label}-${r.value}-${i}`} label={r.label} stacked={s.id === "agenda" || s.id === "text" || isLongDetailValue(r.label, r.value)}>
                   {r.href ? (
                     <Link href={r.href} className="hover:underline">
                       {r.value}

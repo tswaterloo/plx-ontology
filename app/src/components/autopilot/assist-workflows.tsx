@@ -23,7 +23,7 @@ import {
   Trash2,
   X,
   Zap,
-} from "lucide-react";
+} from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/controls";
 import { DotGridCanvas, type DotGridEdge, type DotGridNode } from "@/components/ui/dot-grid-canvas";
@@ -512,7 +512,7 @@ function CreateWorkflowPanel({
 
   return (
     <section
-      className="space-y-4 rounded-xl border border-border bg-surface dark:bg-[#14161b] p-4"
+      className="space-y-4 rounded-xl border border-border bg-surface p-4"
       aria-label="Create automated workflow"
       data-testid="create-workflow"
     >
@@ -563,7 +563,7 @@ function CreateWorkflowPanel({
               if (preview) setPreview(null);
             }}
             placeholder='For example: "every Monday 8 AM send me late POs by supplier", "when mail arrives from croda.com, draft a reply", or "when a PO goes late, draft a supplier chase"'
-            className="w-full resize-none rounded-lg border border-border-strong bg-bg dark:bg-[#0d0e11] px-3 py-2 text-[13.5px] leading-[1.55] text-fg placeholder:text-faint focus:border-accent focus:outline-none"
+            className="w-full resize-none rounded-lg border border-border-strong bg-bg px-3 py-2 text-[13.5px] leading-[1.55] text-fg placeholder:text-faint focus:border-accent focus:outline-none"
           />
 
           {/* 4 Quick Petra Templates */}
@@ -587,7 +587,7 @@ function CreateWorkflowPanel({
                   });
                   composerRef?.current?.focus();
                 }}
-                className="flex flex-col items-start rounded-lg border border-border bg-bg dark:bg-[#0d0e11] px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-hover cursor-pointer"
+                className="flex flex-col items-start rounded-lg border border-border bg-bg px-3 py-2 text-left transition-colors hover:border-border-strong hover:bg-hover cursor-pointer"
               >
                 <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
                   <Sparkles className="size-3 shrink-0 text-muted" aria-hidden />
@@ -1061,8 +1061,8 @@ function WorkflowCard({
       className={cn(
         "space-y-3 rounded-xl border p-4 transition-colors",
         selected
-          ? "border-border-strong bg-row-on dark:bg-[#1b1e25]"
-          : "border-border bg-surface dark:bg-[#14161b] hover:border-border-strong",
+          ? "border-border-strong bg-row-on"
+          : "border-border bg-surface hover:border-border-strong",
       )}
       data-testid="assist-workflow"
       aria-label={wf.name}
@@ -1189,7 +1189,7 @@ function WorkflowCard({
       </div>
 
       {editing ? (
-        <div className="space-y-3 rounded-lg border border-border bg-bg dark:bg-[#0d0e11] p-3.5" data-testid="workflow-edit-form">
+        <div className="space-y-3 rounded-lg border border-border bg-bg p-3.5" data-testid="workflow-edit-form">
           <div className="space-y-1">
             <label htmlFor={`wf-name-${wf.workflow_id}`} className="block text-[12px] font-medium text-muted">
               Name
@@ -1413,7 +1413,7 @@ function WorkflowCard({
                     )}
                   </div>
                   {expanded && r.job && (
-                    <div className="mt-3 rounded-lg border border-border bg-bg dark:bg-[#0d0e11] p-3.5">
+                    <div className="mt-3 rounded-lg border border-border bg-bg p-3.5">
                       <JobCard job={r.job} onJob={onJob} onFeedback={onFeedback} />
                     </div>
                   )}
@@ -1701,7 +1701,7 @@ export function AssistWorkflowsView() {
 
           {inspectedNode && (
             <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface dark:bg-[#14161b] px-4 py-3 text-[12.5px]"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-[12.5px]"
               data-testid="workflow-node-inspector"
             >
               <div className="min-w-0 flex-1 space-y-0.5">

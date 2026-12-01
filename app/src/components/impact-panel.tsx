@@ -5,9 +5,10 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getImpact, type ImpactChange } from "@/lib/api";
+import { getImpact, impactReadPath, peekFresh, prefetchImpact, prefetchRecordHref, type ImpactChange } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { formatDate, money, safeHref } from "@/lib/format";
+import { formatDate, money, readable, safeHref } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import type { ImpactPanel as Panel } from "@/lib/types";
 import { SectionTitle } from "./record/parts";
 
@@ -78,12 +79,19 @@ export function ImpactCard({ type, id }: { type: string; id: string }) {
       setError("Enter a valid change first.");
       return;
     }
+    const mode = why ? "why" : "what_if";
+    const cached = peekFresh?.<Panel>(impactReadPath(mode, type, id, change ?? undefined));
+    if (cached) {
+      setPanel(cached);
+      setError(null);
+      return;
+    }
     abort.current?.abort();
     const ctl = new AbortController();
     abort.current = ctl;
     setBusy(true);
     setError(null);
-    getImpact(why ? "why" : "what_if", type, id, change ?? undefined, ctl.signal)
+    getImpact(mode, type, id, change ?? undefined, ctl.signal)
       .then((p) => setPanel(p))
       .catch((e) => {
         if (!ctl.signal.aborted) setError(plainError(e));
@@ -96,6 +104,8 @@ export function ImpactCard({ type, id }: { type: string; id: string }) {
   useEffect(() => () => abort.current?.abort(), []);
 
   if (!impactApplies(type)) return null;
+  const hoverChange = !why && kind ? buildChange(kind, days, percent) : undefined;
+  const hoverKey = why || hoverChange ? `impact:${why ? "why" : "what_if"}:${type}:${id}:${JSON.stringify(hoverChange ?? {})}` : null;
   return (
     <section data-testid="impact">
       <SectionTitle>{why ? "Why" : "Impact"}</SectionTitle>
@@ -125,7 +135,14 @@ export function ImpactCard({ type, id }: { type: string; id: string }) {
             )}
           </>
         )}
-        <button type="button" className="h-8 cursor-pointer rounded-lg border border-border px-3 text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-50" onClick={run} disabled={busy} aria-busy={busy || undefined}>
+        <button
+          type="button"
+          className="h-8 cursor-pointer rounded-lg border border-border px-3 text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-50"
+          onClick={run}
+          {...hoverPrefetchProps(hoverKey, () => prefetchImpact?.(why ? "why" : "what_if", type, id, hoverChange ?? undefined))}
+          disabled={busy}
+          aria-busy={busy || undefined}
+        >
           {busy ? "Following links" : why ? "Find causes" : "Show impact"}
         </button>
       </div>
@@ -138,7 +155,7 @@ export function ImpactCard({ type, id }: { type: string; id: string }) {
 function RecordLink({ r }: { r: { open_url: string; label: string } }) {
   const href = safeHref(r.open_url);
   return href ? (
-    <Link href={href} className="hover:underline">
+    <Link href={href} {...hoverPrefetchProps(`imp-rec:${href}`, () => prefetchRecordHref?.(href))} className="hover:underline">
       {r.label}
     </Link>
   ) : (
@@ -166,14 +183,14 @@ export function ImpactBody({ panel: raw }: { panel: Panel }) {
       {panel.mode === "what_if" && (
         <div>
           <p className="text-muted">
-            {panel.orders_total === 0 ? "No open customer orders reached." : `${panel.orders_total} customer order${panel.orders_total === 1 ? "" : "s"} reached${panel.change ? `, ${panel.change}` : ""}.`}
+            {panel.orders_total === 0 ? "No open customer orders reached." : `${panel.orders_total} customer order${panel.orders_total === 1 ? "" : "s"} reached${panel.change ? `, ${readable(panel.change)}` : ""}.`}
           </p>
-          <ul className="mt-1 space-y-1">
+          <ul className="mt-1 space-y-1 tabular-nums">
             {panel.orders.map((o) => (
               <li key={o.order.object_id} className="flex flex-wrap items-baseline gap-x-2">
                 <RecordLink r={o.order} />
                 <Tier tier={o.tier} />
-                {o.required_date && <span className="text-muted">required {formatDate(o.required_date)}</span>}
+                {o.required_date && <span className="text-muted">required {formatDate(o.required_date, { short: true }) || formatDate(o.required_date)}</span>}
                 {o.slips && o.late_by_days != null && <span className="text-late">slips {o.late_by_days} day{o.late_by_days === 1 ? "" : "s"}</span>}
                 {o.slips === false && <span className="text-muted">still on time</span>}
                 {o.revenue && <span className="num">{money(o.revenue)}</span>}
@@ -202,7 +219,7 @@ export function ImpactBody({ panel: raw }: { panel: Panel }) {
               <Tier tier={c.tier} />
               <span className="text-muted"> · </span>
               <RecordLink r={c.record} />
-              <div className="text-muted">{c.detail}</div>
+              <div className="text-muted">{readable(c.detail)}</div>
             </li>
           ))}
         </ul>
@@ -218,7 +235,7 @@ export function ImpactBody({ panel: raw }: { panel: Panel }) {
           )}
           <ul className="list-disc pl-4">
             {panel.unknown.slice(0, 5).map((u, i) => (
-              <li key={i}>Unknown: {u}</li>
+              <li key={i}>Unknown: {readable(u)}</li>
             ))}
           </ul>
         </div>

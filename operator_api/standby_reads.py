@@ -29,7 +29,7 @@ import time
 from typing import Any, Callable, Optional
 
 LOG = logging.getLogger("operator_api.warm")
-from operating.standby_route import DSN_ENV, standby_dsn  # noqa: F401  (one definition)
+from operating.standby_route import DSN_ENV, keys_on_primary, standby_dsn  # noqa: F401  (one definition)
 # how far behind the primary's WAL the standby may be for a read on it (bytes): replay
 # keeps up within a second between write bursts; a burst puts it 0.3-1.1 GB behind for a
 # minute (live 11-22)
@@ -117,6 +117,10 @@ def choose(primary: Optional[str], environ: Any = None,
     standby is current now; anything else: the primary, as before."""
     standby = standby_dsn(environ)
     if not standby or not primary or standby == primary:
+        return primary, None
+    why_keys = keys_on_primary(environ)
+    if why_keys:
+        LOG.info("warm-up reads the primary: %s", why_keys)
         return primary, None
     lag = lag or Lag(primary, standby)
     gap = lag.behind()

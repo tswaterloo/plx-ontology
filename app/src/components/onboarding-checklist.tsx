@@ -30,7 +30,13 @@ export function OnboardingChecklist({ principal, role }: { principal: string; ro
           {count} of {steps.length} done
         </p>
       </div>
-      <ol className="space-y-1.5">
+      <div className="h-1.5 w-full overflow-hidden rounded-[999px] bg-border/60" aria-hidden>
+        <div
+          className="h-full rounded-[999px] bg-accent transition-[width] duration-300"
+          style={{ width: `${Math.round((count / Math.max(steps.length, 1)) * 100)}%` }}
+        />
+      </div>
+      <ol className="space-y-1.5 pt-0.5">
         {steps.map((s) => (
           <li key={s.id} className="flex items-start gap-2.5" data-testid="onboarding-step">
             <input

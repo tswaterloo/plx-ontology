@@ -446,6 +446,62 @@ class UpcomingFastPathAndCacheTests(unittest.TestCase):
         self.assertTrue(ob._is_reply_noise(sender="cos@petrasoap.com", subject="Staging alert"))
         self.assertFalse(ob._is_reply_noise(sender="alex@supplier.example", subject="Need ETA for PO 500"))
 
+    def test_calendar_connection_status_reports_blocked_no_calendar_connected_and_not_synced(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        oid_blocked = "2fa886e4-3afa-47bc-8b5e-f8b9764281d5"
+        oid_ok = "11111111-2222-3333-4444-555555555555"
+        oid_none = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        oid_unsynced = "99999999-8888-7777-6666-555555555555"
+
+        def reader(oid: str):
+            return type("R", (), {
+                "email": "user@synth.example",
+                "session": type("S", (), {
+                    "subject_oid": oid,
+                    "identities": (oid,),
+                    "principals": (f"employee:{oid}",),
+                })(),
+            })()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_dir = Path(tmp) / "meetings-capture"
+            cap_dir.mkdir(parents=True)
+            db = cap_dir / "capture.db"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE runs (run_id INTEGER PRIMARY KEY, kind TEXT, unit TEXT, state TEXT, reason TEXT)"
+            )
+            con.executemany(
+                "INSERT INTO runs VALUES (?, ?, ?, ?, ?)",
+                [
+                    (1, "calendar_event", f"meetings:calendar:{oid_blocked}", "in_progress",
+                     "blocked:missing_permission:Calendars.Read"),
+                    (2, "calendar_event", f"meetings:calendar:{oid_ok}", "complete", None),
+                    (3, "calendar_event", f"meetings:calendar:{oid_none}", "complete", "no_calendar"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            st, note = ob._calendar_connection_status(reader(oid_blocked), tmp)
+            self.assertEqual(st, "blocked")
+            self.assertIn("permission to read your mailbox", note or "")
+
+            st, note = ob._calendar_connection_status(reader(oid_ok), tmp)
+            self.assertEqual(st, "connected")
+            self.assertIsNone(note)
+
+            st, note = ob._calendar_connection_status(reader(oid_none), tmp)
+            self.assertEqual(st, "no_calendar")
+            self.assertIn("No Exchange calendar", note or "")
+
+            st, note = ob._calendar_connection_status(reader(oid_unsynced), tmp)
+            self.assertEqual(st, "not_synced")
+            self.assertIn("hasn't been synced", note or "")
+
 
 if __name__ == "__main__":
     unittest.main()

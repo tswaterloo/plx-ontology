@@ -104,7 +104,7 @@ SHAPE_WAIT_FACTOR = 3   # past that, the bare shaping or the slow one waited for
 
 PREWARM_SCREENS = (("home_needs",), ("home",), ("home", "alerts"), ("late", 0, 100), ("briefing", False),
                    ("sidebar",),
-                   ("autopilot",), ("autopilot_drafts",), ("assist_drafts", False),
+                   ("autopilot",), ("autopilot_drafts",), ("assist_drafts", False), ("assist_drafts", False, "mine"),
                    ("suggestions",), ("approvals",), ("replies",),
                    ("meetings",), ("my_work",), ("workload",), ("team",))
 

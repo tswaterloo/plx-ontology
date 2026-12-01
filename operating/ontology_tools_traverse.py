@@ -1060,9 +1060,21 @@ class TraverseTools:
         """Every audience key the store's objects carry. On Postgres an index read (0.05
         s), never a wait for a new store state's facts read in the background (64 s of
         one customer margin, 2026-11-13)."""
+        conn = self.store.conn
+        if getattr(conn, "postgres", False):
+            def read_pg() -> tuple[str, ...]:
+                stamp = (_data_version(self.store, conn), conn.total_changes)
+                ttl = _PG_SLICE_TTL_S if _pg_table_has_at_least(
+                    conn, "objects", _PG_FAST_MIN_EVENTS) else 0.0
+                return _PG_FACTS_CACHE.get_or_compute(
+                    ("audience_keys", _pg_conn_key(conn), stamp),
+                    lambda: tuple(self.store.audience_keys()),
+                    ttl=ttl,
+                )
+            return self._store_cached("audience_keys", read_pg, wait=False)
         return self._store_cached("audience_keys",
                                   lambda: tuple(self.store.audience_keys()),
-                                  wait=not getattr(self.store.conn, "postgres", False))
+                                  wait=True)
 
     def set_links(self, root: str, actor: Any) -> frozenset[str] | None:
         """The link types walked to reach a root's records: none for one object id, the
@@ -1176,12 +1188,24 @@ class TraverseTools:
         ids = sorted(set(ids))
         if not ids:
             return set()
+        snap = current_snapshot()
+        l8 = self._l8_scope(scope)
+        snap_memo: dict[str, bool] | None = None
+        if snap is not None and admitted is None:
+            snap_key = (id(self.store), id(self.base), scope.actor, scope.t,
+                        scope.explicit_at, scope.marking_sets, scope.audience_keys)
+            snap_memo = snap.setdefault("visible_ids", {}).setdefault(snap_key, {})
+            missing = [oid for oid in ids if oid not in snap_memo]
+            if not missing:
+                return {oid for oid in ids if snap_memo.get(oid)}
+        else:
+            missing = ids
         check = self._gate_checks.get(scope.gate)
         if check is None:
             rows = self.store.conn.execute(
                 "SELECT o.object_id FROM objects o WHERE o.object_id IN "
                 f"(SELECT value FROM json_each(:ids)) AND {_visible_object('o', scope.gate)}",
-                scope.params(ids=json.dumps(ids)))
+                scope.params(ids=json.dumps(missing)))
             strict = {row[0] for row in rows}
         else:   # read once without the item gate, gated here (``_hop_reach``)
             rows = self.store.conn.execute(
@@ -1189,12 +1213,16 @@ class TraverseTools:
                 f"object_versions v3 WHERE v3.object_id = o.object_id AND {_from_t('v3')}) "
                 "AS x_handles FROM objects o WHERE o.object_id IN "
                 f"(SELECT value FROM json_each(:ids)) AND {_visible_object('o', None)}",
-                scope.params(ids=json.dumps(ids)))
+                scope.params(ids=json.dumps(missing)))
             strict = {row[0] for row in rows if _all_pass(check, row[1])}
-        l8 = self._l8_scope(scope)
         if admitted is not None and admitted[0] == l8:
             return strict & set(admitted[1])
-        return strict & set(self.base._visible_versions(l8, sorted(strict)))
+        visible_now = strict & set(self.base._visible_versions(l8, sorted(strict))) if strict else set()
+        if snap_memo is not None:
+            for oid in missing:
+                snap_memo[oid] = oid in visible_now
+            return {oid for oid in ids if snap_memo.get(oid)}
+        return visible_now
 
     def _captured_after(self, scope: _Scope, ids: Iterable[str]) -> set[str]:
         """Those of ``ids`` this reader may read now whose every version was recorded
@@ -1219,10 +1247,23 @@ class TraverseTools:
         """Version live at T of each (already visible) object."""
         if not ids:
             return {}
-        return {row["object_id"]: row for row in self.store.conn.execute(
-            "SELECT * FROM object_versions v WHERE v.object_id IN "
-            f"(SELECT value FROM json_each(:ids)) AND {_live('v')}",
-            scope.params(ids=json.dumps(sorted(set(ids)))))}
+        uniq = sorted(set(ids))
+        snap = current_snapshot()
+        if snap is None:
+            return {row["object_id"]: row for row in self.store.conn.execute(
+                "SELECT * FROM object_versions v WHERE v.object_id IN "
+                f"(SELECT value FROM json_each(:ids)) AND {_live('v')}",
+                scope.params(ids=json.dumps(uniq)))}
+        memo = snap.setdefault("versions_at", {}).setdefault((id(self.store), scope.t), {})
+        missing = [oid for oid in uniq if oid not in memo]
+        if missing:
+            found = {row["object_id"]: row for row in self.store.conn.execute(
+                "SELECT * FROM object_versions v WHERE v.object_id IN "
+                f"(SELECT value FROM json_each(:ids)) AND {_live('v')}",
+                scope.params(ids=json.dumps(missing)))}
+            for oid in missing:
+                memo[oid] = found.get(oid)
+        return {oid: memo[oid] for oid in uniq if memo.get(oid) is not None}
 
     def _absence_state(self, scope: _Scope, object_types: Iterable[str], kind: str,
                        names: Iterable[str]) -> str:
@@ -1245,6 +1286,12 @@ class TraverseTools:
             return "unknown"
         if not all(self.policy.may_read(scope.actor, k) for k in keys):
             return "unknown"
+        sources = {_AUDIENCE_SOURCE.get(k.split(":", 1)[0]) for k in keys} - {None}
+        if not sources:
+            return "unknown"
+        for entry in self.base._freshness(self.base._store_meta(), sources):
+            if entry.get("completeness") != "complete" or entry.get("stale"):
+                return "unknown"
         def covered(slices_of: Callable[[str, set[str]], dict]) -> bool:
             marks: set[str] = set()
             for slice_kind, wanted in (("object", set(object_types)), (kind, set(names))):
@@ -1263,11 +1310,7 @@ class TraverseTools:
             return "unknown"
         if not covered(self._slices_of):
             return "unknown"
-        sources = {_AUDIENCE_SOURCE.get(k.split(":", 1)[0]) for k in keys} - {None}
-        for entry in self.base._freshness(self.base._store_meta(), sources):
-            if entry.get("completeness") != "complete" or entry.get("stale"):
-                return "unknown"
-        return "absent_in_source" if sources else "unknown"
+        return "absent_in_source"
 
     @staticmethod
     def _used_sources(scope: _Scope, sources: Iterable[str | None]) -> set[str]:
@@ -1534,21 +1577,27 @@ class TraverseTools:
         never answers in part)."""
         conn = self.store.conn
 
-        def reached(limit: int | None) -> list[tuple[str, str, str]]:
-            return [(r[0], r[1], r[2]) for r in conn.execute(
-                f"SELECT l.link_id, l.from_object, l.to_object FROM links l WHERE {reach}"
+        def reached(limit: int | None) -> list[tuple[str, str, str, str]]:
+            return [(r[0], r[1], r[2], r[3]) for r in conn.execute(
+                f"SELECT l.link_id, l.from_object, l.to_object, l.link_type FROM links l WHERE {reach}"
                 + ("" if limit is None else " LIMIT :reach_cap"),
                 scope.params(**params, **({} if limit is None else {"reach_cap": limit})))]
 
-        def read(links: Sequence[tuple[str, str, str]]) -> list[sqlite3.Row]:
+        wants_types = ":link_types" in keep
+
+        def read(links: Sequence[tuple[str, str, str, str]]) -> list[sqlite3.Row]:
             # the ends bound too: with the link ids alone the planner, guessing a few
             # thousand links per partition, merge-joined them to every object (10 s live)
-            return conn.execute(keep, scope.params(
-                **params, link_ids=json.dumps([x[0] for x in links]),
-                from_ids=json.dumps(sorted({x[1] for x in links})),
-                to_ids=json.dumps(sorted({x[2] for x in links})))).fetchall()
+            extra_p: dict[str, Any] = {
+                "link_ids": json.dumps([x[0] for x in links]),
+                "from_ids": json.dumps(sorted({x[1] for x in links})),
+                "to_ids": json.dumps(sorted({x[2] for x in links})),
+            }
+            if wants_types:
+                extra_p["link_types"] = json.dumps(sorted({x[3] for x in links}))
+            return conn.execute(keep, scope.params(**params, **extra_p)).fetchall()
 
-        def kept(links: Sequence[tuple[str, str, str]], rows: list[sqlite3.Row]) -> int:
+        def kept(links: Sequence[tuple[str, str, str, str]], rows: list[sqlite3.Row]) -> int:
             reads = 0
             for at in range(0, len(links), cap + 1):
                 if len(rows) > cap:
@@ -1570,8 +1619,9 @@ class TraverseTools:
         if len(rows) > cap:
             return sorted(rows, key=lambda r: r["link_id"])[:cap + 1]
         if reads > 1 and rows:
-            # read in several statements: once more as one, in the store's own order
-            rows = read([(r["link_id"], r["from_object"], r["to_object"]) for r in rows])
+            # already read in pages with identical visibility gates: sort in memory instead
+            # of paying a redundant full re-read of every link and its end visibility checks
+            rows.sort(key=lambda r: r["link_id"])
         return rows
 
     def _twin_route(self, hops: Sequence[tuple], empty_at: int | None, filtered: bool
@@ -1941,7 +1991,8 @@ class TraverseTools:
         ``items`` False: the item gate is not decided here (its caller decided it on the
         rows it reached); audiences and markings still are."""
         object_types = set(object_types)
-        if not items and self._reads_every_unit(scope):
+        reads_all = self._reads_every_unit(scope)
+        if not items and reads_all:
             # Nothing a type's audiences or markings say can hide a row from a reader who
             # reads every audience key the store holds and every marking set a row can
             # carry (``store_ddl.MARKING_SETS``: the column's CHECK, the delta layers'
@@ -1951,9 +2002,41 @@ class TraverseTools:
             # margin's identity check on 2026-11-13).
             return False
         audiences = self._audiences()
-        if not all(self.policy.may_read(scope.actor, key)
-                   for name in object_types for key in audiences.get(name, ())):
+        if not reads_all and not all(self.policy.may_read(scope.actor, key)
+                                     for name in object_types
+                                     for key in audiences.get(name, ())):
             return True
+        if reads_all:
+            # Reader already holds every audience and every marking set: only object types
+            # (and event types) whose audiences or bindings include an item-gated scheme
+            # can carry item-gated handles. Skipping pure ERP object & event types avoids
+            # multi-second cold object_versions / events heap scans on Postgres.
+            def _type_gated(name: str) -> bool:
+                return any(k.split(":", 1)[0] in _GATED_AUDIENCES
+                           for k in audiences.get(name, ()))
+
+            object_types = {name for name in object_types if _type_gated(name)}
+            if events and self.schema is not None and getattr(self.store.conn, "postgres", False):
+                _, by_event = self._event_type_maps()
+                gated_bindings = ("graph_mail.", "sharepoint.", "teams.", "meetings.",
+                                  "planner.", "original.")
+                kept_events: list[str] = []
+                for ev in events:
+                    spec = self.schema.event_types.get(ev)
+                    if spec is None:
+                        kept_events.append(ev)
+                        continue
+                    rel_types = set(by_event.get(ev, ()))
+                    if spec.get("object_type"):
+                        rel_types.add(spec["object_type"])
+                    t_spec = spec.get("time")
+                    binding = t_spec.get("binding") if isinstance(t_spec, Mapping) else None
+                    if (any(_type_gated(ot) for ot in rel_types)
+                            or (isinstance(binding, str) and binding.startswith(gated_bindings))):
+                        kept_events.append(ev)
+                events = kept_events
+            if not object_types and not links and not events:
+                return False
         links, events = list(links), list(events)
         stale = self._stale_reader()
         if stale is not None and self._slice_marks_trimmed(scope, object_types, links,
@@ -2040,27 +2123,140 @@ class TraverseTools:
         Postgres the type and audience index read (``StoreReader.type_audience_keys``,
         0.2 s; the scan took 10 s), never a wait for a new store state's facts read in
         the background (32-64 s of one customer margin, 2026-11-13)."""
-        if getattr(self.store.conn, "postgres", False):
-            return self._store_cached("audiences", lambda: _grouped(
-                self.store.type_audience_keys()), wait=False)
+        conn = self.store.conn
+        if getattr(conn, "postgres", False):
+            def read_pg() -> dict[str, tuple[str, ...]]:
+                stamp = (_data_version(self.store, conn), conn.total_changes)
+                ttl = _PG_SLICE_TTL_S if _pg_table_has_at_least(
+                    conn, "objects", _PG_FAST_MIN_EVENTS) else 0.0
+                return _PG_FACTS_CACHE.get_or_compute(
+                    ("audiences", _pg_conn_key(conn), stamp),
+                    lambda: _grouped(self.store.type_audience_keys()),
+                    ttl=ttl,
+                    copy_value=dict,
+                )
+            return self._store_cached("audiences", read_pg, wait=False)
         return self._store_cached("audiences", lambda: _grouped(self.store.conn.execute(
             "SELECT object_type, audience_key FROM objects GROUP BY 1, 2")))
+
+    def _compute_event_type_maps_sql(
+        self, *, only_event_types: Sequence[str] | None = None,
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        by_object: dict[str, set[str]] = {}
+        by_event: dict[str, set[str]] = {}
+        if only_event_types is not None:
+            if not only_event_types:
+                return by_object, by_event
+            rows = self.store.conn.execute(
+                "SELECT DISTINCT o.object_type, e.event_type FROM events e "
+                "JOIN event_objects eo ON eo.event_id = e.event_id "
+                "JOIN objects o ON o.object_id = eo.object_id "
+                "WHERE e.event_type IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(only_event_types)),),
+            )
+        else:
+            rows = self.store.conn.execute(
+                "SELECT DISTINCT o.object_type, e.event_type FROM events e "
+                "JOIN event_objects eo ON eo.event_id = e.event_id "
+                "JOIN objects o ON o.object_id = eo.object_id"
+            )
+        for object_type, event_type in rows:
+            by_object.setdefault(object_type, set()).add(event_type)
+            by_event.setdefault(event_type, set()).add(object_type)
+        return by_object, by_event
+
+    def _compute_pg_event_type_maps(
+        self, *, large: bool, schema_obj: Any = None,
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        if schema_obj is None:
+            schema_obj = self.schema
+        if schema_obj is None and large:
+            try:
+                from operating.ontology_tools import shared_schema
+                schema_obj = shared_schema()
+            except Exception:  # noqa: BLE001
+                schema_obj = None
+        if not large or schema_obj is None:
+            return self._compute_event_type_maps_sql()
+        conn = self.store.conn
+        col_row = conn.execute(
+            "SELECT datcollate FROM pg_database WHERE datname = current_database()"
+        ).fetchone()
+        if not col_row or col_row[0] not in _PG_C_COLLATIONS:
+            return self._compute_event_type_maps_sql()
+        ets = [r[0] for r in conn.execute(
+            "WITH RECURSIVE t(event_type) AS ("
+            "(SELECT event_type FROM events ORDER BY event_type LIMIT 1) "
+            "UNION ALL "
+            "SELECT (SELECT e.event_type FROM events e WHERE e.event_type > t.event_type "
+            "ORDER BY e.event_type LIMIT 1) FROM t WHERE t.event_type IS NOT NULL"
+            ") SELECT event_type FROM t WHERE event_type IS NOT NULL"
+        )]
+        if not ets:
+            return {}, {}
+        eo_ots = {r[0] for r in conn.execute(
+            "WITH RECURSIVE t(ot) AS ("
+            "(SELECT split_part(object_id, ':', 1) FROM event_objects ORDER BY object_id LIMIT 1) "
+            "UNION ALL "
+            "SELECT split_part(nx.object_id, ':', 1) FROM t CROSS JOIN LATERAL ("
+            "SELECT eo.object_id FROM event_objects eo WHERE eo.object_id >= (t.ot || ';') "
+            "ORDER BY eo.object_id LIMIT 1) nx WHERE t.ot IS NOT NULL"
+            ") SELECT ot FROM t WHERE ot IS NOT NULL"
+        )}
+        schema_events = getattr(schema_obj, "event_types", None) or {}
+        by_object: dict[str, set[str]] = {}
+        by_event: dict[str, set[str]] = {}
+        unknown_ets: list[str] = []
+        for et_id in ets:
+            ev_def = schema_events.get(et_id)
+            if not isinstance(ev_def, Mapping):
+                unknown_ets.append(et_id)
+                continue
+            cand_ots: set[str] = set()
+            if ev_def.get("object_type"):
+                cand_ots.add(str(ev_def["object_type"]))
+            for q in ev_def.get("qualifiers") or ():
+                if isinstance(q, Mapping) and q.get("object_type"):
+                    cand_ots.add(str(q["object_type"]))
+            for ot in cand_ots & eo_ots:
+                by_object.setdefault(ot, set()).add(et_id)
+                by_event.setdefault(et_id, set()).add(ot)
+        if unknown_ets:
+            extra_o, extra_e = self._compute_event_type_maps_sql(only_event_types=unknown_ets)
+            for ot, et_set in extra_o.items():
+                by_object.setdefault(ot, set()).update(et_set)
+            for et_id, ot_set in extra_e.items():
+                by_event.setdefault(et_id, set()).update(ot_set)
+        return by_object, by_event
 
     def _event_type_maps(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         """(object type -> the event types relating an object of it, event type -> the
         object types its events relate), over every event, once per store state."""
         def read() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-            by_object: dict[str, set[str]] = {}
-            by_event: dict[str, set[str]] = {}
-            for object_type, event_type in self.store.conn.execute(
-                    "SELECT DISTINCT o.object_type, e.event_type FROM events e "
-                    "JOIN event_objects eo ON eo.event_id = e.event_id "
-                    "JOIN objects o ON o.object_id = eo.object_id"):
-                by_object.setdefault(object_type, set()).add(event_type)
-                by_event.setdefault(event_type, set()).add(object_type)
-            return by_object, by_event
+            conn = self.store.conn
+            if getattr(conn, "postgres", False):
+                stamp = (_data_version(self.store, conn), conn.total_changes)
+                large = _pg_table_has_at_least(conn, "events", _PG_FAST_MIN_EVENTS)
+                schema_obj = self.schema
+                if schema_obj is None and large:
+                    try:
+                        from operating.ontology_tools import shared_schema
+                        schema_obj = shared_schema()
+                    except Exception:  # noqa: BLE001
+                        schema_obj = None
+                schema_digest = getattr(schema_obj, "digest", None)
+                ttl = _PG_EVENT_TYPES_TTL_S if large else 0.0
+                key = ("event_types", _pg_conn_key(conn), stamp, schema_digest, large)
+                return _PG_FACTS_CACHE.get_or_compute(
+                    key,
+                    lambda: self._compute_pg_event_type_maps(large=large, schema_obj=schema_obj),
+                    ttl=ttl,
+                    copy_value=_copy_event_type_maps,
+                )
+            return self._compute_event_type_maps_sql()
 
-        return self._store_cached("event_types", read)
+        return self._store_cached("event_types", read,
+                                  wait=not getattr(self.store.conn, "postgres", False))
 
     def _stale_reader(self) -> Callable[[str, set[str]], dict] | None:
         """``_slices_or_stale`` as a ``slices_of`` for a decision taken on it first, on
@@ -2132,20 +2328,141 @@ class TraverseTools:
         once."""
         if not getattr(self.store.conn, "postgres", False):
             return self._slices(kind)
-        held = self._current_facts(("slices", kind))
+        held = self._current_facts(("slices", kind), wait=False)
         whole = held.get(("slices", kind))
         if whole is not None:
             return {name: whole[name] for name in set(names) if name in whole}
         out = {}
         read = False
+        conn = self.store.conn
         for name in sorted(set(names)):
             key = ("slice_of", kind, name)
             read = read or key not in held
-            found = self._store_cached(key, lambda name=name: self._read_slices(kind, name))
+            if kind in ("object", "event", "link"):
+                def read_pg(name: str = name) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
+                    stamp = (_data_version(self.store, conn), conn.total_changes)
+                    tbl = "objects" if kind == "object" else ("events" if kind == "event" else "objects")
+                    ttl = _PG_SLICE_TTL_S if _pg_table_has_at_least(
+                        conn, tbl, _PG_FAST_MIN_EVENTS) else 0.0
+                    return _PG_FACTS_CACHE.get_or_compute(
+                        ("slice_of", _pg_conn_key(conn), stamp, kind, name),
+                        lambda name=name: self._read_slices(kind, name),
+                        ttl=ttl,
+                        copy_value=_copy_slices,
+                    )
+                found = self._store_cached(key, read_pg, wait=False)
+            else:
+                found = self._store_cached(key, lambda name=name: self._read_slices(kind, name),
+                                           wait=False)
             out.update(found)
         if read:
             _trim_heap()   # a big type's rows read and dropped: their pages handed back
         return out
+
+    def _pg_grouped_slices_fast(
+        self, kind: str, name: str,
+    ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]] | None:
+        """Fast Postgres slice path for large stores: runs a 20-row sample check first
+        (~0.4-5.8 ms) before checking ``OFFSET 5000`` on gated types (skipping huge scans on
+        ERP tables), uses a single-pass ``CASE WHEN split_part(...)`` query without building
+        multi-MB concatenated handle strings, and caps multi-million-row gated types past
+        ``HOP_SCAN_CAP`` with a bounded ``LIMIT 5001`` probe."""
+        if kind not in ("event", "object") or not GATED_SCHEMES:
+            return None
+        conn = self.store.conn
+        schemes_sql = ", ".join(f"'{s}'" for s in sorted(GATED_SCHEMES))
+        if kind == "event":
+            has_sample_gated = conn.execute(
+                f"SELECT 1 FROM (SELECT l1_handle FROM events WHERE event_type = :name LIMIT 20) _s "
+                f"WHERE split_part(l1_handle, ':', 1) IN ({schemes_sql}) LIMIT 1",
+                {"name": name},
+            ).fetchone() is not None
+            open_pred = "(CASE WHEN superseded_at IS NULL THEN true ELSE plx_l9_time(superseded_at) IS NULL END)"
+            until_expr = f"MAX(CASE WHEN superseded_at IS NULL THEN '{_OPEN}' WHEN plx_l9_time(superseded_at) IS NULL THEN '{_OPEN}' ELSE plx_l9_time(superseded_at) END)"
+            if has_sample_gated:
+                many = conn.execute(
+                    f"SELECT 1 FROM events WHERE event_type = :name OFFSET {_PG_FAST_MIN_SLICE_ROWS} LIMIT 1",
+                    {"name": name},
+                ).fetchone() is not None
+                if many:
+                    probe_limit = (HOP_SCAN_CAP + 1) * 2
+                    over_row = conn.execute(
+                        f"SELECT COUNT(*) FROM (SELECT DISTINCT e.l1_handle FROM ("
+                        f"SELECT l1_handle, superseded_at FROM events "
+                        f"WHERE event_type = :name LIMIT {probe_limit}) e "
+                        f"WHERE {open_pred.replace('superseded_at', 'e.superseded_at')} "
+                        f"AND split_part(e.l1_handle, ':', 1) IN ({schemes_sql}) "
+                        f"LIMIT {HOP_SCAN_CAP + 1}) _gated_cap",
+                        {"name": name},
+                    ).fetchone()
+                    if over_row and int(over_row[0]) > HOP_SCAN_CAP:
+                        # Past HOP_SCAN_CAP gated handles, kept_handles is None (which already
+                        # forces conservative trimmed/unknown answers); avoid scanning millions
+                        # of rows just to list markings by bounding with every schema marking set.
+                        return {name: ({m: _OPEN for m in store_ddl.MARKING_SETS}, None)}
+            if not _pg_table_has_at_least(conn, "objects", _PG_FAST_MIN_EVENTS):
+                return None
+            rows = conn.execute(
+                f"SELECT event_type, markings, "
+                f"CASE WHEN split_part(l1_handle, ':', 1) IN ({schemes_sql}) THEN l1_handle END, "
+                f"{until_expr} FROM events WHERE event_type = :name GROUP BY 1, 2, 3",
+                {"name": name},
+            )
+        else:
+            has_sample_gated = conn.execute(
+                f"SELECT 1 FROM (SELECT ov.l1_handle FROM objects o "
+                f"JOIN object_versions ov ON ov.object_id = o.object_id "
+                f"WHERE o.object_type = :name LIMIT 20) _s "
+                f"WHERE split_part(l1_handle, ':', 1) IN ({schemes_sql}) LIMIT 1",
+                {"name": name},
+            ).fetchone() is not None
+            ov_open = "(CASE WHEN ov.superseded_at IS NULL THEN true ELSE plx_l9_time(ov.superseded_at) IS NULL END)"
+            ov_until = f"MAX(CASE WHEN ov.superseded_at IS NULL THEN '{_OPEN}' WHEN plx_l9_time(ov.superseded_at) IS NULL THEN '{_OPEN}' ELSE plx_l9_time(ov.superseded_at) END)"
+            if has_sample_gated:
+                many = conn.execute(
+                    f"SELECT 1 FROM objects WHERE object_type = :name OFFSET {_PG_FAST_MIN_SLICE_ROWS} LIMIT 1",
+                    {"name": name},
+                ).fetchone() is not None
+                if many:
+                    probe_limit = (HOP_SCAN_CAP + 1) * 2
+                    over_row = conn.execute(
+                        f"SELECT COUNT(*) FROM (SELECT DISTINCT ov.l1_handle "
+                        f"FROM (SELECT object_id FROM objects "
+                        f"WHERE object_type = :name LIMIT {probe_limit}) o "
+                        f"JOIN object_versions ov ON ov.object_id = o.object_id "
+                        f"WHERE {ov_open} "
+                        f"AND split_part(ov.l1_handle, ':', 1) IN ({schemes_sql}) "
+                        f"LIMIT {HOP_SCAN_CAP + 1}) _gated_cap",
+                        {"name": name},
+                    ).fetchone()
+                    if over_row and int(over_row[0]) > HOP_SCAN_CAP:
+                        # Past HOP_SCAN_CAP gated handles, kept_handles is None (which already
+                        # forces conservative trimmed/unknown answers); avoid scanning millions
+                        # of rows just to list markings by bounding with every schema marking set.
+                        return {name: ({m: _OPEN for m in store_ddl.MARKING_SETS}, None)}
+            if not _pg_table_has_at_least(conn, "objects", _PG_FAST_MIN_EVENTS):
+                return None
+            rows = conn.execute(
+                f"SELECT o.object_type, ov.markings, "
+                f"CASE WHEN split_part(ov.l1_handle, ':', 1) IN ({schemes_sql}) THEN ov.l1_handle END, "
+                f"{ov_until} FROM objects o "
+                f"JOIN object_versions ov ON ov.object_id = o.object_id "
+                f"WHERE o.object_type = :name GROUP BY 1, 2, 3",
+                {"name": name},
+            )
+        out_exact: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+        for found, markings, gated_handle, until in rows:
+            kept_marks, kept_handles = out_exact.setdefault(found, ({}, {}))
+            kept_marks[markings] = max(until, kept_marks.get(markings, until))
+            if gated_handle is not None:
+                kept_handles[gated_handle] = max(until, kept_handles.get(gated_handle, until))
+        return {
+            found: (
+                kept_marks,
+                None if sum(u == _OPEN for u in kept_handles.values()) > HOP_SCAN_CAP else kept_handles,
+            )
+            for found, (kept_marks, kept_handles) in out_exact.items()
+        }
 
     def _read_slices(self, kind: str, name: str | None = None
                      ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
@@ -2154,6 +2471,11 @@ class TraverseTools:
         odd_links = getattr(self.store, "link_odd", None)
         if kind == "link" and name is not None and native is not None \
                 and odd_links is not None:
+            # Check kept link_marks first before paying a full-table link_odd scan.
+            link_marks_fn = getattr(self.store, "link_marks", None)
+            kept_marks = link_marks_fn(sorted(GATED_SCHEMES), name) if callable(link_marks_fn) else None
+            if kept_marks is not None:
+                return _folded_slices(kept_marks)
             # Postgres: the type's own rows by its index, without composing each
             # evidence text through the ``links`` view (a big type's read held a host
             # for minutes and gigabytes). The links with an odd slot text are the same
@@ -2166,6 +2488,11 @@ class TraverseTools:
                                                     odd=odd)
             if found is not None:
                 return _folded_slices(found)
+        if name is not None and kind in ("object", "event") \
+                and getattr(self.store.conn, "postgres", False):
+            fast = self._pg_grouped_slices_fast(kind, name)
+            if fast is not None:
+                return fast
         rows = _SLICE_ROWS[kind] if name is None else \
             f"{_SLICE_ROWS[kind]} WHERE {_SLICE_NAMES[kind]} = :name"
         return self._grouped_slices(rows, {} if name is None else {"name": name})
@@ -2610,23 +2937,38 @@ class TraverseTools:
             else:
                 wanted.setdefault(row["from_object"], set()).add(group)
         if wanted:
-            # every mentioning object's groups in one statement (was one read each: 94, 11.8 s)
+            # every mentioning object's groups in one statement (was one read each: 94, 11.8 s).
+            # Filter mention_group (and partition-pruning link_type when present) inside a
+            # materialized CTE BEFORE joining objects/object_versions so a mega-spreadsheet
+            # with thousands of outgoing mentions only checks visibility on matching groups.
             seen = {(f, grp): 0 for f, groups in wanted.items() for grp in groups}
-            # (the groups matched per link through its reason; other pairs dropped below)
+            ltypes = sorted({str(r["link_type"]) for r in rows
+                             if self._mention_group(r) is not None and r["link_type"]})
+            lt_clause = "AND l.link_type IN (SELECT value FROM json_each(:ltypes))" if ltypes else ""
+            q_params: dict[str, Any] = {
+                "froms": json.dumps(sorted(wanted)),
+                "groups": json.dumps(sorted({g for groups in wanted.values() for g in groups})),
+            }
+            if ltypes:
+                q_params["ltypes"] = json.dumps(ltypes)
             for from_object, grp, count in self.store.conn.execute(
-                    f"""SELECT l.from_object, json_extract(f.value, '$.mention_group'), COUNT(DISTINCT l.to_object)
-                        FROM links l JOIN objects x ON x.object_id = l.to_object,
-                             json_each(l.reason) f
-                        WHERE l.from_object IN (SELECT value FROM json_each(:froms))
-                        AND json_extract(f.value, '$.mention_group') IN (SELECT value FROM json_each(:groups))
-                        AND l.binding_kind = 'mention'
-                        AND {_live('l')} AND l.markings IN (SELECT value FROM json_each(:marks))
-                        AND NOT EXISTS (SELECT 1 FROM json_each(l.evidence_handles) h
-                                        WHERE NOT {_item_gate_sql(scope.gate, 'h.value')})
+                    f"""WITH cand AS MATERIALIZED (
+                            SELECT l.from_object, l.to_object, l.evidence_handles,
+                                   json_extract(f.value, '$.mention_group') AS grp
+                            FROM links l, json_each(l.reason) f
+                            WHERE l.from_object IN (SELECT value FROM json_each(:froms))
+                            {lt_clause}
+                            AND l.binding_kind = 'mention'
+                            AND {_live('l')} AND l.markings IN (SELECT value FROM json_each(:marks))
+                            AND json_extract(f.value, '$.mention_group') IN (SELECT value FROM json_each(:groups))
+                        )
+                        SELECT c.from_object, c.grp, COUNT(DISTINCT c.to_object)
+                        FROM cand c JOIN objects x ON x.object_id = c.to_object
+                        WHERE NOT EXISTS (SELECT 1 FROM json_each(c.evidence_handles) h
+                                          WHERE NOT {_item_gate_sql(scope.gate, 'h.value')})
                         AND {_visible_object('x', scope.gate)}
                         GROUP BY 1, 2""",
-                    scope.params(froms=json.dumps(sorted(wanted)), groups=json.dumps(
-                        sorted({g for groups in wanted.values() for g in groups})))
+                    scope.params(**q_params)
                     ).fetchall():
                 if (from_object, grp) in seen:
                     seen[(from_object, grp)] = count
@@ -3149,6 +3491,125 @@ def _pg_identity(cur: Any, version: Any = None) -> tuple[str, dict[str, Any]] | 
     return str(marker), {"postgres": name,
                          "data_version": str(now if version is None else version),
                          "generation": digest, "code": code}
+
+
+_PG_FAST_MIN_EVENTS = 5000
+_PG_FAST_MIN_SLICE_ROWS = 5000
+_PG_EVENT_TYPES_TTL_S = 300.0
+_PG_SLICE_TTL_S = 300.0
+_PG_C_COLLATIONS = frozenset({"C", "C.UTF-8", "POSIX"})
+
+
+class _SingleFlightEntry:
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
+class _ProcessFactsCache:
+    """Process-wide single-flight + bounded version-keyed cache for schema/slice metadata.
+
+    Coalesces concurrent cold reads across worker threads (preventing identical Postgres
+    scans from stampeding) and caches large-store results by ``(store_id, data_version,
+    total_changes, ...)`` up to ``ttl`` seconds."""
+
+    def __init__(self, max_entries: int = 512) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[Any, tuple[float, Any]] = {}
+        self._inflight: dict[Any, _SingleFlightEntry] = {}
+        self._max_entries = max_entries
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_compute(
+        self,
+        key: Any,
+        compute: Callable[[], Any],
+        *,
+        ttl: float,
+        copy_value: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                if ttl > 0:
+                    hit = self._entries.get(key)
+                    if hit is not None:
+                        stored_at, val = hit
+                        if now - stored_at < ttl:
+                            self._entries[key] = self._entries.pop(key)
+                            return copy_value(val) if copy_value is not None else val
+                        self._entries.pop(key, None)
+                flight = self._inflight.get(key)
+                if flight is None:
+                    flight = _SingleFlightEntry()
+                    self._inflight[key] = flight
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                flight.event.wait()
+                if flight.error is not None:
+                    raise flight.error
+                return copy_value(flight.value) if copy_value is not None else flight.value
+            try:
+                val = compute()
+            except BaseException as exc:
+                with self._lock:
+                    self._inflight.pop(key, None)
+                    flight.error = exc
+                    flight.event.set()
+                raise
+            with self._lock:
+                self._inflight.pop(key, None)
+                if ttl > 0:
+                    self._entries[key] = (time.monotonic(), val)
+                    while len(self._entries) > self._max_entries:
+                        self._entries.pop(next(iter(self._entries)))
+                flight.value = val
+                flight.event.set()
+            return copy_value(val) if copy_value is not None else val
+
+
+_PG_FACTS_CACHE = _ProcessFactsCache(max_entries=512)
+
+
+def _pg_conn_key(conn: Any) -> Any:
+    """Stable identifier for a Postgres connection's database target (isolates test DBs)."""
+    dsn = getattr(conn, "dsn", None)
+    if dsn:
+        return dsn
+    return id(conn)
+
+
+def _pg_table_has_at_least(conn: Any, table: str, offset: int) -> bool:
+    """Cheap O(offset) check whether ``table`` exceeds ``offset`` rows (0.3-1 ms)."""
+    try:
+        return conn.execute(f"SELECT 1 FROM {table} OFFSET {int(offset)} LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
+
+
+def _copy_event_type_maps(pair: tuple[dict[str, set[str]], dict[str, set[str]]]
+                          ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    by_object, by_event = pair
+    return (
+        {k: set(v) for k, v in by_object.items()},
+        {k: set(v) for k, v in by_event.items()},
+    )
+
+
+def _copy_slices(slices: Mapping[str, tuple[dict[str, str], dict[str, str] | None]]
+                 ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
+    return {
+        name: (dict(marks), None if handles is None else dict(handles))
+        for name, (marks, handles) in slices.items()
+    }
 
 
 @lru_cache(maxsize=1)
@@ -4815,7 +5276,7 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
                     f"SET max_parallel_workers_per_gather = {int(day[1])}")
         return reader
 
-    leader = opened()
+    leader: PgStoreReader | None = opened()
     readers: list[PgStoreReader] = []
     try:
         with leader.conn._lock:
@@ -4846,20 +5307,32 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
             tasks += [(("slices", kind), (lo, hi)) for lo, hi in zip(cuts, cuts[1:])]
         cuts = bounds["event"]
         tasks += [("event_types", (lo, hi)) for lo, hi in zip(cuts, cuts[1:])]
+        import queue
+        worker_count = min(count, len(tasks)) if tasks else 0
+        ready_tools: "queue.Queue[TraverseTools]" = queue.Queue()
+        for _ in range(worker_count):
+            reader = opened()
+            readers.append(reader)
+            with reader.conn._lock:
+                reader.conn._pg.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                reader.conn._pg.execute(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
+            ready_tools.put(TraverseTools(ontology_tools.OntologyTools(
+                reader, ontology_tools.ReadPolicy("facts", {}))))
+        # Every worker has imported the snapshot: end and close the leader's transaction
+        # immediately so it never sits `idle in transaction` (e.g. on link_marks_vouched)
+        # while the worker pool runs for minutes.
+        try:
+            with leader.conn._lock:
+                leader.conn._pg.execute("COMMIT")
+        finally:
+            leader.close()
+            leader = None
         local = threading.local()
-        opened_lock = threading.Lock()
 
         def tools_here() -> "TraverseTools":
             tools = getattr(local, "tools", None)
             if tools is None:
-                reader = opened()
-                with opened_lock:
-                    readers.append(reader)
-                with reader.conn._lock:
-                    reader.conn._pg.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
-                    reader.conn._pg.execute(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
-                tools = local.tools = TraverseTools(ontology_tools.OntologyTools(
-                    reader, ontology_tools.ReadPolicy("facts", {})))
+                tools = local.tools = ready_tools.get_nowait()
             return tools
 
         def ranged(tools: "TraverseTools", key: Any, lo: str | None, hi: str | None,
@@ -4890,7 +5363,7 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
                     return _fact_value(tools, key)
                 return ranged(tools, key, span[0], span[1])
 
-        with futures.ThreadPoolExecutor(max_workers=count,
+        with futures.ThreadPoolExecutor(max_workers=max(1, worker_count),
                                         thread_name_prefix="plx-facts") as pool:
             results = list(pool.map(run, tasks))
         facts: dict[Any, Any] = {}
@@ -4907,7 +5380,8 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
         facts["event_types"] = _union_event_types(parts.get("event_types", ()))
         return identity, facts
     finally:
-        for reader in (*readers, leader):
+        to_close = [*readers, *([leader] if leader is not None else [])]
+        for reader in to_close:
             try:
                 with reader.conn._lock:
                     reader.conn._pg.execute("COMMIT")   # read only: nothing to commit

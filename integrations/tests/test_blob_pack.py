@@ -397,5 +397,64 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(cb.BLOB_PACKS["mail"][1], "mail-capture/blobs/pack.sqlite")
 
 
+class BlobPermissionAndReadErrorTests(unittest.TestCase):
+    def test_blob_dirs_and_files_are_group_readable_even_under_umask_0077(self):
+        import stat
+        from integrations.capture_mail import MailCaptureStore
+        from integrations.capture_sharepoint import SharePointCaptureStore
+
+        old_umask = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state"
+                state.mkdir(mode=0o700)
+                # SharePoint store under setgid shared root
+                sp_root = state / "sharepoint-capture"
+                sp_root.mkdir(mode=0o700)
+                os.chmod(sp_root, 0o2770)
+                sp = SharePointCaptureStore(state)
+                try:
+                    d = sp.put_blob(b"hello sharepoint", kind="text")
+                    shard = sp.blobs / d[:2]
+                    blob = shard / d
+                    self.assertEqual(stat.S_IMODE(sp.blobs.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o640)
+                finally:
+                    sp.close()
+
+                # Mail store under setgid shared root
+                mail_root = state / "mail-capture"
+                mail_root.mkdir(mode=0o700)
+                os.chmod(mail_root, 0o2770)
+                mail = MailCaptureStore(state)
+                try:
+                    payload = b"hello mail"
+                    d = mail.put_blob(payload, sha256(payload).hexdigest(), kind="attachment")
+                    shard = mail.blobs / d[:2]
+                    blob = shard / d
+                    self.assertEqual(stat.S_IMODE(mail.blobs.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o640)
+                finally:
+                    mail.close()
+        finally:
+            os.umask(old_umask)
+
+    def test_read_blob_logs_and_reraises_permission_error(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = Path(tmp) / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+            digest = sha256(b"secret").hexdigest()
+            err = PermissionError(errno.EACCES, "Permission denied", str(blobs / digest[:2] / digest))
+            with mock.patch.object(blob_pack, "read", side_effect=err), \
+                    self.assertLogs("integrations.captured_text", level="WARNING") as logs:
+                with self.assertRaises(PermissionError):
+                    ct.read_blob(blobs, digest)
+            self.assertTrue(any("permission denied" in m.lower() and str(errno.EACCES) in m
+                                for m in logs.output), logs.output)
+
+
 if __name__ == "__main__":
     unittest.main()

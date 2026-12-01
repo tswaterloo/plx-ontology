@@ -281,7 +281,9 @@
       "operating.tests.test_pg_permissions",
       "operating.tests.test_pg_platform",
       "operating.tests.test_search_hybrid",
-      "operating.tests.test_why_trail"
+      "operating.tests.test_why_trail",
+      "operating.tests.test_crypto",
+      "operating.tests.test_comms_crypto"
     ], "timeout_seconds": 900, "measured_seconds": 346.3},
     {"name": "unbounded-impact", "paths": ["ontology/", "integrations/", "operating/", "evals/", "examples/", "scripts/", "operator_api/workspace/", "tests/", "EVIDENCE/", "devloop/live-checks/", "tools/gate-checks.json"], "command": "python3 -m unittest", "modules": [
       "operating.tests.test_case_tools_host",

@@ -7,6 +7,7 @@
 
 import { useState } from "react";
 import { CardActions } from "./card-actions";
+import { normalizeCurrencyTrailingZeros } from "./rich-text";
 import { SaveAsTemplate, UseTemplate } from "./templates";
 import { Button } from "./ui/button";
 import type { Preset } from "@/lib/actions";
@@ -141,7 +142,7 @@ function Draft({ d, record }: { d: AskDraft; record?: string | null }) {
           ))}
         </dl>
       ) : (
-        <p className="text-[13px] leading-[21px] whitespace-pre-wrap break-words">{d.body}</p>
+        <p className="text-[13px] leading-[21px] whitespace-pre-wrap break-words">{normalizeCurrencyTrailingZeros(d.body)}</p>
       )}
       {(d.missing ?? []).map((m, i) => (
         <p key={i} className="text-[12px] leading-4 text-muted">

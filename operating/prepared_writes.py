@@ -69,7 +69,7 @@ from operating.card_actions import Journal
 
 JOURNAL = "prepared-writes/journal.jsonl"
 TOOL_NAME = "plx.prepare_write"
-PREPARE_PER_HOUR = 40
+PREPARE_PER_HOUR = 200
 # the model-facing system names and the shape each becomes in the executor's item
 DRAFT_SYSTEMS = {"mail": "email", "teams": "teams"}
 NEVER = {"filemaker": "FileMaker is read-only (it is being retired): nothing is written "

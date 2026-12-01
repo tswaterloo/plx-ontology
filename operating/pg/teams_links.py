@@ -184,9 +184,13 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE "
         "(table_schema || '.' || table_name = %s OR table_name = %s) "
         "AND column_name = 'chat_topic')", (table, table.split(".")[-1])).fetchone()[0]
-    topic_col = "t.chat_topic" if has_topic else "NULL::text"
+    from operating.crypto import comms
+    tm = "biz.teams_messages"
+    topic_col = comms.opened("t.chat_topic", tm, "chat_topic", "t.handle") if has_topic \
+        else "NULL::text"
     rows = write.execute(
-        f"SELECT t.object_ids[1], t.subject, {topic_col}, t.said FROM {table} t "
+        f"SELECT t.object_ids[1], {comms.opened('t.subject', tm, 'subject', 't.handle')}, "
+        f"{topic_col}, {comms.opened('t.said', tm, 'said', 't.handle')} FROM {table} t "
         f"WHERE ({where})").fetchall()
     stats["rows"] = len(rows)
     if not rows:

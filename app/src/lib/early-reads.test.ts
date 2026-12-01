@@ -68,6 +68,25 @@ describe("the sign-in check's reads started by the head script", () => {
     expect(asked.filter((p) => p === "/api/me")).toHaveLength(2);
   });
 
+  it("on /signin only fetches /api/auth/config and cancels non-ok response bodies so streams never dangle", async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const path = String(input);
+      asked.push(path);
+      if (path === "/api/auth/config") return answer(200, { mode: "entra", dev_login: false });
+      return Promise.resolve({ ok: false, status: 401, body: { cancel } } as unknown as Response);
+    }));
+    window.history.replaceState(null, "", "/signin");
+    runHead();
+    expect(asked).toEqual(["/api/auth/config"]);
+    window.history.replaceState(null, "", "/help");
+    asked.length = 0;
+    runHead();
+    expect(asked).toEqual(["/api/auth/config", "/api/me", "/api/sidebar"]);
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
+  });
+
   it("with a Microsoft token (Entra mode) the cookie-only early answer is thrown away", async () => {
     const asked = serve({ status: 200, body: { principal: "plx:staff:cookie" } });
     runHead();

@@ -244,13 +244,17 @@ _CHAT_TRAILING_FILLERS = frozenset({  # guard-ok: English grammatical connectors
 })
 
 
-def _clean_chat_title(raw: Optional[str], max_len: int = 54) -> str:
+def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = False) -> str:
     """Clean a first Ask prompt into a crisp, deterministic sidebar title: takes the primary
     question clause, strips leading conversational filler, parenthetical meta-asides, and
-    rambling trailing clauses, capitalizes cleanly, and trims on word boundaries."""
+    rambling trailing clauses, capitalizes cleanly, and trims on word boundaries.
+    When ``named=True`` (explicit user-given title), whitespace is normalized and trimmed
+    without stripping words."""
     text = " ".join(str(raw or "").split())
     if not text:
         return "Untitled"
+    if named:
+        return text if len(text) <= max_len else text[:max_len].rstrip(" ,;:-")
     text = _CHAT_FOCUS_PREFIX_RE.sub("", text).strip()
     parts = [p.strip() for p in _CHAT_SENTENCE_SPLIT_RE.split(text) if p.strip()]
     if len(parts) > 1 and len(parts[0]) >= 10 and len(parts[0].split()) >= 2:

@@ -210,6 +210,26 @@ class SenderLinksOverLayers(SenderFixture):
         self.assertEqual(got["objects"], 0, got)
         self.assertEqual(self.served(), full)
 
+    def test_party_delta_with_no_linked_messages_skips_session_and_directory_load(self):
+        """An empty-object party delta (a party replaced with zero linked messages) must
+        advance the mark without instantiating _Session / loading the full party directory."""
+        from operating.pg import sender_scope
+        from ontology.tests import test_sender_parties as tsp
+        self.load()
+        sender_scope.recompute(self.dsn)
+        # Drop any links pointing to NOVA so replacing NOVA yields 0 judgeable objects
+        self.sql(f"DELETE FROM ontology.link_rows WHERE {SENDPARTY} AND to_object = %s",
+                 (tsp.NOVA,))
+        self.replaced("delta:nova-unlinked", [tsp.NOVA])
+        with mock.patch.object(sender_scope, "_Session",
+                               side_effect=AssertionError("_Session should not load")):
+            run = sender_scope.recompute(self.dsn)
+        self.assertEqual(run["objects"], 0, run)
+        self.assertEqual(run["directory"], 0, run)
+        self.assertEqual(run["parties_touched"], 1, run)
+        # Mark advanced cleanly so a second call is idle
+        self.assertEqual(sender_scope.recompute(self.dsn), {"pending": False})
+
 
 class EmailsNameTheirParties(SenderFixture):
     """The ``emails`` table's ``customers`` / ``suppliers``: a sender-party link carries

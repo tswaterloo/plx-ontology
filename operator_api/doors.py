@@ -65,6 +65,7 @@ class Doors:
     def __init__(self, backend: Any) -> None:
         self.backend = backend
         self._held: dict[tuple, Held] = {}
+        self._inflight: dict[tuple, threading.Event] = {}
         self._lock = threading.Lock()
         self._started = False
         self._first_pass = threading.Event()
@@ -154,14 +155,32 @@ class Doors:
     def decide(self, reader: Any) -> bool:
         """Decide ``reader``'s door now, on a workspace worker (the policy) and then in a
         read transaction of the page pool (the door at the current stamp, kept by
-        ``_decide`` for the request). False when it could not be decided (the reader is
+        ``_decide`` for the request). Coalesces concurrent decisions for the same
+        ``reader_key`` (single-flight) so parallel GETs for a new or view-as reader never
+        stack duplicate workspace builds. False when it could not be decided (the reader is
         then read the old way)."""
         key = reader_key(reader)
         if key is None:
             return False
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is None:
+                mine = threading.Event()
+                self._inflight[key] = mine
+            else:
+                mine = None
+        if existing is not None:
+            existing.wait(timeout=30.0)
+            with self._lock:
+                held = self._held.get(key)
+            return held is not None and held.door is not None
         worker = getattr(self.backend, "access_worker", None) or getattr(self.backend, "reads",
                                                                         None)
         if worker is None:
+            with self._lock:
+                self._inflight.pop(key, None)
+            assert mine is not None
+            mine.set()
             return False
         from operating.page_reads import grant_ahead
         try:
@@ -176,6 +195,9 @@ class Doors:
             log.warning("door not decided ahead: %s", type(exc).__name__)
             with self._lock:
                 self._held.pop(key, None)
+                self._inflight.pop(key, None)
+            assert mine is not None
+            mine.set()
             return False
         with self._lock:
             held = self._held.get(key)
@@ -184,6 +206,9 @@ class Doors:
                     and stamp < held.stamp):
                 # decisions finish out of order on the decider threads; a slower decision
                 # from an older stamp must not overwrite a newer held door for the same key
+                self._inflight.pop(key, None)
+                assert mine is not None
+                mine.set()
                 return True
             new = Held(door, dsn, stamp, reader, comms)
             if held is not None:
@@ -193,6 +218,9 @@ class Doors:
                 # decisions finish out of order on the decider threads; the schema stamp
                 # itself never goes back, so a slower older decision must not move this back
                 self._stamp = stamp
+            self._inflight.pop(key, None)
+        assert mine is not None
+        mine.set()
         self._counts["decides"] += 1
         return True
 

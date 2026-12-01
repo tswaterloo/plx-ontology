@@ -42,15 +42,16 @@ class InsightToolTest(unittest.TestCase):
             (tool,) = it.tools(backend, SimpleNamespace(key="r"))
         return tool.call({"id": iid})
 
-    def test_off_unless_its_flag_is_set(self):
-        with mock.patch.dict(os.environ, {it.FLAG: ""}):
-            self.assertEqual(it.tools(Backend(False), None), [])
-            # plx.legs is every Ask session's own (A3); the tile tool only with its flag
-            self.assertEqual([t.spec["name"] for t in simple_ask.write_tools(Backend(False), None)],
-                             [ask_legs.NAME])
-        with mock.patch.dict(os.environ, {it.FLAG: "1"}):
+    def test_on_by_default_and_opt_out_with_zero_or_off(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(it.FLAG, None)
             names = [t.spec["name"] for t in simple_ask.write_tools(Backend(False), None)]
-        self.assertEqual(names, [ask_legs.NAME, it.NAME])
+            self.assertEqual(names, [ask_legs.NAME, it.NAME])
+        for off_val in ("0", "off", "false"):
+            with mock.patch.dict(os.environ, {it.FLAG: off_val}):
+                self.assertEqual(it.tools(Backend(False), None), [])
+                self.assertEqual([t.spec["name"] for t in simple_ask.write_tools(Backend(False), None)],
+                                 [ask_legs.NAME])
 
     def test_a_row_the_tile_hides_from_the_asker_never_comes_back(self):
         out = self.call(Backend(False), "colleagues_waiting")

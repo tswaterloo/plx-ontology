@@ -84,6 +84,7 @@ a record, a customer or a person.
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _body
 from .mail_text import unquoted
 
 import calendar
@@ -976,7 +977,8 @@ def _texts(st: Any, handles: Mapping[str, str]) -> dict[str, str]:
         part = dict(items[start:start + 400])
         try:
             rows = st.conn.execute(
-                "SELECT f.object_id, f.field_path, k.body FROM text_fields f JOIN text_chunks k "
+                f"SELECT f.object_id, f.field_path, {_body('k.body', 'k.chunk_id')} FROM "
+                "text_fields f JOIN text_chunks k "
                 "ON k.field_id = f.field_id WHERE f.citation IN (SELECT value FROM json_each(?)) "
                 "AND f.field_path <> 'row.subject' AND k.start = 0 ORDER BY f.object_id, "
                 "f.field_path", (json.dumps(sorted(set(part.values()))),)).fetchall()

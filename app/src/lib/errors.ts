@@ -37,6 +37,7 @@ const BY_CODE: Record<string, string> = {
   insight_filling: "This chart is still being prepared. Try again in a moment.",
   action_refused: "That action can't be done as it stands. Review it again to see what needs changing.",
   ask_not_served: "Ask is off on this server. Today and record pages still work.",
+  ask_no_agent: "Ask is not enabled on this server right now.",
   invalid_measure_id: "The measure id must be lowercase letters, numbers, or underscores starting with a letter.",
   measure_id_exists: "A built-in definition with that id already exists. Choose another name.",
   invalid_measure: "That definition is missing a required field or references an unknown column.",
@@ -65,7 +66,15 @@ export const INSIGHT_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /** Errors a second try cannot change (the record is missing, or the reader may not see it). */
-export const FINAL_ERRORS: ReadonlySet<string> = new Set([BY_CODE.not_found, BY_CODE.forbidden, BY_CODE.alerts_not_read, BY_CODE.view_as_refused, BY_CODE.canary_route_refused]);
+export const FINAL_ERRORS: ReadonlySet<string> = new Set([
+  BY_CODE.not_found,
+  BY_CODE.forbidden,
+  BY_CODE.alerts_not_read,
+  BY_CODE.view_as_refused,
+  BY_CODE.canary_route_refused,
+  BY_CODE.ask_not_served,
+  BY_CODE.ask_no_agent,
+]);
 /** Not a failure: a note on what this view covers (viewing as someone), said calmly, never in red. */
 export const ACCESS_NOTES: ReadonlySet<string> = new Set([BY_CODE.view_as_refused, BY_CODE.canary_route_refused]);
 
@@ -100,7 +109,11 @@ export type NoticeKind = "busy" | "off";
 
 export function noticeKind(err: unknown): NoticeKind | undefined {
   const code = err && typeof err === "object" && "code" in err ? (err as { code: unknown }).code : undefined;
-  return code === "busy" || code === "insight_filling" ? "busy" : code === "ask_not_served" ? "off" : undefined;
+  return code === "busy" || code === "insight_filling"
+    ? "busy"
+    : code === "ask_not_served" || code === "ask_no_agent"
+      ? "off"
+      : undefined;
 }
 
 /** One plain sentence for any thrown value or stream error body. */

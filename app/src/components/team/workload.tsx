@@ -31,7 +31,7 @@ export function teamCode(text: string): string | null {
 
 function Num({ n, warn }: { n: number | null | undefined; warn?: boolean }) {
   if (n === null || n === undefined) return <span className="text-faint" title="Fewer than three people: a total would name one of them">·</span>;
-  return <span className={cn("num", n > 0 && warn ? "font-medium text-risk" : n === 0 ? "text-faint" : "text-fg")}>{n}</span>;
+  return <span className={cn("num", n > 0 && warn ? "font-medium text-risk" : n === 0 ? "text-faint" : "text-fg")}>{n.toLocaleString("en-CA")}</span>;
 }
 
 export function WorkloadTables({ data }: { data: Workload }) {
@@ -41,7 +41,7 @@ export function WorkloadTables({ data }: { data: Workload }) {
   const head = "px-3 py-2 font-medium";
   return (
     <div className="grid gap-8 lg:grid-cols-2">
-      <div className="space-y-2">
+      <div className="min-w-0 space-y-2">
         <div className="border-b border-border pb-2">
           <h3 className="text-[13.5px] font-semibold text-fg">By team</h3>
         </div>
@@ -77,7 +77,7 @@ export function WorkloadTables({ data }: { data: Workload }) {
           </p>
         )}
       </div>
-      <div className="space-y-2">
+      <div className="min-w-0 space-y-2">
         <div className="border-b border-border pb-2">
           <h3 className="text-[13.5px] font-semibold text-fg">{granted.length ? `You and ${granted.map(teamName).join(", ")}` : "You"}</h3>
         </div>

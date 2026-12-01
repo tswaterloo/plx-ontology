@@ -30,6 +30,7 @@ from typing import AbstractSet, Any, Iterable, Iterator, Mapping, Sequence
 
 from ontology import identifiers as ids
 from ontology.mentions import cited_page
+from operating import audience_names as _audience_names
 
 from . import MIN_BODY, Chunk, make_chunk
 from . import headers as hd
@@ -241,10 +242,17 @@ class ProjectionChunker:
             if row["missing"] is not None:
                 self.counts.skip("missing_from_source")
                 continue
-            groups[(row["version_handle"], row["audience_key"])].append(_Field(
+            # the unit as written (audience tokens on: its name), so chunk ids, the people
+            # exclusion and the families read as today; the writer stores its token
+            key = _audience_names.written(row["audience_key"]) \
+                if isinstance(row["audience_key"], str) else row["audience_key"]
+            if key is None:
+                self.counts.skip("audience_key_unnamed")
+                continue
+            groups[(row["version_handle"], key)].append(_Field(
                 row["field_id"], row["object_id"], row["citation"], row["field_path"],
                 row["document_kind"], row["sender_class"], row["markings"],
-                row["object_type"], row["audience_key"], row["version_markings"]))
+                row["object_type"], key, row["version_markings"]))
         if since:
             groups = self._inside_window(groups, since, until)
         if objects is not None:
@@ -509,7 +517,7 @@ class ProjectionChunker:
                 if row["link_type"] in _PARENT:
                     continue
                 target = row["to_object"]
-                if row["audience_key"] != doc.audience_key:
+                if _audience_names.written(row["audience_key"]) != doc.audience_key:
                     for kind, value, _marks in ctx["idents"].get(target, ())[:2]:
                         out.cross.append((kind, value))
                     continue

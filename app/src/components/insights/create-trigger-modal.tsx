@@ -1,11 +1,12 @@
 "use client";
 
-import { Bell, CheckCircle2, Clock3, Loader2, Mail, Plus, ShieldAlert, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { createAssistWorkflow, type AssistWorkflow } from "@/lib/api";
+import { Bell, CheckCircle2, Clock3, Loader2, Mail, Plus, ShieldAlert, X } from "@/lib/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { createAssistWorkflow, createMeasureWatch, type AssistWorkflow } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import type { InsightList } from "@/lib/types";
+import type { InsightInfo, InsightList } from "@/lib/types";
 
 export type TriggerConditionOp = "exceeds" | "drops_below" | "changes_pct" | "any_new";
 export type TriggerScheduleId = "hourly" | "daily_8am" | "weekdays_8am" | "weekly_mon_8am";
@@ -148,13 +149,19 @@ export function CreateTriggerModal({
   const [threshold, setThreshold] = useState<string>("10");
   const [scheduleId, setScheduleId] = useState<TriggerScheduleId>("weekdays_8am");
   const [deliveryId, setDeliveryId] = useState<TriggerDeliveryId>("home");
+  const [mounted, setMounted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  useEffect(() => setMounted(true), []);
   const [error, setError] = useState<string | null>(null);
   const [createdWorkflow, setCreatedWorkflow] = useState<AssistWorkflow | null>(null);
+  const [createdWatch, setCreatedWatch] = useState<InsightInfo | null>(null);
+  const metricOptionsRef = useRef(metricOptions);
+  metricOptionsRef.current = metricOptions;
 
   useEffect(() => {
     if (!open) return;
     setCreatedWorkflow(null);
+    setCreatedWatch(null);
     setError(null);
     setSubmitting(false);
 
@@ -167,7 +174,7 @@ export function CreateTriggerModal({
     }
 
     if (initialMeasureName) {
-      const match = metricOptions.find(
+      const match = metricOptionsRef.current.find(
         (opt) => opt.label.toLowerCase() === initialMeasureName.trim().toLowerCase(),
       );
       if (match) {
@@ -187,7 +194,7 @@ export function CreateTriggerModal({
     setConditionOp("exceeds");
     setThreshold("10");
     setCustomCondition("");
-  }, [open, initialMeasureName, initialPrompt, metricOptions]);
+  }, [open, initialMeasureName, initialPrompt]);
 
   useEffect(() => {
     if (!open) return;
@@ -233,7 +240,7 @@ export function CreateTriggerModal({
     };
   }, [isCustom, customCondition, activeMetric, threshold, conditionOp, activeCondition, activeDelivery]);
 
-  if (!open) return null;
+  if (!open || !mounted) return null;
 
   const canSubmit =
     !submitting &&
@@ -253,14 +260,54 @@ export function CreateTriggerModal({
     setSubmitting(true);
     setError(null);
     try {
-      const wf = await createAssistWorkflow({
-        name: previewSummary.name,
-        instruction: previewSummary.instruction,
-        trigger_kind: "schedule",
-        trigger: activeSchedule.trigger,
-      });
-      setCreatedWorkflow(wf);
-      onCreated?.(wf);
+      // Governed catalogue measures with numeric thresholds + Home alert use deterministic
+      // SQL monitors (POST /api/insights/watch) with zero LLM cost; custom rules or email
+      // digests create an Assist workflow.
+      const measureId = metricId.startsWith("measure:") ? metricId.slice("measure:".length) : null;
+      const numericVal = Number(threshold.trim());
+      const canUseSqlMonitor =
+        Boolean(measureId) &&
+        deliveryId === "home" &&
+        conditionOp !== "any_new" &&
+        Number.isFinite(numericVal);
+      if (canUseSqlMonitor && measureId) {
+        const schedule: "hourly" | "daily" | "weekly" =
+          scheduleId === "hourly" ? "hourly" : scheduleId === "weekly_mon_8am" ? "weekly" : "daily";
+        const watchBody =
+          conditionOp === "exceeds"
+            ? { measure: measureId, schedule, above: numericVal }
+            : conditionOp === "drops_below"
+              ? { measure: measureId, schedule, below: numericVal }
+              : { measure: measureId, schedule, move_pct: numericVal };
+        const created = await createMeasureWatch(watchBody);
+        setCreatedWatch(created);
+        onCreated?.({
+          workflow_id: created.id,
+          name: created.title,
+          instruction: created.question ?? previewSummary.instruction,
+          trigger_kind: "schedule",
+          trigger: activeSchedule.trigger,
+          trigger_summary: `${schedule} SQL monitor`,
+          status: "active",
+          pause_reason: "",
+          source_kind: "plain_language",
+          source_ref: created.id,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          consecutive_failures: 0,
+          last_error: "",
+          runs: [],
+        });
+      } else {
+        const wf = await createAssistWorkflow({
+          name: previewSummary.name,
+          instruction: previewSummary.instruction,
+          trigger_kind: "schedule",
+          trigger: activeSchedule.trigger,
+        });
+        setCreatedWorkflow(wf);
+        onCreated?.(wf);
+      }
     } catch (err) {
       setError(plainError(err));
     } finally {
@@ -268,18 +315,19 @@ export function CreateTriggerModal({
     }
   };
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Create trigger or monitor"
-      data-testid="create-trigger-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="flex max-h-[88vh] w-full max-w-[600px] flex-col overflow-hidden rounded-2xl border border-border-strong/80 bg-raised shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_24px_60px_-16px_rgba(0,0,0,0.65)] dark:bg-[#141519]">
+  const modalTree = (
+    <div data-dir="w" className="contents">
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Create trigger or monitor"
+        data-testid="create-trigger-modal"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
+        <div className="flex max-h-[88vh] w-full max-w-[600px] flex-col overflow-hidden rounded-2xl border border-border-strong/80 bg-raised shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_24px_60px_-16px_rgba(0,0,0,0.65)]">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -300,22 +348,29 @@ export function CreateTriggerModal({
           </button>
         </div>
 
-        {createdWorkflow ? (
+        {createdWorkflow || createdWatch ? (
           <div className="space-y-4 px-5 py-6" data-testid="create-trigger-success">
             <div className="flex items-start gap-3 rounded-xl border border-border-strong bg-surface/60 p-4">
               <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
               <div className="min-w-0 space-y-1">
-                <h3 className="text-[14px] font-semibold text-fg">Trigger created</h3>
-                <p className="text-[13px] text-fg/90">{createdWorkflow.name}</p>
+                <h3 className="text-[14px] font-semibold text-fg">
+                  {createdWatch ? "SQL monitor created" : "Trigger created"}
+                </h3>
+                <p className="text-[13px] text-fg/90">{createdWatch?.title ?? createdWorkflow?.name}</p>
                 <p className="text-[12px] text-muted">
-                  {createdWorkflow.trigger_summary || activeSchedule.label} · {activeDelivery.label}
+                  {createdWatch
+                    ? `${activeSchedule.label} · Deterministic SQL monitor · Home alert`
+                    : `${createdWorkflow?.trigger_summary || activeSchedule.label} · ${activeDelivery.label}`}
                 </p>
               </div>
             </div>
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setCreatedWorkflow(null)}
+                onClick={() => {
+                  setCreatedWorkflow(null);
+                  setCreatedWatch(null);
+                }}
                 className="h-8 rounded-lg border border-border px-3 text-[12.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
               >
                 Create another
@@ -565,6 +620,9 @@ export function CreateTriggerModal({
           </form>
         )}
       </div>
+      </div>
     </div>
   );
+
+  return createPortal(modalTree, document.body);
 }

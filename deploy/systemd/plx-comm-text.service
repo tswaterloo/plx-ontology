@@ -26,8 +26,14 @@ Environment=PGAPPNAME=%N
 Environment=PLX_ONTOLOGY_PG=only
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
 ExecStart=@PLX_CURRENT@/deploy/spark/comm_text.sh /data/scratch/plx-comm-text
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=20
+IOWeight=20
 MemoryHigh=1500M
 MemoryMax=2G
+MemorySwapMax=512M
 TimeoutStartSec=30min
 TimeoutStopSec=1min
 UMask=0077

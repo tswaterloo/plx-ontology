@@ -137,8 +137,88 @@ class _StepsMixin:
             retry = step.get("retry")
             known = set(run.objects)  # reached before this step: a party check never unreaches
             expired = False
-            asks = [(target, path) for target in batches for path in (
-                self._paths(step, _type_of(target)) if "links" in step else [None])]
+            # When a target's own plx.object card was already read with complete linked_counts
+            # and no withheld/permission gaps, skip schema-derived single-link hops whose
+            # (link_type, direction) has zero visible links (avoiding 40+ empty plx.around
+            # calls on plans like people_on_record).
+            known_links_by_target: dict[str, set[tuple[str, str]]] = {}
+            if "links" in step and tool == "plx.around":
+                for prev in run.results.get("root_read") or ():
+                    if not isinstance(prev, Mapping) or prev.get("error"):
+                        continue
+                    pobj = prev.get("object")
+                    poid = pobj.get("object_id") if isinstance(pobj, Mapping) else None
+                    if not isinstance(poid, str) or "linked_counts" not in prev:
+                        continue
+                    wh = prev.get("withheld")
+                    if (isinstance(wh, Mapping) and wh.get("objects")) or any(
+                        isinstance(g, Mapping) and g.get("state") == "inaccessible"
+                        for g in prev.get("gaps") or ()
+                    ):
+                        continue
+                    present: set[tuple[str, str]] = set()
+                    for lc in prev.get("linked_counts") or ():
+                        if isinstance(lc, Mapping) and (lc.get("count") or lc.get("tiers")):
+                            present.add((str(lc.get("link_type") or ""), str(lc.get("direction") or "")))
+                    for edge in prev.get("identity") or ():
+                        if isinstance(edge, Mapping) and edge.get("link_type"):
+                            lt = str(edge["link_type"])
+                            direction = edge.get("direction")
+                            if direction in ("forward", "reverse"):
+                                present.add((lt, direction))
+                            else:
+                                present.add((lt, "forward"))
+                                present.add((lt, "reverse"))
+                    known_links_by_target[poid] = present
+
+            asks = []
+            for target in batches:
+                target_paths = self._paths(step, _type_of(target)) if "links" in step else [None]
+                present_for_target = known_links_by_target.get(target)
+                # For multi-hop schema-derived link fan-outs (e.g. people_on_record's 14+
+                # mention link types x2 retries = 28 plx.around calls per twin), read the
+                # target's single plx.object card once (~50ms) to prune absent link types.
+                if (
+                    present_for_target is None
+                    and "links" in step
+                    and tool == "plx.around"
+                    and len(target_paths) >= 4
+                    and isinstance(target, str)
+                    and ":" in target
+                    and not run.spent()
+                ):
+                    card_probe = self._dispatch(run, "plx.object", {"object_id": target, "response_format": "concise"}, harvest=False)
+                    if isinstance(card_probe, Mapping) and not card_probe.get("error") and "linked_counts" in card_probe:
+                        wh = card_probe.get("withheld")
+                        if not (isinstance(wh, Mapping) and wh.get("objects")) and not any(
+                            isinstance(g, Mapping) and g.get("state") == "inaccessible"
+                            for g in card_probe.get("gaps") or ()
+                        ):
+                            present_t: set[tuple[str, str]] = set()
+                            for lc in card_probe.get("linked_counts") or ():
+                                if isinstance(lc, Mapping) and (lc.get("count") or lc.get("tiers")):
+                                    present_t.add((str(lc.get("link_type") or ""), str(lc.get("direction") or "")))
+                            for edge in card_probe.get("identity") or ():
+                                if isinstance(edge, Mapping) and edge.get("link_type"):
+                                    lt = str(edge["link_type"])
+                                    direction = edge.get("direction")
+                                    if direction in ("forward", "reverse"):
+                                        present_t.add((lt, direction))
+                                    else:
+                                        present_t.add((lt, "forward"))
+                                        present_t.add((lt, "reverse"))
+                            known_links_by_target[target] = present_t
+                            present_for_target = present_t
+                for path in target_paths:
+                    if (
+                        present_for_target is not None
+                        and isinstance(path, list)
+                        and len(path) == 1
+                        and (str(path[0].get("link_type") or ""), str(path[0].get("direction") or ""))
+                        not in present_for_target
+                    ):
+                        continue
+                    asks.append((target, path))
             for target, path in asks:
                 if run.spent():
                     status = "budget_exhausted"

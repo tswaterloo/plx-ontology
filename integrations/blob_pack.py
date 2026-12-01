@@ -492,11 +492,14 @@ def restore_referenced(blobs: str | Path, store_db: str | Path) -> int:
 
 
 def _write_loose(target: Path, data: bytes) -> None:
-    target.parent.mkdir(exist_ok=True, mode=0o700)
+    from .capture_store import BLOB_FILE_MODE, blob_dir_mode
+    target.parent.mkdir(exist_ok=True, mode=0o750)
+    os.chmod(target.parent, blob_dir_mode(target.parent))
     temporary = target.with_name(f".{target.name}.{os.getpid()}.unpack")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
+    os.chmod(temporary, BLOB_FILE_MODE)
     os.replace(temporary, target)
 
 
@@ -681,11 +684,14 @@ def unpack(blobs: str | Path) -> dict[str, Any]:
                 if name in _journalled(path):
                     continue   # being deleted: never written back
                 if not target.exists():
-                    target.parent.mkdir(exist_ok=True, mode=0o700)
+                    from .capture_store import BLOB_FILE_MODE, blob_dir_mode
+                    target.parent.mkdir(exist_ok=True, mode=0o750)
+                    os.chmod(target.parent, blob_dir_mode(target.parent))
                     temporary = target.with_name(f".{target.name}.{os.getpid()}.unpack")
-                    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(data)
+                    os.chmod(temporary, BLOB_FILE_MODE)
                     os.replace(temporary, target)
                     # a purge that journalled the name while the file was written: the
                     # file it unlinked first was not there yet, so it goes here

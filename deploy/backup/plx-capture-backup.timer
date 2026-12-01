@@ -1,8 +1,8 @@
 [Unit]
-Description=PLX capture stores backup, nightly at a quiet hour (06:30 UTC = 1:30 AM ET)
+Description=PLX capture stores backup, nightly at a quiet hour (05:55 UTC = 12:55 AM EST / 1:55 AM EDT)
 
 [Timer]
-OnCalendar=*-*-* 06:30:00 UTC
+OnCalendar=*-*-* 05:55:00 UTC
 Persistent=true
 RandomizedDelaySec=10m
 

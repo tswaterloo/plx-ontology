@@ -149,6 +149,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from ontology import mentions as mn
 from ontology.json_contract import validate
+from operating import audience_names as _audience_names
 from operating import ontology_tools as ot
 from operating import ontology_tools_policy
 from operating.capture_age import MAX_CAPTURE_AGE, capture_decides
@@ -191,6 +192,32 @@ from .case_tools_host_labels import _LabelsMixin
 from .case_tools_host_documents import _DocumentsMixin
 from .case_tools_host_calls import _CallsMixin
 
+
+
+def _written(keys: Any) -> Any:
+    """The store's keys as written while audience tokens are on (``operating.crypto.
+    audience``: decided as written, kept per listing); ``keys`` itself while off."""
+    if not _audience_names.ACTIVE:
+        return keys
+    from operating.crypto import audience
+    return audience.written_keys(keys)
+
+
+def _made(policy: Any) -> Any:
+    """A policy built in stored form registered as one while audience tokens are on."""
+    if not _audience_names.ACTIVE:
+        return policy
+    from operating.crypto import audience
+    return audience.made(policy)
+
+
+def _stored(grants: Any, units: Any, *, grants_too: bool = True) -> tuple[Any, Any]:
+    """(grants, units) keyed as stored while audience tokens are on; as given while off."""
+    if not _audience_names.ACTIVE:
+        return grants, units
+    from operating.crypto import audience
+    out, listed = audience.stored_grants(grants if grants_too else {}, units)
+    return (out if grants_too else grants), listed
 
 class PagedRead:
     """``plx.read`` on the case host: ``EvidenceTools`` plus paging, extraction versions
@@ -755,16 +782,18 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
 
     def policy_now(self, actor: Any) -> ReadPolicy:
         policy = super().policy_now(actor)
+        reader_keys = _written(self._reader_keys)   # audience tokens: decided as written
         if policy.unrestricted:
             # A full reader (``ontology_host._full_reader_policy``): no mailbox or drive
             # audience is read; the people exclusion is in the policy and the item gates.
             units = dict(policy.units)
             for family in ("mail", "sharepoint"):
-                held = [k for k in self._reader_keys if str(k).startswith(family + ":")]
+                held = [k for k in reader_keys if str(k).startswith(family + ":")]
                 if held:
                     units[family] = tuple(held)
-            return ReadPolicy(policy.tenant, policy.audiences, policy.markings, units,
-                              unrestricted=True, owner=policy.owner)
+            _, units = _stored(policy.audiences, units, grants_too=False)
+            return _made(ReadPolicy(policy.tenant, policy.audiences, policy.markings, units,
+                                    unrestricted=True, owner=policy.owner))
         if policy.staff:
             return self._staff_mail_policy(policy, actor)
         grants = dict(policy.audiences)
@@ -773,10 +802,10 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         # a reader granted all of them reads the whole family, one granted some is told
         # how many it lacks. A family left undecided (no capture store) is not listed.
         units = dict(policy.units)
-        mail_units = [key for key in self._reader_keys if str(key).startswith("mail:")]
+        mail_units = [key for key in reader_keys if str(key).startswith("mail:")]
         # A record seen through any of several mailboxes (a person: ``people_directory``):
         # granted when one of its mailboxes would be, decided as a ``mail:`` unit is.
-        composites = [key for key in self._reader_keys if str(key).startswith("mail-any:")]
+        composites = [key for key in reader_keys if str(key).startswith("mail-any:")]
         opened = self._mail() if mail_units or composites else None
         if opened is not None:
             stores, audience = opened
@@ -819,7 +848,7 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                         named = people_directory.decode_audience(unit, every) or ()
                         grants[unit] = principals if policy.unrestricted and admitted or any(
                             m in admitted and check(actor, m) for m in named) else frozenset()
-        sharepoint_units = [key for key in self._reader_keys
+        sharepoint_units = [key for key in reader_keys
                             if str(key).startswith("sharepoint:")]
         store = self._sharepoint() if sharepoint_units else None
         audience = self._audience()
@@ -829,8 +858,9 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                 grants[unit] = principals if check(actor, unit.partition(":")[2]) \
                     else frozenset()
             units["sharepoint"] = tuple(sharepoint_units)
-        return ReadPolicy(policy.tenant, grants, policy.markings, units,
-                          unrestricted=policy.unrestricted, owner=policy.owner)
+        grants, units = _stored(grants, units)
+        return _made(ReadPolicy(policy.tenant, grants, policy.markings, units,
+                                unrestricted=policy.unrestricted, owner=policy.owner))
 
     def _staff_mail_policy(self, policy: ReadPolicy, actor: Any) -> ReadPolicy:
         """A staff reader's policy (``ontology_host._staff_policy``) with the mail units
@@ -841,10 +871,11 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         item gate still decides each message (participants, the exclusion)."""
         from .ontology_tools_evidence import people_excluded
         from .staff_scope import shared_mailboxes
+        reader_keys = _written(self._reader_keys)
         grants = dict(policy.audiences)
         principals = frozenset(actor.principals)
-        mail_units = [k for k in self._reader_keys if str(k).startswith("mail:")]
-        composites = [k for k in self._reader_keys if str(k).startswith("mail-any:")]
+        mail_units = [k for k in reader_keys if str(k).startswith("mail:")]
+        composites = [k for k in reader_keys if str(k).startswith("mail-any:")]
         guard = getattr(self.runtime, "people_exclusion", None)
         usable = guard is not None and not getattr(guard, "unavailable", True)
         if (mail_units or composites) and not usable:
@@ -880,10 +911,12 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                 if named is None:
                     named = decoded[unit] = people_directory.decode_audience(unit, every) or ()
                 grants[unit] = principals if any(
-                    policy.may_read(actor, "mail:" + m) or (
+                    policy.may_read(actor, _audience_names.stored_key("mail:" + m)) or (
                         str(m).lower() in shared and not people_excluded(guard, [m]))
                     for m in named) else frozenset()
-        return ReadPolicy(policy.tenant, grants, policy.markings, policy.units, staff=True)
+        grants, _ = _stored(grants, {}, grants_too=True)
+        return _made(ReadPolicy(policy.tenant, grants, policy.markings, policy.units,
+                                staff=True))
 
     @property
     def tools(self) -> ot.OntologyTools:

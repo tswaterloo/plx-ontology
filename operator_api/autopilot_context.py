@@ -656,10 +656,11 @@ def allowed_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def person_notes(memory: Any) -> Callable[[str], list[str]]:
-    """``notes_of`` over the person's own memory (``operator_api.memory``): their facts and
-    commitments, all of them, newest first, read as them. A person with no memory key, or
-    memory that cannot be read, has none: said in the log, and the session says it read none."""
-    from operator_api.memory import KeyReader
+    """``notes_of`` over the person's own memory (``operator_api.memory``): their standing
+    instructions, preferences, commitments, and facts (``CORE_KINDS``), newest first, read as
+    them. A person with no memory key, or memory that cannot be read, has none: said in the
+    log, and the session says it read none."""
+    from operator_api.memory import CORE_KINDS, KeyReader
     keys = DraftContext(memory)
 
     def notes(owner: str) -> list[str]:
@@ -668,13 +669,21 @@ def person_notes(memory: Any) -> Callable[[str], list[str]]:
             LOG.info("prepared session: no memory key for %s", owner)
             return []
         try:
-            rows = memory.items(KeyReader(key), kinds=("fact", "commitment"), limit=None)
+            rows = memory.items(KeyReader(key), kinds=CORE_KINDS, limit=None)
         except Exception:  # noqa: BLE001 - the session goes on without them, said
             LOG.warning("prepared session: notes of %s unreadable", owner, exc_info=True)
             return []
-        return [" ".join(str(r["text"]).split()) + (f" (about {', '.join(r['records'])})"
-                                                    if r.get("records") else "")
-                for r in rows]
+        out: list[str] = []
+        for r in rows:
+            body = " ".join(str(r["text"]).split())
+            kind = str(r.get("kind") or "")
+            if kind in ("instruction", "preference") and body:
+                body = f"[{kind}] {body}"
+            if r.get("records"):
+                body += f" (about {', '.join(r['records'])})"
+            if body:
+                out.append(body)
+        return out
     return notes
 
 

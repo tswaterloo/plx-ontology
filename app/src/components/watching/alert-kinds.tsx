@@ -106,9 +106,17 @@ export function DataHealthSection({ titled = true }: { titled?: boolean }) {
         </ul>
       )}
       {off.length > 0 && (
-        <p className="mt-2 text-[12px] text-faint" data-testid="data-health-off">
-          Not shown until they are checked: {off.map((c) => (c?.label ?? (c as { title?: string })?.title ?? c?.type ?? "").toLowerCase()).filter(Boolean).join("; ")}.
-        </p>
+        <details className="mt-3 border-t border-border/60 pt-2.5 text-[12px] text-muted" data-testid="data-health-off">
+          <summary className="cursor-pointer font-medium hover:text-fg">
+            {off.length === 1 ? "1 additional check in review" : `${off.length} additional checks in review`}
+          </summary>
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-faint">
+            {off.map((c) => {
+              const label = (c?.label ?? (c as { title?: string })?.title ?? c?.type ?? "").trim();
+              return label ? <li key={c.type}>{label}</li> : null;
+            })}
+          </ul>
+        </details>
       )}
     </section>
   );
@@ -428,8 +436,8 @@ export function AlertKindsSection({ data, compact = false }: { data?: { reg: Ale
           {groups.map((k) => (
             <li key={k.kind} className="py-2">
               <details>
-                <summary className={cn("flex cursor-pointer items-baseline gap-3", compact ? "text-[12px]" : "text-[13px]")}>
-                  <span className="min-w-0 flex-1 font-medium text-fg">{k.label}</span>
+                <summary className={cn("flex cursor-pointer flex-wrap items-baseline gap-x-3 gap-y-1", compact ? "text-[12px]" : "text-[13px]")}>
+                  <span className="min-w-[min(140px,100%)] flex-1 break-words font-medium text-fg">{k.label}</span>
                   <span className="shrink-0 tabular-nums text-muted">{k.n > 0 ? k.n : ""}</span>
                   {surfaceHref(k.surface) ? (
                     <Link href={surfaceHref(k.surface)!} className="shrink-0 text-[12px] text-faint underline-offset-2 hover:text-fg hover:underline" data-testid={`surface-${k.kind}`}>
@@ -441,8 +449,8 @@ export function AlertKindsSection({ data, compact = false }: { data?: { reg: Ale
                 </summary>
                 <ul className="mt-1.5 space-y-1 pl-3 text-[12px]">
                   {k.types.map((t) => (
-                    <li key={t.type} className="flex flex-wrap items-baseline gap-x-3">
-                      <span className="min-w-0 flex-1 text-fg/80">{t.label}</span>
+                    <li key={t.type} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                      <span className="min-w-[min(160px,100%)] flex-1 break-words text-fg/80">{t.label}</span>
                       {counts.get(t.type) ? <span className="tabular-nums text-muted">{counts.get(t.type)}</span> : null}
                       <span className="shrink-0 text-faint" data-testid={`standing-${t.type}`}>{standing(t)}</span>
                       {counts.get(t.type) ? (

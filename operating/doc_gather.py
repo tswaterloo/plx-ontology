@@ -31,15 +31,15 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from operating import doc_fill as df
 from operating.doc_style import values_in
 
-MAX_RECORDS = 3
-MAX_DOCUMENTS = 6
+MAX_RECORDS = 10
+MAX_DOCUMENTS = 25
 DOCUMENT_TYPES = frozenset({"Email", "Attachment", "ContainerMember", "SharePointFile",
                             "TeamsMessage", "Meeting"})
-MAX_TEXT = 60_000
-MAX_TEXT_FACTS = 200
+MAX_TEXT = 200_000
+MAX_TEXT_FACTS = 1000
 # the first note of a gather the time limit cut short: what was read is used, labelled
 PARTIAL = "Partial: the time limit was reached; only what was read by then is used"
-_LABELLED = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 /#&().'-]{1,40}?)\s*:\s*(\S.{0,160}?)\s*$")
+_LABELLED = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 /#&().'-]{1,60}?)\s*:\s*(\S.{0,600}?)\s*$")
 
 
 def text_facts(text: str, handle: str) -> list[df.Fact]:
@@ -267,8 +267,8 @@ TIERS = {0: "the record", 1: "the form's thread", 2: "your earlier copies of thi
 THREAD, COPIES, VERSIONS = 1, 2, 3
 MIN_VERSIONS = 2
 SAME_FORM = 0.6             # shared labels over all labels: the same form
-MAX_THREAD = 8              # thread messages read, newest first
-MAX_THREAD_ATTACHMENTS = 10  # attachments read across the thread
+MAX_THREAD = 30              # thread messages read, newest first
+MAX_THREAD_ATTACHMENTS = 40  # attachments read across the thread
 # earlier copies: the newest MAX_COPIES the reader opens; a value is taken when MIN_COPIES or
 # more write it and none writes another (held-out 401 forms, policy chosen on the sender's
 # earlier copies only: 3 of the newest 5 agreeing, no dates, 646 of 648 right; 2 of 3:
@@ -610,7 +610,7 @@ def thread_of(call: Callable[[str, dict[str, Any]], Any], message: str
     sent = _untrusted(fields.get("row.sent_at")) or _untrusted(fields.get("row.received_at"))
     if not conversation or len(conversation) > 200:
         return [], conversation, sent or None
-    found = call("plx.find", {"query": conversation, "limit": MAX_THREAD * 3,
+    found = call("plx.find", {"query": conversation, "limit": min(MAX_THREAD * 3, 50),
                               "object_type": "Email"})
     return [c for c, _name in _exactly(found, conversation)], conversation, sent or None
 

@@ -255,7 +255,7 @@ class DocStyleMixin:
                                as_of=as_of or dt.date.today())
         except ds.StyleRefused as refused:
             raise _refuse(refused.code) from None
-        label = ref.label if ref is not None else asked["subject"][:80]
+        label = ref.label if ref is not None else asked["subject"][:200]
         name = ds.made_name(template, label, made.format)
         people = sorted({a.lower() for u in made.units if u.status == "filled"
                          for a in re.findall(r"[\w.'+-]+@[\w-]+(?:\.[\w-]+)+", u.text)})
@@ -267,8 +267,8 @@ class DocStyleMixin:
             return f"/source?handle={quote(handle, safe='')}"
         status = {"kept": "kept", "filled": "filled", "dated": "filled"}
         shown = [m.FillField(
-            label=clean(u.label, guard, 200) or "", before="",
-            after=clean(u.text, guard, 400) or "",
+            label=clean(u.label, guard, 300) or "", before="",
+            after=clean(u.text, guard, 1200) or "",
             status=status.get(u.status) or ("ambiguous" if "differ" in u.reason or
                                             "disagree" in u.reason else "no_fact"),
             reason=u.reason, citation=m.FillCitation(
@@ -284,7 +284,7 @@ class DocStyleMixin:
                                       open_url=""),
             counts={"kept": counts["kept"], "filled": counts["filled"] + counts["dated"],
                     "no_fact": counts["blank"]},
-            fields=shown, notes=list(notes)[:10],
+            fields=shown, notes=list(notes)[:50],
             digest_before=hashlib.sha256(exemplar).hexdigest(), digest_after=made.digest,
             size=len(made.data), download_url=f"/api/instruct/files/{row['file_id']}")
 

@@ -48,6 +48,22 @@ def _words(kind: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind).lower().capitalize()
 
 
+def _clean_trim(text: Any, limit: int) -> str:
+    """Clean reader-facing wording first (stripping FileMaker seed jargon / codes) and trim
+    at a clean clause or word boundary so evidence never slices mid-clause (e.g. ``; FileMaker``)."""
+    from . import presentation
+    cleaned = presentation.shown_words(str(text or "")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit - 1]
+    for sep in ("; ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= limit // 2:
+            cut = cut[:idx]
+            break
+    return cut.rstrip(" ,;") + "…"
+
+
 class People:
     """The people directory of the reader's runtime, asked once per answer; without one
     no name is shown (fail closed)."""
@@ -132,8 +148,9 @@ class Mapper:
                     title = f"Promise revised to {item['date']}"
             sender = item.get("sender")
             out.append(m.TrailStep(kind=item["kind"], at=item.get("at"),
-                                   title=title[:300],
-                                   detail=item.get("detail"), source=source,
+                                   title=_clean_trim(title, 300),
+                                   detail=_clean_trim(item["detail"], 600) if item.get("detail") else None,
+                                   source=source,
                                    check=str(item.get("check") or "read_from_record"),
                                    sender=sender if sender and self.people.shown(sender)
                                    else None))
@@ -241,12 +258,14 @@ class Mapper:
             vendor_number=m.CitedText(value=str(number["value"])[:60], source=number_source)
             if number_source is not None else None,
             subject=_ref(raw["subject"], raw.get("label"), self.url), state=raw.get("state"),
-            days_late=raw.get("days_late"), verdict=raw.get("verdict"), eta=eta_model,
+            days_late=raw.get("days_late"),
+            verdict=_clean_trim(raw["verdict"], 600) if raw.get("verdict") else None,
+            eta=eta_model,
             steps=steps, hidden_steps=hidden,
             may_hide_more=bool(raw.get("may_hide")) and not self.reads_all,
             next_action=action_model,
-            not_found=[m.NotFound(what=str(g.get("what"))[:300],
-                                  where_it_would_live=str(g.get("where"))[:300])
+            not_found=[m.NotFound(what=_clean_trim(g.get("what"), 300),
+                                  where_it_would_live=_clean_trim(g.get("where"), 300))
                        for g in raw.get("gaps") or ()][:5])
 
 

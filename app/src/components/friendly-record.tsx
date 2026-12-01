@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
 import { notFound, useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
@@ -167,7 +167,7 @@ export function FriendlyRecord({ kind }: { kind: FriendlyKind }) {
         const hit = matches[0];
         const key = doorKey(hit.open_url, type, hit.object_id);
         if (!key || key.kind !== doorKind) return null;
-        return bizPage(key.kind, key.h ? { h: key.h } : { record: key.record }, ctl.signal);
+        return bizPage(key.kind, key.h ? { h: key.h } : { record: key.record }, ctl.signal, doorAttempt === 0);
       })
       .then(
         (p) => {

@@ -368,7 +368,7 @@ live check ``capture.sharepoint_estate`` passes.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -391,8 +391,8 @@ from operating import doc_metadata_taxonomy as taxonomy
 
 from . import live_source_grammar as grammar
 from . import people_exclusion
-from .capture_mail import (DROP_ORIGINALS_ABOVE, MailCaptureStore, budget_cut_block,
-                           keep_store_modes, private_mode)
+from .capture_mail import (BLOB_FILE_MODE, DROP_ORIGINALS_ABOVE, MailCaptureStore,
+                           blob_dir_mode, budget_cut_block, keep_store_modes, private_mode)
 from .capture_mail_scope import CaptureError, assert_outside_git, check_state_dir
 from .capture_mail_standing import (COMPLETE, FRONTIER, PENDING, PERSISTENT_STATE_ASK, TERMINAL,
                                     schedule_units, terminal_reason)
@@ -584,6 +584,26 @@ MOVED_OUT = "moved_out_of_scope"
 _UNAVAILABLE = "unavailable:"
 # A site's library listing answered HTTP 423 Locked (``unavailable_detail``).
 LOCKED_DETAILS = frozenset({"http_423", "retried.http_423"})
+# Transient folder-listing failures during a resumable walk: pause at the current folder
+# (keeping it at queue[0] without poisoning walk_positions.reasons) instead of dropping
+# the folder subtree and discarding a multi-day walk at completion.
+TRANSIENT_WALK_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+TRANSIENT_WALK_DETAILS = frozenset({
+    "http_408", "http_429", "http_500", "http_502", "http_503", "http_504",
+    "timeout", "throttle_hold", "urlerror", "connection_reset",
+})
+
+
+def _is_transient_walk_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is a transient throttle/timeout/5xx failure during a folder walk."""
+    if getattr(exc, "throttle_hold", False):
+        return True
+    if getattr(exc, "http_status", None) in TRANSIENT_WALK_STATUSES:
+        return True
+    detail = unavailable_detail(exc) if isinstance(exc, SourceUnavailable) else None
+    if not detail:
+        return False
+    return any(part in TRANSIENT_WALK_DETAILS for part in detail.split("."))
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 # Fields of a listed drive-item record kept on a version (graph_read.SharePointReader
 # ._record); the source ACL and resource keys are kept beside it, never in it.
@@ -704,9 +724,10 @@ class SharePointCaptureStore:
         self.root = state / STORE_DIR
         self.blobs = self.root / "blobs" / "sha256"
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for directory in (self.root, self.root / "blobs", self.blobs):  # ours only
-            os.chmod(directory, private_mode(directory, 0o700))
+        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
+        os.chmod(self.root, private_mode(self.root, 0o700))
+        for directory in (self.root / "blobs", self.blobs):  # ours only: group-readable
+            os.chmod(directory, blob_dir_mode(directory))
         self.path = self.root / DB_FILE
         self._clock = clock
         self.max_store_bytes = max_store_bytes
@@ -802,11 +823,13 @@ class SharePointCaptureStore:
             if known is None and self.max_store_bytes is not None and \
                     self.store_bytes() + len(content) > self.max_store_bytes:
                 raise CaptureError("store_full")
-            folder.mkdir(exist_ok=True, mode=0o700)
+            folder.mkdir(exist_ok=True, mode=0o750)
+            os.chmod(folder, blob_dir_mode(folder))
             temporary = folder / f".{digest}.{os.getpid()}.tmp"
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(content)
+            os.chmod(temporary, BLOB_FILE_MODE)
             os.replace(temporary, target)
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO blobs (sha256, kind, bytes, stored_at) "
@@ -832,8 +855,9 @@ class SharePointCaptureStore:
                 if known is None and self.max_store_bytes is not None and \
                         self.store_bytes() + size > self.max_store_bytes:
                     raise CaptureError("store_full")
-                folder.mkdir(exist_ok=True, mode=0o700)
-                os.chmod(src, 0o600)
+                folder.mkdir(exist_ok=True, mode=0o750)
+                os.chmod(folder, blob_dir_mode(folder))
+                os.chmod(src, BLOB_FILE_MODE)
                 os.replace(src, target)
             except BaseException:
                 src.unlink(missing_ok=True)
@@ -1544,9 +1568,10 @@ class SharePointCaptureStore:
         packed = zlib.compress(content, 6)
         target = blob_path(self.blobs, digest, COMPRESSED_SUFFIX)
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(packed)
+        os.chmod(temporary, BLOB_FILE_MODE)
         os.replace(temporary, target)
         with self.db:
             self.db.execute("UPDATE blobs SET stored_bytes=? WHERE sha256=?",
@@ -2401,24 +2426,43 @@ class _Extraction:
             content, record, defer_ocr=defer_ocr, image_ocr=True))
         self.pool = (ThreadPoolExecutor(workers, thread_name_prefix="capture-text")
                      if workers > 1 else None)
-        self.pending: deque[tuple[str, Future, Callable[[tuple], None]]] = deque()
+        self.pending: deque[tuple[str, str | None, Future, Callable[[tuple], None]]] = deque()
+        self._digests: Counter[str] = Counter()
 
     def holds(self, item_id: str) -> bool:
-        return any(waiting == item_id for waiting, _future, _finish in self.pending)
+        return any(waiting == item_id for waiting, _digest, _future, _finish in self.pending)
 
-    def submit(self, item_id: str, content: bytes, record: Mapping[str, Any],
-               finish: Callable[[tuple], None], *, defer_ocr: bool = False) -> None:
+    def holds_digest(self, digest: str | None) -> bool:
+        return bool(digest and self._digests.get(digest, 0) > 0)
+
+    def submit(self, item_id: str, content: bytes | Path, record: Mapping[str, Any],
+               finish: Callable[[tuple], None], *, defer_ocr: bool = False,
+               digest: str | None = None) -> None:
         if self.pool is None:
             finish(self.read(content, record, defer_ocr=defer_ocr))
             return
-        while len(self.pending) >= self.workers:
-            self._harvest()
-        self.pending.append((item_id, self.pool.submit(self.read, content, record,
-                                                       defer_ocr=defer_ocr),
-                             finish))
+        if digest:
+            # Count before harvesting so an older duplicate file's finish() does not
+            # drop a shared blob path that this submission is about to read.
+            self._digests[digest] += 1
+        try:
+            while len(self.pending) >= self.workers:
+                self._harvest()
+            future = self.pool.submit(self.read, content, record, defer_ocr=defer_ocr)
+        except BaseException:
+            if digest:
+                self._digests[digest] -= 1
+                if self._digests[digest] <= 0:
+                    del self._digests[digest]
+            raise
+        self.pending.append((item_id, digest, future, finish))
 
     def _harvest(self) -> None:
-        _item, future, finish = self.pending.popleft()
+        _item, digest, future, finish = self.pending.popleft()
+        if digest:
+            self._digests[digest] -= 1
+            if self._digests[digest] <= 0:
+                del self._digests[digest]
         finish(future.result())
 
     def drain(self) -> None:
@@ -2427,9 +2471,10 @@ class _Extraction:
 
     def close(self) -> None:
         """Ends the pool; work not harvested (the walk failed) is dropped unrecorded."""
-        for _item, future, _finish in self.pending:
+        for _item, _digest, future, _finish in self.pending:
             future.cancel()
         self.pending.clear()
+        self._digests.clear()
         if self.pool is not None:
             self.pool.shutdown(wait=True)
 
@@ -2635,6 +2680,18 @@ class SharePointCapture:
             return RETRY_AFTER_MAX_SECONDS
         return min(ends) - now
 
+    def _share_until(self, share: float | None) -> float | None:
+        """Deadline for an opening maintenance pass (``_repair``, ``_reextract``,
+        ``_reread_stale``): ``share`` of the nearer of this root's slice and the run's
+        deadline, so opening retries never consume a sliced walk's entire slice."""
+        if share is None:
+            return None
+        ends = [end for end in (self._slice, self._deadline) if end is not None]
+        if not ends:
+            return None
+        now = self._monotonic()
+        return now + share * max(0.0, min(ends) - now)
+
     def _sliced_walk(self, roots_left: int | None, reader: Any, drive_id: str, root: str,
                      *, reserve: float = 0.0, least: float = 0.0,
                      **walk: Any) -> dict[str, Any]:
@@ -2661,7 +2718,7 @@ class SharePointCapture:
         finally:
             self._slice, self._slice_moved, self._slice_length = None, True, 0.0
         result["slice_cut"] = (roots_left is not None and result.get("position") is not None
-                               and not self._run_spent())
+                               and not result.get("throttled_cut") and not self._run_spent())
         return result
 
     # ---------------------------------------------------------------- per file
@@ -2736,7 +2793,8 @@ class SharePointCapture:
         tmp_path: Path | None = None
         headroom: _DiskHeadroom | None = None
         if stream_to_disk:
-            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
+            os.chmod(self.store.blobs, blob_dir_mode(self.store.blobs))
             tmp_path = self.store.blobs / f".stream.{os.getpid()}.{threading.get_ident()}.tmp"
             headroom = _DiskHeadroom(self.store.blobs)
         try:
@@ -2832,8 +2890,10 @@ class SharePointCapture:
             counts["versions_superseded"] += self.store.add_version(record, root, keys, acl,
                                                                     columns)
             counts["versions_new"] += 1
-            if content is not None and columns.get("content_sha256"):
-                # Compact storage: an original over 256 KiB goes once its text is kept.
+            if content is not None and columns.get("content_sha256") \
+                    and not extraction.holds_digest(columns["content_sha256"]):
+                # Compact storage: an original over 256 KiB goes once its text is kept
+                # and no other queued extraction still needs the shared blob path.
                 outcome = self.store.settle_original(
                     columns["content_sha256"],
                     content=content if isinstance(content, bytes) else None)
@@ -2843,7 +2903,8 @@ class SharePointCapture:
             finish()
         else:
             extraction.submit(record["id"], content, source, finish,
-                              defer_ocr=not self._ocr_now())
+                              defer_ocr=not self._ocr_now(),
+                              digest=columns.get("content_sha256"))
 
     def _with_columns(self, reader: Any, record: dict[str, Any], counts: dict[str, int]
                       ) -> dict[str, Any]:
@@ -2874,10 +2935,7 @@ class SharePointCapture:
 
         if not local_ocr_available() or not self._ocr_now():
             return
-        until = None
-        if share is not None and self._deadline is not None:
-            now = self._monotonic()
-            until = now + share * max(0.0, self._deadline - now)
+        until = self._share_until(share)
 
         def finish(extracted: tuple[str, str | None], handle: str, original: str,
                    content: bytes) -> None:
@@ -2944,10 +3002,7 @@ class SharePointCapture:
         of the run, recording no try, so the next healthy run reads every file again. A
         refused credential (a 401, a token refusal) stops every refetch of the run and
         is counted as such (``texts_reread_auth_refused``), recording no try."""
-        until = None
-        if share is not None and self._deadline is not None:
-            now = self._monotonic()
-            until = now + share * max(0.0, self._deadline - now)
+        until = self._share_until(share)
 
         def finish(extracted: tuple[str, str | None], handle: str, original: str,
                    content: bytes) -> None:
@@ -3141,10 +3196,7 @@ class SharePointCapture:
         call is spent (a walk's first step, as :meth:`_reextract`): a walk that spends
         the budget never reaches its end-of-walk repair, and a file listed unchanged is
         never read again, so without it a failed read stayed failed until the file changed."""
-        until = None
-        if share is not None and self._deadline is not None:
-            now = self._monotonic()
-            until = now + share * max(0.0, self._deadline - now)
+        until = self._share_until(share)
         left = REPAIRS_PER_ROOT - self.repaired.get((drive_id, root), 0)
         if left <= 0:
             return   # this run's repairs of the root are spent (a sliced walk repairs twice)
@@ -3376,7 +3428,7 @@ class SharePointCapture:
         else:
             store.save_root(drive_id, root, status="in_progress", reason=None,
                             round_started_at=started)
-        cut, continued = False, None
+        cut, throttled_cut, continued = False, False, None
         if not self._spent():
             # Bytes an earlier read failed, then scanned pages a cut run left unread
             # (``ocr_pending``), each within a share.
@@ -3428,6 +3480,16 @@ class SharePointCapture:
                     continue
                 except SourceUnavailable as exc:
                     self._note_hold(exc)
+                    if _is_transient_walk_error(exc) and (
+                            self._deadline is not None or self.throttle_hold):
+                        # Transient throttle/5xx/timeout during a budgeted or held walk:
+                        # preserve children already captured in this listing, keep the
+                        # folder at queue[0], and pause without poisoning walk_positions.reasons.
+                        if len(held) > len(folder["held"]):
+                            folder["held"] = sorted(held)
+                        cut = True
+                        throttled_cut = True
+                        break
                     reasons.add("source_error:" + (unavailable_detail(exc) or "unclassified"))
                     queue.pop(0)
                     continue
@@ -3493,8 +3555,10 @@ class SharePointCapture:
             self._extraction = _Extraction(1, self._read_text)
         walk = {"reader": reader, "drive_id": drive_id, "root": root, "started": started,
                 "reasons": reasons | ({TIME_BUDGET} if cut else set()), "counts": counts,
-                "round": "full", "why": why, "position": None, "refresh": refresh}
-        if cut and (position is not None or listed or refresh):
+                "round": "full", "why": why, "position": None, "refresh": refresh,
+                "throttled_cut": throttled_cut}
+        if cut and (position is not None or listed or refresh
+                    or bool(queue and queue[0].get("held"))):
             # Partial: the next run resumes here; its gaps so far stay with it, so the
             # walk that ends is complete (and reconciles) only if no run of it had one.
             # A refresh keeps its position even before it listed anything: its walked
@@ -3906,13 +3970,38 @@ class SharePointCapture:
         if self.retry_first is not None:
             self._retry_first(ordered)
         feeds = self._feeds(ordered, scope.full_walk_hours)
-        # Which roots this run walks (resumed, first, due or uncursored), not follows: a
-        # root's fair slice is the budget left over the walks after it, never over the
-        # complete roots its change feed carries in a moment.
-        walking = [self._will_walk(drive_id, root, feeds[drive_id], scope.full_walk_hours)
-                   for _entry, _reader, drive_id, root, _target in ordered]
+        # Brand-new daily refreshes of already-complete roots (not cut refreshes already
+        # in FRONTIER) wait until after
+        # Pass 1 and the reserve passes finish sliced walks, so an unsliced daily refresh
+        # never consumes the reserve while never-completed initial walks starve. When any
+        # such refresh is pending, TERMINAL roots wait behind them too so schedule_units
+        # priority (FRONTIER < PENDING < COMPLETE < TERMINAL) stays intact.
+        standings = [self._standing(drive_id, root)
+                     for _entry, _reader, drive_id, root, _target in ordered]
+        new_refresh = [
+            self.store.walk_position(drive_id, root) is None
+            and self._full_walk_due(drive_id, root, scope.full_walk_hours) == "walk_due"
+            for _entry, _reader, drive_id, root, _target in ordered
+        ]
+        has_new_refresh = any(new_refresh)
+        deferred_terminal = [
+            has_new_refresh and tier == TERMINAL
+            for tier, _key in standings
+        ]
+        # Which roots Pass 1 walks (resumed, first, incomplete or uncursored), not follows
+        # and not deferred brand-new daily refreshes: a root's fair slice is the budget
+        # left over the walks after it, never over followed roots or deferred refreshes.
+        walking = [
+            not is_new_refresh and not is_deferred_terminal
+            and self._will_walk(drive_id, root, feeds[drive_id], scope.full_walk_hours)
+            for is_new_refresh, is_deferred_terminal,
+                (_entry, _reader, drive_id, root, _target)
+            in zip(new_refresh, deferred_terminal, ordered)
+        ]
         results: dict[tuple[int, str], dict[str, Any]] = {}
         bounds: list[CaptureTarget] = []   # each walk's target (its depth and folder bounds)
+        pending_refreshes: list[tuple[dict[str, Any], Any, str, str, CaptureTarget]] = []
+        pending_terminals: list[tuple[dict[str, Any], Any, str, str, CaptureTarget]] = []
         # The budget the first pass leaves for the walks its slices cut.
         reserve = (0.0 if self._deadline is None else (1 - FIRST_WALK_PASS_SHARE)
                    * max(0.0, self._deadline - self._monotonic()))
@@ -3921,6 +4010,12 @@ class SharePointCapture:
         # within a bounded number of runs; only it, so it cannot starve the rest.
         oldest_floored = False
         for number, (entry, reader, drive_id, root, target) in enumerate(ordered):
+            if new_refresh[number]:
+                pending_refreshes.append((entry, reader, drive_id, root, target))
+                continue
+            if deferred_terminal[number]:
+                pending_terminals.append((entry, reader, drive_id, root, target))
+                continue
             feed, walk = feeds[drive_id], None
             if self._spent():
                 results[(entry["index"], root)] = self._deferred(drive_id, root,
@@ -3961,18 +4056,29 @@ class SharePointCapture:
             walks.append((entry, walk))
             bounds.append(target)
         for _pass in range(ROOT_PASSES_MAX):
-            # Budget left after every root had its share: the walks a slice cut resume,
-            # the fewest folders left first, each with its share of what is left (at
-            # least ROOT_SLICE_MIN_SECONDS, so the budget completes walks, not spreads).
-            again = sorted((k for k, (_e, w) in enumerate(walks) if w.get("slice_cut")),
-                           key=lambda k: (walks[k][1]["position"]["folders_left"], k))
+            # Budget left after every root had its share: resume walks slices cut,
+            # prioritizing roots that have never completed a full walk so they reach
+            # delta sync instead of starving behind re-walks of already-complete roots,
+            # then fewest folders left first.
+            again = sorted(
+                (k for k, (_e, w) in enumerate(walks) if w.get("slice_cut")),
+                key=lambda k: (
+                    self.store.walked_at(walks[k][1]["drive_id"],
+                                         walks[k][1]["root"]) is not None,
+                    walks[k][1]["position"]["folders_left"],
+                    k,
+                ))
             if not again or self._spent():
                 break
-            for number, k in enumerate(again):
+            never_done = [k for k in again
+                          if self.store.walked_at(walks[k][1]["drive_id"],
+                                                  walks[k][1]["root"]) is None]
+            batch = never_done or again
+            for number, k in enumerate(batch):
                 if self._spent():
                     break
                 entry, earlier = walks[k]
-                walk = self._sliced_walk(len(again) - number, earlier["reader"],
+                walk = self._sliced_walk(len(batch) - number, earlier["reader"],
                                          earlier["drive_id"], earlier["root"],
                                          least=ROOT_SLICE_MIN_SECONDS,
                                          max_depth=bounds[k].max_depth,
@@ -3982,6 +4088,31 @@ class SharePointCapture:
                                   for key, value in walk["counts"].items()}
                 walk["why"], walk["slices"] = earlier["why"], earlier.get("slices", 1) + 1
                 walks[k] = (entry, walk)
+        for entry, reader, drive_id, root, target in pending_refreshes:
+            feed = feeds[drive_id]
+            if self._spent():
+                results[(entry["index"], root)] = self._deferred(drive_id, root,
+                                                                 scope.full_walk_hours)
+                continue
+            walk = self._sliced_walk(None, reader, drive_id, root,
+                                     max_depth=target.max_depth,
+                                     max_folders=target.max_folders, why="walk_due",
+                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
+            walks.append((entry, walk))
+            bounds.append(target)
+        for number, (entry, reader, drive_id, root, target) in enumerate(pending_terminals):
+            feed = feeds[drive_id]
+            if self._spent():
+                results[(entry["index"], root)] = self._deferred(drive_id, root,
+                                                                 scope.full_walk_hours)
+                continue
+            why = self._full_walk_due(drive_id, root, scope.full_walk_hours) or "incomplete_before"
+            walk = self._sliced_walk(len(pending_terminals) - number, reader, drive_id, root,
+                                     max_depth=target.max_depth,
+                                     max_folders=target.max_folders, why=why,
+                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
+            walks.append((entry, walk))
+            bounds.append(target)
         finished = [(entry, walk, self._finish(walk)) for entry, walk in walks]
         for entry, walk, result in finished:
             drive_id, root = walk["drive_id"], walk["root"]

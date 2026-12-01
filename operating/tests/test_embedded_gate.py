@@ -40,6 +40,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(follow.embedded_gate(Conn([("mail", 100, 95)]))["status"], "pass")
         self.assertEqual(follow.embedded_gate(Conn([("mail", 100, 94)]))["status"], "fail")
         self.assertEqual(follow.embedded_gate(Conn([]))["status"], "pass")   # nothing indexed
+        out = follow.embedded_gate(Conn([("mail", 100, 99), ("record_words", 50000, 0)]))
+        self.assertEqual(out["status"], "pass")
+        self.assertEqual(out["overall_share"], 0.99)
+        self.assertTrue(out["by_kind"]["record_words"]["lexical_only"])
 
     def test_an_unreadable_share_is_not_a_pass(self):
         with mock.patch.object(follow.st, "connect", side_effect=OSError("down")):

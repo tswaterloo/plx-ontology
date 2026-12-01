@@ -15,6 +15,7 @@ vi.mock("@/lib/api", async (orig) => ({
   saveMemory: (...a: unknown[]) => saveMemory(...a),
   createAssistWorkflow: (...a: unknown[]) => createAssistWorkflow(...a),
 }));
+import { peekAssistPort, peekInsightsPort, clearAssistPort, clearInsightsPort } from "@/lib/ask-port";
 import { applyEvent } from "@/lib/thread";
 import type { Answer } from "@/lib/types";
 import { AnswerCard, type Turn } from "./answer-card";
@@ -160,10 +161,11 @@ describe("simple Ask answer", () => {
     expect(screen.queryByText(/```gap/)).toBeNull();
   });
 
-  it("a run that failed shows no Correct/Wrong and no Deep research", () => {
+  it("a run that failed shows no Correct/Wrong and no Deep research", async () => {
     const ok: Turn = { id: "t", question: "q", phase: "done", streamed: "", answer: simple };
     const { unmount } = render(<AnswerCard turn={ok} onDeeper={() => {}} />);
     expect(screen.queryByRole("button", { name: /this answer was right/i })).not.toBeNull();
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
     expect(screen.queryByText("Deep research")).not.toBeNull();
     unmount();
     const failed: Turn = { ...ok, answer: { ...simple, assistant_unavailable: "usage_limit" } };
@@ -292,8 +294,9 @@ describe("simple Ask Excel export", () => {
       cited: [{ ...simple.cited![0], records: 250, query: "SELECT supplier, owed, currency FROM supplier_balances" }],
     };
     render(<AnswerCard turn={{ id: "t", question: "q", phase: "done", streamed: "", answer: preview }} />);
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
     const buttons = screen.getAllByTestId("excel-export-btn");
-    // Last export button is in the SimpleAnswer footer (answer-level export)
+    // Last export button is in the SimpleAnswer footer More menu (answer-level export)
     await userEvent.click(buttons[buttons.length - 1]);
     await waitFor(() => expect(exportXlsx).toHaveBeenCalledTimes(1));
     expect(exportXlsx.mock.calls[0][0]).toMatchObject({
@@ -404,7 +407,8 @@ describe("Ask chart placement and streaming", () => {
     await userEvent.click(saveBtn);
     expect(saveBtn).toHaveTextContent("Saved");
 
-    // Pin to Insights pins the chart
+    // Pin to Insights pins the chart (inside the consolidated More menu)
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
     await userEvent.click(screen.getByTestId("answer-pin-insights"));
     await waitFor(() => expect(saveInsight).toHaveBeenCalledTimes(1));
     expect(await screen.findByTestId("answer-pin-insights-done")).toHaveAttribute("href", "/insights");
@@ -412,7 +416,7 @@ describe("Ask chart placement and streaming", () => {
     // Schedule update trigger is present
     expect(screen.getByTestId("schedule-update-trigger")).toHaveTextContent("Schedule");
 
-    // Save instruction with Context note vs Instruction toggle
+    // Save instruction with Context note vs Instruction toggle (inside the More menu)
     await userEvent.click(screen.getByTestId("save-instruction-open"));
     expect(screen.getByTestId("save-instruction-kind-fact")).toHaveTextContent("Context note");
     expect(screen.getByTestId("save-instruction-kind-instruction")).toHaveTextContent("Instruction");
@@ -429,6 +433,7 @@ describe("Ask chart placement and streaming", () => {
     };
     const { unmount } = render(<AnswerCard turn={{ id: "t-sql", question: simple.question, phase: "done", streamed: "", answer: withQuery }} />);
     expect(screen.queryByTestId("footer-sql-panel")).toBeNull();
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
     await userEvent.click(screen.getByTestId("footer-inspect-sql"));
     expect(screen.getByTestId("footer-sql-panel")).toHaveTextContent("SELECT supplier, owed FROM supplier_balances ORDER BY owed DESC");
     unmount();
@@ -478,5 +483,101 @@ describe("Ask chart placement and streaming", () => {
     await userEvent.click(screen.getByTestId("open-side-panel"));
     expect(onOpenArtifact).toHaveBeenCalledTimes(1);
     expect(onOpenArtifact.mock.calls[0][0]).toMatchObject({ kind: "chart", title: "Monthly revenue for 2026 (CAD)" });
+  });
+
+  it("exposes Copy Markdown, Open in charts, and Create switch port-out actions on answers", async () => {
+    clearInsightsPort();
+    clearAssistPort();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    const done: Turn = {
+      id: "t-port-out",
+      question: "What do we owe our top suppliers?",
+      phase: "done",
+      streamed: "",
+      simple: true,
+      answer: {
+        ...simple,
+        direct_answer: "| Supplier | Open Balance |\n| --- | --- |\n| Apex | $12,000 |",
+      },
+    };
+
+    render(<AnswerCard turn={done} />);
+
+    await userEvent.click(screen.getByTestId("answer-copy-md"));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0][0]).toContain("What do we owe our top suppliers?");
+    expect(writeText.mock.calls[0][0]).toContain("| Apex | $12,000 |");
+
+    await userEvent.click(screen.getAllByTestId("table-copy-md-btn")[0]);
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(writeText.mock.calls[1][0]).toContain("| Supplier | Open Balance |");
+
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
+    const portCharts = screen.getByTestId("answer-port-charts");
+    expect(portCharts).toHaveAttribute("href", "/insights?port=1");
+    await userEvent.click(portCharts);
+    expect(peekInsightsPort()?.question).toBe("What do we owe our top suppliers?");
+
+    if (!screen.queryByTestId("answer-port-switch")) {
+      await userEvent.click(screen.getByTestId("answer-more-actions"));
+    }
+    const portSwitch = screen.getByTestId("answer-port-switch");
+    expect(portSwitch).toHaveAttribute("href", "/assist?tab=switches&port=1");
+    await userEvent.click(portSwitch);
+    expect(peekAssistPort()?.mode).toBe("switch");
+    expect(peekAssistPort()?.instruction).toContain("What do we owe our top suppliers?");
+
+    clearInsightsPort();
+    clearAssistPort();
+  });
+
+  it("wires AskDisplaySwitcher onto structured Ask answers and honors requested display_format", async () => {
+    const user = userEvent.setup();
+    const structuredTurn: Turn = {
+      id: "t-switch-1",
+      question: "Show overdue POs",
+      phase: "done",
+      streamed: "",
+      simple: true,
+      request: {
+        files: [],
+        extra: { mode: "builder", display_format: "brief" },
+      },
+      answer: {
+        ...simple,
+        cited: [],
+        direct_answer: "Here is the breakdown.\n\n| PO | Supplier | Days Late |\n| --- | --- | --- |\n| PO-1001 | Apex | 12 |\n| PO-1002 | West | 5 |",
+      },
+    };
+
+    const { rerender } = render(<AnswerCard turn={structuredTurn} />);
+    expect(screen.getByTestId("ask-display-switcher")).toBeInTheDocument();
+    expect(screen.getByTestId("display-tab-brief")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("display-panel-brief").querySelector("table")).not.toBeNull();
+    expect(screen.getByTestId("answer-copy-md")).toBeInTheDocument();
+    await user.click(screen.getByTestId("answer-more-actions"));
+    expect(screen.getByTestId("answer-port-charts")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-port-switch")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("display-tab-table"));
+    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-1001");
+    expect(screen.getByTestId("answer-copy-md")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("display-tab-cards"));
+    expect(screen.getByTestId("display-card-0")).toHaveTextContent("PO-1001");
+
+    const tableDefaultTurn: Turn = {
+      ...structuredTurn,
+      id: "t-switch-2",
+      request: {
+        files: [],
+        extra: { mode: "fast", display_format: "table" },
+      },
+    };
+    rerender(<AnswerCard turn={tableDefaultTurn} />);
+    expect(screen.getByTestId("display-tab-table")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-1002");
   });
 });

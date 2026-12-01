@@ -61,6 +61,7 @@ READY_ACTIVE_SECONDS = 1800
 # reads is on disk, so nothing is lost but its in-memory caches (11-22: 1.3 GB resident and
 # 6.2 GB swapped 30 min after start, against 2.2 GB for the API itself)
 WARM_MEMORY_MB = 3072
+WARM_HARD_MULTIPLIER = 1.05  # recycle even while busy past 1.05x limit (~3.2 GB) so warm never balloons into swap
 MEMORY_CHECK_SECONDS = 30.0
 RECYCLE_EXIT = 75          # the child's exit code when it ended for its memory
 # a child that ended for its memory sooner than this after its start is not replaced (its
@@ -72,7 +73,7 @@ MIN_CHILD_SECONDS = 120.0
 WARM_WORKSPACES = 4
 # read workers of the warm-up process (``PLX_WARM_READ_WORKERS``): each is a runtime of its
 # own (~0.3-0.5 GB), so a few, not one per core
-WARM_READ_WORKERS = 3
+WARM_READ_WORKERS = 2
 # Postgres sessions the warm-up process may hold at once (``PLX_WARM_PG_SESSIONS``; its
 # read and check workers' stores, probes and pools together: ``pool.session_budget``). A
 # pass unbounded held the API's whole share of the role's 100 (11-21 9:14 AM ET), so the
@@ -422,20 +423,36 @@ def idle(backend: Any) -> bool:
 
 def recycle_when_large(backend: Any, stop: threading.Event, warmed: Any,
                        limit_mb: Optional[int] = None, every: float = MEMORY_CHECK_SECONDS,
-                       memory: Callable[[], Optional[int]] = own_memory_mb) -> bool:
+                       memory: Callable[[], Optional[int]] = own_memory_mb,
+                       hard_limit_mb: Optional[int] = None) -> bool:
     """Wait until this process is past ``limit_mb`` (``memory_limit_mb``) with its first
-    pass kept and nothing read now (``idle``), then True (the caller ends the process with
-    ``RECYCLE_EXIT``, and the API starts a fresh one); False once ``stop`` is set."""
+    pass kept and nothing read now (``idle``), or past ``hard_limit_mb`` (when set by
+    ``child()``) even if a long background weekly review is still running, then True (the
+    caller ends the process with ``RECYCLE_EXIT``, and the API starts a fresh one); False
+    once ``stop`` is set."""
+    from .serving import trim_allocator
     limit = memory_limit_mb() if limit_mb is None else limit_mb
     while not stop.wait(every):
         if warmed is not None and warmed.value != 1:
             continue
         used = memory()
-        if used is None or used < limit or not idle(backend):
+        if used is None:
             continue
-        LOG.warning("warm-up process at %d MB (limit %d MB) with its reads done: it ends "
-                    "and a fresh one starts", used, limit)
-        return True
+        if used >= int(limit * 0.5):
+            trim_allocator()
+            used = memory()
+            if used is None:
+                continue
+        if used < limit:
+            continue
+        if idle(backend):
+            LOG.warning("warm-up process at %d MB (limit %d MB) with its reads done: it ends "
+                        "and a fresh one starts", used, limit)
+            return True
+        if hard_limit_mb is not None and used >= hard_limit_mb:
+            LOG.warning("warm-up process at %d MB (hard limit %d MB) while busy: recycling "
+                        "to keep API cgroup out of swap", used, hard_limit_mb)
+            return True
     return False
 
 
@@ -555,7 +572,9 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
             backend.watch_generation(stop, rewarm_seconds=REWARM_SECONDS)
 
         def recycle() -> None:
-            if recycle_when_large(backend, stop, warmed):
+            lim = memory_limit_mb()
+            hard = max(lim + 512, int(lim * WARM_HARD_MULTIPLIER))
+            if recycle_when_large(backend, stop, warmed, limit_mb=lim, hard_limit_mb=hard):
                 recycled.set()
                 backend.stop()
 

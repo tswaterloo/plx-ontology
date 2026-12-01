@@ -1066,11 +1066,20 @@ def record_note(values: Mapping[str, Sequence[Any]], lines: Any, fm_lines: Any =
     return ", ".join(parts) or "no status recorded"
 
 
-def describe(po: "PoRead", limit: int = 400) -> str:
+def describe(po: "PoRead", limit: int = 600) -> str:
     """What the PO's records say, record by record (``record_note``), as this reader read
     them: the evidence an undecided status rests on, so the reason is actionable."""
     text = "; ".join(dict.fromkeys(record_note(*note) for note in po.notes))
-    return text if len(text) <= limit else text[:limit - 1].rstrip(" ,;") + "…"
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    # Never slice mid-clause or mid-word (e.g. "; FileMaker"); trim back to a clean boundary.
+    for sep in ("; ", ", ", " "):
+        idx = cut.rfind(sep)
+        if idx >= limit // 2:
+            cut = cut[:idx]
+            break
+    return cut.rstrip(" ,;") + "…"
 
 
 # A side's receipt state, as the two systems are compared: fully received (a Portal or FM
@@ -1563,19 +1572,27 @@ class DateDefaults:
             "(SELECT value FROM json_each(?)) AND v.superseded_at IS NULL AND v.value IS NOT "
             "NULL AND v.value <> ''", (PO_TYPE, LINE_TYPE, json.dumps(props))).fetchall()
         # each record's own days (a line's are its order's), counts only: the provenance
-        # a bulk day needs to be a default (``of_pairs``)
-        own: dict[str, list[Any]] = defaultdict(list)
-        for oid, value in conn.execute(
-                "SELECT o.object_id, v.value FROM objects o JOIN object_values v "
-                "ON v.object_id = o.object_id WHERE o.object_type = ? AND v.property IN "
-                "(SELECT value FROM json_each(?)) AND v.superseded_at IS NULL AND v.value "
-                "IS NOT NULL", (PO_TYPE, json.dumps(OWN_DAY_PROPS))):
-            own[oid].append(value)
+        # a bulk day needs to be a default (``of_pairs``). Narrow the link and order-day
+        # lookups strictly to the lines/orders that actually hold a candidate date value.
+        line_ids = sorted({oid for oid, _prop, _val in rows if oid.startswith(LINE_TYPE + ":")})
         order_of: dict[str, str] = {}
-        for line, order in conn.execute(
-                "SELECT from_object, to_object FROM links WHERE link_type = ? "
-                "AND superseded_at IS NULL", (LINE_OF,)):
-            order_of.setdefault(line, order)
+        if line_ids:
+            for line, order in conn.execute(
+                    "SELECT from_object, to_object FROM links WHERE link_type = ? "
+                    "AND from_object IN (SELECT value FROM json_each(?)) "
+                    "AND superseded_at IS NULL", (LINE_OF, json.dumps(line_ids))):
+                order_of.setdefault(line, order)
+        po_ids = sorted({order_of.get(oid, oid) for oid, _prop, _val in rows
+                         if order_of.get(oid, oid).startswith(PO_TYPE + ":")})
+        own: dict[str, list[Any]] = defaultdict(list)
+        if po_ids:
+            for oid, value in conn.execute(
+                    "SELECT v.object_id, v.value FROM object_values v "
+                    "WHERE v.object_id IN (SELECT value FROM json_each(?)) "
+                    "AND v.property IN (SELECT value FROM json_each(?)) "
+                    "AND v.superseded_at IS NULL AND v.value IS NOT NULL",
+                    (json.dumps(po_ids), json.dumps(OWN_DAY_PROPS))):
+                own[oid].append(value)
         made = cls.of_pairs((prop, binding_of(oid) or "", value,
                              own.get(order_of.get(oid, oid), ()))
                             for oid, prop, value in rows)
@@ -2524,19 +2541,32 @@ class ToolSource:
     that principal's, filtered and marked by the served host. A listing the tool does not
     say is complete, or that withholds a record, is unread (twins: blind)."""
 
-    def __init__(self, call: Callable[[str, dict], Mapping[str, Any]]) -> None:
+    def __init__(self, call: Callable[[str, dict], Mapping[str, Any]], *,
+                 spread: Callable[..., list[Any]] | None = None) -> None:
         self.call = call
+        self.spread = spread
+
+    def _run_many(self, tasks: Sequence[Callable[[Callable[[str, dict], Mapping[str, Any]]], Any]]
+                  ) -> list[Any]:
+        if self.spread is not None and len(tasks) > 1:
+            results = self.spread(self.call, list(tasks), lambda: False)
+            if len(results) == len(tasks):
+                return results
+        return [task(self.call) for task in tasks]
 
     def _around(self, oid: str, link: str, direction: str, prefix: str,
-                floor: str | None = None) -> tuple[list[str] | None, bool]:
+                floor: str | None = None,
+                call: Callable[[str, dict], Mapping[str, Any]] | None = None
+                ) -> tuple[list[str] | None, bool]:
         """The object ids of ``prefix`` one hop away, every page; (None, withheld) when
         the listing is not complete for this reader."""
         from operating import ontology_tools_traverse as tt
 
+        do_call = self.call if call is None else call
         ids: list[str] = []
         cursor = None
         for _ in range(PAGES):
-            page = self.call("plx.around", {
+            page = do_call("plx.around", {
                 "from": oid, "limit": 50, "path": [{"link_type": link, "direction": direction}],
                 **({"tier_floor": floor} if floor else {}),
                 **({"cursor": cursor} if cursor else {})})
@@ -2562,18 +2592,22 @@ class ToolSource:
     def twins(self, oid: str) -> tuple[list[str], bool, list]:
         members, frontier, blind = [oid], [oid], False
         while frontier and len(members) <= MAX_TWINS:
+            tasks = [
+                (lambda call, m=member, d=direction: self._around(
+                    m, SAME_RECORD, d, f"{PO_TYPE}:", SETTLED[-1], call=call))
+                for member in frontier
+                for direction in ("forward", "reverse")
+            ]
             nxt = []
-            for member in frontier:
-                for direction in ("forward", "reverse"):
-                    found, _ = self._around(member, SAME_RECORD, direction, f"{PO_TYPE}:",
-                                            SETTLED[-1])
-                    if found is None:
-                        blind = True
-                        continue
-                    for twin in found:
-                        if twin not in members and not compared_twin(member, twin):
-                            members.append(twin)
-                            nxt.append(twin)
+            for idx, (found, _) in enumerate(self._run_many(tasks)):
+                member = frontier[idx // 2]
+                if found is None:
+                    blind = True
+                    continue
+                for twin in found:
+                    if twin not in members and not compared_twin(member, twin):
+                        members.append(twin)
+                        nxt.append(twin)
             frontier = nxt
         if frontier:
             blind = True   # more twins than read: never decided from a part
@@ -2583,12 +2617,16 @@ class ToolSource:
         """The records a firm twin link joins to a member (``plx.around`` at the
         ``corroborated`` floor, this principal's), their dates read, never their status;
         a listing this principal cannot read in full finds none."""
+        tasks = [
+            (lambda call, m=member, lnk=link, d=direction: self._around(
+                m, lnk, d, f"{PO_TYPE}:", FIRM, call=call))
+            for member in members
+            for link in TWIN_LINKS
+            for direction in _directions(link, member)
+        ]
         out: list[str] = []
-        for member in members:
-            for link in TWIN_LINKS:
-                for direction in _directions(link, member):
-                    found, _ = self._around(member, link, direction, f"{PO_TYPE}:", FIRM)
-                    out += [t for t in found or () if t not in members and t not in out]
+        for found, _ in self._run_many(tasks):
+            out += [t for t in found or () if t not in members and t not in out]
         return out, []
 
     def values(self, oid: str) -> tuple[dict[str, list[Any]], list, bool]:
@@ -2691,16 +2729,18 @@ class ToolSource:
                     out.append((rank_of(member), day_of(raw), (member, raw)))
         return out
 
-    def _edges(self, oid: str, link: str, direction: str, floor: str
+    def _edges(self, oid: str, link: str, direction: str, floor: str,
+               call: Callable[[str, dict], Mapping[str, Any]] | None = None
                ) -> list[dict[str, Any]] | None:
         """Every ``link`` edge one hop from ``oid`` this principal reads, every page; None
         when the listing is withheld in part or not complete (never decided from a part)."""
         from operating import ontology_tools_traverse as tt
 
+        do_call = self.call if call is None else call
         edges: list[dict[str, Any]] = []
         cursor = None
         for _ in range(PAGES):
-            page = self.call("plx.around", {
+            page = do_call("plx.around", {
                 "from": oid, "limit": 50, "path": [{"link_type": link, "direction": direction}],
                 "tier_floor": floor, **({"cursor": cursor} if cursor else {})})
             page = tt.with_leads(page)   # lead-only edges come back apart; tiers kept
@@ -2720,16 +2760,19 @@ class ToolSource:
         """Every confirmation link (``CONFIRMATION_LINKS``) to a member at any tier down to
         a lead, as ``StoreSource.confirm_links`` lists them; None when a listing is not
         read whole for this principal."""
+        pairs = [(member, link) for member in members for link in CONFIRMATION_LINKS]
+        tasks = [
+            (lambda call, m=member, lnk=link: self._edges(m, lnk, "reverse", "lead", call=call))
+            for member, link in pairs
+        ]
         out: list[dict[str, Any]] = []
-        for member in members:
-            for link in CONFIRMATION_LINKS:
-                edges = self._edges(member, link, "reverse", "lead")
-                if edges is None:
-                    return None
-                out += [{"link_type": link, "from_object": e.get("from"), "to_object": member,
-                         "tier": e.get("tier"), "markings": e.get("markings") or []}
-                        for e in edges if e.get("to") == member
-                        and isinstance(e.get("from"), str)]
+        for (member, link), edges in zip(pairs, self._run_many(tasks)):
+            if edges is None:
+                return None
+            out += [{"link_type": link, "from_object": e.get("from"), "to_object": member,
+                     "tier": e.get("tier"), "markings": e.get("markings") or []}
+                    for e in edges if e.get("to") == member
+                    and isinstance(e.get("from"), str)]
         return out
 
     def colliding(self, members: Sequence[str]) -> bool:

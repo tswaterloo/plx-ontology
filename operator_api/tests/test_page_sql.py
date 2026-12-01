@@ -534,12 +534,12 @@ class PageDoor(unittest.TestCase):
             screens, reader = self.screens(FULL)
             got = ps.choices(screens, reader, every)
             self.assertEqual(sorted(c.open_url for c in got),
-                             sorted([ps.account_url("purchase_order", mh),
-                                     ps.account_url("purchase_order", h)]))
+                             sorted([ps.account_url("purchase_order", mh, record=mids[0]),
+                                     ps.account_url("purchase_order", h, record=ids[0])]))
             self.assertEqual(sorted(c.label.split(" ")[0] for c in got), ["PO-L00", "PO-L01"])
             ops_screens, ops_reader = self.screens(OPS)
             mine = ps.choices(ops_screens, ops_reader, every)
-            self.assertEqual([c.open_url for c in mine], [ps.account_url("purchase_order", h)])
+            self.assertEqual([c.open_url for c in mine], [ps.account_url("purchase_order", h, record=ids[0])])
             self.assertNotIn(mh, repr(mine))
             page = ps.choices_page(ops_screens, ops_reader, "purchase_order", "PO-L0", every)
             self.assertEqual((page.status.state, len(page.choices)), ("choose", 1))
@@ -630,7 +630,7 @@ class PageDoor(unittest.TestCase):
         undated = status == "open" and requested is None and promised is None
         self.assertEqual("No date on record" in (labels.get("Needed by") or ""), undated)
         if total is not None and total == 0:
-            self.assertIn("Not on record", labels.get("Total", ""))
+            self.assertIn("No price on record", labels.get("Total", ""))
 
     def test_a_record_id_opens_its_rows_page_only_for_a_reader_who_may_read_it(self):
         """A link naming a record (the old record page's id) opens the page of the door's
@@ -1506,9 +1506,10 @@ class RoutingLatenessAndCosAlerts(unittest.TestCase):
         }
         self.assertFalse(ps._drop_reply_alert(real_cos, now=now))
 
-    def test_copy_of_record_so_and_bc_only_po_suppress_days_late_consistently(self):
+    def test_copy_of_record_so_and_late_bc_only_po_days_late_consistently(self):
         self.assertIsNone(ps._sales_order_live_days_late({"status": "open", "open_state": "copy_of_record", "days_late": 42}))
-        self.assertIsNone(ps._purchase_order_live_days_late({"status": "open", "verdict": "late", "source_systems": "bc", "days_late": 133}))
+        # Genuinely overdue BC-only POs (e.g. PO100109, $664k Croda) keep live days_late
+        self.assertEqual(ps._purchase_order_live_days_late({"status": "open", "verdict": "late", "source_systems": "bc", "days_late": 133}), 133)
         self.assertIsNone(ps._purchase_order_live_days_late({"status": "open", "verdict": "late", "handle": "bc://po/100109", "days_late": 133}, {"bc://po/100109"}))
         self.assertEqual(ps._purchase_order_live_days_late({"status": "open", "verdict": "late", "source_systems": "bc,portal", "days_late": 14}), 14)
 

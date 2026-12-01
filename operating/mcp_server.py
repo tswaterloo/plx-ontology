@@ -306,7 +306,7 @@ def _home_answer(inbox: dict[str, Any], kinds: tuple[str, ...], limit: Any,
     unjudged = any(rule["not_evaluated"] != 0 for rule in rules
                    if rule["rule"] not in not_run)
     stamp = lambda value: value if isinstance(value, str) else None  # noqa: E731
-    limit = limit if type(limit) is int and 1 <= limit <= 50 else HOME_LIMIT
+    limit = min(limit, 50) if type(limit) is int and limit >= 1 else HOME_LIMIT
 
     run_at = stamp(inbox.get("run_at"))
     age = _inbox_age(run_at, now)

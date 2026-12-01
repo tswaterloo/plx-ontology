@@ -6,9 +6,8 @@
 // so in plain words; nothing is guessed or filled in.
 
 import kinds from "./record-kinds.json";
-import { blockedWords } from "./record";
+import { blockedWords, emptyFactValue, factMap, factValue, groupRelated, isTechnicalFact, moneyText, type RecordFact } from "./record";
 import { formatDateTime, objectHref, readable, recordLabel, typeLabel } from "./format";
-import { factMap, factValue, groupRelated, moneyText, type RecordFact } from "./record";
 import type { ObjectPage, ObjectRef } from "./types";
 
 type PropRole = "money" | "aging" | "person" | "party" | "account" | "status" | "text" | "when" | "other";
@@ -115,10 +114,18 @@ export function kindSections(obj: ObjectPage): KindSection[] | null {
       .filter(([, p]) => roles.includes(p.role))
       .flatMap(([name, p]) => {
         const fact = f.get(name);
-        return fact && fact.value !== "" ? [{ name, fact, role: p.role }] : [];
+        if (!fact) return [];
+        const fv = factValue(fact.value);
+        if (emptyFactValue(fv) || isTechnicalFact(name, fact.label, fv)) return [];
+        return [{ name, fact, role: p.role }];
       });
   const plain = (...roles: PropRole[]): KindRow[] =>
-    byRole(...roles).map(({ fact, role }) => ({ label: fact.label, value: role === "money" ? (moneyText(fact.value, currency) ?? fact.value) : role === "when" || role === "aging" ? timeText(fact.value) : blockedWords(fact.label, readable(fact.value)) }));
+    byRole(...roles)
+      .map(({ fact, role }) => ({
+        label: fact.label,
+        value: role === "money" ? (moneyText(fact.value, currency) ?? factValue(fact.value)) : role === "when" || role === "aging" ? timeText(fact.value) : blockedWords(fact.label, factValue(fact.value) || readable(fact.value)),
+      }))
+      .filter((r) => !emptyFactValue(r.value));
   const people = (): KindRow[] => {
     const rows = byRole("person").flatMap(({ fact }) => personRows(fact.label, peopleIn(fact.value), refs));
     const seen = new Set(rows.map((r) => r.value.toLowerCase()));

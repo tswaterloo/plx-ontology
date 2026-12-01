@@ -475,10 +475,15 @@ def inflate(packed: bytes) -> bytes | None:
     return content
 
 
+_LOG = logging.getLogger(__name__)
+
+
 def read_blob(blobs: str | Path, digest: Any) -> bytes | None:
     """Content-addressed bytes of a capture store's blob directory, re-hashed; None when
     missing (or dropped), altered or not a SHA-256. The bytes form is read first; only
-    when it does not exist, the compressed form."""
+    when it does not exist, the compressed form. ``PermissionError`` is logged with path
+    and errno and re-raised so callers never silently misclassify a permission failure as
+    missing/no_text."""
     if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
         return None
     try:
@@ -486,8 +491,17 @@ def read_blob(blobs: str | Path, digest: Any) -> bytes | None:
     except FileNotFoundError:
         try:   # loose or packed (``integrations.blob_pack``)
             content = inflate(blob_pack.read(blobs, digest, COMPRESSED_SUFFIX))
+        except PermissionError as exc:
+            _LOG.warning("read_blob permission denied: path=%s errno=%s",
+                         exc.filename or blob_path(blobs, digest, COMPRESSED_SUFFIX),
+                         exc.errno)
+            raise
         except (OSError, sqlite3.Error):
             return None
+    except PermissionError as exc:
+        _LOG.warning("read_blob permission denied: path=%s errno=%s",
+                     exc.filename or blob_path(blobs, digest), exc.errno)
+        raise
     except OSError:
         return None
     return content if content is not None and sha256(content).hexdigest() == digest else None
@@ -534,12 +548,15 @@ def write_dropped(blobs: str | Path, digest: str, size: int, readings: Mapping[s
                 "readings_sha256": _readings_sha256(readings)}
     packed = zlib.compress(json.dumps(document, sort_keys=True, ensure_ascii=False
                                       ).encode("utf-8"), 6)
+    from .capture_store import BLOB_FILE_MODE, blob_dir_mode
     target = blob_path(blobs, digest, DROPPED_SUFFIX)
-    target.parent.mkdir(exist_ok=True, mode=0o700)
+    target.parent.mkdir(exist_ok=True, mode=0o750)
+    os.chmod(target.parent, blob_dir_mode(target.parent))
     temporary = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(packed)
+    os.chmod(temporary, BLOB_FILE_MODE)
     os.replace(temporary, target)
     return len(packed)
 
@@ -553,6 +570,10 @@ def read_dropped(blobs: str | Path, digest: Any) -> dict[str, Any] | None:
     try:
         raw = inflate(blob_path(blobs, digest, DROPPED_SUFFIX).read_bytes())
         document = None if raw is None else json.loads(raw.decode("utf-8"))
+    except PermissionError as exc:
+        _LOG.warning("read_dropped permission denied: path=%s errno=%s",
+                     exc.filename or blob_path(blobs, digest, DROPPED_SUFFIX), exc.errno)
+        raise
     except (OSError, ValueError):
         return None
     if not isinstance(document, dict) or document.get("format") != DROPPED_FORMAT \
@@ -595,8 +616,6 @@ def ocr_digest(row: Mapping[str, Any]) -> str | None:
 
 _T = TypeVar("_T")
 
-
-_LOG = logging.getLogger(__name__)
 
 # The extractor's bounds (``document_understanding``, ``xlsx_extract``): the same bytes
 # exceed them on every read, so a read that hit one is unreadable for good and remembered
@@ -717,6 +736,8 @@ class ReadingMemo(Generic[_T]):
                 found = read()
             except NotRemembered as exc:
                 return exc.value
+            except PermissionError:
+                raise
             except Exception as exc:  # noqa: BLE001 - a failed read is no result
                 kind = _failed(exc, f"memo key {_digest_of(key)}")
                 if kind != "limit":

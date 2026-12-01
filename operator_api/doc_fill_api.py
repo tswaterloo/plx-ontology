@@ -76,10 +76,12 @@ _FILL = re.compile(r"\b(?:fill(?:\s+(?:in|out))?|complete)\b(?!\s+(?:me|us)\b)",
 _RECORDISH = re.compile(r"(?:\b([A-Za-z]{1,12})[ #:.-]{0,3})?\b([A-Za-z]{0,6}[-#]?\d{3,}"
                         r"[A-Za-z0-9-]*)\b")
 _ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+")
-_SYSTEM = {"bc": "BC", "graph-mail": "Email", "sharepoint": "File", "api": "Portal",
-           "portal": "Portal", "sage": "Sage", "filemaker": "FileMaker", "mc": "MC",
-           "teams": "Teams"}
-MAX_LOOKUPS = 3
+_SYSTEM = {"bc": "BC", "graph-mail": "Email", "mail": "Email", "sharepoint": "File",
+           "sharepoint-list": "File", "api": "Portal", "portal": "Portal", "sage": "Sage",
+           "filemaker": "FileMaker", "fm": "FileMaker", "mc": "MC", "teams": "Teams",
+           "teams-chat": "Teams", "teams-channel": "Teams", "calendar-event": "Calendar",
+           "calendar": "Calendar", "planner-task": "Planner", "planner": "Planner"}
+MAX_LOOKUPS = 10
 
 
 # a record property or form field that holds a card's number, security code or expiry
@@ -257,7 +259,7 @@ class DocFillMixin:
         def opens(handle: str) -> str:
             return f"/source?handle={quote(handle, safe='')}"
         shown = [m.FillField(
-            label=clean(f.label, guard, 200) or "", before=clean(f.before, guard, 400) or "",
+            label=clean(f.label, guard, 300) or "", before=clean(f.before, guard, 1200) or "",
             after=f.after, status=f.status, reason=f.reason,
             citation=m.FillCitation(record=f.citation.record, field=f.citation.field,
                                     source=f.citation.source,
@@ -266,7 +268,7 @@ class DocFillMixin:
         return m.InstructFill(
             name=new_name, original=files.file_name(name, kind) if name else new_name,
             kind=kind, record=ref, counts=result.counts(), fields=shown,
-            notes=list(result.notes)[:10], digest_before=result.digest_before,
+            notes=list(result.notes)[:50], digest_before=result.digest_before,
             digest_after=result.digest_after, size=len(result.data or b""),
             download_url=download_url,
             upload_id=upload_id, folder=target.folder if target else None, reply=reply)

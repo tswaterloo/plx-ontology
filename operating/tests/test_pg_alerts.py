@@ -899,7 +899,7 @@ class AlertRules(unittest.TestCase):
         base = dt.date(2026, 11, 17) - dt.timedelta(days=200)
         for i in range(6):
             self.put("sales_orders", f"b{i}", customer_handle="big", status="closed",
-                     order_type="order", value=Decimal(1000), value_currency="CAD",
+                     order_type="order", value=Decimal(4000), value_currency="CAD",
                      order_date=base + dt.timedelta(days=i))
         self.put("sales_orders", "now", customer_handle="big", status="closed",
                  value=Decimal(1), value_currency="CAD", order_date=dt.date(2026, 11, 10))
@@ -926,15 +926,15 @@ class AlertRules(unittest.TestCase):
         base = dt.date(2026, 11, 17) - dt.timedelta(days=300)
         for i in range(4):
             self.put("sales_orders", f"b{i}", customer_handle="big", status="closed",
-                     order_type="order", value=Decimal(100), value_currency="CAD",
+                     order_type="order", value=Decimal(1000), value_currency="CAD",
                      order_date=base + dt.timedelta(days=i))
         self.put("sales_orders", "now", customer_handle="big", status="closed",
-                 value=Decimal(90), value_currency="CAD", order_date=dt.date(2026, 11, 10))
+                 value=Decimal(900), value_currency="CAD", order_date=dt.date(2026, 11, 10))
         self.assertEqual(self.fire("customer_demand_drop")["customer_demand_drop"]["open"], 0)
         # two old open headers, never invoiced: without the rule they make it a "drop"
         for i in range(2):
             self.put("sales_orders", f"stale{i}", customer_handle="big", status="open",
-                     value=Decimal(5000), value_currency="CAD",
+                     value=Decimal(15000), value_currency="CAD",
                      order_date=base + dt.timedelta(days=10))
         out = self.fire("customer_demand_drop")["customer_demand_drop"]
         self.assertEqual((out["open"], out["skipped"]), (0, {"stale_open_order": 2}))
@@ -952,10 +952,16 @@ class AlertRules(unittest.TestCase):
     def test_customer_demand_drop(self):
         self.put("customers", "big", name="Big Co")
         self.put("customers", "small", name="Small Co")
+        self.put("customers", "tiny_ymca", name="Tiny YMCA")
         base = dt.date(2026, 11, 17) - dt.timedelta(days=200)
         for i in range(6):
             self.put("sales_orders", f"b{i}", customer_handle="big", status="closed",
-                     order_type="order", value=Decimal(1000), value_currency="CAD",
+                     order_type="order", value=Decimal(4000), value_currency="CAD",
+                     order_date=base + dt.timedelta(days=i))
+        # Tiny ~$1,100/quarter ($4,500/year) account must NOT alert
+        for i in range(6):
+            self.put("sales_orders", f"y{i}", customer_handle="tiny_ymca", status="closed",
+                     order_type="order", value=Decimal(750), value_currency="CAD",
                      order_date=base + dt.timedelta(days=i))
         self.put("sales_orders", "s0", customer_handle="small", status="closed",
                  value=Decimal(10), value_currency="CAD", order_date=base)
@@ -978,7 +984,7 @@ class AlertRules(unittest.TestCase):
                                         "WHERE rule = 'customer_demand_drop'").fetchone()[0]
         self.assertIn("Big Co ordered CAD 100.00 in the last 90 days against a usual CAD", low_summary)
         self.put("sales_orders", "b-back", customer_handle="big", status="open",
-                 value=Decimal(5000), value_currency="CAD", order_date=dt.date(2026, 11, 1))
+                 value=Decimal(10000), value_currency="CAD", order_date=dt.date(2026, 11, 1))
         self.assertEqual(self.fire("customer_demand_drop")["customer_demand_drop"]["resolved"], 1)
 
     # ------------------------------------------------------------------ needs_my_reply
@@ -1198,6 +1204,18 @@ class AlertRules(unittest.TestCase):
         self.assertFalse(al.is_legacy_stale_order_alert(
             rule="po_late", since="2026-11-01T00:00:00Z", now=dt.date(2026, 11, 17),
         ))
+
+    def test_needs_my_reply_sql_compiles_and_filters_quoted_auto_subjects(self):
+        sql = al.rule_sql(al.NEEDS_MY_REPLY, S, DAY)
+        self.assertIn("''", sql)
+        self.mail("m-real", subject="Updated quote for Q2")
+        self.mail("m-share-dq", subject='Alice shared "Budget 2026" with you')
+        self.mail("m-share-sq", subject="Alice shared 'Budget 2026' with you")
+        self.mail("m-headcount", subject="Morning headcount logged")
+        self.mail("m-order-conf", subject="Order confirmation for #PO-12345")
+        out = self.fire("needs_my_reply")["needs_my_reply"]
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(set(self.rows("needs_my_reply")), {"m-real"})
 
 
 if __name__ == "__main__":

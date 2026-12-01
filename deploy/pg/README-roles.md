@@ -31,6 +31,65 @@ is a loader's job; neither runs anything as a superuser. The live database does 
 `plx_no_code_expr` yet: it comes with the next run of the file (the quiet-window step below),
 before any unit logs in as the loader.
 
+## Row-level security (part E of the data-protection plan): built, OFF
+
+`operating/pg/rls.py` (no migration: the business and comms tables are re-created by their
+builds, so the policies are kept by code). OFF until someone runs `enable`; none of the
+commands below has been run on the served database.
+
+| Command (a superuser login, `--dsn`) | What it does |
+|---|---|
+| `python3 -m operating.pg.rls status` | switch, roles, per table RLS / policies / reader grant, drift (`problems`; exit 1 when any) |
+| `python3 -m operating.pg.rls sql` | prints every policy statement (review aid; runs nothing) |
+| `python3 -m operating.pg.rls apply` | roles, the reader role's grants, policies; no effect on any read while RLS is off |
+| `python3 -m operating.pg.rls enable` | `apply`, RLS on per enforced table (short lock each), then `ALTER DATABASE plx SET plx.rls = 'on'` (`ts_match_vq` LEAKPROOF only if a word index is enforced: none today) |
+| `python3 -m operating.pg.rls disable` | switch off first, then RLS off per table (policies kept) |
+| `python3 -m operating.pg.rls drop` | `disable`, policies dropped, the reader role's grants revoked, `ts_match_vq` NOT LEAKPROOF |
+
+Policies are made for: `biz.emails`, `attachments`, `teams_messages`, `sharepoint_files`,
+`meetings`, `meeting_transcripts` (the reader's held comms units), `biz.comm_text` (its
+message's row), every class-guarded `biz` table (the door's held classes: records,
+record_links, page_items, sales_*, purchase_*, customers, suppliers, measure_values ...),
+`ontology.text_fields` (its object's audience key and marking set), `ontology.text_chunks` and
+`ontology.chunk_words` (their field's), `search.chunks` and `search.entities` (audience key and
+held markings, as `retrievers.PERM`).
+
+`enable` turns RLS on only where it costs no read any time (owner bar 11-30: every compared
+read at or below today's p50 and p90, same rows): the class-guarded `biz` tables, `search.*`
+and (12-01) the six comms tables. The comms rule is `unit OPERATOR(plx_rls.<@) <held units as an
+int4multirange>`: an operator whose planner estimate is a constant (0.995), so a reader's
+statement keeps the plan the API's role gets (the 11-30 form, `unit = ANY(int4[])`, let the
+planner size the reader's share and a staff mail search read all text fields: minutes instead
+of seconds). What the search reads of the whole table (date floors, whether a handle is a
+message, a word's estimate) it reads through `plx_rls` (dates views, `<schema>_words_rows`),
+never under the reader's policy. `comm_text` and the text/word indexes keep their policies but
+stay off (`rls.NOT_ENFORCED*`): their rules join every matched row to its message or object, a
+lookup per matched row; they come on with a `unit` column of their own (a comms train), each
+with its own measured pass.
+
+Roles: `plx_rls_reader` (NOLOGIN, never BYPASSRLS) is what the API switches to for a reader's
+own-table transaction (the mail and Teams search and open); `plx_rls_full` holds a
+`USING (true)` policy on every covered table and its members keep full access:
+`plx_api`, `plx_eval` (outside a reader's transaction: workers, Assist, Autopilot, Insights),
+`plx_loader`, `plx_owner`, `plx_standby`. They are granted `WITH INHERIT TRUE`: `plx_api`,
+`plx_eval` and `plx_owner` are NOINHERIT, and a plain grant would leave them under a
+default-deny with RLS on (`enable` refuses when a member would not hold the policy).
+Superusers (the host user: coding agents and ops; `postgres`) and table owners bypass RLS.
+Revoking the members' full access later is one statement:
+`REVOKE plx_rls_full FROM plx_api, plx_eval, plx_loader, plx_owner, plx_standby;`
+(agents' superuser login is separate: `ALTER ROLE <host user> NOSUPERUSER`, owner's call).
+
+The guarded views (`biz_sql`, `biz_page`, `biz_person`) are owned by the superuser, so RLS
+does not apply through them: they already are the database door for plx.sql and pages.
+
+Builds: a swap's new table carries no policy. `sql_views.drop` drops the `comm_text` reader
+policy before a comms swap (it reads the comms table and would block the swap's DROP of the
+old one) and `sql_views.make` puts the policy, RLS and the reader grant back while the switch
+is on (`rls.unfollow` / `rls.follow`). Both run in the build's superuser session (the
+`plx_no_code` trigger refuses policy DDL to anyone else). A session reads the switch it
+started with: after `enable` or `disable`, `plx-release restart` (warm switch) moves the API's
+pooled sessions. Emergency stop for one process: `PLX_PG_RLS=off`.
+
 ## Logging in as a role: peer maps
 Each OS user maps to the role in `pg_ident.conf`, and a `pg_hba.conf` line above the generic
 `local all all peer` uses the map:

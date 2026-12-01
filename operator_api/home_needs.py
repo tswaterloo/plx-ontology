@@ -73,7 +73,21 @@ STALE_MC_TASK_DAYS = 21
 FRESH_ACTIVITY_DAYS = 14
 STALE_DUE_BEFORE_OPENED_DAYS = 7
 LEGACY_ZOMBIE_DAYS = 365
-FINANCIALS_EVENTS = frozenset({"price_below_cost", "customer_price_drop", "customer_demand_drop", "price_below_typical"})
+PRICING_EVENTS = frozenset({
+    "price_below_cost",
+    "price_below_typical",
+    "negative_margin",
+    "margin_erosion",
+    "customer_price_drop",
+})
+FINANCIALS_EVENTS = frozenset({
+    "price_below_cost",
+    "customer_price_drop",
+    "customer_demand_drop",
+    "price_below_typical",
+    "negative_margin",
+    "margin_erosion",
+})
 HOLD_EVENTS = frozenset({"lot_on_hold", "quality_hold_aging", "qc_hold", "batch_hold", "order_hold"})
 QC_HOLD_EVENTS = frozenset({"quality_hold", "qc_hold", "lot_on_hold", "batch_hold", "quality_hold_aging"})
 PURCHASING_BROADCAST_EVENTS = frozenset({
@@ -93,9 +107,26 @@ _PURCHASING_ROLE_RE = re.compile(  # guard-ok: org-chart purchasing/supply-chain
 )
 _SALES_FINANCE_ROLE_RE = re.compile(  # guard-ok: org-chart sales/finance/customer-service department/title check for sales/margin broadcast alerts
     r"\b(?:sales|account\s+manag(?:er|ement)|customer\s+service|client\s+service|csr|"
-    r"finance|accounting|accountant|controller|billing|accounts?\s+(?:payable|receivable)|"
+    r"finance|accounting|accountant|controller|billing|accounts?\s+receivable|"
     r"revenue|pricing|commercial|marketing)\b",
     re.I,
+)
+_AP_TITLE_RE = re.compile(  # guard-ok: org-chart accounts-payable job title check so AP clerks get supplier/PO scope rather than sales demand drops
+    r"\b(?:accounts?\s+payable|ap\s+(?:clerk|specialist|coordinator|analyst|manager)|payables?)\b",
+    re.I,
+)
+_AR_TITLE_RE = re.compile(  # guard-ok: org-chart accounts-receivable job title check
+    r"\b(?:accounts?\s+receivable|ar\s+(?:clerk|specialist|coordinator|analyst|manager)|receivables?|collections?|billing)\b",
+    re.I,
+)
+_PURCHASING_MANAGER_DEPT_RE = re.compile(  # guard-ok: operations/production/supply-chain departments where managers oversee POs
+    r"\b(?:production|operations|ops|warehouse|manufacturing|supply\s+chain|purchasing|procurement|logistics|receiving|planning)\b",
+    re.I,
+)
+_PLANNER_NOTICE_RE = re.compile(
+    r"(?:^planner\s+notice\s+assign(?:s|ing)\b|\bplannertaskassigned-[^@\s]+@odspnotify\b|"
+    r"\bdetails\s+withheld\s+as\s+hr-related\b|^automated\s+escalation\s*:)",
+    re.IGNORECASE,
 )
 _NOREPLY_SENDER_RE = re.compile(  # guard-ok: RFC/operational automated no-reply mailbox addresses excluded from reply-owed items
     r"(?:^(?:no-?reply|do-?not-?reply|updates|newsletter|notifications?|microsoftstore|"
@@ -131,10 +162,30 @@ FINANCIALS_BADGES = {
     "price_below_cost": "Below cost",
     "customer_demand_drop": "Demand drop",
     "price_below_typical": "Below typical price",
+    "negative_margin": "Negative margin",
+    "margin_erosion": "Margin erosion",
 }
 _BELOW_COST_PCT_RE = re.compile(r"\bpaid\s+(\d+(?:\.\d+)?)\s*%\s+of\s+cost\b", re.IGNORECASE)
 COST_SUSPECT_PCT = 20.0   # >5x revenue (matches operating.pg.alerts.COST_WRONG_TIMES)
 COST_VERIFY_PCT = 50.0    # >2x revenue: flag unit cost check so staff are not misled
+DEMAND_DROP_MIN_BASELINE = Decimal("15000")   # annual baseline floor (matches operating.pg.alerts.DEMAND_MIN_BASELINE)
+DEMAND_DROP_MIN_AMOUNT = Decimal("2500")      # 90-day shortfall floor (matches operating.pg.alerts.DEMAND_MIN_DROP)
+_POSSESSIVE_SPACE_RE = re.compile(r"\s+(['\u2019]s)\b")
+_MONEY_MENTION_RE = re.compile(
+    r"(?:(?:\$|USD\s*\$?|CAD\s*\$?)\s*(\d[\d,]*(?:\.\d{1,2})?)(?:\s*([kKmM])\b)?|"
+    r"\b(\d[\d,]*(?:\.\d{1,2})?)\s*(?:CAD|USD)\b)",
+    re.IGNORECASE,
+)
+_DEMAND_RUN_RATE_RE = re.compile(
+    r"(?:run-rate\s+of|down\s+from\s+a\s+usual|against\s+a\s+usual|vs\.?)\s+"
+    r"(?:(CAD|USD)\s*)?\$?(\d[\d,]*(?:\.\d{1,2})?)\s*(CAD|USD)?",
+    re.IGNORECASE,
+)
+_DEMAND_RECENT_RE = re.compile(
+    r"(?:orders?\s+down\s+\d+%\s*:\s*|ordered\s+)"
+    r"(?:(CAD|USD)\s*)?\$?(\d[\d,]*(?:\.\d{1,2})?)\s*(CAD|USD)?",
+    re.IGNORECASE,
+)
 
 
 def _iso(value: Any) -> Optional[str]:
@@ -209,11 +260,11 @@ _NO_REPLY_HISTORY_STANDALONE_RE = re.compile(
     re.IGNORECASE,
 )
 _SCOPE_OWNER_RE = re.compile(
-    r"(?:^|\s+)(This is on [^.\n]+?'s list\s*,\s*not yours\.?(?:\s*Only you can see this\.?)?)\s*$",
+    r"(?:^|\s+)(This is on [^.\n]+?'s list\s*,\s*not yours\.?(?:\s*Only you can see this\.?)?)",
     re.IGNORECASE,
 )
-_SCOPE_ONLY_YOU_RE = re.compile(r"(?:^|\s+)(Only you can see this\.?)\s*$", re.IGNORECASE)
-_WAIT_TITLE_RE = re.compile(r"^No answer yet from\s+(.+)$", re.IGNORECASE)
+_SCOPE_ONLY_YOU_RE = re.compile(r"(?:^|\s+)(Only you can see this\.?)", re.IGNORECASE)
+_WAIT_TITLE_RE = re.compile(r"^(?:No answer yet from|Waiting\s+(?:for|on))\s+(.+)$", re.IGNORECASE)
 _COMMITMENT_PREFIX_RE = re.compile(r"^You said\s*:\s*", re.IGNORECASE)
 _BEFORE_DATE_TAIL_RE = re.compile(
     r"\s+(?:before|by)\s+(?:[A-Z][a-z]{2,8}\s+\d{1,2}(?:,?\s+\d{4})?|\d{1,2}\s+[A-Z][a-z]{2,8}(?:\s+\d{4})?|\d{4}-\d{2}-\d{2})\.?$",
@@ -455,6 +506,8 @@ def _item_section_and_badge(
     alert_kind: Optional[str],
     explicit_section: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
+    if event_type in PRICING_EVENTS or alert_kind in ("margin_loss", "price_exception") or alert_kind in PRICING_EVENTS:
+        return "pricing", FINANCIALS_BADGES.get(event_type or "") or FINANCIALS_BADGES.get(alert_kind or "")
     if explicit_section == "financials" or event_type in FINANCIALS_EVENTS:
         return "financials", FINANCIALS_BADGES.get(event_type or "")
     if alert_kind == "quality_hold" or event_type in HOLD_EVENTS or alert_kind in HOLD_EVENTS:
@@ -470,7 +523,40 @@ def _clean_plain(text: Any) -> str:
     if not raw:
         return ""
     cleaned = clean_text(raw, strip_email_noise=True)
-    return str(counted_words(cleaned) or "").strip() if cleaned else ""
+    out = str(counted_words(cleaned) or "").strip() if cleaned else ""
+    if out:
+        out = _POSSESSIVE_SPACE_RE.sub(r"\1", out)
+    return out
+
+
+def _clean_alert_line_against_title(title: str, line: str) -> str:
+    """Strip a duplicated leading customer/record title (and any trailing possessive ``'s``)
+    from an alert's body line and sentence-case the remainder so rows never split as
+    ``A1 American / 's price...`` or ``EUROFINA / ordered USD...``."""
+    clean_title = (title or "").strip()
+    clean_line = (line or "").strip()
+    if not clean_title or not clean_line:
+        return clean_line
+    low_title = clean_title.lower()
+    low_line = clean_line.lower()
+    if not low_line.startswith(low_title):
+        return clean_line
+    rest = clean_line[len(clean_title):]
+    if not rest:
+        return clean_line
+    # Handle possessive lead-in: "A1 American's price for..." -> "Price for..."
+    poss = re.match(r"^\s*['\u2019]s\s+(.+)$", rest)
+    if poss:
+        return _sentence_case(poss.group(1).strip())
+    # Handle subject-verb lead-in: "EUROFINA ordered USD..." -> "Ordered USD..."
+    # and "Exac Distribution has no orders..." -> "No orders..."
+    if rest[0].isspace() or rest[0] in (":", "-", ","):
+        trimmed = rest.lstrip(" \t:,-")
+        if trimmed:
+            if trimmed.lower().startswith("has no orders "):
+                trimmed = "No orders " + trimmed[len("has no orders "):]
+            return _sentence_case(trimmed)
+    return clean_line
 
 
 def _sentence_case(text: str) -> str:
@@ -652,32 +738,29 @@ def _extract_matter_enrichment(
 
 
 def _split_scope_tail(text: str) -> tuple[str, str]:
-    """Separate trailing privacy/owner scope sentences from the main body text."""
+    """Strip privacy/owner scope boilerplate notices (such as 'Only you can see this.' or
+    'This is on X's list, not yours.') from any line of ``text`` and return ``(body, scope)``."""
     lines = [ln.strip() for ln in str(text or "").split("\n")]
     if not lines:
         return "", ""
-    body = lines[0]
+    body_parts: list[str] = []
     scopes: list[str] = []
-    m_owner = _SCOPE_OWNER_RE.search(body)
-    if m_owner:
-        scopes.append(m_owner.group(1).strip())
-        body = body[:m_owner.start()].strip()
-    else:
-        m_only = _SCOPE_ONLY_YOU_RE.search(body)
-        if m_only:
-            scopes.append(m_only.group(1).strip())
-            body = body[:m_only.start()].strip()
-    for ln in lines[1:]:
+    for ln in lines:
         if not ln:
             continue
-        if _SCOPE_ONLY_YOU_RE.fullmatch(ln) or _SCOPE_OWNER_RE.fullmatch(ln):
-            scopes.append(ln)
-        elif not body:
-            body = ln
-        else:
-            body = f"{body} {ln}".strip()
+        cleaned = ln
+        for rx in (_SCOPE_OWNER_RE, _SCOPE_ONLY_YOU_RE):
+            while True:
+                hit = rx.search(cleaned)
+                if not hit:
+                    break
+                scopes.append(hit.group(1).strip())
+                cleaned = (cleaned[:hit.start()] + " " + cleaned[hit.end():]).strip()
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        if cleaned:
+            body_parts.append(cleaned)
     dedup_scopes = list(dict.fromkeys(s if s.endswith(".") else f"{s}." for s in scopes if s))
-    return body.strip(), "\n".join(dedup_scopes)
+    return " ".join(body_parts).strip(), "\n".join(dedup_scopes)
 
 
 def _strip_boilerplate(text: str) -> str:
@@ -691,7 +774,8 @@ def _strip_boilerplate(text: str) -> str:
 
 
 def _strip_person_prefix(text: str, person: Optional[str]) -> str:
-    """Remove redundant leading 'Ricardo:' when 'Ricardo' is already the row's person."""
+    """Remove redundant leading 'Ricardo:' (including bare 'Ricardo:') when 'Ricardo' is
+    already the row's person."""
     if not text or not person:
         return text
     cleaned = text.strip()
@@ -705,6 +789,130 @@ def _strip_person_prefix(text: str, person: Optional[str]) -> str:
         if rx.match(cleaned):
             return rx.sub("", cleaned, count=1).strip()
     return cleaned
+
+
+def _reader_self_tokens(reader: Any) -> set[str]:
+    """Normalized names/addresses identifying the signed-in reader, used to prevent
+    self-nudges on 'Waiting for ...' items."""
+    if reader is None:
+        return set()
+    tokens: set[str] = set()
+
+    def _add_name(raw: Any) -> None:
+        s = str(raw or "").strip().lower()
+        if not s or "@" in s:
+            return
+        tokens.add(s)
+        parts = s.split()
+        if len(parts) >= 2:
+            tokens.add(f"{parts[0]} {parts[-1]}")
+        if parts:
+            tokens.add(parts[0])
+
+    def _add_email(raw: Any) -> None:
+        s = str(raw or "").strip().lower()
+        if not s or "@" not in s:
+            return
+        tokens.add(s)
+        local = s.partition("@")[0]
+        if local:
+            tokens.add(local)
+            first_local = re.split(r"[._+-]", local, maxsplit=1)[0]
+            if first_local and len(first_local) >= 2:
+                tokens.add(first_local)
+        human = clean_person(s)
+        if human:
+            _add_name(human)
+
+    _add_name(getattr(reader, "display_name", None))
+    _add_name(getattr(reader, "name", None))
+    _add_email(getattr(reader, "email", None))
+    session = getattr(reader, "session", None)
+    if session is not None:
+        _add_name(getattr(session, "display_name", None))
+        _add_name(getattr(session, "name", None))
+        _add_email(getattr(session, "email", None))
+        _add_email(getattr(session, "principal", None))
+        for ident in getattr(session, "identities", ()) or ():
+            if isinstance(ident, str):
+                if "@" in ident:
+                    _add_email(ident)
+                else:
+                    _add_name(ident)
+    return tokens
+
+
+def _is_reader_self(candidate: Optional[str], reader_tokens: set[str]) -> bool:
+    if not candidate or not reader_tokens:
+        return False
+    low = candidate.strip().lower()
+    if low in reader_tokens:
+        return True
+    cleaned = clean_person(candidate)
+    if not cleaned:
+        return False
+    clow = cleaned.strip().lower()
+    if clow in reader_tokens:
+        return True
+    parts = clow.split()
+    if len(parts) >= 2 and parts[0] in reader_tokens:
+        known_full_same_first = [
+            t for t in reader_tokens
+            if " " in t and t.split()[0] == parts[0]
+        ]
+        if not known_full_same_first:
+            return True
+        if f"{parts[0]} {parts[-1]}" in known_full_same_first:
+            return True
+    return False
+
+
+_WAIT_GENERIC_TARGETS = frozenset({
+    "them", "you", "reply", "response", "answer", "answers", "update", "updates",
+    "confirmation", "the recipients", "recipients", "someone", "owner",
+})
+_WAIT_POSSESSIVE_RE = re.compile(
+    r"^([A-Z][A-Za-z.-]+(?:\s+(?:and|&|or)\s+[A-Z][A-Za-z.-]+|\s+[A-Z][A-Za-z.-]+){0,3})['\u2019]s\b"
+)
+_WAIT_TO_INF_RE = re.compile(
+    r"^([A-Z][A-Za-z.-]+(?:\s+(?:and|&|or)\s+[A-Z][A-Za-z.-]+|\s+[A-Z][A-Za-z.-]+){0,3})\s+to\s+[a-z]+\b"
+)
+_WAIT_FROM_RE = re.compile(
+    r"\bfrom\s+([A-Z][A-Za-z.-]+(?:\s+(?:and|&|or)\s+[A-Z][A-Za-z.-]+|\s+[A-Z][A-Za-z.-]+){0,4})\b"
+)
+_WAIT_SHORT_NAME_RE = re.compile(
+    r"^[A-Z][A-Za-z.-]+(?:\s+(?:and|&|or)\s+[A-Z][A-Za-z.-]+|\s+[A-Z][A-Za-z.-]+){0,3}$"
+)
+
+
+def _extract_waiting_counterpart(raw: str) -> str:
+    """Extract the actual person(s) being waited on from waiting text such as
+    'Vince and Ricardo to provide the listed data...', 'Stephen's answers on key access...',
+    'Ricardo: Portal endpoints', or '... from Vince Alton'. Returns '' when no plausible
+    counterpart name can be isolated (never returns a full sentence)."""
+    s = (raw or "").strip(" .:")
+    if not s:
+        return ""
+    if ":" in s:
+        head, _, _tail = s.partition(":")
+        head = head.strip(" .:")
+        if head and _WAIT_SHORT_NAME_RE.match(head) and head.lower() not in _WAIT_GENERIC_TARGETS:
+            return head
+    for rx in (_WAIT_POSSESSIVE_RE, _WAIT_TO_INF_RE):
+        hit = rx.match(s)
+        if hit:
+            cand = hit.group(1).strip(" .:")
+            if cand and cand.lower() not in _WAIT_GENERIC_TARGETS:
+                return cand
+    # Prefer trailing "from <Person>" (e.g. "Waiting for needed date from Vince Alton")
+    from_hits = list(_WAIT_FROM_RE.finditer(s))
+    if from_hits:
+        cand = from_hits[-1].group(1).strip(" .:")
+        if cand and cand.lower() not in _WAIT_GENERIC_TARGETS:
+            return cand
+    if _WAIT_SHORT_NAME_RE.match(s) and s.lower() not in _WAIT_GENERIC_TARGETS:
+        return s
+    return ""
 
 
 def _norm_words(text: str) -> str:
@@ -746,19 +954,50 @@ def _clean_waiting_title_and_line(
     title: str,
     body: str,
     person: Optional[str],
+    *,
+    reader_tokens: set[str] = set(),
 ) -> tuple[str, str, Optional[str], str]:
-    """Promote the real topic out of generic 'No answer yet from Ricardo' into the headline
-    (e.g. 'Portal write endpoints and key in staging') and surface 'Waiting on Ricardo' in action_label."""
+    """Promote the real topic out of generic 'No answer yet from Ricardo' / 'Waiting for X'
+    into the headline and surface 'Waiting on Ricardo' in action_label. Never assigns the
+    signed-in reader as ``person``."""
+    if _is_reader_self(person, reader_tokens):
+        person = None
     m = _WAIT_TITLE_RE.match((title or "").strip())
     if not m:
+        extracted = _extract_waiting_counterpart(title) or _extract_waiting_counterpart(body)
+        if not person and extracted and not _is_reader_self(extracted, reader_tokens):
+            person = clean_person(extracted) or extracted
+        if _is_reader_self(person, reader_tokens):
+            person = None
         who = person or ""
-        return title, body, person, f"Waiting on {who}" if who else "Waiting"
+        return title, body, person, f"Waiting on {who}" if who else "Waiting on reply"
     who_raw = m.group(1).strip(" .:")
-    who_display = (person or "") if who_raw.lower() == "them" else who_raw
-    if not person and who_display:
+    # Handle "Waiting for Ricardo: Portal endpoints" -> who="Ricardo", inline_topic="Portal endpoints"
+    inline_topic = ""
+    if ":" in who_raw:
+        head_who, _, tail_topic = who_raw.partition(":")
+        if head_who.strip() and tail_topic.strip():
+            inline_topic = tail_topic.strip()
+            extracted_who = _extract_waiting_counterpart(head_who.strip(" .:"))
+        else:
+            extracted_who = _extract_waiting_counterpart(who_raw)
+    else:
+        extracted_who = _extract_waiting_counterpart(who_raw)
+        if not extracted_who and body:
+            extracted_who = _extract_waiting_counterpart(body)
+    who_clean = (clean_person(extracted_who) or extracted_who) if extracted_who else ""
+    if not who_clean or who_clean.lower() in _WAIT_GENERIC_TARGETS or _is_reader_self(who_clean, reader_tokens):
+        who_display = person or ""
+    else:
+        who_display = who_clean
+    if not person and who_display and not _is_reader_self(who_display, reader_tokens):
         person = clean_person(who_display) or who_display
+    if _is_reader_self(person, reader_tokens):
+        person = None
+        who_display = ""
     wait_label = f"Waiting on {who_display}" if who_display else "Waiting on reply"
-    topic = _strip_person_prefix(body, person or who_display).rstrip(".").strip()
+    topic_source = body or inline_topic or (who_raw if not _WAIT_SHORT_NAME_RE.match(who_raw) else "")
+    topic = _strip_person_prefix(topic_source, person or who_display).rstrip(".").strip()
     if topic:
         clipped = _sentence_case(clip_words(topic, 120))
         new_body = "" if len(topic) <= 120 else topic
@@ -835,6 +1074,7 @@ def _matter_item(
     item: Mapping[str, Any],
     *,
     queue_item: Optional[Mapping[str, Any]] = None,
+    reader: Any = None,
 ) -> m.HomeNeedItem:
     detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
     (
@@ -857,12 +1097,13 @@ def _matter_item(
         fallback="Open work",
         max_len=160,
     )
-    raw_note_body, scope_tail = _split_scope_tail(str(item.get("note") or "").strip())
+    raw_note_body, _scope_tail = _split_scope_tail(str(item.get("note") or "").strip())
     clean_note_body = _strip_boilerplate(_clean_plain(raw_note_body))
-    raw_summary = _strip_boilerplate(_clean_plain(item.get("summary") or ""))
-    clean_prep_summary = _strip_boilerplate(prep_summary)
+    raw_summary_body, _ = _split_scope_tail(str(item.get("summary") or "").strip())
+    raw_summary = _strip_boilerplate(_clean_plain(raw_summary_body))
+    clean_prep_summary = _strip_boilerplate(_split_scope_tail(prep_summary)[0])
     if item.get("ask"):
-        body_line = _sentence_case(_strip_boilerplate(_clean_plain(item["ask"])))
+        body_line = _sentence_case(_strip_boilerplate(_clean_plain(_split_scope_tail(str(item["ask"]))[0])))
     elif _is_stub_note(raw_note_body, detail, queue_item):
         # Replace bare workflow label stubs (e.g. "QC hold or fail.") with concrete summary + facts.
         base = clean_prep_summary or raw_summary
@@ -884,7 +1125,37 @@ def _matter_item(
     if not alert_kind and event_type in HOLD_EVENTS:
         alert_kind = "quality_hold"
     section, badge = _item_section_and_badge(event_type=event_type, alert_kind=alert_kind)
-    person = clean_person(item.get("sender")) or person_hint or None
+    reader_tokens = _reader_self_tokens(reader)
+    is_waiting_item = kind == "waiting" or bool(_WAIT_TITLE_RE.match(title))
+    raw_person = clean_person(item.get("sender"))
+    if is_waiting_item:
+        # For 'wait' matters, item['sender'] is the outgoing asker (typically the signed-in reader
+        # themselves). Prefer explicit counterpart / recipients / title extraction over sender so
+        # we never tell a user to 'Nudge <themselves>'.
+        counterpart_clean = clean_person(item.get("counterpart"))
+        if _is_reader_self(counterpart_clean, reader_tokens):
+            counterpart_clean = None
+        to_person: Optional[str] = None
+        for recip in item.get("to") or ():
+            cand = clean_person(recip)
+            if cand and not _is_reader_self(cand, reader_tokens):
+                to_person = cand
+                break
+        hint_clean = person_hint if not _is_reader_self(person_hint, reader_tokens) else None
+        title_who = _extract_waiting_counterpart(
+            _WAIT_TITLE_RE.match(title).group(1) if _WAIT_TITLE_RE.match(title) else title
+        )
+        if _is_reader_self(title_who, reader_tokens):
+            title_who = ""
+        sender_fallback = (
+            raw_person
+            if (raw_person and not _is_reader_self(raw_person, reader_tokens)
+                and not counterpart_clean and not to_person and not title_who)
+            else None
+        )
+        person = counterpart_clean or to_person or (clean_person(title_who) if title_who else None) or hint_clean or sender_fallback or None
+    else:
+        person = raw_person or person_hint or None
 
     is_hold = section == "holds" or bool(_HOLD_TITLE_PREFIX_RE.match(title))
     hold_impact: Optional[str] = None
@@ -907,8 +1178,20 @@ def _matter_item(
     if is_commitment:
         title = _clean_commitment_title(title, has_due=bool(effective_due_at))
 
+    quote_text = clean_text(item.get("message") or prep_quote or "", max_len=2400, strip_email_noise=True) or None
+
+    # Strip person prefix first so a stub like "Ricardo:" is recognized as blank and falls
+    # back to quote_text before waiting-headline promotion and title deduplication.
+    body_line = _strip_person_prefix(body_line, person)
+    if not body_line and quote_text:
+        q_clean = _strip_person_prefix(_strip_boilerplate(_split_scope_tail(quote_text)[0]), person)
+        if q_clean:
+            body_line = q_clean
+
     if kind == "waiting" or _WAIT_TITLE_RE.match(title):
-        title, body_line, person, action_label = _clean_waiting_title_and_line(title, body_line, person)
+        title, body_line, person, action_label = _clean_waiting_title_and_line(
+            title, body_line, person, reader_tokens=reader_tokens,
+        )
 
     body_line = _strip_person_prefix(body_line, person)
     body_line = _dedupe_line_against_title(title, body_line, is_hold=is_hold, is_commitment=is_commitment)
@@ -920,15 +1203,34 @@ def _matter_item(
                 body_line = f"{hold_impact} · {body_line}"
         else:
             body_line = hold_impact
+
+    ask_raw = _split_scope_tail(str(item.get("ask") or "") or prep_note)[0]
+    ask = _sentence_case(_strip_boilerplate(_clean_plain(ask_raw))) or None
+
     if body_line:
         body_line = _sentence_case(body_line)
 
-    line = f"{body_line}\n{scope_tail}".strip() if scope_tail else body_line
+    # When a Decisions row's title explicitly frames ``person`` as the requester asking the
+    # signed-in reader for an action (e.g. "Stefan asks Keenan for the K18 peptide CoA"),
+    # avoid rendering "<Requester>: Send..." which makes it look like the requester owns the
+    # todo; prefix the line with "Requested by <Requester>:" instead.
+    if not is_waiting_item and person and body_line and title:
+        first_tok = re.split(r"[\s,]+", person.strip())[0]
+        if first_tok and len(first_tok) >= 2 and re.match(
+            rf"^{re.escape(first_tok)}\b(?:\s+[A-Z][\w'.-]+)?\s+"
+            r"(?:asks?|requested|requests|sends?|sent|mentions?|wants?|needs?)\b",
+            title.strip(),
+            re.IGNORECASE,
+        ):
+            if not body_line.lower().startswith("requested by "):
+                body_line = f"Requested by {person}: {body_line}"
+            person = None
 
-    ask = _sentence_case(_strip_boilerplate(_clean_plain(item.get("ask") or "") or prep_note)) or None
+    # Never let privacy/owner scope notices ("Only you can see this.") replace or pollute item.line.
+    line = body_line
+
     if ask and (ask == body_line or _norm_words(ask) == _norm_words(title)):
         ask = None
-    quote_text = clean_text(item.get("message") or prep_quote or "", max_len=280, strip_email_noise=True) or None
     return m.HomeNeedItem(
         id=f"matter:{matter_id}",
         kind=kind,
@@ -1008,6 +1310,13 @@ def _alert_item(item: m.BriefingItem) -> m.HomeNeedItem:
         if cleaned_amt is not None and cleaned_amt != amount.amount:
             amount = m.Money(amount=cleaned_amt, currency=amount.currency)
     summary = _clean_plain(item.summary)
+    if amount is None and str(item.event_type or "").strip().lower() == "customer_demand_drop":
+        parsed_drop = _parse_demand_drop_shortfall(summary)
+        if parsed_drop is not None and parsed_drop[0] > 0:
+            amount = m.Money(
+                amount=f"{parsed_drop[0].quantize(Decimal('0.01'))}",
+                currency=parsed_drop[1],
+            )
     next_action = _clean_plain(item.next_action.text)
     line = summary or next_action
     ask = next_action if (next_action and next_action != line) else None
@@ -1058,6 +1367,8 @@ def _alert_item(item: m.BriefingItem) -> m.HomeNeedItem:
                 line = f"{hold_impact} · {line}"
             elif not line:
                 line = hold_impact
+    else:
+        line = _clean_alert_line_against_title(title, line)
     since_raw = getattr(item, "since", None)
     since_dt = _moment(since_raw)
     first_dt = _moment(item.first_seen)
@@ -1066,6 +1377,15 @@ def _alert_item(item: m.BriefingItem) -> m.HomeNeedItem:
         if since_dt is not None and (first_dt is None or since_dt < first_dt)
         else item.first_seen
     )
+    # Expose the exact pricing event kind on HomeNeedItem.alert_kind so UI grouping
+    # cleanly separates pricing/margin reviews from demand-drop ("Customers ordering less") alerts.
+    item_alert_kind = event_type if event_type in PRICING_EVENTS else alert_kind
+    if event_type in PRICING_EVENTS:
+        alert_action_label = "Review pricing"
+    elif event_type == "customer_demand_drop":
+        alert_action_label = "Draft a check-in"
+    else:
+        alert_action_label = "Decide"
     return m.HomeNeedItem(
         id=f"alert:{item.id}",
         kind="alert",
@@ -1079,14 +1399,14 @@ def _alert_item(item: m.BriefingItem) -> m.HomeNeedItem:
         due_at=None,
         state=state,
         action="decide",
-        action_label="Decide",
+        action_label=alert_action_label,
         href=item.open_url,
         object_id=item.object_id,
         object_type=item.object_type,
         amount=amount,
         days_late=item.days if item.days and item.days > 0 else None,
         event_type=event_type,
-        alert_kind=alert_kind,
+        alert_kind=item_alert_kind,
         section=section,
         badge=badge,
         links=alert_links,
@@ -1172,13 +1492,15 @@ def _queue_items_for_matters(backend: Any, items: Iterable[Mapping[str, Any]]) -
 
 
 LEGACY_ZOMBIE_TASK_DAYS = 180
+LEGACY_ZOMBIE_PLANNER_PAST_DUE_DAYS = 90
 LEGACY_ZOMBIE_WAIT_DAYS = 120
 
 
 def _is_legacy_zombie_matter(item: Mapping[str, Any], *, now: Optional[datetime] = None) -> bool:
-    """True for stale legacy Planner/unupdated task matters (>180d undated Planner or
-    >365d unupdated task with no future due_at) and ancient undated waits/promises (>120d
-    without an upcoming due_at)."""
+    """True for stale legacy Planner/unupdated task matters (>180d undated Planner,
+    >90d past-due recurring/stale Planner task with no recent activity, or >365d unupdated
+    task with no future due_at) and ancient undated waits/promises (>120d without an
+    upcoming due_at)."""
     kind = str(item.get("kind_of_matter") or "").strip().lower()
     if kind not in ("task", "wait", "promise"):
         return False
@@ -1201,19 +1523,49 @@ def _is_legacy_zombie_matter(item: Mapping[str, Any], *, now: Optional[datetime]
     src = str(item.get("source") or item.get("channel") or "").lower()
     note = str(item.get("note") or item.get("detail") or "").lower()
     subj = str(item.get("subject") or "").lower()
-    is_planner = "planner" in src or "planner" in note or subj.startswith("plannertask:")
+    detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
+    recs = " ".join(str(r) for r in (detail.get("records") or ())).lower()
+    is_planner = (
+        "planner" in src
+        or "planner" in note
+        or subj.startswith("plannertask:")
+        or "plannertask:" in recs
+    )
     if is_planner and due is None and last < ref - timedelta(days=LEGACY_ZOMBIE_TASK_DAYS):
         return True
+    if is_planner and due is not None:
+        planner_cutoff = ref - timedelta(days=LEGACY_ZOMBIE_PLANNER_PAST_DUE_DAYS)
+        if due < planner_cutoff and last < planner_cutoff:
+            return True
     max_cutoff = ref - timedelta(days=LEGACY_ZOMBIE_DAYS)
     if last < max_cutoff and (due is None or due < max_cutoff):
         return True
     return False
 
 
+def _is_planner_or_placeholder_matter(item: Mapping[str, Any]) -> bool:
+    """True for automated Microsoft Planner assignment notification emails (``@odspnotify``),
+    non-actionable HR-withheld placeholder cards, or automated escalations."""
+    detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
+    readings = detail.get("readings") or ()
+    for r in readings:
+        if isinstance(r, (list, tuple)) and len(r) >= 2:
+            if "@odspnotify" in str(r[1] or "").lower():
+                return True
+        elif "@odspnotify" in str(r or "").lower():
+            return True
+    for field in ("subject", "summary", "note", "detail", "message"):
+        val = str(item.get(field) or "").strip()
+        if val and _PLANNER_NOTICE_RE.search(val):
+            return True
+    return False
+
+
 def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] = None) -> bool:
     """True when a matter is a stale (>14 days) ``needs_my_reply`` / ``reply_owed`` alert,
     an automated Microsoft / Teams / Planner notification, an agent self-notification,
-    an automated IT / system monitoring alert, or a stale legacy zombie task/wait."""
+    an automated IT / system monitoring alert, an HR-withheld placeholder, or a stale legacy
+    zombie task/wait."""
     from operating.assist_readings import is_automated_system_alert
     from operating.assist_waits import is_agent_notification
     from operating.pg.alerts import (
@@ -1221,6 +1573,8 @@ def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] =
         is_automated_reply_alert,
         is_stale_reply_alert,
     )
+    if _is_planner_or_placeholder_matter(item):
+        return True
     if is_automated_system_alert(
         sender=item.get("sender") or "",
         subject=item.get("subject") or "",
@@ -1296,10 +1650,11 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
         try:
             with backend.pg().connection() as conn:
                 if conn.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
-                    for pid, email, dept, title, reports in conn.execute(
+                    for pid, email, dept, title, reports, manager in conn.execute(
                         "SELECT person_id, email, to_jsonb(s)->>'department', "
                         "to_jsonb(s)->>'title', "
-                        "COALESCE((to_jsonb(s)->>'reports_count')::int, 0) "
+                        "COALESCE((to_jsonb(s)->>'reports_count')::int, 0), "
+                        "COALESCE(to_jsonb(s)->>'manager', '') "
                         "FROM biz.staff s WHERE person_id IS NOT NULL"
                     ).fetchall():
                         rows.append({
@@ -1308,6 +1663,7 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
                             "department": str(dept or "").strip(),
                             "title": str(title or "").strip(),
                             "reports_count": int(reports or 0),
+                            "manager": str(manager or "").strip(),
                         })
         except Exception:  # guard-ok: best-effort staff lookup falls back to org capture
             rows = []
@@ -1317,15 +1673,102 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
 ALL_BROADCAST_SCOPES = frozenset({"qc", "purchasing", "sales"})
 
 
+def _is_company_wide_leader(dept: str, title: str, reports_count: int, manager: str = "") -> bool:
+    """True for executives (``EXEC``/``Executive``) or top-level company/operations leaders
+    (``reports_count >= 15`` such as the GM/CEO, or ``reports_count >= 5`` with no manager
+    and no single-specialty department like QA/QC, Finance, Sales, or Marketing)."""
+    if dept.lower() in ("exec", "executive"):
+        return True
+    if reports_count >= 15:
+        return True
+    if reports_count >= 5 and not manager.strip():
+        combined = f"{dept} {title}".strip()
+        if not (_QC_ROLE_RE.search(combined) or _SALES_FINANCE_ROLE_RE.search(combined)):
+            return True
+    return False
+
+
+def _matched_staff_rows(backend: Any, reader: Any) -> list[dict[str, Any]]:
+    idents = _reader_identities(reader)
+    if not idents:
+        return []
+    staff = _load_staff_rows(backend)
+    return [
+        r for r in staff
+        if (r.get("person_id") and str(r["person_id"]).strip().lower() in idents)
+        or (r.get("email") and str(r["email"]).strip().lower() in idents)
+    ]
+
+
+def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
+    """Primary department/functional role for tailoring default Insights tiles and Assist
+    workflow templates: one of ``owner``, ``executive``, ``purchasing``, ``customer_service``,
+    ``finance_ap``, ``finance``, ``quality``, ``production``, ``engineering``, or ``None``
+    when the reader has no matching staff row."""
+    from operating import autopilot_roster as roster
+    from . import feedback as fb
+    if fb.owner_open(getattr(reader, "session", None)):
+        return "owner"
+    matched = _matched_staff_rows(backend, reader)
+    if not matched:
+        return None
+    for r in matched:
+        dept = str(r.get("department") or "").strip()
+        title = str(r.get("title") or "").strip()
+        reports_count = int(r.get("reports_count") or 0)
+        manager = str(r.get("manager") or "").strip()
+        if _is_company_wide_leader(dept, title, reports_count, manager):
+            return "executive"
+        if roster.is_non_operational_staff(department=dept, title=title):
+            return "engineering"
+        # Explicit job title overrides legacy AD department groupings (e.g. Diane Matriz:
+        # title="Sourcing and Procurement Coordinator" under AD dept="Customer Service",
+        # or Urmela Ramkissoon: title="Accounts Payable Clerk" under dept="Finance").
+        if title:
+            if _QC_ROLE_RE.search(title):
+                return "quality"
+            if _PURCHASING_ROLE_RE.search(title) and not _SALES_FINANCE_ROLE_RE.search(title):
+                return "purchasing"
+            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
+                return "finance_ap"
+            if _AR_TITLE_RE.search(title):
+                return "finance"
+            if roster.staff_matches_role("customer_service", department="", title=title):
+                return "customer_service"
+            if roster.staff_matches_role("finance", department="", title=title):
+                return "finance"
+            if roster.staff_matches_role("production_planning", department="", title=title):
+                return "production"
+        if roster.staff_matches_role("quality", department=dept, title=title) or _QC_ROLE_RE.search(dept):
+            return "quality"
+        if roster.staff_matches_role("purchasing", department=dept, title=title):
+            return "purchasing"
+        if roster.staff_matches_role("finance", department=dept, title=title):
+            return "finance"
+        if roster.staff_matches_role("customer_service", department=dept, title=title):
+            return "customer_service"
+        if _PURCHASING_MANAGER_DEPT_RE.search(dept):
+            return "production"
+        if _SALES_FINANCE_ROLE_RE.search(dept):
+            return "customer_service"
+    return None
+
+
 def _reader_broadcast_scopes(backend: Any, reader: Any) -> frozenset[str]:
     """Which company-wide broadcast alert scopes (``qc``, ``purchasing``, ``sales``) this
     reader should receive when an alert is not explicitly addressed to their own mailbox:
-    - Company owner (``owner_open``), Executives (``EXEC``), or org leaders (``reports_count >= 5``)
+    - Company owner (``owner_open``), Executives (``EXEC``), or top-level org leaders
+      (``reports_count >= 15``, or ``reports_count >= 5`` without a manager/single-specialty dept)
       receive all broadcast scopes.
-    - Purchasing / Operations / Supply Chain staff (and non-IT people managers with direct reports)
-      receive ``purchasing`` broadcasts; individual-contributor Software/IT/Production engineers do not.
-    - Sales / Finance / Accounting / Customer Service staff receive ``sales`` broadcasts;
-      Software/IT engineers do not.
+    - Explicit specialist job titles take precedence over legacy AD department groupings
+      (e.g. a Sourcing & Procurement Coordinator under AD dept Customer Service gets
+      ``purchasing`` only; an Accounts Payable Clerk under Finance gets ``purchasing`` only;
+      a QA/QC Manager with 8 direct reports gets ``qc`` only).
+    - Purchasing / Supply Chain / Operations / Warehouse staff (and Production/Ops managers
+      with direct reports) receive ``purchasing`` broadcasts; individual-contributor
+      Software/IT/Production engineers do not.
+    - Sales / Account Management / Customer Service / AR & general Finance staff receive
+      ``sales`` broadcasts.
     - Quality / QA / QC / Lab / Regulatory staff receive ``qc`` broadcasts.
     - Unmatched fixture readers (no staff row) keep all scopes so isolated tests stay intact."""
     from operating import autopilot_roster as roster
@@ -1335,12 +1778,7 @@ def _reader_broadcast_scopes(backend: Any, reader: Any) -> frozenset[str]:
     idents = _reader_identities(reader)
     if not idents:
         return ALL_BROADCAST_SCOPES
-    staff = _load_staff_rows(backend)
-    matched = [
-        r for r in staff
-        if (r.get("person_id") and str(r["person_id"]).strip().lower() in idents)
-        or (r.get("email") and str(r["email"]).strip().lower() in idents)
-    ]
+    matched = _matched_staff_rows(backend, reader)
     if not matched:
         return ALL_BROADCAST_SCOPES
     scopes: set[str] = set()
@@ -1348,15 +1786,29 @@ def _reader_broadcast_scopes(backend: Any, reader: Any) -> frozenset[str]:
         dept = str(r.get("department") or "").strip()
         title = str(r.get("title") or "").strip()
         reports_count = int(r.get("reports_count") or 0)
-        if dept.lower() in ("exec", "executive") or reports_count >= 5:
+        manager = str(r.get("manager") or "").strip()
+        if _is_company_wide_leader(dept, title, reports_count, manager):
             return ALL_BROADCAST_SCOPES
         if roster.is_non_operational_staff(department=dept, title=title):
             continue
+        # Title-first specialist routing prevents legacy AD department labels from bleeding
+        # wrong-department broadcasts (e.g. Sourcing Coordinator in Customer Service dept,
+        # Accounts Payable Clerk in Finance dept, or QA/QC Manager with 8 QA reports).
+        if title:
+            if _QC_ROLE_RE.search(title):
+                scopes.add("qc")
+                continue
+            if _PURCHASING_ROLE_RE.search(title) and not _SALES_FINANCE_ROLE_RE.search(title):
+                scopes.add("purchasing")
+                continue
+            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
+                scopes.add("purchasing")
+                continue
         combined = f"{dept} {title}".strip()
         if roster.staff_matches_role("quality", department=dept, title=title) or _QC_ROLE_RE.search(combined):
             scopes.add("qc")
         if (
-            reports_count > 0
+            (reports_count > 0 and _PURCHASING_MANAGER_DEPT_RE.search(combined))
             or roster.staff_matches_role("purchasing", department=dept, title=title)
             or roster.staff_matches_role("production_planning", department=dept, title=title)
             or _PURCHASING_ROLE_RE.search(combined)
@@ -1486,6 +1938,7 @@ def _matters(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNee
         _matter_item(
             i,
             queue_item=qmap.get(str((i.get("sources_detail") or {}).get("queue_item") or "")),
+            reader=reader,
         )
         for i in raw
     ]
@@ -1503,7 +1956,25 @@ def _late_all(backend: Any, reader: Any, *, stale: bool = False) -> list[m.LateP
     the rest is then asked for in one read sized by that total, with keyset paging still
     covering a list that moved while it was read (nothing is cut)."""
     first = backend.late_list(reader, offset=0, limit=PAGE, stale=stale)
-    out: list[m.LatePo] = list(first.items)
+    if getattr(first, "reading", False) and getattr(backend, "doors", None) is not None:
+        # Never mistake a cold ``reading=True`` stub for "no late POs": read the fast SQL
+        # door directly (~40-120ms) so Home Needs-you always reflects real late POs.
+        from . import page_sql
+        pos = page_sql.alert_late_pos if page_sql.alerts_on() else page_sql.late_pos
+        try:
+            total, items, _as_of = pos(backend, reader, offset=0, limit=PAGE, stale=stale)
+            out: list[m.LatePo] = list(items)
+            offset = len(items)
+            while offset < total:
+                _, more_items, _ = pos(backend, reader, offset=offset, limit=max(total - offset, PAGE), stale=stale)
+                if not more_items:
+                    break
+                out.extend(more_items)
+                offset += len(more_items)
+            return out
+        except Exception:  # noqa: BLE001 - fall back to whatever first returned
+            pass
+    out = list(first.items)
     offset = int(first.next_offset or len(first.items))
     total = int(first.total or 0)
     more = bool(first.more)
@@ -1558,7 +2029,7 @@ def _filtered_reply_alert_item(item: Any, *, now: Optional[datetime] = None) -> 
     )
     sender = str(getattr(item, "counterpart", "") or "").strip()
     subject = str(getattr(item, "subject_label", "") or "").strip()
-    summary = str(getattr(item, "summary", "") or "").strip()
+    summary = str(getattr(item, "summary", "") or getattr(item, "line", "") or "").strip()
     if is_automated_system_alert(
         sender=sender,
         subject=subject,
@@ -1595,8 +2066,88 @@ def _filtered_reply_alert_item(item: Any, *, now: Optional[datetime] = None) -> 
     )
 
 
+def _parse_demand_drop_metrics(summary: str) -> Optional[tuple[Decimal, Decimal, str]]:
+    """Extract ``(shortfall_90d, annual_baseline, currency)`` from a ``customer_demand_drop``
+    summary sentence (whose ``usual`` / ``run-rate`` figure is the 90-day run-rate)."""
+    if not summary:
+        return None
+    m_rate = _DEMAND_RUN_RATE_RE.search(summary)
+    if m_rate:
+        try:
+            rate = Decimal(m_rate.group(2).replace(",", ""))
+        except (InvalidOperation, ValueError):
+            rate = None
+        if rate is not None:
+            cur = (m_rate.group(1) or m_rate.group(3) or "CAD").upper()
+            recent = Decimal(0)
+            m_rec = _DEMAND_RECENT_RE.search(summary)
+            if m_rec:
+                try:
+                    recent = Decimal(m_rec.group(2).replace(",", ""))
+                except (InvalidOperation, ValueError):
+                    recent = Decimal(0)
+            annual_baseline = rate * Decimal("365") / Decimal("90")
+            return max(Decimal(0), rate - recent), annual_baseline, cur
+    return None
+
+
+def _parse_demand_drop_shortfall(summary: str) -> Optional[tuple[Decimal, str]]:
+    """Extract the 90-day dollar drop (run-rate minus recent spend) and currency from a
+    ``customer_demand_drop`` summary sentence when ``item.amount`` is absent."""
+    parsed = _parse_demand_drop_metrics(summary)
+    return (parsed[0], parsed[2]) if parsed is not None else None
+
+
+def _demand_drop_below_floor(item: Any) -> bool:
+    """True when a ``customer_demand_drop`` broadcast alert falls below the materiality
+    floor (annual baseline < $15,000 or 90-day shortfall < $2,500), so tiny accounts do
+    not drown out material priorities."""
+    ev = str(getattr(item, "event_type", "") or "").strip().lower()
+    if ev != "customer_demand_drop":
+        return False
+    summary = str(getattr(item, "summary", "") or getattr(item, "line", "") or "")
+    parsed = _parse_demand_drop_metrics(summary)
+    if parsed is not None:
+        shortfall, annual_baseline, _cur = parsed
+        if annual_baseline < DEMAND_DROP_MIN_BASELINE or shortfall < DEMAND_DROP_MIN_AMOUNT:
+            return True
+    amt_obj = getattr(item, "amount", None)
+    if amt_obj is not None and getattr(amt_obj, "amount", None) not in (None, ""):
+        try:
+            return abs(Decimal(str(amt_obj.amount))) < DEMAND_DROP_MIN_AMOUNT
+        except (InvalidOperation, ValueError):
+            pass
+    if parsed is not None:
+        return False
+    if not summary:
+        return False
+    found: list[Decimal] = []
+    for m_amt in _MONEY_MENTION_RE.finditer(summary):
+        raw_num = (m_amt.group(1) or m_amt.group(3) or "").replace(",", "")
+        if not raw_num:
+            continue
+        try:
+            val = Decimal(raw_num)
+        except (InvalidOperation, ValueError):
+            continue
+        suffix = (m_amt.group(2) or "").lower()
+        if suffix == "k":
+            val *= Decimal("1000")
+        elif suffix == "m":
+            val *= Decimal("1000000")
+        found.append(abs(val))
+    return bool(found) and max(found) < DEMAND_DROP_MIN_AMOUNT
+
+
 def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeedPart]:
     brief = backend.briefing(reader, since_visit=False)
+    if getattr(brief, "reading", False) and getattr(backend, "doors", None) is not None:
+        from . import page_sql as _page_sql
+        if _page_sql.alerts_on():
+            try:
+                brief = _page_sql.alert_briefing(backend, reader, since_visit=False)
+            except Exception:  # noqa: BLE001 - fall back to whatever backend.briefing returned
+                pass
     if brief.status == "not_configured":
         return [], _part("alerts", "off", total=0, note=getattr(brief, "note", "") or "alerts are not configured", as_of=brief.as_of)
     if brief.status != "read":
@@ -1608,10 +2159,13 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
     SKIP_ALERT_EVENTS = frozenset({LATE_PO_EVENT, MC_APPROVAL_EVENT, "needs_my_reply", "reply_owed"})
 
     def _allowed_alert(item: Any) -> bool:
+        explicit = _explicitly_addressed_to_reader(item, reader)
+        if not explicit and _demand_drop_below_floor(item):
+            return False
         scope = _alert_broadcast_scope(item)
         if not scope or scope in scopes:
             return True
-        return _explicitly_addressed_to_reader(item, reader)
+        return explicit
 
     for item in brief.items or ():
         if (
@@ -1621,6 +2175,7 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
             and _allowed_alert(item)
         ):
             found[item.id] = item
+    groups_to_fetch = []
     for group in brief.groups or ():
         if str(group.event_type) in SKIP_ALERT_EVENTS:
             continue
@@ -1635,6 +2190,10 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
             continue
         if not getattr(group, "count", 0):
             continue
+        groups_to_fetch.append(group)
+
+    def _fetch_group(group: Any) -> tuple[list[Any], Optional[str]]:
+        collected: list[Any] = []
         offset = 0
         while True:
             try:
@@ -1645,14 +2204,50 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
                     group.event_type,
                     type(exc).__name__,
                 )
-                failures.append(clean_alert_label(group.event_type, group.label))
-                break
+                return collected, clean_alert_label(group.event_type, group.label)
             for item in page.items:
                 if not _filtered_reply_alert_item(item, now=now) and _allowed_alert(item):
-                    found.setdefault(item.id, item)
+                    collected.append(item)
             if not page.more or not page.items:
                 break
             offset += len(page.items)
+        return collected, None
+
+    from . import page_sql as _page_sql
+    batched_done = False
+    if (
+        len(groups_to_fetch) > 1
+        and _page_sql.alerts_on()
+        and getattr(backend, "pg_dsn", None)
+        and callable(getattr(backend, "pg", None))
+    ):
+        try:
+            g_by_type = {str(g.event_type): g for g in groups_to_fetch}
+            all_items, stale_types = _page_sql.alert_briefing_groups_items(
+                backend, reader, list(g_by_type.keys())
+            )
+            for st in stale_types:
+                g = g_by_type.get(st)
+                failures.append(clean_alert_label(st, g.label if g else st))
+            for item in all_items:
+                if not _filtered_reply_alert_item(item, now=now) and _allowed_alert(item):
+                    found.setdefault(item.id, item)
+            batched_done = True
+        except Exception as exc:  # noqa: BLE001 - fall back to per-group reads
+            LOG.warning("home needs: batched alert read fell back: %s", type(exc).__name__)
+
+    if not batched_done:
+        if len(groups_to_fetch) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(groups_to_fetch)),
+                                    thread_name_prefix="home-needs-alerts") as pool:
+                group_results = list(pool.map(_fetch_group, groups_to_fetch))
+        else:
+            group_results = [_fetch_group(g) for g in groups_to_fetch]
+        for collected, failed_label in group_results:
+            if failed_label is not None:
+                failures.append(failed_label)
+            for item in collected:
+                found.setdefault(item.id, item)
     rows = [_alert_item(i) for i in found.values() if not _mc_approval_alert(i)]
     stale = bool(brief.refreshing or getattr(brief, "reading", False))
     status = "partial" if failures else ("stale" if stale else "ok")
@@ -1768,36 +2363,52 @@ def _same_event_overlap(text_a: str, text_b: str) -> bool:
     return jaccard >= 0.35 or containment >= 0.70
 
 
+_WAIT_CONV_WINDOW_SECONDS = 7 * 86400.0
+
+
 def are_same_event_raw_matters(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    """True when two raw Assist matters (e.g. a 'promise' and a 'conversation' created from
-    the same message within 120 seconds) describe the same event."""
+    """True when two raw Assist matters (e.g. a 'promise'/'wait' and a 'conversation' created
+    from the same message or thread) describe the same event."""
     owner_a = str(a.get("owner") or "").strip().lower()
     owner_b = str(b.get("owner") or "").strip().lower()
     if owner_a and owner_b and owner_a != owner_b:
         return False
     kind_a = str(a.get("kind_of_matter") or "").strip().lower()
     kind_b = str(b.get("kind_of_matter") or "").strip().lower()
-    if {kind_a, kind_b} != {"promise", "conversation"}:
+    pair = {kind_a, kind_b}
+    if pair not in ({"promise", "conversation"}, {"wait", "conversation"}, {"promise", "wait"}):
         return False
+    # Exact thread/subject_key match collapses conversation + wait immediately
+    skey_a = str(a.get("subject_key") or "").strip().lower()
+    skey_b = str(b.get("subject_key") or "").strip().lower()
+    if skey_a and skey_b and skey_a == skey_b:
+        return True
     ts_a = _moment(a.get("basis_at"))
     ts_b = _moment(b.get("basis_at"))
     if ts_a is None or ts_b is None:
         return False
-    if abs((ts_a - ts_b).total_seconds()) > _SAME_EVENT_WINDOW_SECONDS:
+    max_window = _WAIT_CONV_WINDOW_SECONDS if "wait" in pair else _SAME_EVENT_WINDOW_SECONDS
+    if abs((ts_a - ts_b).total_seconds()) > max_window:
         return False
-    text_a = " ".join(str(x) for x in (a.get("subject"), a.get("summary")) if x)
-    text_b = " ".join(str(x) for x in (b.get("subject"), b.get("summary")) if x)
+    if "wait" in pair:
+        sa = str(a.get("sender") or "").strip().lower()
+        sb = str(b.get("sender") or "").strip().lower()
+        if sa and sb and sa != sb and sa.split("@")[0] != sb.split("@")[0] and sa.split()[0] != sb.split()[0]:
+            return False
+    text_a = " ".join(str(x) for x in (a.get("subject"), a.get("summary"), a.get("note") if kind_a == "wait" else "") if x)
+    text_b = " ".join(str(x) for x in (b.get("subject"), b.get("summary"), b.get("note") if kind_b == "wait" else "") if x)
     return _same_event_overlap(text_a, text_b)
 
 
 def raw_matter_richness(item: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
     """Preference score when collapsing duplicate raw matters: prefer draft_ready / planned
-    conversation items over bare promise items."""
+    conversation items over bare promise or wait items."""
     plan_status = str(item.get("plan_status") or "").strip().lower()
+    kind = str(item.get("kind_of_matter") or "").strip().lower()
     return (
         1 if str(item.get("body") or "").strip() else 0,
         1 if plan_status in ("drafted", "planned") else 0,
-        1 if str(item.get("kind_of_matter") or "").strip().lower() != "promise" else 0,
+        1 if kind not in ("promise", "wait") else 0,
         1 if item.get("facts") else 0,
         1 if str(item.get("ask") or "").strip() else 0,
         len(str(item.get("summary") or "")) + len(str(item.get("note") or "")),
@@ -1858,6 +2469,8 @@ def _are_duplicate_needs(a: m.HomeNeedItem, b: m.HomeNeedItem) -> bool:
         return True
 
     both_holds = a.section == "holds" and b.section == "holds"
+    if a.kind == b.kind == "alert" and a.event_type and b.event_type and a.event_type != b.event_type:
+        return False
     if a.object_id and b.object_id and a.object_id == b.object_id:
         if both_holds:
             return True
@@ -2032,6 +2645,11 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
             bucket, first = 2, basis.timestamp()
         elif stale_overdue:
             bucket, first = 4, -(due.timestamp() if due else 0.0)
+        elif row.event_type == "customer_demand_drop" or (
+            row.section == "financials" and row.object_type == "Customer"
+        ):
+            # Customer demand/price alerts rank by largest dollar impact first, not detection time
+            bucket, first = 3, -float(_impact(row))
         else:
             bucket, first = 3, -basis.timestamp()
         return (bucket, first, -float(impact(row)), -basis.timestamp(), row.title.lower(), row.id)
@@ -2068,14 +2686,28 @@ def _age_moment(row: m.HomeNeedItem) -> Optional[datetime]:
     return _moment(row.due_at) or _moment(row.basis_at)
 
 
+def _is_active_qc_hold(row: m.HomeNeedItem) -> bool:
+    """True for active QC/batch/lot hold items that must remain visible in active Needs-you
+    regardless of how many days the hold has been open (never folded into ``older_items``)."""
+    ev = str(row.event_type or "").strip().lower()
+    ak = str(row.alert_kind or "").strip().lower()
+    return (
+        row.section == "holds"
+        or ev in QC_HOLD_EVENTS
+        or ak in QC_HOLD_EVENTS
+        or ak == "quality_hold"
+    )
+
+
 def split_older(
     rows: list[m.HomeNeedItem],
     *,
     now: Optional[datetime] = None,
 ) -> tuple[list[m.HomeNeedItem], list[m.HomeNeedItem]]:
-    """Split into ``(current, older)``: items strictly older than ``OLDER_NEEDS_AFTER_DAYS``,
-    plus stale alerts/replies/waits older than ``STALE_ALERT_DAYS`` and stale MC tasks older
-    than ``STALE_MC_TASK_DAYS`` without fresh human activity, move to ``older``."""
+    """Split into ``(current, older)``: active QC/lot holds always stay in ``current``;
+    other items strictly older than ``OLDER_NEEDS_AFTER_DAYS``, plus stale non-hold
+    alerts/replies/waits older than ``STALE_ALERT_DAYS`` and stale MC tasks older than
+    ``STALE_MC_TASK_DAYS`` without fresh human activity, move to ``older``."""
     now = now or _et_now()[0]
     cutoff = now - timedelta(days=OLDER_NEEDS_AFTER_DAYS)
     alert_cutoff = now - timedelta(days=STALE_ALERT_DAYS)
@@ -2084,6 +2716,9 @@ def split_older(
     current: list[m.HomeNeedItem] = []
     older: list[m.HomeNeedItem] = []
     for row in rows:
+        if _is_active_qc_hold(row):
+            current.append(row)
+            continue
         at = _age_moment(row)
         basis = _moment(row.basis_at)
         due = _moment(row.due_at)
@@ -2335,7 +2970,10 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
             try:
                 got, part = running[name].result()
             except Exception as exc:  # noqa: BLE001 - one source failed; the rest stand
-                LOG.warning("home needs: %s unreadable: %s", name, type(exc).__name__, exc_info=True)
+                if getattr(exc, "code", None) == "alerts_stale":
+                    LOG.warning("home needs: %s unreadable: alerts_stale", name)
+                else:
+                    LOG.warning("home needs: %s unreadable: %s", name, type(exc).__name__, exc_info=True)
                 got, part = [], _part(
                     name,
                     "failed",
@@ -2409,7 +3047,7 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
         items=rows,
         older_total=len(older_rows),
         older_items=older_rows,
-        older_after_days=OLDER_NEEDS_AFTER_DAYS,
+        older_after_days=STALE_ALERT_DAYS,
         sources=facets("source", SOURCE_WORDS),
         kinds=facets("kind", KIND_WORDS),
         people=people,
@@ -2424,6 +3062,6 @@ def reading() -> m.HomeNeeds:
         why="Reading your needs-you list.",
         total=0,
         older_total=0,
-        older_after_days=OLDER_NEEDS_AFTER_DAYS,
+        older_after_days=STALE_ALERT_DAYS,
         reading=True,
     )

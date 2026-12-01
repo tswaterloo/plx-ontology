@@ -1,15 +1,25 @@
 "use client";
 
-import { AlertCircle, CheckCircle2, Circle, FileText, Search, X } from "lucide-react";
+import { AlertCircle, ArrowUpRight, CheckCircle2, Circle, FileText, Search, X } from "@/lib/icons";
 import Link from "next/link";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { CardActions } from "@/components/card-actions";
 import { Pending } from "@/components/ui/skeleton";
 import { LoadProblem, StaleNote } from "@/components/ui/notice";
-import { getMeetingFollowUp, getMyActionItems } from "@/lib/api";
+import {
+  getMeetingFollowUp,
+  getMyActionItems,
+  meetingFollowUpPath,
+  myActionItemsPath,
+  prefetchMeetingFollowUp,
+  prefetchRecordHref,
+} from "@/lib/api";
+import { followUpPortPayload, portToAsk, type AskPortRecordRef } from "@/lib/ask-port";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import { cn } from "@/lib/cn";
 import { formatDate, objectHref } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
+import { useRead } from "@/lib/use-read";
 import type { ActionResult, CardActionOffer } from "@/lib/types";
 
 export interface Person { name?: string | null; address?: string | null }
@@ -49,11 +59,20 @@ function Records({ records }: { records?: Linked[] }) {
   if (!linked.length && !leads.length) return null;
   return (
     <span className="flex flex-wrap gap-2 text-[12.5px]">
-      {linked.map((r) => (
-        <Link key={r.object_id} href={objectHref(r.type || (r.object_id ?? "").split(":")[0], r.object_id ?? "")} className="font-medium text-accent hover:underline" onClick={(e) => e.stopPropagation()}>
-          {r.label ?? r.value}
-        </Link>
-      ))}
+      {linked.map((r) => {
+        const href = objectHref(r.type || (r.object_id ?? "").split(":")[0], r.object_id ?? "");
+        return (
+          <Link
+            key={r.object_id}
+            href={href}
+            {...hoverPrefetchProps(`fu-rec:${href}`, () => prefetchRecordHref?.(href))}
+            className="font-medium text-accent hover:underline"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {r.label ?? r.value}
+          </Link>
+        );
+      })}
       {leads.map((r) => <span key={r.value} className="text-muted">{r.value}: more than one record, not linked</span>)}
     </span>
   );
@@ -72,7 +91,17 @@ export function PreparedWork({ work }: { work: Prepared }) {
   }
   if (work.kind === "document_pack" && work.object_id) {
     const type = work.object_id.split(":")[0];
-    return <Link className="text-[12.5px] font-medium text-accent hover:underline" href={`${objectHref(type, work.object_id)}#documents`} data-testid="prepared-pack">Open the document pack and its drafted reply</Link>;
+    const href = `${objectHref(type, work.object_id)}#documents`;
+    return (
+      <Link
+        className="text-[12.5px] font-medium text-accent hover:underline"
+        href={href}
+        {...hoverPrefetchProps(`fu-pack:${href}`, () => prefetchRecordHref?.(href))}
+        data-testid="prepared-pack"
+      >
+        Open the document pack and its drafted reply
+      </Link>
+    );
   }
   if (work.kind === "write_intent") {
     return (
@@ -119,14 +148,66 @@ function Section({ title, items, empty }: { title: string; items: Item[]; empty:
   );
 }
 
+function collectFollowUpRecords(followUp: FollowUp): AskPortRecordRef[] {
+  const seen = new Set<string>();
+  const out: AskPortRecordRef[] = [];
+  for (const list of [followUp.decisions, followUp.actions, followUp.questions, followUp.risks]) {
+    for (const item of list) {
+      for (const r of item.records ?? []) {
+        if (r.object_id && r.type && r.label && !seen.has(r.object_id)) {
+          seen.add(r.object_id);
+          out.push({ object_id: r.object_id, type: r.type, label: r.label });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function MeetingFollowUpView({ followUp }: { followUp: FollowUp }) {
   const { meeting, status } = followUp;
+  const portFollowUp = () =>
+    portToAsk(
+      followUpPortPayload(
+        {
+          meeting_id: meeting.meeting_id,
+          title: meeting.title,
+          when: meeting.start.slice(0, 10),
+          attendees: (meeting.attendees ?? []).map((p) => p.name || p.address || "").filter(Boolean),
+          summary: followUp.summary,
+          decisions: followUp.decisions.map((d) => d.text),
+          action_items: followUp.actions.map((a) => ({
+            title: a.text,
+            owner: a.owner?.name ?? null,
+            due: a.due?.slice(0, 10) ?? null,
+            status: a.status,
+          })),
+          open_questions: followUp.questions.map((q) => q.text),
+          risks: followUp.risks.map((r) => r.text),
+          linked_records: collectFollowUpRecords(followUp),
+        },
+        { backHref: `/meetings/${encodeURIComponent(meeting.meeting_id)}` },
+      ),
+    );
   return (
     <div className="space-y-5" data-testid="meeting-follow-up">
       <header className="rounded-xl border border-border bg-surface p-5 space-y-1.5">
-        <p className="text-[12px] font-medium text-muted">Meeting follow-up</p>
-        <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-fg">{meeting.title}</h1>
-        <p className="text-[13px] text-muted">{meeting.start.slice(0, 10)}{meeting.organizer?.name ? `, organised by ${meeting.organizer.name}` : ""}</p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <p className="text-[12px] font-medium text-muted">Meeting follow-up</p>
+            <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-fg">{meeting.title}</h1>
+            <p className="text-[13px] text-muted">{meeting.start.slice(0, 10)}{meeting.organizer?.name ? `, organised by ${meeting.organizer.name}` : ""}</p>
+          </div>
+          <Link
+            href="/ask?port=1"
+            onClick={portFollowUp}
+            data-testid="follow-up-open-in-ask"
+            className="liquid-glass-surface inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border/80 px-3 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover active:scale-[0.98]"
+          >
+            <span>Open in Ask</span>
+            <ArrowUpRight className="size-3.5 text-muted" strokeWidth={1.85} aria-hidden />
+          </Link>
+        </div>
         {followUp.summary && <p className="pt-1 text-[14px] leading-5 text-fg">{followUp.summary}</p>}
         <p className="pt-1 text-[13px] font-medium text-fg tabular-nums" data-testid="follow-up-status">
           {status.done} of {status.actions} action items done{status.overdue ? `, ${status.overdue} overdue` : ""}
@@ -139,7 +220,7 @@ export function MeetingFollowUpView({ followUp }: { followUp: FollowUp }) {
           {followUp.actions.length > 0 && <span className="num text-[12px] text-muted">{followUp.actions.length}</span>}
         </div>
         {followUp.actions.length === 0 ? (
-          <p className="px-4 py-3 text-[13.5px] text-muted">No action item was recorded.</p>
+          <p className="px-4 py-3 text-[13.5px] text-muted">No action items were recorded.</p>
         ) : (
           <ul className="divide-y divide-border">
             {followUp.actions.map((a) => (
@@ -240,7 +321,12 @@ function ActionRow({ a, today }: { a: Action; today: Date }) {
           </button>
           <span className="mt-0.5 flex flex-wrap items-baseline gap-x-3 text-[12.5px] text-muted">
             {a.meeting_id && (
-              <Link className="hover:text-fg hover:underline" href={`/meetings/${encodeURIComponent(a.meeting_id)}`} onClick={(e) => e.stopPropagation()}>
+              <Link
+                className="hover:text-fg hover:underline"
+                href={`/meetings/${encodeURIComponent(a.meeting_id)}`}
+                {...hoverPrefetchProps(`fu-mtg:${a.meeting_id}`, () => prefetchMeetingFollowUp?.(a.meeting_id!))}
+                onClick={(e) => e.stopPropagation()}
+              >
                 {a.meeting}
                 {a.meeting_start && <span> · {formatDate(a.meeting_start, { short: true })}</span>}
               </Link>
@@ -372,6 +458,32 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
             )}
           </div>
         )}
+        {openShown.length > 0 && (
+          <Link
+            href="/ask?port=1"
+            onClick={() =>
+              portToAsk(
+                followUpPortPayload(
+                  {
+                    title: person ? `Action items for ${person}` : "My meeting action items",
+                    action_items: openShown.slice(0, 12).map((a) => ({
+                      title: a.meeting ? `[${a.meeting}] ${a.text}` : a.text,
+                      owner: a.owner?.name ?? null,
+                      due: a.due?.slice(0, 10) ?? null,
+                      status: a.status,
+                    })),
+                  },
+                  { backHref: "/meetings?view=follow-ups" },
+                ),
+              )
+            }
+            data-testid="actions-open-in-ask"
+            className="liquid-glass-surface inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border/80 px-3 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover active:scale-[0.98]"
+          >
+            <span>Open in Ask</span>
+            <ArrowUpRight className="size-3.5 text-muted" strokeWidth={1.85} aria-hidden />
+          </Link>
+        )}
       </div>
 
       <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -389,9 +501,12 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
       </dl>
 
       {items.length === 0 ? (
-        <p className="text-[13.5px] text-muted">No action item from a recorded meeting.</p>
+        <div className="rounded-[14px] border border-border/70 bg-bg/95 px-6 py-10 text-center shadow-xs">
+          <p className="text-[13.5px] font-medium text-fg">No action items from recorded meetings.</p>
+          <p className="mt-1 text-[12.5px] text-muted">Action items captured from recorded meetings appear here with their owner and due date.</p>
+        </div>
       ) : groups.length === 0 ? (
-        <div className="flex flex-wrap items-center gap-3 py-6 text-[13.5px] text-muted">
+        <div className="flex flex-wrap items-center gap-3 rounded-[14px] border border-border/70 bg-bg/95 px-5 py-6 text-[13.5px] text-muted shadow-xs">
           <span>No action items match these filters.</span>
           <button
             type="button"
@@ -443,7 +558,11 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
                 {[...byMeeting.entries()].map(([m, v]) => (
                   <li key={m} className="flex justify-between gap-3 px-4 py-2 transition-colors duration-150 hover:bg-row-on">
                     {v.id ? (
-                      <Link className="truncate font-medium text-fg hover:text-accent hover:underline" href={`/meetings/${encodeURIComponent(v.id)}`}>
+                      <Link
+                        className="truncate font-medium text-fg hover:text-accent hover:underline"
+                        href={`/meetings/${encodeURIComponent(v.id)}`}
+                        {...hoverPrefetchProps(`fu-rail:${v.id}`, () => prefetchMeetingFollowUp?.(v.id!))}
+                      >
                         {m}
                       </Link>
                     ) : (
@@ -487,23 +606,9 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
   );
 }
 
-function useLoad<T>(load: (signal: AbortSignal) => Promise<T>, key: string) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [round, setRound] = useState(0);
-  const retry = useCallback(() => setRound((n) => n + 1), []);
-  useEffect(() => {
-    const ctl = new AbortController();
-    setError(null);
-    load(ctl.signal).then(setData, (e) => { if (!ctl.signal.aborted) setError(e); });
-    return () => ctl.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, round]);
-  return { data, error, retry };
-}
-
 export function MeetingFollowUpPanel({ meetingId }: { meetingId: string }) {
-  const { data, error, retry } = useLoad((s) => getMeetingFollowUp(meetingId, s), meetingId);
+  const path = meetingFollowUpPath?.(meetingId) ?? `/api/meetings/${encodeURIComponent(meetingId)}/follow-up`;
+  const { data, error, retry } = useRead(path, (s) => getMeetingFollowUp(meetingId, s));
   if (error instanceof ApiError && error.status === 404) {
     return (
       <div className="max-w-lg text-[13.5px]" data-testid="follow-up-missing">
@@ -520,7 +625,10 @@ export function MeetingFollowUpPanel({ meetingId }: { meetingId: string }) {
 }
 
 export function MyActionItemsPanel({ person }: { person?: string | null }) {
-  const { data, error, retry } = useLoad((s) => getMyActionItems(person, s), person ?? "");
+  const path =
+    myActionItemsPath?.(person) ??
+    (person ? `/api/meetings/action-items?person=${encodeURIComponent(person)}` : "/api/meetings/action-items");
+  const { data, error, retry } = useRead(path, (s) => getMyActionItems(person, s));
   if (error instanceof ApiError && error.status === 404) {
     return <p className="text-[13.5px] text-muted">No meeting follow-ups are kept on this server.</p>;
   }

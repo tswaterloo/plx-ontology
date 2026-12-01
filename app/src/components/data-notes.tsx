@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRight } from "lucide-react";
+import { ChevronRight } from "@/lib/icons";
 import Link from "next/link";
 import { useState } from "react";
 import { getBriefingUnjudged } from "@/lib/api";

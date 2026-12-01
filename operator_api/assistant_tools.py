@@ -337,6 +337,8 @@ class AssistantToolsMixin:
                 and callable(getattr(self, "_instruct_guard", None)):
             from . import doc_read_tool
             out.append(doc_read_tool.tool(self, reader))
+        from . import web_read_tool
+        out.append(web_read_tool.tool(self, reader))
         if callable(getattr(self, "insight_store", None)):
             out.append(LocalTool(spec=WATCH_SPEC, call=lambda a: self._watch_call(reader, a)))
         if getattr(self, "work_log", None) is not None:

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { setBundlePrincipal, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getLateList, getMe, getOpsAlarms, getObject, getSuggestions, prefetchRecord, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS } from "./api";
+import { beginAuthCheck, setBundlePrincipal, settleAuth, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getHomeNeeds, getLateList, getMe, getOpsAlarms, getObject, getRecordViews, getSharePointFolders, getSuggestions, getTeamPerson, getWeeklyReview, peekPane, peekSessionFresh, prefetchFriendlyRecord, prefetchRecord, prefetchRouteData, suggest, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, bizPagePath, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS } from "./api";
 import { ApiError } from "./errors";
 import { resetSessionCaches } from "./session-cache";
 import type { AskEvent, ObjectPage, ObjectSection } from "./types";
@@ -652,6 +652,17 @@ describe("getInsight polls a tile that is not stored yet", () => {
     expect((await got).read_at).toBe("2026-11-24T10:05:00Z");
   });
 
+  it("an explicit live run (again=true without onStored) passes live=true and returns immediately", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return stored("2026-11-28T12:00:00Z");
+    }));
+    const got = await getInsight("t", undefined, true);
+    expect(urls).toEqual(["/api/insights/t?again=true&live=true"]);
+    expect(got.read_at).toBe("2026-11-28T12:00:00Z");
+  });
+
   it("backs off politely on 425 insight_filling up to 90s visible time, notifies onFilling, and surfaces a calm busy error after 90s", async () => {
     Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
     const times: number[] = [];
@@ -677,5 +688,182 @@ describe("getInsight polls a tile that is not stored yet", () => {
     // Kept retrying past 70s and stopped cleanly around 90s
     expect(times[times.length - 1]).toBeGreaterThanOrEqual(90_000);
     expect(times[times.length - 1]).toBeLessThan(96_000);
+  });
+});
+
+describe("round-2 fetch deduplication and early-read preservation", () => {
+  afterEach(() => {
+    resetSessionCaches();
+    delete (window as unknown as { __plxEarly?: unknown }).__plxEarly;
+  });
+
+  it("restores an early head read if the first caller aborts before it settles", async () => {
+    let resolveEarly!: (v: { ok: boolean; status: number; body: unknown }) => void;
+    const earlyP = new Promise<{ ok: boolean; status: number; body: unknown }>((r) => {
+      resolveEarly = r;
+    });
+    (window as unknown as { __plxEarly?: Record<string, unknown> }).__plxEarly = {
+      at: Date.now(),
+      "r:/api/home/needs": earlyP,
+    };
+    const fetchMock = vi.fn(async () => json({ items: [{ id: "network" }] }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ctl = new AbortController();
+    const first = getHomeNeeds(ctl.signal);
+    ctl.abort();
+    await expect(first).rejects.toThrow();
+
+    const second = getHomeNeeds();
+    resolveEarly({ ok: true, status: 200, body: { items: [{ id: "from-early" }] } });
+    const got = await second;
+    expect(got).toEqual({ items: [{ id: "from-early" }] });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("caches hot suggest and record-views reads and warms friendly records in parallel", async () => {
+    const f = vi.fn(async (url: string) => {
+      if (String(url).startsWith("/api/suggest")) return json({ query: "106001", source: "business", took_ms: 1, suggestions: [] });
+      if (String(url) === "/api/records/views") return json({ views: [] });
+      return json({ type: "PurchaseOrder", object_id: "PO:1", complete: true });
+    });
+    vi.stubGlobal("fetch", f);
+
+    await getRecordViews();
+    await getRecordViews();
+    expect(f.mock.calls.filter((c) => c[0] === "/api/records/views")).toHaveLength(1);
+
+    await suggest("106001", undefined, 10);
+    await suggest("106001", undefined, 10);
+    expect(f.mock.calls.filter((c) => String(c[0]).startsWith("/api/suggest"))).toHaveLength(1);
+
+    resetSessionCaches();
+    f.mockClear();
+    prefetchFriendlyRecord("PurchaseOrder", "106001");
+    await settle();
+    const urls = f.mock.calls.map((c) => String(c[0]));
+    expect(urls).toContain("/api/object/PurchaseOrder/106001?quick=1&core=1");
+    expect(urls).toContain("/api/object/PurchaseOrder/106001?quick=1");
+    expect(urls).toContain("/api/suggest?q=106001&limit=10");
+  });
+
+  it("persists SharePoint folders per principal in sessionStorage and drops them on principal switch", async () => {
+    window.sessionStorage.clear();
+    setBundlePrincipal("alice");
+    const f1 = vi.fn(async () => json({ folders: [{ path: "Shared Documents/Ops", label: "Ops", drive_id: "", parent_id: "", site: "", file_count: 3, source: "postgres" }] }));
+    vi.stubGlobal("fetch", f1);
+    const first = await getSharePointFolders();
+    expect(first.folders).toHaveLength(1);
+    expect(f1).toHaveBeenCalledTimes(1);
+
+    // Swap fetch mock (simulates page reload where auth check is in flight before setBundlePrincipal):
+    // waits briefly for principal confirmation and hits sessionStorage with zero network call
+    const f2 = vi.fn(async () => json({ folders: [] }));
+    vi.stubGlobal("fetch", f2);
+    setBundlePrincipal(null);
+    // Re-seed alice's entry to simulate surviving browser sessionStorage across reload
+    window.sessionStorage.setItem(
+      "plx.fresh-session.v1  /api/sharepoint/folders",
+      JSON.stringify({ at: Date.now(), principal: "alice", as: "", got: first }),
+    );
+    beginAuthCheck();
+    const pendingReload = getSharePointFolders();
+    settleAuth();
+    setBundlePrincipal("alice");
+    const reloaded = await pendingReload;
+    expect(reloaded.folders).toHaveLength(1);
+    expect(f2).not.toHaveBeenCalled();
+
+    // Switching principal immediately drops alice's cached folders
+    setBundlePrincipal("bob");
+    const bob = await getSharePointFolders();
+    expect(bob.folders).toEqual([]);
+    expect(f2).toHaveBeenCalledTimes(1);
+    setBundlePrincipal(null);
+    window.sessionStorage.clear();
+  });
+
+  it("prefetchRouteData warms primary nav endpoints quietly and skips on Save-Data", async () => {
+    window.sessionStorage.clear();
+    resetSessionCaches();
+    setBundlePrincipal("alice");
+    const seen: { url: string; ahead?: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        seen.push({ url: String(url), ahead: (init?.headers as Record<string, string>)?.["X-PLX-Ahead"] });
+        return json({ views: [], rows: [], total: 0, facets: {} });
+      }),
+    );
+    prefetchRouteData("/records");
+    await settle();
+    expect(seen.map((s) => s.url)).toEqual(
+      expect.arrayContaining([
+        "/api/records/views",
+        "/api/records/list?view=purchase_orders&q=&offset=0&facets=true",
+      ]),
+    );
+    expect(seen.every((s) => s.ahead === "1")).toBe(true);
+    expect(peekSessionFresh("/api/records/views")).toBeDefined();
+
+    // Respect Save-Data browser signal
+    const origConn = (navigator as unknown as { connection?: unknown }).connection;
+    Object.defineProperty(navigator, "connection", { value: { saveData: true }, configurable: true });
+    seen.length = 0;
+    prefetchRouteData("/team");
+    await settle();
+    expect(seen).toHaveLength(0);
+    Object.defineProperty(navigator, "connection", { value: origConn, configurable: true });
+
+    setBundlePrincipal(null);
+    window.sessionStorage.clear();
+  });
+
+  it("deduplicates concurrent GETs and serves subsequent panel reads from fresh cache", async () => {
+    resetSessionCaches();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      await gate;
+      return json({ url, ok: true });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const p1 = getTeamPerson("k1");
+    const p2 = getTeamPerson("k1");
+    const w1 = getWeeklyReview("2026-11-09");
+    const w2 = getWeeklyReview("2026-11-09");
+    const s1 = getSource("mail://1");
+    const s2 = getSource("mail://1");
+
+    release();
+    await Promise.all([p1, p2, w1, w2, s1, s2]);
+    // 3 distinct endpoints, each fetched exactly once despite concurrent callers
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Re-opening the same panels within TTL hits cache with 0 network calls
+    await Promise.all([getTeamPerson("k1"), getWeeklyReview("2026-11-09"), getSource("mail://1")]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("prefetchRecord also warms fast /api/biz/page for door-backed ontology records", async () => {
+    resetSessionCaches();
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        seen.push(String(url));
+        return json({ kind: "customer", title: "Northfield Bakery", complete: true });
+      }),
+    );
+
+    prefetchRecord("Customer", "Customer:C1");
+    await settle();
+
+    const expectedBiz = bizPagePath("customer", { record: "Customer:C1" });
+    expect(seen).toContain(expectedBiz);
+    expect(peekPane(expectedBiz)).toMatchObject({ kind: "customer", title: "Northfield Bakery" });
   });
 });

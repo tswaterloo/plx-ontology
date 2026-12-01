@@ -95,9 +95,12 @@ def without_unavailable_extensions(toc: str, available: Sequence[str]) -> tuple[
 
 
 def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: str = "",
-               runner: Runner = subprocess.run) -> dict[str, int]:
+               runner: Runner = subprocess.run,
+               opener: Callable[[], Any] | None = None) -> dict[str, int]:
     """Restore ``dump`` into throwaway database ``db`` on ``host`` and return its row counts
-    for the tables in ``want`` whose manifest count is not None."""
+    for the tables in ``want`` whose manifest count is not None. ``opener`` gives the dump's
+    plaintext as a context-managed readable file (a sealed set: opened on this box, chunk by
+    chunk; the Spark only ever receives the stream, never a file); default the file itself."""
     if not _DB.match(db) or not re.match(r"^[A-Za-z0-9._-]+$", host):
         raise SparkRestoreError("bad name")
     tables = sorted(t for t, n in want.items() if n is not None)
@@ -115,7 +118,7 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
         _ssh(host, f"cat > $HOME/{db}.list", stdin=_Text(listing), runner=runner)
         use = f"-L $HOME/{db}.list "
     try:
-        with open(dump, "rb") as f:
+        with (opener() if opener else open(dump, "rb")) as f:
             _ssh(host, f"pg_restore --exit-on-error --no-owner --no-privileges {use}-d {db}",
                  stdin=f, runner=runner)
         sql = " UNION ALL ".join(

@@ -1390,6 +1390,11 @@ class LayerReleaseTests(unittest.TestCase):
         with sqlite3.connect(self.state / "ai-watcher" / "watcher.sqlite") as ws:
             ws.execute("DELETE FROM layers WHERE store = ?", (str(self.big),))
         self.assertEqual(self.kept()[1], {"held": {self.big.name: ["ai_watcher"]}})
+        # once ai_watcher follows the Postgres change feed, it no longer holds .sqlite layers
+        with sqlite3.connect(self.state / "ai-watcher" / "watcher.sqlite") as ws:
+            ws.execute("INSERT OR REPLACE INTO layers VALUES (?, ?, ?)",
+                       ("feed:100-200", "sha256:a", "2026-11-30T21:00:00Z"))
+        self.assertEqual(self.kept()[1], {"layers": [self.big.name]})
 
     def test_a_stopped_or_switched_off_reader_holds_nothing(self):
         self.every_reader_took([self.small])

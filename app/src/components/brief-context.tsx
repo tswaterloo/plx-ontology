@@ -1,9 +1,10 @@
 "use client";
 
-import { Check, ChevronDown, Loader2, MessageCircle } from "lucide-react";
+import { Check, ChevronDown, Loader2, MessageCircle } from "@/lib/icons";
 import Link from "next/link";
 import { useState } from "react";
 import { saveMemory } from "@/lib/api";
+import { briefPortPayload, portToAsk } from "@/lib/ask-port";
 import { plainError } from "@/lib/errors";
 import type { Brief } from "@/lib/types";
 
@@ -103,6 +104,14 @@ export function AddContext({ brief, onSaved }: { brief: Brief; onSaved: () => vo
         {ask && (
           <Link
             href={ask}
+            onClick={() =>
+              portToAsk(
+                briefPortPayload(brief, {
+                  autoSubmit: true,
+                  matchQuery: `Using this brief, what should I know and do before ${brief.title}?`,
+                }),
+              )
+            }
             className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
             data-testid="ask-about-brief"
           >

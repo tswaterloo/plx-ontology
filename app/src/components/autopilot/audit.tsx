@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { Check } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ShowMore } from "@/components/ui/show-more";
@@ -8,6 +9,7 @@ import { ErrorNotice, LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { StatusWord } from "@/components/ui/status-badge";
 import { getAutopilotAudit, undoAutopilotAction } from "@/lib/api";
+import { useRead } from "@/lib/use-read";
 import { auditWhat, filterWorkflows, personName, roleLabel, rowRole, systemLabel, workflowLabel, type Filters } from "@/lib/autopilot";
 import { cn } from "@/lib/cn";
 import { noticeKind, plainError } from "@/lib/errors";
@@ -16,8 +18,10 @@ import type { AutopilotArea as Area, AutopilotAudit } from "@/lib/types";
 
 const chip = (on: boolean) =>
   cn(
-    "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-3 text-[12px]",
-    on ? "bg-[color-mix(in_srgb,var(--fg)_10%,transparent)] font-medium text-fg" : "text-muted hover:bg-hover",
+    "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[12px] transition-colors",
+    on
+      ? "border-accent/40 bg-accent/15 font-semibold text-fg"
+      : "border-border bg-bg font-medium text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
   );
 
 const UNDO_STATUS: Record<string, string> = {
@@ -33,21 +37,10 @@ export function AuditView({ area, filters }: { area: Area; filters: Filters }) {
     const row = (area.workflows ?? []).find((w) => w.role === role);
     return row ? rowRole(area, row) : role.startsWith("person:") ? "One person" : roleLabel(role);
   };
-  const [audit, setAudit] = useState<AutopilotAudit | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [round, setRound] = useState(0);
+  const { data: audit, error, retry, set: setAudit } = useRead<AutopilotAudit>("/api/autopilot/audit", (signal) => getAutopilotAudit(signal));
   const [liveOnly, setLiveOnly] = useState(true);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
-  const retry = useCallback(() => setRound((n) => n + 1), []);
-  useEffect(() => {
-    const ctl = new AbortController();
-    setError(null);
-    getAutopilotAudit(ctl.signal).then(setAudit, (e) => {
-      if (!ctl.signal.aborted) setError(e);
-    });
-    return () => ctl.abort();
-  }, [round]);
   if (error) return <LoadProblem message={plainError(error)} busy={noticeKind(error) === "busy"} onRetry={retry} />;
   if (!audit) return <Pending label="Reading the audit log" />;
   const roles = new Set(filterWorkflows(area, filters).map((w) => w.role));
@@ -69,7 +62,8 @@ export function AuditView({ area, filters }: { area: Area; filters: Filters }) {
       <div className="flex flex-wrap items-center gap-2">
         <p className="flex-1 text-[12px] text-muted">{plural(audit.live, "live action")} done</p>
         <button type="button" className={chip(liveOnly)} aria-pressed={liveOnly} onClick={() => setLiveOnly((v) => !v)}>
-          Live actions and switches only
+          {liveOnly && <Check className="size-3.5 shrink-0 text-accent" aria-hidden />}
+          <span>Live actions and switches only</span>
         </button>
       </div>
       {undoError && <ErrorNotice message={undoError} />}

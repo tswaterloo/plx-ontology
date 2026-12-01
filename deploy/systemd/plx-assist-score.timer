@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX Assist nightly model-free score (matters vs actions), every morning at 4:50 AM US Eastern
+
+[Timer]
+OnCalendar=*-*-* 04:50:00 America/New_York
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target

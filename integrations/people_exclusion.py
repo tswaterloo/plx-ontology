@@ -48,6 +48,7 @@ from .live_source_guard import NotVisible, RETRY_STATUSES as _RETRIED, is_transp
 SCHEMA = "plx-people-exclusion/v1"
 ENV_IDS = "PLX_EXCLUDED_PEOPLE_OIDS"
 ENV_FILE = "PLX_EXCLUDED_PEOPLE_FILE"
+ENV_CLEAR = "PLX_EXCLUDED_PEOPLE_CLEAR"
 CONFIG = Path(__file__).with_name("people_exclusion.json")
 LATER_ASK = "excluded-people-oids"
 
@@ -187,11 +188,29 @@ def _config_ids(path: Path) -> list[Any]:
     return list(data["object_ids"])
 
 
+def _clear_addresses_from(raw: Any) -> frozenset[str]:
+    """Parse ``PLX_EXCLUDED_PEOPLE_CLEAR`` (comma/whitespace-separated lowercase email
+    addresses explicitly cleared by the owner as non-excluded). Non-email tokens and
+    object IDs are ignored so this setting can never match or override an excluded OID."""
+    if not isinstance(raw, str) or not raw.strip():
+        return frozenset()
+    found: set[str] = set()
+    for token in re.split(r"[\s,;\"']+", raw):
+        addr = token.strip().lower()
+        if not addr or is_object_id(addr) or "@" not in addr:
+            continue
+        local, _, domain = addr.partition("@")
+        if local and domain and "." in domain:
+            found.add(addr)
+    return frozenset(found)
+
+
 class PeopleExclusion:
     """The excluded object IDs plus, once bound, their addresses and OneDrive paths."""
 
     def __init__(self, object_ids: Iterable[str] | None = None, *,
-                 unavailable: str | None = None) -> None:
+                 unavailable: str | None = None,
+                 cleared_addresses: Iterable[str] | None = None) -> None:
         self._unavailable = unavailable
         ids: frozenset[str] = frozenset()
         if unavailable is None:
@@ -205,6 +224,11 @@ class PeopleExclusion:
         elif unavailable not in CODES:
             raise ValueError("unknown exclusion code")
         self._ids = ids
+        self._cleared: frozenset[str] = frozenset(
+            a.strip().lower()
+            for a in (cleared_addresses or ())
+            if isinstance(a, str) and "@" in a and not is_object_id(a.strip())
+        )
         self._addresses: frozenset[str] = frozenset()
         self._onedrive: frozenset[str] = frozenset()
         self._bound = False
@@ -244,18 +268,23 @@ class PeopleExclusion:
         """A digest of what this guard excludes (its IDs) and whether it loaded: a cache of
         verdicts keyed by it is dropped when anyone is added or removed. Never the IDs."""
         import hashlib
-        return hashlib.sha256(json.dumps([self._unavailable, sorted(self._ids)])
-                              .encode("utf-8")).hexdigest()
+        payload: list[Any] = [self._unavailable, sorted(self._ids)]
+        if self._cleared:
+            payload.append(sorted(self._cleared))
+        return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str], *, config: Path = CONFIG) -> "PeopleExclusion":
         """IDs from ``PLX_EXCLUDED_PEOPLE_OIDS``, ``PLX_EXCLUDED_PEOPLE_FILE`` (outside
         git) and the committed config, merged. Any unreadable source or bad entry makes
-        the guard unavailable; none at all is ``excluded_people_oids_absent``."""
+        the guard unavailable; none at all is ``excluded_people_oids_absent``.
+        ``PLX_EXCLUDED_PEOPLE_CLEAR`` may name explicitly cleared email addresses that
+        are NOT excluded OIDs (never overrides an excluded person)."""
         values: list[Any] = []
         raw = environ.get(ENV_IDS)
         if raw is not None:
             values.extend(v for v in re.split(r"[\s,;\"']+", raw) if v)
+        cleared = _clear_addresses_from(environ.get(ENV_CLEAR))
         sources = [config]
         named = environ.get(ENV_FILE)
         if named:
@@ -272,7 +301,7 @@ class PeopleExclusion:
                 values.extend(_config_ids(source))
             except (OSError, ValueError):
                 return cls(unavailable="excluded_people_file_unreadable")
-        return cls(values)
+        return cls(values, cleared_addresses=cleared)
 
     # ---------------------------------------------------------------- state
 
@@ -538,12 +567,17 @@ class PeopleExclusion:
         an address a listed user holds and (the groups listing complete) for an address that
         is no group's; ``ExclusionUnavailable`` for a list whose members could not be read
         and confirmed, and, when no complete groups listing was read this run, for every
-        tenant-domain address no listed user holds (it may be a list)."""
+        tenant-domain address no listed user holds (it may be a list), unless the owner
+        explicitly cleared that non-excluded address via ``PLX_EXCLUDED_PEOPLE_CLEAR``."""
         if self._groups is not None and lowered in self._groups:
             excluded = self._groups[lowered]
+            if excluded is True:
+                return True
             if excluded is None:
+                if lowered in self._cleared:
+                    return False
                 raise ExclusionUnavailable("excluded_people_unresolved")
-            return excluded
+            return False
         if self._groups is None:
             # No complete groups listing: an address in a tenant mail domain (one a listed
             # user holds an address in, a verified domain, or one a list was addressed in
@@ -552,6 +586,8 @@ class PeopleExclusion:
             if lowered not in listed and (
                     "@" not in lowered
                     or lowered.rsplit("@", 1)[1] in domains | self._group_domains):
+                if lowered in self._cleared:
+                    return False
                 raise ExclusionUnavailable("excluded_people_unresolved")
         return False
 
@@ -703,9 +739,9 @@ class ReloadingExclusion:
                  config: Path = CONFIG, clock: Any = None, state_dir: Any = None) -> None:
         import time
         self._state_dir = state_dir   # the mail capture's directory is attached from it
-        # only the two names the guard reads: a copy of the whole environment would read (and
+        # only the names the guard reads: a copy of the whole environment would read (and
         # hold) every variable, including the credentials of sources this host never serves
-        self._environ = {name: environ[name] for name in (ENV_IDS, ENV_FILE) if name in environ}
+        self._environ = {name: environ[name] for name in (ENV_IDS, ENV_FILE, ENV_CLEAR) if name in environ}
         self._ttl, self._config = ttl, config
         self._clock = clock or time.monotonic
         self._stamp: Any = None
@@ -809,10 +845,18 @@ def tenant_listing_rows(guard: PeopleExclusion
             continue
         entries.extend((address, oid, "user") for address in set(held))
     # a list is recorded as cleared only when every member was read and none is excluded;
-    # one with an excluded member, or unread members, stays undecided (withheld)
+    # one with an excluded member, or unread members, stays undecided (withheld) unless
+    # explicitly cleared by the owner via PLX_EXCLUDED_PEOPLE_CLEAR (never overriding any
+    # excluded user or group confirmed to hold an excluded member).
     entries.extend((address, guard.members_checked_digest(), "group")
                    for address, excluded in (guard._groups or {}).items()
                    if excluded is False)
+    seen_addresses = {a for a, _oid, _kind in entries}
+    excluded_groups = {a for a, ex in (guard._groups or {}).items() if ex is True}
+    for address in sorted(guard._cleared):
+        if address not in withheld and address not in excluded_groups and address not in seen_addresses:
+            entries.append((address, guard.members_checked_digest(), "group"))
+            seen_addresses.add(address)
     count: dict[str, int] = {}
     for address, _oid, _kind in entries:
         count[address] = count.get(address, 0) + 1

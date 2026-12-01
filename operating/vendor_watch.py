@@ -84,7 +84,8 @@ WHOLE_PASS = frozenset({"stock_out_risk", "overdue_receivable", "unit_cost_jump"
                         "assembly_component_shortfall", "certificate_expiry",
                         "freight_cost_anomaly", "stale_quote", "priority_fill_unmet",
                         "duplicate_parties",
-                        "key_fields_missing", "twin_disagreement", "stale_captures", "sync_gaps",
+                        "key_fields_missing", "order_without_customer_po",
+                        "twin_disagreement", "stale_captures", "sync_gaps",
                         "reorder_soon",
                         "inventory_adjustment", "blocked_account_activity",
                         "gl_posting_errors", "recurring_task_missed",
@@ -167,14 +168,39 @@ class FoldExport:
         tmp.replace(self.folder / name)
 
 
+QUARANTINE_KEEP = 5
+
+
+def _quarantine_fold(path: Path, folder: Path, reason: str) -> bool:
+    """Move a stale, non-whole-pass, or malformed fold payload out of ``folder`` into
+    ``folder/quarantine`` and prune older quarantined files so ``plx-proactive-whole``
+    never fails forever or fills disk on stuck transports."""
+    try:
+        qdir = Path(folder) / "quarantine"
+        qdir.mkdir(parents=True, exist_ok=True)
+        dest = qdir / f"{reason}-{path.name}"
+        path.replace(dest)
+        kept = sorted(qdir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in kept[QUARANTINE_KEEP:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
 def apply_fold_payloads(state_dir: Path, folder: Path) -> dict[str, Any]:
     """Apply exported whole-pass folds to the live inbox, oldest name first.
 
     Only payloads whose rules are all ``WHOLE_PASS`` and whose checkpoint generation is
     the generation served now are applied. Each fold goes through
     ``proactive_engine.write_fold_payload`` (the same transaction definition the pass
-    itself uses) under the inbox's pass lock. Applied files are removed; stale or bad
-    files stay for an operator to inspect, so a wrong transport never writes the inbox.
+    itself uses) under the inbox's pass lock. Applied files are removed; stale,
+    non-whole-pass, or malformed files are quarantined into ``folder/quarantine``
+    (pruned to the newest ``QUARANTINE_KEEP`` files) so a wrong transport never writes
+    the inbox and never leaves ``plx-proactive-whole.service`` stuck failing forever.
     """
     from . import proactive_engine as pe
     from .host import projection_path
@@ -182,7 +208,7 @@ def apply_fold_payloads(state_dir: Path, folder: Path) -> dict[str, Any]:
     store = projection_path(state_dir)
     inbox = pe.inbox_path(store)
     files = sorted(Path(folder).glob("fold-*.json"))
-    out = {"files": len(files), "applied": 0, "stale": 0, "bad": 0, "left": 0}
+    out = {"files": len(files), "applied": 0, "stale": 0, "bad": 0, "quarantined": 0, "left": 0}
     if not files:
         return out
     with pe.pass_lock(inbox) as held:
@@ -199,10 +225,14 @@ def apply_fold_payloads(state_dir: Path, folder: Path) -> dict[str, Any]:
                     raise ValueError("not_a_whole_pass_fold")
                 if record.get("generation") != generation:
                     out["stale"] += 1
+                    if _quarantine_fold(path, folder, "stale"):
+                        out["quarantined"] += 1
                     continue
                 pe.write_fold_payload(inbox, payload)
             except (OSError, ValueError, TypeError, KeyError):
                 out["bad"] += 1
+                if _quarantine_fold(path, folder, "bad"):
+                    out["quarantined"] += 1
                 continue
             path.unlink()
             out["applied"] += 1
@@ -420,7 +450,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.apply_folds is not None:
         applied = apply_fold_payloads(args.state_dir, args.apply_folds)
         print(json.dumps(applied, indent=1, sort_keys=True))
-        failed_only = applied["applied"] == 0 and applied["stale"] + applied["bad"] > 0
+        failed_only = (
+            applied["applied"] == 0
+            and applied["left"] > 0
+            and applied["stale"] + applied["bad"] > 0
+        )
         return 1 if failed_only else 0
     exporter = FoldExport(args.whole_export_dir) if args.whole_export_dir is not None else None
     print(json.dumps(run_pass(args.state_dir, config, seconds=args.budget_seconds,

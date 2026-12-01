@@ -46,9 +46,9 @@ TEXT_KINDS = {".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv"}
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-MAX_TEXT = 4000
-MAX_CHANGES = 50
-MAX_FIELDS_LISTED = 60
+MAX_TEXT = 32_000
+MAX_CHANGES = 500
+MAX_FIELDS_LISTED = 250
 
 
 class Refused(ValueError):
@@ -529,8 +529,10 @@ def form_blanks(data: bytes) -> list[dict[str, str]]:
 def _fill(data: bytes, wanted: Mapping[str, Any]) -> tuple[bytes, list[dict[str, Any]]]:
     from operating import doc_fill as df
     doc, found = _form(data)
-    listed = "; ".join(label + (f" (holds {current[:40]})" if current else "")
+    listed = "; ".join(label + (f" (holds {current[:80]})" if current else "")
                        for _f, label, current in found[:MAX_FIELDS_LISTED]) or "none"
+    if len(found) > MAX_FIELDS_LISTED:
+        listed = f"{len(found)} blanks (first {MAX_FIELDS_LISTED}): {listed}"
     if not wanted:
         raise Refused(f"Name the blanks to fill. The form's blanks: {listed}.")
     values: dict[str, str] = {}
@@ -562,7 +564,7 @@ def _fill(data: bytes, wanted: Mapping[str, Any]) -> tuple[bytes, list[dict[str,
 _TOKEN = re.compile(r"\s+|\d+(?:[.,]\d+)*|\w+|[^\w\s]")
 _RPR = re.compile(r"<w:rPr>.*?</w:rPr>|<w:rPr/>", re.S)
 _PPR = re.compile(r"<w:pPr>.*?</w:pPr>|<w:pPr/>", re.S)
-MAX_REDLINE_LISTED = 40
+MAX_REDLINE_LISTED = 500
 
 
 def _main_part(z: zipfile.ZipFile) -> str:

@@ -1,12 +1,12 @@
 "use client";
 
-import { ArrowRight, BarChart3, ClipboardList, Factory, MessageSquare, ShieldCheck, ShoppingCart, Terminal, TrendingUp, type LucideIcon } from "lucide-react";
+import { ArrowRight, BarChart3, ClipboardList, Factory, MessageSquare, ShieldCheck, ShoppingCart, Terminal, TrendingUp, type LucideIcon } from "@/lib/icons";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LiquidGlidePill, useGlass, useLiquidGlide } from "@/app/(w)/glass";
 import { ASK_SKILLS, type AskSkill } from "@/components/ask-box";
 import { cleanChatTitle, compactAge } from "@/components/ask-chats";
-import { loadHome } from "@/components/shell";
-import { getAskChats } from "@/lib/api";
+import { getAskChats, peekFresh, peekSessionFresh } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { AskChat, HomeResponse } from "@/lib/types";
 
@@ -127,6 +127,8 @@ const RECORD_KINDS = new Set([
   "shipment",
 ]);
 
+const GENERIC_LEADING_WORD = /^(?:open|late|overdue|pending|delayed|unconfirmed|missing|expiring|blocked|price|margin|cost|stock|inventory|shipment|invoice|order|batch|lot|quality|qc|delivery|supplier|customer|cash|revenue|lead|quote|backorder|the|a|an)\b/;
+
 /** Natural starter phrasing dispatched on typed AtRisk.kind (never word-guessing on display labels). */
 export function riskStarter(risk: { label: string; kind?: string | null }): string {
   const text = risk.label.trim();
@@ -137,8 +139,11 @@ export function riskStarter(risk: { label: string; kind?: string | null }): stri
   if (!kind || RECORD_KINDS.has(kind)) {
     return `What is putting ${text} at risk?`;
   }
-  const lower = text.charAt(0).toLowerCase() + text.slice(1);
-  return `What needs attention for ${lower}?`;
+  // Preserve capitalization on company/entity names like "Purity Life Grocery"; only lowercase generic leading words.
+  const phrased = GENERIC_LEADING_WORD.test(text.toLowerCase())
+    ? text.charAt(0).toLowerCase() + text.slice(1)
+    : text;
+  return `What needs attention for ${phrased}?`;
 }
 
 export const DEFAULT_ASK_PROMPTS: readonly string[] = ASK_SPACES[0].starters;
@@ -188,17 +193,56 @@ export function SpaceSwitcher({
   compact?: boolean;
   className?: string;
 }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const trackGlass = useGlass<HTMLDivElement>({
+    bezel: 11,
+    depth: 44,
+    blur: 1.0,
+    saturate: 2.2,
+    legible: 0,
+    bright: 1.05,
+    dispersion: 0.16,
+  });
+  const setWrap = useCallback(
+    (el: HTMLDivElement | null) => {
+      wrapRef.current = el;
+      trackGlass(el);
+    },
+    [trackGlass],
+  );
+  // Single unified optical Liquid Glass lens: rests on active tab, glides off it to hovered tab,
+  // and springs smoothly back to the active tab on pointerleave — zero duplicate ghost pills.
+  const lensRef = useLiquidGlide(wrapRef, {
+    itemSelector: 'button[role="tab"]',
+    activeSelector: 'button[aria-selected="true"]',
+    axis: "horizontal",
+    hoverFollow: true,
+    fadeWhenIdle: false,
+    activeKey: value,
+    stiffness: 380,
+    damping: 32,
+  });
+
   return (
     <div
+      ref={setWrap}
       role="tablist"
       aria-label="Genie spaces"
       data-testid="genie-spaces"
+      data-lg-glide-host=""
       className={cn(
-        "liquid-glass-pill inline-flex max-w-full flex-wrap items-center gap-0.5",
-        compact ? "rounded-[11px] p-0.5" : "rounded-[14px] p-1",
+        "liquid-glass-pill ask-space-switch relative inline-flex w-fit max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto whitespace-nowrap",
+        compact ? "rounded-[999px] p-0.5" : "rounded-[999px] p-1",
         className,
       )}
     >
+      <span
+        ref={lensRef}
+        aria-hidden="true"
+        data-lg-glide-pill=""
+        data-lg-variant="seg-active"
+        className="slide-pill lg-glide-pill lg-glide-seg-active"
+      />
       {ASK_SPACES.map((space) => {
         const active = space.id === value;
         return (
@@ -210,11 +254,11 @@ export function SpaceSwitcher({
             onClick={() => onChange(space.id)}
             data-testid={`space-pill-${space.id}`}
             className={cn(
-              "inline-flex items-center border border-transparent font-medium transition-all duration-180 active:scale-[0.98] cursor-pointer",
-              compact ? "h-6.5 rounded-[8px] px-2.5 text-[11.5px]" : "h-8 rounded-[10px] px-3.5 text-[12.5px]",
+              "relative z-[1] inline-flex items-center border border-transparent font-medium transition-colors duration-150 active:scale-[0.98] cursor-pointer",
+              compact ? "h-6.5 rounded-[999px] px-2.5 text-[11.5px]" : "h-8 rounded-[999px] px-3.5 text-[12.5px]",
               active
-                ? "liquid-glass-active font-semibold"
-                : "text-muted hover:bg-hover hover:text-fg",
+                ? "liquid-glass-active font-semibold text-[var(--w-ink)]"
+                : "text-muted hover:text-[var(--w-ink)]",
             )}
           >
             {space.label}
@@ -246,22 +290,32 @@ export function AskStart({
   subtitle?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const [home, setHome] = useState<HomeResponse | null>(null);
+  const [home] = useState<HomeResponse | null>(() => {
+    if (typeof window === "undefined") return null;
+    const peek = typeof peekFresh === "function" ? peekFresh<HomeResponse>("/api/home") : undefined;
+    if (peek) return peek;
+    return typeof peekSessionFresh === "function" ? (peekSessionFresh<HomeResponse>("/api/home", 60_000) ?? null) : null;
+  });
   const [recentChats, setRecentChats] = useState<AskChat[]>([]);
+  const chatsLoadedRef = useRef(false);
+
+  // Only read recent chats for quick-jump once the user actually starts typing in the composer.
+  const wantsQuickJump = draftQuery.trim().length >= 2 && !draftQuery.trim().startsWith("@");
   useEffect(() => {
+    if (!wantsQuickJump || chatsLoadedRef.current) return;
+    chatsLoadedRef.current = true;
     let live = true;
-    loadHome()
-      .then((h) => live && setHome(h))
-      .catch(() => undefined);
     getAskChats("")
       .then((res) => {
         if (live && res.available) setRecentChats(res.chats.slice(0, 30));
       })
-      .catch(() => undefined);
+      .catch(() => {
+        chatsLoadedRef.current = false;
+      });
     return () => {
       live = false;
     };
-  }, []);
+  }, [wantsQuickJump]);
 
   const quickMatches = useMemo<QuickMatch[]>(() => {
     const q = draftQuery.trim().toLowerCase();
@@ -299,22 +353,20 @@ export function AskStart({
   const starters = startersFrom(home, spaceId);
   return (
     <div className="w-full">
-      <div className="mb-7 flex flex-col items-center text-center">
+      <div className="mb-5 flex flex-col items-center text-center">
         <h1
-          className="font-display text-[32px] leading-[38px] font-semibold tracking-[-0.03em] text-fg sm:text-[38px] sm:leading-[44px]"
+          className="font-display text-[30px] leading-[36px] font-semibold tracking-[-0.03em] text-fg sm:text-[36px] sm:leading-[42px]"
           data-testid="ask-greeting"
         >
           {space.id === "all" ? "Ask Workbench" : `Ask ${space.label}`}
         </h1>
-        {onSpaceChange && (
-          <div className="mt-5 flex flex-col items-center gap-2.5">
-            <SpaceSwitcher value={spaceId} onChange={onSpaceChange} />
-            <p className="text-[12.5px] leading-4 text-muted" data-testid="space-scope-hint">
-              {space.hint}
-            </p>
-          </div>
+        {onSpaceChange ? (
+          <p className="mt-2 max-w-[52ch] text-[13px] leading-5 text-muted" data-testid="space-scope-hint">
+            {space.hint}
+          </p>
+        ) : (
+          subtitle
         )}
-        {!onSpaceChange && subtitle}
       </div>
       {children}
       {quickMatches.length > 0 && (
@@ -357,7 +409,7 @@ export function AskStart({
           </ul>
         </section>
       )}
-      <section aria-label="Ways to start" data-testid="ask-starters" className="mt-7">
+      <section aria-label="Ways to start" data-testid="ask-starters" className="mt-5">
         <ul className="divide-y divide-border/70 border-y border-border/70">
           {starters.map((s) => {
             const tag = s.tag ?? space.label;
@@ -366,7 +418,7 @@ export function AskStart({
               <li
                 key={s.text}
                 data-testid="ask-starter-card"
-                className="group relative flex items-center gap-3 px-2 py-3 text-left transition-colors duration-150 hover:bg-hover focus-within:bg-hover"
+                className="group relative flex items-center gap-3 px-2 py-2.5 text-left transition-colors duration-150 hover:bg-hover focus-within:bg-hover"
               >
                 <Icon
                   className="size-4 shrink-0 text-faint transition-colors duration-150 group-hover:text-accent"

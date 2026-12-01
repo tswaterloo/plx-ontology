@@ -42,6 +42,7 @@ import hashlib
 import io
 import logging
 import os
+import posixpath
 import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 import zipfile
@@ -231,15 +232,9 @@ def _paragraphs(root: ElementTree.Element, para: str, run_text: str) -> list[str
     return out
 
 
-def _docx_text(data: bytes) -> tuple[str, bool]:
-    """A Word document's body in order: paragraphs as lines, a table's rows as tab-joined
-    cells (headers, footers, comments and tracked deletions are not read)."""
-    budget = [MAX_UNZIPPED]
-    with _package(data) as archive:
-        root = _xml(archive, "word/document.xml", budget)
-    body = root.find(f"{_WORD_NS}body") if root is not None else None
+def _docx_blocks(container: ElementTree.Element) -> list[str]:
     lines: list[str] = []
-    for block in (list(body) if body is not None else ()):
+    for block in list(container):
         if block.tag == f"{_WORD_NS}tbl":
             for row in block.iter(f"{_WORD_NS}tr"):
                 cells = [" ".join(_paragraphs(c, f"{_WORD_NS}p", f"{_WORD_NS}t"))
@@ -248,15 +243,44 @@ def _docx_text(data: bytes) -> tuple[str, bool]:
                     lines.append("\t".join(cells))
         elif block.tag == f"{_WORD_NS}p":
             lines.extend(_paragraphs(block, f"{_WORD_NS}p", f"{_WORD_NS}t"))
-    text = "\n".join(lines)
+        elif block.tag == f"{_WORD_NS}sdt":
+            content = block.find(f"{_WORD_NS}sdtContent")
+            if content is not None:
+                lines.extend(_docx_blocks(content))
+    return lines
+
+
+def _docx_text(data: bytes) -> tuple[str, bool]:
+    """A Word document's body in order (paragraphs, tables and structured content controls),
+    plus any headers, footers, footnotes, endnotes and comments present."""
+    from operating import doc_edit
+    budget = [MAX_UNZIPPED]
+    with _package(data) as archive:
+        try:
+            parts = doc_edit._word_parts(archive, doc_edit._NOTE_KINDS)
+        except doc_edit.Refused:
+            parts = {"word/document.xml": "main"}
+        main = sorted(p for p, kind in parts.items() if kind == "main")
+        root = _xml(archive, main[0] if main else "word/document.xml", budget)
+        body = root.find(f"{_WORD_NS}body") if root is not None else None
+        lines = _docx_blocks(body) if body is not None else []
+        extras: list[str] = []
+        for name, label in sorted(parts.items()):
+            if label == "main":
+                continue
+            part = _xml(archive, name, budget)
+            got = _paragraphs(part, f"{_WORD_NS}p", f"{_WORD_NS}t") if part is not None else []
+            if got:
+                extras.append(f"[{label}]\n" + "\n".join(got))
+    text = "\n".join(lines) + ("\n\n" + "\n\n".join(extras) if extras else "")
     if not re.search(r"\w", text):
         raise _Unread("It has no text to read.")
     return _clip(text)
 
 
 def _pptx_text(data: bytes) -> tuple[str, bool]:
-    """A deck's slides in the deck's order, each ``[slide N]`` and its paragraphs (shapes
-    and tables; speaker notes are not read)."""
+    """A deck's slides in the deck's order, each ``[slide N]`` and its paragraphs (shapes,
+    tables and speaker notes)."""
     budget = [MAX_UNZIPPED]
     parts: list[str] = []
     with _package(data) as archive:
@@ -266,15 +290,36 @@ def _pptx_text(data: bytes) -> tuple[str, bool]:
                   (rels.iter(f"{_PKG_REL_NS}Relationship") if rels is not None else ())}
         ids = list(deck.iter(f"{_PRESENTATION_NS}sldId")) if deck is not None else []
         for number, slide in enumerate(ids, 1):
-            path = str(target.get(slide.get(f"{_REL_NS}id")) or "").lstrip("/")
-            path = path if path.startswith("ppt/") else "ppt/" + path
+            raw_target = str(target.get(slide.get(f"{_REL_NS}id")) or "").lstrip("/")
+            if not raw_target:
+                continue
+            path = posixpath.normpath(raw_target if raw_target.startswith("ppt/")
+                                      else "ppt/" + raw_target)
             root = _xml(archive, path, budget)
             if root is None:
                 continue
             lines = _paragraphs(root, f"{_DRAWING_NS}p", f"{_DRAWING_NS}t")
-            parts.append("\n".join([f"[slide {number}]", *lines]))
+            slide_dir, _, slide_name = path.rpartition("/")
+            s_rels = _xml(archive, f"{slide_dir}/_rels/{slide_name}.rels", budget) if slide_dir else None
+            notes_lines: list[str] = []
+            if s_rels is not None:
+                for rel in s_rels.iter(f"{_PKG_REL_NS}Relationship"):
+                    rel_tgt = str(rel.get("Target") or "")
+                    if "notesSlide" not in (rel.get("Type") or "") and "notesSlide" not in rel_tgt:
+                        continue
+                    notes_path = posixpath.normpath(
+                        rel_tgt.lstrip("/") if rel_tgt.startswith("/") else f"{slide_dir}/{rel_tgt}")
+                    notes_root = _xml(archive, notes_path, budget)
+                    if notes_root is not None:
+                        notes_lines.extend(
+                            t for t in _paragraphs(notes_root, f"{_DRAWING_NS}p", f"{_DRAWING_NS}t")
+                            if not t.isdigit())
+            block = [f"[slide {number}]", *lines]
+            if notes_lines:
+                block.extend(["[notes]", *notes_lines])
+            parts.append("\n".join(block))
     text = "\n\n".join(parts)
-    if not re.search(r"\w", re.sub(r"\[slide \d+\]", "", text)):
+    if not re.search(r"\w", re.sub(r"\[slide \d+\]|\[notes\]", "", text)):
         raise _Unread("Its slides have no text to read.")
     return _clip(text)
 

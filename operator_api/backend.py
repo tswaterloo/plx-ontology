@@ -35,6 +35,7 @@ tests); live-unverified until the verifier runs the app over the host's state.
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import copy
 import argparse
@@ -175,7 +176,8 @@ from .page_parts import (  # noqa: F401 - re-exported
     sales_order_view, DERIVED_WORDS, OUTSTANDING_WORDS, ORDER_CHECK_REASONS, FULFILMENT_TYPES, LINK_RECORDS, LINK_EVIDENCE, _LINK_WORDS,
     _schema_links, link_words, raw_type_label, link_groups, walk_whole, fulfilment_absence,
     RECEIPT_EVENTS,
-    record_fields, source_view, source_payload, source_records)
+    record_fields, source_view, source_payload, source_records,
+    plx_page_rows, plx_page_resolve, is_dev_script_doc)
 from .titles import linked_records, page_title, source_documents
 from .cli import (  # noqa: F401 - re-exported
     add_arguments, console_argv, make_auth, optional_understanding,
@@ -559,11 +561,10 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         # a directory employee with no session (``_warm_directory``): their screens go
         # after every session reader's, and their weekly review is not read ahead
         directory = bool(getattr(DIRECTORY_ROUND, "on", False))
-        if today and not self.yield_to_live:
-            # the warm-up process: the other screens (My work, Autopilot, Team, Meetings,
-            # the QC pack) read through ``_serving`` after Today, so each is kept on disk
-            # for this reader and their first visit after a restart opens at once (served
-            # as kept, re-checked, and read again)
+        if today and (not self.yield_to_live or self.warm_enabled):
+            # the warm-up process (and single-process --warm servers): the primary screens
+            # read through ``_serving`` after Today, so each is kept in memory/disk for this
+            # reader and their cold open serves immediately
             future = self.reads.submit(reader, warm_timed(
                 "screens", lambda view: self._screens_all(reader, later=directory)),
                 priority=WARM_PRIORITY)
@@ -1071,7 +1072,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
 
     def _serving(self, reader: Reader, name: tuple, read: Callable[[], Any],
                  inputs_of: Optional[Callable[[], Any]] = None,
-                 reading: Optional[Callable[[], Any]] = None) -> Any:
+                 reading: Optional[Callable[[], Any]] = None,
+                 *, first_wait_override: Optional[float] = None) -> Any:
         """``read()`` (a main screen: Home, briefing, suggestions, late list; a record's
         page) for this reader. With a last good page of this same reader and screen (never
         another's: the key holds the reader's principals and sign-in mode) the read gets
@@ -1107,7 +1109,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         itself (its refusal stands)."""
         key = (reader.key, reader.mode, name)
         read = self._dropping_stale(key, read)
-        wait_first = getattr(self, "first_wait", None)
+        base_wait = getattr(self, "first_wait", None)
+        wait_first = (max(base_wait, first_wait_override)
+                      if base_wait and first_wait_override is not None else base_wait)
         first = reading if reading is not None and wait_first and FIRST_PARTIAL.get() \
             else None
         inputs = self._inputs_of(reader, inputs_of, name[0] if name else None)
@@ -1309,17 +1313,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return served
         return self._stale_copy(key, held, before)
 
-    def inputs_stamp(self) -> Any:
-        """What every main screen is read from, reader-independent and cheap: the served
-        store file, its delta layer pointer, the gap inbox and the AI watcher
-        (``_served_state``) and, over Postgres, the load state (a generation, a layer or
-        a migration written). Read at most every ``INPUTS_POLL_SECONDS``; None when any
-        part cannot be read (nothing is then current: a kept page is served stale)."""
-        now = time.monotonic()
-        with self._lock:
-            got = getattr(self, "_inputs", None)
-        if got is not None and now - got[0] < INPUTS_POLL_SECONDS:
-            return got[1]
+    def _read_inputs_stamp(self) -> Any:
         try:
             # never waits for the inbox's digest: read on the request path, it held every
             # page after a "seen" mark for seconds
@@ -1328,6 +1322,43 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             stamp = None
         if stamp is not None and self.store_path is None and stamp[1] is None:
             stamp = None   # no store and no Postgres: no inputs to be current against
+        return stamp
+
+    def inputs_stamp(self) -> Any:
+        """What every main screen is read from, reader-independent and cheap: the served
+        store file, its delta layer pointer, the gap inbox and the AI watcher
+        (``_served_state``) and, over Postgres, the load state (a generation, a layer or
+        a migration written). Read at most every ``INPUTS_POLL_SECONDS``; once warmed,
+        refreshes run stale-while-revalidate in a deduplicated background thread so
+        request paths and the ASGI event loop never block on Postgres or disk I/O."""
+        now = time.monotonic()
+        with self._lock:
+            got = getattr(self, "_inputs", None)
+        if got is not None and now - got[0] < INPUTS_POLL_SECONDS:
+            return got[1]
+        if got is not None and now - got[0] < 60.0:
+            # Non-blocking stale-while-revalidate: return cached stamp immediately (<0.01ms)
+            # and refresh asynchronously in one deduplicated background thread.
+            start_bg = False
+            with self._lock:
+                if not getattr(self, "_inputs_refreshing", False):
+                    self._inputs_refreshing = True
+                    start_bg = True
+            if start_bg:
+                def _bg_refresh() -> None:
+                    try:
+                        fresh = self._read_inputs_stamp()
+                        with self._lock:
+                            self._inputs = (time.monotonic(), fresh)
+                        if fresh is not None and SNAPSHOT_REFRESH:
+                            self._watch_inputs()
+                    finally:
+                        with self._lock:
+                            self._inputs_refreshing = False
+                threading.Thread(target=_bg_refresh, name="inputs-stamp-refresh",
+                                 daemon=True).start()
+            return got[1]
+        stamp = self._read_inputs_stamp()
         with self._lock:
             self._inputs = (now, stamp)
         if stamp is not None and SNAPSHOT_REFRESH:
@@ -2076,22 +2107,24 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 )
                 if trail is not None:
                     trails[oid] = trail.model_dump(mode="json")
-            # Bounded live fallback: never block /api/suggestions for 45s; cap at 3 POs / 3s total
-            live_deadline = time.monotonic() + 3.0
+            # Bounded live fallback: never block /api/suggestions for 2-3s; rely on
+            # precomputed plan_section_items trails first and cap any synchronous live
+            # fallback at 2 POs / 0.6s total.
+            live_deadline = time.monotonic() + 0.6
             live_done = 0
             for head in heads[:ps.TOP]:
                 oid = head["object_id"]
                 if head.get("object_type") != "PurchaseOrder" or oid in trails:
                     continue
-                if live_done >= 3:
+                if live_done >= 2:
                     break
                 left = live_deadline - time.monotonic()
-                if left <= 0.25:
+                if left <= 0.15:
                     break
                 live_done += 1
                 trail = briefing_trail(
                     self, view, head, labels.get(oid),
-                    seconds=min(left, 1.5),
+                    seconds=min(left, 0.5),
                     allow_live=True,
                 )
                 if trail is not None:
@@ -2325,18 +2358,26 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                         "SELECT to_regclass('biz.emails') IS NOT NULL").fetchone()[0]:
                     sup_handles = sorted(missing_suppliers)
                     mail_rows = conn.execute(
-                        "SELECT sh, e.sender, e.handle, e.audience_keys, e.rec_marks "
-                        "FROM unnest(%s::text[]) AS sh "
-                        "JOIN LATERAL ("
-                        "  SELECT sender, handle, audience_keys, rec_marks "
-                        "  FROM biz.emails "
-                        "  WHERE sh = ANY(suppliers) AND COALESCE(excluded, false) = false "
-                        "    AND COALESCE(is_bulk, false) = false "
-                        "    AND COALESCE(bulk_sender, false) = false "
-                        "    AND sender IS NOT NULL AND sender <> '' "
-                        "  ORDER BY received_at DESC LIMIT 8"
-                        ") e ON true",
-                        (sup_handles,),
+                        "WITH matched AS MATERIALIZED ("
+                        "  SELECT e.suppliers, e.sender, e.handle, e.audience_keys, "
+                        "         e.rec_marks, e.received_at "
+                        f"  FROM {_comms_rel('emails')} e "
+                        "  WHERE e.suppliers && %s::text[] "
+                        "    AND COALESCE(e.excluded, false) = false "
+                        "    AND COALESCE(e.is_bulk, false) = false "
+                        "    AND COALESCE(e.bulk_sender, false) = false "
+                        "    AND e.sender IS NOT NULL AND e.sender <> '' "
+                        "), ranked AS ("
+                        "  SELECT sh, m.sender, m.handle, m.audience_keys, m.rec_marks, "
+                        "         row_number() OVER (PARTITION BY sh "
+                        "                            ORDER BY m.received_at DESC NULLS LAST) AS rn "
+                        "  FROM matched m "
+                        "  CROSS JOIN LATERAL unnest(m.suppliers) AS sh "
+                        "  WHERE sh = ANY(%s::text[]) "
+                        ") "
+                        "SELECT sh, sender, handle, audience_keys, rec_marks "
+                        "FROM ranked WHERE rn <= 8 ORDER BY sh, rn",
+                        (sup_handles, sup_handles),
                     ).fetchall()
                     homes = br._home_domains(people)
                     found_by_sup: dict[str, dict[str, Any]] = {}
@@ -2399,9 +2440,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 return page_sql.choices_page(self, reader, object_type, object_id, many.ids)
 
         def read_record() -> m.ObjectPage:
-            if quick:
-                self._sections_ahead(reader, object_type, object_id)
-            elif self.sections is not None and self.page_cache.store is not None:
+            if not quick and self.sections is not None and self.page_cache.store is not None:
                 # The full page not kept: its quick read here; the sections that run no plan
                 # read at once on the section pool's processes (kept on disk, where the full
                 # read below finds them) while the plans' sections are read here, in the
@@ -2424,6 +2463,10 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 self, view, object_type, object_id, quick=quick)),
                                   timeout=PAGE_TIMEOUT_SECONDS)
             stage("full read")
+            if quick:
+                # Start sections on the pool AFTER the quick read lands so 8 background
+                # sections never contend with or stall the cold ?quick=1 response.
+                self._sections_ahead(reader, object_type, object_id)
             # On the quick read too: the app shows the quick read with its sections merged,
             # never a full page, so the customers sharing the name come with the first read.
             if page.customer is not None:
@@ -2433,7 +2476,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return page
 
         # a page not read in time (a delta layer landed, nothing kept yet) serves this
-        # reader's last good copy of it while the read goes on (``_serving``)
+        # reader's last good copy of it while the read goes on (``_serving``).
         page = self._serving(reader, ("page", object_type, object_id, bool(quick)), read,
                              reading=lambda: m.ObjectPage(
                                  object_id=object_id, type=object_type, label="",
@@ -2457,13 +2500,18 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
 
     def explore(self, reader: Reader, object_type: str, object_id: str) -> m.Explore:
         """The record's neighbours one hop out as this reader reads them (the link
-        explorer; ``operator_api.explorer``). RecordNotFound when it is not a record they may
-        read."""
+        explorer; ``operator_api.explorer``). Cached per reader/policy/generation in
+        ``page_cache`` so repeated opens return in <5ms. RecordNotFound when it is not a
+        record they may read."""
         from . import explorer
 
         def read(view: Any) -> m.Explore:
             with view._request():
                 oid = page_oid(self, view, object_type, object_id)
+                key = reader_key(view, ("explore", oid), watcher=False)
+                cache = getattr(self, "page_cache", None)
+                if cache is not None and not getattr(getattr(reader, "session", None), "view_as", False):
+                    return cache.once(key, lambda: explorer.explore(view, oid, open_url=object_url))
                 return explorer.explore(view, oid, open_url=object_url)
         return self.reads.run(reader, read, timeout=READ_TIMEOUT_SECONDS)
 
@@ -2610,11 +2658,36 @@ def briefing_without_tests(view: Any, found: Mapping[str, Any], named: frozenset
     judged = list({i["object_id"]: i for i in [
         *items[:bf.TOP_ITEMS + BRIEFING_TEST_SLACK],
         *(i for i in items if i.get("event_type") == "po_late")]}.values())
-    labels = briefing_labels(view, judged, cards=cards)
-    with view._request():
-        makers = {i["object_id"]: card_words(view, i["object_id"], supplier=True,
-                                             cards=cards)[1] or ""
-                  for i in judged if i.get("object_type") == "PurchaseOrder"}
+    # Reuse door-scoped subject_label and counterpart already carried by SQL alert items
+    # (page_sql.alert_suggestion_items) so we never make N+1 plx.object / plx.around calls
+    # for records whose label and supplier were already read through the reader's door.
+    labels: dict[str, str] = {}
+    makers: dict[str, str] = {}
+    need_label: list[Mapping[str, Any]] = []
+    need_maker: list[str] = []
+    for item in judged:
+        oid = item["object_id"]
+        subj = item.get("subject_label")
+        if isinstance(subj, str) and subj.strip():
+            labels[oid] = subj.strip()
+        else:
+            need_label.append(item)
+        if item.get("object_type") == "PurchaseOrder":
+            cp = item.get("counterpart")
+            if isinstance(cp, str) and cp.strip():
+                makers[oid] = cp.strip()
+            else:
+                need_maker.append(oid)
+    if need_maker:
+        with view._request():
+            po_words = cards_words(view, need_maker, supplier=True, cards=cards)
+        for oid, (lbl, sup) in po_words.items():
+            if oid not in labels:
+                labels[oid] = lbl
+            makers[oid] = sup or ""
+        need_label = [i for i in need_label if i["object_id"] not in labels]
+    if need_label:
+        labels.update(briefing_labels(view, need_label, cards=cards))
     tests = {i["object_id"] for i in judged if briefing_test(i, labels, named, makers)}
     if not tests:
         return dict(found), labels
@@ -2643,10 +2716,18 @@ def briefing_labels(view: Any, items: Sequence[Mapping[str, Any]],
                     cards: Optional["ReaderCache"] = None) -> dict[str, str]:
     """Each item's record display label as this reader reads it."""
     labels: dict[str, str] = {}
-    with view._request():
-        for oid, (label, _) in cards_words(view, [item["object_id"] for item in items],
-                                           cards=cards).items():
-            labels[oid] = label
+    missing: list[str] = []
+    for item in items:
+        oid = item["object_id"]
+        subj = item.get("subject_label")
+        if isinstance(subj, str) and subj.strip():
+            labels[oid] = subj.strip()
+        elif oid not in labels:
+            missing.append(oid)
+    if missing:
+        with view._request():
+            for oid, (label, _) in cards_words(view, missing, cards=cards).items():
+                labels[oid] = label
     return labels
 
 
@@ -2912,6 +2993,24 @@ def full_page(backend: WorkspaceBackend, view: Any, oid: str) -> m.ObjectPage:
     return page
 
 
+def _section_applies(section: str, kind: str) -> bool:
+    if section == "knows":
+        return kind == "Person"
+    if section == "formula":
+        return kind in FORMULA_TYPES
+    if section == "documents":
+        from .record_documents import applies
+        return applies(kind)
+    if section == "margin":
+        return kind in ("Customer", "SalesOrder")
+    if section == "trail":
+        return kind in TRAIL_TYPES
+    family = SECTION_PLANS.get(section)
+    if family is not None:
+        return family in plan_families(kind)
+    return True
+
+
 def object_section(backend: WorkspaceBackend, view: Any, object_type: str,
                    object_id: str, section: str) -> m.ObjectSection:
     """One section of the record's page for this reader (``m.ObjectSection``), read
@@ -2922,8 +3021,24 @@ def object_section(backend: WorkspaceBackend, view: Any, object_type: str,
         raise ValueError("unknown_section")
     with view._request(), plans_once():   # one grant and generation for the section
         oid = page_oid(backend, view, object_type, object_id)
-        page = core_for_section(backend, view, object_type, object_id) \
-            if section in CORE_SECTIONS else None
+        oid_kind = oid.split(":", 1)[0] if ":" in oid else object_type
+        if not _section_applies(section, oid_kind):
+            page = core_for_section(backend, view, object_type, object_id)
+            if page is None:
+                page = quick_page(backend, view, oid)   # KeyError when not visible
+            if not _section_applies(section, page.type):
+                return m.ObjectSection(object_id=page.object_id, section=section, applies=False)
+        cache = getattr(backend, "page_cache", None)
+        if cache is None:
+            use_core = section in CORE_SECTIONS
+        else:
+            quick_cached = cache.get(page_key(view, ("quick", oid))) is not None
+            use_core = (
+                section in CORE_SECTIONS
+                or (section == "trail" and (oid_kind not in TRAIL_TYPES or not quick_cached))
+                or (section == "margin" and oid_kind not in ("Customer", "SalesOrder"))
+            )
+        page = core_for_section(backend, view, object_type, object_id) if use_core else None
         if page is None:
             page = quick_page(backend, view, oid)   # KeyError when not visible; kept
         return kept_section(backend, view, page, section)
@@ -3183,8 +3298,9 @@ def read_section(backend: WorkspaceBackend, view: Any, page: m.ObjectPage,
         # a purchase order's lateness trail; a customer order's or customer's materials
         # walk (the late materials holding it, each late PO with its cited trail), as Ask
         # reads it for this reader (``trail.for_page``)
+        from operating.ontology_tools_policy import snapshot_reads
         from . import plan_section_door, trail as trails
-        with view._request(), plan_section_door.stale_scope() as old_rows, \
+        with view._request(), snapshot_reads(), plan_section_door.stale_scope() as old_rows, \
                 plan_section_door.not_run_scope() as not_run:
             out.trail = trails.for_page(
                 backend, view, oid, page.label, object_url=object_url, open_url=open_url,
@@ -3192,7 +3308,8 @@ def read_section(backend: WorkspaceBackend, view: Any, page: m.ObjectPage,
                 late=listed_late(view, oid, page.label,
                                  backend.today() if backend.today else None,
                                  kept=backend.page_cache) if kind == "PurchaseOrder" else ())
-            out.not_found = reconciled_not_found(page.not_found, out.trail)
+            if not page.core:
+                out.not_found = reconciled_not_found(page.not_found, out.trail)
         if not_run and out.trail is None:
             out.not_run = m.NotRun(**{k: _not_run_of(not_run)[k] for k in ("status", "why", "requested")})
         if old_rows:
@@ -3204,30 +3321,292 @@ def read_section(backend: WorkspaceBackend, view: Any, page: m.ObjectPage,
         # call) and this trail merged, as the page shows them. Drafts only: never sent or
         # written.
         late = kept_section(backend, view, page, "late")
-        out.proposals = proposals.for_page(merged(merged(page, late), out))
+        combined = merged(merged(page, late), out)
+        if kind == "PurchaseOrder":
+            has_real_lines = any(
+                (ll.item or ll.quantity) and not re.match(
+                    r"^(?:PO number|Order date|Vendor|Supplier|Currency|Status)\s*:", ll.line, re.I
+                )
+                for ll in (combined.late_lines or ())
+            )
+            if not has_real_lines:
+                fallback_lines = _po_open_late_lines(backend, view, oid, page.label)
+                if fallback_lines:
+                    combined = combined.model_copy(update={"late_lines": fallback_lines})
+        out.proposals = proposals.for_page(combined)
     return out
+
+
+def _fmt_qty(val: Decimal) -> str:
+    norm = val.normalize()
+    if norm == norm.to_integral_value():
+        return f"{int(norm):,}"
+    return f"{norm:,.4f}".rstrip("0").rstrip(".")
+
+
+def _oid_native_field(oid: str, keys: Sequence[str]) -> str:
+    if oid.count(":") < 2:
+        return ""
+    raw = oid.split(":", 2)[2]
+    if not raw.startswith("{"):
+        return ""
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(data, Mapping):
+        return ""
+    for k in keys:
+        v = data.get(k)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def _po_number_of(oid: str, label: str = "", values: Sequence[Mapping[str, Any]] = ()) -> str:
+    for v in values:
+        if str(v.get("property") or "").lower() in ("po_number", "document_number", "order_number"):
+            s = plain(v.get("value"))
+            if s and str(s).strip():
+                return str(s).strip()
+    from_oid = _oid_native_field(oid, ("po_number", "number", "document_number", "order_number"))
+    if from_oid:
+        return from_oid
+    lbl = (label or "").strip()
+    if lbl:
+        stripped = re.sub(r"^(?:Purchase\s*Order|PO)\s*[:#\-\s]+", "", lbl, flags=re.I).strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _po_open_late_lines(backend: WorkspaceBackend, view: Any, oid: str,
+                        label: str = "") -> list[m.LateLine]:
+    """Open/unreceived PO lines for Chase drafts when the late-PO plan produced no line-level
+    item facts. Reads door-scoped ``po_lines_by_number`` first (~5 ms, ACL-enforced), falling
+    back to ``plx.around`` + ``plx.object`` when Postgres page reads are unavailable."""
+    today = backend.today() if backend.today is not None else date.today()
+    po_num = _po_number_of(oid, label)
+    if po_num:
+        try:
+            po_handle = plx_page_resolve(view, "purchase_orders", oid) or ""
+            got = plx_page_rows(view, [{
+                "name": "po_lines_by_number",
+                "params": {"number": po_num, "po_handle": po_handle, "limit": 50},
+            }])
+            rows = (got[0].get("po_lines_by_number") or []) if got is not None else []
+            if not rows and po_handle:
+                got = plx_page_rows(view, [{
+                    "name": "po_lines_by_number",
+                    "params": {"number": po_num, "po_handle": "", "limit": 50},
+                }])
+                rows = (got[0].get("po_lines_by_number") or []) if got is not None else []
+            if rows:
+                overdue_lines: list[m.LateLine] = []
+                open_lines: list[m.LateLine] = []
+                for row in rows:
+                    lhandle = row.get("handle")
+                    if not isinstance(lhandle, str) or not lhandle:
+                        continue
+                    ord_raw = row.get("ordered_quantity")
+                    rec_raw = row.get("received_quantity")
+                    ord_dec = rec_dec = None
+                    try:
+                        if ord_raw not in (None, ""):
+                            ord_dec = Decimal(str(ord_raw).replace(",", "").strip())
+                        if rec_raw not in (None, ""):
+                            rec_dec = Decimal(str(rec_raw).replace(",", "").strip())
+                    except (InvalidOperation, ValueError):
+                        pass
+                    if ord_dec is not None and rec_dec is not None and ord_dec > 0 and rec_dec >= ord_dec:
+                        continue  # fully received
+                    code = str(row.get("item_code") or "").strip()
+                    desc = str(row.get("description") or "").strip()
+                    if code and desc and code.lower() not in desc.lower():
+                        item_name = f"{code} - {desc}"
+                    else:
+                        item_name = desc or code
+                    uom = str(row.get("uom") or "").strip()
+                    qty_text = ""
+                    if ord_dec is not None and ord_dec > 0:
+                        if rec_dec is not None and rec_dec > 0:
+                            rem = ord_dec - rec_dec
+                            qty_text = (
+                                f"{_fmt_qty(rem)} of {_fmt_qty(ord_dec)} {uom} remaining "
+                                f"({_fmt_qty(rec_dec)} {uom} received)"
+                            ).replace("  ", " ").strip()
+                        else:
+                            qty_text = f"{_fmt_qty(ord_dec)} {uom} ordered (0 received)".replace("  ", " ").strip()
+                    due_day: Optional[str] = None
+                    days_late: Optional[int] = None
+                    exp = row.get("expected_date")
+                    if exp is not None:
+                        m_day = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", str(exp))
+                        if m_day:
+                            due_day = m_day.group(1)
+                            try:
+                                delta = (today - date.fromisoformat(due_day)).days
+                                if delta > 0:
+                                    days_late = delta
+                            except ValueError:
+                                pass
+                    if not item_name and not qty_text:
+                        continue
+                    ll = m.LateLine(
+                        line=(item_name or qty_text)[:240],
+                        item=item_name[:200] if item_name else None,
+                        quantity=qty_text[:100] if qty_text else None,
+                        due_date=due_day,
+                        days_late=days_late,
+                        sources=[backend._source(view, lhandle)],
+                    )
+                    open_lines.append(ll)
+                    if days_late is not None and days_late > 0:
+                        overdue_lines.append(ll)
+                chosen = overdue_lines or open_lines
+                if chosen:
+                    return chosen[:proposals.MAX_LINES]
+        except Exception:  # noqa: BLE001
+            pass
+
+    candidates: list[str] = [oid]
+    try:
+        with view._request():
+            for direction in ("forward", "reverse"):
+                twins = view._call("plx.around", {
+                    "from": oid, "tier_floor": "verified", "limit": 6,
+                    "path": [{"link_type": "PurchaseOrder.same_record_as", "direction": direction}],
+                }) or {}
+                for obj in twins.get("objects") or ():
+                    if isinstance(obj, Mapping) and isinstance(obj.get("object_id"), str):
+                        if obj["object_id"] not in candidates:
+                            candidates.append(obj["object_id"])
+            line_ids: list[str] = []
+            seen: set[str] = set()
+            for po_oid in candidates:
+                got = view._call("plx.around", {
+                    "from": po_oid, "tier_floor": "verified", "limit": 20,
+                    "path": [{"link_type": "PurchaseOrderLine.line_of", "direction": "reverse"}],
+                }) or {}
+                for obj in got.get("objects") or ():
+                    if not isinstance(obj, Mapping):
+                        continue
+                    loid = obj.get("object_id")
+                    if isinstance(loid, str) and loid not in seen:
+                        seen.add(loid)
+                        line_ids.append(loid)
+                if line_ids:
+                    break
+            overdue_lines: list[m.LateLine] = []
+            open_lines: list[m.LateLine] = []
+            for loid in line_ids[:proposals.MAX_LINES * 2]:
+                lcard = view._call("plx.object", {"object_id": loid}) or {}
+                lvals = [v for v in lcard.get("values") or () if isinstance(v, Mapping)]
+                if not lvals:
+                    continue
+                by_p: dict[str, Any] = {}
+                lhandle: Optional[str] = None
+                for v in lvals:
+                    prop = str(v.get("property") or "")
+                    val = plain(v.get("value"))
+                    if prop and val not in (None, "") and prop not in by_p:
+                        by_p[prop] = val
+                    if lhandle is None:
+                        h = citation_handle(v.get("citation"))
+                        if isinstance(h, str):
+                            lhandle = h
+                if not lhandle:
+                    continue
+                ord_raw = by_p.get("ordered_quantity") or by_p.get("quantity") or by_p.get("qty")
+                rec_raw = by_p.get("received_quantity") or by_p.get("quantity_received")
+                ord_dec = rec_dec = None
+                try:
+                    if ord_raw not in (None, ""):
+                        ord_dec = Decimal(str(ord_raw).split()[0].replace(",", ""))
+                    if rec_raw not in (None, ""):
+                        rec_dec = Decimal(str(rec_raw).split()[0].replace(",", ""))
+                except (InvalidOperation, ValueError):
+                    pass
+                if ord_dec is not None and rec_dec is not None and ord_dec > 0 and rec_dec >= ord_dec:
+                    continue  # fully received
+                due_raw = (by_p.get("expected_date") or by_p.get("requested_receipt_date")
+                           or by_p.get("promised_receipt_date") or by_p.get("expected_receipt_date"))
+                due_day: Optional[str] = None
+                days_late: Optional[int] = None
+                if isinstance(due_raw, str):
+                    m_day = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", due_raw)
+                    if m_day:
+                        due_day = m_day.group(1)
+                        try:
+                            delta = (today - date.fromisoformat(due_day)).days
+                            if delta > 0:
+                                days_late = delta
+                        except ValueError:
+                            pass
+                code_part = str(by_p.get("item_code") or by_p.get("item_number") or "").strip()
+                desc_part = str(
+                    by_p.get("description") or by_p.get("item_description")
+                    or by_p.get("item_name") or ""
+                ).strip()
+                if code_part and desc_part and code_part.lower() not in desc_part.lower():
+                    item_name = f"{code_part} - {desc_part}"
+                else:
+                    item_name = desc_part or code_part or str(
+                        plain((lcard.get("object") or {}).get("display")) or ""
+                    ).strip()
+                uom = str(by_p.get("uom") or by_p.get("unit_of_measure") or "").strip()
+                qty_text = ""
+                if ord_dec is not None and rec_dec is not None and rec_dec > 0:
+                    rem = ord_dec - rec_dec
+                    qty_text = (
+                        f"{_fmt_qty(rem)} of {_fmt_qty(ord_dec)} {uom} remaining "
+                        f"({_fmt_qty(rec_dec)} {uom} received)"
+                    ).replace("  ", " ").strip()
+                elif ord_dec is not None:
+                    qty_text = f"{_fmt_qty(ord_dec)} {uom} ordered (0 received)".replace("  ", " ").strip()
+                elif ord_raw not in (None, ""):
+                    qty_text = f"{ord_raw} {uom}".strip()
+                if not item_name and not qty_text:
+                    continue
+                line_label = item_name or qty_text
+                ll = m.LateLine(
+                    line=line_label[:240],
+                    item=item_name[:200] if item_name else None,
+                    quantity=qty_text[:100] if qty_text else None,
+                    due_date=due_day,
+                    days_late=days_late,
+                    sources=[backend._source(view, lhandle)],
+                )
+                open_lines.append(ll)
+                if days_late is not None and days_late > 0:
+                    overdue_lines.append(ll)
+            return (overdue_lines or open_lines)[:proposals.MAX_LINES]
+    except Exception:  # noqa: BLE001 - best-effort fallback; fail closed on unreadable lines
+        return []
 
 
 def read_page(backend: WorkspaceBackend, view: Any, oid: str) -> m.ObjectPage:
     """The record's quick read: its workspace, timeline rows named by the records they
     are about and a customer's summary, without the sections (``complete`` false)."""
-    page = view.workspace(oid)   # its own request; KeyError when not visible
-    kind = str(((page.get("card") or {}).get("object") or {}).get("object_type") or "")
-    with view._request():
-        model = _page_model(backend, view, page)
-        labels = {o.get("object_id"): plain(o.get("display"))
-                  for hop in (page.get("around") or {}).get("hops") or ()
-                  for o in (hop.get("result") or {}).get("objects") or ()
-                  if isinstance(o, Mapping) and isinstance(o.get("object_id"), str)}
-        status: dict[str, str] = {}
-        if kind == "Customer":
-            model.customer, orders, status = customer_summary(backend, view, oid)
-            labels.update(orders)
-        label_timeline(view, model, labels, status,
-                       ((page.get("timeline") or {}).get("events") or [])[:50])
-        model.hidden = page_hidden(backend, view, oid)
-        model.complete = False
-    return presentation.polished(model)
+    from operating.ontology_tools_policy import snapshot_reads
+    with snapshot_reads():
+        page = view.workspace(oid)   # its own request; KeyError when not visible
+        kind = str(((page.get("card") or {}).get("object") or {}).get("object_type") or "")
+        with view._request():
+            model = _page_model(backend, view, page)
+            labels = {o.get("object_id"): plain(o.get("display"))
+                      for hop in (page.get("around") or {}).get("hops") or ()
+                      for o in (hop.get("result") or {}).get("objects") or ()
+                      if isinstance(o, Mapping) and isinstance(o.get("object_id"), str)}
+            status: dict[str, str] = {}
+            if kind == "Customer":
+                model.customer, orders, status = customer_summary(backend, view, oid)
+                labels.update(orders)
+            label_timeline(view, model, labels, status,
+                           ((page.get("timeline") or {}).get("events") or [])[:50])
+            model.hidden = page_hidden(backend, view, oid)
+            model.complete = False
+        return presentation.polished(model)
 
 
 def plan_runs(view: Any, kind: str, oid: str, families: Sequence[str] = PAGE_PLANS
@@ -3309,13 +3688,24 @@ def listed_late(view: Any, oid: str, label: str, today: Optional[date] = None, *
                 kept: Optional[ReaderCache] = None) -> list[tuple[m.LatePo, Optional[str]]]:
     """This record's entry on the reader's late list (the gap inbox Home shows), if any:
     Home's list as this reader's Home last read it when it is kept (``kept``), else the
-    inbox read now."""
+    inbox read now (narrowed strictly to ``oid`` and the late-PO kind). Under
+    ``PLX_ALERTS_SQL=1``, Home reads SQL alerts rather than the legacy SQLite gap inbox,
+    so we never stall cold PO trails copying the gap inbox when no cached attention exists."""
+    from . import page_sql
     try:
         held = None
         if kept is not None:
             with view._request():
                 held = kept.get(reader_key(view, ("attention",), watcher=False))
-        inbox = held[0] if held is not None else view.gap_inbox()
+        if held is not None:
+            inbox = held[0]
+        elif page_sql.alerts_on():
+            return []
+        else:
+            try:
+                inbox = view.gap_inbox(kinds=["late_or_unconfirmed_po"], object_id=oid, limit=5)
+            except TypeError:
+                inbox = view.gap_inbox()
     except Exception:  # noqa: BLE001 - no list: the trail's own verdict stands alone
         return []
     if inbox.get("status") != "read":
@@ -3392,6 +3782,13 @@ def card_facts(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any], *,
                                                   counterparty)
         else:
             shown = presentation.value_words(prop, shown, currency)
+            outer_unit = value.get("unit")
+            if isinstance(outer_unit, str) and outer_unit.strip() and shown:
+                u_clean = outer_unit.strip()
+                if u_clean.lower() not in shown.lower():
+                    shown = f"{shown} {u_clean}"
+        if not shown:
+            continue
         bulk = prop in imported
         facts.append(m.Fact(text=f"{name}: {shown}" + (
             " (import date: the day a bulk load wrote this record, not a business date; "
@@ -3409,7 +3806,554 @@ def card_facts(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any], *,
                                sources=[backend._source(view, company["l1_handle"],
                                                         fields={"company": company["name"]})],
                                check="read_from_record"))
+    if kind == "Customer":
+        facts, currency = _customer_canonical_facts(backend, view, oid, facts, currency)
     return label, facts, values, currency
+
+
+_ZERO_CREDIT_LIMIT_RE = re.compile(
+    r"^Credit limit(?:\s*\(BC\))?:\s*(?:[A-Z]{3}\s*)?\$?\s*0+(?:\.0+)?(?:\s*[A-Z]{3})?\s*$", re.I
+)
+_RAW_SYS_CODE_RE = re.compile(r"\b(?:bc|portal|sage|fm|gen)\s*:\s*", re.I)
+_CURRENT_AGING_BUCKETS = frozenset({"", "current", "not_due", "not yet due", "0"})
+_STALE_BALANCE_FACT_LABELS = frozenset({
+    "balance due",
+    "balance due (bc)",
+    "balance",
+    "balance (bc)",
+    "balance lcy",
+    "balance lcy (bc)",
+    "amount due",
+    "amount due (bc)",
+    "overdue",
+    "overdue amount",
+    "overdue balance",
+})
+
+
+def _customer_canonical_facts(
+    backend: WorkspaceBackend, view: Any, oid: str, facts: list[m.Fact], currency: Optional[str]
+) -> tuple[list[m.Fact], Optional[str]]:
+    """Reconcile Customer card facts (for both preview drawers and full pages) against the
+    canonical door-scoped customer account & AR balance truth, omit bogus $0.00 credit limits,
+    and clean raw system-prefixed ERP code dumps."""
+    cleaned: list[m.Fact] = []
+    seen_codes: set[str] = set()
+    for f in facts:
+        txt = (f.text or "").strip()
+        if _ZERO_CREDIT_LIMIT_RE.match(txt):
+            continue
+        head, sep, val = txt.partition(":")
+        low_head = head.strip().lower()
+        if sep and low_head in ("erp code", "customer code", "codes", "code"):
+            norm_val = _RAW_SYS_CODE_RE.sub("", val).strip()
+            parts = [p.strip() for p in re.split(r"[,;]+", norm_val) if p.strip()]
+            dedup_parts: list[str] = []
+            for p in parts:
+                if p.lower() not in seen_codes:
+                    seen_codes.add(p.lower())
+                    dedup_parts.append(p)
+            if not dedup_parts:
+                continue
+            new_val = ", ".join(dedup_parts)
+            lbl = "Customer code" if low_head in ("erp code", "codes", "code") else head.strip()
+            cleaned.append(f.model_copy(update={"text": f"{lbl}: {new_val}"}))
+            continue
+        cleaned.append(f)
+
+    handle = plx_page_resolve(view, "customers", oid)
+    if not handle:
+        return cleaned, currency
+    key = {"handle": handle, "chain": ""}
+    got = plx_page_rows(view, [
+        {"name": "customer_accounts", "params": key},
+        {"name": "customer_owed", "params": key},
+    ])
+    if got is None:
+        return cleaned, currency
+    rows_by_name, _ = got
+    accts = rows_by_name.get("customer_accounts") or []
+    owed = rows_by_name.get("customer_owed") or []
+    if not accts and not owed:
+        return cleaned, currency
+    acct = accts[0] if accts else {}
+    acct_handle = str(acct.get("handle") or handle)
+    canon_ccy = str(acct.get("currency") or "").strip().upper() or currency
+
+    # Aggregate open AR balance and overdue balance per currency from canonical biz.customer_balances.
+    # Never fabricate $0.00 when balances exist but are finance-withheld (`hidden > 0`).
+    by_ccy: dict[str, Decimal] = {}
+    overdue_by_ccy: dict[str, Decimal] = {}
+    any_hidden = False
+    for row in owed:
+        if int(row.get("hidden") or 0) > 0:
+            any_hidden = True
+        raw_amt = row.get("amount")
+        if raw_amt in (None, ""):
+            continue
+        try:
+            amt = Decimal(str(raw_amt))
+        except (InvalidOperation, ValueError):
+            continue
+        if amt == 0:
+            continue
+        c = str(row.get("currency") or canon_ccy or "").strip().upper()
+        by_ccy[c] = by_ccy.get(c, Decimal(0)) + amt
+        bucket = str(row.get("aging_bucket") or "").strip().lower()
+        if bucket not in _CURRENT_AGING_BUCKETS:
+            overdue_by_ccy[c] = overdue_by_ccy.get(c, Decimal(0)) + amt
+
+    bal_text: Optional[str] = None
+    overdue_text: Optional[str] = None
+    if by_ccy:
+        sorted_ccys = sorted(by_ccy.items(), key=lambda kv: -abs(kv[1]))
+        bal_parts = [f"${amt:,.2f} {c}".strip() for c, amt in sorted_ccys]
+        bal_text = " + ".join(bal_parts)
+        primary_ccy = sorted_ccys[0][0] or canon_ccy
+    else:
+        primary_ccy = canon_ccy
+        if not any_hidden:
+            bal_text = f"$0.00 {primary_ccy}".strip() if primary_ccy else "$0.00"
+    if overdue_by_ccy:
+        sorted_od = sorted(
+            ((c, amt) for c, amt in overdue_by_ccy.items() if amt > 0),
+            key=lambda kv: -abs(kv[1]),
+        )
+        if sorted_od:
+            overdue_text = " + ".join(f"${amt:,.2f} {c}".strip() for c, amt in sorted_od)
+
+    blocked_val = str(acct.get("blocked") or "").strip()
+
+    # Strip stale BC-only balance/overdue/currency/blocked facts and replace with canonical truth
+    out: list[m.Fact] = []
+    for f in cleaned:
+        head, sep, val = (f.text or "").partition(":")
+        low = head.strip().lower()
+        if sep and low in _STALE_BALANCE_FACT_LABELS:
+            continue
+        if sep and low == "currency" and primary_ccy:
+            continue
+        if sep and low in ("blocked", "blocked (bc)") and blocked_val:
+            continue
+        out.append(f)
+
+    insert_at = 1 if out and out[0].text.startswith("Business Central company:") else 0
+    canon_added: list[m.Fact] = []
+    if bal_text is not None:
+        canon_added.append(m.Fact(
+            text=f"Balance due: {bal_text}",
+            sources=[backend._source(view, acct_handle, fields={"balance_due": bal_text})],
+            check="read_from_record",
+        ))
+    if overdue_text is not None:
+        canon_added.append(m.Fact(
+            text=f"Overdue: {overdue_text}",
+            sources=[backend._source(view, acct_handle, fields={"overdue": overdue_text})],
+            check="read_from_record",
+        ))
+    if blocked_val:
+        canon_added.append(m.Fact(
+            text=f"Blocked: {blocked_val}",
+            sources=[backend._source(view, acct_handle, fields={"blocked": blocked_val})],
+            check="read_from_record",
+        ))
+    if primary_ccy:
+        canon_added.append(m.Fact(
+            text=f"Currency: {primary_ccy}",
+            sources=[backend._source(view, acct_handle, fields={"currency": primary_ccy})],
+            check="read_from_record",
+        ))
+    out[insert_at:insert_at] = canon_added
+    return out, primary_ccy or currency
+
+
+def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Mapping[str, Any],
+                      values: Sequence[Mapping[str, Any]], facts: list[m.Fact],
+                      currency: Optional[str],
+                      related: Optional[list[m.ObjectRef]] = None) -> list[m.Fact]:
+    """Enrich PurchaseOrder, SalesOrder, and SalesInvoice pages with their visible line items
+    (door-scoped SQL first when available, falling back to ``plx.object`` as this reader so
+    every ACL and marking holds). Updates matching ``related`` entries with real line labels
+    so UI related lists never say 'with no name on record'. For PurchaseOrders whose header
+    total is 0 or absent, replaces the bogus zero header fact with the derived sum of visible
+    lines citing those line handles."""
+    line_type = {"PurchaseOrder": "PurchaseOrderLine",
+                 "SalesOrder": "SalesOrderLine",
+                 "SalesInvoice": "SalesInvoiceLine"}.get(kind)
+    if line_type is None:
+        return facts
+
+    def _dec(raw: Any) -> Optional[Decimal]:
+        if raw in (None, ""):
+            return None
+        text = str(raw).strip()
+        text = re.sub(r"^(?:CAD|USD|EUR|GBP|AUD|MXN)?\s*\$?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*(?:CAD|USD|EUR|GBP|AUD|MXN)\$?$", "", text, flags=re.IGNORECASE)
+        text = text.replace(",", "").strip()
+        if not text:
+            return None
+        try:
+            return Decimal(text)
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+
+    def _ccy_of(v: Mapping[str, Any]) -> Optional[str]:
+        raw_c = v.get("currency")
+        if not raw_c and isinstance(v.get("value"), Mapping):
+            raw_c = v["value"].get("currency")
+        if isinstance(raw_c, str) and raw_c.strip():
+            c = raw_c.strip().rstrip("$").upper()
+            if re.fullmatch(r"[A-Z]{3}", c):
+                return c
+        return None
+
+    header_source_by_sys: dict[str, m.Source] = {}
+    for f in facts:
+        for s in f.sources or ():
+            if s.system and s.system not in header_source_by_sys:
+                header_source_by_sys[s.system] = s.model_copy(update={"fields": {}})
+
+    def _line_source(handle: str) -> m.Source:
+        src = backend._source(view, handle)
+        reused = header_source_by_sys.get(src.system)
+        return reused if reused is not None else src.model_copy(update={"fields": {}})
+
+    def _replace_zero_po_header(out_facts: list[m.Fact], line_sum: Decimal,
+                                line_sum_count: int, line_ccys: set[str],
+                                line_handles: list[str]) -> list[m.Fact]:
+        if kind != "PurchaseOrder" or line_sum_count <= 0 or line_sum <= 0:
+            return out_facts
+        header_totals: list[tuple[str, Decimal]] = []
+        zero_labels: set[str] = set()
+        for v in values:
+            prop = str(v.get("property") or "")
+            if prop in ("total_cost", "total_amount", "total", "subtotal"):
+                dec = _dec(plain(v.get("value")))
+                if dec is not None:
+                    header_totals.append((prop, dec))
+                    if dec == 0:
+                        zero_labels.add(presentation.field_label(prop))
+        has_nonzero_header = any(dec > 0 for _, dec in header_totals)
+        if has_nonzero_header or len(line_ccys) > 1:
+            return out_facts
+        ccy = next(iter(line_ccys), currency or "")
+        out_facts = [
+            f for f in out_facts
+            if not (f.text.split(":", 1)[0] in zero_labels and re.fullmatch(
+                r"[^:]+:\s*\$?0+(?:\.0+)?(?:\s*[A-Z]{3})?", f.text.strip()))
+        ]
+        ccy_tail = f" {ccy}" if ccy else ""
+        noun = "line item" if line_sum_count == 1 else "line items"
+        derived_srcs: list[m.Source] = []
+        seen_derived: set[tuple[str, str]] = set()
+        for h in dict.fromkeys(line_handles):
+            s = _line_source(h)
+            sk = (s.system, s.handle)
+            if sk not in seen_derived:
+                seen_derived.add(sk)
+                derived_srcs.append(s)
+        out_facts.insert(0, m.Fact(
+            text=f"Total cost: ${line_sum:,.2f}{ccy_tail} (from {line_sum_count} {noun}; order header holds $0.00)",
+            sources=derived_srcs[:LINK_EVIDENCE],
+            check="derived_from_records",
+        ))
+        return out_facts
+
+    # Fast door-scoped SQL path for SalesInvoice (returns ALL lines incl. misc charges in ~5 ms)
+    if kind == "SalesInvoice":
+        inv_num = ""
+        for v in values:
+            if str(v.get("property") or "").lower() in ("invoice_number", "document_number"):
+                s = plain(v.get("value"))
+                if s and str(s).strip():
+                    inv_num = str(s).strip()
+                    break
+        if not inv_num:
+            disp = plain(((page.get("card") or {}).get("object") or {}).get("display")) or ""
+            m_inv = re.search(r"\b(IN\d+|INV[\w-]+|SI[\w-]+|\d{5,})\b", str(disp), re.I)
+            if m_inv:
+                inv_num = m_inv.group(1)
+        if inv_num:
+            got = plx_page_rows(view, [{
+                "name": "sales_invoice_lines_by_number",
+                "params": {"number": inv_num, "limit": 50},
+            }], ids=True)
+            if got is not None:
+                rows_by_name, ids_map = got
+                inv_rows = rows_by_name.get("sales_invoice_lines_by_number") or []
+                if inv_rows:
+                    line_facts: list[m.Fact] = []
+                    new_line_refs: list[m.ObjectRef] = []
+                    for idx, row in enumerate(inv_rows, start=1):
+                        lhandle = row.get("handle")
+                        code = str(row.get("item_code") or "").strip()
+                        name = str(row.get("item_name") or "").strip()
+                        desc_raw = str(row.get("description") or "").strip()
+                        ltype = str(row.get("line_type") or "").strip().lower()
+                        name_part = desc_raw or name
+                        if code and name_part and code.lower() not in name_part.lower():
+                            desc = f"{code} - {name_part}"
+                        elif name_part or code:
+                            desc = name_part or code
+                        elif ltype == "misc":
+                            desc = "Miscellaneous charge"
+                        else:
+                            desc = f"Line {idx}"
+                        qdec = _dec(row.get("quantity"))
+                        uom = str(row.get("quantity_unit") or "").strip()
+                        unit_p = _dec(row.get("unit_price"))
+                        ltot = _dec(row.get("revenue"))
+                        lccy = str(row.get("revenue_currency") or row.get("unit_price_currency")
+                                   or currency or "").strip().rstrip("$").upper()
+                        ccy_s = f" {lccy}" if lccy else ""
+                        parts = [desc[:120]]
+                        if qdec is not None and qdec != 0:
+                            qty_s = f"{_fmt_qty(qdec)} {uom}".strip()
+                            if unit_p is not None and unit_p != 0:
+                                parts.append(f"{qty_s} × ${unit_p:,.2f}{ccy_s}")
+                            else:
+                                parts.append(qty_s)
+                        elif unit_p is not None and unit_p != 0 and ltot is None:
+                            parts.append(f"${unit_p:,.2f}{ccy_s}")
+                        if ltot is not None:
+                            parts.append(f"${ltot:,.2f}{ccy_s}")
+                        summary = " · ".join(parts)
+                        srcs = [_line_source(lhandle)] if isinstance(lhandle, str) and lhandle else []
+                        line_facts.append(m.Fact(
+                            text=f"Line {idx}: {summary}",
+                            sources=srcs,
+                            check="read_from_record",
+                        ))
+                        if related is not None and isinstance(lhandle, str) and lhandle in ids_map:
+                            loid = ids_map[lhandle]["object_id"]
+                            new_line_refs.append(m.ObjectRef(
+                                object_id=loid,
+                                type="SalesInvoiceLine",
+                                label=summary[:200],
+                                open_url=object_url("SalesInvoiceLine", loid),
+                            ))
+                    if related is not None and new_line_refs:
+                        kept_other = [r for r in related if r.type != "SalesInvoiceLine"]
+                        related[:] = kept_other + new_line_refs
+                    return list(facts) + line_facts
+
+    # Fast door-scoped SQL path for PurchaseOrder (returns accurate ordered/received/expected in ~5 ms)
+    if kind == "PurchaseOrder":
+        po_num = _po_number_of(page["object_id"], "", values)
+        if po_num:
+            po_handle = plx_page_resolve(view, "purchase_orders", page["object_id"]) or ""
+            got = plx_page_rows(view, [{
+                "name": "po_lines_by_number",
+                "params": {"number": po_num, "po_handle": po_handle, "limit": 50},
+            }], ids=True)
+            rows = (got[0].get("po_lines_by_number") or []) if got is not None else []
+            ids_map = got[1] if got is not None else {}
+            if not rows and po_handle:
+                got = plx_page_rows(view, [{
+                    "name": "po_lines_by_number",
+                    "params": {"number": po_num, "po_handle": "", "limit": 50},
+                }], ids=True)
+                rows = (got[0].get("po_lines_by_number") or []) if got is not None else []
+                ids_map = got[1] if got is not None else {}
+            if rows:
+                line_facts = []
+                line_sum = Decimal("0")
+                line_sum_count = 0
+                line_ccys: set[str] = set()
+                line_handles: list[str] = []
+                by_oid_label: dict[str, str] = {}
+                for idx, row in enumerate(rows, start=1):
+                    lhandle = row.get("handle")
+                    code = str(row.get("item_code") or "").strip()
+                    desc_raw = str(row.get("description") or "").strip()
+                    if code and desc_raw and code.lower() not in desc_raw.lower():
+                        desc = f"{code} - {desc_raw}"
+                    else:
+                        desc = desc_raw or code or f"Line {idx}"
+                    ord_dec = _dec(row.get("ordered_quantity"))
+                    rec_dec = _dec(row.get("received_quantity"))
+                    uom = str(row.get("uom") or "").strip()
+                    unit_p = _dec(row.get("unit_price"))
+                    ltot = _dec(row.get("line_total"))
+                    lccy = str(row.get("line_total_currency") or row.get("unit_price_currency")
+                               or currency or "").strip().rstrip("$").upper()
+                    if ltot is None and unit_p is not None and ord_dec is not None:
+                        ltot = (ord_dec * unit_p).quantize(Decimal("0.01"))
+                    if ltot is not None:
+                        line_sum += ltot
+                        line_sum_count += 1
+                        if lccy:
+                            line_ccys.add(lccy)
+                        if isinstance(lhandle, str) and lhandle:
+                            line_handles.append(lhandle)
+                    ccy_s = f" {lccy}" if lccy else ""
+                    parts = [desc[:120]]
+                    if ord_dec is not None:
+                        qty_s = f"{_fmt_qty(ord_dec)} {uom}".strip()
+                        if rec_dec is not None and rec_dec > 0:
+                            qty_s += f" ({_fmt_qty(rec_dec)} {uom} received)".replace("  ", " ")
+                        if unit_p is not None and unit_p > 0:
+                            parts.append(f"{qty_s} × ${unit_p:,.2f}{ccy_s}")
+                        else:
+                            parts.append(qty_s)
+                    if ltot is not None:
+                        parts.append(f"${ltot:,.2f}{ccy_s}")
+                    exp = row.get("expected_date")
+                    if exp is not None:
+                        exp_s = presentation.date_words(str(exp))
+                        if exp_s:
+                            parts.append(f"expected {exp_s}")
+                    summary = " · ".join(parts)
+                    if isinstance(lhandle, str) and lhandle in ids_map:
+                        by_oid_label[ids_map[lhandle]["object_id"]] = summary[:200]
+                    srcs = [_line_source(lhandle)] if isinstance(lhandle, str) and lhandle else []
+                    line_facts.append(m.Fact(
+                        text=f"Line {idx}: {summary}",
+                        sources=srcs,
+                        check="read_from_record",
+                    ))
+                if related is not None and by_oid_label:
+                    for ref_idx, ref in enumerate(related):
+                        if ref.object_id in by_oid_label:
+                            related[ref_idx] = ref.model_copy(update={"label": by_oid_label[ref.object_id]})
+                out = _replace_zero_po_header(list(facts), line_sum, line_sum_count, line_ccys, line_handles)
+                return out + line_facts
+
+    line_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for hop in (page.get("around") or {}).get("hops") or ():
+        result = hop.get("result") if isinstance(hop, Mapping) else None
+        for other in (result.get("objects") or ()) if isinstance(result, Mapping) else ():
+            if not isinstance(other, Mapping):
+                continue
+            loid = other.get("object_id")
+            if isinstance(loid, str) and other.get("object_type") == line_type and loid not in seen_ids:
+                seen_ids.add(loid)
+                line_ids.append(loid)
+                if len(line_ids) >= 20:
+                    break
+        if len(line_ids) >= 20:
+            break
+    if not line_ids and kind == "SalesInvoice":
+        try:
+            got_lines = view._call("plx.around", {
+                "from": page["object_id"], "tier_floor": "verified", "limit": 20,
+                "path": [{"link_type": "SalesInvoiceLine.line_of", "direction": "reverse"}],
+            }) or {}
+            for other in got_lines.get("objects") or ():
+                loid = other.get("object_id") if isinstance(other, Mapping) else None
+                if isinstance(loid, str) and loid not in seen_ids:
+                    seen_ids.add(loid)
+                    line_ids.append(loid)
+        except Exception:  # noqa: BLE001
+            pass
+    if not line_ids:
+        return facts
+
+    line_facts: list[m.Fact] = []
+    line_sum = Decimal("0")
+    line_sum_count = 0
+    line_ccys: set[str] = set()
+    line_handles: list[str] = []
+    for idx, loid in enumerate(line_ids, start=1):
+        try:
+            lcard = view._call("plx.object", {"object_id": loid}) or {}
+        except Exception:  # noqa: BLE001 - unreadable line stays omitted
+            continue
+        lvals = [v for v in lcard.get("values") or () if isinstance(v, Mapping)]
+        if not lvals:
+            continue
+        by_p: dict[str, Any] = {}
+        lhandle: Optional[str] = None
+        lccy = presentation.record_currency(lvals)
+        if not lccy:
+            for v in lvals:
+                lccy = _ccy_of(v)
+                if lccy:
+                    break
+        if not lccy and isinstance(currency, str):
+            lccy = currency.strip().rstrip("$").upper() or None
+        for v in lvals:
+            prop = str(v.get("property") or "")
+            val = plain(v.get("value"))
+            if prop and val not in (None, "") and prop not in by_p:
+                if v.get("unit") and str(v.get("unit")).strip() and str(v.get("unit")).strip().lower() not in str(val).lower():
+                    by_p[prop] = f"{val} {str(v.get('unit')).strip()}"
+                else:
+                    by_p[prop] = val
+            if lhandle is None:
+                h = citation_handle(v.get("citation"))
+                if isinstance(h, str):
+                    lhandle = h
+        code_part = str(
+            by_p.get("sage_item_code") or by_p.get("item_code")
+            or by_p.get("item_number") or by_p.get("sku") or ""
+        ).strip()
+        name_part = str(
+            by_p.get("description") or by_p.get("item_description")
+            or by_p.get("product_name") or by_p.get("item_name") or ""
+        ).strip()
+        if code_part and name_part and code_part.lower() not in name_part.lower():
+            desc = f"{code_part} - {name_part}"
+        else:
+            desc = (name_part or code_part
+                    or plain((lcard.get("object") or {}).get("display")) or f"Line {idx}")
+        if kind == "SalesInvoice":
+            qty = (by_p.get("invoiced_quantity") or by_p.get("quantity")
+                   or by_p.get("ordered_quantity") or by_p.get("shipped_quantity") or by_p.get("qty"))
+        else:
+            # Ordered/line quantity comes BEFORE invoiced_quantity so uninvoiced BC PO lines
+            # never display "0 KG" when ordered_quantity is 18 KG / 25 KG.
+            qty = (by_p.get("ordered_quantity") or by_p.get("quantity")
+                   or by_p.get("qty") or by_p.get("shipped_quantity") or by_p.get("invoiced_quantity"))
+        uom = (by_p.get("uom") or by_p.get("unit_of_measure")
+               or by_p.get("quantity_unit") or by_p.get("selling_unit") or "")
+        unit_p = _dec(by_p.get("unit_price") or by_p.get("unit_cost"))
+        ltot = _dec(
+            by_p.get("extended_amount") or by_p.get("amount_excluding_tax")
+            or by_p.get("line_total") or by_p.get("line_amount")
+            or by_p.get("revenue") or by_p.get("amount") or by_p.get("subtotal")
+        )
+        if ltot is None and unit_p is not None and qty is not None:
+            qdec = _dec(str(qty).split()[0])
+            if qdec is not None:
+                ltot = (qdec * unit_p).quantize(Decimal("0.01"))
+        if ltot is not None:
+            line_sum += ltot
+            line_sum_count += 1
+            if lccy:
+                line_ccys.add(lccy)
+            if lhandle:
+                line_handles.append(lhandle)
+        parts = [str(desc).strip()[:120]]
+        if qty not in (None, ""):
+            qty_str = str(qty).strip()
+            qty_s = qty_str if (not uom or str(uom).lower() in qty_str.lower()) else f"{qty_str} {uom}".strip()
+            if unit_p is not None:
+                ccy_s = f" {lccy}" if lccy else ""
+                parts.append(f"{qty_s} × ${unit_p:,.2f}{ccy_s}")
+            else:
+                parts.append(qty_s)
+        if ltot is not None:
+            ccy_s = f" {lccy}" if lccy else ""
+            parts.append(f"${ltot:,.2f}{ccy_s}")
+        line_summary = " · ".join(parts)
+        if related is not None:
+            for ref_idx, ref in enumerate(related):
+                if ref.object_id == loid:
+                    related[ref_idx] = ref.model_copy(update={"label": line_summary[:200]})
+                    break
+        srcs = [_line_source(lhandle)] if lhandle else []
+        line_facts.append(m.Fact(
+            text=f"Line {idx}: {line_summary}",
+            sources=srcs,
+            check="read_from_record",
+        ))
+
+    out = _replace_zero_po_header(list(facts), line_sum, line_sum_count, line_ccys, line_handles)
+    if line_facts:
+        out.extend(line_facts)
+    return out
 
 
 def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -> m.ObjectPage:
@@ -3460,6 +4404,7 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
     linked_unavailable = _count(counted.get("not_available"))
     linked_counted_all = counted.get("complete") is not False
     shown = 0
+    seen_linked: set[tuple[str, str]] = set()
     for doc in documents:
         if shown >= 20:
             break
@@ -3472,26 +4417,43 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
         # access.decide and _can_open)
         if doc.get("openable") is not True:
             continue
-        shown += 1
         system = system_of(handle)
         kind_word = {"Email": "email", "Teams": "teams"}.get(system, "document")
         title = plain(doc.get("title")) or plain(doc.get("subject")) or record_words(handle)
+        if is_dev_script_doc(handle, str(title)):
+            continue
+        dedup_key = (kind_word, re.sub(r"\s+", " ", str(title).strip().lower()))
+        if dedup_key in seen_linked:
+            continue
+        seen_linked.add(dedup_key)
+        shown += 1
         linked.append(m.LinkedItem(kind=kind_word, label=str(title)[:200],
                                    at=doc.get("at") if isinstance(doc.get("at"), str) else None,
                                    source=backend._source(view, handle)))
     related = []
+    seen_related: set[str] = set()
+    skip_related_types = (
+        {"RelSageArIbh", "RelSageArOblj", "RelSageArObs", "RelSageArPjd",
+         "RelSageArPjh", "RelSageArAged", "RelSageArOpenDocument"}
+        if kind == "SalesInvoice" else set()
+    )
+    related_cap = 60 if kind == "SalesInvoice" else 20
     for hop in (page.get("around") or {}).get("hops") or ():
         result = hop.get("result") if isinstance(hop, Mapping) else None
         for other in (result.get("objects") or ()) if isinstance(result, Mapping) else ():
             if isinstance(other, Mapping) and isinstance(other.get("object_id"), str) \
-                    and len(related) < 20:
+                    and len(related) < related_cap:
+                other_oid = other["object_id"]
                 kind_of = str(other.get("object_type") or "Object")
+                if other_oid in seen_related or kind_of in skip_related_types:
+                    continue
+                seen_related.add(other_oid)
                 related.append(m.ObjectRef(
-                    object_id=other["object_id"], type=kind_of,
+                    object_id=other_oid, type=kind_of,
                     label=presentation.record_label(plain(other.get("display")), kind_of,
-                                                    other["object_id"])[:200],
+                                                    other_oid)[:200],
                     open_url=object_url(other.get("object_type") or "Object",
-                                        other["object_id"])))
+                                        other_oid)))
     links = link_groups(backend, view, oid, page.get("around") or {}, own=page_handles(facts))
     not_found = []
     for answer in verdicts:
@@ -3546,14 +4508,24 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
             currency, worth, basis,
             disputed=check is not None and check["reason"] == ORDER_CHECK_REASONS[0],
             outstanding=outstanding)
-        state = order_state(backend, view, oid)
+        state = order_state(backend, view, oid, page=page)
         if state is not None:
             facts.insert(0, state)
+        facts, summary = _sales_order_canonical_facts(
+            backend, view, oid, label, values, facts, summary, related)
         summary = said if summary == kind else summary   # an answer's own words stand
         not_found = absent + not_found
         said_absent = fulfilment_absence(page, links)
         if said_absent is not None:
             not_found.append(said_absent)
+    if kind in ("PurchaseOrder", "SalesOrder", "SalesInvoice"):
+        facts = _order_line_facts(backend, view, kind, page, values, facts, currency,
+                                  related=related)
+    if kind == "SalesInvoice":
+        facts = _sales_invoice_status_facts(backend, view, oid, page, values, facts, currency)
+    if kind in ("Batch", "AssemblyOrder"):
+        facts, timeline = _batch_and_ao_enrich(
+            backend, view, kind, oid, label, values, facts, related, timeline)
     return m.ObjectPage(object_id=oid, type=kind, type_label=type_label,
                         label=label[:200], summary=str(summary)[:600],
                         status=status, facts=facts, timeline=timeline[:50], linked=linked, linked_withheld=linked_withheld,
@@ -3563,6 +4535,582 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
                         links=links, not_found=dedupe_not_found(not_found)[:10], conflicts=conflicts[:6],
                         hidden=None,
                         freshness=backend.freshness(page, handles=page_handles(facts)))
+
+
+def _sales_order_canonical_facts(
+    backend: WorkspaceBackend, view: Any, oid: str, label: str,
+    values: Sequence[Mapping[str, Any]], facts: list[m.Fact], summary: str,
+    related: list[m.ObjectRef],
+) -> tuple[list[m.Fact], str]:
+    """Reconcile a Portal/mirror SalesOrder card against the canonical of-record SalesOrder
+    (e.g. Sage closed/USD order for OR1000154498 vs stale Portal Open/CAD copy, or linking an
+    empty Portal customer-PO stub like PO0025776 to its priced Sage order OR1000154431)."""
+    order_num = ""
+    fallback_po = ""
+    for v in values:
+        prop = str(v.get("property") or "").lower()
+        s = plain(v.get("value"))
+        if not s or not str(s).strip():
+            continue
+        if prop in ("order_number", "document_number"):
+            order_num = str(s).strip()
+            break
+        if not fallback_po and prop == "customer_po":
+            fallback_po = str(s).strip()
+    if not order_num:
+        order_num = fallback_po or re.sub(r"^(?:Sales\s*Order|SO)\s*[:#\-\s]+", "", (label or "").strip(), flags=re.I).strip()
+    if not order_num or len(order_num) > 60:
+        return facts, summary
+    got = plx_page_rows(view, [{
+        "name": "sales_orders_by_numbers",
+        "params": {"numbers": order_num},
+    }], ids=True)
+    if got is None:
+        return facts, summary
+    rows_by_name, ids_map = got
+    rows = rows_by_name.get("sales_orders_by_numbers") or []
+    if not rows:
+        return facts, summary
+    # Prefer the exact order_number of_record row; otherwise if this card is an empty Portal
+    # stub matching customer_po, use the of_record order for that customer_po.
+    exact = [r for r in rows if str(r.get("order_number") or "").strip().lower() == order_num.lower()]
+    by_po = [r for r in rows if str(r.get("customer_po") or "").strip().lower() == order_num.lower()
+             and (r.get("of_record") or r.get("value") is not None)]
+    canon = next((r for r in exact if r.get("of_record")), None) or (
+        exact[0] if exact and (exact[0].get("value") is not None or str(exact[0].get("status") or "").lower() not in ("", "unknown")) else None
+    )
+    stub_redirect = False
+    if canon is None and by_po:
+        canon = next((r for r in by_po if r.get("of_record")), by_po[0])
+        stub_redirect = True
+    if canon is None:
+        return facts, summary
+    chandle = str(canon.get("handle") or "")
+    if not chandle:
+        return facts, summary
+    c_status = str(canon.get("status") or "").strip().lower()
+    c_ccy = str(canon.get("value_currency") or "").strip().upper()
+    c_val = None
+    if canon.get("value") not in (None, ""):
+        try:
+            c_val = Decimal(str(canon["value"]))
+        except (InvalidOperation, ValueError):
+            c_val = None
+    out = list(facts)
+    # If canonical status/currency/value from system of record disagrees with a stale Portal copy,
+    # replace the stale Portal state/currency/total facts so the page never contradicts itself.
+    if c_status in ("open", "closed", "cancelled", "canceled"):
+        c_status_lbl = c_status.capitalize()
+        out = [f for f in out if not re.match(r"^(?:Order state|Status)\s*:", (f.text or "").strip(), re.I)]
+        out.insert(0, m.Fact(
+            text=f"Order state: {c_status_lbl}",
+            sources=[backend._source(view, chandle, fields={"status": c_status_lbl})],
+            check="read_from_record",
+        ))
+    if c_ccy:
+        out = [f for f in out if not re.match(r"^Currency\s*:", (f.text or "").strip(), re.I)]
+        out.append(m.Fact(
+            text=f"Currency: {c_ccy}",
+            sources=[backend._source(view, chandle, fields={"currency": c_ccy})],
+            check="read_from_record",
+        ))
+    if c_val is not None:
+        val_text = f"${c_val:,.2f} {c_ccy}".strip()
+        # Drop any conflicting Portal header total in a different currency (e.g. 75 CAD vs 480 USD)
+        if c_ccy:
+            out = [
+                f for f in out
+                if not (re.match(r"^(?:Total amount|Order value|Subtotal)\s*:", (f.text or "").strip(), re.I)
+                        and c_ccy not in (f.text or "").upper())
+            ]
+        has_same_val = any(
+            re.match(r"^(?:Order value|Total amount)\s*:", (f.text or "").strip(), re.I)
+            and f"{c_val:,.2f}" in (f.text or "")
+            for f in out
+        )
+        if not has_same_val:
+            out.insert(1 if out else 0, m.Fact(
+                text=f"Order value: {val_text}",
+                sources=[backend._source(view, chandle, fields={"order_value": val_text})],
+                check="read_from_record",
+            ))
+    if stub_redirect:
+        real_num = str(canon.get("order_number") or "").strip()
+        if real_num:
+            out.insert(0, m.Fact(
+                text=f"Order number: {real_num}",
+                sources=[backend._source(view, chandle, fields={"order_number": real_num})],
+                check="read_from_record",
+            ))
+        real_oid = (ids_map.get(chandle) or {}).get("object_id")
+        if isinstance(real_oid, str) and real_oid != oid and not any(r.object_id == real_oid for r in related):
+            lbl_parts = [real_num or "Sales order"]
+            if canon.get("customer"):
+                lbl_parts.append(str(canon["customer"]))
+            if c_val is not None:
+                lbl_parts.append(f"${c_val:,.2f} {c_ccy}".strip())
+            related.insert(0, m.ObjectRef(
+                object_id=real_oid,
+                type="SalesOrder",
+                label=" · ".join(lbl_parts)[:200],
+                open_url=object_url("SalesOrder", real_oid),
+            ))
+    return out, summary
+
+
+_SO_CODE_RE = re.compile(r"\b(?:OR|SO)\d{5,}\b", re.I)
+
+
+def _batch_and_ao_enrich(
+    backend: WorkspaceBackend, view: Any, kind: str, oid: str, label: str,
+    values: Sequence[Mapping[str, Any]], facts: list[m.Fact],
+    related: list[m.ObjectRef], timeline: list[m.TimelineEvent],
+) -> tuple[list[m.Fact], list[m.TimelineEvent]]:
+    """Enrich Batch and AssemblyOrder pages with human product names, linked Sales Orders
+    (from Batch.order_list), and guard AssemblyOrder timelines against inheriting bulk-batch
+    Manufactured/Realized completion events when the AssemblyOrder itself is not realized."""
+    code = ""
+    val_order_list = ""
+    for v in values:
+        prop = str(v.get("property") or "").lower()
+        val = plain(v.get("value"))
+        if not val:
+            continue
+        if not code and prop in ("batch_code", "order_number", "code", "assembly_order_code"):
+            code = str(val).strip()
+        if prop in ("order_list", "sales_orders", "order_number"):
+            val_order_list += " " + str(val)
+    if not code:
+        code = re.sub(r"^(?:Batch|Assembly\s*Order)\s*[:#\-\s]+", "", (label or "").strip(), flags=re.I).strip()
+
+    out_facts = list(facts)
+    out_timeline = list(timeline)
+    prod_name = ""
+    item_code = ""
+    row: Optional[Mapping[str, Any]] = None
+
+    if kind == "Batch" and code:
+        got = plx_page_rows(view, [{"name": "batch_by_code", "params": {"code": code}}])
+        if got is not None and got[0].get("batch_by_code"):
+            row = got[0]["batch_by_code"][0]
+            prod_name = str(row.get("product") or "").strip()
+            item_code = str(row.get("item_code") or "").strip()
+            if row.get("order_list"):
+                val_order_list += " " + str(row["order_list"])
+    elif kind == "AssemblyOrder" and code:
+        got = plx_page_rows(view, [{"name": "assembly_order_by_code", "params": {"code": code}}])
+        if got is not None and got[0].get("assembly_order_by_code"):
+            row = got[0]["assembly_order_by_code"][0]
+            prod_name = str(row.get("product") or "").strip()
+            item_code = str(row.get("item_code") or "").strip()
+            # Never show false Manufactured/Realized checkmarks on an unrealized AssemblyOrder
+            if row.get("realized_date") is None:
+                ao_handle = str(row.get("handle") or "")
+                filtered_tl: list[m.TimelineEvent] = []
+                for ev in out_timeline:
+                    ev_h = ev.source.handle if ev.source else ""
+                    low_t = (ev.title or "").lower()
+                    if any(w in low_t for w in ("manufactur", "realiz", "released", "completed")):
+                        if ao_handle and ev_h != ao_handle:
+                            continue
+                        if not ao_handle and "batch" in low_t:
+                            continue
+                    filtered_tl.append(ev)
+                out_timeline = filtered_tl
+            # Ensure scheduled_date & ordered_pieces are present in facts
+            rhandle = str(row.get("handle") or "")
+            if rhandle:
+                have_heads = {(f.text or "").split(":", 1)[0].strip().lower() for f in out_facts}
+                if row.get("scheduled_date") and "scheduled date" not in have_heads:
+                    sd = presentation.date_words(str(row["scheduled_date"]))
+                    out_facts.insert(0, m.Fact(
+                        text=f"Scheduled date: {sd}",
+                        sources=[backend._source(view, rhandle, fields={"scheduled_date": sd})],
+                        check="read_from_record",
+                    ))
+                if row.get("ordered_pieces") not in (None, "") and "ordered pieces" not in have_heads:
+                    try:
+                        op = f"{int(Decimal(str(row['ordered_pieces']))):,}"
+                    except (InvalidOperation, ValueError):
+                        op = str(row["ordered_pieces"])
+                    out_facts.append(m.Fact(
+                        text=f"Ordered pieces: {op}",
+                        sources=[backend._source(view, rhandle, fields={"ordered_pieces": op})],
+                        check="read_from_record",
+                    ))
+
+    if prod_name:
+        full_prod = (f"{prod_name} ({item_code})"
+                     if item_code and item_code.lower() not in prod_name.lower() else prod_name)
+        rhandle = str((row or {}).get("handle") or "")
+        has_prod_name = any(prod_name.lower() in (f.text or "").lower() for f in out_facts)
+        if not has_prod_name and rhandle:
+            out_facts.insert(0, m.Fact(
+                text=f"Product: {full_prod}",
+                sources=[backend._source(view, rhandle, fields={"product": full_prod})],
+                check="read_from_record",
+            ))
+        for idx, ref in enumerate(related):
+            if ref.type == "Product" and prod_name.lower() not in (ref.label or "").lower():
+                related[idx] = ref.model_copy(update={"label": full_prod[:200]})
+
+    # Link Sales Orders named in Batch.order_list onto the full Batch page
+    if kind == "Batch":
+        so_nums = list(dict.fromkeys(m_.group(0).upper() for m_ in _SO_CODE_RE.finditer(val_order_list)))
+        if so_nums:
+            got_so = plx_page_rows(view, [{
+                "name": "sales_orders_by_numbers",
+                "params": {"numbers": ",".join(so_nums[:10])},
+            }], ids=True)
+            if got_so is not None:
+                so_rows = got_so[0].get("sales_orders_by_numbers") or []
+                ids_map = got_so[1]
+                seen_nums: set[str] = set()
+                for srow in so_rows:
+                    snum = str(srow.get("order_number") or "").strip().upper()
+                    shandle = str(srow.get("handle") or "")
+                    if not snum or snum in seen_nums or shandle not in ids_map:
+                        continue
+                    seen_nums.add(snum)
+                    soid = ids_map[shandle]["object_id"]
+                    if any(r.object_id == soid for r in related):
+                        continue
+                    parts = [snum]
+                    if srow.get("customer"):
+                        parts.append(str(srow["customer"]))
+                    if srow.get("status"):
+                        parts.append(str(srow["status"]).capitalize())
+                    related.append(m.ObjectRef(
+                        object_id=soid,
+                        type="SalesOrder",
+                        label=" · ".join(parts)[:200],
+                        open_url=object_url("SalesOrder", soid),
+                    ))
+    return out_facts, out_timeline
+
+
+def _sales_invoice_status_facts(backend: WorkspaceBackend, view: Any, oid: str,
+                                page: Mapping[str, Any], values: Sequence[Mapping[str, Any]],
+                                facts: list[m.Fact], currency: Optional[str]) -> list[m.Fact]:
+    """Enrich a SalesInvoice page with due date, balance due, payment status, and tax from
+    door-scoped ``sales_invoices`` / ``receivable_documents`` first (~5 ms, ACL-enforced),
+    falling back to linked AR open documents / aged receivables / payments via ``plx.object``."""
+    have_props = {str(v.get("property") or "").lower() for v in values
+                  if plain(v.get("value")) not in (None, "")}
+    have_heads = {(f.text or "").split(":", 1)[0].strip().lower() for f in facts}
+    need_due = "due_date" not in have_props and "due date" not in have_heads
+    need_bal = ("remaining_amount" not in have_props and "amount_due" not in have_props
+                and "remaining amount" not in have_heads)
+    need_status = ("status" not in have_props and "payment_status" not in have_props
+                   and "payment status" not in have_heads)
+    need_tax = ("total_tax" not in have_props and "tax" not in have_props
+                and "total tax" not in have_heads and "tax" not in have_heads)
+    need_sub = "subtotal" not in have_props and "subtotal" not in have_heads
+    need_tot = ("total_amount" not in have_props and "total" not in have_props
+                and "total amount" not in have_heads and "total" not in have_heads)
+    if not (need_due or need_bal or need_status or need_tax or need_sub or need_tot):
+        return facts
+    today = backend.today() if backend.today is not None else date.today()
+
+    # Fast door-scoped SQL path (1 round-trip for invoice header + receivable AR status)
+    inv_num = ""
+    for v in values:
+        if str(v.get("property") or "").lower() in ("invoice_number", "document_number"):
+            s = plain(v.get("value"))
+            if s and str(s).strip():
+                inv_num = str(s).strip()
+                break
+    if not inv_num:
+        disp = plain(((page.get("card") or {}).get("object") or {}).get("display")) or ""
+        m_inv = re.search(r"\b(IN\d+|INV[\w-]+|SI[\w-]+|\d{5,})\b", str(disp), re.I)
+        if m_inv:
+            inv_num = m_inv.group(1)
+    if inv_num:
+        got = plx_page_rows(view, [
+            {"name": "sales_invoice_by_number", "params": {"number": inv_num}},
+            {"name": "receivable_by_number", "params": {"number": inv_num}},
+        ])
+        if got is not None:
+            inv_rows = got[0].get("sales_invoice_by_number") or []
+            ar_rows = got[0].get("receivable_by_number") or []
+            inv = inv_rows[0] if inv_rows else {}
+            ar = ar_rows[0] if ar_rows else {}
+            if inv or ar:
+                inv_h = str(inv.get("handle") or ar.get("handle") or "")
+                ar_h = str(ar.get("handle") or inv.get("handle") or "")
+                eff_ccy = str(
+                    ar.get("amount_due_currency") or inv.get("total_currency")
+                    or inv.get("subtotal_currency") or currency or ""
+                ).strip().rstrip("$").upper()
+                added_pg: list[m.Fact] = []
+                # Due date
+                raw_due = ar.get("due_date") or inv.get("due_date")
+                due_iso = None
+                if raw_due is not None:
+                    raw_due_s = str(raw_due).strip()
+                    due_iso = presentation.sage_iso_date(raw_due_s)
+                    if not due_iso:
+                        m_d = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw_due_s)
+                        due_iso = m_d.group(1) if m_d else None
+                    if need_due and ar_h:
+                        due_text = (presentation.format_sage_date(raw_due_s)
+                                    or presentation.date_words(due_iso or raw_due_s))
+                        added_pg.append(m.Fact(
+                            text=f"Due date: {due_text}",
+                            sources=[backend._source(view, ar_h, fields={"due_date": due_text})],
+                            check="read_from_record",
+                        ))
+                        need_due = False
+                # Remaining / balance due
+                raw_bal = ar.get("amount_due") if ar.get("amount_due") is not None else inv.get("remaining")
+                bal_dec = None
+                if raw_bal not in (None, ""):
+                    try:
+                        bal_dec = Decimal(str(raw_bal))
+                    except (InvalidOperation, ValueError):
+                        bal_dec = None
+                if need_bal and bal_dec is not None and ar_h:
+                    bal_ccy = str(ar.get("amount_due_currency") or inv.get("remaining_currency")
+                                  or eff_ccy or "").strip().upper()
+                    bal_text = f"{presentation.money_words(f'{bal_dec:.2f}')} {bal_ccy}".strip()
+                    added_pg.append(m.Fact(
+                        text=f"Remaining amount: {bal_text}",
+                        sources=[backend._source(view, ar_h, fields={"remaining_amount": bal_text})],
+                        check="read_from_record",
+                    ))
+                    need_bal = False
+                # Payment status
+                if need_status and ar_h:
+                    ar_st = str(ar.get("status") or inv.get("status") or "").strip().lower()
+                    st_text = None
+                    if ar_st in ("paid", "closed") or (bal_dec is not None and bal_dec <= 0):
+                        st_text = "Paid"
+                    elif bal_dec is not None and bal_dec > 0:
+                        overdue_days = None
+                        if due_iso:
+                            try:
+                                overdue_days = (today - date.fromisoformat(due_iso)).days
+                            except ValueError:
+                                overdue_days = None
+                        if overdue_days is not None and overdue_days > 0:
+                            unit = "day" if overdue_days == 1 else "days"
+                            st_text = f"Overdue ({overdue_days} {unit})"
+                        else:
+                            st_text = "Open"
+                    elif ar_st == "open":
+                        st_text = "Open"
+                    if st_text:
+                        added_pg.append(m.Fact(
+                            text=f"Payment status: {st_text}",
+                            sources=[backend._source(view, ar_h, fields={"status": st_text})],
+                            check="read_from_record",
+                        ))
+                        need_status = False
+                # Subtotal / Tax / Total
+                sub_dec = tot_dec = tax_dec = None
+                try:
+                    if inv.get("subtotal") not in (None, ""):
+                        sub_dec = Decimal(str(inv["subtotal"]))
+                    if inv.get("total") not in (None, ""):
+                        tot_dec = Decimal(str(inv["total"]))
+                    if inv.get("tax") not in (None, ""):
+                        tax_dec = Decimal(str(inv["tax"]))
+                except (InvalidOperation, ValueError):
+                    pass
+                tax_derived = False
+                if tax_dec is None and tot_dec is not None and sub_dec is not None and tot_dec > sub_dec:
+                    tax_dec = (tot_dec - sub_dec).quantize(Decimal("0.01"))
+                    tax_derived = True
+                if need_sub and sub_dec is not None and inv_h:
+                    sub_ccy = str(inv.get("subtotal_currency") or eff_ccy or "").strip().upper()
+                    sub_txt = f"{presentation.money_words(f'{sub_dec:.2f}')} {sub_ccy}".strip()
+                    added_pg.append(m.Fact(
+                        text=f"Subtotal: {sub_txt}",
+                        sources=[backend._source(view, inv_h, fields={"subtotal": sub_txt})],
+                        check="read_from_record",
+                    ))
+                if need_tax and tax_dec is not None and inv_h:
+                    tax_ccy = str(inv.get("tax_currency") or eff_ccy or "").strip().upper()
+                    tax_txt = f"{presentation.money_words(f'{tax_dec:.2f}')} {tax_ccy}".strip()
+                    added_pg.append(m.Fact(
+                        text=f"Total tax: {tax_txt}",
+                        sources=[backend._source(view, inv_h, fields={"total_tax": tax_txt})],
+                        check="derived_from_records" if tax_derived else "read_from_record",
+                    ))
+                if need_tot and tot_dec is not None and inv_h:
+                    tot_ccy = str(inv.get("total_currency") or eff_ccy or "").strip().upper()
+                    tot_txt = f"{presentation.money_words(f'{tot_dec:.2f}')} {tot_ccy}".strip()
+                    added_pg.append(m.Fact(
+                        text=f"Total amount: {tot_txt}",
+                        sources=[backend._source(view, inv_h, fields={"total_amount": tot_txt})],
+                        check="read_from_record",
+                    ))
+                if added_pg:
+                    return added_pg + list(facts)
+                if not (need_due or need_bal or need_status):
+                    return facts
+
+    ar_types = {"RelSageArOpenDocument", "RelSageArAged", "AgedReceivable", "Payment"}
+    ar_ids: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for hop in (page.get("around") or {}).get("hops") or ():
+        result = hop.get("result") if isinstance(hop, Mapping) else None
+        for other in (result.get("objects") or ()) if isinstance(result, Mapping) else ():
+            if not isinstance(other, Mapping):
+                continue
+            aoid = other.get("object_id")
+            atype = str(other.get("object_type") or "")
+            if isinstance(aoid, str) and atype in ar_types and aoid not in seen:
+                seen.add(aoid)
+                ar_ids.append((atype, aoid))
+    if not any(t in ("RelSageArOpenDocument", "RelSageArAged", "AgedReceivable") for t, _ in ar_ids):
+        for link_type in ("RelSageArOpenDocument.sales_invoice", "RelSageArAged.sales_invoice"):
+            try:
+                got = view._call("plx.around", {
+                    "from": oid, "tier_floor": "verified", "limit": 4,
+                    "path": [{"link_type": link_type, "direction": "reverse"}],
+                }) or {}
+                for other in got.get("objects") or ():
+                    if not isinstance(other, Mapping):
+                        continue
+                    aoid = other.get("object_id")
+                    atype = str(other.get("object_type") or link_type.split(".", 1)[0])
+                    if isinstance(aoid, str) and aoid not in seen:
+                        seen.add(aoid)
+                        ar_ids.append((atype, aoid))
+            except Exception:  # noqa: BLE001
+                continue
+    due_val: Optional[tuple[str, str]] = None       # (iso_or_text, handle)
+    bal_val: Optional[tuple[Decimal, str, str]] = None  # (amount, ccy, handle)
+    paid_flag: Optional[tuple[bool, str]] = None    # (is_paid, handle)
+    has_payment_handle: Optional[str] = None
+    for atype, aoid in ar_ids[:6]:
+        try:
+            acard = view._call("plx.object", {"object_id": aoid}) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        avals = [v for v in acard.get("values") or () if isinstance(v, Mapping)]
+        if not avals:
+            continue
+        by_p: dict[str, tuple[str, str]] = {}
+        acc_ccy = presentation.record_currency(avals) or (
+            currency.strip().rstrip("$").upper() if isinstance(currency, str) and currency.strip() else ""
+        )
+        for v in avals:
+            prop = str(v.get("property") or "").lower()
+            val = plain(v.get("value"))
+            h = citation_handle(v.get("citation"))
+            if prop and val not in (None, "") and isinstance(h, str) and prop not in by_p:
+                by_p[prop] = (str(val).strip(), h)
+        if atype == "Payment":
+            if has_payment_handle is None and by_p:
+                has_payment_handle = next(iter(by_p.values()))[1]
+            continue
+        if due_val is None:
+            for k in ("due_date", "datedue", "date_due"):
+                if k in by_p:
+                    due_val = by_p[k]
+                    break
+        if bal_val is None:
+            for k in ("amount_due", "remaining_amount", "amtduetc", "balance_due", "balance"):
+                if k in by_p:
+                    raw_amt, h = by_p[k]
+                    num_s = re.sub(r"[^0-9.\-]", "", raw_amt.split()[0])
+                    try:
+                        bal_val = (Decimal(num_s), acc_ccy, h)
+                    except (InvalidOperation, ValueError):
+                        pass
+                    break
+        if paid_flag is None:
+            for k in ("paid", "swpaid", "is_paid"):
+                if k in by_p:
+                    raw_p, h = by_p[k]
+                    low_p = raw_p.strip().lower()
+                    if low_p in ("1", "true", "yes", "paid"):
+                        paid_flag = (True, h)
+                    elif low_p in ("0", "false", "no", "open", "unpaid"):
+                        paid_flag = (False, h)
+                    break
+    # Also derive payment status from own remaining_amount when invoice header already holds it
+    own_rem: Optional[tuple[Decimal, str]] = None
+    own_due_day: Optional[str] = None
+    for v in values:
+        prop = str(v.get("property") or "").lower()
+        val = plain(v.get("value"))
+        h = citation_handle(v.get("citation"))
+        if not val or not isinstance(h, str):
+            continue
+        if prop in ("remaining_amount", "amount_due") and own_rem is None:
+            num_s = re.sub(r"[^0-9.\-]", "", str(val).split()[0])
+            try:
+                own_rem = (Decimal(num_s), h)
+            except (InvalidOperation, ValueError):
+                pass
+        if prop == "due_date" and own_due_day is None:
+            own_due_day = presentation.sage_iso_date(str(val))
+            if own_due_day is None:
+                m_d = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", str(val))
+                if m_d:
+                    own_due_day = m_d.group(1)
+
+    added: list[m.Fact] = []
+    if need_due and due_val is not None:
+        raw_due, h = due_val
+        sage_iso = presentation.sage_iso_date(raw_due)
+        due_text = (presentation.format_sage_date(raw_due)
+                    or presentation.date_words(sage_iso or raw_due))
+        if sage_iso and own_due_day is None:
+            own_due_day = sage_iso
+        else:
+            m_d = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw_due)
+            if m_d and own_due_day is None:
+                own_due_day = m_d.group(1)
+        added.append(m.Fact(
+            text=f"Due date: {due_text}",
+            sources=[backend._source(view, h, fields={"due_date": due_text})],
+            check="read_from_record",
+        ))
+    if need_bal and bal_val is not None:
+        amt, ccy, h = bal_val
+        bal_text = f"{presentation.money_words(f'{amt:.2f}')} {ccy}".strip()
+        added.append(m.Fact(
+            text=f"Remaining amount: {bal_text}",
+            sources=[backend._source(view, h, fields={"remaining_amount": bal_text})],
+            check="read_from_record",
+        ))
+    if need_status:
+        status_text: Optional[str] = None
+        status_handle: Optional[str] = None
+        eff_bal = bal_val[0] if bal_val is not None else (own_rem[0] if own_rem is not None else None)
+        eff_h = bal_val[2] if bal_val is not None else (own_rem[1] if own_rem is not None else None)
+        if paid_flag is not None and paid_flag[0]:
+            status_text, status_handle = "Paid", paid_flag[1]
+        elif eff_bal is not None and eff_bal <= 0:
+            status_text, status_handle = "Paid", eff_h
+        elif eff_bal is not None and eff_bal > 0:
+            overdue_days = None
+            if own_due_day:
+                try:
+                    overdue_days = (today - date.fromisoformat(own_due_day)).days
+                except ValueError:
+                    overdue_days = None
+            if overdue_days is not None and overdue_days > 0:
+                unit = "day" if overdue_days == 1 else "days"
+                status_text = f"Overdue ({overdue_days} {unit})"
+            else:
+                status_text = "Open"
+            status_handle = eff_h
+        elif has_payment_handle is not None:
+            status_text, status_handle = "Payment recorded", has_payment_handle
+        if status_text and status_handle:
+            added.append(m.Fact(
+                text=f"Payment status: {status_text}",
+                sources=[backend._source(view, status_handle, fields={"status": status_text})],
+                check="read_from_record",
+            ))
+    if not added:
+        return facts
+    return added + list(facts)
 
 
 def received_inputs(values: Sequence[Mapping[str, Any]], page: Mapping[str, Any]
@@ -3736,7 +5284,8 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
             Path(ctx["state_dir"]) if ctx.get("state_dir")
             and _cm.store_exists(ctx["state_dir"]) else None)
         if resolver is not None and not args.dev_fixture_principal:
-            backend.view_as = view_as_for(resolver, ctx.get("state_dir"))
+            pg_provider = backend.pg if getattr(backend, "pg_dsn", None) and callable(getattr(backend, "pg", None)) else None
+            backend.view_as = view_as_for(resolver, ctx.get("state_dir"), pg=pg_provider)
         from operating.case_tools_host import prime_attachment_mailboxes
         try:
             prime_attachment_mailboxes(ctx.get("mail_capture_dir"))   # reader-independent

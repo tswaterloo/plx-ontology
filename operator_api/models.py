@@ -137,6 +137,9 @@ class Me(_Model):
 class ViewAsPerson(_Model):
     key: str = Field(description="An opaque handle for X-PLX-View-As; never an id.")
     name: str
+    email: Optional[str] = Field(default=None, description="Work email address for disambiguation and search.")
+    department: Optional[str] = Field(default=None, description="Org-chart department when known.")
+    role: Optional[str] = Field(default=None, description="Org-chart job title or work role when known.")
 
 
 class ViewAsMark(_Model):
@@ -917,6 +920,43 @@ class AskAttachmentNote(_Model):
     note: Optional[str] = Field(None, description="Why it was not read, or read in part.")
 
 
+AskOptionalityMode = Literal["auto", "fast", "deep", "builder", "action"]
+AskDisplayFormat = Literal["brief", "table", "chart", "cards", "timeline", "evidence"]
+
+
+class AskOptionalityResolveRequest(_Model):
+    text: str = Field(default="", max_length=4000)
+    mode: Optional[AskOptionalityMode] = Field(None, json_schema_extra=_optional)
+    display_format: Optional[AskDisplayFormat] = Field(None, json_schema_extra=_optional)
+    sources: Optional[list[str]] = Field(None, json_schema_extra=_optional)
+    skill_id: Optional[str] = Field(None, max_length=120, json_schema_extra=_optional)
+
+
+class AskOptionalityResolution(_Model):
+    input: str
+    command: Optional[str] = None
+    command_id: Optional[str] = None
+    args: str
+    mode: AskOptionalityMode
+    deep: bool
+    display_format: AskDisplayFormat
+    sources: list[str]
+    skill_id: Optional[str] = None
+    expanded_prompt: str
+    reader_authenticated: Optional[bool] = Field(None, json_schema_extra=_optional)
+
+
+class AskOptionalityCatalog(_Model):
+    modes: list[dict[str, Any]]
+    commands: list[dict[str, Any]]
+    display_formats: list[dict[str, Any]]
+    mcp_sources: list[dict[str, Any]]
+    departments: list[dict[str, Any]]
+    skills: list[dict[str, Any]]
+    template_kinds: list[dict[str, Any]]
+    measures_count: int
+
+
 class AskRequest(_Model):
     question: str = Field(min_length=1)
     conversation_id: Optional[str] = Field(None, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
@@ -935,9 +975,19 @@ class AskRequest(_Model):
         None, json_schema_extra=_optional,
         description="The page the box was opened on (a meeting, an autopilot item, a page); "
                     "an email or file goes in ``source``, a record in ``object_id``.")
-    mode: Optional[Literal["do", "ask"]] = Field(
+    mode: Optional[Literal["do", "ask", "auto", "fast", "deep", "builder", "action"]] = Field(
         None, json_schema_extra=_optional,
-        description="The person's pick when the box asked whether to do it or answer it.")
+        description="Ask execution mode (auto, fast, deep, builder, action) or pick when the box "
+                    "asked whether to do it or answer it (do, ask).")
+    display_format: Optional[AskDisplayFormat] = Field(
+        None, json_schema_extra=_optional,
+        description="Preferred answer layout (brief, table, chart, cards, timeline, evidence).")
+    skill: Optional[str] = Field(
+        None, max_length=120, json_schema_extra=_optional,
+        description="Optional playbook or skill id shaping how the question is researched.")
+    sources: Optional[list[str]] = Field(
+        None, max_length=16, json_schema_extra=_optional,
+        description="Optional list of MCP source scopes selected for this Ask.")
     instruction: Optional["InstructFollowUp"] = Field(
         None, json_schema_extra=_optional,
         description="An answer to the question an instruction asked, or the meetings to "
@@ -954,7 +1004,7 @@ class AskRequest(_Model):
     @model_validator(mode="after")
     def _attachments_fit(self) -> "AskRequest":
         if self.clarified is not None and (self.instruction is not None
-                                           or self.mode is not None):
+                                           or self.mode in ("do", "ask")):
             raise ValueError("An answer to a question asked back continues only that "
                              "question.")
         return self
@@ -1352,6 +1402,12 @@ class Sidebar(_Model):
         None, json_schema_extra=_optional,
         description="Set when the server serves the last numbers it read for this same "
                     "reader: when they were read (ISO). Refreshed in the background.")
+    home_decisions: Optional[int] = Field(
+        None, json_schema_extra=_optional,
+        description="Count of Home Needs-you decisions when already warm in memory (null if unread).")
+    assist_ready: Optional[int] = Field(
+        None, json_schema_extra=_optional,
+        description="Count of Assist prepared items/replies when already warm in memory (null if unread).")
     reading: bool = _reading()
 
 
@@ -2416,6 +2472,8 @@ class GapList(_Model):
     """The gap list (``operating.gap_list``), most asked first; the owner and the admins."""
     on: bool = Field(description="False when this server does not keep the list.")
     gaps: list[GapRow]
+    open: int = Field(0, description="Number of gaps not yet covered by a defined view or measure.")
+    available: bool = Field(True, description="False when the gap list file is unavailable or unreadable.")
 
 
 MeasureCandidateStatus = Literal["pending", "approved", "dismissed"]
@@ -3902,6 +3960,8 @@ class UpcomingMeeting(_Model):
 
 class UpcomingMeetings(_Model):
     meetings: list[UpcomingMeeting]
+    calendar_status: Optional[Literal["connected", "blocked", "no_calendar", "not_synced"]] = None
+    calendar_note: Optional[str] = None
     stale_since: Optional[str] = _stale_since()
     read_at: Optional[str] = _read_at()
     reading: bool = _reading()
@@ -4568,6 +4628,18 @@ class AutopilotPrepared(_Model):
                                    "drafting worker last finished a run for this item.")
     requested_at: Optional[str] = Field(None, json_schema_extra=_optional, description="When "
                                         "a draft or reply-from-line was last asked for.")
+    next_act: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Planned next operational act (reply, forward, new_message, attach, "
+        "prepare_document, system_write, ask_person, nothing).")
+    prepared_writes: list[dict[str, Any]] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Staged dry-run system actions prepared for this item "
+        "(prepared_id, system, operation, summary, status, dry_run).")
+    prepared_documents: list[dict[str, Any]] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Proactively prepared reports, spreadsheets, or draft documents "
+        "(file_id, name, kind, download_url, summary).")
 
 
 class AutopilotDrafts(_Model):
@@ -4610,6 +4682,7 @@ class AssistJobPiece(_Model):
     reply: str = ""
     ask: Optional[dict[str, Any]] = Field(None, json_schema_extra=_optional)
     proposals: list[dict[str, Any]] = Field(default_factory=list)
+    documents: list[dict[str, Any]] = Field(default_factory=list)
     todos: list[dict[str, Any]] = Field(default_factory=list)
     note: str = ""
     warning: str = ""
@@ -4626,7 +4699,7 @@ class AssistJobPiece(_Model):
     prepared_ids: dict[str, str] = Field(default_factory=dict, description="Change index -> the prepared "
                                          "write it became (its card takes the confirm).")
     changes_over_limit: int = Field(0, description="How many proposed changes on this piece exceed the desk's "
-                                    "per-piece limit (4); all changes stay shown.")
+                                    "per-piece limit; all changes stay shown.")
     usd: Optional[str] = Field(None, json_schema_extra=_optional)
 
 
@@ -4673,6 +4746,9 @@ class AssistWorking(_Model):
     status: Literal["working"]
 
 
+AutopilotWorkflowAutonomy = Literal["off", "confirm", "auto"]
+
+
 class AssistWorkflowParseRequest(_Model):
     """Plain-language workflow text to preview its parsed trigger and instruction."""
     text: str = Field(min_length=1, max_length=20000)
@@ -4684,6 +4760,7 @@ class AssistWorkflowParsed(_Model):
     trigger_kind: Literal["schedule", "event", "manual"]
     trigger: dict[str, Any] = Field(default_factory=dict)
     trigger_summary: str
+    autonomy_mode: AutopilotWorkflowAutonomy = "confirm"
 
 
 class AssistWorkflowCreate(_Model):
@@ -4695,14 +4772,43 @@ class AssistWorkflowCreate(_Model):
     instruction: Optional[str] = Field(None, max_length=20000, json_schema_extra=_optional)
     trigger_kind: Optional[Literal["schedule", "event", "manual"]] = Field(None, json_schema_extra=_optional)
     trigger: Optional[dict[str, Any]] = Field(None, json_schema_extra=_optional)
+    autonomy_mode: Optional[AutopilotWorkflowAutonomy] = Field(None, json_schema_extra=_optional)
 
 
 class AssistWorkflowUpdate(_Model):
-    """Edit a workflow's name, instruction or trigger."""
+    """Edit a workflow's name, instruction, trigger, or autonomy mode."""
     name: Optional[str] = Field(None, max_length=500, json_schema_extra=_optional)
     instruction: Optional[str] = Field(None, max_length=20000, json_schema_extra=_optional)
     trigger_kind: Optional[Literal["schedule", "event", "manual"]] = Field(None, json_schema_extra=_optional)
     trigger: Optional[dict[str, Any]] = Field(None, json_schema_extra=_optional)
+    autonomy_mode: Optional[AutopilotWorkflowAutonomy] = Field(None, json_schema_extra=_optional)
+
+
+class AssistWorkflowDryRunRequest(_Model):
+    """Dry-run a workflow blueprint before saving (read-only preview)."""
+    name: Optional[str] = Field(None, max_length=500, json_schema_extra=_optional)
+    instruction: str = Field(min_length=1, max_length=20000)
+    trigger_kind: Literal["schedule", "event", "manual"] = "manual"
+    trigger: dict[str, Any] = Field(default_factory=dict)
+    autonomy_mode: AutopilotWorkflowAutonomy = "confirm"
+
+
+class AssistWorkflowDryRunMatch(_Model):
+    note: str
+    detail: str = ""
+
+
+class AssistWorkflowDryRunResult(_Model):
+    ok: bool = True
+    trigger_kind: Literal["schedule", "event", "manual"]
+    trigger: dict[str, Any] = Field(default_factory=dict)
+    trigger_summary: str
+    autonomy_mode: AutopilotWorkflowAutonomy = "confirm"
+    next_run_at: Optional[str] = Field(None, json_schema_extra=_optional)
+    in_active_window: bool = True
+    matched_count: int = 0
+    matches: list[AssistWorkflowDryRunMatch] = Field(default_factory=list)
+    summary: str = ""
 
 
 class AssistWorkflowRun(_Model):
@@ -4725,6 +4831,7 @@ class AssistWorkflow(_Model):
     source_kind: Literal["plain_language", "routine", "template"]
     source_ref: str = ""
     status: Literal["active", "paused", "stopped"]
+    autonomy_mode: AutopilotWorkflowAutonomy = "confirm"
     pause_reason: str = ""
     created_at: str
     updated_at: str
@@ -4756,6 +4863,8 @@ class AssistMinedRoutine(_Model):
     validated: dict[str, Any] = Field(default_factory=dict)
     status: str = "candidate"
     suggested_name: str = ""
+    suggested_trigger_kind: Literal["schedule", "event", "manual"] = "manual"
+    suggested_trigger: dict[str, Any] = Field(default_factory=dict)
     suggested_trigger_summary: str = ""
 
 
@@ -5905,6 +6014,8 @@ class MeasureInfo(_Model):
                                    description="Its definition version.")
     defined_on: Optional[str] = Field(None, json_schema_extra=_optional,
                                       description="The day that version was set (ISO).")
+    sql: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="The governed SQL statement that computes this measure.")
 
 
 class InsightList(_Model):
@@ -5996,7 +6107,18 @@ class InsightSave(_Model):
     sql: str = Field(min_length=1, max_length=8000)
     chart: Optional[ChartSpec] = None
     schedule: Literal["", "hourly", "daily", "weekly"] = ""
-    notify: Literal["never", "rows", "new_rows", "every_run"] = "never"
+    notify: Literal["never", "rows", "new_rows", "every_run", "crosses"] = "never"
+    watch: Optional[dict[str, Any]] = None
+
+
+class InsightWatchCreate(_Model):
+    """Deterministic SQL monitor over a catalogue measure (reuses ``insights.measure_watch``)."""
+    measure: str = Field(min_length=1, max_length=120)
+    schedule: Literal["hourly", "daily", "weekly"] = "daily"
+    above: Optional[float] = None
+    below: Optional[float] = None
+    move_pct: Optional[float] = None
+    days: Optional[int] = Field(None, ge=1, le=365)
 
 
 class InsightDeleted(_Model):

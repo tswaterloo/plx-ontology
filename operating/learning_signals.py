@@ -29,6 +29,7 @@ through its read API. Each source that cannot be read says so in the run's ``sou
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _chunk_body
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -189,7 +190,8 @@ def _body(st: Any, oid: str) -> Optional[str]:
         if not row:
             return None
         chunks = st.conn.execute(
-            "SELECT k.start, k.body FROM text_fields f JOIN text_chunks k ON k.field_id = "
+            f"SELECT k.start, {_chunk_body('k.body', 'k.chunk_id')} FROM text_fields f JOIN "
+            "text_chunks k ON k.field_id = "
             "f.field_id WHERE f.citation = ? AND f.field_path = 'row.body_text' ORDER BY "
             "k.start", (row[0],)).fetchall()
         return joined_chunks(chunks) or None

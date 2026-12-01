@@ -17,5 +17,13 @@ WorkingDirectory=@PLX_CURRENT@
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@PLX_CURRENT@/deploy/spark/assist_nightly.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=20
+IOWeight=20
+MemoryHigh=512M
+MemoryMax=1G
+MemorySwapMax=256M
 TimeoutStartSec=2h
 UMask=0077

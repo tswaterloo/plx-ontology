@@ -125,7 +125,7 @@ class Recall(MemoryCase):
                      "Halverson pallets go with Northline Freight from dock 4.") if n == 3 else
                     (f"Status of purchase order {8000 + n}?",
                      f"PO {8000 + n} has {n} lines received in full and the rest expected "
-                     f"next week from the supplier's second warehouse." * 2))
+                     f"next week from the supplier's second warehouse. " * 6))
             self.store.from_answer(ana, answer(n, q, a, conversation="long"))
         self.at(NOW)
         here = self.store.working(ana, "long")
@@ -192,7 +192,7 @@ class Recall(MemoryCase):
         self.assertEqual(self.store.forgotten(ana, source="learn"), {"learn.style.signoff"})
         self.assertEqual(self.store.forgotten(reader("ben"), source="learn"), set())
         # the cap evicts the least important x oldest from core, never from search
-        for n in range(200):
+        for n in range(450):
             self.store.remember(ana, kind="fact", source="learn", text=f"Fact number {n} "
                                 f"about bin B{n}.", subject=f"bin {n}", importance=0.2)
         core = self.store.core(ana)
@@ -511,7 +511,7 @@ class OwnWords(MemoryCase):
             (viewing, dict(kind="fact", text="Lot K-1 ships Monday."), "view_as"),
             (ana, dict(kind="summary", text="x"), "kind"),
             (ana, dict(kind="fact", text="   "), "empty"),
-            (ana, dict(kind="fact", text="x" * 1001), "too_long"),
+            (ana, dict(kind="fact", text="x" * (mem.MAX_WRITE + 1)), "too_long"),
             (ana, dict(kind="fact", text="Ben earns 95k a year.", personal=False), "finance"),
             (ana, dict(kind="fact", text="Ask Quinn Harrow about lot K-2."), "excluded"),
             (ana, dict(kind="fact", text=f"Copy {EXCLUDED} on lot K-3."), "excluded"),

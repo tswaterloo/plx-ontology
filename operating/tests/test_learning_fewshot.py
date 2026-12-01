@@ -260,6 +260,27 @@ class MemoryHandOff(unittest.TestCase):
         # a key that only looks like it (another oid inside) is never taken
         self.assertIsNone(lm.OfflineWriter(_Memory([(f"employee:{ANA}0", NOW)]))
                           .remember_for(ANA, kind="fact", text="x", source="learn"))
+        # a staff member in biz.staff who has never used Ask yet resolves to canonical
+        # employee:<oid> so distilled lessons still reach memory.item
+        class _StaffConn:
+            def __init__(self):
+                self._rows = []
+
+            def execute(self, sql, args):
+                self._rows = [(BEN,)] if "biz.staff" in sql else []
+                return self
+
+            def fetchall(self):
+                return self._rows
+
+        staff_mem = _Memory([])
+        staff_mem.conn = _StaffConn()
+        staff_writer = lm.OfflineWriter(staff_mem)
+        with mock.patch.dict("sys.modules", {"operator_api.memory": mock.Mock(
+                KeyReader=lambda k: mock.Mock(key=k))}):
+            self.assertIsNotNone(staff_writer.remember_for(
+                BEN, kind="preference", text="Prefers concise replies.", source="learn"))
+        self.assertEqual([k for k, _i in staff_mem.wrote], [f"employee:{BEN}"])
 
     def test_no_dsn_no_memory_writer(self):
         from operator_api import learning_memory as lm

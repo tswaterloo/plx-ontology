@@ -58,6 +58,7 @@ on a command line: pg_dump / pg_restore get it as PG* environment variables.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import io
@@ -72,6 +73,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -196,6 +198,84 @@ def _pg_bin(tool: str) -> str:
     return str(Path(_env("PG_BIN", "/usr/lib/postgresql/17/bin")) / tool)
 
 
+# -- sealing (data class ``backup``, operating/crypto/filestream.py) ------------------------
+# ``PLX_BACKUP_ENCRYPT``: ``off`` (the default today) or ``on``; any other value fails the run
+# before anything is written. ``on`` seals the dump, the state archive and the config archive
+# (same file names; the manifest's ``sealed`` names each sealed file with its plaintext size
+# and digest) for the recipient in ``PLX_BACKUP_RECIPIENT`` (a plx-recipient/v1 file: the
+# backup class's KMS public key). Sealing needs only the public key (no KMS call, so the
+# backup job cannot open old backups); the restore test opens through the recipient's KMS key
+# (the server role). The secrets archive stays gpg (its own passphrase and escrow).
+ENCRYPT_SWITCH = "PLX_BACKUP_ENCRYPT"
+RECIPIENT_FILE = "PLX_BACKUP_RECIPIENT"
+
+
+def _filestream():
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:   # run as a script from deploy/backup: the release root
+        sys.path.insert(0, root)
+    from operating.crypto import filestream
+    return filestream
+
+
+def seal_recipient(required: bool = False):
+    """The recipient files are sealed for, or None while the switch is off
+    (``filestream.switch_recipient``, the one reading of the switch); any refusal is a
+    ValueError here (the run fails before anything is written)."""
+    fs = _filestream()
+    try:
+        return fs.switch_recipient(ENCRYPT_SWITCH, RECIPIENT_FILE, required=required)
+    except fs.SealedFileError as exc:
+        raise ValueError(f"backup sealing: {exc}") from exc
+
+
+@contextlib.contextmanager
+def _target(path: Path, recipient: Any, sealed: dict[str, Any]):
+    """A writable file for one part of the set (0600, fsynced): plain, or sealed with the
+    file name as its label (a sealed file opens only as the part it was written as)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        if recipient is None:
+            yield out
+        else:
+            writer = _filestream().SealWriter(out.write, recipient, path.name)
+            yield writer
+            sealed[path.name] = writer.close().as_manifest()
+        out.flush()
+        os.fsync(out.fileno())
+
+
+@contextlib.contextmanager
+def plain_reader(path: Path, recipient: Any, info: dict[str, Any]):
+    """The plaintext of a set file as a readable OS pipe (for pg_restore's stdin, tarfile,
+    ssh): opened chunk by chunk, each authenticated, in a thread. ``recipient`` None: the
+    file itself. After the block, ``info`` holds the opened ``StreamInfo`` (``info['error']``
+    the failure: a file that did not open whole is never a pass)."""
+    if recipient is None:
+        with path.open("rb") as handle:
+            yield handle
+        return
+    fs = _filestream()
+    rfd, wfd = os.pipe()
+
+    def pump() -> None:
+        try:
+            with path.open("rb") as src, os.fdopen(wfd, "wb") as sink:
+                info["stream"] = fs.open_stream(src, sink.write, recipient, path.name)
+        except BrokenPipeError:
+            info.setdefault("error", "reader_stopped")
+        except Exception as exc:   # noqa: BLE001 - surfaced to the caller as info['error']
+            info["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    reader = os.fdopen(rfd, "rb")
+    try:
+        yield reader
+    finally:
+        reader.close()
+        worker.join()
+
+
 def _is_sqlite(path: Path) -> bool:
     with path.open("rb") as handle:
         return handle.read(16) == b"SQLite format 3\x00"
@@ -261,10 +341,13 @@ def _schema_only() -> list[str]:
             .split(",") if x.strip()]
 
 
-def _dump(dsn: str, target: Path) -> dict[str, int | None]:
+def _dump(dsn: str, target: Path, recipient: Any = None,
+          sealed: dict[str, Any] | None = None) -> dict[str, int | None]:
     """pg_dump -Fc on a snapshot exported by a REPEATABLE READ transaction that also counts
     every table whose data is dumped, so the counts describe exactly the dumped data. The
-    tables of the ``_schema_only`` schemas are dumped without data (count: None)."""
+    tables of the ``_schema_only`` schemas are dumped without data (count: None). With a
+    ``recipient`` the dump streams from pg_dump's stdout into the sealed file: no plaintext
+    copy on any disk."""
     skip = _schema_only()
     with psycopg.connect(dsn, application_name="plx-backup") as conn:
         conn.execute("SET idle_in_transaction_session_timeout = 0")
@@ -272,11 +355,27 @@ def _dump(dsn: str, target: Path) -> dict[str, int | None]:
         conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
         counts = table_counts(conn, skip_schemas=skip)
-        subprocess.run([_pg_bin("pg_dump"), "-Fc", "--snapshot", snapshot,
-                        f"--lock-wait-timeout={_env('PLX_BACKUP_LOCK_WAIT', '300s')}",
-                        *(f"--exclude-table-data={schema}.*" for schema in skip),
-                        "-f", str(target)],
-                       check=True, stdin=subprocess.DEVNULL, env=_dump_env(dsn))
+        argv = [_pg_bin("pg_dump"), "-Fc", "--snapshot", snapshot,
+                f"--lock-wait-timeout={_env('PLX_BACKUP_LOCK_WAIT', '300s')}",
+                *(f"--exclude-table-data={schema}.*" for schema in skip)]
+        if recipient is None:
+            subprocess.run([*argv, "-f", str(target)],
+                           check=True, stdin=subprocess.DEVNULL, env=_dump_env(dsn))
+        else:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    env=_dump_env(dsn))
+            try:
+                with _target(target, recipient, sealed if sealed is not None else {}) as out:
+                    for block in iter(lambda: proc.stdout.read(1 << 20), b""):
+                        out.write(block)
+                    code = proc.wait()
+                    if code != 0:   # a failed dump is never sealed as a whole one
+                        raise subprocess.CalledProcessError(code, [argv[0]])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdout.close()
         conn.rollback()
     return counts
 
@@ -322,15 +421,20 @@ def _extra_files(extra: list[str] | tuple[str, ...]) -> list[Path]:
 
 def _state_tar(state_dir: Path, files: list[str], target: Path, max_bytes: int, *,
                optional: list[str] | tuple[str, ...] = (),
-               extra: list[str] | tuple[str, ...] = ()) -> tuple[dict[str, Any], list[str]]:
+               extra: list[str] | tuple[str, ...] = (), recipient: Any = None,
+               sealed: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
     """The listed state files (relative to ``state_dir``; ``optional`` ones only when
-    present) and the ``extra`` absolute paths when present (archived as ``extra/<path>``)."""
+    present) and the ``extra`` absolute paths when present (archived as ``extra/<path>``).
+    The consistent copies are staged under ``PLX_BACKUP_PLAIN_STAGE`` (default: beside the
+    set; with sealing on, point it at the data volume or a tmpfs so no plaintext copy touches
+    the backup disk) and the archive streams into the (sealed) target."""
     included: dict[str, Any] = {}
     problems: list[str] = []
     wanted = [(rel, state_dir / rel, False) for rel in files] + \
         [(rel, state_dir / rel, True) for rel in optional if rel not in files] + \
         [("extra/" + str(path).lstrip("/"), path, True) for path in _extra_files(extra)]
-    with tempfile.TemporaryDirectory(prefix="plx-state-", dir=target.parent) as tmp:
+    stage = Path(_env("PLX_BACKUP_PLAIN_STAGE", str(target.parent)))
+    with tempfile.TemporaryDirectory(prefix="plx-state-", dir=stage) as tmp:
         staged = Path(tmp)
         for rel, source, may_lack in wanted:
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
@@ -348,9 +452,10 @@ def _state_tar(state_dir: Path, files: list[str], target: Path, max_bytes: int, 
             kind = _copy_one(source, out)
             included[rel] = {"kind": kind, "source_bytes": size,
                              "backup_bytes": out.stat().st_size, "sha256": _sha256(out)}
-        with tarfile.open(target, "w:gz") as tar:
-            for rel in sorted(included):
-                tar.add(staged / rel, arcname=rel)
+        with _target(target, recipient, sealed if sealed is not None else {}) as out:
+            with tarfile.open(fileobj=out, mode="w|gz") as tar:
+                for rel in sorted(included):
+                    tar.add(staged / rel, arcname=rel)
     return included, problems
 
 
@@ -416,7 +521,8 @@ def _root_staged(directory: Path | None = None) -> tuple[Path | None, set[str]]:
 
 
 def _config_tar(patterns: list[str], target: Path, secrets_target: Path,
-                passphrase_file: str | None) -> dict[str, Any]:
+                passphrase_file: str | None, recipient: Any = None,
+                sealed: dict[str, Any] | None = None) -> dict[str, Any]:
     """The configuration as a tar (absolute paths without the leading slash; mode, owner and
     times kept) without secret-bearing files; those go encrypted into ``secrets_target``
     when a passphrase file is set, else are only listed (path, mode, size)."""
@@ -441,9 +547,10 @@ def _config_tar(patterns: list[str], target: Path, secrets_target: Path,
     def add(tar: tarfile.TarFile, path: Path) -> None:
         tar.add(path, arcname=str(path).lstrip("/"), recursive=False)
 
-    with tarfile.open(target, "w:gz") as tar:
-        for path in plain:
-            add(tar, path)
+    with _target(target, recipient, sealed if sealed is not None else {}) as out:
+        with tarfile.open(fileobj=out, mode="w|gz") as tar:
+            for path in plain:
+                add(tar, path)
     listed = [{"path": str(p), "mode": oct(p.stat().st_mode & 0o7777),
                "bytes": p.stat().st_size} for p in secret]
     out: dict[str, Any] = {"plain_files": sum(1 for p in plain if p.is_file()),
@@ -644,6 +751,8 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     config_paths = _listed("PLX_BACKUP_CONFIG_PATHS", CONFIG_PATHS)
     passphrase = os.environ.get("PLX_BACKUP_SECRETS_PASSPHRASE_FILE") or None
     max_bytes = int(_env("PLX_BACKUP_STATE_MAX_MB", "512")) * 1024 * 1024
+    recipient = seal_recipient()   # a bad switch or recipient fails before anything is written
+    sealed: dict[str, Any] = {}
     stamp = (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     daily = root / "daily"
     daily.mkdir(parents=True, exist_ok=True)
@@ -657,7 +766,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     pg_problem = None
     try:
         try:
-            counts: dict[str, int | None] = _dump(dsn, dump)
+            counts: dict[str, int | None] = _dump(dsn, dump, recipient, sealed)
         except (psycopg.Error, subprocess.CalledProcessError) as exc:
             # the state stores and the config matter most (the actions journal): the set
             # is written without the dump, and the run fails (exit 6)
@@ -666,8 +775,10 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
             pg_problem = (type(exc).__name__ if isinstance(exc, psycopg.Error) else
                           f"{Path(str(exc.cmd[0])).name} exited {exc.returncode}")
         included, problems = _state_tar(state_dir, files, state, max_bytes,
-                                        optional=optional, extra=extra)
-        configured = _config_tar(config_paths, config, secrets, passphrase)
+                                        optional=optional, extra=extra,
+                                        recipient=recipient, sealed=sealed)
+        configured = _config_tar(config_paths, config, secrets, passphrase,
+                                 recipient=recipient, sealed=sealed)
     except BaseException:
         for path in (dump, state, config, secrets):
             path.unlink(missing_ok=True)
@@ -676,6 +787,8 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     body = {"format": "plx-backup/v2", "stamp": stamp, "table_counts": counts,
             "pg_schema_only": _schema_only(), "pg_problem": pg_problem,
             "state_files": included, "state_problems": problems, "config": configured,
+            "sealed": {name: info for name, info in sealed.items()
+                       if (daily / name).exists()},
             "files": {p.name: {"bytes": p.stat().st_size, "sha256": _sha256(p)}
                       for p in parts}}
     tmp = manifest.with_suffix(".json.tmp")
@@ -691,6 +804,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                            "config_secrets": configured["secrets"],
                            "config_secret_files": len(configured["secret_files"]),
                            "root_staged": configured["root_staged"],
+                           "sealed": sorted(body["sealed"]),
                            "bytes": {p.name: p.stat().st_size for p in parts}}
     out.update(rotate(root, stamp))
     out["total_bytes"] = _sets_bytes(root)
@@ -792,6 +906,24 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     # what the backup itself could not take (a state file missing, too large): the set
     # restores, but it is not whole
     problems += [str(p) for p in manifest.get("state_problems") or ()]
+    sealed = manifest.get("sealed") or {}
+    try:
+        recipient = seal_recipient(required=bool(sealed)) if sealed else None
+    except ValueError as exc:
+        return 1, {"stamp": stamp, "error": "sealed_set_without_recipient",
+                   "detail": str(exc), "problems": ["sealed_no_recipient"]}
+    fs = _filestream()
+    for name in sorted(manifest["files"]):
+        path = daily / name
+        if name.startswith("secrets-") or not path.is_file():
+            continue
+        if fs.is_sealed(path) != (name in sealed):
+            problems.append(f"sealed_state_mismatch:{name}")   # the manifest and the file disagree
+    opened: dict[str, dict[str, Any]] = {}
+
+    def reader(path: Path):
+        info = opened.setdefault(path.name, {})
+        return plain_reader(path, recipient if path.name in sealed else None, info)
     restored: dict[str, int | None] = {}
     base = _env("PLX_RESTORE_ADMIN_DSN", "postgresql:///postgres")
     if dump.name in manifest["files"] and dump.is_file():
@@ -811,10 +943,13 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
         except ImportError:
             import spark_restore as sr   # run as a script from deploy/backup
         try:
-            toc = subprocess.run([_pg_bin("pg_restore"), "-l", str(dump)], check=True,
-                                 capture_output=True, text=True).stdout
+            with reader(dump) as plain:
+                toc = subprocess.run([_pg_bin("pg_restore"), "-l"], check=True, stdin=plain,
+                                     capture_output=True, text=True).stdout
+            opened.pop(dump.name, None)   # the listing read only the head: not the whole check
             restored = sr.restore_on(remote, dump, manifest["table_counts"],
-                                     f"{RESTORE_DB_PREFIX}{os.getpid()}", toc=toc)
+                                     f"{RESTORE_DB_PREFIX}{os.getpid()}", toc=toc,
+                                     opener=lambda: reader(dump))
         except (sr.SparkRestoreError, OSError, subprocess.SubprocessError) as exc:
             problems.append(f"restore_failed:{type(exc).__name__}:{str(exc)[:80]}")
         else:
@@ -832,9 +967,12 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
             try:
                 target = psycopg.conninfo.make_conninfo(base, dbname=db)
                 # -d names only the throwaway database (no secret); the rest is in the env.
-                subprocess.run([_pg_bin("pg_restore"), "--exit-on-error", "--no-owner",
-                                "-d", db, str(dump)], check=True, stdin=subprocess.DEVNULL,
-                               env=_pg_env(target))
+                try:
+                    with reader(dump) as plain:
+                        subprocess.run([_pg_bin("pg_restore"), "--exit-on-error", "--no-owner",
+                                        "-d", db], check=True, stdin=plain, env=_pg_env(target))
+                except subprocess.CalledProcessError as exc:
+                    problems.append(f"restore_failed:pg_restore exited {exc.returncode}")
                 with psycopg.connect(target) as conn:
                     restored = table_counts(conn)
             finally:
@@ -846,8 +984,11 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                     want[table] is not None and want[table] != restored[table]):
                 problems.append(f"row_count:{table}:{want.get(table)}!={restored.get(table)}")
     with tempfile.TemporaryDirectory(prefix="plx-restore-") as tmp:
-        with tarfile.open(state) as tar:
-            tar.extractall(tmp, filter="data")
+        try:
+            with reader(state) as plain, tarfile.open(fileobj=plain, mode="r|gz") as tar:
+                tar.extractall(tmp, filter="data")
+        except (tarfile.TarError, OSError) as exc:
+            problems.append(f"state_unreadable:{type(exc).__name__}")
         for rel, info in manifest["state_files"].items():
             path = Path(tmp) / rel
             if not path.is_file() or _sha256(path) != info["sha256"]:
@@ -864,11 +1005,23 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     config_files = 0
     if config.name in manifest["files"]:
         try:
-            with tarfile.open(config) as tar:
-                config_files = sum(1 for m in tar.getmembers() if m.isfile())
+            with reader(config) as plain, tarfile.open(fileobj=plain, mode="r|gz") as tar:
+                config_files = sum(1 for m in tar if m.isfile())
         except (tarfile.TarError, OSError):
             problems.append("config_unreadable")
+    # every sealed file that was read opened whole, as the part it claims to be, with the
+    # plaintext the backup wrote (a cut or changed file never passes as a restore)
+    for name, info in sorted(opened.items()):
+        if name not in sealed:
+            continue
+        got = info.get("stream")
+        if info.get("error") or got is None:
+            problems.append(f"sealed_open_failed:{name}:{info.get('error') or 'not_whole'}")
+        elif (got.plain_sha256, got.plain_bytes) != (sealed[name].get("plain_sha256"),
+                                                     sealed[name].get("plain_bytes")):
+            problems.append(f"sealed_plain_digest:{name}")
     return (1 if problems else 0), {"stamp": stamp, "tables": len(restored),
+                                    "sealed": sorted(sealed),
                                     "rows": sum(v or 0 for v in restored.values()),
                                     "state_files": len(manifest["state_files"]),
                                     "config_files": config_files,

@@ -27,11 +27,13 @@ describe("weekly review first build", () => {
     render(<WeeklyReview />);
     const building = await screen.findByTestId("weekly-building");
     expect(building.textContent).toMatch(/ready about/);
+    expect(screen.queryByText(/Read 24 Nov 2026/i)).toBeNull();
     expect(screen.queryByTestId("weekly-quiet")).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_500);
     });
     expect(screen.queryByTestId("weekly-building")).toBeNull();
+    expect(screen.getByText(/Updated 24 Nov 2026/i)).toBeTruthy();
     expect(api.getWeeklyReview).toHaveBeenCalledTimes(2);
   });
 

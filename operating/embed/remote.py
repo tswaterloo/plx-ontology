@@ -596,7 +596,7 @@ def _remote(args: argparse.Namespace, state: Path, model: str, dsn: str, conn: A
             if args.dry_run:
                 print(json.dumps(report, sort_keys=True))
                 return 0
-            report["reused"] = st.reuse_embeddings(conn, model)
+            report["reused"] = 0 if getattr(args, "no_reuse", False) else st.reuse_embeddings(conn, model)
             cursor_path = state / CURSOR_NAME
             start = "" if args.from_start else load_cursor(cursor_path, model)
             run = Run(args, dsn, model, dim, hosts, cursor_path, start)
@@ -636,6 +636,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--writers", type=int, default=4, help="connections storing vectors")
     p.add_argument("--limit", type=int, help="embed at most this many hashes")
     p.add_argument("--from-start", action="store_true", help="ignore the cursor")
+    p.add_argument("--no-reuse", action="store_true",
+                   help="skip the unbounded wide-table reuse UPDATE before shipping to GPUs")
     p.add_argument("--dry-run", action="store_true",
                    help="check settings, hosts and parity; ship no pending text, write nothing")
     p.add_argument("--count", action="store_true", help="count pending hashes before/after")

@@ -24,14 +24,14 @@ SUGGEST_ROWS = 24       # rows read per phrase
 SUGGEST_WORDS = 4       # the longest trailing phrase looked up
 # How a suggestion's entity type ranks within one kind of match: the parties and orders a
 # person names first, places and people last.
-SUGGEST_TYPE_RANK = {"customer": 0, "supplier": 0, "purchase_order": 1, "sales_order": 1,
-                     "item": 2, "manufacturer": 3, "customer_po": 3, "assembly_order": 3,
-                     "lot": 4, "batch": 4, "person": 5, "customer_location": 6,
-                     # a document found by its number (an exact number ranks first before
-                     # these; among equal matches the systems of record's before BC's pilot)
-                     "sales_invoice": 1, "shipment": 1, "receipt": 1, "supplier_invoice": 2,
-                     "credit_note": 2, "purchase_invoice": 2,
-                     "packing_slip": 3, "certificate_of_analysis": 3}
+SUGGEST_TYPE_RANK = {"customer": 0, "supplier": 1, "purchase_order": 2, "sales_order": 2,
+                     "sales_invoice": 2, "shipment": 2, "receipt": 2,
+                     "batch": 3, "assembly_order": 3,
+                     "item": 4, "manufacturer": 4, "customer_po": 4,
+                     "lot": 5, "person": 6, "customer_location": 7,
+                     "supplier_invoice": 3, "credit_note": 3, "purchase_invoice": 3,
+                     "packing_slip": 4, "certificate_of_analysis": 4}
+_TEST_SUGGEST_RE = re.compile(r"(?:INVOICETEST|[-_\s]UAT\b|\bUAT[-_\s]|TEST#)", re.I)
 SYSTEM_WORDS = {"portal": "Portal", "bc": "BC", "gen": "Sage"}
 NUMBERED_DOCUMENTS = frozenset({"sales_invoice", "shipment", "receipt", "supplier_invoice",
                                 "credit_note", "purchase_invoice",
@@ -55,8 +55,8 @@ def suggest_phrases(q: str) -> list[tuple[int, str]]:
 
 
 SAME_RECORD_ASKS = 12   # records a suggestion list asks about, at most
-SAME_RECORD_SECONDS = 1.5   # past this, copies without a shared code stay apart
-ITEM_CHECK_SECONDS = 1.5    # past this, an item-gated name (mail, chat, file) is not suggested
+SAME_RECORD_SECONDS = 0.15  # past this, copies without a shared code stay apart (memo fills in background)
+ITEM_CHECK_SECONDS = 0.25   # past this, an item-gated name (mail, chat, file) is not suggested (fail-closed)
 SAME_RECORD_KEEP_SECONDS = 600   # a record's copies, as one reader walked them, kept this long
 
 
@@ -159,10 +159,33 @@ def system_word(object_id: str) -> str:
     return SYSTEM_WORDS.get(family, family.capitalize() or "Record")
 
 
+def _native_ref(object_id: str) -> Optional[str]:
+    """Extract a short human-readable reference from an object_id's native key JSON when
+    several orders share the exact same display name (e.g. ``{"orduniq":"3764418"}`` -> ``#3764418``)."""
+    import json as _json
+    if object_id.count(":") < 2:
+        return None
+    raw = object_id.split(":", 2)[2]
+    if not raw.startswith("{"):
+        return None
+    try:
+        data = _json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    for k in ("po_number", "number", "order_number", "orduniq", "invuniq", "id"):
+        v = data.get(k)
+        if v not in (None, "") and len(str(v)) <= 16:
+            return f"#{v}"
+    return None
+
+
 def suggestions(rows: Sequence[tuple], limit: int, *,
                 same_record: Callable[[Sequence[str]], set[frozenset[str]]],
                 members: Optional[dict[str, list[str]]] = None,
-                parties: Optional[Mapping[str, str]] = None
+                parties: Optional[Mapping[str, str]] = None,
+                order_meta: Optional[Mapping[str, Mapping[str, str]]] = None
                 ) -> list[m.Suggestion]:
     """The ranked, collapsed suggestions of ``rows`` ((words of the phrase matched,
     object_id, entity type, name, aliases, exact, code, prefix, word, similarity), every
@@ -179,13 +202,34 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
     and the order says its party by name (``parties``: code -> name, as the reader may
     read the party), the code beside it ("New Directions Aromatics (V08380)")."""
     from operating.chunking.headers import undoubled
+    meta_map = order_meta or {}
+
+    def _order_rank_tiebreak(oid: str, kind: str) -> tuple[int, int]:
+        if kind not in ("purchase_order", "sales_order"):
+            return (1, 1)
+        info = meta_map.get(oid) or {}
+        st = str(info.get("status") or "").strip().lower()
+        st_pri = 0 if st == "open" else (2 if st in ("closed", "cancelled", "canceled") else 1)
+        binding = oid.split(":", 2)[1] if oid.count(":") >= 2 else ""
+        sys_pri = 0 if binding.startswith("bc.") else (1 if binding.startswith("portal.") else 2)
+        return (st_pri, sys_pri)
+
     best: dict[str, tuple] = {}
     for words, oid, kind, name, alias, exact, code, prefix, word, sim in rows:
         match = 0 if exact or code else 1 if prefix else 2 if word else 3
-        rank = (match == 3, -words, match, SUGGEST_TYPE_RANK.get(str(kind), 7),
+        kind_s = str(kind)
+        type_rank = SUGGEST_TYPE_RANK.get(kind_s, 7)
+        # Keep Customer/Supplier word-matches on par with prefix matches of Product SKUs
+        # so searching a customer name (e.g. "Three Ships") surfaces the Customer ahead of
+        # 6 duplicate SKU variants even if the customer record starts with a prefix/code.
+        effective_match = 1 if (match == 2 and kind_s in ("customer", "supplier")) else match
+        st_pri, sys_pri = _order_rank_tiebreak(str(oid), kind_s)
+        is_test_rec = bool(_TEST_SUGGEST_RE.search(str(name or "")))
+        rank = (is_test_rec, match == 3, -words, effective_match, type_rank, match,
                 # a document's BC copy after the system of record's (parties' copies keep
                 # their order: they are one record, ``OPEN_FIRST``)
-                str(kind) in NUMBERED_DOCUMENTS and is_bc_pilot_object(str(oid)),
+                kind_s in NUMBERED_DOCUMENTS and is_bc_pilot_object(str(oid)),
+                st_pri, sys_pri,
                 -float(sim or 0), len(str(name or "")), str(name or ""))
         if oid not in best or rank < best[oid][0]:
             best[oid] = (rank, oid, str(kind or "object"), str(name or oid), alias,
@@ -196,14 +240,19 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
     groups: dict[tuple[str, str], list[tuple]] = {}
     for item in ordered:
         groups.setdefault((item[2], normalize(item[3])), []).append(item)
+    # Count how many distinct items share each (type, normalized_name) so duplicate order rows
+    # get disambiguated with their native order reference and capped to avoid 8 identical lines.
+    name_counts = {k: len(v) for k, v in groups.items()}
     asked = [item[1] for g in groups.values() if len(g) > 1 for item in g]
     try:
         pairs = same_record(asked) if asked else set()
     except (TimeoutError, LookupError):   # busy: copies without a shared code stay apart
         pairs = set()
     out: list[m.Suggestion] = []
+    shown_per_order_label: dict[tuple[str, str], int] = {}
     for item in ordered:
-        group = groups[(item[2], normalize(item[3]))]
+        gkey = (item[2], normalize(item[3]))
+        group = groups[gkey]
         if item not in group:
             continue   # already shown as a copy of an earlier one
         order = item[2] in ORDER_TYPES
@@ -225,6 +274,12 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
                     changed = True
         for member in cluster:
             group.remove(member)
+        # Never fill the suggestion list with 8 identical ambiguous customer_po rows (e.g. "Customer PO VINCE")
+        if item[2] == "customer_po" and name_counts.get(gkey, 1) > 2:
+            seen_cnt = shown_per_order_label.get(gkey, 0)
+            if seen_cnt >= 2:
+                continue
+            shown_per_order_label[gkey] = seen_cnt + 1
         lead = min(cluster, key=lambda c: (next((n for n, p in enumerate(OPEN_FIRST)
                                                  if c[1].split(":", 2)[1].startswith(p)),
                                                 len(OPEN_FIRST))
@@ -232,16 +287,40 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
                                            c[1]))
         object_type = lead[1].split(":", 1)[0] or "Object"
         systems = list(dict.fromkeys(system_word(c[1]) for c in cluster))
+        om = meta_map.get(lead[1]) or {}
+        om_status = str(om.get("status") or "").strip()
+        om_party = str(om.get("party") or "").strip()
+        is_dup_order = order and name_counts.get(gkey, 1) > 1
         detail = [words_of(lead[2]).capitalize()]
+        if is_dup_order:
+            # Lead with System · Status · Counterparty so duplicate POs (e.g. PO100090) are
+            # unmistakably told apart ("BC · Open · Ningbo Passen..." vs "Portal · Closed · Multi-Mold...")
+            detail.append(" and ".join(systems))
+            if om_status:
+                detail.append(om_status.capitalize())
+            if om_party:
+                detail.append(om_party)
         party = sorted({code for c in cluster for code in party_codes(c[4])}) if order else []
-        if party:
+        if party and not (is_dup_order and om_party):
             detail.append(", ".join(f"{parties[code]} ({code})" if (parties or {}).get(code)
                                     else code for code in party[:2]))
         if codes:
             detail.append(", ".join(sorted(codes)[:2]))
-        detail.append(" and ".join(systems))
+        elif is_dup_order and not om_status and not om_party:
+            ref = _native_ref(lead[1])
+            if ref:
+                detail.append(f"Order {ref}")
+        if not is_dup_order:
+            if om_status:
+                detail.append(om_status.capitalize())
+            detail.append(" and ".join(systems))
+        base_label = undoubled(lead[3])
+        if is_dup_order and not codes and not om_status and not om_party:
+            ref = _native_ref(lead[1])
+            if ref and ref not in base_label:
+                base_label = f"{base_label} ({ref})"
         out.append(m.Suggestion(object_id=lead[1], type=object_type,
-                                label=undoubled(lead[3])[:200],
+                                label=base_label[:200],
                                 sublabel=" · ".join(detail)[:200], match=item[5],
                                 score=round(max(item[6], 1.0 if item[5] == "exact" else 0.0),
                                             3),
@@ -289,7 +368,31 @@ def projection_suggest(view: Any, q: str, limit: int) -> list[m.Suggestion]:
                                         open_url=object_url(kind, oid))
     ranked = sorted(out.values(), key=lambda s: ({"exact": 0, "prefix": 1, "fuzzy": 2}[s.match],
                                                 -s.score, s.label))
-    return ranked[:limit]
+    # Disambiguate duplicate-label records (e.g. multiple CustomerPurchaseOrder rows named "VINCE")
+    label_counts: dict[tuple[str, str], int] = {}
+    for s in ranked:
+        k = (s.type, normalize(s.label))
+        label_counts[k] = label_counts.get(k, 0) + 1
+    cleaned: list[m.Suggestion] = []
+    seen_cpo: dict[tuple[str, str], int] = {}
+    for s in ranked:
+        k = (s.type, normalize(s.label))
+        if s.type == "CustomerPurchaseOrder" and label_counts.get(k, 1) > 2:
+            cnt = seen_cpo.get(k, 0)
+            if cnt >= 2:
+                continue
+            seen_cpo[k] = cnt + 1
+        if label_counts.get(k, 1) > 1:
+            ref = _native_ref(s.object_id)
+            if ref and ref not in s.label:
+                s = s.model_copy(update={
+                    "label": f"{s.label} ({ref})"[:200],
+                    "sublabel": f"{s.sublabel} · {ref}"[:200] if s.sublabel else ref,
+                })
+        cleaned.append(s)
+        if len(cleaned) >= limit:
+            break
+    return cleaned
 
 
 def sublabel_tell(s: m.Suggestion) -> Optional[str]:
@@ -300,6 +403,68 @@ def sublabel_tell(s: m.Suggestion) -> Optional[str]:
     kind = re.sub(r"(?<!^)(?=[A-Z])", " ", s.type).lower()
     parts = [p for p in parts if p.lower() not in {kind, s.type.lower()}]
     return " · ".join(parts) or None
+
+
+_TYPE_PREFIX_RE: dict[str, re.Pattern[str]] = {
+    "salesorder": re.compile(r"^(?:SO|Sales\s*Order)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+    "purchaseorder": re.compile(r"^(?:PO|Purchase\s*Order)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+    "salesinvoice": re.compile(r"^(?:INV|Invoice|Sales\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+    "supplierinvoice": re.compile(r"^(?:INV|Invoice|Supplier\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+    "batch": re.compile(r"^(?:Batch|Lot)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+}
+
+
+def _resolution_candidates(object_type: str, object_id: str) -> list[str]:
+    """Ordered business-reference candidates for ``object_id``: exact text first, then with
+    any redundant type prefix stripped (e.g. ``SO OR1000154542`` -> ``OR1000154542``)."""
+    raw = object_id.strip()
+    cands = [raw] if raw else [object_id]
+    pat = _TYPE_PREFIX_RE.get(object_type.replace("_", "").lower())
+    if pat is not None:
+        m_pre = pat.match(raw)
+        if m_pre:
+            stripped = m_pre.group(1).strip()
+            if stripped and stripped not in cands:
+                cands.append(stripped)
+    return cands
+
+
+def _prefer_priced_sales_order(view: Any, candidate: str) -> Optional[str]:
+    """When a bare SalesOrder business reference (such as a customer PO like ``PO0025776``)
+    matches an empty unknown-status Portal stub while a priced system-of-record SalesOrder
+    exists for that same order_number or customer_po, resolve directly to the priced order."""
+    if not candidate or len(candidate) > 60 or "," in candidate:
+        return None
+    from .page_parts import plx_page_rows
+    got = plx_page_rows(view, [{
+        "name": "sales_orders_by_numbers",
+        "params": {"numbers": candidate},
+    }], ids=True)
+    if got is None:
+        return None
+    rows = got[0].get("sales_orders_by_numbers") or []
+    ids_map = got[1]
+    if not rows:
+        return None
+    low = candidate.strip().lower()
+    exact = [r for r in rows if str(r.get("order_number") or "").strip().lower() == low]
+    # If an exact order_number has a real value or is of_record, pick it
+    exact_real = [r for r in exact if r.get("of_record") or r.get("value") is not None]
+    if len(exact_real) == 1:
+        oid = (ids_map.get(str(exact_real[0].get("handle") or "")) or {}).get("object_id")
+        if isinstance(oid, str):
+            return oid
+    # If exact match is absent or an empty unknown-status stub, prefer a unique of_record
+    # order matching customer_po (e.g. PO0025776 -> OR1000154431)
+    if not exact_real:
+        by_po = [r for r in rows if str(r.get("customer_po") or "").strip().lower() == low
+                 and (r.get("of_record") or r.get("value") is not None)]
+        of_rec = [r for r in by_po if r.get("of_record")] or by_po
+        if len(of_rec) == 1:
+            oid = (ids_map.get(str(of_rec[0].get("handle") or "")) or {}).get("object_id")
+            if isinstance(oid, str):
+                return oid
+    return None
 
 
 def resolve_object(view: Any, object_type: str, object_id: str) -> str:
@@ -316,19 +481,24 @@ def resolve_object(view: Any, object_type: str, object_id: str) -> str:
     # share) are never merged: the page lists them to choose from (``RecordAmbiguous``); a
     # code it cannot decide (or none of whose records the reader reads) is the find's
     lookup = getattr(getattr(view, "access", None), "identifier_records", None)
-    named = lookup(object_id, object_type) if callable(lookup) else None
-    if named:
-        if len(named) != 1:
-            raise RecordAmbiguous(named)
-        return next(iter(named))
-    result = view._call("plx.find", {"query": object_id[:200], "object_type": object_type,
-                                     "limit": 3})
-    if (result.get("error") or {}).get("code") == "invalid_input":
-        result = view._call("plx.find", {"query": object_id[:200], "limit": 3})
     wanted = object_type.replace("_", "").lower()   # "assembly_order" is AssemblyOrder
-    found = [c["object"]["object_id"] for c in result.get("candidates") or ()
-             if isinstance((c.get("object") or {}).get("object_id"), str)
-             and str(c["object"].get("object_type", "")).lower() == wanted]
-    if len(found) != 1:
-        raise RecordNotFound()   # never merged: two matches are no page
-    return found[0]
+    for candidate in _resolution_candidates(object_type, object_id):
+        if wanted == "salesorder":
+            priced = _prefer_priced_sales_order(view, candidate)
+            if priced:
+                return priced
+        named = lookup(candidate, object_type) if callable(lookup) else None
+        if named:
+            if len(named) != 1:
+                raise RecordAmbiguous(named)
+            return next(iter(named))
+        result = view._call("plx.find", {"query": candidate[:200], "object_type": object_type,
+                                         "limit": 3})
+        if (result.get("error") or {}).get("code") == "invalid_input":
+            result = view._call("plx.find", {"query": candidate[:200], "limit": 3})
+        found = [c["object"]["object_id"] for c in result.get("candidates") or ()
+                 if isinstance((c.get("object") or {}).get("object_id"), str)
+                 and str(c["object"].get("object_type", "")).lower() == wanted]
+        if len(found) == 1:
+            return found[0]
+    raise RecordNotFound()   # never merged: two matches are no page

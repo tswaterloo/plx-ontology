@@ -1,0 +1,873 @@
+"""Sealed search index: same answers as the retrievers' definition, the reader's predicate
+before any rank, nothing readable on disk, tampering refused, unknown input fails closed."""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from operating.crypto.errors import CryptoError
+from operating.crypto.local import LocalDevProvider
+from operating.sealed_search import build as b
+from operating.sealed_search import index as ix
+from operating.sealed_search.sealed import DATA_CLASS, SCOPE, Sealer
+
+DEV = {"PLX_CRYPTO_LOCAL_DEV": "1"}
+DIM = 64
+MODEL = "test/model"
+UNITS = ["mail:u-a", "mail:u-b", "teams:t-1"]
+MARKS = ["finance", "pii"]
+KINDS = ["mail", "teams"]
+WORDS = ["alpha", "beta", "gamma", "delta", "invoic", "po100", "croda", "ship", "late", "zeta"]
+PLANT_LEX, PLANT_ID = "zqxplantedlexeme", "chunk-planted-777"
+HEADER_WORDS = ["Invoice", "shipment", "delivery", "quotation", "Hamilton", "warehouse",
+                "statement", "order", "pallet", "reminder"]
+
+
+def corpus(n: int, seed: int = 1) -> list[dict]:
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n):
+        k = int(rng.integers(1, 6))
+        lx = list(dict.fromkeys(rng.choice(WORDS, size=k).tolist()))
+        if i == 0:
+            lx.append(PLANT_LEX)
+        rows.append({
+            "chunk_id": PLANT_ID if i == 0 else f"c{i:05d}",
+            "key": UNITS[i % 3], "markings": [MARKS[i % 2]] if i % 5 == 0 else [],
+            "kind": KINDS[i % 3 == 2], "item": f"item{i // 3}",
+            "vector": (rng.standard_normal(DIM).astype(np.float16) if i % 7 else None),
+            "lx": lx, "tf": [int(rng.integers(1, 4)) for _ in lx],
+            "header": " ".join(rng.choice(HEADER_WORDS, size=int(rng.integers(1, 5))).tolist())
+            + f" n{i}"})
+    return rows
+
+
+def cat() -> dict:
+    return {"units": UNITS, "kinds": KINDS, "markings": MARKS, "embed_model": MODEL, "dim": DIM}
+
+
+class Built:
+    def __init__(self, tmp: Path, rows: list[dict], segments: int = 2):
+        self.dir = tmp / "idx"
+        self.dir.mkdir()
+        self.key_file = LocalDevProvider.create_key_file(tmp / "k.json", ["comms-kek"])
+        keyring = b.keyring_for(self.dir, str(self.key_file))
+        self.index_id = os.urandom(8).hex()
+        keyring.write_key(DATA_CLASS, SCOPE, self.index_id)
+        sealer = Sealer(keyring, self.index_id)
+        segs, per = {}, max(1, -(-len(rows) // segments))
+        for s in range(segments):
+            w = b.SegmentWriter(sealer, self.dir, s, cat())
+            for r in rows[s * per:(s + 1) * per]:
+                w.add(r["chunk_id"], r["key"], r["markings"], r["kind"], r["item"], r["vector"],
+                      r["lx"], r["tf"], r["header"])
+            segs[s] = w.finish()
+        b.seal_manifest(keyring, self.dir, self.index_id, cat(), segs)
+
+    def load(self, key_file=None) -> ix.SealedIndex:
+        return ix.SealedIndex.load(self.dir, b.keyring_for(self.dir, str(key_file or
+                                                                         self.key_file)))
+
+
+def readable(r: dict, scope: dict) -> bool:
+    return (r["key"] in scope["allowed"] and set(r["markings"]) <= set(scope["held"])
+            and (scope["kinds"] is None or r["kind"] in scope["kinds"]))
+
+
+def shape(rows: list[tuple[str, float, str]], limit: int, deep=None) -> list[tuple[str, float]]:
+    rows = sorted(rows, key=lambda r: (-r[1], r[0]))
+    if deep is not None:
+        rows = rows[:deep]
+    kept, per = [], {}
+    for cid, s, item in rows:
+        if per.get(item, 0) < 2:
+            per[item] = per.get(item, 0) + 1
+            kept.append((cid, s))
+        if len(kept) >= limit:
+            break
+    return kept
+
+
+def ref_bm25(rows, scope, lexemes, limit):
+    """Okapi BM25 as retrievers.bm25 defines it, with exact statistics over readable rows."""
+    vis = [r for r in rows if readable(r, scope)]
+    n = len(vis)
+    if not n:
+        return []
+    avgdl = sum(len(r["lx"]) for r in vis) / n
+    df = {l: sum(1 for r in vis if l in r["lx"]) for l in lexemes}
+    present = [l for l in dict.fromkeys(lexemes) if df[l]]
+    if n >= 1000:
+        heavy = [l for l in present if df[l] > 0.25 * n]
+        if len(heavy) < len(present):
+            present = [l for l in present if l not in heavy]
+    out = []
+    for r in vis:
+        s = 0.0
+        tfs = dict(zip(r["lx"], r["tf"]))
+        for l in present:   # summed in the query's lexeme order, as the index sums
+            if l in tfs:
+                f = tfs[l]
+                idf = math.log(1 + (n - df[l] + 0.5) / (df[l] + 0.5))
+                s += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * len(r["lx"]) / avgdl))
+        if s > 0:
+            out.append((r["chunk_id"], s, r["item"]))
+    return shape(out, limit)
+
+
+def ref_dense(rows, scope, q, limit, collapse=True):
+    """Without ``collapse``: the SQL shape (limit x 4 best, 2 per item). With it: every
+    readable row best first, 2 per item, and near-identical meaning as one item: a row at
+    cosine >= NEAR_COS to an earlier group's first row joins it (the earliest), at most
+    GROUP_CAP per group; ``limit`` rows."""
+    out, unit = [], {}
+    for r in rows:
+        if r["vector"] is not None and readable(r, scope):
+            v = r["vector"].astype(np.float32)
+            unit[r["chunk_id"]] = v / np.linalg.norm(v)
+            out.append((r["chunk_id"], float(v @ q / (np.linalg.norm(v) * np.linalg.norm(q))),
+                        r["item"]))
+    if not collapse:
+        return shape(out, limit, limit * 4)
+    kept, groups = [], []
+    for cid, s in shape(out, len(out) + 1):
+        for g in groups:
+            if float(unit[g[0]] @ unit[cid]) >= ix.NEAR_COS:
+                if len(g) < ix.GROUP_CAP:
+                    g.append(cid)
+                    kept.append((cid, s))
+                break
+        else:
+            groups.append([cid])
+            kept.append((cid, s))
+        if len(kept) >= limit:
+            break
+    return kept
+
+
+SCOPES = {
+    "owner": {"allowed": UNITS, "held": MARKS, "kinds": None},
+    "one_mailbox": {"allowed": ["mail:u-b"], "held": [], "kinds": None},
+    "teams_kind": {"allowed": UNITS, "held": ["pii"], "kinds": ["teams"]},
+    "unknown_unit": {"allowed": ["mail:nobody"], "held": MARKS, "kinds": None},
+}
+
+
+class SealedIndexTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, DEV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_same_answers_as_definition_and_predicate_first_at_n_1_10_60(self):
+        rng = np.random.default_rng(5)
+        for n in (1, 10, 60):
+            rows = corpus(n, seed=n)
+            sub = self.tmp / f"n{n}"
+            sub.mkdir()
+            index = Built(sub, rows).load()
+            self.assertEqual(index.n_docs, n)
+            for name, scope in SCOPES.items():
+                allowed_ids = {r["chunk_id"] for r in rows if readable(r, scope)}
+                for _ in range(3):
+                    q = rng.standard_normal(DIM).astype(np.float32)
+                    got = index.dense(scope, [q.tolist()], MODEL, 5, rerank=10 ** 6)
+                    want = ref_dense(rows, scope, q, 5)
+                    self.assertEqual([c for c, _ in got], [c for c, _ in want], (n, name))
+                    plain = index.dense(scope, [q.tolist()], MODEL, 5, rerank=10 ** 6,
+                                        collapse=False)
+                    self.assertEqual([c for c, _ in plain],
+                                     [c for c, _ in ref_dense(rows, scope, q, 5, False)])
+                    for (_, a), (_, w) in zip(got, want):
+                        self.assertAlmostEqual(a, w, places=4)
+                    self.assertTrue({c for c, _ in got} <= allowed_ids, (n, name))
+                    lex = rng.choice(WORDS + [PLANT_LEX, "absent"], size=3).tolist()
+                    got_b = index.bm25(scope, lex, 7, mode="exact")
+                    want_b = ref_bm25(rows, scope, lex, 7)
+                    self.assertEqual([c for c, _ in got_b], [c for c, _ in want_b], (n, name, lex))
+                    self.assertTrue({c for c, _ in got_b} <= allowed_ids, (n, name))
+                    if name == "unknown_unit":
+                        self.assertEqual(got, [])
+                        self.assertEqual(got_b, [])
+
+    def test_near_identical_runs_count_as_one_item(self):
+        """A run of near-identical rows of distinct items (a weekly task, one bot reminder)
+        keeps GROUP_CAP of them (and two with group_cap=2); the next distinct rows take the other places, best first,
+        with their own cosines; nothing outside the reader's units; N = 1, 10 and 60 runs."""
+        rng = np.random.default_rng(11)
+        q = rng.standard_normal(DIM).astype(np.float32)
+        q /= np.linalg.norm(q)
+        for run in (1, 10, 60):
+            rows = corpus(80, seed=run)
+            base = (q + 0.05 * rng.standard_normal(DIM)).astype(np.float32)
+            for i in range(run):     # distinct items, cosine ~0.999 to each other
+                v = base + 0.001 * rng.standard_normal(DIM).astype(np.float32)
+                rows.append({**rows[1], "chunk_id": f"run{i:03d}", "item": f"run-item{i}",
+                             "key": "mail:u-b", "markings": [], "vector": v.astype(np.float16),
+                             "lx": ["alpha"], "tf": [1], "header": "run"})
+            for i in range(3):       # distinct rows, near the question, not near each other
+                v = q + 0.15 * rng.standard_normal(DIM).astype(np.float32)
+                rows.append({**rows[1], "chunk_id": f"other{i}", "item": f"other-item{i}",
+                             "key": "mail:u-b", "markings": [], "vector": v.astype(np.float16),
+                             "lx": ["alpha"], "tf": [1], "header": "other"})
+            sub = self.tmp / f"run{run}"
+            sub.mkdir()
+            index = Built(sub, rows).load()
+            for name in ("owner", "one_mailbox"):
+                scope = SCOPES[name]
+                got = index.dense(scope, [q.tolist()], MODEL, 10, rerank=10 ** 6)
+                want = ref_dense(rows, scope, q, 10)
+                self.assertEqual([c for c, _ in got], [c for c, _ in want], (run, name))
+                ids = [c for c, _ in got]
+                self.assertEqual(sum(c.startswith("run") for c in ids), min(run, ix.GROUP_CAP))
+                self.assertTrue({"other0", "other1", "other2"} <= set(ids), (run, name, ids))
+                self.assertEqual([s for _, s in got], sorted((s for _, s in got), reverse=True))
+                two = [c for c, _ in index.dense(scope, [q.tolist()], MODEL, 10,
+                                                 rerank=10 ** 6, group_cap=2)]
+                self.assertEqual(sum(c.startswith("run") for c in two), min(run, 2))
+                with self.assertRaises(ix.IndexInputError):
+                    index.dense(scope, [q.tolist()], MODEL, 10, group_cap=0)
+                small = index.dense(scope, [q.tolist()], MODEL, 10, rerank=1)
+                self.assertEqual(small, got, (run, name))    # a run past the pool: pool grows
+                plain = [c for c, _ in index.dense(scope, [q.tolist()], MODEL, 10,
+                                                   rerank=10 ** 6, collapse=False)]
+                self.assertEqual(sum(c.startswith("run") for c in plain), min(run, 10))
+                self.assertTrue(set(ids) <= {r["chunk_id"] for r in rows if readable(r, scope)})
+
+    def test_sign_bit_kernel_equals_the_numpy_pass(self):
+        """hamming_kernel.c returns the same rows as the numpy pass (every reader, every r,
+        N = 1, 10, 60); without a compiler the numpy pass runs and is logged."""
+        from operating.sealed_search import kernel
+        self.assertIsNotNone(kernel.hamming_lib(), "the kernel builds on a test host")
+        rng = np.random.default_rng(3)
+        for n in (1, 10, 60):
+            sub = self.tmp / f"k{n}"
+            sub.mkdir()
+            index = Built(sub, corpus(n, seed=n)).load()
+            for name, scope in SCOPES.items():
+                readable = index.scope_mask(scope)[1]
+                for r in (1, 3, 1000):
+                    q = rng.standard_normal(DIM).astype(np.float32)
+                    got = index.nearest_codes(q, readable, r)
+                    with mock.patch.object(kernel, "hamming_lib", return_value=None):
+                        want = index.nearest_codes(q, readable, r)
+                    self.assertEqual(got.tolist(), want.tolist(), (n, name, r))
+            rows = (rng.standard_normal((n, DIM)) * 3).astype(np.float16)
+            q = rng.standard_normal(DIM).astype(np.float32)
+            dot, norm = index.dot_norm(rows, q)
+            with mock.patch.object(kernel, "hamming_lib", return_value=None):
+                wdot, wnorm = index.dot_norm(rows, q)
+            np.testing.assert_allclose(dot, wdot, rtol=1e-5, atol=1e-4)
+            np.testing.assert_allclose(norm, wnorm, rtol=1e-5)
+        for words in (1, 3, 16, 17):   # the vector path's 16-byte steps and the tail
+            codes = rng.integers(0, 2 ** 63, size=(500, words), dtype=np.uint64)
+            codes[0] = 0
+            qc = rng.integers(0, 2 ** 63, size=words, dtype=np.uint64)
+            ok = np.ones(500, dtype=np.bool_)
+            ok[::7] = False
+            dist = np.empty(500, dtype=np.uint16)
+            hist = np.zeros(words * 64 + 2, dtype=np.int64)
+            so = kernel.hamming_lib()
+            so.hamming_hist(codes.ctypes.data, 500, words, qc.ctypes.data, ok.ctypes.data,
+                            words * 64 + 1, dist.ctypes.data, hist.ctypes.data)
+            want = np.bitwise_count(codes ^ qc).sum(axis=1).astype(np.uint16)
+            want[~ok] = words * 64 + 1
+            self.assertEqual(dist.tolist(), want.tolist(), words)
+            self.assertEqual(hist.tolist(), np.bincount(want, minlength=words * 64 + 2).tolist())
+        with mock.patch.object(kernel, "_HTRIED", False), \
+                mock.patch.object(kernel, "_HLIB", None), \
+                mock.patch.object(kernel, "_build", side_effect=OSError("no cc")), \
+                self.assertLogs("plx.sealed_search", "WARNING") as logs:
+            self.assertIsNone(kernel.hamming_lib())
+        self.assertIn("sealed_search_hamming_fallback", logs.output[0])
+
+    def test_fuzzy_matches_the_retriever_definition(self):
+        from operating.sealed_search import trigram
+        rows = corpus(300)           # more headers than one compressed block (64)
+        index = Built(self.tmp, rows).load()
+        for name, scope in SCOPES.items():
+            for terms in (["invoise"], ["shipmnet", "warehose"], ["hamiltn"], ["zzzzzz"]):
+                for pool in (3000, 4):
+                    got = index.fuzzy(scope, terms, 5, pool=pool)
+                    matched = []
+                    for r in rows:   # table order: the order rows were built
+                        if not readable(r, scope):
+                            continue
+                        s = sum(ws for ws in (trigram.word_similarity(t, r["header"])
+                                              for t in terms) if ws >= 0.5)
+                        if s > 0:
+                            matched.append((r["chunk_id"], s, r["item"]))
+                        if len(matched) >= pool:
+                            break
+                    want = shape(matched, 5, 20)
+                    self.assertEqual([c for c, _ in got], [c for c, _ in want], (name, terms, pool))
+        # a word some readable row holds as typed is not a typo: left to the word list
+        self.assertTrue(index.holds_word(SCOPES["owner"], "alpha"))
+        self.assertFalse(index.holds_word(SCOPES["unknown_unit"], "alpha"))
+        self.assertEqual(index.fuzzy_terms(SCOPES["owner"], ["alpha"], 5), [])
+
+    def test_bm25_today_rules_keep_frequent_words_coordinated(self):
+        """Today's candidate rule: a lexeme in more than RARE_CAP readable rows adds only rows
+        holding every such lexeme; the exact mode ranks rows holding any of them."""
+        rows = []
+        for i in range(40):
+            lx = ["common"] if i % 2 else ["common", "other"]
+            if i < 4:
+                lx = ["other"]
+            rows.append({"chunk_id": f"r{i:02d}", "key": UNITS[0], "markings": [], "kind": "mail",
+                         "item": f"i{i}", "vector": None, "lx": lx, "tf": [1] * len(lx),
+                         "header": "h"})
+        index = Built(self.tmp, rows, segments=1).load()
+        owner = SCOPES["owner"]
+        with mock.patch.object(ix, "RARE_CAP", 3), mock.patch.object(ix, "COMMON_MIN_ROWS", 10 ** 6):
+            today = {c for c, _ in index.bm25(owner, ["common", "other"], 50, mode="today")}
+            exact = {c for c, _ in index.bm25(owner, ["common", "other"], 50, mode="exact")}
+        # rows holding both, the first RARE_CAP (3 here) in table order, as today's LIMIT reads
+        both = [r["chunk_id"] for r in rows if {"common", "other"} <= set(r["lx"])]
+        anyw = {r["chunk_id"] for r in rows}
+        self.assertEqual(today, set(both[:3]))
+        self.assertEqual(exact, anyw)
+        with self.assertRaises(ix.IndexInputError):
+            index.bm25(owner, ["common"], 5, mode="guess")
+
+    def test_nothing_readable_on_disk(self):
+        rows = corpus(60)
+        planted_vec = rows[1]["vector"]
+        Built(self.tmp, rows)
+        needles = [PLANT_LEX.encode(), PLANT_ID.encode(), b"mail:u-a", b"finance", b"Hamilton",
+                   b"warehouse",
+                   b"invoic", planted_vec.astype("<f2").tobytes()[:32]]
+        files = [p for p in (self.tmp / "idx").iterdir()]
+        self.assertTrue(any(p.suffix == ".vec" for p in files))
+        for path in files:
+            data = path.read_bytes()
+            for needle in needles:
+                self.assertNotIn(needle, data, f"{needle!r} readable in {path.name}")
+
+    def test_tampered_moved_or_foreign_key_refused(self):
+        built = Built(self.tmp, corpus(60))
+        index = built.load()
+        q = [1.0] * DIM
+        self.assertTrue(index.dense(SCOPES["owner"], [q], MODEL, 5))
+        # one flipped byte in a posting block
+        path = built.dir / "s0000.pd_gaps"
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 1
+        path.write_bytes(bytes(data))
+        with self.assertRaises(CryptoError):
+            built.load()
+
+    def test_block_moved_between_segments_and_rows_swapped_refused(self):
+        built = Built(self.tmp, corpus(60))
+        (built.dir / "s0001.doc_len").write_bytes((built.dir / "s0000.doc_len").read_bytes())
+        with self.assertRaises(CryptoError):
+            built.load()
+        (self.tmp / "b2").mkdir()
+        built2 = Built(self.tmp / "b2", corpus(60))
+        index = built2.load()
+        seg = index.segments[0]
+        vec = built2.dir / "s0000.vec"
+        raw = bytearray(vec.read_bytes())
+        stride = seg.vectors.stride
+        head = len(raw) - stride * seg.meta["n_vec"]
+        a, c = raw[head:head + stride], raw[head + stride:head + 2 * stride]
+        raw[head:head + stride], raw[head + stride:head + 2 * stride] = c, a
+        vec.write_bytes(bytes(raw))
+        with self.assertRaises(CryptoError):
+            built2.load().exact_rows(np.array([0]))
+
+    def test_truncated_or_overwritten_vector_rows_refused(self):
+        """A vector file shorter than its rows refuses to load; a row overwritten in
+        place fails authentication when the re-rank opens it; a row outside the file is refused."""
+        from operating.crypto.errors import FormatError
+        built = Built(self.tmp, corpus(60))
+        vec = sorted(built.dir.glob("*.vec"))[0]
+        index = built.load()
+        with self.assertRaises(FormatError):
+            index.segments[0].vectors.read([10 ** 6])
+        raw = bytearray(vec.read_bytes())
+        raw[-5] ^= 1
+        vec.write_bytes(bytes(raw))
+        last = index.segments[0].meta["n_vec"] - 1
+        with self.assertRaises(CryptoError):
+            built.load().segments[0].vectors.read([last])
+        vec.write_bytes(bytes(raw[:-100]))
+        with self.assertRaises(FormatError):
+            built.load()
+
+    def test_other_key_file_refused(self):
+        built = Built(self.tmp, corpus(10))
+        other = LocalDevProvider.create_key_file(self.tmp / "other.json", ["comms-kek"])
+        with self.assertRaises(CryptoError):
+            built.load(other)
+
+    def test_unknown_input_fails_closed(self):
+        index = Built(self.tmp, corpus(20)).load()
+        owner = SCOPES["owner"]
+        bad = [lambda: index.dense(owner, [[0.1] * DIM], "other/model", 5),
+               lambda: index.dense(owner, [[0.1] * (DIM - 1)], MODEL, 5),
+               lambda: index.dense(owner, [[float("nan")] * DIM], MODEL, 5),
+               lambda: index.dense(owner, [[0.0] * DIM], MODEL, 5),
+               lambda: index.dense(owner, [[0.1] * DIM], MODEL, 0),
+               lambda: index.dense({"allowed": "mail:u-a", "held": []}, [[0.1] * DIM], MODEL, 5),
+               lambda: index.bm25(owner, "alpha", 5),
+               lambda: index.bm25(owner, ["alpha", ""], 5),
+               lambda: index.bm25(owner, ["alpha"], True)]
+        for call in bad:
+            with self.assertRaises(ix.IndexInputError):
+                call()
+
+    def test_build_refuses_rows_outside_the_catalog(self):
+        key_file = LocalDevProvider.create_key_file(self.tmp / "k.json", ["comms-kek"])
+        (self.tmp / "d").mkdir()
+        keyring = b.keyring_for(self.tmp / "d", str(key_file))
+        keyring.write_key(DATA_CLASS, SCOPE, "abc")
+        w = b.SegmentWriter(Sealer(keyring, "abc"), self.tmp / "d", 0, cat())
+        self.addCleanup(w.vec_writer.close)
+        good = dict(chunk_id="c", key="mail:u-a", markings=[], kind="mail", item="i",
+                    vector=None, lx=["a"], tf=[1])
+        for change in ({"key": "mail:new"}, {"markings": ["secret"]}, {"kind": "fax"},
+                       {"tf": [300]}, {"tf": [1, 2]}, {"vector": np.ones(DIM - 1)}):
+            with self.assertRaises(b.BuildError):
+                w.add(**{**good, **change})
+
+
+class SwitchTest(unittest.TestCase):
+    def test_off_by_default_and_on_without_index_is_a_typed_failure(self):
+        from operating import sealed_search
+        from operating.search import retrievers as rt
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(sealed_search.SWITCH, None)
+            self.assertFalse(sealed_search.enabled())
+        sealed_search.reset()
+        with mock.patch.dict(os.environ, {sealed_search.SWITCH: "1", sealed_search.DIR: ""}):
+            with self.assertRaises(sealed_search.SealedSearchUnavailable):
+                rt.dense(None, SCOPES["owner"], [[0.1] * DIM], MODEL, 5)
+
+            class Conn:
+                def execute(self, *a, **k):
+                    class R:
+                        def fetchall(self):
+                            return [("alpha",)]
+                    return R()
+            with self.assertRaises(sealed_search.SealedSearchUnavailable):
+                rt.bm25(Conn(), SCOPES["owner"], ["alpha"], 5)
+        sealed_search.reset()
+
+
+class PendingGateTest(unittest.TestCase):
+    def test_on_is_refused_while_pending_unless_a_rehearsal(self):
+        from operating import sealed_search
+        self.assertTrue(sealed_search.PENDING)
+        sealed_search.reset()
+        with mock.patch.dict(os.environ, {sealed_search.SWITCH: "1", sealed_search.REHEARSAL: ""}):
+            with self.assertRaisesRegex(sealed_search.SealedSearchUnavailable, "refused: pending"):
+                sealed_search.service()
+        sealed_search.reset()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ContentHashTest(unittest.TestCase):
+    """The stored text hash: plain today, keyed with the switch on, refused without a key."""
+
+    def setUp(self):
+        from operating.sealed_search import content_hash
+        self.ch = content_hash
+        self.addCleanup(content_hash.clear)
+        patcher = mock.patch.dict(os.environ, DEV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _keyring(self, tmp: Path):
+        from operating.crypto import DataClass, KeyRing, MemoryKeyStore
+        key_file = LocalDevProvider.create_key_file(tmp / "k.json", ["search-kek"])
+        return KeyRing(MemoryKeyStore(), LocalDevProvider(key_file), {DataClass.SEARCH: "search-kek"})
+
+    def test_off_plain_on_keyed_and_refused_without_key(self):
+        import hashlib
+        from operating import sealed_search
+        from operating.chunking import body_sha, content_sha
+        plain = hashlib.sha256(b"Subject\n\nhello").hexdigest()
+        with mock.patch.dict(os.environ, {sealed_search.SWITCH: ""}):
+            self.assertEqual(content_sha("Subject", "hello"), plain)
+        with mock.patch.dict(os.environ, {sealed_search.SWITCH: "1"}):
+            with self.assertRaises(self.ch.KeyedHashUnavailable):
+                content_sha("Subject", "hello")
+            with self.assertRaises(self.ch.KeyedHashUnavailable):
+                body_sha("hello")
+            with tempfile.TemporaryDirectory() as tmp:
+                self.ch.configure(self._keyring(Path(tmp)))
+                keyed = content_sha("Subject", "hello")
+                self.assertRegex(keyed, r"^[0-9a-f]{64}$")   # the column's CHECK still holds
+                self.assertNotEqual(keyed, plain)
+                self.assertEqual(keyed, content_sha("Subject", "hello"))
+                self.assertNotEqual(keyed, content_sha("Subject", "hello!"))
+            with tempfile.TemporaryDirectory() as tmp2:
+                self.ch.configure(self._keyring(Path(tmp2)))
+                self.assertNotEqual(content_sha("Subject", "hello"), keyed)
+
+
+class SearchProcessTest(unittest.TestCase):
+    """The process: hardened before it loads, listens only once whole, answers as the index
+    does, refuses other users, restarts without a gap through the standby socket, and a search
+    that falls back to the database says so."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, DEV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.rows = corpus(60)
+        self.built = Built(self.tmp, self.rows)
+        self.procs = []
+        self.addCleanup(self._stop_all)
+
+    def _stop_all(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            for f in (p.stdout, p.stderr):
+                if f:
+                    f.close()
+
+    def _start(self, name: str, *extra: str, preexec=None):
+        import subprocess
+        import sys as _sys
+        sock = self.tmp / f"{name}.sock"
+        p = subprocess.Popen(
+            [_sys.executable, "-m", "operating.sealed_search.server", "--dir",
+             str(self.built.dir), "--socket", str(sock), "--dev-key-file",
+             str(self.built.key_file), *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=preexec,
+            cwd=str(Path(__file__).resolve().parents[2]))
+        self.procs.append(p)
+        return p, sock
+
+    def _ready(self, p):
+        import json as _json
+        line = p.stdout.readline()
+        self.assertTrue(line, p.stderr.read() if p.poll() is not None else "no ready line")
+        return _json.loads(line)
+
+    def test_locked_answers_like_the_index_and_refuses_other_users(self):
+        from operating.sealed_search.client import SocketClient
+        p, sock = self._start("a")
+        status = self._ready(p)
+        self.assertTrue(status["memory_locked"])
+        client = SocketClient([str(sock)])
+        index = self.built.load()
+        for name, scope in SCOPES.items():
+            q = [float(x) for x in np.linspace(-1, 1, DIM)]
+            self.assertEqual(client.dense(scope, [q], MODEL, 5),
+                             [(c, s) for c, s in index.dense(scope, [q], MODEL, 5)], name)
+            self.assertEqual(client.bm25(scope, ["alpha", "beta"], 7),
+                             index.bm25(scope, ["alpha", "beta"], 7), name)
+        with self.assertRaises(ix.IndexInputError):
+            client.dense(SCOPES["owner"], [[0.1] * (DIM - 1)], MODEL, 5)
+        p2, sock2 = self._start("other", "--allowed-uid", str(os.getuid() + 1))
+        self._ready(p2)
+        from operating import sealed_search
+        with self.assertRaises(sealed_search.SealedSearchUnavailable):
+            SocketClient([str(sock2)]).status()
+
+    def test_refuses_to_start_when_memory_cannot_be_locked(self):
+        import resource
+
+        def no_lock():
+            resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
+        p, sock = self._start("nolock", preexec=no_lock)
+        self.assertEqual(p.wait(timeout=60), 3)
+        self.assertIn("mlockall failed", p.stderr.read())
+        self.assertFalse(sock.exists())
+
+    def test_restart_through_standby_and_reported_fallback(self):
+        from operating import sealed_search
+        from operating.sealed_search.client import SocketClient
+        from operating.search import retrievers as rt
+        a, sock_a = self._start("a")
+        self._ready(a)
+        b, sock_b = self._start("b")
+        self._ready(b)
+        thief, _ = self._start("b")          # a second process may not take a live socket
+        self.assertEqual(thief.wait(timeout=60), 3)
+        client = SocketClient([str(sock_a), str(sock_b)])
+        q = [[0.3] * DIM]
+        before = client.dense(SCOPES["owner"], q, MODEL, 5)
+        a.kill()
+        a.wait()
+        self.assertEqual(client.dense(SCOPES["owner"], q, MODEL, 5), before)   # no gap
+        b.kill()
+        b.wait()
+        with self.assertRaises(sealed_search.SealedSearchUnavailable):
+            client.dense(SCOPES["owner"], q, MODEL, 5)
+
+        class Reached(Exception):
+            pass
+
+        class Conn:   # the SQL retriever's first statement: proves the fallback ran it
+            def execute(self, *a, **k):
+                raise Reached()
+        env = {sealed_search.SWITCH: "1", sealed_search.SOCKETS: f"{sock_a},{sock_b}"}
+        with mock.patch.dict(os.environ, env):
+            sealed_search.reset()
+            with self.assertRaises(sealed_search.SealedSearchUnavailable):
+                rt.dense(Conn(), SCOPES["owner"], q, MODEL, 5)
+            count = sealed_search.fallback_count()
+            with mock.patch.dict(os.environ, {sealed_search.FALLBACK: "sql"}):
+                with self.assertRaises(Reached):
+                    rt.dense(Conn(), SCOPES["owner"], q, MODEL, 5)
+            self.assertEqual(sealed_search.fallback_count(), count + 1)
+        sealed_search.reset()
+
+
+class TrigramKernelTest(unittest.TestCase):
+    """The compiled kernel and its Python fallback give pg_trgm's values (the Python port is
+    checked against Postgres on real rows by trigram_probe)."""
+
+    def test_kernel_and_fallback_equal_the_port(self):
+        from operating.sealed_search import kernel, trigram
+        rng = np.random.default_rng(3)
+        alphabet = list("abcdeéos ")
+        texts = ["".join(rng.choice(alphabet, size=int(rng.integers(0, 40)))) for _ in range(300)]
+        words_ = ["".join(rng.choice(alphabet[:-1], size=int(rng.integers(1, 9)))) for _ in range(40)]
+        ids: dict = {}
+        codes = [kernel.encode(t, ids, add=True) for t in texts]
+        offs = np.zeros(len(codes) + 1, dtype=np.int64)
+        np.cumsum([len(c) for c in codes], out=offs[1:])
+        seq = np.array([c for row in codes for c in row], dtype=np.int32)
+        for w in words_:
+            tg = trigram.trigram_set(w)
+            found = np.zeros(max(len(ids), 1), dtype=np.uint8)
+            found[[ids[g] for g in tg if g in ids]] = 1
+            for strict in (False, True):
+                want = [trigram.word_similarity(w, t, strict=strict) for t in texts]
+                got = kernel.word_similarity_many(seq, offs, np.arange(len(texts)), found,
+                                                  len(tg), strict)
+                self.assertIsNotNone(kernel.lib())
+                np.testing.assert_allclose(got, want, rtol=0, atol=1e-7)
+                with mock.patch.object(kernel, "lib", lambda: None):
+                    py = kernel.word_similarity_many(seq, offs, np.arange(len(texts)), found,
+                                                     len(tg), strict)
+                np.testing.assert_allclose(py, want, rtol=0, atol=1e-7)
+
+    def test_entity_arrays_sealed_and_opened_answer_the_same(self):
+        from operating.sealed_search import aux
+        from operating.sealed_search.entities import EntityIndex
+        rows = [(f"e{i}", "party", ["acme soap", "smith jones", None][i % 3],
+                 [f"ALIAS{i % 4}", "x\x1fy"], "mail:a", []) for i in range(30)]
+        index = EntityIndex(rows, ["pii"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, DEV):
+            key_file = LocalDevProvider.create_key_file(Path(tmp) / "k.json", ["comms-kek"])
+            keyring = b.keyring_for(Path(tmp), str(key_file))
+            keyring.write_key(DATA_CLASS, SCOPE, "ent1")
+            sealer = Sealer(keyring, "ent1")
+            metas = aux._seal(sealer, Path(tmp), "ent", index.arrays)
+            opened = EntityIndex.from_arrays(aux._open(sealer, Path(tmp), metas), index.meta)
+        ok = index.visible(["mail:a"], [])
+        for term in ("smith", "acme sop", "alias2"):
+            self.assertEqual(opened.match([term], ok, alias_forms=["ALIAS2", "x"]),
+                             index.match([term], ok, alias_forms=["ALIAS2", "x"]))
+        # an alias holding the separator is not split into two aliases
+        self.assertEqual([r for r in index.match([], ok, alias_forms=["x"])], [])
+
+    def test_threshold_compares_float4_to_the_double_like_postgres(self):
+        """A float4 similarity of 9/20 is 0.4499999881 < 0.45: Postgres does not match it."""
+        from operating.sealed_search import kernel
+        from operating.sealed_search.entities import EntityIndex
+        index = EntityIndex([("e1", "x", "acme soap", [], "mail:a", [])], ["pii"])
+        at = lambda *a, **k: np.full(len(a[2]), np.float32(0.45), dtype=np.float32)
+        with mock.patch.object(kernel, "word_similarity_many", at):
+            self.assertEqual(index.match(["acme"], index.visible(["mail:a"], [])), [])
+        at2 = lambda *a, **k: np.full(len(a[2]), np.float32(0.4500001), dtype=np.float32)
+        with mock.patch.object(kernel, "word_similarity_many", at2):
+            self.assertEqual(len(index.match(["acme"], index.visible(["mail:a"], []))), 1)
+
+    def test_batch_encoding_equals_the_per_text_encoding(self):
+        from operating.sealed_search import kernel
+        rng = np.random.default_rng(4)
+        alphabet = list("aBz09 _-.,éÖ\u00df\t")
+        texts = ["".join(rng.choice(alphabet, size=int(rng.integers(0, 50)))) for _ in range(400)]
+        texts += ["", "a", "A b", "  x  ", "word", "Re: PO-106001 / Croda_ltd"]
+        seq, offs, wide = kernel.encode_many(texts)
+        ref_wide: dict = {}
+        for k, t in enumerate(texts):
+            want = kernel._py_codes(t, ref_wide)
+            got = seq[offs[k]:offs[k + 1]].tolist()
+            # non-ASCII trigram codes are ids in two different dicts: compare their structure
+            norm = lambda cs, d: [(c >> 2 if (c >> 2) < kernel._WIDE else "w", c & 3) for c in cs]
+            self.assertEqual(norm(got, wide), norm(want, ref_wide), repr(t))
+
+    def test_entity_matches_equal_brute_force_and_respect_the_reader(self):
+        from operating.sealed_search import trigram
+        from operating.sealed_search.entities import EntityIndex
+        rng = np.random.default_rng(9)
+        names = ["acme soap", "hamilton warehouse", "smith jones", "petra", "azelis canada",
+                 "jon smith", None, "croda inc"]
+        rows = [(f"e{i}", "party", names[i % len(names)], [f"ALIAS{i % 5}", "x y"],
+                 ["mail:a", "teams:t"][i % 2], ["pii"] if i % 7 == 0 else [])
+                for i in range(60)]
+        index = EntityIndex(rows, ["finance", "pii"])
+        for allowed, held in ((["mail:a", "teams:t"], ["pii"]), (["teams:t"], [])):
+            ok = index.visible(allowed, held)
+            for term in ("smith", "hamiltn", "acme sop", "zzz", "alias3"):
+                got = {(t, e, a, round(w, 6), round(s, 6)) for t, e, _x, w, s, a in
+                       index.match([term], ok, alias_forms=["ALIAS3"])}
+                want = set()
+                for i, (eid, _ty, name, alias, key, mk) in enumerate(rows):
+                    if key not in allowed or not set(mk) <= set(held):
+                        continue
+                    for arm, text in (("name", name), ("alias", trigram.alias_text(alias))):
+                        if text is None:
+                            continue
+                        w = trigram.word_similarity(term, text)
+                        if w >= 0.45:
+                            want.add((term, eid, arm, round(w, 6),
+                                      round(trigram.word_similarity(term, text, True), 6)))
+                    if "ALIAS3" in alias:
+                        want.add(("alias", eid, "exact", 1.0, 1.0))
+                self.assertEqual(got, want, (allowed, term))
+
+
+class CandidateIndexTest(unittest.TestCase):
+    """ILIKE candidates are a superset of Postgres's match (here: a reference ILIKE in Python
+    over the same values), say "all" when they cannot narrow, and refuse an unknown column."""
+
+    def test_never_a_miss(self):
+        import re as _re
+        from operating.sealed_search import candidates as cd
+        values = ["Invoice 1060 overdue", "INVOICE paid", "Straße Müller", "strasse muller",
+                  "Café order", "cafe ORDER #12", "re: delivery_note", "100% done", None, "",
+                  "Ünïcödé façade", "facade"]
+        rows = [(f"h{i}", v) for i, v in enumerate(values)]
+        ci = cd.ColumnIndex.build("biz.emails.subject", rows,
+                                  {"column": cd.WRITE_STAMP, "snapshot": "10:10:"})
+        index = cd.CandidateIndex({"biz.emails.subject": ci})
+
+        def ilike(value, pattern):   # Postgres ILIKE: lower() both, % and _ wildcards, \\ escape
+            rx, i = "", 0
+            while i < len(pattern):
+                ch = pattern[i]
+                if ch == "\\" and i + 1 < len(pattern):
+                    rx += _re.escape(pattern[i + 1])
+                    i += 2
+                    continue
+                rx += ".*" if ch == "%" else "." if ch == "_" else _re.escape(ch)
+                i += 1
+            return value is not None and _re.fullmatch(rx, value, _re.S | _re.I) is not None
+
+        for pattern in ("%invoice%", "%INVOICE 10%", "%straße%", "%Müller%", "%café%",
+                        "%facade%", "%façade%", "%delivery\\_note%", "%100\\%%", "%ab%",
+                        "%a_b%", "invoice%", "%nothing here%", "%ORDER #1_%"):
+            got = index.candidates("biz.emails", "subject", pattern)
+            truth = {f"h{i}" for i, v in enumerate(values) if ilike(v, pattern)}
+            if got["status"] == "all":
+                continue
+            self.assertTrue(truth <= set(got.get("handles") or []), (pattern, got))
+        self.assertEqual(index.candidates("biz.emails", "subject", "%ab%")["status"], "all")
+        self.assertEqual(index.candidates("biz.emails", "subject", "%zzzq%")["status"], "none")
+        with self.assertRaises(KeyError):
+            index.candidates("biz.emails", "said", "%x%")
+        with self.assertRaises(cd.BadPattern):
+            index.candidates("biz.emails", "subject", "abc\\")
+
+
+class CandidateCutoffTest(unittest.TestCase):
+    """Design review M5, on a real Postgres: a row written after the build (a late capture
+    with an old item date, a text filled in later by an UPDATE that keeps the record version,
+    a transaction open during the build that commits after it) is past the cut-off, so the
+    caller's ``handle = ANY(candidates) OR recheck_sql(as_of)`` + ILIKE equals a plain ILIKE."""
+
+    def test_rows_written_after_the_build_are_found(self):
+        from operating.sealed_search import candidates as cd
+        try:
+            from tools.gen_prisma import ScratchCluster, _pg_bindir
+            import psycopg
+            _pg_bindir()
+        except Exception as exc:   # said, never a silent pass
+            self.skipTest(f"no Postgres binaries or psycopg here: {exc}")
+        with ScratchCluster() as cluster:
+            dsn = cluster.dsn("postgres")
+            with psycopg.connect(dsn, autocommit=True) as w:
+                w.execute("CREATE SCHEMA biz")
+                w.execute("CREATE TABLE biz.emails (handle text PRIMARY KEY, subject text, "
+                          "said text, received_at timestamptz, ver bigint)")
+                for stmt in cd.write_stamp_sql("biz.emails"):
+                    w.execute(stmt)
+                for i in range(60):
+                    w.execute("INSERT INTO biz.emails VALUES (%s, %s, %s, now() - "
+                              "interval '1 day', %s)", (f"m{i}", f"order {i} shipped",
+                                                        "invoice 1060 attached" if i % 7 == 0
+                                                        else "hello", i))
+                w.execute("UPDATE biz.emails SET said = NULL WHERE handle = 'm1'")
+                open_tx = psycopg.connect(dsn)          # begun before the build, commits after
+                open_tx.execute("INSERT INTO biz.emails VALUES ('early', 'x', 'invoice 1060 "
+                                "early', now() - interval '30 days', 2)")
+                with psycopg.connect(dsn, autocommit=True) as r:
+                    index = cd.CandidateIndex.build_from(r, ["biz.emails.said"],
+                                                         log=lambda m: None)
+                open_tx.commit()
+                open_tx.close()
+                # after the build: a late capture dated last month, and a body filled in on an
+                # existing row keeping its version (teams_text.apply_fields does this)
+                w.execute("INSERT INTO biz.emails VALUES ('late', 'y', 'Invoice 1060 late', "
+                          "now() - interval '40 days', 3)")
+                w.execute("UPDATE biz.emails SET said = 'invoice 1060 filled' "
+                          "WHERE handle = 'm1'")
+                w.execute("UPDATE biz.emails SET said = 'nothing' WHERE handle = 'm0'")
+                for pattern in ("%invoice 1060%", "%INVOICE%", "%filled%", "%zzz%"):
+                    got = index.candidates("biz.emails", "said", pattern)
+                    self.assertIn(got["status"], ("some", "none", "all"))
+                    truth = {h for (h,) in w.execute(
+                        "SELECT handle FROM biz.emails WHERE said ILIKE %s", (pattern,))}
+                    if got["status"] == "all":
+                        continue
+                    cond = cd.recheck_sql(got["as_of"], "e")
+                    found = {h for (h,) in w.execute(
+                        f"SELECT handle FROM biz.emails e WHERE (e.handle = ANY(%s) OR {cond}) "
+                        "AND e.said ILIKE %s", (got.get("handles") or [], pattern))}
+                    self.assertEqual(found, truth, pattern)
+                    item_time = {h for (h,) in w.execute(   # the old cut-off: misses rows
+                        "SELECT handle FROM biz.emails e WHERE (e.handle = ANY(%s) OR "
+                        "e.received_at > now() - interval '1 hour') AND e.said ILIKE %s",
+                        (got.get("handles") or [], pattern))}
+                    if pattern == "%invoice 1060%":
+                        self.assertTrue({"late", "early", "m1"} <= truth)
+                        self.assertFalse({"late", "early"} <= item_time)
+        for bad in ({"column": "received_at", "snapshot": "1:2:"}, "2026-11-23",
+                    {"column": cd.WRITE_STAMP, "snapshot": "1:2:'; DROP"}):
+            with self.assertRaises(ValueError):
+                cd.recheck_sql(bad)
+
+
+class PackedTest(unittest.TestCase):
+    def test_round_trip_every_list(self):
+        from operating.sealed_search import packed
+        rng = np.random.default_rng(2)
+        lists = [np.array([], np.int64), np.array([0]), np.array([65535]), np.array([0, 65535]),
+                 np.array([65534, 131069]), np.array([2 ** 32 - 1])]
+        for _ in range(200):
+            n = int(rng.integers(0, 300))
+            step = int(rng.choice([1, 50, 70000, 3_000_000]))
+            lists.append(np.unique(rng.integers(0, max(1, n * step), size=n)))
+        starts = np.zeros(len(lists) + 1, dtype=np.int64)
+        np.cumsum([len(x) for x in lists], out=starts[1:])
+        enc = packed.encode(starts, np.concatenate(lists))
+        p = packed.Packed(**enc)
+        for k, want in enumerate(lists):
+            np.testing.assert_array_equal(p.get(k), want)
+        np.testing.assert_array_equal(p.all(), np.concatenate(lists))
+        with self.assertRaises(ValueError):
+            packed.encode(np.array([0, 2]), np.array([5, 3]))

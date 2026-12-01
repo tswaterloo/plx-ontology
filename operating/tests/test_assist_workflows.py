@@ -176,6 +176,69 @@ class PlainLanguageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             aw.validate_trigger("schedule", {"cadence": "weekly", "weekday": "funday", "hour": 8})
 
+    def test_custom_switch_prompts_active_window_cooldown_and_custom_days(self):
+        # 1. PO more than 3 days late + weekdays 8am-5pm hybrid active window
+        p1 = aw.parse_plain_language("Follow up on any PO more than 3 days late, weekdays 8am-5pm")
+        self.assertEqual(p1["trigger_kind"], "event")
+        self.assertEqual(p1["trigger"]["event"], "po_late")
+        self.assertEqual(p1["trigger"]["days_late"], 3)
+        self.assertEqual(p1["trigger"]["active_window"]["start"], "08:00")
+        self.assertEqual(p1["trigger"]["active_window"]["end"], "17:00")
+        self.assertEqual(len(p1["trigger"]["active_window"]["days"]), 5)
+        self.assertEqual(p1["autonomy_mode"], "confirm")
+
+        # 2. QC hold escalation watch
+        p2 = aw.parse_plain_language("Watch Teams & mail for QC hold escalations and prepare a summary right away")
+        self.assertEqual(p2["trigger_kind"], "event")
+        self.assertEqual(p2["trigger"]["event"], "qc_hold")
+
+        # 3. Monday 7:30am overdue receivables briefing
+        p3 = aw.parse_plain_language("Draft Monday 7:30am overdue receivables briefing")
+        self.assertEqual(p3["trigger_kind"], "schedule")
+        self.assertEqual(p3["trigger"]["cadence"], "weekly")
+        self.assertEqual(p3["trigger"]["weekday"], "monday")
+        self.assertEqual((p3["trigger"]["hour"], p3["trigger"]["minute"]), (7, 30))
+
+        # 4. Metric threshold alert
+        p4 = aw.parse_plain_language("Alert me when a top customer's 90-day orders drop over 20%")
+        self.assertEqual(p4["trigger_kind"], "event")
+        self.assertEqual(p4["trigger"]["event"], "metric_threshold")
+        self.assertEqual(p4["trigger"]["threshold"], "20%")
+
+        # 5. Custom days schedule + active window + cooldown validation
+        clean = aw.validate_trigger("schedule", {
+            "cadence": "custom_days",
+            "days": ["Mon", "Wed", "Fri"],
+            "hour": 9,
+            "minute": 15,
+            "active_window": {"days": ["monday", "wednesday", "friday"], "start": "08:00", "end": "17:00"},
+            "cooldown_minutes": 120,
+        })
+        self.assertEqual(clean["days"], ["monday", "wednesday", "friday"])
+        self.assertEqual(clean["cooldown_minutes"], 120)
+        self.assertIn("Mon, Wed, Fri", aw.describe_trigger("schedule", clean))
+        self.assertIn("max once per 2h", aw.describe_trigger("schedule", clean))
+
+        # 6. in_active_window check in US Eastern (Monday 10:00 AM EST = 15:00 UTC vs 8:00 PM EST = 01:00 UTC Tue)
+        mon_10am_est = dt.datetime(2026, 11, 30, 15, 0, tzinfo=dt.timezone.utc)
+        mon_8pm_est = dt.datetime(2026, 12, 1, 1, 0, tzinfo=dt.timezone.utc)
+        self.assertTrue(aw.in_active_window(clean, mon_10am_est))
+        self.assertFalse(aw.in_active_window(clean, mon_8pm_est))
+
+        # 7. Dry-run preview (read-only, no DB needed)
+        dr = aw.dry_run_workflow(
+            None, ANN,
+            name="Late PO switch",
+            instruction="Follow up on late POs",
+            trigger_kind="schedule",
+            trigger={"cadence": "weekdays", "hour": 8, "minute": 0},
+            autonomy_mode="confirm",
+            now=mon_10am_est,
+        )
+        self.assertTrue(dr["ok"])
+        self.assertIsNotNone(dr["next_run_at"])
+        self.assertEqual(dr["autonomy_mode"], "confirm")
+
 
 class WorkflowPgCase(unittest.TestCase):
     @classmethod
@@ -265,6 +328,19 @@ class WorkflowPgCase(unittest.TestCase):
                          source_kind="template", source_ref=tpl["template_id"])
         twf = aw.fold(aw.rows_of(self.pg, twid))
         self.assertEqual((twf["source_kind"], twf["source_ref"]), ("template", "late-pos-weekly"))
+
+        # Chain routine mapping: known event -> event trigger, unknown event -> manual (never 422)
+        ev_built = aw.from_routine({
+            "routine_id": "r2", "kind": "po_chase", "description": "Chase late PO",
+            "trigger": {"relation": "chain", "event": "alert:po_late", "supplier": "Croda"},
+        })
+        self.assertEqual(ev_built["trigger_kind"], "event")
+        self.assertEqual(ev_built["trigger"], {"event": "po_late", "supplier": "Croda"})
+        man_built = aw.from_routine({
+            "routine_id": "r3", "kind": "custom_step", "description": "Do step",
+            "trigger": {"relation": "chain", "event": "unknown:custom_act"},
+        })
+        self.assertEqual((man_built["trigger_kind"], man_built["trigger"]), ("manual", {}))
 
     def test_schedule_trigger_fires_once_per_slot_and_respects_pause_and_stop(self):
         # Created Sunday 2026-11-29 12:00 UTC (7:00 AM ET)

@@ -18,6 +18,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from operating import card_actions as ca
 from operating import instruct_files as files
 from operating.card_text import mask_served
+from operating.crypto import app_seal
 from operating.doc_render import without_doubt_marks
 from operating.file_modes import keep_private
 
@@ -114,7 +115,11 @@ class _DraftStore:
     def put(self, reader_key: str, card_id: str, entry: Mapping[str, Any]) -> None:
         with self._lock:
             data = self._read()
-            data[card_id] = {**entry, "reader": reader_key}
+            # on: the card sealed whole, the reader kept plain for the door in ``get``
+            sealed = app_seal.seal_row(app_seal.STATE_EMAIL_DRAFTS, {
+                "entry": dict(entry), "reader": reader_key, "card_id": card_id})["entry"]
+            data[card_id] = ({"sealed": sealed, "reader": reader_key} if isinstance(sealed, str)
+                             else {**entry, "reader": reader_key})
             self._write(data)
 
     def get(self, reader_key: str, card_id: str) -> Optional[dict[str, Any]]:
@@ -122,7 +127,55 @@ class _DraftStore:
             row = self._read().get(card_id)
         if not isinstance(row, Mapping) or row.get("reader") != reader_key:
             return None
+        if set(row) == {"sealed", "reader"}:   # sealed when kept (app_seal): opened after the door
+            opened = app_seal.open_one(app_seal.STATE_EMAIL_DRAFTS, "entry",
+                                       f"{reader_key}|{card_id}", row["sealed"])
+            if not isinstance(opened, Mapping):
+                raise app_seal.SealedUnreadable("an email draft did not open to a card")
+            return {**opened, "reader": row["reader"]}
         return dict(row)
+
+
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_MD_HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_MD_BOLD_RE = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+_MD_ITALIC_RE = re.compile(r"(?<!\w)(\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _markdown_to_plain(text: str) -> str:
+    """Convert Markdown formatting (headings, bold/italic, inline code, links, pipe tables,
+    fenced code blocks) into clean plain text suitable for plain-text email bodies."""
+    if not text:
+        return ""
+    out_lines: list[str] = []
+    for raw_line in text.splitlines():
+        s = raw_line.rstrip()
+        if s.lstrip().startswith("```"):
+            continue
+        if _MD_TABLE_SEP_RE.match(s) or _MD_HR_RE.match(s):
+            continue
+        m_h = _MD_HEADING_RE.match(s)
+        if m_h:
+            s = m_h.group(1).strip()
+        elif "|" in s and s.strip().startswith("|") and s.strip().endswith("|"):
+            cells = [c.strip() for c in s.strip().strip("|").split("|")]
+            s = " | ".join(cells)
+        else:
+            s = re.sub(r"^(\s*)\*\s+", r"\1- ", s)
+            s = re.sub(r"^\s*>\s?", "", s)
+        s = _MD_LINK_RE.sub(lambda m: f"{m.group(1)} ({m.group(2)})" if m.group(2).startswith(("http://", "https://")) else m.group(1), s)
+        s = _MD_CODE_RE.sub(r"\1", s)
+        s = _MD_BOLD_RE.sub(r"\2", s)
+        s = _MD_STRIKE_RE.sub(r"\1", s)
+        s = _MD_ITALIC_RE.sub(r"\2", s)
+        out_lines.append(s)
+    plain = "\n".join(out_lines)
+    plain = re.sub(r"\n{3,}", "\n\n", plain)
+    return plain.strip()
 
 
 class BriefEmailMixin:
@@ -169,8 +222,10 @@ class BriefEmailMixin:
                 ch._check_shape(raw_chart)
                 cleaned = _clean_chart(dict(raw_chart), scrub)
                 ch._check_shape(cleaned)
-            except (ch.NotDrawn, ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (ch.NotDrawn, ValueError) as exc:
                 raise UserFacing("invalid_request", f"The chart could not be built: {exc}", 422) from None
+            except (KeyError, TypeError, AttributeError):
+                raise UserFacing("invalid_request", "The chart data is missing a required field or has an invalid format.", 422) from None
             charts.append(cleaned)
         citations = [
             _clean_strings(dict(c), scrub)
@@ -199,8 +254,10 @@ class BriefEmailMixin:
                         ]
                         doc_body += "\n\n## Sources and statements\n" + "\n".join(cite_lines)
                     data = files.make(fmt, doc_body, charts=charts)
-            except (ch.NotDrawn, files.FileRefused, ValueError, KeyError, TypeError) as exc:
+            except (ch.NotDrawn, files.FileRefused, ValueError) as exc:
                 raise UserFacing("invalid_request", f"The attachment could not be built: {exc}", 422) from None
+            except (KeyError, TypeError):
+                raise UserFacing("invalid_request", "The attachment could not be built because part of the brief data is invalid.", 422) from None
             if len(data) > ca.MAX_ATTACHMENT_BYTES:
                 raise UserFacing("attachment_too_large",
                                  "The attached chart or brief is larger than 3 MB and cannot be emailed.", 422)
@@ -214,14 +271,18 @@ class BriefEmailMixin:
         # Build the plain-text email body (summary + chart source notes + attachment line)
         parts: list[str] = []
         if summary:
-            parts.append(summary)
+            plain_summary = _markdown_to_plain(summary)
+            if plain_summary:
+                parts.append(plain_summary)
         if charts:
             from operating import chart_ooxml as ox
             for chart in charts:
                 try:
                     note_lines = [ln for ln in ox.provenance(chart) if not ln.startswith("Statement: ")]
-                except (ValueError, KeyError, TypeError) as exc:
+                except ValueError as exc:
                     raise UserFacing("invalid_request", f"The chart could not be built: {exc}", 422) from None
+                except (KeyError, TypeError):
+                    raise UserFacing("invalid_request", "The chart data is missing a required field or has an invalid format.", 422) from None
                 ctitle = str(chart.get("title") or "Chart")
                 parts.append(f"{ctitle}: " + " ".join(note_lines))
         if attachment_name:

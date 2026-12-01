@@ -2,7 +2,7 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { beginAuthCheck, devLogin, getAuthConfig, getMe, logout, setBundlePrincipal, setTokenProvider, settleAuth } from "@/lib/api";
+import { beginAuthCheck, devLogin, getAuthConfig, getMe, logout, onUnauthorized, setBundlePrincipal, setTokenProvider, settleAuth } from "@/lib/api";
 import { ApiError, plainError } from "@/lib/errors";
 import { safeNext } from "@/lib/format";
 import { clearPending } from "@/lib/pending";
@@ -43,6 +43,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [redirectNext, setRedirectNext] = useState<string | null>(null);
   const configRef = useRef<AuthConfig | null>(null);
   const principalRef = useRef<string | null>(null);
+  const statusRef = useRef<AuthState["status"]>("loading");
+  const refreshRunRef = useRef(0);
+  const pathname = usePathname();
 
   // Any page an access link opens: take the #ticket= out of the URL first.
   useLayoutEffect(() => captureTicket(), []);
@@ -50,14 +53,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => startReadStore(), []);
 
   useEffect(() => {
+    statusRef.current = state.status;
     const principal = state.status === "signed-in" ? state.me.principal : null;
     principalRef.current = principal;
     setSavedUser(principal);
   }, [state]);
 
+  // If an active session's Entra token or cookie expires mid-visit (e.g. after 60-90 min),
+  // any settled 401 transitions immediately to signed-out -> /signin instead of trapping the user
+  // on a frozen page of skeletons/errors.
+  useEffect(() => {
+    return onUnauthorized(() => {
+      if (statusRef.current !== "signed-in") return;
+      const cfg = configRef.current;
+      if (!cfg) return;
+      if (cfg.mode === "entra") {
+        setTokenProvider(null);
+        void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
+      }
+      resetSessionCaches();
+      setBundlePrincipal(null);
+      setState({ status: "signed-out", config: cfg });
+    });
+  }, []);
+
+  // Open the long-lived SSE push stream only once signed in and inside the app (never on /signin
+  // right before navigating away to the workspace).
+  useEffect(() => {
+    if (state.status === "signed-in" && pathname !== "/signin") {
+      startEvents();
+    }
+  }, [state.status, pathname]);
+
   const refresh = useCallback(() => {
+    const runId = ++refreshRunRef.current;
     const c = new AbortController();
     beginAuthCheck();
+    // Safety watchdog: never leave the entire app stuck in "loading" if MSAL/network stalls.
+    const watchdog = setTimeout(() => {
+      if (c.signal.aborted) return;
+      c.abort();
+      if (refreshRunRef.current === runId) settleAuth();
+      setBundlePrincipal(null);
+      const cfg = configRef.current;
+      if (cfg?.mode === "entra") {
+        setTokenProvider(null);
+        void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
+        setState({ status: "signed-out", config: cfg });
+      } else {
+        setState({ status: "error", config: cfg, message: "Sign-in check took too long. Please try again." });
+      }
+    }, 6500);
     (async () => {
       let config = configRef.current;
       try {
@@ -67,15 +113,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (config.mode === "entra") {
           if (!config.entra) {
+            setBundlePrincipal(null);
             settleAuth();
             setState({ status: "error", config, message: plainError(new ApiError(503, "not_served")) });
             return;
           }
           const msal = await import("@/lib/msal");
           const start = await msal.startEntra(config.entra);
+          if (c.signal.aborted) return;
           if (start.next) setRedirectNext(safeNext(start.next));
           if (!start.account) {
             setTokenProvider(null);
+            setBundlePrincipal(null);
+            settleAuth();
+            setState({ status: "signed-out", config });
+            return;
+          }
+          // Pre-acquire the access token once before waking waiting page reads so 12 parallel
+          // Home/Sidebar requests never stampede acquireTokenSilent or hang on an expired session.
+          const tok = await msal.entraToken();
+          if (c.signal.aborted) return;
+          if (!tok) {
+            msal.clearEntraActiveAccount();
+            setTokenProvider(null);
+            setBundlePrincipal(null);
             settleAuth();
             setState({ status: "signed-out", config });
             return;
@@ -108,13 +169,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // what this tab kept for anyone else (also across a reload) is dropped before Home reads
         setBundlePrincipal(me.principal);
         storeMayDraw();   // the desktop store's answers may be drawn now that /api/me has answered
-        startEvents();  // the session's push stream: open pages and kept reads move with the server
         setState({ status: "signed-in", config, me });
       } catch (e) {
         settleAuth();
         if (c.signal.aborted) return;
         setBundlePrincipal(null);   // nobody is known: nothing kept for anyone is shown
         if (e instanceof ApiError && e.status === 401 && config) {
+          if (config.mode === "entra") {
+            setTokenProvider(null);
+            void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
+          }
           if (principalRef.current !== null) resetSessionCaches();   // the session ended
           setBundlePrincipal(null);
           setState({ status: "signed-out", config });
@@ -124,9 +188,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         } else {
           setState({ status: "error", config, message: plainError(e) });
         }
+      } finally {
+        clearTimeout(watchdog);
+        if (refreshRunRef.current === runId) settleAuth();
       }
     })();
-    return () => c.abort();
+    return () => {
+      clearTimeout(watchdog);
+      c.abort();
+    };
   }, []);
 
   const [signOutError, setSignOutError] = useState<string | null>(null);
@@ -184,7 +254,7 @@ export function useAuth() {
 
 /** Sends a signed-out visitor to /signin, keeping where they were going. Fails closed. */
 export function RequireAuth({ children, fallback }: { children: React.ReactNode; fallback: React.ReactNode }) {
-  const { state } = useAuth();
+  const { state, refresh } = useAuth();
   const router = useRouter();
   const path = usePathname();
   const [hydrated, setHydrated] = useState(false);
@@ -192,11 +262,32 @@ export function RequireAuth({ children, fallback }: { children: React.ReactNode;
     setHydrated(true);
   }, []);
   useEffect(() => {
-    if (state.status === "signed-out") {
-      const next = typeof window !== "undefined" ? window.location.pathname + window.location.search : path;
-      router.replace(`/signin?next=${encodeURIComponent(next)}`);
-    }
+    if (state.status !== "signed-out") return;
+    const next = typeof window !== "undefined" ? window.location.pathname + window.location.search : path;
+    const target = `/signin?next=${encodeURIComponent(next)}`;
+    router.replace(target);
+    // Hard-navigation fallback if Next.js App Router aborts or stalls the client transition.
+    const t = setTimeout(() => {
+      if (typeof window !== "undefined" && window.location.pathname !== "/signin") {
+        window.location.replace(target);
+      }
+    }, 400);
+    return () => clearTimeout(t);
   }, [state.status, router, path]);
+  if (state.status === "error") {
+    return (
+      <div className="mx-auto max-w-[460px] px-6 py-16">
+        <div className="rounded-[16px] border border-[var(--w-line)] bg-[var(--w-canvas)] p-6 shadow-sm">
+          <h2 className="text-[17px] font-semibold text-[var(--w-ink)]">Could not check your session</h2>
+          <p className="mt-2 text-[14px] leading-5 text-[var(--w-ink-2)]">{state.message}</p>
+          <div className="mt-4 flex items-center gap-2.5">
+            <button type="button" onClick={refresh} className="btn btn-primary">Try again</button>
+            <a href="/signin" className="btn">Go to sign in</a>
+          </div>
+        </div>
+      </div>
+    );
+  }
   // Loading renders the page at once so its reads start with the sign-in check, not after it;
   // a refused check (signed-out) replaces it with the fallback and goes to sign-in.
   // Defer the window-only ticketComing() branch until after hydration so SSR and client match.

@@ -31,7 +31,7 @@ def customer(w: World, name: str = "SYNTH Customer") -> str:
     return w.obj("Customer", {"name": name}, audience="api:customers")
 
 
-def order(w: World, who: str | None, *, placed: str, total: str | None = "1000",
+def order(w: World, who: str | None, *, placed: str, total: str | None = "5000",
           currency: str | None = "CAD", required: str | None = None, status: str = "Open",
           binding: str = "portal.sage_oe_order_header", audience: str = "api:portal",
           price: str | None = None) -> str:
@@ -103,24 +103,24 @@ class CeoSignals(Engine):
         steady = customer(w, "SYNTH Steady")
         for i in range(4):
             order(w, steady, placed=day(120 + 50 * i))
-        order(w, steady, placed=day(20), total="600")
-        order(w, steady, placed=day(30), total="600")
-        small = customer(w, "SYNTH Small")                                # below the median
+        order(w, steady, placed=day(20), total="3000")
+        order(w, steady, placed=day(30), total="3000")
+        small = customer(w, "SYNTH Small")                                # below the materiality floor
         for i in range(4):
-            order(w, small, placed=day(130 + 40 * i), total="10")
+            order(w, small, placed=day(130 + 40 * i), total="1100")
         usd = customer(w, "SYNTH Other")                                  # its own currency
         for i in range(4):
-            order(w, usd, placed=day(140 + 30 * i), total="1000", currency="USD")
-        order(w, usd, placed=day(40), total="900", currency="USD")
+            order(w, usd, placed=day(140 + 30 * i), total="5000", currency="USD")
+        order(w, usd, placed=day(40), total="4500", currency="USD")
         summary = self.run_rules(w)
         self.assertEqual(summary["detectors"][ceo.DEMAND], "complete")
         (gap,) = self.kinds(ceo.DEMAND)
         self.assertEqual(gap["object_id"], drop)
         self.assertEqual(gap["summary"],
-                         "Orders down 90%: 100 CAD on 1 order in the last 90 days against a "
-                         "run-rate of 986.3 CAD per 90 days (4000 CAD on 4 orders in the 365 "
+                         "Orders down 98%: 100 CAD on 1 order in the last 90 days against a "
+                         "run-rate of 4931.51 CAD per 90 days (20000 CAD on 4 orders in the 365 "
                          "days before) (SYNTH Customer)")
-        self.assertEqual(gap["event"]["amount"], {"value": "886.3", "currency": "CAD",
+        self.assertEqual(gap["event"]["amount"], {"value": "4831.51", "currency": "CAD",
                                                   "basis": "demand_shortfall"})
         self.assertEqual(sorted(gap["event"]["orders_recent"] + gap["event"]["orders_baseline"]),
                          sorted(orders))
@@ -131,12 +131,12 @@ class CeoSignals(Engine):
         w = World()
         quiet = customer(w, "SYNTH Quiet")
         for i in range(4):
-            order(w, quiet, placed=day(120 + 50 * i), total="1000")
+            order(w, quiet, placed=day(120 + 50 * i), total="5000")
         # another customer with a recent order keeps the source current
         steady = customer(w, "SYNTH Steady")
         for i in range(4):
-            order(w, steady, placed=day(120 + 50 * i), total="1000")
-        order(w, steady, placed=day(10), total="1000")
+            order(w, steady, placed=day(120 + 50 * i), total="5000")
+        order(w, steady, placed=day(10), total="5000")
         summary = self.run_rules(w, rules=[ceo.DEMAND])
         self.assertEqual(summary["detectors"][ceo.DEMAND], "complete")
         (gap,) = self.kinds(ceo.DEMAND)
@@ -478,7 +478,7 @@ class CeoSignals(Engine):
         self.assertEqual(len(self.kinds(ceo.DEMAND)), 1)
         self.assertEqual(self.kinds(ceo.DEMAND, held=NO_FINANCE), [])
         self.assertEqual(self.kinds(ceo.DEMAND, may_read=lambda k: k != "api:portal"), [])
-        self.assertNotIn("986.3", str(self.read(held=NO_FINANCE)))
+        self.assertNotIn("4931.51", str(self.read(held=NO_FINANCE)))
 
     def test_each_signal_stops_at_its_own_window(self):
         w = World()

@@ -34,9 +34,9 @@ from . import drafts
 
 SCHEMA = "plx-record-pack/v1"
 MAX_DOCS = 50          # documents one source read lists (plx.documents' page)
-MAX_LINKED = 12        # linked records whose documents are read too
-MAX_PER_FAMILY = 3
-MAX_TITLE = 120
+MAX_LINKED = 40        # linked records whose documents are read too
+MAX_PER_FAMILY = 15
+MAX_TITLE = 200
 SOURCES = ["graph_mail", "sharepoint", "original"]
 
 # What a document's title says it is (first match wins; ``\b`` word bounds, any case).

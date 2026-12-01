@@ -1,0 +1,7 @@
+# plx_aead: open and seal Workbench comms envelopes in sessions the API loaded the key into
+comment = 'PLX Workbench: in-database opening of comms envelope-v1 values (AES-256-GCM)'
+default_version = '1.0'
+module_pathname = '$libdir/plx_aead'
+relocatable = false
+schema = public
+superuser = true

@@ -115,16 +115,15 @@ class ViewAsApi(unittest.TestCase):
         home = self.owner.get("/api/home", headers=as_vince)
         self.assertEqual(home.status_code, 200)
         self.assertEqual(home.json()["greeting_name"], "Vince")
-        # Home's bundle as him: the parts view-as may read, each his; the sidebar (his own
-        # recent questions) refused as its route is; a person who may not view gets nothing
+        # Home's bundle as him: every read-only part view-as may read, each his
         bundle = self.owner.get("/api/home/bundle", headers=as_vince)
         self.assertEqual(bundle.status_code, 200, bundle.text)
         parts = bundle.json()["parts"]
         self.assertEqual(parts["home"]["body"]["greeting_name"], "Vince")
-        self.assertEqual(parts["sidebar"]["status"], 403)
-        self.assertEqual(self.owner.get("/api/sidebar", headers=as_vince).status_code, 403)
+        self.assertEqual(parts["sidebar"]["status"], 200)
+        self.assertEqual(self.owner.get("/api/sidebar", headers=as_vince).status_code, 200)
         self.assertTrue(all(parts[n]["status"] == 200 for n in
-                            ("home", "briefing", "late", "suggestions", "replies", "approvals")))
+                            ("home", "sidebar", "briefing", "late", "suggestions", "replies", "approvals")))
         served = self.backend.readers[-1]
         self.assertTrue(served.session.view_as)
         self.assertEqual(served.session.principals, {f"employee:{VINCE}"})
@@ -147,12 +146,18 @@ class ViewAsApi(unittest.TestCase):
                 self.assertEqual(got.status_code, 403)
                 self.assertEqual(got.json()["error"]["code"], "view_as_refused")
         self.assertEqual(self.backend.work_log.events(reader=None)[1], 0)
-        # beyond My work, alerts and drafts: refused, not the owner's own page
-        for path in ("/api/work-log", "/api/object/po/PO-90412", "/api/me"):
+        # read-only workspace views pass View-As as him (never 403 view_as_refused)
+        for path in ("/api/work-log", "/api/records/views", "/api/templates",
+                     "/api/ask/chats", "/api/actions/log"):
+            self.assertEqual(self.owner.get(path, headers=as_vince).status_code, 200, path)
+        for path in ("/api/object/po/PO-90412", "/api/insights"):
+            self.assertNotEqual(self.owner.get(path, headers=as_vince).status_code, 403, path)
+        # owner/identity/write-intent endpoints stay strictly refused, never the owner's own page
+        for path in ("/api/me", "/api/ops/status", "/api/feedback"):
             self.assertEqual(self.owner.get(path, headers=as_vince).status_code, 403, path)
         # every view and every refusal is audited, the file the owner's alone
         rows = self.audit()
-        self.assertEqual(len(rows), 2 + 6 + 3 + 2)   # + the bundle and the refused sidebar
+        self.assertEqual(len(rows), 2 + 6 + 7 + 3 + 2)   # + the bundle, read-only routes, refusals and sidebar
         self.assertEqual({r["viewed"] for r in rows}, {vince})
         self.assertEqual({r["viewer"] for r in rows}, {viewer_for("staff:owner")})
         # a person who may not view anyone gets nothing from the bundle either

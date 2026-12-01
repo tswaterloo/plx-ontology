@@ -268,6 +268,22 @@ def write(dsn: str, made: Mapping[str, Sequence[Mapping[str, Any]]],
                                       r["sum"], r["as_of"]])
             if door.present(conn, schema):
                 door.recount(conn, schema, "measure_values")
+                page_schema = f"{schema}_page"
+                has_page_schema = conn.execute(
+                    "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+                    (page_schema,)).fetchone() is not None
+                if has_page_schema:
+                    has_view = conn.execute(
+                        "SELECT to_regclass(%s)", (f"{page_schema}.measure_values",)
+                    ).fetchone()[0] is not None
+                    if not has_view:
+                        from operating.pg import sql_views
+                        sql_views.put(conn, f"{page_schema}.measure_values",
+                                      door.measure_values_ddl(conn, schema, page_schema))
+                        conn.execute(
+                            f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
+                            f"'plx_page_reader') THEN EXECUTE 'GRANT SELECT ON "
+                            f"{page_schema}.measure_values TO plx_page_reader'; END IF; END $$")
 
 
 # ---------------------------------------------------------------------- stored drill (GI5)
@@ -380,6 +396,43 @@ def _compare_periods(m: Mapping[str, Any], period: Any, against: Any, days: Any
     return cur_keys, prev_keys, full_keys, earliest, said
 
 
+def _parse_iso_ts(value: Any) -> Any:
+    import datetime as dt
+    if isinstance(value, dt.datetime):
+        return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _view_newer_than_stored(conn: Any, view: str, stored_as_of: Any,
+                            *, grace_seconds: float = 60.0) -> bool:
+    """True when ``view_state`` shows ``view`` was rebuilt strictly after ``stored_as_of``
+    (beyond ``grace_seconds``), meaning ``measure_values`` lags the underlying business view
+    and callers should fall back to the live statement rather than serve stale numbers."""
+    stored_dt = _parse_iso_ts(stored_as_of)
+    if stored_dt is None or not view:
+        return False
+    try:
+        if conn.execute("SELECT to_regclass('view_state')").fetchone()[0] is None:
+            return False
+        row = conn.execute(
+            "SELECT built_at FROM view_state WHERE view = %s", (view,)
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - best-effort freshness guard; unreadable view_state keeps stored read
+        return False
+    if not row or not row[0]:
+        return False
+    built_dt = _parse_iso_ts(row[0])
+    if built_dt is None:
+        return False
+    return (built_dt - stored_dt).total_seconds() > grace_seconds
+
+
 def stored_compare(pg: Any, door: Any, measure_id: str, *, by: str | None = None,
                    period: str | None = None, against: str | None = None,
                    days: int | None = None, why: bool = False,
@@ -449,6 +502,10 @@ def stored_compare(pg: Any, door: Any, measure_id: str, *, by: str | None = None
             f"SELECT period, dims, n, sum, as_of, cardinality(withheld) > 0 "
             f"FROM measure_values WHERE measure = %s AND version = %s AND period = ANY(%s) "
             f"{where_dim}", params).fetchall()
+        if got:
+            min_as_of = min((r[4] for r in got if r[4] is not None), default=None)
+            if _view_newer_than_stored(conn, m["view"], min_as_of):
+                return None
         return got
 
     scoped_door = Door(door.grant)
@@ -582,6 +639,99 @@ def stored_compare(pg: Any, door: Any, measure_id: str, *, by: str | None = None
             "unread_cells", "data_from", "covered", "change", "share_of_change_pct", "incomplete"]
     return {"columns": cols, "rows": [[_fmt(r.get(c)) for c in cols] for r in comp],
             "period": period_text, "as_of": _fmt(as_of), "source": "stored"}
+
+
+def stored_series(pg: Any, door: Any, measure_id: str, *, months: int = 12,
+                  seconds: float = 5.0) -> dict[str, Any] | None:
+    """Answer a catalogue measure's default tile series (monthly series over the last
+    ``months`` months for dated measures, or ``period = 'now'`` for undated snapshot
+    measures) from ``biz_page.measure_values`` through the reader's door
+    (``scoped_read(..., person=True)``). Returns ``{"columns", "rows", "as_of",
+    "truncated": False, "source": "stored"}`` matching ``read_sql``'s row shape, or None
+    when the stored table cannot answer it completely (e.g. unserved measure, ``dclasses``
+    set, masked cells, custom ``tile_by``, uncovered history)."""
+    import datetime as dt
+    from operating import measures as M
+    from operating.ontology_tools_sql import Door, ToolError, scoped_read
+    m = M.typed().get(measure_id)
+    if m is None or m.get("tile_by"):
+        return None
+    if servable(m, "class") is not None:
+        return None
+    dated = bool(m.get("date"))
+    if dated:
+        try:
+            if not M._is_day_column(m["view"], m["date"]):
+                return None
+        except (ToolError, ValueError, KeyError):
+            return None
+        today = M.business_today()
+        cur_first = dt.date(today.year, today.month, 1)
+        start_first = M._months_on(cur_first, -(max(1, int(months)) - 1))
+        wanted_months = [M._months_on(start_first, i) for i in range(max(1, int(months)))]
+        wanted_keys = [f"month:{d.year:04d}-{d.month:02d}" for d in wanted_months]
+    else:
+        wanted_keys = ["now"]
+    ver = M.version(m)
+    fn, _dist, _col = parse_value(m["value"])
+    rate = M.is_rate(m)
+    per = m.get("per") or ""
+
+    def work(conn: Any) -> Any:
+        decided = getattr(scoped_door, "decided", None) or {}
+        if "measure_values" in (decided.get("refused") or ()):
+            return None
+        settings = decided.get("settings") or {}
+        if settings.get("plx.dclasses") not in (None, "", "{}"):
+            return None
+        if conn.execute("SELECT to_regclass('measure_values')").fetchone()[0] is None:
+            return None
+        got = conn.execute(
+            "SELECT period, dims, n, sum, as_of, cardinality(withheld) > 0 "
+            "FROM measure_values WHERE measure = %s AND version = %s AND period = ANY(%s) "
+            "AND (dims - '_per' - '_part') = '{}'::jsonb",
+            (measure_id, ver, wanted_keys)).fetchall()
+        if got:
+            min_as_of = min((r[4] for r in got if r[4] is not None), default=None)
+            if _view_newer_than_stored(conn, m["view"], min_as_of):
+                return None
+        return got
+
+    scoped_door = Door(door.grant)
+    try:
+        raw = scoped_read(pg, scoped_door, work, seconds, person=True)
+    except ToolError:
+        return None
+    if not raw or any(r[5] for r in raw):
+        return None
+
+    as_of = min((r[4] for r in raw if r[4] is not None), default=None)
+    buckets: dict[tuple[str, Any], dict[str, list[Any]]] = {}
+    for p, dims_val, n_val, s_val, _as_of, _wh in raw:
+        d = dims_val if isinstance(dims_val, Mapping) else json.loads(dims_val or "{}")
+        part = d.get("_part", "den")
+        per_v = (d.get("_per") or None) if per else None
+        slot = buckets.setdefault((str(p), per_v), {})
+        acc = slot.setdefault(part, [0, None])
+        if n_val is not None:
+            acc[0] += int(n_val)
+        if s_val is not None:
+            acc[1] = (acc[1] or Decimal(0)) + Decimal(str(s_val))
+
+    cols = [*([ "month" ] if dated else []), *([per] if per else []), "value"]
+    out_rows: list[dict[str, Any]] = []
+    for (p, per_v) in sorted(
+        buckets, key=lambda kv: (kv[0], kv[1] is None, "" if kv[1] is None else str(kv[1]))
+    ):
+        val = _stored_value(buckets[(p, per_v)], fn, rate)
+        if dated:
+            month_iso = f"{p[len('month:'):]}-01" if p.startswith("month:") else p
+            cells = [month_iso, *([_fmt(per_v)] if per else []), _fmt(val)]
+        else:
+            cells = [*([_fmt(per_v)] if per else []), _fmt(val)]
+        out_rows.append({"cells": cells})
+    return {"columns": cols, "rows": out_rows, "as_of": _fmt(as_of),
+            "truncated": False, "source": "stored"}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, Database, ListChecks, Loader2, RotateCw, ShieldCheck } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, ListChecks, Loader2, RotateCw } from "@/lib/icons";
 import Link from "next/link";
 import { Related } from "@/components/related";
 import { useEffect, useState } from "react";
@@ -8,7 +8,7 @@ import { cn } from "@/lib/cn";
 import { FINAL_ERRORS, type NoticeKind } from "@/lib/errors";
 import type { TurnRequest } from "@/lib/thread";
 import { formatDate, internalType, objectHref, plural, proseMoney, readable, recordKind, recordLabel, safeHref, scrubProgressUuids, SYSTEM_LABEL, typeLabel } from "@/lib/format";
-import { fieldPairs, parseMarkdown, type Block } from "@/lib/markdown";
+import { fieldPairs, parseMarkdown, splitTables, type Block } from "@/lib/markdown";
 import { lastPick, rememberPick } from "@/lib/picks";
 import { toggleSaved, useSaved } from "@/lib/saved";
 import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types";
@@ -24,12 +24,15 @@ import { InstructionPart, type InstructAsk } from "./instruction-part";
 import { ClarifyPart, type ClarifyReply } from "./clarify-part";
 import { AskOrganizer } from "./ask-organize";
 import { AskSchedulePopover } from "./ask-schedule-popover";
+import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton } from "./ask-answer-actions";
+import { AskDisplaySwitcher } from "./ask-display-switcher";
 import { Inlines, RichText } from "./rich-text";
 import { CiteNumbers, EvidenceDrawer, SourceChips, sourceName } from "./source-chip";
 import { lateFigure, OpenRing, StatusGlyph, SystemCode } from "./ui/glyphs";
 import { ErrorNotice } from "./ui/notice";
 import { SimpleAnswer, type CanvasArtifact } from "./simple-answer";
 import { ShowAll } from "@/components/show-all";
+import { colLabel } from "@/components/answer-format";
 
 /** Server prose as a reader reads it: codes and dates in words, amounts with their currency. */
 /** Answer prose as the app writes it: money as money, every PO/SO number spaced one way
@@ -230,6 +233,43 @@ function Progress({ turn }: { turn: Turn }) {
     ...(writing ? [{ label: "Writing", state: "active" as const }] : []),
   ];
   const current = steps[steps.length - 1];
+  const priorSteps = steps.slice(0, -1);
+  const thinkingPreview = turn.phase === "thinking" ? (turn.streamed || "").trim() : "";
+  const hasDetails = priorSteps.length > 0 || Boolean(thinkingPreview);
+
+  if (!hasDetails) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="progress"
+        className="rounded-xl border border-border bg-surface/75 transition-all duration-150"
+      >
+        <div
+          data-testid="progress-summary"
+          data-pending=""
+          className="flex items-center gap-2.5 px-3.5 py-2.5 text-[12.5px] select-none"
+        >
+          <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" strokeWidth={2} aria-hidden />
+          <span className="min-w-0 flex-1 truncate font-medium text-fg">{current.label}</span>
+          {current.tiles && (
+            <span className="flex shrink-0 gap-1" aria-hidden>
+              {SEARCHED.map((x) => (
+                <SystemCode key={x} system={x} size={14} />
+              ))}
+            </span>
+          )}
+          {found && current.label !== "Writing" && (
+            <span className="shrink-0 text-[11.5px] text-muted tabular-nums">{found}</span>
+          )}
+          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint" data-testid="progress-elapsed">
+            {elapsed}s
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       role="status"
@@ -261,27 +301,30 @@ function Progress({ turn }: { turn: Turn }) {
             aria-hidden
           />
         </summary>
-        <div className="border-t border-border/60 px-3.5 py-2.5">
-          <ol className="space-y-1.5 border-l border-border pl-3 text-[12.5px] leading-5" data-pending="">
-            {steps.map((s, i) => (
-              <li key={i} className={cn("flex items-center gap-2.5", s.state === "done" ? "text-muted" : "text-fg")}>
-                {s.state === "active" ? (
-                  <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" strokeWidth={2} aria-hidden />
-                ) : (
+        <div className="space-y-2 border-t border-border/60 px-3.5 py-2.5">
+          {priorSteps.length > 0 && (
+            <ol className="space-y-1.5 border-l border-border pl-3 text-[12.5px] leading-5" data-pending="">
+              {priorSteps.map((s, i) => (
+                <li key={i} className="flex items-center gap-2.5 text-muted">
                   <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
-                )}
-                <span className={cn("min-w-0 line-clamp-2", s.state === "active" && "font-medium")}>{s.label}</span>
-                {s.tiles && (
-                  <span className="flex shrink-0 gap-1" aria-hidden>
-                    {SEARCHED.map((x) => (
-                      <SystemCode key={x} system={x} size={14} />
-                    ))}
-                  </span>
-                )}
-                <span className="sr-only">{s.state === "done" ? "(done)" : "(in progress)"}</span>
-              </li>
-            ))}
-          </ol>
+                  <span className="min-w-0 line-clamp-2">{s.label}</span>
+                  {s.tiles && (
+                    <span className="flex shrink-0 gap-1" aria-hidden>
+                      {SEARCHED.map((x) => (
+                        <SystemCode key={x} system={x} size={14} />
+                      ))}
+                    </span>
+                  )}
+                  <span className="sr-only">(done)</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          {thinkingPreview && (
+            <p className="line-clamp-3 whitespace-pre-wrap text-[12px] leading-5 text-muted">
+              {thinkingPreview}
+            </p>
+          )}
         </div>
       </details>
     </div>
@@ -302,7 +345,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
   for (const t of a.cited ?? []) {
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
     if (views.length > 0) {
-      for (const v of views) tableSet.add(v.replace(/_/g, " "));
+      for (const v of views) tableSet.add(colLabel(v));
     } else if (t.about) {
       tableSet.add(t.about);
     }
@@ -333,30 +376,27 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
 
   return (
     <details
-      className="group rounded-xl border border-border bg-surface/60 transition-colors duration-150 open:bg-surface/80"
+      className="thought group"
       data-testid="thought-process"
     >
       <summary
         data-testid="thought-process-summary"
-        className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3.5 py-2 text-[12.5px] select-none transition-colors duration-150 hover:bg-hover/60 [&::-webkit-details-marker]:hidden"
+        className="thought-summary [&::-webkit-details-marker]:hidden"
       >
-        <ListChecks className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+        <ListChecks className="size-4 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
         <span className="font-medium text-fg">Thought process</span>
-        {metaParts.length > 0 && (
-          <span className="min-w-0 flex-1 truncate text-[12px] text-muted tabular-nums">
-            {metaParts.join(" · ")}
+        {(metaParts.length > 0 || seconds) && (
+          <span className="min-w-0 truncate text-muted tabular-nums">
+            {[seconds ? `worked ${seconds}` : null, ...metaParts].filter(Boolean).join(" · ")}
           </span>
         )}
-        {seconds && (
-          <span className="shrink-0 font-mono text-[11.5px] text-faint tabular-nums">{seconds}</span>
-        )}
         <ChevronRight
-          className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90"
+          className="size-4 shrink-0 text-muted transition-transform duration-150 group-open:rotate-90"
           strokeWidth={2}
           aria-hidden
         />
       </summary>
-      <div className="space-y-3 border-t border-border/60 px-3.5 py-3 text-[12.5px]">
+      <div className="thought-body space-y-3.5">
         {stepLines.length > 0 && (
           <ol className="space-y-1.5 border-l border-border pl-3 leading-5" data-testid="thought-process-steps">
             {stepLines.map((line, i) => (
@@ -369,15 +409,12 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
         )}
         {(tables.length > 0 || objectLabels.length > 0) && (
           <div className="space-y-1.5" data-testid="thought-process-sources">
-            <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
-              <Database className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-              <span>Tables and objects consulted</span>
-            </p>
+            <p className="proof-label">Tables and records read</p>
             <div className="flex flex-wrap gap-1.5">
               {tables.map((name) => (
                 <span
                   key={`tbl-${name}`}
-                  className="inline-flex items-center rounded-md border border-border bg-bg px-2 py-0.5 text-[11.5px] font-medium text-fg"
+                  className="inline-flex items-center rounded-md bg-surface-2 px-2 py-0.5 text-[13px] font-medium text-fg"
                 >
                   {name}
                 </span>
@@ -385,7 +422,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
               {objectLabels.map((label) => (
                 <span
                   key={`obj-${label}`}
-                  className="inline-flex items-center rounded-md border border-border bg-surface-2 px-2 py-0.5 text-[11.5px] font-medium text-fg"
+                  className="inline-flex items-center rounded-md bg-surface-2 px-2 py-0.5 text-[13px] font-medium text-fg"
                 >
                   {label}
                 </span>
@@ -395,10 +432,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
         )}
         {measures.length > 0 && (
           <div className="space-y-1.5" data-testid="thought-process-measures">
-            <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
-              <ShieldCheck className="size-3 shrink-0 text-ok" strokeWidth={2} aria-hidden />
-              <span>Governed measures used</span>
-            </p>
+            <p className="proof-label">Agreed measures used</p>
             <ul className="space-y-1">
               {measures.map((m) => (
                 <li key={m.id} className="flex flex-wrap items-baseline gap-x-2 text-[12px]">
@@ -647,7 +681,7 @@ function SourceRow({ source, n, owner }: { source: Source; n: number; owner?: st
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="group grid h-8 w-full grid-cols-[14px_54px_minmax(0,1fr)] items-center gap-x-2 rounded-[3px] px-2 text-left text-[13px] hover:bg-hover cursor-pointer"
+        className="group grid h-8 w-full grid-cols-[14px_64px_minmax(0,1fr)] items-center gap-x-2 rounded-[3px] px-2 text-left text-[13px] hover:bg-hover cursor-pointer"
         aria-label={`Source ${n}: ${sys}, ${owner ? `${owner}, ` : ""}${name}`}
         title={[sys, owner, what, read].filter(Boolean).join(" · ")}
         data-testid="answer-source"
@@ -859,14 +893,17 @@ export function AnswerCard(props: CardProps) {
         question={turn.question}
         spaceLabel={turn.spaceLabel}
         busy={busy}
+        thinking={turn.phase === "thinking"}
         status={turn.status}
         progress={busy ? <Progress turn={turn} /> : turn.phase === "done" ? <ThoughtProcess turn={turn} /> : undefined}
         onAsk={props.onAsk}
         onDeeper={canDeeper ? onDeeper : undefined}
+        onRetry={turn.notice === "off" ? undefined : onRetry}
         onOpenArtifact={onOpenArtifact}
         activeArtifactId={activeArtifactId}
         noteRecord={noteRecord}
         showNote={showNote && turn.phase === "done"}
+        displayFormat={turn.request?.extra?.display_format ?? undefined}
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
       {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} />}
@@ -884,7 +921,11 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
   const ambiguous = (a?.did_you_mean ?? []).length > 0 ? [] : (u?.entities ?? []).filter((e) => e.ambiguous && (e.candidates ?? []).filter((c) => !internalType(c.type)).length > 1);
   const primary = subjects[0] ?? null;
   // before the words stream, the gate-accepted first line stands in for the answer
-  const shownText = a ? a.direct_answer : turn.streamed || turn.verdict || "";
+  const shownText = a
+    ? a.direct_answer
+    : turn.phase === "thinking"
+      ? turn.verdict || ""
+      : turn.streamed || turn.verdict || "";
   const { company, general } = splitGeneral(shownText ?? "");
   const { text, missing: missingSaid } = missingLine(company);
   const { lead, rest, composed } = splitAnswer(text, primary);
@@ -926,10 +967,25 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
     (READ_FAILED.test(a.direct_answer ?? "") || (a.not_found ?? []).some((n) => READ_FAILED.test(`${n.what ?? ""} ${n.where_it_would_live ?? ""}`)));
   const followUps = (a?.follow_ups ?? []).filter((q) => !internalWords(q));
   const proposals = a?.proposals ?? [];
-  return (
-    <CiteNumbers.Provider value={a ? numbers : null}>
-    <article className="grid min-w-0 grid-cols-1 [overflow-wrap:anywhere] gap-x-12 gap-y-8 xl:grid-cols-[minmax(0,1fr)_248px]" aria-busy={busy} data-testid="answer-card">
-      <div className="min-w-0 space-y-7">
+  const hasMdTable =
+    !busy &&
+    !!a?.direct_answer &&
+    splitTables(a.direct_answer).some(
+      (b) => b.kind === "table" && b.head.length > 0 && b.rows.length > 0,
+    );
+  const hasStructured =
+    !busy &&
+    !!a &&
+    !a.clarify &&
+    !a.assistant_unavailable &&
+    ((a.cited ?? []).some((c) => c.columns.length > 0 && c.rows.length > 0) ||
+      (a.charts ?? []).length > 0 ||
+      (a.subjects ?? []).length > 0 ||
+      (a.facts ?? []).length > 0 ||
+      hasMdTable);
+
+  const mainColumn = (
+    <div className="min-w-0 space-y-7">
         <div className="space-y-3">
           <SubjectsLine refs={refs} timeFrame={u?.time_frame} className={ledger ? "hidden" : a && refs.length ? "xl:hidden" : undefined} />
           {ambiguous.map((e, i) => (
@@ -981,7 +1037,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
                 ? (turn.error ?? "")
                 : `This answer didn't finish. ${(turn.error ?? "Try again.").replace(/^Server error\.\s*/, "")}`
             }
-            tone={turn.notice ? "notice" : "error"}
+            tone={turn.notice || FINAL_ERRORS.has(turn.error ?? "") ? "notice" : "error"}
             onRetry={turn.notice === "off" || FINAL_ERRORS.has(turn.error ?? "") ? undefined : onRetry}
           />
         )}
@@ -1081,7 +1137,23 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             <FollowUps items={followUps} onAsk={onAsk} />
           </>
         )}
-      </div>
+    </div>
+  );
+
+  return (
+    <CiteNumbers.Provider value={a ? numbers : null}>
+    <article className={cn("grid min-w-0 grid-cols-1 items-start [overflow-wrap:anywhere] gap-x-12 gap-y-8", a && !a.clarify && "xl:grid-cols-[minmax(0,1fr)_248px]")} aria-busy={busy} data-testid="answer-card">
+      {hasStructured && a ? (
+        <AskDisplaySwitcher
+          answer={a}
+          title={turn.question || undefined}
+          defaultView={turn.request?.extra?.display_format ?? "brief"}
+          briefContent={mainColumn}
+          hideBriefExportActions
+        />
+      ) : (
+        mainColumn
+      )}
 
       {/* a question asked back read nothing yet: no sources or checks to list */}
       {a && !a.clarify && (
@@ -1101,11 +1173,14 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
       )}
 
       {a && (
-        <footer className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-border/70 pt-3 xl:col-start-1">
+        <footer className="flex min-w-0 flex-wrap content-start items-center gap-1.5 self-start border-t border-border/70 pt-3 xl:col-start-1">
           <div className="order-last w-full min-w-0">
             <FreshnessLabel freshness={a.freshness} used={usedSystems} />
           </div>
+          {!a.clarify && <CopyMarkdownButton answer={a} question={turn.question} className={quietButton} />}
           {!a.clarify && <SaveButton question={turn.question} href={`/ask?c=${encodeURIComponent(a.conversation_id)}`} />}
+          {!a.clarify && <PortToChartsButton answer={a} chart={(a.charts ?? [])[0]} question={turn.question} className={quietButton} />}
+          {!a.clarify && <PortToSwitchButton answer={a} question={turn.question} className={quietButton} />}
           {!a.clarify && <AskSchedulePopover question={turn.question} spaceLabel={turn.spaceLabel} />}
           {!a.clarify && <AskOrganizer conversationId={a.conversation_id} records={a.subjects ?? []} />}
           {!a.clarify && (

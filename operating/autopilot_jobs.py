@@ -54,7 +54,7 @@ TRIAGE = "haiku"
 TRIAGE_SECONDS = 60.0
 PER_CYCLE = 16         # sessions started a cycle (the rest wait: ``job_busy``)
 PARALLEL = 3           # sessions at once (each a model process and a reader host)
-MOST = 4               # proposed changes one event may carry
+MOST = 25              # proposed changes one event or job piece may carry
 EVENT_CHARS = 30000    # of the event's text (a cut is said in the text)
 FIELDS = 60            # of its fields, each to FIELD_CHARS
 FIELD_CHARS = 2000
@@ -64,8 +64,10 @@ FEATURE = "autopilot_job"
 # the systems a job may change; mail and Teams replies are the drafts' (one item each)
 SYSTEMS = ("bc", "portal", "mc", "planner", "calendar", "sharepoint")
 # never proposed by a job: a delete (no event of a business system asks the autopilot to
-# remove a record: a person does that), a file's bytes (``plx.edit_document`` edits one)
-NOT_PROPOSED = frozenset({"file_upload", "file_replace"})
+# remove a record: a person does that) and raw in-place file replacement (``plx.edit_document``
+# edits an existing file safely). Uploading a document produced by ``plx.make_document``
+# (``file_upload`` / ``upload_document`` / ``put_file``) IS allowed and resolved via UploadDesk.
+NOT_PROPOSED = frozenset({"file_replace"})
 # a message the event calls for to someone other than its sender (ask a colleague to do
 # their part, a supplier for a quote or a document, tell a customer, pass it on to who
 # handles it): the write path's message shapes, the operation the catalogue names
@@ -161,8 +163,13 @@ def catalogue() -> list[str]:
                         ("line_id",) if operation in getattr(adapter, "LINE_UPDATES", {})
                         else ())
             elif system == "sharepoint":
-                target = ("site_id", "list_id") + (
-                    ("item_id",) if operation == "list_item_update" else ())
+                if operation == "create_folder":
+                    target = ("drive_id",)
+                elif operation in ("file_upload", "upload_document", "put_file"):
+                    target = ("drive_id", "parent_id")
+                else:
+                    target = ("site_id", "list_id") + (
+                        ("item_id",) if operation == "list_item_update" else ())
             elif operation.endswith("_create"):
                 target = ()
             fields: Sequence[str] = ()
@@ -197,7 +204,14 @@ def catalogue() -> list[str]:
                     ("notes",) if operation == "task_note"
                     else tuple(getattr(adapter, "PATCH_KEYS", ())))
             if system == "sharepoint":
-                fields = ("the list's own column names",)
+                if operation == "create_folder":
+                    fields = ("folder_path",)
+                elif operation == "file_upload":
+                    fields = ("file_id", "name")
+                elif operation in ("upload_document", "put_file"):
+                    fields = ("file_id", "name", "folder_path", "create_folders", "conflict_behavior")
+                else:
+                    fields = ("the list's own column names",)
             line = f"{system} {operation}: target {', '.join(target) or '-'}"
             if fields:
                 line += f"; change {', '.join(fields)}"
@@ -396,6 +410,26 @@ def check(tool: str, arguments: Any) -> list[str]:
     if not str(arguments.get("reason") or "").strip():
         return ["Say why in one line (reason)."]
     request = {k: v for k, v in arguments.items() if k != "citations"}
+    # A SharePoint upload proposed by a job piece carries a ``file_id`` from plx.make_document
+    # (and optionally target.beside), which prepared_area._pw_resolve resolves to the reader's
+    # verified file bytes and folder ids when the person prepares the card.
+    if system == "sharepoint" and operation in ("file_upload", "upload_document", "put_file"):
+        probe_change = dict(request["change"])
+        fid = probe_change.pop("file_id", None)
+        if fid is not None:
+            if not isinstance(fid, str) or not re.fullmatch(r"f_[0-9a-f]{24}", fid):
+                return ["sharepoint: file_id must be a file made here (plx.make_document)."]
+            probe_change.setdefault("content_b64", "cHJvYmU=")
+            probe_change.setdefault("content_type", "application/octet-stream")
+            probe_change.setdefault("name", "document.docx")
+        probe_target = dict(request["target"])
+        beside = probe_target.pop("beside", None)
+        if beside is not None:
+            if not isinstance(beside, str) or not beside.startswith("sharepoint://"):
+                return ["sharepoint: target.beside must be a sharepoint:// citation."]
+            probe_target.setdefault("drive_id", "b!probe-drive")
+            probe_target.setdefault("parent_id", "root")
+        request = {**request, "target": probe_target, "change": probe_change}
     try:
         item = pw.item_of(request, "proposal@local", "job_probe", "job")
     except pw.Refused as refused:
@@ -424,6 +458,7 @@ def _message_problems(system: str, arguments: Mapping[str, Any]) -> list[str]:
     """A proposed message's own faults: its shape as the write path builds it (recipients,
     a body, nothing the card would not show)."""
     from . import autopilot_write as aw
+    from . import autopilot_write_adapters as wa
     from . import prepared_writes as pw
     change = arguments.get("change")
     target = arguments.get("target") if arguments.get("target") is not None else {}
@@ -435,15 +470,37 @@ def _message_problems(system: str, arguments: Mapping[str, Any]) -> list[str]:
         return [f"{system}: the message needs a body."]
     if system == "mail" and not _addresses(change.get("to")):
         return ["mail: say who it goes to (to: addresses)."]
-    if system == "teams" and not (_addresses(change.get("members")) or target.get("chat_id")):
-        return ["teams: say who it goes to (members: addresses) or the chat (target chat_id)."]
+    if system == "teams" and not (
+        _addresses(change.get("members"))
+        or target.get("chat_id")
+        or (target.get("team_id") and target.get("channel_id"))
+    ):
+        return ["teams: say who it goes to (members: addresses), a chat (target chat_id), "
+                "or a channel (target team_id + channel_id)."]
     request = {k: v for k, v in arguments.items() if k != "citations"}
+    # Mail attachments proposed by a job piece name generated documents by file_id
+    # (``plx.make_document``); prepared_area._pw_resolve substitutes the reader's verified
+    # bytes when the person prepares the card.
+    if system == "mail" and "attachments" in change:
+        raw_att = change.get("attachments")
+        if not isinstance(raw_att, list) or not all(
+                isinstance(x, str) and re.fullmatch(r"f_[0-9a-f]{24}", x) for x in raw_att):
+            return ["mail: attachments must be file_id strings from plx.make_document."]
+        request = {**request, "change": {k: v for k, v in change.items() if k != "attachments"}}
     try:
         item = pw.item_of(request, "proposal@local", "job_probe", "job")
     except pw.Refused as refused:
         return refused.problems
-    if len(aw.actions_of(item)) != 1:
+    actions = aw.actions_of(item)
+    if len(actions) != 1:
         return [f"No write path for that {system} message."]
+    if system == "teams" and (target.get("chat_id") or target.get("team_id") or target.get("channel_id")):
+        adapter = wa.default_adapters({}).get(str(actions[0]["kind"]))
+        if adapter is not None:
+            try:
+                adapter.request(actions[0])
+            except wa.AdapterRefused as refused:
+                return refused.problems
     return []
 
 

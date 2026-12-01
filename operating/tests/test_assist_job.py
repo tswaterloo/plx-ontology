@@ -304,5 +304,120 @@ class Outbound(unittest.TestCase):
         self.assertEqual((kept, len(back)), ([], 1))
 
 
+class WebLinkAndAccessTests(unittest.TestCase):
+    def _bare_sessions(self):
+        class _People:
+            directory = {"exec@plx.example": "oid-exec", "alex@plx.example": "oid-alex"}
+
+            class guard:
+                @staticmethod
+                def is_excluded(oid):
+                    return oid == "oid-exec"
+
+            @staticmethod
+            def identity_clear(address):
+                return address == "alex@plx.example"
+
+        sess = object.__new__(aj.Sessions)
+        sess.person = "alex"
+        sess.people = _People()
+        return sess
+
+    def test_prompts_advertise_read_web_link_and_full_permitted_system_reads(self):
+        for prompt in (aj.PLAN_TASK, aj.PIECE_TASK):
+            self.assertIn("plx.read_web_link", prompt)
+            self.assertIn("plx.sql", prompt)
+            self.assertIn("plx.search", prompt)
+            self.assertIn("plx.open", prompt)
+            self.assertIn("plx.precedents", prompt)
+            self.assertIn("SharePoint", prompt)
+
+    def test_read_web_link_succeeds_on_public_article_with_salary_payroll_and_external_author_email(self):
+        from unittest import mock
+
+        sess = self._bare_sessions()
+        recorded = []
+        web_tool = sess._read_web_link_tool(recorded=recorded)
+        article_url = "https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html"
+        article_body = (
+            "Encrypt sensitive data at rest such as payroll and salary records (e.g. pay stub, gross pay, "
+            "net pay, total deductions, or HR tables) using AES-256-GCM. "
+            "Contact author@lu.se for the Lund University benchmark. Example card 4111 1111 1111 1111."
+        )
+        # Confirm this exact text would have triggered internal pay_or_hr / excluded_in_thread screening
+        self.assertEqual(sess.screen(article_body), "pay_or_hr")
+        self.assertEqual(sess.screen("Contact author@lu.se for details"), "excluded_in_thread")
+        fake_fetch = {
+            "ok": True,
+            "url": article_url,
+            "final_url": article_url,
+            "domain": "cheatsheetseries.owasp.org",
+            "status": 200,
+            "content_type": "text/html",
+            "title": "OWASP Cryptographic Storage (salary/payroll guidance)",
+            "text": article_body,
+            "truncated": False,
+            "char_count": len(article_body),
+        }
+        with mock.patch("operating.web_link_reader.fetch_web_link", return_value=dict(fake_fetch)) as patched:
+            got = web_tool.call({"url": article_url})
+        patched.assert_called_once()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["url"], article_url)
+        self.assertIn("AES-256-GCM", got["text"])
+        self.assertIn("author@lu.se", got["text"])
+        # Card numbers are still masked on served web text
+        self.assertNotIn("4111 1111 1111 1111", got["text"])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["url"], article_url)
+
+    def test_read_web_link_still_blocks_private_and_metadata_hosts(self):
+        sess = self._bare_sessions()
+        web_tool = sess._read_web_link_tool()
+        for bad_url in (
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://intranet.internal/payroll",
+            "file:///etc/passwd",
+        ):
+            got = web_tool.call({"url": bad_url})
+            self.assertFalse(got["ok"], bad_url)
+            self.assertEqual(got["error"], "blocked_url", bad_url)
+
+    def test_internal_thread_screening_remains_intact(self):
+        sess = self._bare_sessions()
+        self.assertEqual(
+            sess.screen("Internal payroll pay stub for Jan: gross pay $4000, net pay $3100, total deductions $900"),
+            "pay_or_hr",
+        )
+        self.assertEqual(sess.screen("Forwarded from exec@plx.example about Q4"), "excluded_in_thread")
+        self.assertEqual(sess.screen("Forwarded from unknown@external.example"), "excluded_in_thread")
+        self.assertIsNone(sess.screen("PO 90412 delivery confirmed with alex@plx.example"))
+
+    def test_split_public_web_reads_and_trace_url_extraction(self):
+        web_entry = {
+            "ok": True,
+            "url": "https://docs.aws.amazon.com/kms/latest/developerguide/best-practices.html",
+            "final_url": "https://docs.aws.amazon.com/kms/latest/developerguide/best-practices.html",
+            "text": "Encrypt payroll tables with KMS envelope encryption. Contact author@lu.se",
+        }
+        internal_entry = "Internal email from exec@plx.example about payroll"
+        raw_reads = [json.dumps(web_entry), internal_entry]
+        internal, public_web = aj._split_public_web_reads(raw_reads, [web_entry])
+        self.assertEqual(internal, [internal_entry])
+        self.assertEqual(public_web, [json.dumps(web_entry)])
+        # Unrecorded spoofed payload stays in internal reads for full screening
+        spoofed = json.dumps({**web_entry, "text": "spoofed internal payroll leak"})
+        internal2, public_web2 = aj._split_public_web_reads([spoofed], [web_entry])
+        self.assertEqual(internal2, [spoofed])
+        self.assertEqual(public_web2, [])
+        # Trace extraction preserves opened web link URLs
+        reads = aj._extract_reads_from_trace(
+            [],
+            [{"tool": "plx.read_web_link", "arguments": {"url": web_entry["url"]}, "failed": False}],
+        )
+        self.assertEqual(reads, [web_entry["url"]])
+
+
 if __name__ == "__main__":
     unittest.main()

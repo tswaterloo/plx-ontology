@@ -51,8 +51,11 @@ ROLE = "plx_sql_reader"
 # ``_comms_scoped``: it reads the text index beside the comms views, which ``ROLE`` may
 # not): USAGE on the guarded schema and SELECT on its communications views only; on the
 # person schema (its views) the API's role only. Never ``ROLE`` on the person schema.
-COMMS_READERS = ("plx_api", "plx_eval")
-PERSON_READERS = ("plx_api",)
+# ``plx_rls_reader`` (``operating.pg.rls.READER_ROLE``): the role the API's comms search and
+# open run as while row-level security is on; granted each view as it is made again (a role
+# that does not exist is passed over: nothing changes while RLS was never set up)
+COMMS_READERS = ("plx_api", "plx_eval", "plx_rls_reader")
+PERSON_READERS = ("plx_api", "plx_rls_reader")
 # the communications views' reader settings (``business_comms.view_ddl``)
 SETTINGS = ("plx.reader_audience", "plx.reader_marks", "plx.reader_hidden")
 PAGE_ROLE = "plx_page_reader"
@@ -160,6 +163,7 @@ def _drop_attachments(write: Any, schema: str | None) -> None:
     message is): dropped before a mail view is dropped, made again after by ``_remake_attachments``."""
     _drop_one(write, f"{guarded_schema(schema)}.attachments")
     _drop_one(write, f"{person_schema(schema)}.attachments")
+    _drop_sealed(write, "attachments", schema)
 
 
 def _remake_attachments(write: Any, schema: str | None) -> None:
@@ -179,12 +183,27 @@ def _remake_attachments(write: Any, schema: str | None) -> None:
 
 
 def drop(write: Any, name: str, schema: str | None = None) -> None:
+    # a row-level policy over the table (``operating.pg.rls``: the comms text sidecar's)
+    # would block the swap's DROP of the old table; ``make`` puts it back
+    from operating.pg import rls
+    rls.unfollow(write, schema or bv.SCHEMA, name)
     _drop_dependents(write, name, schema)
     write.execute(f"DROP VIEW IF EXISTS {guarded_schema(schema)}.{name}")
     if write.execute("SELECT to_regnamespace(%s)", (person_schema(schema),)
                      ).fetchone()[0] is not None:
         write.execute(f"DROP VIEW IF EXISTS {person_schema(schema)}.{name}")
     write.execute(f"DROP VIEW IF EXISTS {page_schema(schema)}.{name}")
+    _drop_sealed(write, name, schema)
+
+
+def _drop_sealed(write: Any, name: str, schema: str | None) -> None:
+    """The stored-value layers of a comms view (``business_comms.opened_layers``, made only
+    while the comms switch is not off): they read the table, so a swap drops them too."""
+    from operating.pg.business_comms import SEALED_SUFFIX
+    for dst in (guarded_schema(schema), person_schema(schema)):
+        if write.execute("SELECT to_regnamespace(%s)", (dst + SEALED_SUFFIX,)
+                         ).fetchone()[0] is not None:
+            write.execute(f"DROP VIEW IF EXISTS {dst}{SEALED_SUFFIX}.{name}")
 
 
 def create(write: Any, v: bv.View, schema: str | None = None, *, follow: bool = True) -> None:
@@ -259,6 +278,11 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         # this same transaction, so no reader keeps a scope computed against the old rows
         door._bump(write, src)
     _grant(write, (ROLE,), f"SELECT ON {dst}.{v.name}")
+    # row-level security on (``operating.pg.rls``): a table a build swapped in carries no
+    # policy of its own; it gets its policies, RLS and the reader role's grant here, in the
+    # swap's transaction (off: one catalog read, nothing done)
+    from operating.pg import rls
+    rls.follow(write, src, v.name)
     return made
 
 

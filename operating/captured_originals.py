@@ -101,6 +101,7 @@ from urllib.parse import urlsplit
 from integrations.case_original_receipts import (ENTRY_ID, PARENT_UNKNOWN, RECEIPT_SCHEMA,
     REPOSITORY, SOURCE_NOT_CAPTURED, STORE_DIR, _Entry, _onedrive_owner, _readable_receipt,
     read_entries, sharepoint_items, source_unit)
+_DEFAULT_SOURCE_UNIT = source_unit
 from .cases import CitationUnresolvable
 
 SCHEME = "original://"
@@ -178,6 +179,40 @@ def _unchanged_key(path: Path, stat: os.stat_result, sha256: str) -> tuple:
     return (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
             stat.st_ctime_ns, sha256)
 
+_SP_CURRENT_LOCK = threading.Lock()
+_SP_CURRENT_CACHE: OrderedDict[tuple[Any, ...], dict[tuple[str, str], dict]] = OrderedDict()
+_SP_CURRENT_BOUND = 32
+_ENTRIES_LOCK = threading.Lock()
+_ENTRIES_CACHE: dict[tuple[str, tuple], dict[str, _Entry]] = {}
+
+
+def _sp_db_stamp(sharepoint_dir: Path) -> tuple[Any, ...] | None:
+    """File stamp of the SharePoint capture DB (including SQLite's header file-change
+    counter at bytes 24..28) and its WAL so cached current-version metadata invalidates
+    immediately on every SQLite commit, even in-place same-size updates within one tick."""
+    from integrations import capture_sharepoint as cs
+    db = Path(sharepoint_dir).expanduser().resolve() / cs.STORE_DIR / cs.DB_FILE
+    try:
+        st = db.stat()
+        with db.open("rb") as fh:
+            change_counter = fh.read(40)[24:40]
+    except OSError:
+        return None
+    wal_stamp: tuple[Any, ...] | None = None
+    wal = Path(str(db) + "-wal")
+    try:
+        wst = wal.stat()
+        wal_tail = b""
+        if wst.st_size > 0:
+            with wal.open("rb") as wfh:
+                wfh.seek(max(0, wst.st_size - 64))
+                wal_tail = wfh.read(64)
+        wal_stamp = (wst.st_ino, wst.st_mtime_ns, wst.st_size, wal_tail)
+    except OSError:
+        pass
+    return (str(db), st.st_ino, st.st_mtime_ns, st.st_size, change_counter, wal_stamp)
+
+
 class SourceLookup:
     """The source captures' current versions, read-only, without any reader: which
     SharePoint version and which Teams message version a unit's gate decides on.
@@ -191,11 +226,20 @@ class SourceLookup:
 
     def sharepoint(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], dict]:
         """(drive, item) -> {l1_handle, content_sha256, text_status} of each current
-        captured version."""
+        captured version. Reader-independent capture metadata cached strictly while the
+        SharePoint capture DB and its WAL are unchanged."""
         from integrations import capture_sharepoint as cs
-        wanted = sorted(set(pairs))
+        wanted = tuple(sorted(set(pairs)))
         if not wanted or not self.sharepoint_configured():
             return {}
+        stamp = _sp_db_stamp(self.sharepoint_dir) if self.sharepoint_dir is not None else None
+        cache_key = (stamp, wanted) if stamp is not None else None
+        if cache_key is not None:
+            with _SP_CURRENT_LOCK:
+                hit = _SP_CURRENT_CACHE.get(cache_key)
+                if hit is not None:
+                    _SP_CURRENT_CACHE.move_to_end(cache_key)
+                    return {k: dict(v) for k, v in hit.items()}
         store = cs.SharePointCaptureStore.open_read_only(self.sharepoint_dir)
         try:
             out = {}
@@ -205,14 +249,29 @@ class SourceLookup:
                     out[(drive, item)] = {"l1_handle": row["l1_handle"],
                                           "content_sha256": row["content_sha256"],
                                           "text_status": row.get("text_status")}
-            return out
         finally:
             store.close()
+        if cache_key is not None:
+            with _SP_CURRENT_LOCK:
+                _SP_CURRENT_CACHE[cache_key] = {k: dict(v) for k, v in out.items()}
+                _SP_CURRENT_CACHE.move_to_end(cache_key)
+                while len(_SP_CURRENT_CACHE) > _SP_CURRENT_BOUND:
+                    _SP_CURRENT_CACHE.popitem(last=False)
+        return out
 
     def sharepoint_configured(self) -> bool:
         """Whether a SharePoint capture is wired and exists (else no item is decided)."""
+        if self.sharepoint_dir is None:
+            return False
+        import time as _time
+        now = _time.monotonic()
+        cached = getattr(self, "_sp_configured_cache", None)
+        if cached is not None and cached[0] == self.sharepoint_dir and now - cached[1] < 5.0:
+            return cached[2]
         from integrations import capture_sharepoint as cs
-        return self.sharepoint_dir is not None and cs.store_exists(self.sharepoint_dir)
+        exists = cs.store_exists(self.sharepoint_dir)
+        self._sp_configured_cache = (self.sharepoint_dir, now, exists)
+        return exists
     def sharepoint_deleted(self, drive_id: str, item_id: str) -> bool:
         """Whether the SharePoint capture recorded the item deleted: its latest captured
         version is gone from the source (``absent_after_resync``). False for an item it
@@ -343,8 +402,21 @@ class CapturedOriginals:
         with self._lock:
             if self._cache is not None and self._cache[0] == signature:
                 return self._cache[1]
+        shared_key = (str(self.root), signature) if signature and source_unit is _DEFAULT_SOURCE_UNIT else None
+        if shared_key is not None:
+            with _ENTRIES_LOCK:
+                shared = _ENTRIES_CACHE.get(shared_key)
+            if shared is not None:
+                with self._lock:
+                    self._cache = (signature, shared)
+                return shared
         # this module's ``source_unit`` (a test may stand an earlier rule in for it)
         entries = read_entries(self.root, source_unit)
+        if shared_key is not None:
+            with _ENTRIES_LOCK:
+                if len(_ENTRIES_CACHE) > 8:
+                    _ENTRIES_CACHE.clear()
+                _ENTRIES_CACHE[shared_key] = entries
         with self._lock:
             self._cache = (signature, entries)
         return entries

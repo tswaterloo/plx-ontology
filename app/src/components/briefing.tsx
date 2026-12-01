@@ -2,7 +2,7 @@
 
 import { useReaderWords } from "@/components/view-as";
 import { AlertPlaybookPanel } from "./alert-playbook";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useListKeys } from "@/lib/list-keys";

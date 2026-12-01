@@ -1,0 +1,20 @@
+# sb4ec user unit (OFF until the switch-over in docs/data-protection-around-db.md section 1.3).
+# pg_receivewal from the box on the archive slot into a RAM spool (tmpfs): WAL never reaches
+# this host's disk in clear; plx-wal-seal.service seals each finished file into the archive.
+# Replaces plx-wal-archive.service (same slot: never both).
+# Install: cp deploy/backup/spark/plx-wal-*.service ~/.config/systemd/user/ ;
+#          install -m 0644 operating/crypto/filestream.py deploy/backup/wal_seal.py ~/plx-backup/tools/
+[Unit]
+Description=PLX off-box WAL archive, sealed: pg_receivewal into the RAM spool
+Conflicts=plx-wal-archive.service
+
+[Service]
+Environment=LD_LIBRARY_PATH=%h/plx-replica/pg17/lib
+ExecStartPre=/bin/mkdir -p -m 0700 /dev/shm/plx-wal-spool
+ExecStart=%h/plx-replica/pg17/bin/pg_receivewal -h %h/plx-ai/standby-tun -U plx_standby -D /dev/shm/plx-wal-spool --slot plx_sb4ec_archive --compress=lz4 --no-loop
+Restart=always
+RestartSec=20
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target

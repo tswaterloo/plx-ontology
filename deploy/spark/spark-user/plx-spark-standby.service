@@ -14,7 +14,10 @@ TimeoutStopSec=120
 TimeoutStartSec=infinity
 Restart=on-failure
 RestartSec=30
+CPUWeight=200
+MemoryHigh=26G
 MemoryMax=32G
+MemorySwapMax=512M
 
 [Install]
 WantedBy=default.target

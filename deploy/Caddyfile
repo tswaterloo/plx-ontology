@@ -96,6 +96,15 @@
 		file_server
 	}
 
+	# Next.js immutable static chunks served directly by Caddy (compiled Go file_server + zstd),
+	# bypassing the Node.js proxy hop completely for <1ms static asset TTFB.
+	handle_path /_next/static/* {
+		root * {$PLX_STATIC_ROOT:/data/plx-releases/current/app/.next/static}
+		header Cache-Control "public, max-age=31536000, immutable"
+		encode zstd gzip
+		file_server
+	}
+
 	# Everything else is the web app.
 	handle {
 		encode zstd gzip

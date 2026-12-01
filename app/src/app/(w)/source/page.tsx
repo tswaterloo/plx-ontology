@@ -1,0 +1,134 @@
+"use client";
+
+import { ArrowUpRight, ChevronLeft } from "@/lib/icons";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
+import { AskBox } from "@/components/ask-box";
+import { citedLine, SourceRecordsPanel, useSourceRecords } from "@/components/source-records";
+import { SourceLoader, sourceKind } from "@/components/source-view";
+import { Toolbar } from "@/components/ui/toolbar";
+import { documentPortPayload, portToAsk } from "@/lib/ask-port";
+import type { SourceView } from "@/lib/types";
+
+function back() {
+  if (window.history.length > 1) window.history.back();
+  else window.location.assign("/");
+}
+
+function SourceReader() {
+  const params = useSearchParams();
+  const handle = (params.get("handle") ?? "").trim();
+  const cited = params.getAll("field");
+  const quote = params.get("quote");
+  const [view, setView] = useState<SourceView | null>(null);
+  const router = useRouter();
+  const records = useSourceRecords(handle);
+  const onRecords = records && records !== "failed" ? records : null;
+  const listedAttachmentsCount = (onRecords?.records ?? []).filter(
+    (r) => /attachment/i.test(r.record.type) || /attach/i.test(r.link ?? ""),
+  ).length;
+  const rawContext = onRecords ? citedLine(onRecords) : null;
+  const titleText = (view?.title ?? "").trim().toLowerCase();
+  const contextLine =
+    rawContext && titleText && rawContext.toLowerCase().startsWith(`read into ${titleText}`)
+      ? null
+      : rawContext;
+  const sourcePort = () =>
+    documentPortPayload({
+      kind: view ? sourceKind(view) : "Source",
+      title: view?.title || view?.label || handle,
+      handle,
+      backHref: `/source?handle=${encodeURIComponent(handle)}`,
+      excerpt: view?.text ?? undefined,
+      metadata: view
+        ? [
+            { label: "System", value: view.system },
+            ...(view.as_of ? [{ label: "As of", value: view.as_of }] : []),
+          ]
+        : undefined,
+    });
+  // Ask about this document: the question goes with its citation (AskRequest.source); the
+  // server reads it as this reader may, and answers about it.
+  const askAbout = (question: string) => {
+    portToAsk({ ...sourcePort(), autoSubmit: true, matchQuery: question });
+    router.push(`/ask?${new URLSearchParams({ q: question, source: handle }).toString()}`);
+  };
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <Toolbar
+        title={
+          <span className="inline-flex max-w-full items-center gap-1 align-middle text-[13px] font-normal tracking-normal">
+            <button type="button" onClick={back} className="-ml-1.5 inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md pr-1.5 pl-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer">
+              <ChevronLeft className="size-4" strokeWidth={2} aria-hidden />
+              Back
+            </button>
+            <span className="text-faint" aria-hidden>
+              ›
+            </span>
+            <span className="truncate font-medium text-fg">{view ? sourceKind(view) : "Source"}</span>
+          </span>
+        }
+        actions={
+          handle && view ? (
+            <Link
+              href="/ask?port=1"
+              onClick={() => portToAsk(sourcePort())}
+              data-testid="source-open-in-ask"
+              className="liquid-glass-surface inline-flex h-8 items-center gap-1.5 rounded-md border border-border/80 px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover active:scale-[0.98]"
+            >
+              <span>Open in Ask</span>
+              <ArrowUpRight className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+            </Link>
+          ) : undefined
+        }
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        {!handle.trim() ? (
+          <div className="mx-auto w-full max-w-[760px] px-5 pt-9 sm:px-10">
+            <div className="rounded-[14px] border border-border/70 bg-bg/95 p-6 shadow-xs space-y-2.5" data-testid="source-missing">
+              <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-fg">No source document selected</h1>
+              <p className="text-[13px] leading-5 text-muted">
+                Open an email, Teams thread, or system document from a record page or an Ask citation to inspect it here.
+              </p>
+              <div className="flex flex-wrap gap-3 pt-1 text-[13px]">
+                <Link href="/records" className="font-medium text-accent hover:underline">Open Records</Link>
+                <Link href="/ask" className="text-muted hover:text-fg hover:underline">Ask a question</Link>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <SourceLoader
+              key={handle}
+              handle={handle}
+              cited={cited}
+              quote={quote}
+              wide
+              onView={setView}
+              context={contextLine}
+              listedAttachmentsCount={listedAttachmentsCount}
+              aside={<SourceRecordsPanel got={records} />}
+            />
+            {/* asking about a document is offered once it opened, never under "couldn't find that" */}
+            {view ? (
+              <section aria-label="Ask about this" className="mx-auto w-full max-w-[760px] px-5 pb-12 sm:px-10">
+                <div className="border-t border-border/70 pt-6">
+                  <AskBox size="md" onSubmit={(question) => askAbout(question)} placeholder="Ask about this document" />
+                </div>
+              </section>
+            ) : null}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function SourcePage() {
+  return (
+    <Suspense fallback={null}>
+      <SourceReader />
+    </Suspense>
+  );
+}

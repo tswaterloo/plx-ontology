@@ -26,11 +26,31 @@ SUGGESTED = "/data/plx-state/ask-gaps/gaps.jsonl"   # what the API's environment
 KINDS = ("view", "measure")
 
 
+_OFF_VALUES = frozenset({"", "0", "off", "false", "no"})
+
+
+def _in_test_process() -> bool:
+    return "unittest" in sys.modules or "pytest" in sys.modules
+
+
 def path() -> Optional[Path]:
-    """The list's file: only where ``PLX_GAP_LIST`` names it (the API's environment), so a test
-    or a script that meets an unknown view never writes the real list."""
+    """The list's file: explicit ``PLX_GAP_LIST`` path, or enabled by default under
+    ``PLX_STATE_DIR`` / ``/data/plx-state`` when available. Disabled only when explicitly
+    set to ``0``/``off``/``false``/``no`` or in unit tests without a state directory."""
     given = os.environ.get(ENV)
-    return Path(given) if given else None
+    if given is not None:
+        cleaned = given.strip()
+        if cleaned.lower() in _OFF_VALUES:
+            return None
+        return Path(cleaned)
+    state_dir = (os.environ.get("PLX_STATE_DIR") or "").strip()
+    if state_dir:
+        return Path(state_dir) / "ask-gaps" / "gaps.jsonl"
+    if not _in_test_process():
+        suggested = Path(SUGGESTED)
+        if suggested.parent.parent.is_dir():
+            return suggested
+    return None
 
 
 def record(kind: str, name: str, now: Optional[dt.datetime] = None) -> dict[str, Any]:
@@ -58,12 +78,30 @@ def record(kind: str, name: str, now: Optional[dt.datetime] = None) -> dict[str,
         return {"error": f"the gap list could not be written ({exc.strerror or 'io'})"}
 
 
+def readable(p: Optional[Path] = None) -> bool:
+    """True when the gap list is enabled and readable (a file not yet created is readable;
+    an unreadable file due to permissions or I/O error is False)."""
+    target = path() if p is None else p
+    if target is None:
+        return False
+    try:
+        with target.open("r", encoding="utf-8"):
+            return True
+    except FileNotFoundError:
+        return True
+    except (PermissionError, OSError):
+        return False
+
+
 def rows() -> list[dict[str, Any]]:
     """Every ask on the list, oldest first (a damaged line is skipped and logged)."""
     p = path()
     try:
         text = p.read_text(encoding="utf-8") if p is not None else ""
     except FileNotFoundError:
+        return []
+    except (PermissionError, OSError) as exc:
+        log.warning("gap list unreadable (%s): %s", p, exc.strerror or type(exc).__name__)
         return []
     out = []
     for n, raw in enumerate(text.splitlines(), 1):

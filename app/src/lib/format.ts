@@ -527,10 +527,28 @@ export function decodeEscapes(text: string): string {
 /** A record field's value as shown: lists joined, escapes decoded, dates as dates. */
 export function fieldValue(key: string, value: string): string {
   let v = decodeEscapes(withoutFloatNoise(value)).trim();
+  if (/^(?:\[\s*\]|\{\s*\}|null|undefined)$/i.test(v)) return "";
+  // Suppress raw extractor JSON blobs in evidence/metadata fields on document records (e.g. COA)
+  if (/^(?:evidence|extractor|extraction|raw_json|metadata)$/i.test(key.trim()) && (v.startsWith("{") || v.startsWith("["))) {
+    return "";
+  }
   if (/^\[.*\]$/s.test(v)) {
     try {
       const list = JSON.parse(v);
-      if (Array.isArray(list)) v = list.filter((x) => typeof x === "string" || typeof x === "number").join(", ");
+      if (Array.isArray(list)) {
+        v = list
+          .map((x) => {
+            if (typeof x === "string" || typeof x === "number") return String(x);
+            if (x && typeof x === "object") {
+              const o = x as Record<string, unknown>;
+              const ea = (o.emailAddress && typeof o.emailAddress === "object" ? o.emailAddress : null) as Record<string, unknown> | null;
+              return String(o.address ?? o.email ?? ea?.address ?? o.name ?? o.displayName ?? ea?.name ?? "").trim();
+            }
+            return "";
+          })
+          .filter((x) => x && !isRawGuid(x))
+          .join(", ");
+      }
     } catch {
       /* not a list: shown as written */
     }
@@ -640,4 +658,123 @@ export function isBeforeToday(iso: string | null | undefined, now: Date = new Da
   const d = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : new Date(iso).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
   return d < now.toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+}
+
+const KNOWN_FIRST_NAMES = [
+  "christopher", "alexandra", "alexander", "elizabeth", "katherine", "catherine", "stephanie",
+  "samantha", "benjamin", "nicholas", "jonathan", "kimberly", "victoria", "michelle", "jennifer",
+  "margaret", "patricia", "kathleen", "virginia", "lawrence", "rebecca", "melissa", "jessica",
+  "natalie", "vanessa", "valerie", "heather", "shannon", "crystal", "tiffany", "courtney",
+  "brittany", "kristen", "kristin", "cynthia", "deborah", "dorothy", "frances", "marilyn",
+  "theresa", "brandon", "anthony", "matthew", "richard", "william", "charles", "gregory",
+  "jeffrey", "stephen", "patrick", "cameron", "zachary", "raymond", "russell", "phillip",
+  "timothy", "kenneth", "michael", "taylor", "daniel", "andrew", "joseph",
+  "thomas", "robert", "ashley", "amanda", "rachel", "lauren", "hannah", "nicole",
+  "andrea", "angela", "brenda", "denise", "evelyn", "gloria", "janice", "judith",
+  "martha", "pamela", "sandra", "sharon", "shirley", "teresa", "justin", "joshua",
+  "steven", "nathan", "jordan", "morgan", "oliver", "sophia", "olivia", "claire",
+  "derek", "trevor", "travis", "craig", "keith", "bruce", "wayne", "roger", "ralph",
+  "eugene", "bobby", "victor", "martin", "ernest", "philip", "frank", "dennis",
+  "jerry", "larry", "terry", "albert", "arthur", "jesse", "dylan", "bryan", "billy",
+  "austin", "connor", "caleb", "gavin", "colin", "grant", "blake", "chase", "miles",
+  "shane", "deepak", "rajesh", "sanjay", "vikram", "aditya", "nikhil", "hassan", "sarah",
+  "emily", "megan", "david", "james", "kevin", "brian", "jason", "peter", "scott",
+  "aaron", "tyler", "casey", "jamie", "chris", "henry", "katie", "chloe", "grace",
+  "maria", "marie", "linda", "karen", "nancy", "susan", "helen", "diane", "diana",
+  "julie", "julia", "kelly", "irene", "janet", "joyce", "laura", "paula", "wendy",
+  "priya", "anita", "rohit", "pooja", "rahul", "arjun", "karan", "rohan", "tariq",
+  "brent", "allen", "john", "mark", "paul", "sean", "adam", "alex", "nick", "matt",
+  "mike", "dave", "luke", "noah", "liam", "ethan", "jacob", "lucas", "mason", "logan",
+  "owen", "jack", "kate", "anna", "emma", "lisa", "ruth", "amit", "neha", "omar",
+  "kyle", "chad", "brad", "todd", "troy", "kurt", "carl", "alan", "evan", "cole",
+  "dean", "drew", "finn", "gage", "joel", "kane", "lane", "neil", "noel", "reid",
+  "ross", "seth", "tate", "wade", "zack", "zach", "donna", "ming", "chen", "ying",
+  "dan", "tom", "rob", "bob", "sam", "ben", "max", "leo", "eli", "ian", "ali", "roy",
+].sort((a, b) => b.length - a.length);
+
+const NOT_A_PERSON_PREFIX = new Set([
+  "note", "update", "status", "summary", "reason", "warning", "alert", "error", "info",
+  "action", "todo", "subject", "from", "to", "cc", "bcc", "re", "fw", "fwd", "batch",
+  "order", "invoice", "customer", "supplier", "item", "hold", "draft", "reply", "task",
+  "question", "answer", "reminder", "follow", "followup", "urgent", "fyi", "ref",
+]);
+
+function titleWord(w: string): string {
+  if (!w) return "";
+  if (w.length >= 2 && w === w.toUpperCase() && /[A-Z]/.test(w)) return w;
+  return w[0].toUpperCase() + w.slice(1).toLowerCase();
+}
+
+function splitJammedHandle(token: string): string[] | null {
+  if (!/^[a-z]{5,28}$/.test(token)) return null;
+  for (const first of KNOWN_FIRST_NAMES) {
+    if (token.startsWith(first) && token.length - first.length >= 3) {
+      const rest = token.slice(first.length);
+      if (/[aeiouy]/.test(rest)) return [first, rest];
+    }
+  }
+  return null;
+}
+
+/**
+ * Format a sender/author string into a clean human display name without raw username handles:
+ * "taylorvalton" -> "Taylor Valton", "taylor.valton@plx.com" -> "Taylor Valton",
+ * "Taylor Valton <tv@plx.com>" -> "Taylor Valton", "YMCA of Oakville" -> "YMCA of Oakville".
+ */
+export function formatPersonName(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  // "Display Name <email@domain>" -> "Display Name"
+  const angle = /^([^<>]+?)\s*<[^>]+>$/.exec(trimmed);
+  const base = angle ? angle[1].trim().replace(/^["']|["']$/g, "") : trimmed;
+  // Already a multi-word name with proper casing (preserve companies/acronyms like "YMCA of Oakville")
+  if (/\s/.test(base)) {
+    if (base !== base.toLowerCase()) return base;
+    return base.split(/\s+/).filter(Boolean).map(titleWord).join(" ");
+  }
+  // Strip email domain when present
+  const local = base.includes("@") ? base.split("@")[0].trim() : base;
+  if (!local) return "";
+  // Preserve explicit all-caps acronyms (e.g. "PLX", "FURGENICS")
+  if (local.length >= 2 && local === local.toUpperCase() && /[A-Z]/.test(local)) return local;
+  // Separated handles: taylor.valton, taylor_valton, taylor-valton
+  if (/[._-]/.test(local)) {
+    const parts = local.split(/[._-]+/).filter(Boolean);
+    if (parts.length > 0) return parts.map(titleWord).join(" ");
+  }
+  // CamelCase handles: taylorValton, TaylorValton
+  if (/[a-z][A-Z]/.test(local)) {
+    const parts = local.split(/(?<=[a-z])(?=[A-Z])/).filter(Boolean);
+    if (parts.length > 1) return parts.map(titleWord).join(" ");
+  }
+  // Jammed lowercase handles: taylorvalton -> Taylor Valton
+  const jammed = splitJammedHandle(local.toLowerCase());
+  if (jammed) return jammed.map(titleWord).join(" ");
+  return titleWord(local);
+}
+
+/**
+ * Clean a raw handle prefix at the start of a summary/task line (e.g. "taylorvalton: Build...")
+ * and remove duplicate sender prefixes when the row already displays `knownPerson`.
+ */
+export function cleanLeadingHandle(text: string, knownPerson?: string | null): string {
+  const m = /^([A-Za-z][A-Za-z0-9._@-]{2,40}):\s+([\s\S]+)$/.exec(text);
+  if (!m) return text;
+  const [, rawPrefix, rest] = m;
+  const lower = rawPrefix.toLowerCase();
+  if (NOT_A_PERSON_PREFIX.has(lower)) return text;
+  const formattedPrefix = formatPersonName(rawPrefix);
+  const formattedKnown = knownPerson ? formatPersonName(knownPerson) : "";
+  const rawKnownLocal = (knownPerson ?? "").replace(/@.*/, "").trim().toLowerCase();
+  // Avoid duplicating the sender prefix when the row already renders it right before this text
+  if (formattedKnown && (formattedPrefix.toLowerCase() === formattedKnown.toLowerCase() || lower.replace(/@.*/, "") === rawKnownLocal)) {
+    return rest;
+  }
+  const looksLikeRawHandle =
+    rawPrefix.includes("@") ||
+    /[._-]/.test(rawPrefix) ||
+    /[a-z][A-Z]/.test(rawPrefix) ||
+    splitJammedHandle(lower) !== null;
+  if (looksLikeRawHandle) return `${formattedPrefix}: ${rest}`;
+  return text;
 }

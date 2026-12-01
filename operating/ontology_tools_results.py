@@ -670,7 +670,7 @@ def _value_text_match(row: Mapping[str, Any], reason: str, needle: str) -> _Matc
 
 
 # Characters of a captured document's text quoted around the first matched word.
-TEXT_SNIPPET_CHARS = 300
+TEXT_SNIPPET_CHARS = 600
 
 
 def _chunk_match(row: Mapping[str, Any], version: Mapping[str, Any], needle: str,

@@ -17,3 +17,19 @@ afterEach(() => {
 if (typeof window !== "undefined" && !window.matchMedia)
   window.matchMedia = (query: string) =>
     ({ matches: false, media: query, onchange: null, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false }) as unknown as MediaQueryList;
+
+// jsdom has no ResizeObserver; Glisse Liquid Glass controls observe element & backdrop geometry
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof globalThis.ResizeObserver;
+}
+
+// jsdom has no pointer-capture APIs; Glisse Switch and SegmentedControl call them on pointerdown/up
+if (typeof Element !== "undefined") {
+  if (!Element.prototype.setPointerCapture) Element.prototype.setPointerCapture = () => {};
+  if (!Element.prototype.releasePointerCapture) Element.prototype.releasePointerCapture = () => {};
+  if (!Element.prototype.hasPointerCapture) Element.prototype.hasPointerCapture = () => false;
+}

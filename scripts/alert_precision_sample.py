@@ -62,7 +62,7 @@ def _clean(text: object) -> str:
 
 
 def draw(run: dict, registry: dict, *, seed: int, per_type: int) -> list[dict]:
-    off = [t for t in registry["types"] if t["default"] != "on"]
+    off = [t for t in registry["types"] if t["default"] != "on" and not t.get("retired")]
     by_kind = _types_of_gap_kind(registry["types"])
     pools: dict[str, dict[str, dict]] = {t["type"]: {} for t in off}
     for item in run.get("gaps", run.get("items", [])):

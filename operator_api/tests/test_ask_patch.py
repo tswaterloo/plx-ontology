@@ -35,6 +35,37 @@ class PatchTests(unittest.TestCase):
         got = ap.find(self.TEXT, "Total  12.5 CAD for   3 orders.")
         self.assertEqual(self.TEXT[slice(*got)], "Total 12.5 CAD for 3 orders.")
 
+    def test_multi_sentence_quote_covers_all_consecutive_sentences(self):
+        text = "First claim is broad. Second claim repeats it. Third stays."
+        got = ap.find(text, "First claim is broad. Second claim repeats it.")
+        self.assertEqual(text[slice(*got)], "First claim is broad. Second claim repeats it.")
+
+    def test_apply_preserves_leading_bullet_and_deduplicates_adjacent_neighbor(self):
+        text = (
+            "   - The old account is blocked.\n"
+            "   - Recent orders sit on PHIL02.\n"
+            "- **Everything else was noise.** Rest was pitches. No Teams messages were recorded for 29 Nov.\n"
+            "Most emails go to AP (ap@example.com). Most of these emails go to AP (ap@example.com)."
+        )
+        p1 = ap.find(text, "   - Recent orders sit on PHIL02.")
+        p2 = ap.find(text, "- **Everything else was noise.** Rest was pitches.")
+        p3 = ap.find(text, "Most emails go to AP (ap@example.com).")
+        patches = [
+            ap.Patch(*p1, text[slice(*p1)], "w"),
+            ap.Patch(*p2, text[slice(*p2)], "w"),
+            ap.Patch(*p3, text[slice(*p3)], "w"),
+        ]
+        reply = (
+            "1. Recent orders I read sit on PHIL02.\n"
+            "2. Everything else in non-bulk mail was pitches, and no Teams messages were recorded for 29 Nov.\n"
+            "3. Most emails go to AP (ap@example.com)."
+        )
+        done = ap.apply(text, patches, reply)
+        self.assertIn("   - Recent orders I read sit on PHIL02.", done.text)
+        self.assertIn("- Everything else in non-bulk mail was pitches, and no Teams messages were recorded for 29 Nov.", done.text)
+        self.assertEqual(done.text.count("no Teams messages were recorded for 29 Nov."), 1)
+        self.assertEqual(done.text.lower().count("ap@example.com"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

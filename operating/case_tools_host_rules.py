@@ -23,7 +23,7 @@ MAX_FIND_HITS = 50
 # A message's find also searches its attachments (``PagedRead._attachment_finds``): at
 # most this many, and this many hits of each.
 MAX_ATTACHMENT_FINDS = 12
-ATTACHMENT_FIND_HITS = 5
+ATTACHMENT_FIND_HITS = 20
 FIND_CONTEXT_CHARS = 80
 PAGE_NOT_READ = "page_not_read"
 _METHOD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+:-]{0,63}$")

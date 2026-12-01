@@ -25,6 +25,7 @@ ExecStart=/data/venv/bin/python3 -m operating.team_activity \
   --system-activity /data/plx-state/system-activity.json
 Nice=10
 CPUWeight=20
+CPUQuota=400%
 IOSchedulingClass=idle
 MemoryHigh=3G
 MemoryMax=4G

@@ -76,6 +76,39 @@ class FromRows(unittest.TestCase):
         self.assertIsNone(rp.column(got, "v")["sum"])
         self.assertIn("several currency columns", rp.column(got, "v")["note"])
 
+    def test_declared_non_money_numeric_column_sums_plainly_beside_currencies(self):
+        # Declared integer/quantity columns (e.g. purchase_orders.line_count) must ALWAYS
+        # sum as plain numbers—never blocked as currency_ambiguous beside 2 currencies and
+        # never split by an unrelated currency column beside 1 currency.
+        found_two = [
+            ("purchase_orders", "line_count"),
+            (INV, "amount_due"),
+            (INV, "amount_due_currency"),
+            ("purchase_orders", "total_currency"),
+        ]
+        rows_two = [
+            (4, Decimal("100"), "CAD", "USD"),
+            (6, Decimal("50"), "USD", "CAD"),
+        ]
+        got_two = rp.from_rows(["lines", "due", "c1", "c2"], rows_two, [N, N, X, X], found_two)
+        lines_two = rp.column(got_two, "lines")
+        self.assertEqual(lines_two["sum"], "10")
+        self.assertNotIn("note", lines_two)
+        self.assertEqual(rp.column(got_two, "due")["sum"],
+                         [{"currency": "CAD", "sum": "100"}, {"currency": "USD", "sum": "50"}])
+
+        # Beside a single unrelated currency column, declared non-money still sums plainly
+        found_one = [("purchase_orders", "line_count"), (INV, "amount_due_currency")]
+        got_one = rp.from_rows(["lines", "cur"], [(4, "CAD"), (6, "USD")], [N, X], found_one)
+        self.assertEqual(rp.column(got_one, "lines")["sum"], "10")
+        self.assertNotIn("note", rp.column(got_one, "lines"))
+
+        # _sum_note distinguishes currency_ambiguous vs currency_missing explicitly
+        self.assertIn("several currency columns",
+                      rp._sum_note(["x"], [(INV, "amount_due")], 0, "currency_ambiguous"))
+        self.assertIn("amount_due_currency",
+                      rp._sum_note(["x"], [(INV, "amount_due")], 0, "currency_missing"))
+
     def test_lists_and_empty_results(self):
         got = rp.from_rows(["s"], [(["bc", "portal"],), (["bc", "portal"],), (["bc"],)],
                            [X], [(None, None)])

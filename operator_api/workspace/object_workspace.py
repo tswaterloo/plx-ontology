@@ -190,6 +190,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ontology.types import Actor, ValidationError
+from operating import audience_names as _audience_names
 from operating import limits
 from operating import po_status
 from operating.order_confirmation import order_confirmation
@@ -215,7 +216,7 @@ MAX_ORIGINALS = 200
 MAX_DOCUMENTS = 20
 # The further plx.documents pages a record's count of unlisted documents reads (its
 # page size is the tool's maximum); a count cut there is said to be a lower bound.
-MAX_DOCUMENT_COUNT_PAGES = 20
+MAX_DOCUMENT_COUNT_PAGES = 3
 DOCUMENT_COUNT_PAGE = 50
 # The business systems whose records a record page may count when the reader is refused
 # them (an ALLOWLIST, fail closed): Portal, BC, FileMaker, Shopify, Freightcom, Amazon.
@@ -749,7 +750,8 @@ class ObjectWorkspace:
         """The record's workspace. ``documents`` False: the mail and documents around it are not
         read (``plx.documents``; its answer carries no value conflict: the History builder's
         conflicts need only the other calls)."""
-        with self._request():
+        from operating.ontology_tools_policy import snapshot_reads
+        with self._request(), snapshot_reads():
             return explain(self._workspace(object_id, documents))
 
     def card(self, object_id: str) -> dict[str, Any]:
@@ -762,6 +764,7 @@ class ObjectWorkspace:
 
     def gap_inbox(self, *, inbox: Any = None, limit: int | None = None,
                   kinds: Sequence[str] | None = None,
+                  object_id: str | None = None,
                   states: Sequence[str] | None = None,
                   all_owners: bool = False, include_off: bool = False,
                   include_hidden: bool = False) -> dict[str, Any]:
@@ -790,6 +793,7 @@ class ObjectWorkspace:
                 held=held, decide=self.access.decide,
                 **({"limit": limit} if limit is not None else {}),
                 **({"kinds": list(kinds)} if kinds is not None else {}),
+                **({"object_id": object_id} if object_id is not None else {}),
                 **({"states": list(states)} if states is not None else {}),
                 **({"all_owners": True} if all_owners else {}),
                 # only a page that lists off alert types on purpose (Late POs' at-risk
@@ -1643,8 +1647,10 @@ class ObjectWorkspace:
         """The order's confirmation state by the one rule (``operating.order_confirmation``)
         as this reader reads it; None when a copy or link is hidden or unread (then nothing
         changes what the process said). Logged, never raised: the page's other answers stand."""
+        if not isinstance(object_id, str) or not object_id.startswith("PurchaseOrder:"):
+            return None
         try:
-            got = order_confirmation(self._call, object_id)
+            got = order_confirmation(self._call, object_id, spread=WORKSPACE_SPREAD.get())
         except Exception:   # noqa: BLE001 - a read error leaves the process's own verdict
             _LOG.warning("confirmation state not read for %s", limits.cut(str(object_id), 200, say="log line").text, exc_info=True)
             return None
@@ -1703,6 +1709,7 @@ class ObjectWorkspace:
         record's own timeline; its process; its documents): side by side on the pool's idle
         workers when spread (``WORKSPACE_SPREAD``, each task on one worker's runtime as this
         same reader), else one after another here; put together in the serial order."""
+        root_type = str((card.get("object") or {}).get("object_type") or "")
         listed = self._listed(card)
         hops = listed[:MAX_HOP_QUERIES]
         may_count = self.access.read is None or self.sources is None
@@ -1713,7 +1720,8 @@ class ObjectWorkspace:
         tasks.append(lambda call: _process_of(call, object_id) if "plx.process" in self.tools
                      else {"status": "not_configured"})
         for item in hops:
-            tasks.append(functools.partial(_hop_with_timeline, object_id, item))
+            skip_tl = _skip_hop_timeline(root_type, item)
+            tasks.append(functools.partial(_hop_with_timeline, object_id, item, skip_timeline=skip_tl))
         tasks.append(lambda call: call("plx.timeline", {"from": object_id, "limit": 50}))
         spread = WORKSPACE_SPREAD.get()
         results = (spread(self._call, tasks, lambda: False) if spread is not None
@@ -1774,10 +1782,19 @@ class ObjectWorkspace:
 
     def _timeline(self, object_id: str, around: Mapping[str, Any]) -> dict[str, Any]:
         """Events of the object and of each neighbour set, merged by event id."""
+        root_type = object_id.split(":", 1)[0] if ":" in object_id else ""
         roots = [("object", object_id)]
         for hop in around["hops"]:
+            if _skip_hop_timeline(root_type, hop):
+                continue
+            objs = (hop["result"] or {}).get("objects") or []
+            if root_type in _TRANSACTION_ROOT_TYPES and objs and all(
+                isinstance(o, Mapping) and str(o.get("object_type") or "") in _MASTER_DATA_TYPES
+                for o in objs
+            ):
+                continue
             handle = (hop["result"] or {}).get("set")
-            if handle and (hop["result"].get("objects") or []):
+            if handle and objs:
                 roots.append((f"{hop['link_type']} {hop['direction']}", handle))
         return _timeline_of([(label, self._call("plx.timeline", {"from": root, "limit": 50}))
                              for label, root in roots[:MAX_TIMELINE_ROOTS]])
@@ -2569,6 +2586,13 @@ def _version_keys(host: Any) -> Callable[[str], str | None] | None:
 
 
 def audience_unit(handle: str) -> str | None:
+    """``_audience_unit_written``'s unit as the store holds it (a token while audience
+    tokens are on, ``operating.audience_names.stored_key``)."""
+    unit = _audience_unit_written(handle)
+    return unit if unit is None else _audience_names.stored_key(unit)
+
+
+def _audience_unit_written(handle: str) -> str | None:
     """The audience unit (C0 audience key) a cited record belongs to: ``api:<relation>``
     for a Portal row, the capture kind's unit (``bc:...``, ``mail:<mailbox>``) for a
     versioned capture, None when the handle names no unit (an attached original, a
@@ -2747,7 +2771,8 @@ class HostAccess:
         note_opened(handles)   # a stored plan run depends on every handle it asked the door about
         todo = [handle for handle in handles if handle not in memo]
         if todo:
-            with self.host.per_call():
+            from operating.case_tools_host_citations import page_build
+            with self.host.per_call(), page_build():
                 item_gate = self.host.tools.item_gate
                 keyed = _version_keys(self.host)
                 read_ahead(item_gate, gated, todo, _ITEM_ACL_SCHEMES)
@@ -3322,16 +3347,21 @@ def object_answers(card: Mapping[str, Any], around: Mapping[str, Any],
                                          process.get("status"), "the process check could not run")])
         missing.update(facts=[], follow_ups=[])
     else:
+        own_stage = _OWN_STAGE_FOR_TYPE.get(str(root_type or ""))
         gaps = [s for s in stages if s.get("missing")
                 and (s.get("reading") or {}).get("kind") != "found"
                 and (s["missing"].get("state") not in _STAGE_HIDDEN)]
         # A record held whose status no definition decides (an unmapped PO header word)
         # is not established, never missing: no follow-up asks for a record that exists.
-        undecided = [s for s in gaps if (s.get("reading") or {}).get("kind") == "not_decided"]
+        # Never list the opened record's own stage (e.g. "sales order" on a SalesOrder)
+        # as missing or not established — the record itself is on record.
+        undecided = [s for s in gaps if (s.get("reading") or {}).get("kind") == "not_decided"
+                     and s.get("stage") != own_stage]
         # A record held whose status has not reached the stage (a draft order's own
         # "purchase order" step) is not missing: it is there, not yet issued.
         unreached = [s for s in gaps if (s.get("reading") or {}).get("kind") == "not_reached"]
-        absent = [s for s in gaps if s not in undecided and s not in unreached]
+        absent = [s for s in gaps if s not in undecided and s not in unreached
+                  and s.get("stage") != own_stage]
         unsettled: list[Mapping[str, Any]] = []
         if confirmations is not None and any(s.get("stage") in confirming for s in absent):
             told = confirmations()
@@ -3517,6 +3547,64 @@ class StoreStatus:
             return project.MirrorCaptures(self.mirror_path)
         return open_state_capture(self.state_dir, source)
 
+    def _describe_immutable(self, source: str, path: Path) -> dict[str, Any] | None:
+        """Read-only ``immutable=1`` provenance fallback when a WAL-mode SQLite capture's
+        ``-shm`` sidecar cannot be opened under ``mode=ro`` (e.g. cross-user ``-shm``
+        ownership or active WAL checkpoint). Verifies the file's real ``meta.generation``
+        so foreign or corrupt captures still fail closed."""
+        if not path.is_file():
+            return None
+        _V1_PREFIX = {
+            "bc": "bc-capture",
+            "mission_control": "mc-capture",
+            "teams": "teams-capture",
+            "meetings": "meetings-capture",
+            "brain": "knowledge-capture",
+        }
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+        except sqlite3.Error:
+            return None
+        try:
+            conn.row_factory = sqlite3.Row
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "meta" not in tables:
+                return None
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            if source == "portal_api":
+                gen = meta.get("generation")
+                if not isinstance(gen, str) or not gen:
+                    return None
+                rels: dict[str, dict[str, Any]] = {}
+                if "relation_state" in tables:
+                    for r in conn.execute("SELECT relation, last_capture_id FROM relation_state"):
+                        rels[str(r[0])] = {"last_capture_id": r[1]}
+                return {"generation": gen, "relations": rels}
+            if source in _V1_PREFIX:
+                if meta.get("format") != "plx-capture-store/v1" or not meta.get("generation"):
+                    return None
+                rels = {}
+                if "versions" in tables:
+                    for r in conn.execute(
+                        "SELECT kind, MAX(capture_id) FROM versions GROUP BY kind"
+                    ):
+                        if r[0]:
+                            rels[str(r[0])] = {"last_capture_id": r[1]}
+                return {"generation": f"{_V1_PREFIX[source]}/{meta['generation']}",
+                        "relations": rels}
+            if source in ("graph_mail", "sharepoint"):
+                ver = meta.get("schema_version")
+                if not ver:
+                    return None
+                prefix = "mail-capture" if source == "graph_mail" else "sharepoint-capture"
+                return {"generation": f"{prefix}/{ver}", "relations": {}}
+            return None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
     def read(self, meta: Mapping[str, str] | None = None) -> dict[str, Any]:
         """The status of the store whose ``store_meta`` is ``meta`` (the generation the
         request reads); None reads the file at ``store_path`` now."""
@@ -3544,15 +3632,15 @@ class StoreStatus:
             # written (its file changes every few seconds) is described again in the
             # background at most every CAPTURE_STATUS_SECONDS, never on a request
             if kept[0] != key and time.monotonic() - self._kept_at >= CAPTURE_STATUS_SECONDS:
-                self._refresh(meta, key, held_now, set(paths))
+                self._refresh(meta, key, held_now, set(paths), paths)
             return copy.deepcopy(kept[1])
-        status = self._status(meta, held_now, set(paths))
+        status = self._status(meta, held_now, set(paths), paths)
         if not status.get("unreadable_sources"):
             self._kept, self._kept_at = (key, status), time.monotonic()
         return copy.deepcopy(status)
 
     def _refresh(self, meta: Mapping[str, str], key: Any, held: set[str],
-                 families: set[str]) -> None:
+                 families: set[str], paths: Mapping[str, Path] | None = None) -> None:
         """Describe the captures again on a thread of its own (one at a time)."""
         with self._refreshing:
             if self._refresh_running:
@@ -3562,7 +3650,7 @@ class StoreStatus:
 
         def run() -> None:
             try:
-                status = self._status(meta, held, families)
+                status = self._status(meta, held, families, paths)
                 if not status.get("unreadable_sources"):
                     self._kept, self._kept_at = (key, status), time.monotonic()
             except Exception:  # noqa: BLE001 - the kept status stands until next time
@@ -3572,7 +3660,7 @@ class StoreStatus:
         threading.Thread(target=run, name="store-status", daemon=True).start()
 
     def _status(self, meta: Mapping[str, str], held: set[str],
-                families: set[str]) -> dict[str, Any]:
+                families: set[str], paths: Mapping[str, Path] | None = None) -> dict[str, Any]:
         from ontology import project
 
         try:
@@ -3601,9 +3689,11 @@ class StoreStatus:
         sources: dict[str, dict[str, Any]] = {
             source: {"state": "not_projected"} for source in held - set(recorded)}
         unreadable: dict[str, str] = {}
+        unknown_families: set[str] = set()
         for source in sorted(recorded):
             if source not in families:
                 unreadable[source] = "no state directory holds a capture of this source"
+                unknown_families.add(source)
             elif source not in held:
                 sources[source] = {"state": "removed"}
             else:
@@ -3611,7 +3701,16 @@ class StoreStatus:
                     with self.opener(source) as capture:
                         described = capture.describe()
                 except (project.ProjectionError, sqlite3.Error, OSError) as error:
-                    unreadable[source] = str(error)
+                    described = None
+                    if (isinstance(error, (sqlite3.OperationalError, OSError))
+                            and self.opener == self.open_capture
+                            and paths and source in paths):
+                        described = self._describe_immutable(source, paths[source])
+                    if described is not None:
+                        sources[source] = _source_state(described, recorded[source],
+                                                        freshness.get(source))
+                    else:
+                        unreadable[source] = str(error)
                 else:
                     sources[source] = _source_state(described, recorded[source],
                                                     freshness.get(source))
@@ -3630,20 +3729,27 @@ class StoreStatus:
                 f"the store was projected from another {', '.join(named['foreign'])} "
                 "capture generation than this state directory's; re-project it with "
                 "--project-ontology")}
-        if unreadable:
-            why = "; ".join(f"{source}: {error}" for source, error in sorted(unreadable.items()))
-            return {**out, "state": "unknown", "unverified_sources": sorted(unreadable),
+        identity_verified = any(
+            sources.get(source, {}).get("state") in ("current", "stale")
+            for source in IDENTITY_SOURCES
+        )
+        blocking_unreadable = sorted(
+            s for s in unreadable
+            if s in IDENTITY_SOURCES or s in unknown_families or not identity_verified
+        )
+        if blocking_unreadable:
+            why = "; ".join(f"{source}: {unreadable[source]}" for source in blocking_unreadable)
+            return {**out, "state": "unknown", "unverified_sources": blocking_unreadable,
                     "unreadable_sources": sorted(unreadable), "detail": (
-                        f"the {', '.join(sorted(unreadable))} capture the store was "
+                        f"the {', '.join(blocking_unreadable)} capture the store was "
                         f"projected from is unreadable here: {why}")[:300]}
-        if not any(sources.get(source, {}).get("state") in ("current", "stale")
-                   for source in IDENTITY_SOURCES):
+        if not identity_verified:
             missing = [source for source in IDENTITY_SOURCES if source in recorded]
             return {**out, "state": "unknown", "unverified_sources": missing, "detail": (
                 f"the {', '.join(missing)} capture the store was projected from is missing "
                 "here, and no other Portal mirror or BC capture ties the store to this "
                 "state directory")}
-        if named["stale"] or named["removed"]:
+        if named["stale"] or named["removed"] or unreadable:
             newer = [f"{source}/{relation}" for source in named["stale"]
                      for relation in sources[source]["newer_relations"]]
             said = []
@@ -3656,8 +3762,15 @@ class StoreStatus:
                     f"the {', '.join(SOURCE_LABELS.get(s, s) for s in named['removed'])} "
                     "capture it was projected from is gone here (its records are shown "
                     "as projected and no longer open)")
-            return {**out, "state": "stale", "newer_relations": newer[:20], "detail": (
+            if unreadable:
+                said.append(
+                    f"the {', '.join(SOURCE_LABELS.get(s, s) for s in sorted(unreadable))} "
+                    "capture could not be checked right now (its records are shown as projected)")
+            res = {**out, "state": "stale", "newer_relations": newer[:20], "detail": (
                 "; ".join(said) + "; re-project with --project-ontology")}
+            if unreadable:
+                res["unreadable_sources"] = sorted(unreadable)
+            return res
         return {**out, "state": "current"}
 
 
@@ -3759,20 +3872,107 @@ def _hop(call: Callable[[str, dict], Any], object_id: str,
         "path": [{"link_type": item["link_type"], "direction": item["direction"]}]})
 
 
+_OWN_STAGE_FOR_TYPE = {
+    "SalesOrder": "sales_order",
+    "PurchaseOrder": "purchase_order",
+    "SalesInvoice": "sales_invoice",
+    "Shipment": "shipment",
+    "Receipt": "receipt",
+    "Batch": "batch",
+}
+
+_TRANSACTION_ROOT_TYPES = frozenset({
+    "SalesOrder", "PurchaseOrder", "SalesInvoice", "SupplierInvoice",
+    "PurchaseInvoice", "Shipment", "Receipt", "Batch", "AssemblyOrder",
+})
+
+_MASTER_DATA_TYPES = frozenset({
+    "Customer", "Supplier", "Product", "FgItem", "Person", "Contact", "CustomerLocation",
+})
+
+_PARTY_OR_MASTER_HOP_LINKS = frozenset({
+    "SalesOrder.ordered_by", "PurchaseOrder.ordered_from",
+    "SalesInvoice.billed_to", "SupplierInvoice.billed_from",
+    "PurchaseInvoice.billed_from", "Shipment.shipped_to",
+    "Receipt.received_from", "Batch.makes_bulk",
+    "SalesOrderLine.for_item", "PurchaseOrderLine.for_item",
+    "SalesInvoiceLine.for_item",
+})
+
+# Child-line, accounting-plumbing, and upstream-batch link targets whose own timeline
+# either duplicates the parent record or leaks unrelated lifecycle events (e.g. bulk Batch
+# Manufactured/Realized dates onto a still-Committed AssemblyOrder, or Sage AR plumbing
+# pulling unrelated customer history onto a single SalesInvoice).
+_SKIP_TIMELINE_LINK_PREFIXES = (
+    "PurchaseOrderLine.", "SalesOrderLine.", "SalesInvoiceLine.",
+    "PurchaseOrderReference.", "AssemblyOrderComponent.", "AssemblyOrderAllocation.",
+    "RelSageAr", "RelSageAp",
+)
+
+
+def _skip_hop_timeline(root_type: str, item: Mapping[str, Any]) -> bool:
+    """True when walking ``item``'s timeline from ``root_type`` would pull broad party,
+    master-data, child-line, accounting-plumbing, or upstream-batch history."""
+    if root_type not in _TRANSACTION_ROOT_TYPES:
+        return False
+    lt = str(item.get("link_type") or "")
+    direction = item.get("direction")
+    if direction == "forward" and lt in _PARTY_OR_MASTER_HOP_LINKS:
+        return True
+    if lt.startswith(_SKIP_TIMELINE_LINK_PREFIXES):
+        return True
+    if root_type == "AssemblyOrder" and (
+        lt.startswith("Batch.") or lt.endswith(".uses_batch") or "batch" in lt.lower()
+    ):
+        return True
+    return False
+
+
 def _hop_with_timeline(object_id: str, item: Mapping[str, Any],
-                       call: Callable[[str, dict], Any]) -> tuple[Any, Any]:
+                       call: Callable[[str, dict], Any], *,
+                       skip_timeline: bool = False) -> tuple[Any, Any]:
     """One hop and, when it reached records, the timeline of its set: read on the same
-    runtime, which holds the set."""
+    runtime, which holds the set. Skips timeline reads on master-data/party/plumbing hops
+    from transactional records so unrelated history never leaks onto one order or invoice."""
     result = _hop(call, object_id, item)
+    if skip_timeline:
+        return result, None
+    root_type = object_id.split(":", 1)[0] if ":" in object_id else ""
+    objs = (result or {}).get("objects") or []
+    if root_type in _TRANSACTION_ROOT_TYPES and objs:
+        obj_types = {str(o.get("object_type") or "") for o in objs if isinstance(o, Mapping)}
+        if obj_types and obj_types <= _MASTER_DATA_TYPES:
+            return result, None
+        if root_type == "AssemblyOrder" and "Batch" in obj_types:
+            return result, None
+        if obj_types and all(
+            t.startswith(("RelSageAr", "RelSageAp")) or t.endswith("Line")
+            for t in obj_types
+        ):
+            return result, None
     handle = (result or {}).get("set")
     timeline = call("plx.timeline", {"from": handle, "limit": 50}) \
-        if handle and (result.get("objects") or []) else None
+        if handle and objs else None
     return result, timeline
 
 
+def _timeline_dedupe_key(event: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Semantic deduplication key for repeated timeline rows with distinct event_ids."""
+    when = str(event.get("at") or event.get("occurred_at") or event.get("time") or "").strip()
+    etype = str(event.get("event_type") or event.get("type") or "").strip().lower()
+    objs = tuple(sorted(
+        str(o.get("object_id")) for o in (event.get("objects") or ())
+        if isinstance(o, Mapping) and o.get("object_id")
+    ))
+    obj_sig = ",".join(objs) if objs else str(event.get("citation") or "")
+    return (when, etype, obj_sig)
+
+
 def _timeline_of(roots: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
-    """Events of each root's ``plx.timeline`` answer, merged by event id."""
+    """Events of each root's ``plx.timeline`` answer, merged by event id and deduplicated
+    by identical timestamp/event_type/object signature so repeated events collapse cleanly."""
     events: dict[str, dict[str, Any]] = {}
+    by_sig: dict[tuple[str, str, str], str] = {}
     calls = []
     for label, result in roots:
         calls.append({"root": label, "result": {
@@ -3780,8 +3980,20 @@ def _timeline_of(roots: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, An
                                              "completeness", "error", "meta")
             if result.get(key) is not None}})
         for event in result.get("events") or []:
-            kept = events.setdefault(event["event_id"], {**event, "found_from": []})
-            kept["found_from"].append(label)
+            if not isinstance(event, Mapping):
+                continue
+            eid = str(event.get("event_id") or "")
+            sig = _timeline_dedupe_key(event)
+            canonical_id = by_sig.get(sig)
+            if canonical_id is not None and canonical_id in events:
+                if label not in events[canonical_id]["found_from"]:
+                    events[canonical_id]["found_from"].append(label)
+                continue
+            kept = events.setdefault(eid, {**event, "found_from": []})
+            if label not in kept["found_from"]:
+                kept["found_from"].append(label)
+            if sig[0] and sig[1]:
+                by_sig.setdefault(sig, eid)
     ordered = sorted(events.values(), key=_sort_time)
     return {"events": ordered[:MAX_EVENTS], "total": len(ordered),
             "truncated": len(ordered) > MAX_EVENTS
@@ -3809,22 +4021,30 @@ def _documents_pages(call: Callable[[str, dict], Any], object_id: str,
     further page could count only when the first holds a business record
     (``COUNTABLE_SCHEMES``): the other families are people sources, never counted when
     refused, so the paging would be pure cost."""
-    first = call(DOCUMENTS_TOOL, {"object_id": object_id, "limit": MAX_DOCUMENTS})
-    if first.get("error"):
-        return [first, {"left": False}]
-    pages = [first]
-    cursor = (first.get("completeness") or {}).get("next_cursor")
-    if not (ungated or any(isinstance(d, Mapping) and isinstance(d.get("citation"), str)
-                           and d["citation"].startswith(COUNTABLE_SCHEMES)
-                           for d in first.get("documents") or ())):
-        cursor = None
-    for _ in range(MAX_DOCUMENT_COUNT_PAGES):
-        if not isinstance(cursor, str) or not cursor:
-            break
-        more = call(DOCUMENTS_TOOL, {"object_id": object_id, "limit": DOCUMENT_COUNT_PAGE,
-                                     "cursor": cursor})
-        if more.get("error"):
-            break
-        pages.append(more)
-        cursor = (more.get("completeness") or {}).get("next_cursor")
-    return pages + [{"left": isinstance(cursor, str) and bool(cursor)}]
+    from operating.ontology_tools_policy import skip_page_mentions, snapshot_reads
+
+    # Record pages list linked documents (title, date, citation, openable) and never
+    # consume per-document mention spans or snippets, avoiding ~1.5-2s of mention-link
+    # scans and 48KB response-size truncation on email-heavy orders/customers.
+    # snapshot_reads() also lets cursor pages 2..N reuse page 1's sorted list on spread
+    # worker threads instead of re-running _visible_links on every pagination page.
+    with snapshot_reads(), skip_page_mentions():
+        first = call(DOCUMENTS_TOOL, {"object_id": object_id, "limit": MAX_DOCUMENTS})
+        if first.get("error"):
+            return [first, {"left": False}]
+        pages = [first]
+        cursor = (first.get("completeness") or {}).get("next_cursor")
+        if not (ungated or any(isinstance(d, Mapping) and isinstance(d.get("citation"), str)
+                               and d["citation"].startswith(COUNTABLE_SCHEMES)
+                               for d in first.get("documents") or ())):
+            cursor = None
+        for _ in range(MAX_DOCUMENT_COUNT_PAGES):
+            if not isinstance(cursor, str) or not cursor:
+                break
+            more = call(DOCUMENTS_TOOL, {"object_id": object_id, "limit": DOCUMENT_COUNT_PAGE,
+                                         "cursor": cursor})
+            if more.get("error"):
+                break
+            pages.append(more)
+            cursor = (more.get("completeness") or {}).get("next_cursor")
+        return pages + [{"left": isinstance(cursor, str) and bool(cursor)}]

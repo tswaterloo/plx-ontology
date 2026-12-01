@@ -56,6 +56,7 @@ from . import memory as mem
 from . import work_log as wl
 
 # document type -> its words in the app
+# DB/model-locked document types matching `operator_api.models.TemplateKind`
 KINDS: dict[str, str] = {
     "quote": "Quote", "order_confirmation": "Order confirmation",
     "supplier_email": "Supplier email", "customer_email": "Customer email",
@@ -63,6 +64,22 @@ KINDS: dict[str, str] = {
     "price_list": "Price list", "proposal": "Proposal", "spec_sheet": "Spec sheet",
     "coa": "Certificate of analysis", "letter": "Letter", "other": "Other",
 }
+
+ASK_DOC_KINDS: dict[str, str] = {
+    "memo": "Memo",
+    "executive_brief": "Executive brief",
+    "quality_report": "Quality report",
+    "meeting_summary": "Meeting summary",
+    "supplier_scorecard": "Supplier scorecard",
+}
+
+
+def describe_kinds(*, include_ask: bool = False) -> list[dict[str, str]]:
+    """Return template document types with machine id and human label."""
+    combined = dict(KINDS)
+    if include_ask:
+        combined.update(ASK_DOC_KINDS)
+    return [{"id": k, "label": v} for k, v in combined.items()]
 # the Ask's draft kinds and the learned document kinds, as template types
 DRAFT_KIND = {"email": ("supplier_email", "customer_email", "order_confirmation", "po_note",
                         "phrasing")}
@@ -598,9 +615,10 @@ def _keys(reader: Any, roles: Optional[Iterable[str]]) -> list[str]:
 
 
 def template_request(text: str) -> Optional[dict[str, str]]:
-    """The one-box's "use my <name> template for <record>": the name and the words after
-    for (empty when none). None: not such a line."""
-    match = _USE.match(" ".join(str(text or "").split()))
+    """The one-box's "use my <name> template for <record>" or "/draft <name> for <record>":
+    the name and the words after ``for`` (empty when none). None: not such a line."""
+    normalized = " ".join(str(text or "").split())
+    match = _USE.match(normalized) or _SLASH_USE.match(normalized)
     if not match:
         return None
     return {"name": match.group("name").strip(" '\"").strip(),
@@ -612,6 +630,10 @@ _USE = re.compile(
     r"write (?:it |this )?(?:from|with|in)|fill (?:in )?)\s+(?:my|our|the)?\s*"
     r"(?P<name>[^{}]{1,80}?)\s+template\b(?:\s+(?:for|on|with|to)\s+(?P<for>.{1,300}))?"
     r"\s*[.!]?$", re.I)
+
+_SLASH_USE = re.compile(
+    r"^/draft\s+(?P<name>[^{}]{1,80}?)(?:\s+template)?\s+(?:for|on|to)\s+"
+    r"(?P<for>.{1,300})\s*[.!]?$", re.I)
 
 
 def named(rows: Sequence[Mapping[str, Any]], name: str) -> list[Mapping[str, Any]]:

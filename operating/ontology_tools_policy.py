@@ -311,6 +311,37 @@ def snapshot_reads(clock: Callable[[], dt.datetime] | None = None) -> Any:
                 pass
 
 
+_SKIP_PAGE_MENTIONS: ContextVar[bool] = ContextVar(
+    "ontology_skip_page_mentions", default=False
+)
+
+
+def page_mentions_skipped() -> bool:
+    """Whether the current thread's ``plx.documents`` caller only needs document listings
+    (e.g. ``object_workspace``'s linked-document list) and not per-document mention spans."""
+    return bool(_SKIP_PAGE_MENTIONS.get())
+
+
+def snapshot_doc_pages() -> dict[tuple[Any, ...], Any] | None:
+    """Per-snapshot cursor cache for ``plx.documents`` pagination within one
+    ``snapshot_reads()`` request (automatically cleared when the snapshot ends)."""
+    snap = _SNAPSHOT.get()
+    if snap is None:
+        return None
+    return snap.setdefault("doc_pages", {})
+
+
+@contextmanager
+def skip_page_mentions() -> Any:
+    """Skip per-document mention/snippet expansion in ``plx.documents`` on this thread
+    while keeping every document visibility, access, and ranking check unchanged."""
+    token = _SKIP_PAGE_MENTIONS.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_PAGE_MENTIONS.reset(token)
+
+
 def note_opened(handles: Any) -> None:
     """Every handle a tool call of this snapshot asked the door about (the ones its results name and
     its arguments open) is kept in the snapshot, so a stored run can depend on everything it read,

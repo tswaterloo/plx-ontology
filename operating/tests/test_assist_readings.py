@@ -247,17 +247,17 @@ class ReadingsThroughTheDoor(unittest.TestCase):
             return [(f"k{i}", NOW - dt.timedelta(hours=i + 1), "s@x", f"h{i}", f"o{i}") for i in range(n)]
         m = {"said": NOW, "key": "now", "view": "emails", "text": "ask"}
         # Default bounds cap earlier context to EARLIER_MAX_MESSAGES and EARLIER_MAX_CHARS
-        short_texts = {(f"h{i}", f"o{i}"): (f"Short line {i}.", "") for i in range(30)}
-        out, left = ar.earlier_of(m, rows(30), short_texts)
+        short_texts = {(f"h{i}", f"o{i}"): (f"Short line {i}.", "") for i in range(60)}
+        out, left = ar.earlier_of(m, rows(60), short_texts)
         self.assertEqual(len(out), ar.EARLIER_MAX_MESSAGES)
-        self.assertEqual(len(out) + left, 30)
+        self.assertEqual(len(out) + left, 60)
         self.assertEqual(out[-1]["sent"], ar._minute(NOW - dt.timedelta(hours=1)))   # newest kept
 
-        long_texts = {(f"h{i}", f"o{i}"): ("Please note line %d. " % i * 100, "") for i in range(30)}
-        out_c, left_c = ar.earlier_of(m, rows(30), long_texts)
+        long_texts = {(f"h{i}", f"o{i}"): ("Please note line %d. " % i * 100, "") for i in range(60)}
+        out_c, left_c = ar.earlier_of(m, rows(60), long_texts)
         self.assertLessEqual(sum(len(x["text"]) for x in out_c), ar.EARLIER_MAX_CHARS)
         self.assertGreater(left_c, 0)
-        self.assertEqual(len(out_c) + left_c, 30)
+        self.assertEqual(len(out_c) + left_c, 60)
 
         # Callers requesting unbounded earlier count still honor the model window
         window = ar.MODEL_WINDOW_CHARS

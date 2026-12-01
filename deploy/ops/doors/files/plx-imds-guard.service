@@ -1,0 +1,18 @@
+# Installed by deploy/ops/doors/doors.py imds apply (docs/data-protection-doors.md item 1).
+# Loads the metadata guard before the network comes up and before the API starts. It has no
+# ExecStop on purpose: stopping the unit leaves the guard in place; only `doors.py imds undo`
+# removes it.
+[Unit]
+Description=PLX: only root and the API's user reach the instance metadata service
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target plx-api.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/plx/doors/imds-guard.nft
+
+[Install]
+WantedBy=sysinit.target

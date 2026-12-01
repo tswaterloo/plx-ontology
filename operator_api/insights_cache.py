@@ -53,9 +53,9 @@ FRESH_ENV = "PLX_INSIGHTS_FRESH_SECONDS"
 FRESH_SECONDS = 300.0     # a kept answer is served this long under an unchanged door stamp
 ACTIVE_SECONDS = 3600.0   # a reader's tiles are kept warm this long after they last looked
 TICK_SECONDS = 60.0
-WORKERS = 3               # reads ahead at once (each one plx.sql read in the reads worker)
-MOST_KEPT = 4000
-MOST_READERS = 200
+WORKERS = 3               # bounded background workers so live page reads are never starved
+MOST_KEPT = 400
+MOST_READERS = 64
 # a kept answer under the same door stamp is served this long (read again behind it); the
 # file keeps it as long
 STALE_MOST_SECONDS = 30 * 60.0   # a policy change moves neither reader key nor door stamp
@@ -65,7 +65,7 @@ STALE_MOST_SECONDS = 30 * 60.0   # a policy change moves neither reader key nor 
 # with the time it was read; nothing older, and never after a refusal about access
 LAST_GOOD_SECONDS = 30 * 60.0
 UNFINISHED = frozenset({"insight_too_slow", "insight_not_ready", "insight_unreadable", "busy"})
-AHEAD_SECONDS = 1800.0    # one read ahead or in the background: a hung read only (no person waits on it)
+AHEAD_SECONDS = 180.0     # bounded background tile read so hung queries never hold read workers for 30 min
 
 
 def fresh_seconds(environ: Mapping[str, str] = os.environ) -> float:
@@ -527,10 +527,13 @@ class Keeper:
         when the future finished within ``timeout``."""
         if timeout <= 0 or not isinstance(self._pool, (_PriorityPool, ThreadPoolExecutor)):
             return False
+        slot = (key, sql)
         with self._lock:
-            fut = self._pending_futures.get((key, sql))
+            fut = self._pending_futures.get(slot)
         if fut is None:
-            return False
+            # A fast background fill can finish and clear _pending_futures before wait_pending
+            # acquires the lock; report ready if the result (or failure) is already recorded.
+            return bool(self.kept.servable(slot) or slot in self.failed)
         try:
             fut.result(timeout=timeout)
             return True

@@ -1745,6 +1745,17 @@ def _with_captures(st: Any, a: argparse.Namespace) -> Any:
     return st
 
 
+def _close_captures(st: Any) -> None:
+    """Close any capture readers attached to ``st`` so no SQLite FD or WAL read-mark leaks."""
+    for attr in ("autopilot_capture", "autopilot_mc"):
+        reader = getattr(st, attr, None)
+        if reader is not None:
+            with contextlib.suppress(Exception):
+                reader.close()
+            with contextlib.suppress(AttributeError):
+                setattr(st, attr, None)
+
+
 def _drafts_dry(a: argparse.Namespace, registry: Mapping[str, Any]) -> int:
     """``drafts-dry``: one JSON line per draft (``dry_drafts``) for the Email/Teams record
     ids in ``--ids-file`` (one per line); the queue is never opened."""
@@ -1759,6 +1770,7 @@ def _drafts_dry(a: argparse.Namespace, registry: Mapping[str, Any]) -> int:
         rows = dry_drafts(st, registry, people, ids, Path(a.queue),
                           owners=set(a.owner) if a.owner else None, force=a.force or "")
     finally:
+        _close_captures(st)
         st.close()
     for row in rows:
         print(json.dumps(row, ensure_ascii=False, default=str))
@@ -1796,6 +1808,7 @@ def _open_run(a: argparse.Namespace, queue: "Queue") -> tuple[Any, Any, Any, Any
             # (``gate_from``); a replay never drafts
             gate, passed = gate_from(os.environ, queue.path.parent)
     except BaseException:
+        _close_captures(st)
         st.close()
         raise
     return layers_at, people, st, gate, passed
@@ -1837,6 +1850,7 @@ class _FastStart:
         return summary
 
     def close(self) -> None:
+        _close_captures(self.st)
         self.st.close()
 
 
@@ -1995,6 +2009,7 @@ def _run(a: argparse.Namespace, registry: Mapping[str, Any], queue: "Queue") -> 
             summary["window"] = [since, until]
         print(json.dumps(summary, indent=1, sort_keys=True, default=str))
     finally:
+        _close_captures(st)
         st.close()
         queue.close()
     return 0 if summary.get("status") in ("complete", "partial", "off") else 1

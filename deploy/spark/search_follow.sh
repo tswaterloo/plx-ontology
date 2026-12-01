@@ -54,7 +54,8 @@ prep_rc=$?
 [ -f "$ship/manifest.json" ] || exit 0
 
 # Heavy compute on the Spark: chunking + bge-m3 GPU/CPU embedding against the hot standby.
-SPARK_SKIP_LOGIN_CHECK=1 "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-16} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-50} \
+  "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
   --state copy --pg standby --name plx-search-follow --ship "$ship" --out "$back" -- \
   env PLX_ONTOLOGY_PG=only /data/venv/bin/python3 -m operating.embed follow \
   "${common_args[@]}" --chunk-workers "${SEARCH_FOLLOW_CHUNK_WORKERS:-4}" \

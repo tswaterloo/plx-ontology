@@ -21,6 +21,7 @@ Strict protocol parsing (Guardrail 2: no prose/keyword guessing):
   (``mail:<mailbox>`` audience key, union of ``rec_marks``, ``excluded``, ``ver``,
   ``object_ids``, ``handle``), so a reader sees only invitations from mail they may read."""
 from __future__ import annotations
+from operating.crypto.comms import body_col as _body
 
 import datetime as dt
 import json
@@ -363,10 +364,12 @@ def apply(write: Any, table: str) -> dict[str, int]:
 
     field_ids = sorted({int(r[20]) for r in att_rows})
     chunks_by_field: dict[int, list[tuple[int, bytes]]] = {}
+    from operating.crypto import comms
+    comms.attach(write)   # comms switch not off: the session opens sealed text
     for lo in range(0, len(field_ids), 10_000):
         part = field_ids[lo:lo + 10_000]
         for fid, start, body in write.execute(
-                "SELECT field_id, start, body FROM ontology.text_chunks "
+                f"SELECT field_id, start, {_body('body', 'chunk_id')} FROM ontology.text_chunks "
                 "WHERE field_id = ANY(%s) ORDER BY field_id, start", (part,)).fetchall():
             chunks_by_field.setdefault(int(fid), []).append((int(start), bytes(body)))
 
@@ -525,19 +528,34 @@ def apply(write: Any, table: str) -> dict[str, int]:
         ))
 
     if to_insert:
+        from operating.crypto import comms
+        # the subject sealed when the comms switch seals it: one row ``v`` of its parameters
+        row_v = ("(SELECT %s::text AS handle, %s::text[] AS audience_keys, "
+                 "%s::timestamptz AS start_at) v")
+        seal = comms.sealed("%s::text", "biz.meetings", "subject", "v")
+        if seal != "%s::text":
+            from operating.crypto import comms_keys
+            comms.attach(write)
+            for row in to_insert:
+                comms_keys.runtime().prepare(write.execute(
+                    comms.scope_keys_sql("biz.meetings", "subject", "v", row_v[:-2]),
+                    (row[17], row[21], row[0])).fetchall())
+        subject = "%s" if seal == "%s::text" else f"(SELECT {seal} FROM {row_v})"
         for row in to_insert:
+            values = (*row[:3], row[3], *(() if subject == "%s" else (row[17], row[21], row[0])),
+                      *row[4:])
             write.execute(
                 f"INSERT INTO {table} ("
                 "start_at, start_date, end_at, subject, organizer, attendees, location, "
                 "is_cancelled, is_online, is_organizer, is_all_day, ical_uid, mailbox, "
                 "source_kind, customers, suppliers, records, handle, object_ids, systems, "
                 "copies, audience_keys, rec_marks, col_marks, cites, ver, unit, ai_ok, "
-                "excluded, words) VALUES ("
-                "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                f"excluded, words) VALUES (%s, %s, %s, {subject}, "
+                "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
                 "%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, "
                 "ontology.sq_words(concat_ws(' ', %s::text, %s::text, "
                 "array_to_string(%s::text[], ' '), %s::text)))",
-                (*row, row[3], row[4], row[5], row[6]))
+                (*values, row[3], row[4], row[5], row[6]))
         stats["inserted_from_mail"] = len(to_insert)
 
     stats["mailboxes_covered"] = len(mailboxes_seen)

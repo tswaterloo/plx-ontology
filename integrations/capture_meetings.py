@@ -203,6 +203,10 @@ TIME_BUDGET = "cap:time_budget"
 WORKERS = 4
 # The run's GET retry sleep (``BoundedBackoff``): the whole run's, within its budget.
 RETRY_BUDGET_SECONDS = 900
+# Microsoft Graph / Exchange Online rejects a single /calendarView request whose span
+# exceeds ~5 years (HTTP 400); chunk wider windows into <= 365-day slices so 10-year
+# lookbacks succeed cleanly without losing history.
+MAX_CALENDAR_VIEW_DAYS = 365
 _LIMITS = {"window_days_back": (365, 0, 3650), "window_days_ahead": (90, 0, 730),
            "page_size": (100, 1, 1000), "max_pages_per_mailbox": (200, 1, 5000),
            "max_event_reads_per_run": (5000, 0, 200_000),
@@ -290,7 +294,8 @@ class MeetingsScope:
     unknown or out of bounds is refused."""
 
     KEYS = {"schema", "note", "mailboxes", "all_mailboxes", "directory_scope", "parts",
-            "plan_groups", "directory_credentials", "transcripts_granted", *_LIMITS}
+            "plan_groups", "directory_credentials", "calendar_credentials",
+            "transcripts_granted", *_LIMITS}
 
     def __init__(self, document: Any, *, base: Path | None = None) -> None:
         if not isinstance(document, Mapping) or document.get("schema") != SCOPE_SCHEMA \
@@ -324,6 +329,10 @@ class MeetingsScope:
         if self.directory_credentials is not None \
                 and self.directory_credentials not in CREDENTIAL_PREFIXES:
             raise MeetingsCaptureError("scope_directory_credentials_invalid")
+        self.calendar_credentials = document.get("calendar_credentials")
+        if self.calendar_credentials is not None \
+                and self.calendar_credentials not in CREDENTIAL_PREFIXES:
+            raise MeetingsCaptureError("scope_calendar_credentials_invalid")
         for key, (default, low, high) in _LIMITS.items():
             value = document.get(key, default)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -660,12 +669,16 @@ class MeetingsCapture:
                  actor: Actor, *, workers: int = WORKERS,
                  clock: Callable[[], datetime] | None = None,
                  transcripts_granted: bool | None = None,
-                 directory_api: Any = None) -> None:
+                 directory_api: Any = None,
+                 calendar_api: Any = None) -> None:
         self.store, self.api, self.audience, self.actor = store, api, audience, actor
         self.transcripts_granted = (os.environ.get(TRANSCRIPTS_GRANTED) == "1"
                                     if transcripts_granted is None else bool(transcripts_granted))
         # the group listing and group members (``plan_groups``); default the capture's own
         self.directory_api = api if directory_api is None else directory_api
+        # calendar reads (``calendar_credentials``): optional separate Graph app when the
+        # primary admin app is restricted by an Exchange ApplicationAccessPolicy
+        self.calendar_api = api if calendar_api is None else calendar_api
         self.people = people_exclusion.from_api(api)
         self.workers = max(1, min(int(workers), 32))
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -833,6 +846,24 @@ class MeetingsCapture:
         return {"startDateTime": start.isoformat().replace("+00:00", "Z"),
                 "endDateTime": end.isoformat().replace("+00:00", "Z")}
 
+    def _window_slices(self, start_iso: str, end_iso: str) -> list[dict[str, str]]:
+        """Split ``[start_iso, end_iso)`` into contiguous ``<= MAX_CALENDAR_VIEW_DAYS`` slices
+        so Graph ``/calendarView`` never sees an oversized date range (HTTP 400)."""
+        start, end = _moment(start_iso), _moment(end_iso)
+        if start is None or end is None or end <= start:
+            return [{"startDateTime": start_iso, "endDateTime": end_iso}]
+        step = timedelta(days=MAX_CALENDAR_VIEW_DAYS)
+        if end - start <= step:
+            return [{"startDateTime": start_iso, "endDateTime": end_iso}]
+        slices: list[dict[str, str]] = []
+        cur = start
+        while cur < end:
+            nxt = min(cur + step, end)
+            slices.append({"startDateTime": cur.isoformat().replace("+00:00", "Z"),
+                           "endDateTime": nxt.isoformat().replace("+00:00", "Z")})
+            cur = nxt
+        return slices
+
     def _decides(self, addresses: Iterable[str]) -> bool | None:
         """True: someone excluded; False: everyone cleared; None: undecided."""
         try:
@@ -850,11 +881,37 @@ class MeetingsCapture:
         current = {r.path[1]: r for r in self.store.current_records(EVENT_KIND.name, unit)}
         run = self.store.begin_run(EVENT_KIND.name, unit, list(EVENT_KIND.resources((oid, "x"))))
         run_id, resumed_from = run["run_id"], None
-        url = grammar.url("graph.user_calendar_view",
-                          {**self._window(scope), "$select": LISTING_SELECT,
-                           "$top": str(scope.page_size)}, user=oid)
+        slice_key = f"calendar_slice:{unit}"
+        window = self._window(scope)
+        slice_idx = 0
+        if run["resumed"]:
+            raw_slice = self.store.state(slice_key)
+            if raw_slice:
+                try:
+                    saved_slice = json.loads(raw_slice)
+                    if (isinstance(saved_slice, Mapping)
+                            and isinstance(saved_slice.get("start"), str)
+                            and isinstance(saved_slice.get("end"), str)
+                            and isinstance(saved_slice.get("index"), int)):
+                        window = {"startDateTime": saved_slice["start"],
+                                  "endDateTime": saved_slice["end"]}
+                        slice_idx = max(0, saved_slice["index"])
+                except ValueError:
+                    pass
+        slices = self._window_slices(window["startDateTime"], window["endDateTime"])
+        if slice_idx >= len(slices):
+            slice_idx = 0
+
+        def slice_url(idx: int) -> str:
+            return grammar.url("graph.user_calendar_view",
+                               {**slices[idx], "$select": LISTING_SELECT,
+                                "$top": str(scope.page_size)}, user=oid)
+
+        url = slice_url(slice_idx)
         if run["resumed"] and run["cursor"]:
             url, resumed_from = run["cursor"], "cursor"
+        elif run["resumed"] and slice_idx > 0:
+            resumed_from = "slice"
         # events whose content read failed on any segment of this run (kept with the run's
         # cursor): a run resumed after a pause never finishes complete over them
         unread_key = f"calendar_unread:{unit}"
@@ -863,14 +920,21 @@ class MeetingsCapture:
         except ValueError:
             held_unread = 1   # unreadable: assume one, never complete over it
         pages, reasons, unread = 0, set(), [held_unread]
+        seen_in_slices: set[str] = set()
+
+        def save_slice_state(idx: int) -> None:
+            self.store.set_state(slice_key, json.dumps({
+                "start": window["startDateTime"], "end": window["endDateTime"], "index": idx}))
 
         def pause(reason: str) -> None:
+            save_slice_state(slice_idx)
             self.store.set_state(unread_key, str(unread[0]))
             self.store.pause_run(run_id, reason=reason)
 
         def finish(state: str, reason: str | None = None) -> None:
             self.store.finish_run(run_id, state, reason=reason)
             self.store.set_state(unread_key, "0")
+            self.store.set_state(slice_key, "")
         while True:
             if pages >= scope.max_pages_per_mailbox or out_of_time():
                 cap = TIME_BUDGET if out_of_time() else "cap:page_cap"
@@ -878,7 +942,7 @@ class MeetingsCapture:
                 reasons.add(cap)
                 break
             try:
-                items, next_url = self.api.get_page(url, headers=UTC_PREFER)
+                items, next_url = self.calendar_api.get_page(url, headers=UTC_PREFER)
             except SourceUnavailable as exc:
                 if getattr(exc, "http_status", None) == 404:
                     # no Exchange calendar for this user: settled, nothing to read
@@ -890,8 +954,13 @@ class MeetingsCapture:
                 pause(failed[:200])
                 reasons.add(failed)
                 break
+            if len(slices) > 1:
+                items = [it for it in items
+                         if not (isinstance(it, Mapping) and it.get("id") in seen_in_slices)]
             records, stop = self._events(oid, acl, items, current, counts, budget, meetings,
                                          unread)
+            for rec in records:
+                seen_in_slices.add(rec.path[1])
             saved = self.store.save_page(run_id, records, url if stop else next_url)
             counts["versions_new"] += saved["new_versions"]
             counts["pages"] += 1
@@ -901,6 +970,11 @@ class MeetingsCapture:
                 reasons.add("cap:event_reads")
                 break
             if next_url is None:
+                if slice_idx + 1 < len(slices):
+                    slice_idx += 1
+                    save_slice_state(slice_idx)
+                    url = slice_url(slice_idx)
+                    continue
                 if unread[0]:
                     # an event whose content read failed (or changed meanwhile) keeps its
                     # held version; a partial run marks nothing missing
@@ -990,7 +1064,8 @@ class MeetingsCapture:
         budget["events"] -= len(need)
         contents = dict(zip((r["id"] for r in need), self._read_all(
             [grammar.url("graph.user_event", {"$select": CONTENT_SELECT}, user=oid,
-                         event=r["id"]) for r in need])))
+                         event=r["id"]) for r in need],
+            api=self.calendar_api)))
         records = []
         for raw, key in kept:
             held = current.get(raw["id"])
@@ -1027,11 +1102,13 @@ class MeetingsCapture:
             self._note_meeting(row, meetings)
         return records, stop
 
-    def _read_all(self, urls: Sequence[str]) -> list[Any]:
+    def _read_all(self, urls: Sequence[str], *, api: Any = None) -> list[Any]:
         """GET each URL (at most ``workers`` at once); a failure reads as None."""
+        client = self.api if api is None else api
+
         def one(url: str) -> Any:
             try:
-                return self.api.get_json(url, headers=UTC_PREFER)
+                return client.get_json(url, headers=UTC_PREFER)
             except SourceUnavailable:
                 return None
         if len(urls) <= 1 or self.workers == 1:
@@ -1623,21 +1700,30 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         return drain.requested() or (budget is not None and clock() - started >= budget)
 
     try:
+        env = os.environ if environ is None else environ
+        primary_creds = credential_prefix(env)
         api, transport = build_api(environ, sender=sender, retry=BoundedBackoff(
             budget_seconds=min(RETRY_BUDGET_SECONDS, budget or RETRY_BUDGET_SECONDS)))
         directory_api, directory_transport = None, None
-        if scope.plan_groups and scope.directory_credentials not in (
-                None, credential_prefix(os.environ if environ is None else environ)):
+        if scope.plan_groups and scope.directory_credentials not in (None, primary_creds):
             directory_api, directory_transport = build_api(
-                {**(os.environ if environ is None else environ),
-                 CREDENTIALS_ENV: scope.directory_credentials},
+                {**env, CREDENTIALS_ENV: scope.directory_credentials},
                 sender=sender, retry=BoundedBackoff(budget_seconds=min(
                     RETRY_BUDGET_SECONDS, budget or RETRY_BUDGET_SECONDS)))
+        calendar_api, calendar_transport = None, None
+        if "calendar" in scope.parts and scope.calendar_credentials not in (None, primary_creds):
+            if scope.calendar_credentials == scope.directory_credentials and directory_api is not None:
+                calendar_api = directory_api
+            else:
+                calendar_api, calendar_transport = build_api(
+                    {**env, CREDENTIALS_ENV: scope.calendar_credentials},
+                    sender=sender, retry=BoundedBackoff(budget_seconds=min(
+                        RETRY_BUDGET_SECONDS, budget or RETRY_BUDGET_SECONDS)))
         capture = MeetingsCapture(
             store, api, audience, actor, workers=args.workers,
-            transcripts_granted=(os.environ if environ is None else environ).get(
-                TRANSCRIPTS_GRANTED) == "1",
-            directory_api=directory_api)
+            transcripts_granted=env.get(TRANSCRIPTS_GRANTED) == "1",
+            directory_api=directory_api,
+            calendar_api=calendar_api)
         runs, blocked = [], []
         for number in range(1, args.runs + 1):
             run = capture.run(scope, out_of_time=out_of_time)
@@ -1657,7 +1743,8 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         resolved = sum(1 for h in handles[:500] if store.resolve(h, actor).get("ok"))
         leaked = sum(1 for h in handles[:500] if store.resolve(h, withheld).get("ok"))
         last = runs[-1]
-        transports = [t for t in (transport, directory_transport) if t is not None]
+        transports = [t for t in (transport, directory_transport, calendar_transport)
+                      if t is not None]
         report = {
             "check": "graph.meetings_capture",
             "evidence_label": "injected-transport" if transport.sender_injected

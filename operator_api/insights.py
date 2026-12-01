@@ -237,7 +237,13 @@ def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
             continue
         per = bool(entry.get("per"))
         chart = {"kind": "line", "x": "month", "y": ["value"]} if dated and not per and tile_by == "month" else {}
-        about = str(entry.get("definition") or "") + (
+        exclusions = [
+            str(p.get("says") or "").strip().rstrip(".")
+            for p in (entry.get("parameters") or ())
+            if isinstance(p, Mapping) and p.get("default") is False and p.get("says")
+        ]
+        excl_note = f" Excludes {'; '.join(exclusions)}." if exclusions else ""
+        about = str(entry.get("definition") or "") + excl_note + (
             (" By month, the last 12 months." if tile_by == "month" else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
         out.append(Spec(id=f"{MEASURE_TILE}{name}", title=str(entry.get("name") or name), about=about,
                         sql=sql, chart=_chart_spec(chart),
@@ -341,6 +347,22 @@ class Store:
             row = conn.execute("SELECT tile_order, hidden FROM insights.layout WHERE owner = %s",
                                (owner,)).fetchone()
         return (list(row[0] or []), list(row[1] or [])) if row else ([], [])
+
+    def list_and_layout(self, owner: str) -> tuple[list[Spec], tuple[list[str], list[str]]]:
+        """Fetch saved insights and dashboard layout on a single pooled connection."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join('i.' + c for c in self.COLS)}, r.ran_at, r.status, "
+                "r.reason, r.row_count, r.new_rows FROM insights.insight i LEFT JOIN LATERAL "
+                "(SELECT * FROM insights.run x WHERE x.insight_id = i.id ORDER BY x.ran_at "
+                "DESC, x.id DESC LIMIT 1) r ON i.schedule <> '' WHERE i.owner = %s AND "
+                "i.deleted_at IS NULL ORDER BY i.position, i.id", (owner,)).fetchall()
+            lrow = conn.execute("SELECT tile_order, hidden FROM insights.layout WHERE owner = %s",
+                                (owner,)).fetchone()
+        specs = [Spec(**{**self._spec(r[:len(self.COLS)]).__dict__,
+                         "last_run": last_run(*r[len(self.COLS):])}) for r in rows]
+        lay = (list(lrow[0] or []), list(lrow[1] or [])) if lrow else ([], [])
+        return specs, lay
 
     def set_layout(self, reader: Any, order: Sequence[str], hidden: Sequence[str]) -> None:
         """Keep ``reader``'s order and hidden tiles (whole: what is sent replaces what was)."""
@@ -728,16 +750,36 @@ def unusual_sql(entry: Mapping[str, Any], days: int) -> str:
 
 def measure_list() -> list[m.MeasureInfo]:
     """The agreed measures' definitions (``operating.measures.listing``) with each one's
-    version and the day it was set: no data read, the same for every reader; none when
-    the catalogue cannot be read."""
+    version, the day it was set, and its governed SQL statement: no data read, the same for
+    every reader; none when the catalogue cannot be read."""
     from operating import measures as ms
+    from operating.ontology_tools_sql import ToolError
     try:
         listed, entries = ms.listing()["measures"], _catalogue()
     except (OSError, ValueError, KeyError):
         return []
-    return [m.MeasureInfo(**e, version=ms.version(entries[e["id"]]),
-                          defined_on=ms.defined_on(entries[e["id"]]) or None)
-            for e in listed if e["id"] in entries]
+    out: list[m.MeasureInfo] = []
+    for e in listed:
+        entry = entries.get(e["id"])
+        if entry is None:
+            continue
+        tile_by = entry.get("tile_by") or ("month" if entry.get("date") else None)
+        sql: Optional[str] = None
+        try:
+            try:
+                sql, _cite = ms.statement(e["id"], by=tile_by)
+            except ToolError as exc:
+                if exc.code == "not_measurable":
+                    sql, _cite = ms.statement(e["id"], by=tile_by, unchecked=True)
+        except Exception:  # noqa: BLE001 - SQL preview is optional metadata on MeasureInfo
+            sql = None
+        out.append(m.MeasureInfo(
+            **e,
+            version=ms.version(entry),
+            defined_on=ms.defined_on(entry) or None,
+            sql=sql,
+        ))
+    return out
 
 
 def _catalogue() -> Mapping[str, Mapping[str, Any]]:
@@ -833,6 +875,38 @@ def read_now(backend: Any, reader: Any, sql: str,
 
 _KNOWN: dict[tuple, tuple[float, bool]] = {}   # (reader, need) -> (when, any value)
 KNOWN_SECONDS = 600.0
+WHY_CACHE_SECONDS = 60.0
+WHY_CACHE_MAX = 256
+
+
+def _canonical_why_dim(dim: Any) -> str:
+    s = str(dim or "").strip().lower()
+    return re.sub(r"_(party|name|id|code)$", "", s)
+
+
+def _fmt_why_num(val: Any) -> Optional[str]:
+    """Format a numeric value for Why narratives with thousand separators and clean precision;
+    returns None for missing/null values so literal 'None' is never printed."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("none", "null", "nan"):
+        return None
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return s
+    if not d.is_finite():
+        return None
+    if d == 0:
+        return "0"
+    if d == d.to_integral_value():
+        return f"{int(d):,}"
+    q = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if q == 0:
+        return f"{d.normalize():f}"
+    return f"{q:,.2f}"
 
 
 def _reader_key(reader: Any) -> tuple:
@@ -1030,7 +1104,8 @@ def checked_of(backend: Any, reader: Any, spec: Spec, out: Mapping[str, Any],
     differs = {k: (tile.get(k, Decimal(0)), own.get(k, Decimal(0)))
                for k in set(tile) | set(own) if tile.get(k, Decimal(0)) != own.get(k, Decimal(0))}
     if not differs:
-        total = ", ".join(f"{k + ' ' if k else ''}{v:,}" for k, v in sorted(own.items())) or "0"
+        nonzero = [(k, v) for k, v in sorted(own.items()) if k or v != 0]
+        total = ", ".join(f"{k + ' ' if k else ''}{v:,}" for k, v in nonzero) or "0"
         return {"status": "reconciles", "says": f"The months add up to the measure's own "
                 f"{ms.TREND_DAYS}-day total{unit}: {total}."}
     first = sorted(differs)[0]
@@ -1132,6 +1207,94 @@ class NotKept(Exception):
     """``insight_result(kept_only=True)``: nothing kept would answer the tile now."""
 
 
+_ROLE_INSIGHT_PRIORITY: dict[str, tuple[str, ...]] = {
+    "executive": (
+        "revenue_this_month_outlook", "receivables_to_chase", "customers_waiting",
+        "customers_below_cost", "customers_price_dropped", "customers_lost",
+        "supplier_lead_time", "stock_vs_open_orders",
+    ),
+    "owner": (
+        "revenue_this_month_outlook", "receivables_to_chase", "customers_waiting",
+        "customers_below_cost", "customers_price_dropped", "customers_lost",
+        "supplier_lead_time", "stock_vs_open_orders",
+    ),
+    "purchasing": (
+        "supplier_lead_time", "stock_vs_open_orders", "requests_topics",
+        "waiting_on_others", "approvals_waiting", "decisions_said",
+    ),
+    "customer_service": (
+        "customers_waiting", "customer_mail", "stock_vs_open_orders",
+        "customers_lost", "complaints_latest", "feedback_topics",
+        "customers_price_dropped", "customers_below_cost", "requests_topics",
+    ),
+    "finance_ap": (
+        "supplier_lead_time", "revenue_this_month_outlook", "receivables_to_chase",
+        "customers_below_cost", "customers_price_dropped", "approvals_waiting",
+    ),
+    "finance": (
+        "receivables_to_chase", "revenue_this_month_outlook", "customers_below_cost",
+        "customers_price_dropped", "customers_lost", "supplier_lead_time",
+    ),
+    "quality": (
+        "complaints_latest", "feedback_topics", "approvals_waiting",
+        "approvals_decided", "approval_speed", "stock_vs_open_orders",
+        "planner_open", "decisions_said",
+    ),
+    "production": (
+        "stock_vs_open_orders", "supplier_lead_time", "approvals_waiting",
+        "planner_open", "requests_topics", "decisions_said",
+    ),
+    "engineering": (
+        "approvals_waiting", "planner_open", "decisions_said",
+        "team_waiting", "colleagues_waiting", "team_output",
+    ),
+}
+
+
+# Department-scoped built-in insights: full-access leaders (Vince,
+# Ricardo, Rishi, Stephen / PLX_FULL_READERS / owners) see every department's tiles;
+# departmental staff only see tiles belonging to their own department (in addition to
+# their own self-scoped tiles and any custom insights they create within their door ACL).
+_DEPT_INSIGHT_ALLOWED_ROLES: dict[str, frozenset[str]] = {
+    "revenue_this_month_outlook": frozenset({"finance", "finance_ap"}),
+    "receivables_to_chase": frozenset({"finance", "finance_ap"}),
+    "customers_below_cost": frozenset({"finance", "finance_ap"}),
+    "customers_price_dropped": frozenset({"finance", "finance_ap", "customer_service"}),
+    "customers_lost": frozenset({"customer_service", "finance"}),
+    "customer_mail": frozenset({"customer_service", "finance"}),
+    "customers_waiting": frozenset({"customer_service", "finance"}),
+    "supplier_lead_time": frozenset({"purchasing", "production", "finance_ap", "finance"}),
+}
+
+
+def _dept_filtered_specs(backend: Any, reader: Any, specs: list[Spec],
+                         everyone: bool) -> list[Spec]:
+    """Filter out-of-department built-in Insights for non-full-access staff while keeping
+    full visibility for company-wide leaders (``everyone=True``) and ordering the kept
+    tiles with the reader's department first."""
+    try:
+        from .home_needs import reader_primary_role
+        role = reader_primary_role(backend, reader)
+    except Exception:  # noqa: BLE001 - best-effort role lookup
+        role = None
+    if not everyone and role and role not in ("executive", "owner"):
+        specs = [
+            s for s in specs
+            if s.id not in _DEPT_INSIGHT_ALLOWED_ROLES
+            or role in _DEPT_INSIGHT_ALLOWED_ROLES[s.id]
+        ]
+    priority = _ROLE_INSIGHT_PRIORITY.get(role or "")
+    if not priority:
+        return specs
+    rank = {iid: idx for idx, iid in enumerate(priority)}
+    return sorted(specs, key=lambda s: (rank.get(s.id, len(priority)), 0))
+
+
+def _role_ordered_specs(backend: Any, reader: Any, specs: list[Spec]) -> list[Spec]:
+    """Backwards-compatible alias ordering specs by reader role without filtering."""
+    return _dept_filtered_specs(backend, reader, specs, everyone=True)
+
+
 class InsightsMixin:
     """``/api/insights``: the reader's dashboard (the built-ins they may see, then their
     own), one insight read now, save (pin) and delete."""
@@ -1165,11 +1328,11 @@ class InsightsMixin:
     def _builtin_for(self, reader: Any, everyone: bool) -> list[Spec]:
         """The built-ins ``reader`` is shown: the scope's own, less the views over the
         communications findings (message text) for a reader without full read over every
-        source and mailbox (``feedback.owner_open``): their door does not hold that table,
-        so each such tile answered "not built yet" (503) for staff however often it was
-        opened (live round: four tiles, each a 0.5-1.4 s error)."""
-        return [s for s in declared() if (everyone or s.scope != "full")
-                and (not reads_findings(s) or self._findings_open(reader))]
+        source and mailbox (``feedback.owner_open``), and gated by department for
+        non-full-access staff."""
+        specs = [s for s in declared() if (everyone or s.scope != "full")
+                 and (not reads_findings(s) or self._findings_open(reader))]
+        return _dept_filtered_specs(self, reader, specs, everyone)
 
     @staticmethod
     def _findings_open(reader: Any) -> bool:
@@ -1192,28 +1355,58 @@ class InsightsMixin:
             raise Refused("not_found")
         return spec
 
-    def insights_list(self, reader: Any) -> m.InsightList:
+    def insights_list(self, reader: Any, *,
+                      warm_ids: Optional[Sequence[str]] = None) -> m.InsightList:
         everyone = self._insight_scope(reader)[0]
         specs = self._builtin_for(reader, everyone)
         # viewing as someone shows the built-ins as they see them, never their saved ones
         store = None if _viewing_as(reader) else self.insight_store()
-        if store is not None:
-            specs += store.list(reader.key)
-        # the person's own arrangement (their order, the tiles they took off); a read that
-        # fails is logged and said on the page, the standard dashboard shown meanwhile
         away: list[Spec] = []
         problem = None
         customised = False
         if store is not None:
-            try:
-                order, hidden = store.layout(reader.key)
-                customised = bool(order or hidden)
-                specs, away = arranged(specs, order, hidden)
-            except Exception:  # noqa: BLE001 - said, not silent
-                log.exception("insights layout of a reader could not be read")
-                problem = "Your own arrangement could not be read; the standard one is shown."
-        # its tiles are asked for next: their reads start now (``insights_cache``)
-        self._insight_keeper().ahead(reader, ahead_refs(specs))
+            list_and_layout = getattr(store, "list_and_layout", None)
+            if callable(list_and_layout):
+                try:
+                    saved_specs, (order, hidden) = list_and_layout(reader.key)
+                    specs += saved_specs
+                    customised = bool(order or hidden)
+                    specs, away = arranged(specs, order, hidden)
+                except Exception:  # noqa: BLE001 - try separate reads cleanly
+                    try:
+                        specs += store.list(reader.key)
+                    except Exception:  # noqa: BLE001
+                        raise
+                    try:
+                        order, hidden = store.layout(reader.key)
+                        customised = bool(order or hidden)
+                        specs, away = arranged(specs, order, hidden)
+                    except Exception:  # noqa: BLE001 - said, not silent
+                        log.exception("insights layout of a reader could not be read")
+                        problem = "Your own arrangement could not be read; the standard one is shown."
+            else:
+                specs += store.list(reader.key)
+                try:
+                    order, hidden = store.layout(reader.key)
+                    customised = bool(order or hidden)
+                    specs, away = arranged(specs, order, hidden)
+                except Exception:  # noqa: BLE001 - said, not silent
+                    log.exception("insights layout of a reader could not be read")
+                    problem = "Your own arrangement could not be read; the standard one is shown."
+        # When visible canvas ``warm_ids`` are supplied (by ``insights_stream``), only queue
+        # those tiles as urgent so the 6-worker pool never starves visible charts behind 70
+        # hidden catalog queries; plain ``insights_list()`` preserves full read-ahead.
+        if warm_ids is not None:
+            want = set(warm_ids)
+            warm_specs = [s for s in specs if s.id in want]
+            if warm_specs:
+                keeper = self._insight_keeper()
+                try:
+                    keeper.ahead(reader, ahead_refs(warm_specs), urgent=True)
+                except TypeError:
+                    keeper.ahead(reader, ahead_refs(warm_specs))
+        else:
+            self._insight_keeper().ahead(reader, ahead_refs(specs))
         return m.InsightList(scope="everyone" if everyone else "self",
                              items=[info(s) for s in specs], saving=store is not None,
                              measures=measure_list(), hidden=[info(s) for s in away],
@@ -1235,16 +1428,19 @@ class InsightsMixin:
         store.set_layout(reader, body.order, body.hidden)
         return self.insights_list(reader)
 
-    def insights_stream(self, reader: Any, eager: Optional[int] = None
+    def insights_stream(self, reader: Any, eager: Optional[int] = None,
+                        ids: Optional[Sequence[str]] = None
                         ) -> Iterator[dict[str, Any]]:
         """The whole dashboard in one response, as lines: first ``{"list": ...}`` (what
         ``insights_list`` gives), then one ``{"id", "result"}`` or ``{"id", "error"}`` per
         tile as each finishes (read at the same time, not in order). Each tile goes through
         ``insight_result``: its own access check, last-good fallback and fail-closed refusal
-        are unchanged; one tile's failure is that tile's error line, never the stream's."""
+        are unchanged; one tile's failure is that tile's error line, never the stream's.
+        When ``ids`` is provided, those exact visible canvas tiles are streamed first in
+        parallel so the dashboard finishes in one request without follow-up round-trips."""
         import contextvars
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        listed = self.insights_list(reader)
+        listed = self.insights_list(reader, warm_ids=ids)
         yield {"list": listed.model_dump(mode="json")}
         if not listed.items:
             return
@@ -1277,17 +1473,45 @@ class InsightsMixin:
                                              "message": "This chart could not be read. "
                                                         "Try Refresh."}}
 
-        # every tile is a stored value (or the reader's last answer under the same access
-        # state), sent at once with its read time; one with nothing stored is "waiting" and
-        # its background read is already running. Nothing is computed in this request.
-        # ``eager``: the page draws this many tiles from the start; the rest it reads one by
-        # one from their stored value as they near the view (the page was 484 KB for 40 charts
-        # drawn at once). A paging of the wire, not a cut: every tile is reached.
-        for n, item in enumerate(listed.items):
-            if eager is not None and n >= max(0, eager):
-                yield {"id": item.id, "later": True}
-            else:
-                yield one(item.id, True)
+        all_ids = [item.id for item in listed.items]
+        allowed = set(all_ids)
+        if ids is not None:
+            eager_ids = [iid for iid in dict.fromkeys(ids) if iid in allowed]
+        elif eager is not None:
+            eager_ids = all_ids[:max(0, eager)]
+        else:
+            eager_ids = all_ids
+        eager_set = set(eager_ids)
+
+        if len(eager_ids) <= 1:
+            for iid in eager_ids:
+                yield one(iid, True)
+        else:
+            # Pre-prime shared stamp & builtins once before fanning out across worker threads
+            try:
+                shared.builtins()
+                shared.stamp()
+            except Exception:  # noqa: BLE001
+                pass
+            workers = min(8, len(eager_ids))
+            deferred: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="insights-stream") as pool:
+                futs = [pool.submit(contextvars.copy_context().run, one, iid, True)
+                        for iid in eager_ids]
+                for fut in as_completed(futs):
+                    row = fut.result()
+                    if row.get("later") and "result" not in row:
+                        deferred.append(row)
+                    else:
+                        yield row
+            for row in deferred:
+                yield row
+
+        for iid in all_ids:
+            if iid not in eager_set:
+                yield {"id": iid, "later": True}
+
+    _why_cache_lock = threading.Lock()
 
     def insight_why_stream(self, reader: Any, iid: str, drill: Optional[str] = None,
                            period: Optional[str] = None, against: Optional[str] = None,
@@ -1320,6 +1544,12 @@ class InsightsMixin:
         scope: dict[str, Any] = {k: v for k, v in (("period", period), ("against", against),
                                                    ("filter", filter)) if v is not None}
         total = 1 if drill is not None else 3
+        use_why_cache = WHY_CACHE_SECONDS > 0 and (hasattr(self, "doors")
+                                                   or self.insight_store() is not None)
+        access_key = self._insight_access(reader) if use_why_cache else None
+        reader_cache_key = (_reader_key(reader), _viewing_as(reader), access_key)
+        filter_key = tuple(sorted((str(k), str(v)) for k, v in filter.items())) if filter else ()
+        door_held: list[Any] = []
 
         def _stored(**kw: Any) -> Optional[dict[str, Any]]:
             if filter is not None or not hasattr(self, "doors"):
@@ -1328,7 +1558,9 @@ class InsightsMixin:
             from operating.pg import measure_values as mv
             from . import served
             try:
-                held = served._door_for(self, reader)
+                if not door_held:
+                    door_held.append(served._door_for(self, reader))
+                held = door_held[0]
                 door_obj, dsn = held[0], held[1]
                 with pool_for(dsn).connection() as pg:
                     return mv.stored_compare(
@@ -1339,25 +1571,53 @@ class InsightsMixin:
                 return None
 
         def run(n: int, says: str, **kw: Any) -> Optional[dict[str, Any]]:
+            kw_key = tuple(sorted((k, v) for k, v in kw.items()))
+            cache_key = (reader_cache_key, iid, period, against, filter_key, kw_key)
+            if use_why_cache:
+                now = time.monotonic()
+                with self._why_cache_lock:
+                    cache = self.__dict__.setdefault("_why_cache", {})
+                    hit = cache.get(cache_key)
+                    if hit is not None and now - hit[0] < WHY_CACHE_SECONDS:
+                        return {**hit[1], "step": n, "of": total, "says": says}
+                    if hit is not None:
+                        cache.pop(cache_key, None)
             stored = _stored(**kw)
             if stored is not None:
-                return {"step": n, "of": total, "says": says, "period": stored.get("period"),
-                        "columns": stored["columns"], "rows": stored["rows"], "sql": "",
-                        "source": "stored"}
-            try:
-                sql, cite = ms.statement(name, **scope, **kw)
-                got = read_sql(self, reader, sql, ahead=False)
-            except ToolError as exc:
-                return {"step": n, "of": total, "says": says, "answer": best,
-                        "error": {"code": exc.code, "message": exc.message, "status": 422}}
-            except UserFacing as exc:
-                return {"step": n, "of": total, "says": says, "answer": best,
-                        "error": {"code": exc.code, "message": exc.message, "status": exc.status}}
-            cols = [str(c) for c in got["columns"]]
-            rows = [[_text(c) for c in r.get("cells", [])] for r in got.get("rows") or ()
-                    if isinstance(r, Mapping)]
-            return {"step": n, "of": total, "says": says, "period": cite.get("period"),
-                    "columns": cols, "rows": rows, "sql": sql, "source": "statement"}
+                out: dict[str, Any] = {
+                    "step": n, "of": total, "says": says, "period": stored.get("period"),
+                    "columns": stored["columns"], "rows": stored["rows"], "sql": "",
+                    "source": "stored",
+                }
+            else:
+                try:
+                    sql, cite = ms.statement(name, **scope, **kw)
+                    got = read_sql(self, reader, sql, ahead=False)
+                except ToolError as exc:
+                    return {"step": n, "of": total, "says": says, "answer": best,
+                            "error": {"code": exc.code, "message": exc.message, "status": 422}}
+                except UserFacing as exc:
+                    return {"step": n, "of": total, "says": says, "answer": best,
+                            "error": {"code": exc.code, "message": exc.message, "status": exc.status}}
+                cols = [str(c) for c in got["columns"]]
+                rows = [[_text(c) for c in r.get("cells", [])] for r in got.get("rows") or ()
+                        if isinstance(r, Mapping)]
+                out = {"step": n, "of": total, "says": says, "period": cite.get("period"),
+                       "columns": cols, "rows": rows, "sql": sql, "source": "statement"}
+            if use_why_cache:
+                now = time.monotonic()
+                cached_payload = {k: v for k, v in out.items() if k not in ("step", "of", "says")}
+                with self._why_cache_lock:
+                    cache = self.__dict__.setdefault("_why_cache", {})
+                    if len(cache) >= WHY_CACHE_MAX:
+                        expired = [k for k, (ts, _) in cache.items()
+                                   if now - ts >= WHY_CACHE_SECONDS]
+                        for k in expired:
+                            cache.pop(k, None)
+                        while len(cache) >= WHY_CACHE_MAX:
+                            cache.pop(next(iter(cache)))
+                    cache[cache_key] = (now, cached_payload)
+            return out
 
         def at(row: Sequence[Any], cols: Sequence[str], c: str) -> Optional[str]:
             return row[cols.index(c)] if c in cols else None
@@ -1375,10 +1635,22 @@ class InsightsMixin:
             return
         parts = []
         for r in one["rows"]:
-            unit = f" {at(r, one['columns'], per)}" if per and at(r, one["columns"], per) else ""
-            parts.append(f"{at(r, one['columns'], 'current')} now against "
-                         f"{at(r, one['columns'], 'previous')} before, a change of "
-                         f"{at(r, one['columns'], 'change')}{unit}")
+            cur = _fmt_why_num(at(r, one["columns"], "current"))
+            prev = _fmt_why_num(at(r, one["columns"], "previous"))
+            chg = _fmt_why_num(at(r, one["columns"], "change"))
+            per_val = (at(r, one["columns"], per) or "").strip() if per else ""
+            # Never emit null-value buckets like "None now against None before, a change of 0"
+            if cur is None and prev is None:
+                continue
+            if per and not per_val and (chg is None or chg == "0"):
+                continue
+            unit = f" {per_val}" if per_val else ""
+            cur_s = cur if cur is not None else "0"
+            prev_s = prev if prev is not None else "0"
+            if chg is not None:
+                parts.append(f"{cur_s} now against {prev_s} before, a change of {chg}{unit}")
+            else:
+                parts.append(f"{cur_s} now against {prev_s} before{unit}")
         best = f"{title}: " + "; ".join(parts) if parts else f"{title}: no rows in either period."
         yield {**one, "answer": best}
         two = run(2, "Which dimension holds the change", why=True)
@@ -1386,17 +1658,71 @@ class InsightsMixin:
             yield two
             return
         cols = two["columns"]
-        top = next((r for r in two["rows"] if at(r, cols, "concentration_pct") is not None), None)
-        if top is None:
+
+        def _abs_num(v: Any) -> float:
+            if v is None:
+                return 0.0
+            try:
+                return abs(float(str(v).strip()))
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _is_unspec(part: Any) -> bool:
+            s = (str(part) if part is not None else "").strip().lower()
+            return s in ("", "none", "none readable", "(none)", "null", "n/a", "unspecified")
+
+        def _row_priority(r: Sequence[Any]) -> tuple[int, int, int]:
+            has_conc = at(r, cols, "concentration_pct") is not None
+            has_move = _abs_num(at(r, cols, "top_change")) > 0
+            missing_per = bool(per and not (at(r, cols, per) or "").strip())
+            is_unspec = _is_unspec(at(r, cols, "top_part"))
+            return (
+                0 if (has_conc and has_move) else 1 if has_move else 2,
+                1 if missing_per else 0,
+                1 if is_unspec else 0,
+            )
+
+        ordered_rows = sorted(two["rows"], key=_row_priority)
+        first_top = next(
+            (r for r in ordered_rows
+             if at(r, cols, "concentration_pct") is not None and _abs_num(at(r, cols, "top_change")) > 0),
+            None,
+        ) or next((r for r in ordered_rows if at(r, cols, "concentration_pct") is not None), None)
+        if first_top is None:
             yield {**two, "answer": best + " No dimension holds a readable part of it."}
             return
+        win_canon = _canonical_why_dim(at(first_top, cols, "dimension"))
+        same_dim = [
+            r for r in ordered_rows
+            if _canonical_why_dim(at(r, cols, "dimension")) == win_canon
+            and at(r, cols, "concentration_pct") is not None
+            and _abs_num(at(r, cols, "top_change")) > 0
+            and not _is_unspec(at(r, cols, "top_part"))
+            and (not per or bool((at(r, cols, per) or "").strip()))
+        ]
+        top = max(same_dim, key=lambda r: _abs_num(at(r, cols, "top_change"))) if same_dim else first_top
+        if top is not ordered_rows[0]:
+            ordered_rows = [top, *[r for r in ordered_rows if r is not top]]
         dim = at(top, cols, "dimension")
-        ranking = [{c: r[i] for i, c in enumerate(cols)} for r in two["rows"]]
-        best = (f"{best}. It sits most in {dim}: {at(top, cols, 'top_part')} "
-                f"({at(top, cols, 'top_change')}, {at(top, cols, 'top_share_of_change_pct')}% of "
-                f"the whole change); {at(top, cols, 'parts_for_half')} of "
+        is_ccy_per = bool(per and (per == "currency" or per.endswith("_currency") or per.endswith("_ccy")))
+        ranking = []
+        for r in ordered_rows:
+            item = {c: r[i] for i, c in enumerate(cols)}
+            if is_ccy_per and "currency" not in item:
+                ccy_v = (at(r, cols, per) or "").strip().upper()
+                if len(ccy_v) == 3 and ccy_v.isalpha():
+                    item["currency"] = ccy_v
+            ranking.append(item)
+        top_per_val = (at(top, cols, per) or "").strip() if per else ""
+        top_unit = f" {top_per_val}" if top_per_val else ""
+        top_part_s = "Unspecified" if _is_unspec(at(top, cols, "top_part")) else str(at(top, cols, "top_part")).strip()
+        top_chg_s = _fmt_why_num(at(top, cols, "top_change")) or "0"
+        top_share_s = at(top, cols, "top_share_of_change_pct")
+        share_clause = f", {top_share_s}% of the whole change" if top_share_s is not None else ""
+        best = (f"{best}. It sits most in {dim}: {top_part_s} "
+                f"({top_chg_s}{top_unit}{share_clause}); {at(top, cols, 'parts_for_half')} of "
                 f"{at(top, cols, 'parts')} parts hold half of what moved")
-        yield {**two, "answer": best, "ranking": ranking}
+        yield {**two, "rows": ordered_rows, "answer": best, "ranking": ranking}
         three = run(3, f"The parts of {dim}", by=dim, compare=True)
         if "error" in three:
             yield three
@@ -1448,6 +1774,44 @@ class InsightsMixin:
             from .insights_cache import UNFINISHED
             keeper.opened(reader, ref(spec))
             have = keeper.kept.servable((key, ref(spec)), prior=same_access, stamp=stamp)
+            if not have and not again and not spec.saved:
+                fast_got: Optional[dict[str, Any]] = None
+                if spec.fast:
+                    from . import insights_fast as fast_mod
+                    maker = self._insight_fast()
+                    if maker is not None and fast_mod.serves(spec, reader, bool(scope[0])):
+                        peek = getattr(maker, "peek", None)
+                        if callable(peek):
+                            peeked = peek(spec)
+                            if peeked is not None:
+                                fast_got = dict(peeked)
+                if fast_got is None and spec.id.startswith(MEASURE_TILE) \
+                        and hasattr(self, "doors"):
+                    # Precomputed materialized measure_values series (~3-5 ms through the reader's
+                    # own door): answer immediately on cache miss instead of queuing behind slow
+                    # full-table SQL tiles in insights-ahead and returning 425 Too Early.
+                    fast_got = self._measure_stored_now(reader, spec, seconds=5.0)
+                if fast_got is not None:
+                    now_stamp = keeper.kept._stamp() if stamp is None \
+                        else keeper.kept._valid(stamp)
+                    if now_stamp is not None and keeper.kept.fresh > 0:
+                        with keeper.kept._lock:
+                            keeper.kept._keep((key, ref(spec)), fast_got, now_stamp,
+                                              keeper.kept.clock())
+                        if keeper.kept.disk is not None:
+                            disk_key = keeper.kept._disk_key((key, ref(spec)), now_stamp)
+                            if disk_key is not None:
+                                try:
+                                    keeper.kept.disk.put(
+                                        disk_key, fast_got, keeper.kept.stale_most,
+                                        **keeper.kept._disk_kw)
+                                    keeper.kept.disk.put(
+                                        ("insight_last",) + disk_key[1:3], fast_got,
+                                        keeper.kept.stale_most, **keeper.kept._disk_kw)
+                                except Exception:  # noqa: BLE001 - kept in memory
+                                    pass
+                    keeper.failed.pop((key, ref(spec)), None)
+                    return result(self, reader, spec, scope, fast_got, stored=True)
             if not have:
                 why = keeper.failed.get((key, ref(spec)))
                 if why is not None:
@@ -1627,7 +1991,40 @@ class InsightsMixin:
                                  ref(spec), exc)
                     out = read_now(self, reader, spec.sql, seconds, ahead=ahead)
                     return {**out, "fast": {"status": "failed", "reason": str(exc)}}
+        if not spec.saved and spec.id.startswith(MEASURE_TILE) and hasattr(self, "doors"):
+            fast_got = self._measure_stored_now(reader, spec, seconds=min(seconds, 5.0),
+                                                with_access=False)
+            if fast_got is not None:
+                return fast_got
         return read_now(self, reader, spec.sql, seconds, ahead=ahead)
+
+    def _measure_stored_now(self, reader: Any, spec: Spec, seconds: float = 5.0,
+                            *, with_access: bool = True) -> Optional[dict[str, Any]]:
+        """Read a built-in measure tile's monthly series directly from the precomputed
+        ``biz_page.measure_values`` view through the reader's own door (~3-5 ms).
+        Returns None cleanly when the door is not ready or the measure is not stored."""
+        name = spec.id[len(MEASURE_TILE):]
+        try:
+            from operating.page_reads import pool_for
+            from operating.pg import measure_values as mv
+            from . import served
+            held = served._door_for(self, reader)
+            door_obj, dsn = held[0], held[1]
+            with pool_for(dsn).connection() as pg:
+                got = mv.stored_series(pg, door_obj, name, seconds=min(seconds, 5.0))
+            if got is None:
+                return None
+            out: dict[str, Any] = {
+                "got": got, "read_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            }
+            if with_access:
+                access = self._insight_access(reader)
+                if access is not None:
+                    out["access"] = access
+            return out
+        except Exception:  # noqa: BLE001 - logged, caller falls back to live/queued read
+            log.warning("stored series fallback to live SQL for measure %s", name, exc_info=True)
+            return None
 
     _insight_fast_maker: Any = None
 
@@ -1732,8 +2129,20 @@ class InsightsMixin:
             raise Refused("insight_chart", "it has no column " + ", ".join(missing))
         spec = Spec(id="", title=body.title.strip(), about=body.question.strip(), sql=sql,
                     chart=chart, question=body.question.strip(), schedule=body.schedule,
-                    notify=body.notify)
+                    notify=body.notify, watch=watch_of(body.watch) if body.watch else None)
         return info(store.save(reader, spec))
+
+    def insight_watch(self, reader: Any, body: m.InsightWatchCreate) -> m.InsightInfo:
+        """Create a deterministic SQL threshold or percent-move monitor over a catalogue measure,
+        backed by ``insights.measure_watch`` and ``insights_runs`` (zero LLM cost)."""
+        store = self.insight_store()
+        if store is None:
+            raise Refused("unavailable")
+        store._writable(reader)
+        spec = measure_watch(body.measure, body.days, body.move_pct, body.above, body.below)
+        saved = store.save(reader, spec)
+        got = store.set_schedule(reader, saved.id, body.schedule, "crosses", spec.watch)
+        return info(got or saved)
 
     def insight_schedule(self, reader: Any, iid: str, body: m.InsightSchedule
                          ) -> m.InsightInfo:

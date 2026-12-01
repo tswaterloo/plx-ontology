@@ -962,6 +962,93 @@ class MeetingsCaptureTest(unittest.TestCase):
         for secret in (ENV["AZURE_CLIENT_SECRET"], "TOKEN-do-not-leak", A, X_ID, "PO100235"):
             self.assertNotIn(secret, text)
 
+    def test_wide_calendar_window_chunks_under_graph_limit_and_resumes(self) -> None:
+        # Graph rejects oversized /calendarView spans with HTTP 400 (live regression on
+        # 2026-11-21 when window_days_back increased to 3650).
+        class Guarded(FakeGraph):
+            def __call__(self, method, url, headers, body, timeout, max_bytes):
+                parts = urlsplit(url)
+                if unquote(parts.path).endswith("/calendarView"):
+                    qs = parse_qs(parts.query)
+                    low = datetime.fromisoformat(qs["startDateTime"][0].replace("Z", "+00:00"))
+                    high = datetime.fromisoformat(qs["endDateTime"][0].replace("Z", "+00:00"))
+                    if (high - low) > timedelta(days=cm.MAX_CALENDAR_VIEW_DAYS):
+                        self.calls.append((method, url))
+                        return j(400, {"error": {"code": "ErrorCalendarViewRangeTooBig"}})
+                return super().__call__(method, url, headers, body, timeout, max_bytes)
+
+        self.graph = Guarded()
+        old_start = NOW - timedelta(days=1800)
+        self.graph.event(A_ID, "EvOld5y", organizer=(A, "Ann Test"),
+                         attendees=[(B, "Bob Test")], start=old_start,
+                         subject="Five-year-old review", change="ck-old5y")
+        self.graph.event(A_ID, "EvRecent", organizer=(A, "Ann Test"),
+                         attendees=[(B, "Bob Test")], start=NOW - timedelta(days=2),
+                         subject="Recent review", change="ck-rec")
+
+        # First pass pauses mid-slices via max_pages_per_mailbox; second pass finishes cleanly.
+        r1, _ = self.capture(parts=["calendar"], window_days_back=3650,
+                             window_days_ahead=90, max_pages_per_mailbox=3)
+        self.assertEqual(r1["status"], "incomplete", r1)
+        self.assertIn("cap:page_cap", r1["reasons"])
+        r2, _ = self.capture(parts=["calendar"], window_days_back=3650,
+                             window_days_ahead=90, max_pages_per_mailbox=50)
+        self.assertEqual(r2["status"], "complete", r2)
+        self.assertTrue(any(m.get("resumed_from") in ("slice", "cursor")
+                            for m in r2["mailboxes"]), r2)
+
+        held = {p[1]: v["row"] for p, v in self.rows(cm.EVENT_KIND).items()}
+        self.assertIn("EvOld5y", held)
+        self.assertIn("EvRecent", held)
+        self.assertEqual(held["EvOld5y"]["subject"], "Five-year-old review")
+        # Every /calendarView call respected MAX_CALENDAR_VIEW_DAYS.
+        cv_calls = self.graph.gets(r"/calendarView")
+        self.assertGreater(len(cv_calls), 1)
+        for url in cv_calls:
+            qs = parse_qs(urlsplit(url).query)
+            low = datetime.fromisoformat(qs["startDateTime"][0].replace("Z", "+00:00"))
+            high = datetime.fromisoformat(qs["endDateTime"][0].replace("Z", "+00:00"))
+            self.assertLessEqual(high - low, timedelta(days=cm.MAX_CALENDAR_VIEW_DAYS))
+
+    def test_calendar_credentials_routes_calendar_reads_to_separate_api(self) -> None:
+        """When the primary app is blocked on calendars by Exchange ApplicationAccessPolicy,
+        ``calendar_credentials`` lets calendar reads use a second Graph app (e.g.
+        ``MICROSOFT_GRAPH``) while Planner keeps the primary app."""
+        scope = cm.MeetingsScope({
+            "schema": cm.SCOPE_SCHEMA,
+            "mailboxes": [A],
+            "parts": ["calendar", "planner"],
+            "calendar_credentials": "MICROSOFT_GRAPH",
+        })
+        self.assertEqual(scope.calendar_credentials, "MICROSOFT_GRAPH")
+        with self.assertRaises(cm.MeetingsCaptureError):
+            cm.MeetingsScope({
+                "schema": cm.SCOPE_SCHEMA,
+                "mailboxes": [A],
+                "calendar_credentials": "INVALID",
+            })
+        cal_graph = FakeGraph()
+        # Primary app answers 403 on calendarView (simulating Exchange RAOP block)
+        self.graph.forbidden.append(r"/calendarView")
+        primary_api, _ = cm.build_api(ENV, sender=self.graph)
+        cal_api, _ = cm.build_api(
+            {**ENV, cm.CREDENTIALS_ENV: "MICROSOFT_GRAPH",
+             "MICROSOFT_GRAPH_TENANT_ID": ENV["AZURE_TENANT_ID"],
+             "MICROSOFT_GRAPH_CLIENT_ID": ENV["AZURE_CLIENT_ID"],
+             "MICROSOFT_GRAPH_CLIENT_SECRET": ENV["AZURE_CLIENT_SECRET"]},
+            sender=cal_graph,
+        )
+        capture = cm.MeetingsCapture(
+            self.store, primary_api, audience(), CAPTURE,
+            clock=lambda: NOW, calendar_api=cal_api,
+        )
+        report = capture.run(scope)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertTrue(cal_graph.gets(r"/calendarView"))
+        self.assertFalse(self.graph.gets(r"/calendarView"))
+        self.assertTrue(self.graph.gets(r"/planner/tasks"))
+        self.assertFalse(cal_graph.gets(r"/planner/tasks"))
+
 
 class ProbeTests(unittest.TestCase):
     """The live-check spec's own argv over the fake Graph: its expectations hold on the

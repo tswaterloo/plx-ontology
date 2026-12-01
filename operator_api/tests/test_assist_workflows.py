@@ -249,6 +249,65 @@ class WorkflowRoutes(unittest.TestCase):
         )
         self.assertEqual(rejected.status_code, 422)
 
+    def test_custom_switch_autonomy_active_window_cooldown_and_dry_run_routes(self):
+        c = self.client(OWNER)
+        # 1. Dry-run an unsaved switch blueprint
+        dr = c.post(
+            "/api/assist/workflows/dry-run",
+            json={
+                "name": "Late PO watch",
+                "instruction": "Follow up on any PO more than 3 days late",
+                "trigger_kind": "event",
+                "trigger": {
+                    "event": "po_late",
+                    "days_late": 3,
+                    "active_window": {"days": ["monday", "tuesday", "wednesday", "thursday", "friday"], "start": "08:00", "end": "17:00"},
+                    "cooldown_minutes": 240,
+                },
+                "autonomy_mode": "confirm",
+            },
+        )
+        self.assertEqual(dr.status_code, 200, dr.text)
+        drb = dr.json()
+        self.assertTrue(drb["ok"])
+        self.assertEqual(drb["autonomy_mode"], "confirm")
+        self.assertIn("Mon-Fri", drb["trigger_summary"])
+        self.assertIn("max once per 4h", drb["trigger_summary"])
+
+        # 2. Save custom switch with autonomy_mode, active_window, cooldown_minutes
+        created = c.post(
+            "/api/assist/workflows",
+            json={
+                "name": "Late PO watch",
+                "instruction": "Follow up on any PO more than 3 days late",
+                "trigger_kind": "event",
+                "trigger": {
+                    "event": "po_late",
+                    "days_late": 3,
+                    "active_window": {"days": ["monday", "tuesday", "wednesday", "thursday", "friday"], "start": "08:00", "end": "17:00"},
+                    "cooldown_minutes": 240,
+                },
+                "autonomy_mode": "auto",
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        cb = created.json()
+        self.assertEqual(cb["autonomy_mode"], "auto")
+        self.assertEqual(cb["trigger"]["days_late"], 3)
+        self.assertEqual(cb["trigger"]["cooldown_minutes"], 240)
+        wid = cb["workflow_id"]
+
+        # 3. Update autonomy_mode to off
+        updated = c.patch(f"/api/assist/workflows/{wid}", json={"autonomy_mode": "off"})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["autonomy_mode"], "off")
+
+        # 4. Dry-run existing saved switch (owner succeeds, colleague gets 404)
+        dr2 = c.post(f"/api/assist/workflows/{wid}/dry-run")
+        self.assertEqual(dr2.status_code, 200, dr2.text)
+        self.assertEqual(dr2.json()["autonomy_mode"], "off")
+        self.assertEqual(self.client(COLLEAGUE).post(f"/api/assist/workflows/{wid}/dry-run").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

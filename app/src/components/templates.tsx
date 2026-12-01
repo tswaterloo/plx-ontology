@@ -189,9 +189,9 @@ export function TemplateForm({
       <label className="block space-y-1 text-[12px] text-muted">
         Text, with {"{{field}}"} where a record&apos;s value goes
         <textarea className={`${field} min-h-40 font-mono text-[12px] leading-5`} value={body} onChange={(e) => setBody(e.target.value)} maxLength={TEMPLATE_MAX} data-testid="template-body" />
-        <p className={`text-[12px] ${body.length > TEMPLATE_MAX ? "text-late" : "text-muted"}`} data-testid="template-length">
+        <span className={`block text-[12px] ${body.length > TEMPLATE_MAX ? "text-late" : "text-muted"}`} data-testid="template-length">
           {body.length.toLocaleString("en-US")} of {TEMPLATE_MAX.toLocaleString("en-US")} characters{body.length > TEMPLATE_MAX ? `: a template holds ${TEMPLATE_MAX.toLocaleString("en-US")}; shorten it to save it` : ""}
-        </p>
+        </span>
       </label>
       {list && (list.fields ?? []).length > 0 && (
         <p className="text-[12px] leading-5 text-muted" data-testid="template-field-list">
@@ -299,7 +299,7 @@ export function UseTemplate({ docTypes, record }: { docTypes: TemplateDocType[];
   };
   return (
     <div className="space-y-2" data-testid="use-template">
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5 text-muted">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] leading-5 text-muted">
         <span>Your templates for this:</span>
         {offers.map((s, i) =>
           s.template ? (
@@ -317,7 +317,7 @@ export function UseTemplate({ docTypes, record }: { docTypes: TemplateDocType[];
             </span>
           ) : null,
         )}
-      </p>
+      </div>
       {problem && <p className="text-[12px] text-muted">{problem}</p>}
       {filled && <TemplateFilledView filled={filled} />}
     </div>

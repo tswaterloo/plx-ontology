@@ -23,6 +23,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
+from operating.crypto import app_seal
 
 MIN_SENDS = 30       # spec 2.5: a person with this many sends should have this many precedents
 SEND_DAYS = 90
@@ -57,7 +58,8 @@ def as3_true20(pg: Any, *, state: Path, labels: Optional[Path]) -> tuple[int, st
         print("as3_true20 0/0 fail not measured: the opt-in journal could not be read")
         return 2, ""
     rows = pg.execute(
-        f"SELECT matter_id, owner_person, kind, title, sources, basis_at FROM {am.SCHEMA}.matters "
+        f"SELECT matter_id, owner_person, kind, title, sources, basis_at FROM "
+        f"{app_seal.relation('assist.matters', named=True)} "
         "WHERE state = 'open' AND owner_person = ANY(%s) ORDER BY md5(matter_id || "
         "current_date::text) LIMIT %s", (people, SAMPLE)).fetchall()
     unverified = pg.execute(f"SELECT count(*) FROM {am.SCHEMA}.matters WHERE state = "

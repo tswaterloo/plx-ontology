@@ -1,0 +1,27 @@
+# Example only: no deploy step installs this file. Two instances (@a, @b) on two sockets give a
+# restart without a gap: start the idle one, wait for READY, stop the other.
+[Unit]
+Description=PLX sealed search process (%i)
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=plx-search
+Group=plx-workbench
+Environment=PLX_KMS_REGION=us-east-1
+EnvironmentFile=/etc/plx/sealed-search.env
+ExecStart=/usr/bin/env python3 -m operating.sealed_search.server --dir ${PLX_SEALED_SEARCH_DIR} --socket /run/plx-search/%i.sock --allowed-uid ${PLX_API_UID}
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemorySwapMax=0
+RuntimeDirectory=plx-search
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/
+TimeoutStartSec=5min
+Restart=on-failure

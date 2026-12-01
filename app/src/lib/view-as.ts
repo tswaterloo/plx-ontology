@@ -39,6 +39,17 @@ export function setViewingAs(v: ViewingAs | null) {
   for (const f of listeners) f();
 }
 
+/** Update View-As storage right before a full navigation without firing intermediate React re-fetches. */
+export function setViewingAsSilent(v: ViewingAs | null) {
+  current = v;
+  try {
+    if (v) sessionStorage.setItem(KEY, JSON.stringify(v));
+    else sessionStorage.removeItem(KEY);
+  } catch {
+    /* kept in memory only */
+  }
+}
+
 export function onViewingAs(f: () => void): () => void {
   listeners.add(f);
   return () => listeners.delete(f);

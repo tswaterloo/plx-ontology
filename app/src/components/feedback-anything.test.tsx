@@ -11,7 +11,7 @@ vi.mock("next/navigation", () => ({
 const auth = vi.hoisted(() => ({ state: { status: "signed-in", me: { feedback_admin: true } } as Record<string, unknown> }));
 vi.mock("./auth", () => ({ useAuth: () => ({ state: auth.state }), RequireAuth: ({ children }: { children: unknown }) => children }));
 
-import FeedbackPage from "@/app/(app)/feedback/page";
+import FeedbackPage from "@/app/(w)/feedback/page";
 import type { BriefingItem, FeedbackEntry } from "@/lib/types";
 import { FeedbackProvider, isFeedbackShortcut, recordOfPage } from "./feedback-dialog";
 import { ItemFeedback, itemBody } from "./item-feedback";

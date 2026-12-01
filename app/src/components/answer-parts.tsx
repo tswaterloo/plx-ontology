@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRight, EyeOff } from "lucide-react";
+import { ChevronRight, EyeOff } from "@/lib/icons";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
 import { fieldLabel, formatDate, formatDateTime, formatMoney, isBeforeToday, mailField, plural, readable, SYSTEM_LABEL, withoutFloatNoise } from "@/lib/format";
@@ -522,7 +522,7 @@ export function CheckedList({ freshness, facts, now }: { freshness: Freshness | 
   return (
     <dl className="space-y-1" data-testid="checked-list">
       {usedRows.map((r) => (
-        <div key={r.system} className="grid h-7 grid-cols-[54px_minmax(0,1fr)_auto] items-center gap-x-2 text-[13px]">
+        <div key={r.system} className="grid h-7 grid-cols-[64px_minmax(0,1fr)_auto] items-center gap-x-2 text-[13px]">
           <SystemCode system={r.code} size={18} />
           <div className="flex min-w-0 items-baseline gap-2">
             <dt className="truncate">{r.system}</dt>

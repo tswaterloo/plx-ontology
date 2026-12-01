@@ -1,13 +1,14 @@
 "use client";
 
-import { ArrowUpRight, Bookmark, MessageCircle } from "lucide-react";
+import { ArrowUpRight, Bookmark, MessageCircle } from "@/lib/icons";
 import Link from "next/link";
 import { Related } from "@/components/related";
 import { useEffect, useState } from "react";
-import { bizPage, getObject, getObjectSection, mergeSection } from "@/lib/api";
+import { bizPage, bizPagePath, getObject, getObjectSection, mergeSection, peekPane } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { businessToday, doorKey, formatDate, money, objectHref, readable, recordLabel, safeHref, typeLabel } from "@/lib/format";
-import { activityTitle, factMap, fileTitle, receivedOf, recordHead } from "@/lib/record";
+import { businessToday, doorKey, formatDate, isRawGuid, money, objectHref, readable, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { activityTitle, emptyFactValue, factMap, fileTitle, isTechnicalFact, receivedOf, recordHead } from "@/lib/record";
+import { isLongDetailValue } from "./record/parts";
 import { toggleSaved, useSaved } from "@/lib/saved";
 import { briefingKind } from "@/lib/status";
 import type { ActionResult, BizCell, BizPage, BriefingItem, LatePo, ObjectPage, ObjectRef, ProactiveSuggestion, Source, TrailStep } from "@/lib/types";
@@ -79,23 +80,23 @@ function OrderLine({ ordered, needed, daysLate }: { ordered: number | null; need
           </span>
         )}
       </div>
-      <div className="relative mt-1 h-[6px] rounded-full bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
+      <div className="relative mt-1 h-[6px] rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
         {neededAt != null ? (
           <>
-            <span className="absolute inset-y-0 left-0 rounded-l-full bg-[color-mix(in_srgb,var(--fg)_22%,transparent)]" style={{ width: `${neededAt}%` }} />
+            <span className="absolute inset-y-0 left-0 rounded-l-[999px] bg-[color-mix(in_srgb,var(--fg)_22%,transparent)]" style={{ width: `${neededAt}%` }} />
             {late && (
               <span
-                className="absolute inset-y-0 right-0 rounded-r-full"
+                className="absolute inset-y-0 right-0 rounded-r-[999px]"
                 style={{ left: `${neededAt}%`, background: "repeating-linear-gradient(135deg, var(--dot-late) 0 2px, color-mix(in srgb, var(--dot-late) 28%, transparent) 2px 5px)" }}
               />
             )}
           </>
         ) : (
-          <span className="absolute inset-0 rounded-full" style={{ background: "repeating-linear-gradient(90deg, color-mix(in srgb, var(--fg) 22%, transparent) 0 4px, transparent 4px 8px)" }} />
+          <span className="absolute inset-0 rounded-[999px]" style={{ background: "repeating-linear-gradient(90deg, color-mix(in srgb, var(--fg) 22%, transparent) 0 4px, transparent 4px 8px)" }} />
         )}
         {[ordered != null ? at(ordered) : null, neededAt, 100].map((p, i) =>
           p == null ? null : (
-            <span key={i} className={cn("absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-bg", i === 2 ? (late ? "bg-dot-late" : "bg-fg") : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]")} style={{ left: `${p}%` }} />
+            <span key={i} className={cn("absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-[999px] border-2 border-bg", i === 2 ? (late ? "bg-dot-late" : "bg-fg") : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]")} style={{ left: `${p}%` }} />
           ),
         )}
       </div>
@@ -177,11 +178,19 @@ function Trail({ steps, verdict }: { steps: TrailStep[]; verdict?: string | null
   );
 }
 
-function Property({ label, children }: { label: string; children: React.ReactNode }) {
+function Property({ label, children, stacked = false }: { label: string; children: React.ReactNode; stacked?: boolean }) {
+  if (stacked) {
+    return (
+      <div className="py-2 first:pt-0">
+        <dt className="text-[12px] font-medium text-muted">{label}</dt>
+        <dd className="mt-1 min-w-0 text-[13px] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] text-fg/90">{children}</dd>
+      </div>
+    );
+  }
   return (
-    <div className="grid grid-cols-[84px_minmax(0,1fr)] items-baseline gap-3 py-1">
-      <dt className="text-[12px] text-muted">{label}</dt>
-      <dd className="min-w-0 text-[13px] leading-5 break-words">{children}</dd>
+    <div className="grid grid-cols-[minmax(84px,104px)_minmax(0,1fr)] items-start gap-3 py-1">
+      <dt className="text-[12px] leading-5 text-muted">{label}</dt>
+      <dd className="min-w-0 text-[13px] leading-5 break-words [overflow-wrap:anywhere]">{children}</dd>
     </div>
   );
 }
@@ -306,20 +315,21 @@ export function TodayDetail({
   onDone: (r: ActionResult) => void;
   className?: string;
 }) {
+  const key = doorKey(row.href, row.type, row.objectId);
+  const keyText = key ? `${key.kind}|${key.h ?? ""}|${key.record ?? ""}` : "";
   const [page, setPage] = useState<ObjectPage | null>(null);
   // the record's page over the business tables (the pages door): read first, in well under
   // a second; the record's own page only when the door has none for it
-  const [door, setDoor] = useState<BizPage | null>(null);
+  const [door, setDoor] = useState<BizPage | null>(() => (key ? peekPane?.<BizPage>(bizPagePath(key.kind, key)) ?? null : null));
   const [trailOnly, setTrailOnly] = useState<ObjectPage["trail"] | null>(null);
   const [failed, setFailed] = useState(false);
   const saved = useSaved();
-  const key = doorKey(row.href, row.type, row.objectId);
-  const keyText = key ? `${key.kind}|${key.h ?? ""}|${key.record ?? ""}` : "";
 
   useEffect(() => {
     const c = new AbortController();
+    const cachedDoor = key ? peekPane?.<BizPage>(bizPagePath(key.kind, key)) ?? null : null;
     setPage(null);
-    setDoor(null);
+    setDoor(cachedDoor);
     setTrailOnly(null);
     setFailed(false);
     // the trail is the old engine's slow read (10-50 s cold): asked for only once the record has
@@ -378,9 +388,10 @@ export function TodayDetail({
   const next = s?.action ?? row.item?.next_action ?? null;
   const action = next ? stepWords(next.rule, next.text, who) : null;
   const missing = (s?.missing ?? []).length ? (s?.missing ?? []) : (page?.not_found ?? []).map((n) => readable(n.what));
-  const facts: { label: string; value: string; href?: string | null; status?: string | null }[] = door
-    ? door.facts.map((f) => ({ label: f.label, value: cellText(f.value), href: safeHref(f.value.href) })).filter((f) => f.value)
-    : (head?.keyFacts ?? []).filter((f) => f.value).map((f) => ({ label: f.label, value: f.value, status: f.status, href: f.label === "Supplier" && supplierRef ? objectHref(supplierRef.type, supplierRef.object_id) : null }));
+  const facts: { label: string; value: string; href?: string | null; status?: string | null }[] = (door
+    ? door.facts.map((f) => ({ label: f.label, value: cellText(f.value), href: safeHref(f.value.href) }))
+    : (head?.keyFacts ?? []).map((f) => ({ label: f.label, value: f.value, status: f.status, href: f.label === "Supplier" && supplierRef ? objectHref(supplierRef.type, supplierRef.object_id) : null }))
+  ).filter((f) => f.value && !emptyFactValue(f.value) && !isRawGuid(f.value) && !isTechnicalFact("", f.label, f.value));
   const sources = [...(row.late?.sources ?? row.item?.sources ?? [])].filter((x, i, all) => all.findIndex((y) => sourceKey(y) === sourceKey(x)) === i);
   const related = (page?.related ?? []).filter((r) => !/^(Supplier|Vendor)$/.test(r.type));
   const timeline = page?.timeline ?? [];
@@ -461,8 +472,8 @@ export function TodayDetail({
                       <Figure label="Received" value={got.lines ? got.got : `${got.got} of ${got.of}`} unit={got.lines ? `${got.lines} lines short` : got.uom}>
                         {got.pct != null && (
                           <div className="mt-2 flex items-center gap-2">
-                            <span className="relative h-1 w-24 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
-                              <span className="absolute inset-y-0 left-0 rounded-full bg-fg/70" style={{ width: `${Math.max(3, got.pct)}%` }} />
+                            <span className="relative h-1 w-24 overflow-hidden rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
+                              <span className="absolute inset-y-0 left-0 rounded-[999px] bg-fg/70" style={{ width: `${Math.max(3, got.pct)}%` }} />
                             </span>
                             <span className="text-[12px] num text-muted">{got.pct}%</span>
                           </div>
@@ -525,7 +536,7 @@ export function TodayDetail({
               {loaded ? (
                 <dl>
                   {facts.map((x) => (
-                    <Property key={x.label} label={x.label}>
+                    <Property key={x.label} label={x.label} stacked={isLongDetailValue(x.label, x.value)}>
                       {x.href ? (
                         <Link href={x.href} className="hover:underline">
                           {x.value}

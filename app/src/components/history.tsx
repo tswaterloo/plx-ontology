@@ -13,7 +13,15 @@ const SHOWN = 30;
 
 function Chip({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button type="button" aria-pressed={on} onClick={onClick} className={cn("cursor-pointer rounded-[3px] border px-2.5 py-0.5 text-[12px] leading-5", on ? "border-fg bg-hover text-fg" : "border-border text-muted hover:bg-hover")}>
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={onClick}
+      className={cn(
+        "cursor-pointer rounded-md border px-2.5 py-1 text-[12px] font-medium transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98]",
+        on ? "border-fg bg-fg text-bg" : "border-border bg-bg text-muted hover:border-border-strong hover:text-fg",
+      )}
+    >
       {children}
     </button>
   );
@@ -56,7 +64,7 @@ function Row({ r }: { r: HistoryRow }) {
  * from what the page already carries for this reader: it never counts what is hidden.
  * `partial`: the server said some linked records are not visible to the reader.
  */
-export function History({ events, linked, partial }: { events: TimelineEvent[]; linked: LinkedItem[]; partial?: boolean }) {
+export function History({ events, linked, partial, title = "History" }: { events: TimelineEvent[]; linked: LinkedItem[]; partial?: boolean; title?: string }) {
   const rows = useMemo(() => buildHistory(events, linked), [events, linked]);
   const have = useMemo(() => facets(rows), [rows]);
   const [systems, setSystems] = useState<ReadonlySet<SourceSystem>>(new Set());
@@ -73,29 +81,48 @@ export function History({ events, linked, partial }: { events: TimelineEvent[]; 
   if (rows.length === 0 && !partial) return null;
   return (
     <section data-testid="history">
-      <SectionTitle>History</SectionTitle>
+      <SectionTitle>{title}</SectionTitle>
       {rows.length === 0 ? (
         <p className="text-[13px] text-muted" data-testid="history-empty">
           Nothing dated on this record that you can see. Some linked records are hidden from you.
         </p>
       ) : (
         <>
-          <div className="mb-2 space-y-1.5">
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by system">
-              {have.systems.map((s) => (
-                <Chip key={s} on={systems.has(s)} onClick={() => setSystems((v) => toggle(v, s))}>
-                  {SYSTEM_LABEL[s] ?? s}
-                </Chip>
-              ))}
+          {(have.systems.length > 1 || have.kinds.length > 1) && (
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              {have.systems.length > 1 && (
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by system">
+                  {have.systems.map((s) => (
+                    <Chip key={s} on={systems.has(s)} onClick={() => setSystems((v) => toggle(v, s))}>
+                      {SYSTEM_LABEL[s] ?? s}
+                    </Chip>
+                  ))}
+                </div>
+              )}
+              {have.systems.length > 1 && have.kinds.length > 1 && <span className="h-4 w-px bg-border" aria-hidden />}
+              {have.kinds.length > 1 && (
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by kind">
+                  {have.kinds.map((k) => (
+                    <Chip key={k} on={kinds.has(k)} onClick={() => setKinds((v) => toggle(v, k))}>
+                      {k}
+                    </Chip>
+                  ))}
+                </div>
+              )}
+              {(systems.size > 0 || kinds.size > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSystems(new Set());
+                    setKinds(new Set());
+                  }}
+                  className="cursor-pointer rounded-md px-2 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+                >
+                  Clear
+                </button>
+              )}
             </div>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by kind">
-              {have.kinds.map((k) => (
-                <Chip key={k} on={kinds.has(k)} onClick={() => setKinds((v) => toggle(v, k))}>
-                  {k}
-                </Chip>
-              ))}
-            </div>
-          </div>
+          )}
           {shown.length === 0 ? (
             <p className="text-[13px] text-muted" data-testid="history-none">Nothing matches these filters.</p>
           ) : (

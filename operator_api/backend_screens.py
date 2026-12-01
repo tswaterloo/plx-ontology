@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -95,20 +96,22 @@ class ScreensMixin:
         except Exception as exc:  # noqa: BLE001 - the read itself says failed
             return f"unknown:{type(exc).__name__}"
 
-    def assist_drafts(self, reader: Reader, *, all_ages: bool = False) -> m.AutopilotDrafts:
+    def assist_drafts(self, reader: Reader, *, all_ages: bool = False,
+                      scope: Optional[str] = None) -> m.AutopilotDrafts:
         """Assist's unified drafts & matters queue (``GET /api/autopilot/drafts``), kept per
         reader as a main screen: served immediately from the last-good cache and refreshed in
         the background when the Assist cycle, autopilot queue/decisions, or in-process matter
         writes move."""
         from . import assist_routes
+        scope_key = "all" if str(scope or "").strip().lower() == "all" else "mine"
 
         def stamp() -> Any:
             return (self._assist_heartbeat_stamp(), getattr(self, "_assist_drafts_ver", 0))
 
         return self._serving(
             reader,
-            ("assist_drafts", bool(all_ages)),
-            lambda: assist_routes.matters_list(self, reader, all_ages=all_ages),
+            ("assist_drafts", bool(all_ages), scope_key),
+            lambda: assist_routes.matters_list(self, reader, all_ages=all_ages, scope=scope),
             self._screen_inputs(files=(self._grants_file,), extra=stamp, autopilot=True),
         )
 
@@ -223,12 +226,18 @@ class ScreensMixin:
 
     def weekly_review(self, reader: Reader, week: Optional[date], *,
                       ahead: bool = False) -> m.Brief:
-        from .briefs import WEEKLY_FILE
-        return self._serving(reader, ("weekly", weekly_key(week)),
-                             lambda: BriefsMixin.weekly_review(self, reader, week, ahead=ahead),
-                             self._screen_inputs(files=(
-                                 self.data_dir / WEEKLY_FILE if self.data_dir else None,)),
-                             reading=lambda: BriefsMixin.weekly_reading(self, reader))
+        from .briefs import LATE_ROWS, WEEKLY_FILE, late_from_home
+        got = self._serving(reader, ("weekly", weekly_key(week)),
+                            lambda: BriefsMixin.weekly_review(self, reader, week, ahead=ahead),
+                            self._screen_inputs(files=(
+                                self.data_dir / WEEKLY_FILE if self.data_dir else None,)),
+                            reading=lambda: BriefsMixin.weekly_reading(self, reader))
+        if not getattr(got, "reading", False) and callable(getattr(self, "late_list", None)):
+            # Always reconcile the "Late purchase orders (open now)" section against the
+            # reader's live late list even when `_serving` returned a cached weekly review
+            # from an earlier day so `days late` matches Home, /late, /records, and /po/*.
+            return late_from_home(got, lambda: self.late_list(reader, limit=LATE_ROWS))
+        return got
 
     def home_needs(self, reader: Reader, feedback_store: Any = None) -> m.HomeNeeds:
         """Home's unified Needs-you payload (``operator_api.home_needs``), kept per reader as a
@@ -245,7 +254,7 @@ class ScreensMixin:
                 getattr(feedback_store, "directory", None),
                 gap_list.path(),
                 item_state_path,
-                item_state_wal if item_state_wal is not None and item_state_wal.exists() else None,
+                item_state_wal,
             )
             if p
         )
@@ -264,12 +273,9 @@ class ScreensMixin:
 
     def home(self, reader: Reader) -> m.Home:
         from . import page_sql
-        # read ahead for the reader on every Home visit, also when a kept page answers it
-        # (a snapshot runs no read, so the call inside ``_home`` is not made then), and on
-        # the door's and the SQL alerts' Home too (their other screens and Ask as well)
-        self.warm(reader)
-        from . import simple_ask
-        simple_ask.ready(self, reader)   # the person's next question starts on a ready session
+        # read ahead for the reader on every Home visit off the request thread so /api/home
+        # never stalls synchronously on warm-up or Ask session prep
+        self._dispatch_sidebar_warm(reader)
         if page_sql.alerts_on():
             return self._home_alerts(reader)
         if page_sql.on("purchase_order"):
@@ -446,33 +452,75 @@ class ScreensMixin:
 
     def late_list(self, reader: Reader, *, offset: int = 0, limit: int = 25,
                   stale: bool = False) -> m.LateList:
+        from concurrent.futures import ThreadPoolExecutor
+        import contextvars
         from . import page_sql
-        if page_sql.alerts_on() or page_sql.on("purchase_order"):
+        explicit_door = page_sql.alerts_on() or page_sql.on("purchase_order")
+        implicit_pg_door = (
+            not explicit_door
+            and not os.environ.get(page_sql.SWITCH, "").strip()
+            and getattr(self, "doors", None) is not None
+            and bool(getattr(self, "pg_dsn", None))
+        )
+        if explicit_door or implicit_pg_door:
             # the read door (``page_sql``): count and page in one transaction (the po_late
             # alerts under PLX_ALERTS_SQL); a failed read is an error, never an empty list
             pos = page_sql.alert_late_pos if page_sql.alerts_on() else page_sql.late_pos
+            # Canonicalize small first-page reads (e.g. Home's limit=8) onto the shared (0, 25)
+            # cached screen so Home, LateView, and warm-up hit one cache entry instead of cold-querying.
+            cache_limit = 25 if offset == 0 and limit <= 25 else limit
 
             def read_door() -> m.LateList:
                 try:
-                    total, items, as_of = (pos(self, reader, offset=offset, limit=limit, stale=True)
-                                           if stale else
-                                           pos(self, reader, offset=offset, limit=limit))
-                    # the other group's size, said on every page, never hidden
-                    other = pos(self, reader, offset=0, limit=1, stale=not stale)[0]
+                    if stale:
+                        total, items, as_of = pos(self, reader, offset=offset, limit=cache_limit, stale=True)
+                        other = None
+                    else:
+                        # Prime shared po_closing params once before parallel page + stale-count queries.
+                        from . import po_closing
+                        try:
+                            po_closing.params(self, reader)
+                        except page_sql.PageDoorUnavailable:
+                            pass
+                        # Run main page query and stale-group count in parallel instead of sequentially.
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            f_main = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=offset, limit=cache_limit)
+                            f_other = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=0, limit=1, stale=True)
+                            total, items, as_of = f_main.result()
+                            other = f_other.result()[0]
                 except page_sql.PageDoorUnavailable:
+                    if implicit_pg_door:
+                        return m.LateList(total=0, offset=offset, next_offset=offset) if stale else self._late_list(
+                            reader, offset=offset, limit=cache_limit)
                     from .briefs import alerts_not_read
                     raise alerts_not_read() from None
                 after = offset + len(items)
                 return m.LateList(total=total, offset=offset, items=items, more=after < total,
                                   next_offset=after, as_of=self.freshness().as_of or as_of,
-                                  stale_total=None if stale else other)
-            # kept per reader as Home and the sidebar are (``_serving``): served at once after
-            # a restart or a visit while the reader's access and the alert rules are the same,
-            # read again behind it (the door's read took 1.8-4.6 s on every visit)
-            return self._serving(reader, ("late", offset, limit) + (("stale",) if stale else ()), read_door,
-                                 self._screen_inputs(alerts=page_sql.alerts_on()),
-                                 reading=lambda: m.LateList(total=0, offset=offset,
-                                                            next_offset=offset, reading=True))
+                                  stale_total=other)
+            # View-As sessions and door-backed readers are strictly scoped inside Postgres via
+            # `read_door()` (re-checking door stamp & people exclusion per query): bypass
+            # `_serving`'s redundant `_access_later` workspace round-trip on `self.reads`
+            # (which stalled cold `/api/late` for 7-9s while SQL itself runs in <25ms).
+            has_ready_door = (
+                getattr(self, "doors", None) is not None
+                and self.doors.get(reader) is not None
+            )
+            if getattr(getattr(reader, "session", None), "view_as", False) or has_ready_door:
+                got = read_door()
+            else:
+                # kept per reader as Home and the sidebar are (``_serving``): served at once after
+                # a restart or a visit while the reader's access and the alert rules are the same,
+                # read again behind it (the door's read took 1.8-4.6 s on every visit)
+                got = self._serving(reader, ("late", offset, cache_limit) + (("stale",) if stale else ()), read_door,
+                                    self._screen_inputs(alerts=page_sql.alerts_on()),
+                                    reading=lambda: m.LateList(total=0, offset=offset,
+                                                               next_offset=offset, reading=True))
+            if cache_limit != limit and not got.reading:
+                sliced = list(got.items[:limit])
+                after = offset + len(sliced)
+                return got.model_copy(update={"items": sliced, "more": after < got.total, "next_offset": after})
+            return got
         if stale:   # the old engine has no 'no sign of life' read: none, said as an empty group
             return m.LateList(total=0, offset=offset, next_offset=offset)
         return self._serving(reader, ("late", offset, limit), lambda: self._late_list(
@@ -485,12 +533,57 @@ class ScreensMixin:
         a kept page served at once after a restart while the reader's access is the same),
         never Home's lists. With the read door (``page_sql``) one grouped read; with the
         old engine they come from Home's own kept page (only its longest late: ``partial``).
-        Not read: no count (null), never 0. Reads ahead for the reader as Home does (the
-        sidebar is on every page; it asked Home for these before)."""
-        from . import simple_ask
-        self.warm(reader)
-        simple_ask.ready(self, reader)
+        Not read: no count (null), never 0. Reads ahead for the reader off the request path
+        so /api/sidebar never blocks synchronously on warm-up or Ask session prep."""
+        self._dispatch_sidebar_warm(reader)
         return self._sidebar_served(reader)
+
+    def _dispatch_sidebar_warm(self, reader: Reader) -> None:
+        """Run sidebar's warm + simple_ask.ready off the request path, deduplicated and
+        rate-limited per reader so repeated page loads never stall /api/sidebar."""
+        key = getattr(reader, "key", None) or id(reader)
+        now = time.monotonic()
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        with lock:
+            inflight = self.__dict__.setdefault("_sidebar_warm_inflight", set())
+            recent = self.__dict__.setdefault("_sidebar_warm_recent", {})
+            if key in inflight or now - recent.get(key, -30.0) < 15.0:
+                return
+            inflight.add(key)
+            recent[key] = now
+
+        def _bg() -> None:
+            try:
+                from . import simple_ask
+                try:
+                    self.warm(reader)
+                except Exception:  # noqa: BLE001 - best-effort warm-up
+                    pass
+                try:
+                    held_fn = getattr(self, "_held_good", None)
+                    has_drafts = (
+                        callable(held_fn)
+                        and (
+                            held_fn((reader.key, reader.mode, ("assist_drafts", False, "mine")))
+                            or held_fn((reader.key, reader.mode, ("assist_drafts", False)))
+                        )
+                    )
+                    if not has_drafts and callable(getattr(self, "assist_drafts", None)):
+                        self.assist_drafts(reader)
+                except Exception:  # noqa: BLE001 - best-effort warm-up so sidebar badge is ready
+                    pass
+                try:
+                    simple_ask.ready(self, reader)
+                except Exception:  # noqa: BLE001 - best-effort warm-up
+                    pass
+            finally:
+                with lock:
+                    inflight.discard(key)
+
+        threading.Thread(target=_bg, name="sidebar-warm", daemon=True).start()
 
     def _sidebar_served(self, reader: Reader) -> m.Sidebar:
         """``sidebar`` with no read ahead started (the warm-up's own read)."""
@@ -524,9 +617,62 @@ class ScreensMixin:
             got = m.Sidebar()
         # a kept page that is being served stale keeps the data stamp it was read with:
         # never old numbers under a fresh "as of"
+        home_decisions, assist_ready = self._cached_sidebar_counts(reader)
         return got.model_copy(update={"recent_questions": recent,
                                       "freshness": got.freshness if got.stale_since
-                                      else self.freshness()})
+                                      else self.freshness(),
+                                      "home_decisions": home_decisions,
+                                      "assist_ready": assist_ready})
+
+    def _cached_sidebar_counts(self, reader: Reader) -> tuple[Optional[int], Optional[int]]:
+        """Non-blocking badge counts read strictly from already-warm in-memory caches (<1ms)."""
+        home_decisions: Optional[int] = None
+        assist_ready: Optional[int] = None
+        held_fn = getattr(self, "_held_good", None)
+        if callable(held_fn):
+            try:
+                held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
+                if held_needs and hasattr(held_needs[1], "items"):
+                    home_decisions = sum(
+                        1 for it in held_needs[1].items
+                        if it.kind in ("reply", "task")
+                        or (it.kind == "alert" and it.object_type == "Batch")
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from .assist_jobs import is_test_artifact_job
+                jobs_cnt: Optional[int] = None
+                jobs_fn = getattr(self, "assist_jobs", None)
+                if callable(jobs_fn):
+                    jobs_res = jobs_fn(reader)
+                    raw_jobs = (
+                        jobs_res.get("jobs")
+                        if isinstance(jobs_res, Mapping)
+                        else getattr(jobs_res, "jobs", None)
+                    )
+                    if raw_jobs is not None:
+                        jobs_cnt = 0
+                        for j in raw_jobs:
+                            if isinstance(j, Mapping) and is_test_artifact_job(j):
+                                continue
+                            if not isinstance(j, Mapping) and is_test_artifact_job({
+                                "text": getattr(j, "text", ""),
+                                "pieces": [],
+                            }):
+                                continue
+                            pieces = j.get("pieces") if isinstance(j, Mapping) else getattr(j, "pieces", ())
+                            if any(
+                                (p.get("status") if isinstance(p, Mapping) else getattr(p, "status", None)) == "prepared"
+                                and not (p.get("decision") if isinstance(p, Mapping) else getattr(p, "decision", None))
+                                for p in (pieces or ())
+                            ):
+                                jobs_cnt += 1
+                if jobs_cnt is not None:
+                    assist_ready = jobs_cnt
+            except Exception:  # noqa: BLE001
+                pass
+        return home_decisions, assist_ready
 
     def _late_trails_ahead(self, reader: Reader) -> int:
         """Read ahead (the warm-up) the evidence trail of the longest late purchase orders
@@ -693,13 +839,105 @@ class ScreensMixin:
         (the item's page has it)."""
         from . import page_sql
         if page_sql.alerts_on():
+            from operating.pg.alerts import RULES as PG_ALERT_RULES
+            if event_type in PG_ALERT_RULES:
+                return self._serving(reader, ("briefing_items", event_type, offset, limit),
+                                     lambda: page_sql.alert_briefing_items(
+                                         self, reader, event_type, offset=offset, limit=limit),
+                                     self._screen_inputs(alerts=True))
             return self._serving(reader, ("briefing_items", event_type, offset, limit),
-                                 lambda: page_sql.alert_briefing_items(
-                                     self, reader, event_type, offset=offset, limit=limit),
+                                 lambda: self._gap_inbox_briefing_items(
+                                     reader, event_type, offset=offset, limit=limit),
                                  self._screen_inputs(alerts=True))
         return self.reads.run(reader, lambda view: self._briefing_items_cached(
             view, event_type, offset=offset, limit=limit, since_visit=since_visit),
             timeout=READ_TIMEOUT_SECONDS)
+
+    def _gap_inbox_briefing_items(
+        self, reader: Reader, event_type: str, *, offset: int = 0, limit: int = 25,
+    ) -> m.BriefingItems:
+        """Serve open items for promoted alert types that run in the proactive gap inbox
+        rather than ``biz.alerts`` (e.g. ``overdue_receivable``, ``production_late``,
+        ``stock_out_risk``, ``shipped_not_invoiced``, ``duplicate_supplier_payment``,
+        ``mc_task_stuck``, ``mc_approval_pending``), enforcing the reader's routing,
+        enabled alert set, and permission-trimmed ``gap_inbox`` door."""
+        from operating import alert_kinds, briefing as bf
+        from . import page_sql
+        from .briefs import alerts_not_read
+        from .page_core import clean_alert_label, clean_enum, clean_text
+        from .serving import object_url, open_url, record_words, system_of
+
+        spec = bf.EVENT_TYPES.get(event_type)
+        if not spec or alert_kinds.entry(event_type) is None:
+            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
+        try:
+            scope = page_sql.reader_scope(self, reader)
+        except page_sql.PageDoorUnavailable:
+            raise alerts_not_read() from None
+        if not alert_kinds.shown(event_type, scope.enabled) or not page_sql.routed(event_type, scope.routing):
+            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
+        kinds = list(spec.get("kinds") or ())
+        if not kinds:
+            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
+        read_limit = max(200, offset + limit)
+        found = self.reads.run(
+            reader,
+            lambda view: view.gap_inbox(kinds=kinds, limit=read_limit),
+            timeout=READ_TIMEOUT_SECONDS,
+        )
+        if not isinstance(found, Mapping) or found.get("status") != "read":
+            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
+        raw_gaps = [g for g in (found.get("gaps") or ()) if isinstance(g, Mapping)]
+        total = len(raw_gaps)
+        page_gaps = raw_gaps[offset:offset + limit]
+        label = clean_alert_label(event_type, spec.get("label"))
+        action_text = clean_text(bf.NEXT_ACTIONS.get(event_type) or "Review this alert.")
+        is_home = alert_kinds.home(event_type)
+        items: list[m.BriefingItem] = []
+        for idx, g in enumerate(page_gaps):
+            oid = str(g.get("object_id") or "")
+            otype = str(g.get("object_type") or (oid.split(":", 1)[0] if ":" in oid else "Object"))
+            summary = clean_text(str(g.get("summary") or ""))
+            subj = clean_enum(otype, "object_type") or otype
+            if oid and ":" in oid:
+                tail = oid.rsplit(":", 1)[-1]
+                if tail and len(tail) <= 32:
+                    subj = f"{subj} {tail}"
+            cites = [str(c) for c in (g.get("citations") or ()) if isinstance(c, str) and c]
+            first_seen = g.get("first_seen") if isinstance(g.get("first_seen"), str) else None
+            is_new = bool(scope.visit and first_seen and first_seen > scope.visit)
+            items.append(m.BriefingItem(
+                rank=offset + idx + 1,
+                id=str(g.get("id") or f"{event_type}:{offset + idx}"),
+                event_type=event_type,
+                label=label,
+                home=is_home,
+                object_id=oid,
+                object_type=otype,
+                subject_label=subj,
+                summary=summary,
+                open_url=object_url(otype, oid) if oid else "",
+                sources=[
+                    m.Source(
+                        system=system_of(h),
+                        handle=h,
+                        label=record_words(h),
+                        open_url=open_url(h),
+                    )
+                    for h in cites[:4]
+                ],
+                next_action=m.NextAction(text=action_text, rule=event_type),
+                first_seen=first_seen,
+                new_since_visit=is_new,
+                new_this_generation=False,
+            ))
+        return m.BriefingItems(
+            event_type=event_type,
+            total=total,
+            offset=offset,
+            items=items,
+            more=offset + len(items) < total,
+        )
 
     def briefing_unjudged(self, reader: Reader, check: str, reason: Optional[str], *,
                           offset: int = 0, limit: int = 50) -> m.BriefingUnjudged:
@@ -851,7 +1089,11 @@ class ScreensMixin:
             return []
         members: dict[str, list[str]] = {}
         try:
-            found = self._pg_suggest(reader, name[:100], SAME_NAME_ROWS, members=members)
+            try:
+                found = self._pg_suggest(reader, name[:100], SAME_NAME_ROWS,
+                                         members=members, exact_only=True)
+            except TypeError:
+                found = self._pg_suggest(reader, name[:100], SAME_NAME_ROWS, members=members)
             if found is None:
                 found = self.reads.run(reader, lambda view: projection_suggest(
                     view, name[:100], SAME_NAME_ROWS), timeout=READ_TIMEOUT_SECONDS)
@@ -916,16 +1158,336 @@ class ScreensMixin:
             reader, lambda view: source_records(view, handle),
             timeout=READ_TIMEOUT_SECONDS), "/api/source/records")
 
+    def _pg_calendar_source(self, reader: Reader, handle: str, text_offset: int) -> Optional[m.SourceView]:
+        """Read a ``calendar-event://`` source strictly through this reader's own Postgres
+        ``biz_person.meetings`` door (enforcing all reader audience, marks, and excluded-people
+        rules) when the capture-store handle lookup misses (e.g. versionless handle or newer
+        capture id)."""
+        doors = getattr(self, "doors", None)
+        if doors is None or not isinstance(handle, str) or not handle.startswith("calendar-event://"):
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None or len(held) < 3 or not held[2]:
+            return None
+        _door, dsn, comms = held[0], held[1], held[2]
+        from operating.ontology_tools_sql import scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        person_schema = sql_views.person_schema(bv.SCHEMA)
+        base = handle.split("@", 1)[0]
+        base_at = base + "@"
+        base_hi = base + "A"
+
+        def _read_row(conn: Any) -> Optional[dict[str, Any]]:
+            row = conn.execute(
+                f"SELECT subject, start_at, end_at, organizer, attendees, location, "
+                f"is_online, handle FROM {person_schema}.meetings "
+                "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
+                "ORDER BY (handle = %(h)s) DESC, start_at DESC NULLS LAST LIMIT 1",
+                {"h": handle, "b_at": base_at, "b_hi": base_hi},
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "subject": row[0],
+                "start_at": row[1].isoformat() if hasattr(row[1], "isoformat") else row[1],
+                "end_at": row[2].isoformat() if hasattr(row[2], "isoformat") else row[2],
+                "organizer": row[3],
+                "attendees": list(row[4] or ()),
+                "location": row[5],
+                "is_online": bool(row[6]),
+                "handle": row[7],
+            }
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                found = scoped_read(
+                    pg, None, _read_row, 3.0, person=True, as_role=False, extra=comms, lock_ms=200
+                )
+        except Exception:  # noqa: BLE001 - fail closed: fall back to original 404
+            return None
+        if found is None:
+            return None
+        payload: dict[str, Any] = {
+            "citation": found.get("handle") or handle,
+            "source": "calendar-event",
+            "title": found.get("subject") or "Calendar event",
+            "row": {
+                k: v for k, v in found.items()
+                if k != "handle" and v not in (None, "", [])
+            },
+        }
+        return source_payload(handle, payload, text_offset)
+
+    @staticmethod
+    def _teams_handle_variants(handle: str) -> tuple[str, str, str]:
+        """Parse a ``teams-chat://`` or ``teams-channel://`` handle into
+        ``(canonical_handle, canonical_base, raw_base)`` without mis-splitting on an
+        unencoded ``@thread.v2`` / ``@unq.gbl.spaces`` inside the chat or channel id."""
+        from urllib.parse import quote, unquote
+        scheme, sep, rest = handle.partition("://")
+        if not sep or "/" not in rest:
+            base = handle.rsplit("@", 1)[0]
+            return handle, base, base
+        head, _, tail = rest.rpartition("/")
+        msg_id, at, suffix = tail.partition("@")
+        norm_segments: list[str] = []
+        for seg in head.split("/"):
+            decoded = seg
+            for _ in range(2):
+                nxt = unquote(decoded)
+                if nxt == decoded:
+                    break
+                decoded = nxt
+            norm_segments.append(quote(decoded, safe=""))
+        canon_head = "/".join(norm_segments)
+        raw_base = f"{scheme}://{head}/{msg_id}"
+        canon_base = f"{scheme}://{canon_head}/{msg_id}"
+        canon_handle = f"{canon_base}@{suffix}" if at else canon_base
+        return canon_handle, canon_base, raw_base
+
+    def _pg_teams_source(self, reader: Reader, handle: str, text_offset: int) -> Optional[m.SourceView]:
+        """Read a ``teams-chat://`` or ``teams-channel://`` source strictly through this
+        reader's own Postgres ``biz_person.teams_messages`` door (enforcing reader Teams
+        membership/window, markings, and excluded-people rules). Matches exact versioned
+        handles, superseded capture suffixes, versionless handles, and unencoded or
+        double-encoded chat/channel ids in <5ms via the btree handle index."""
+        doors = getattr(self, "doors", None)
+        if doors is None or not isinstance(handle, str) or not handle.startswith(
+                ("teams-chat://", "teams-channel://")):
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None or len(held) < 3 or not held[2]:
+            return None
+        _door, dsn, comms = held[0], held[1], held[2]
+        from operating.ontology_tools_sql import scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        person_schema = sql_views.person_schema(bv.SCHEMA)
+        canon_handle, canon_base, raw_base = self._teams_handle_variants(handle)
+        params: dict[str, str] = {
+            "h": handle,
+            "ch": canon_handle,
+            "cb": canon_base,
+            "cb_at": canon_base + "@",
+            "cb_hi": canon_base + "A",
+        }
+        where = (
+            "handle = %(h)s OR handle = %(ch)s OR handle = %(cb)s "
+            "OR (handle >= %(cb_at)s AND handle < %(cb_hi)s)"
+        )
+        if raw_base != canon_base:
+            params["rb"] = raw_base
+            params["rb_at"] = raw_base + "@"
+            params["rb_hi"] = raw_base + "A"
+            where += " OR handle = %(rb)s OR (handle >= %(rb_at)s AND handle < %(rb_hi)s)"
+
+        def _read_row(conn: Any) -> Optional[dict[str, Any]]:
+            row = conn.execute(
+                f"SELECT subject, chat_topic, author, sender, created_at, said, members, "
+                f"chat_type, handle FROM {person_schema}.teams_messages "
+                f"WHERE {where} "
+                "ORDER BY (handle = %(h)s OR handle = %(ch)s) DESC, created_at DESC NULLS LAST LIMIT 1",
+                params,
+            ).fetchone()
+            if row is None:
+                return None
+            sender_name = row[2]
+            if not sender_name and row[3]:
+                try:
+                    parsed = json.loads(row[3]) if isinstance(row[3], str) else row[3]
+                    if isinstance(parsed, Mapping):
+                        sender_name = parsed.get("display_name") or parsed.get("displayName") or parsed.get("name")
+                except Exception:  # noqa: BLE001
+                    sender_name = str(row[3])
+            return {
+                "subject": row[0],
+                "chat_topic": row[1],
+                "sender": sender_name,
+                "created_at": row[4].isoformat() if hasattr(row[4], "isoformat") else row[4],
+                "said": row[5],
+                "members": list(row[6] or ()),
+                "chat_type": row[7],
+                "handle": row[8],
+            }
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                found = scoped_read(
+                    pg, None, _read_row, 3.0, person=True, as_role=False, extra=comms, lock_ms=200
+                )
+        except Exception:  # noqa: BLE001 - fail closed
+            return None
+        if found is None:
+            return None
+        raw_text = found.get("said")
+        text_body: Optional[str] = None
+        if isinstance(raw_text, str) and raw_text.strip():
+            text_body = raw_text[text_offset:] if text_offset > 0 else raw_text
+        title = found.get("subject") or found.get("chat_topic")
+        if not title:
+            sender = found.get("sender")
+            title = f"Teams message from {sender}" if sender else "Teams message"
+        row_fields: dict[str, Any] = {}
+        for k in ("sender", "chat_topic", "created_at", "chat_type"):
+            v = found.get(k)
+            if v not in (None, "", []):
+                row_fields[k] = v
+        if found.get("members"):
+            row_fields["members"] = ", ".join(str(x) for x in found["members"][:12])
+        payload: dict[str, Any] = {
+            "citation": found.get("handle") or handle,
+            "source": "teams-chat" if handle.startswith("teams-chat://") else "teams-channel",
+            "title": title,
+            "captured_at": found.get("created_at"),
+            "text": text_body,
+            "row": row_fields or None,
+        }
+        return source_payload(handle, payload, text_offset)
+
+    @staticmethod
+    def _reconcile_party_source_fields(
+        fields: Mapping[str, Any],
+        *,
+        auth_code: Any = None,
+        auth_codes: Any = None,
+        auth_currency: Any = None,
+    ) -> dict[str, Any]:
+        """Reconcile raw single-system Customer/Supplier source fields (e.g. Portal default
+        ``currency='CAD'`` / ``code='DIST-SOAPB11'``) with the door-scoped authoritative
+        ``biz_page.customers`` / ``biz_page.suppliers`` row (e.g. Sage ``currency='USD'`` /
+        ``code='SOAPB11'``) so the quick preview drawer and full record page always agree."""
+        out = dict(fields)
+        if isinstance(auth_currency, str) and auth_currency.strip():
+            out["currency"] = auth_currency.strip()
+        if isinstance(auth_code, str) and auth_code.strip():
+            out["code"] = auth_code.strip()
+            if "erp_code" in out and not out.get("erp_code"):
+                out["erp_code"] = auth_code.strip()
+        if isinstance(auth_codes, str) and auth_codes.strip():
+            out["codes"] = auth_codes.strip()
+        return out
+
+    def _pg_record_source(self, reader: Reader, handle: str, text_offset: int) -> Optional[m.SourceView]:
+        """Fast door-scoped read of an ``api://`` or ``bc://`` structured business record
+        through ``biz_page.records`` (<5ms via btree handle index, enforcing reader door
+        access_class, col_class, and excluded people) without blocking on read workers."""
+        doors = getattr(self, "doors", None)
+        if doors is None or text_offset > 0 or not isinstance(handle, str) or not handle.startswith(
+                ("api://", "bc://")):
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None:
+            return None
+        door, dsn = held[0], held[1]
+        from contextlib import nullcontext
+        from operating.ontology_tools_sql import scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        page_schema = sql_views.page_schema(bv.SCHEMA)
+        base = handle.split("@", 1)[0]
+        base_at = base + "@"
+        base_hi = base + "A"
+
+        def _read_rec(conn: Any) -> Optional[dict[str, Any]]:
+            row = conn.execute(
+                f"SELECT type, label, fields, changed_at, handle FROM {page_schema}.records "
+                "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
+                "ORDER BY (handle = %(h)s) DESC, changed_at DESC NULLS LAST LIMIT 1",
+                {"h": handle, "b_at": base_at, "b_hi": base_hi},
+            ).fetchone()
+            if row is None or not isinstance(row[2], Mapping) or not row[2]:
+                return None
+            rec_type = str(row[0] or "")
+            fields = dict(row[2])
+            rec_handle = row[4]
+            if rec_type in ("Customer", "Supplier") and isinstance(rec_handle, str) and rec_handle:
+                table, code_col = (
+                    ("customers", "customer_code") if rec_type == "Customer"
+                    else ("suppliers", "supplier_code")
+                )
+                tx_fn = getattr(conn, "transaction", None)
+                try:
+                    with (tx_fn() if callable(tx_fn) else nullcontext()):
+                        acct = conn.execute(
+                            f"SELECT {code_col}, codes, currency FROM {page_schema}.{table} "
+                            "WHERE handle = %(rh)s OR %(rh)s = ANY(party_handles) LIMIT 1",
+                            {"rh": rec_handle},
+                        ).fetchone()
+                except Exception:  # noqa: BLE001 - best-effort reconciliation; never fails read
+                    acct = None
+                if acct is not None:
+                    fields = self._reconcile_party_source_fields(
+                        fields,
+                        auth_code=acct[0],
+                        auth_codes=acct[1],
+                        auth_currency=acct[2],
+                    )
+            return {
+                "type": row[0],
+                "label": row[1],
+                "fields": fields,
+                "changed_at": row[3].isoformat() if hasattr(row[3], "isoformat") else row[3],
+                "handle": row[4],
+            }
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                found = scoped_read(
+                    pg, door, _read_rec, 2.0, person=True, as_role=False, lock_ms=200
+                )
+        except Exception:  # noqa: BLE001 - fall back to normal source_view read
+            return None
+        if found is None:
+            return None
+        payload: dict[str, Any] = {
+            "citation": found.get("handle") or handle,
+            "title": found.get("label") or found.get("type"),
+            "captured_at": found.get("changed_at"),
+            "row": found.get("fields"),
+        }
+        return source_payload(handle, payload, text_offset)
+
     def _source_view(self, reader: Reader, handle: str, text_offset: int) -> m.SourceView:
-        """A cited source as this reader may open it. A captured case original or a
-        SharePoint file (``HOST_READ_SCHEMES``) the app's own runtime cannot open for an
-        employee is read through
-        that employee's agent host (``AgentAsk.read_source``: the capture store's
-        per-reader gate, the one the Ask's reads passed); refused there, it is not found."""
+        """A cited source as this reader may open it. Structured records (``api://``, ``bc://``)
+        and Teams/Calendar items can be served in <5ms directly through the reader's Postgres
+        door (enforcing all reader permissions and people exclusion) before falling back to
+        the capture store or agent host."""
+        if isinstance(handle, str) and handle.startswith(("teams-chat://", "teams-channel://")):
+            pg_teams = self._pg_teams_source(reader, handle, text_offset)
+            if pg_teams is not None:
+                return pg_teams
+        if isinstance(handle, str) and handle.startswith(("api://", "bc://")) and text_offset == 0:
+            pg_rec = self._pg_record_source(reader, handle, text_offset)
+            if pg_rec is not None:
+                return pg_rec
         try:
             return self.reads.run(reader, lambda view: source_view(view, handle, text_offset),
                                   timeout=READ_TIMEOUT_SECONDS)
         except (LookupError, ValueError) as error:
+            if isinstance(handle, str) and handle.startswith("calendar-event://"):
+                pg_cal = self._pg_calendar_source(reader, handle, text_offset)
+                if pg_cal is not None:
+                    return pg_cal
+            if isinstance(handle, str) and handle.startswith(("teams-chat://", "teams-channel://")):
+                canon_handle, _, _ = self._teams_handle_variants(handle)
+                if canon_handle != handle:
+                    try:
+                        return self.reads.run(
+                            reader, lambda view: source_view(view, canon_handle, text_offset),
+                            timeout=READ_TIMEOUT_SECONDS,
+                        )
+                    except (LookupError, ValueError):
+                        pass
+                pg_teams = self._pg_teams_source(reader, handle, text_offset)
+                if pg_teams is not None:
+                    return pg_teams
             # only a refusal goes on to the host: a bug's KeyError stays the server's
             if not (source_refused(error) and isinstance(handle, str)
                     and handle.startswith(HOST_READ_SCHEMES)

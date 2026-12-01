@@ -22,36 +22,21 @@ export interface PinReader {
 }
 
 /**
- * Per-role defaults. The owner sees what waits on him (approvals) and what is going wrong
- * (alerts); purchasing sees its POs and supplier issues; the other roles their own desk.
- * A reader with no known role gets alerts and the Ask page.
+ * Per-role default pins. Left empty so the Pinned section only holds destinations
+ * the reader explicitly chooses to pin, avoiding unsolicited mid-page jumps.
  */
 export const ROLE_PINS: Record<string, PinnedPage[]> = {
-  owner: [
-    { href: "/team#approvals", label: "Approvals waiting on others" },
-    { href: "/?show=alerts#alerts", label: "Alerts" },
-  ],
-  purchasing: [
-    { href: "/?show=late", label: "Late POs" },
-    { href: "/?show=alerts&for=purchasing#alerts", label: "Supplier issues" },
-  ],
-  customer_service: [
-    { href: "/?view=reply", label: "Replies to send" },
-    { href: "/?show=alerts&for=customer_service#alerts", label: "Customer issues" },
-  ],
+  owner: [],
+  purchasing: [],
+  customer_service: [],
   quality: [],
-  production_planning: [
-    { href: "/?show=late", label: "Late POs" },
-  ],
-  receivables: [{ href: "/?show=alerts&for=finance#alerts", label: "Finance alerts" }],
-  payables: [{ href: "/?show=alerts&for=finance#alerts", label: "Finance alerts" }],
-  finance: [{ href: "/?show=alerts&for=finance#alerts", label: "Finance alerts" }],
+  production_planning: [],
+  receivables: [],
+  payables: [],
+  finance: [],
   rnd: [],
 };
-const FALLBACK: PinnedPage[] = [
-  { href: "/?show=alerts#alerts", label: "Alerts" },
-  { href: "/ask", label: "Ask" },
-];
+const FALLBACK: PinnedPage[] = [];
 
 /** The defaults for this reader, owner first, then each role in order, no href twice. */
 export function defaultPins(reader: PinReader | null | undefined): PinnedPage[] {
@@ -64,9 +49,14 @@ export function defaultPins(reader: PinReader | null | undefined): PinnedPage[] 
 /** Pages taken out of the app (R&D projects, Quality): an old pin to one is not shown. */
 const GONE = /^\/(qc|rd-projects)(?:[/?#]|$)/;
 
-/** A page href that may be pinned: this app's own path, never another origin. */
+const PINS_MAX_HREF = 1024;
+
+/** A page href that may be pinned: this app's own path, never another origin or unsafe scheme. */
 export function pinnable(href: string): boolean {
-  return !GONE.test(href) && href.startsWith("/") && !href.startsWith("//") && !href.includes("\\") && href.length <= 300;
+  if (!href || href.length > PINS_MAX_HREF) return false;
+  if (/[\u0000-\u001F\u007F]/.test(href)) return false;
+  if (/^\/?javascript:/i.test(href)) return false;
+  return !GONE.test(href) && href.startsWith("/") && !href.startsWith("//") && !href.includes("\\");
 }
 
 function pagesOf(items: SavedItem[]): SavedItem[] {
@@ -94,11 +84,24 @@ export function togglePin(page: PinnedPage, items: SavedItem[], reader: PinReade
     return false;
   }
   setSavedNotice(null);
-  const next = on ? [...pins, { href: page.href, label: page.label.slice(0, 80) || "Page" }] : pins.filter((p) => p.href !== page.href);
+  const next = on ? [...pins, { href: page.href, label: page.label.trim().slice(0, 80) || "Page" }] : pins.filter((p) => p.href !== page.href);
   const at = new Date().toISOString();
   const wrote = writePages([
     { key: SET, kind: "page", label: "", href: "/", at },
     ...next.slice(0, PINS_MAX).map((p) => ({ key: `p:${p.href}`, kind: "page" as const, label: p.label, href: p.href, at })),
   ]);
   return wrote && on;
+}
+
+/** Remove one pinned page by href. No-op when nobody is signed in. */
+export function unpinPage(href: string, items: SavedItem[], reader: PinReader | null | undefined): boolean {
+  const { pins } = pinsFrom(items, reader);
+  if (!pins.some((p) => p.href === href)) return false;
+  setSavedNotice(null);
+  const next = pins.filter((p) => p.href !== href);
+  const at = new Date().toISOString();
+  return writePages([
+    { key: SET, kind: "page", label: "", href: "/", at },
+    ...next.slice(0, PINS_MAX).map((p) => ({ key: `p:${p.href}`, kind: "page" as const, label: p.label, href: p.href, at })),
+  ]);
 }

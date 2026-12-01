@@ -11,7 +11,8 @@ from operating import po_status as ps
 
 
 def order_confirmation(call: Callable[[str, dict], Mapping[str, Any]], oid: str,
-                       most_copies: int | None = None) -> dict[str, Any]:
+                       most_copies: int | None = None, *,
+                       spread: Callable[..., list[Any]] | None = None) -> dict[str, Any]:
     """The order ``oid``'s confirmations: ``members`` (its copies, ``ps.copies``; the first
     ``most_copies`` when given, the root always first), ``blind`` (a twin link hidden from
     this reader), ``links`` (the counted links, ``ps.counted_confirmations``; None when a
@@ -19,7 +20,7 @@ def order_confirmation(call: Callable[[str, dict], Mapping[str, Any]], oid: str,
     order's: its number is held twice, or unread) and ``state``
     (``ps.confirmation_state``; None when the links could not all be read, so neither found
     nor none is said)."""
-    source = ps.ToolSource(call)
+    source = ps.ToolSource(call, spread=spread)
     members, blind = ps.copies(source, oid)
     if most_copies is not None:
         members = members[:most_copies]

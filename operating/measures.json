@@ -603,7 +603,7 @@
    "parameters": [
     {
      "id": "bc_only",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(source_systems, '') = 'bc'",
      "says": "held only in Business Central"
     }

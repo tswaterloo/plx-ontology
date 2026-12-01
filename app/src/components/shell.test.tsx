@@ -326,7 +326,7 @@ describe("reliability in the nav", () => {
 
 describe("phone title bar", () => {
   it("every page draws its own toolbar, so the shell never stacks a second bar over one", () => {
-    const routes = readdirSync(join(__dirname, "../app/(app)"), { withFileTypes: true })
+    const routes = readdirSync(join(__dirname, "../app/(w)"), { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => `/${d.name}`);
     expect(routes.length).toBeGreaterThan(10);

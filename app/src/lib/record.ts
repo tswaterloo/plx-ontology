@@ -3,7 +3,7 @@
 // lists (messages by thread, activity by month, related by type). Display only: nothing
 // is recomputed that the server did not state; an unknown value is left out, never guessed.
 
-import { currencyCode, decodeEscapes, formatDate, formatMoney, isRawGuid, plainWords, plural, readable, recordLabel, SYSTEM_LABEL, typeLabel } from "./format";
+import { currencyCode, decodeEscapes, formatDate, formatDateTime, formatMoney, isRawGuid, plainWords, plural, readable, recordLabel, SYSTEM_LABEL, typeLabel } from "./format";
 import { etaShown as etaHeadline } from "./eta";
 import { lateness, recordState, type Shown, type Status } from "./status";
 import type { Fact, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectRef, PoTrail, Source, TimelineEvent } from "./types";
@@ -13,6 +13,94 @@ export interface RecordFact {
   label: string;
   value: string;
   source?: Source;
+}
+
+/** Repairs broken naive trailing-"s" singularization from backend labels ("Portal order entrie" -> "Portal order entry", "Portal batche" -> "Portal batch"). */
+const BROKEN_SINGULARS: readonly [RegExp, (m: string) => string][] = [
+  [/\b([A-Za-z]+)ie\b/g, (m) => {
+    const low = m.toLowerCase();
+    // Preserve genuine English words ending in -ie (e.g. movie, cookie, brownie, rookie, calorie,erie, tie, die, lie, pie)
+    if (!/(?:entr|deliver|compan|inventor|activit|propert|summar|quantit|categor|facilit|histor|memor|inquir|factor|batter|countr|industr|librar|agenc|polic|currenc|warrant|variet|priorit|entit|part|cop|repl|suppl)ie$/.test(low)) return m;
+    return `${m.slice(0, -2)}${m.endsWith("IE") ? "Y" : "y"}`;
+  }],
+  [/\b(batch|match|branch|patch|watch|switch|dispatch|box|tax|status|address|class|glass|process|business|access|progress|loss|cross|pass|press|mess|less)e\b/gi, (m) => m.slice(0, -1)],
+];
+
+export function fixBrokenSingular(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const [re, fn] of BROKEN_SINGULARS) out = out.replace(re, fn);
+  return out;
+}
+
+/** Capitalise known business acronyms in fact labels ("Customer po" -> "Customer PO"). */
+export function normalizeFactLabel(label: string): string {
+  const cleaned = fixBrokenSingular(label);
+  return cleaned
+    .replace(/\b(po|ao|sku|uom|eta|qc|coa|cad|usd|erp)\b/gi, (m) => m.toUpperCase())
+    .replace(/^(ar|ap|so)\b(?=\s|$)/i, (m) => m.toUpperCase());
+}
+
+/** Format a quantity string with thousands separators, preserving any trailing unit ("8000 each" -> "8,000 each"). */
+function formatQuantityValue(raw: string, defaultUnit?: [string, string]): string {
+  const t = raw.trim();
+  const bare = /^(-?\d+(?:\.\d+)?)$/.exec(t);
+  if (bare) {
+    const n = Number(bare[1]);
+    if (Number.isFinite(n)) {
+      const formatted = n.toLocaleString("en-CA");
+      return defaultUnit ? `${formatted} ${n === 1 ? defaultUnit[0] : defaultUnit[1]}` : formatted;
+    }
+  }
+  const withUnit = /^(-?\d+(?:\.\d+)?)\s+(.+)$/.exec(t);
+  if (withUnit) {
+    const n = Number(withUnit[1]);
+    if (Number.isFinite(n)) return `${n.toLocaleString("en-CA")} ${withUnit[2]}`;
+  }
+  return raw;
+}
+
+const DATE_FIELD_KEYS = [
+  "row.received_at", "received_at", "receivedDateTime", "row.receivedDateTime",
+  "row.sent_at", "sent_at", "sentDateTime", "row.sentDateTime",
+  "row.date", "date", "row.created_at", "created_at", "createdDateTime",
+  "row.modified_at", "modified_at", "lastModifiedDateTime", "at", "timestamp",
+] as const;
+
+/** Resolves a valid ISO/date timestamp for a LinkedItem from its own `at`, its source fields, or a matching timeline event. */
+export function resolveLinkedDate(item: LinkedItem, timeline?: TimelineEvent[]): string | null {
+  if (item.at && item.at.trim()) return item.at.trim();
+  const fields = item.source?.fields;
+  if (fields) {
+    for (const k of DATE_FIELD_KEYS) {
+      const v = fields[k];
+      if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v.trim())) return v.trim();
+    }
+    for (const [k, v] of Object.entries(fields)) {
+      if (/(?:date|time|sent|received|created|_at)$/i.test(k) && typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v.trim())) {
+        return v.trim();
+      }
+    }
+  }
+  const handle = item.source?.handle;
+  if (timeline && timeline.length > 0) {
+    if (handle) {
+      const byHandle = timeline.find((e) => e.at && e.source?.handle === handle);
+      if (byHandle?.at) return byHandle.at;
+    }
+    if (item.kind === "email" || item.kind === "teams") {
+      const wantSubj = threadSubject(item.label).toLowerCase();
+      if (wantSubj.length >= 4) {
+        const bySubj = timeline.find((e) => {
+          if (!e.at || (item.kind === "email" ? e.system !== "Email" : e.system !== "Teams")) return false;
+          const clean = threadSubject(e.title.replace(/^(?:Email|Teams message)\s+/i, "").replace(/\s+(?:received|sent)$/i, "")).toLowerCase();
+          return clean === wantSubj;
+        });
+        if (bySubj?.at) return bySubj.at;
+      }
+    }
+  }
+  return null;
 }
 
 /** A fact's field key ("bc_status" -> "status"), its label and value ("Status (BC): Open"). */
@@ -29,7 +117,7 @@ export function factMap(facts: Fact[] | undefined): Map<string, RecordFact> {
       .toLowerCase()
       .replace(/^(?:bc|portal|sage)_/, "")
       .replace(/[^a-z0-9]+/g, "_");
-    out.set(key, { key, label: m[1].replace(/\s*\((?:BC|Portal|Sage)\)\s*$/, "").trim(), value: m[2].trim(), source: src });
+    out.set(key, { key, label: normalizeFactLabel(m[1].replace(/\s*\((?:BC|Portal|Sage)\)\s*$/, "").trim()), value: m[2].trim(), source: src });
   }
   return out;
 }
@@ -221,9 +309,9 @@ function systemOf(s: Source): string {
 
 /** The server's summary, kept only when it adds a fact (not the type, the name, or the status again). */
 function usefulSummary(obj: ObjectPage, counterpart?: string): string | null {
-  const s = readable(obj.summary).trim();
+  const s = fixBrokenSingular(readable(obj.summary).trim());
   if (!s) return null;
-  const t = (obj.type_label || typeLabel(obj.type)).toLowerCase();
+  const t = fixBrokenSingular(obj.type_label || typeLabel(obj.type)).toLowerCase();
   if (s.toLowerCase() === t || s === obj.type || s === obj.label) return null;
   if (counterpart && s.startsWith(counterpart)) return null;
   if (/no supplier confirmation|not established/i.test(s)) return null;
@@ -277,9 +365,12 @@ function supplierHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
 }
 
 function latestMessage(obj: ObjectPage): { at: string; label: string; source: Source } | null {
-  const msgs = (obj.linked ?? []).filter((l) => (l.kind === "email" || l.kind === "teams") && l.at);
-  msgs.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""));
-  if (msgs[0]) return { at: msgs[0].at!, label: threadSubject(msgs[0].label), source: msgs[0].source };
+  const msgs = (obj.linked ?? [])
+    .filter((l) => l.kind === "email" || l.kind === "teams")
+    .map((l) => ({ item: l, at: resolveLinkedDate(l, obj.timeline) }))
+    .filter((x): x is { item: LinkedItem; at: string } => !!x.at);
+  msgs.sort((a, b) => b.at.localeCompare(a.at));
+  if (msgs[0]) return { at: msgs[0].at, label: threadSubject(msgs[0].item.label), source: msgs[0].item.source };
   // the quick read can arrive with undated documents only: the dated mail in its activity
   // still answers (a page never says "None found" beside mail it lists)
   const mail = (obj.timeline ?? []).filter((e) => (e.system === "Email" || e.system === "Teams") && e.at && e.source).sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))[0];
@@ -374,9 +465,9 @@ function aoHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   const ordered = get(f, "ordered_pieces", "ordered_quantity", "quantity");
   const expected = get(f, "expected_quantity");
   const stats: StatSpec[] = [];
-  if (ordered) stats.push({ label: "Ordered", value: Number.isFinite(Number(ordered)) ? `${Number(ordered).toLocaleString("en-CA")} ${Number(ordered) === 1 ? "pc" : "pcs"}` : ordered });
-  if (expected !== undefined) stats.push({ label: "Expected", value: expected });
-  stats.push({ label: "Made", value: made ?? "not recorded", status: made ? undefined : "risk" });
+  if (ordered) stats.push({ label: "Ordered", value: formatQuantityValue(ordered, ["pc", "pcs"]) });
+  if (expected !== undefined) stats.push({ label: "Expected", value: formatQuantityValue(expected) });
+  stats.push({ label: "Made", value: made ? formatQuantityValue(made) : "not recorded", status: made ? undefined : "risk" });
   if (batch) stats.push({ label: "Batch", value: batch.label });
   return {
     title: obj.label,
@@ -403,13 +494,61 @@ function joinWords(xs: string[]): string {
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-/** A fact's date written any way ("Oct 28, 2026", "2026-10-28") reads like every other date ("28 Oct 2026"). */
+/** True when a value is empty or an empty serialized literal ("[]", "{}", "null"). */
+export function emptyFactValue(raw: string | null | undefined): boolean {
+  if (!raw) return true;
+  const t = raw.trim();
+  return !t || /^(?:\[\s*\]|\{\s*\}|null|undefined)$/i.test(t);
+}
+
+function collectJsonStrings(v: unknown, out: string[]): void {
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s && !emptyFactValue(s) && !isRawGuid(s)) out.push(s);
+    return;
+  }
+  if (Array.isArray(v)) {
+    for (const item of v) collectJsonStrings(item, out);
+    return;
+  }
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    const ea = (o.emailAddress && typeof o.emailAddress === "object" ? o.emailAddress : null) as Record<string, unknown> | null;
+    const name = typeof (o.name ?? o.displayName ?? o.display_name ?? ea?.name) === "string" ? String(o.name ?? o.displayName ?? o.display_name ?? ea?.name).trim() : "";
+    const addr = typeof (o.address ?? o.email ?? ea?.address) === "string" ? String(o.address ?? o.email ?? ea?.address).trim() : "";
+    if (name && addr && name.toLowerCase() !== addr.toLowerCase()) {
+      out.push(`${name} (${addr})`);
+    } else if (addr || name) {
+      out.push(addr || name);
+    }
+  }
+}
+
+/** Parse a JSON array/object string (e.g. "[]" or '["a@b.com"]') into unique strings, or null when not JSON. */
+export function parseJsonStringList(raw: string): string[] | null {
+  const t = raw.trim();
+  if (!t.startsWith("[") && !t.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(t);
+    const out: string[] = [];
+    collectJsonStrings(parsed, out);
+    return [...new Set(out)];
+  } catch {
+    return null;
+  }
+}
+
+/** A fact's date or structured list formatted for a reader; empty containers ("[]", "{}") become "". */
 export function factValue(raw: string): string {
   // BC's OData escapes ("Sales_x0020_Shipment") read as the text they stand for; the stored value is unchanged.
   const decoded = decodeEscapes(raw);
   const value = decoded === raw ? raw : decoded.trim();
   const v = value.trim();
+  if (emptyFactValue(v)) return "";
+  const list = parseJsonStringList(v);
+  if (list !== null) return list.join(", ");
   if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return formatDate(v) || v;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) return formatDateTime(v) || value;
   if (/^-?[\d,]+\.\d+\s[A-Z]{3}$/.test(v)) return moneyText(v) ?? value; // "25,113.600 USD" -> "$25,113.60 USD"
   const m = /^([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4})$/.exec(v);
   const mon = m ? MONTHS.indexOf(m[1].toLowerCase()) : -1;
@@ -420,12 +559,36 @@ export function factValue(raw: string): string {
 /** A label that names an identifier (a customer PO, an invoice or lot number, a code): its
  * value is a reference to read as written ("50023359"), never an amount to total or group. */
 export function identifierLabel(label: string): boolean {
-  return /\b(?:po|so|id|ids|code|ref|reference|number|no|invoice|order|lot|batch|account|document|receipt|shipment|phone|fax|zip|postal|sku|upc|gtin|barcode)\b/i.test(label)
+  return /\b(?:po|so|id|ids|code|ref|reference|number|no|subject|title|invoice|order|lot|batch|account|document|receipt|shipment|phone|fax|zip|postal|sku|upc|gtin|barcode)\b/i.test(label)
     && !/\b(?:total|amount|value|price|cost|balance|qty|quantity|due|paid|tax|discount|weight)\b/i.test(label);
 }
 
 /** Row keys a person never reads: surrogate ids and sync stamps ("Ord uniq", "Row version"). */
-const INTERNAL_FACT = /(?:^|_)(?:\w*uniq|guid|row_?version|etag|system_id|last_modified_date_time)$/i;
+const INTERNAL_FACT = /(?:^|_)(?:\w*uniq|row_?version|etag|system_?id|last_modified_date_time|body_sha256|content_sha256|body_truncated|body_status|native_key|external_id)$/i;
+
+/** Technical identifiers & internal handles moved out of primary Details into a collapsed disclosure. */
+const TECHNICAL_KEY = /^(?:mailbox|mailbox_id|mailbox_upn|tenant_id|object_id|oid|guid|uuid|conversation_id|internet_message_id|parent_folder_id|ical_uid|series_master_id|change_key)$/i;
+const TECHNICAL_LABEL = /^(?:mailbox|mailbox id|tenant id|object id|oid|guid|uuid|conversation id|internet message id|parent folder id|ical uid|series master id|change key)$/i;
+
+/** True when a fact should stay out of the primary Details card (internal handles, UUIDs, surrogate IDs). */
+export function isTechnicalFact(key: string, label: string, value: string): boolean {
+  return INTERNAL_FACT.test(key) || /\buniq\b/i.test(label) || TECHNICAL_KEY.test(key) || TECHNICAL_LABEL.test(label.trim()) || isRawGuid(value);
+}
+
+/** Non-surrogate technical facts (e.g. Mailbox GUID, Conversation ID) kept out of primary Details for optional disclosure. */
+export function technicalFactsOf(obj: ObjectPage): RecordHead["keyFacts"] {
+  const f = factMap(obj.facts);
+  const out: RecordHead["keyFacts"] = [];
+  for (const x of f.values()) {
+    if (INTERNAL_FACT.test(x.key) || /\buniq\b/i.test(x.label)) continue;
+    const v = factValue(x.value);
+    if (emptyFactValue(v)) continue;
+    if (TECHNICAL_KEY.test(x.key) || TECHNICAL_LABEL.test(x.label.trim()) || isRawGuid(v)) {
+      out.push({ label: x.label, value: v, source: x.source });
+    }
+  }
+  return out;
+}
 
 /** The fact holding a record's own number, by type ("Shipment number" on a shipment). */
 const OWN_NUMBER: Record<string, string[]> = { Shipment: ["shipment_number"], SalesInvoice: ["invoice_number"], CreditMemo: ["credit_memo_number"] };
@@ -438,11 +601,15 @@ function isInternalLabel(label: string): boolean {
 
 /** Deduplicated non-internal facts from the payload, keeping each fact's source. */
 function cleanFacts(f: Map<string, RecordFact>, excludeLabels: RegExp = /^name$/i, limit = 8): RecordHead["keyFacts"] {
-  return [...f.values()]
-    .filter((x) => !excludeLabels.test(x.label) && !INTERNAL_FACT.test(x.key) && !/\buniq\b/i.test(x.label))
-    .filter((x, i, all) => all.findIndex((y) => factValue(y.value) === factValue(x.value) && aliasLabels(y.label, x.label)) === i)
+  const prepared = [...f.values()].map((x) => {
+    const val = blockedWords(x.label, factValue(x.value));
+    return { ...x, formatted: val };
+  });
+  return prepared
+    .filter((x) => !excludeLabels.test(x.label) && !emptyFactValue(x.formatted) && !isTechnicalFact(x.key, x.label, x.formatted))
+    .filter((x, i, all) => all.findIndex((y) => y.formatted === x.formatted && aliasLabels(y.label, x.label)) === i)
     .slice(0, limit)
-    .map((x) => ({ label: x.label, value: blockedWords(x.label, factValue(x.value)), source: x.source }));
+    .map((x) => ({ label: x.label, value: x.formatted, source: x.source }));
 }
 
 function linkedRef(obj: ObjectPage, type: RegExp, role?: string): ObjectRef | null {
@@ -471,7 +638,8 @@ function salesOrderHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead
   const customerRef = linkedRef(obj, /^Customer$/, "customer");
   const customer = get(f, "customer_name", "customer", "sell_to_customer_name") ?? customerRef?.label;
   const ownNo = get(f, "order_number", "number");
-  const rawName = isInternalLabel(obj.label) ? (ownNo ? recordLabel("SalesOrder", ownNo) : typeLabel("SalesOrder")) : recordLabel("SalesOrder", obj.label);
+  const rawName = (isInternalLabel(obj.label) ? (ownNo ? recordLabel("SalesOrder", ownNo) : typeLabel("SalesOrder")) : recordLabel("SalesOrder", obj.label))
+    .replace(/^SO\s+(?=(?:OR|SO)[- ]?\d)/i, "");
   const status = get(f, "status");
   const currency = get(f, "currency", "currency_code");
   const statusBadge: Shown | null = status
@@ -768,6 +936,117 @@ function shortState(state: string): string {
   return w.length > 24 ? "" : w[0].toUpperCase() + w.slice(1);
 }
 
+export const IS_MESSAGE_RECORD = /^(?:Email|MailMessage|TeamsMessage|Message)$/i;
+
+const MESSAGE_CARD_LABELS = new Set([
+  "subject", "sender", "from", "from address", "to", "to addresses", "cc", "cc addresses",
+  "bcc", "bcc addresses", "sent at", "received at", "body", "body text", "body preview", "content", "snippet",
+]);
+
+export interface MessageRecordView {
+  kind: "email" | "message";
+  subject: string;
+  sender: string | null;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  when: string | null;
+  body: string | null;
+  source?: Source;
+  shownLabels: Set<string>;
+}
+
+function parseAddressField(raw: string | undefined): string[] {
+  if (!raw || emptyFactValue(raw)) return [];
+  const fromJson = parseJsonStringList(raw);
+  if (fromJson !== null) return fromJson;
+  return [...new Set(raw.split(/\s*[;,]\s*/).map((s) => factValue(s).trim()).filter((s) => s && !isRawGuid(s)))];
+}
+
+function formatMessageWhen(raw: string | undefined): string | null {
+  if (!raw || emptyFactValue(raw)) return null;
+  const v = factValue(raw);
+  return v || null;
+}
+
+function formatMessageBody(raw: string | undefined): string | null {
+  if (!raw || emptyFactValue(raw)) return null;
+  const decoded = decodeEscapes(raw)
+    .replace(/\r\n?/g, "\n")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|tr|li)>/gi, "\n")
+    .replace(/<\/?(?:p|div|span|font|b|strong|i|em|u|table|tbody|thead|tr|td|th|ul|ol|li|html|head|body|meta)\b[^>]*>/gi, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\[cid:[^\]]*\]/g, "")
+    .replace(/<mailto:[^>\s]+>/g, "")
+    .replace(/(\bhttps?:\/\/\S+?|\bwww\.\S+?)<https?:\/\/[^>\s]*>/g, "$1")
+    .replace(/<https:\/\/[^>\s]*safelinks\.protection\.outlook\.com[^>\s]*>/g, " (link)")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  if (!decoded || emptyFactValue(decoded)) return null;
+  // Preserve explicit line breaks while humanizing dates/money and collapsing ASCII divider rules.
+  const lines = decoded.split("\n").map((line) => {
+    const t = line.trim();
+    if (!t) return "";
+    if (/^([_\-=*~])\1{9,}$/.test(t)) return "–";
+    return readable(line.replace(/[ \t]+$/, ""));
+  });
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() || null;
+}
+
+/** Structured email/message card data for Email, MailMessage, TeamsMessage, and Message records. */
+export function extractMessageRecord(obj: ObjectPage): MessageRecordView | null {
+  if (!IS_MESSAGE_RECORD.test(obj.type)) return null;
+  const f = factMap(obj.facts);
+  const subjectRaw = factValue(get(f, "subject") ?? "");
+  const fallbackName = isInternalLabel(obj.label) ? typeLabel(obj.type) : recordLabel(obj.type, obj.label);
+  const subject = subjectRaw || fallbackName;
+  const senderFromFact = parseAddressField(get(f, "sender", "from", "from_address"))[0] ?? null;
+  const senderFromPeople = obj.people?.find((p) => /^(?:sender|from)$/i.test(p.role))?.name ?? null;
+  const sender = senderFromFact ?? (senderFromPeople && !isRawGuid(senderFromPeople) ? senderFromPeople : null);
+  const to = parseAddressField(get(f, "to_addresses", "to"));
+  const cc = parseAddressField(get(f, "cc_addresses", "cc"));
+  const bcc = parseAddressField(get(f, "bcc_addresses", "bcc"));
+  const when = formatMessageWhen(get(f, "sent_at")) ?? formatMessageWhen(get(f, "received_at")) ?? formatMessageWhen(get(f, "created_at", "date"));
+  const body = formatMessageBody(get(f, "body", "body_text", "body_preview", "content", "snippet"));
+  return {
+    kind: /^(?:Email|MailMessage)$/i.test(obj.type) ? "email" : "message",
+    subject,
+    sender,
+    to,
+    cc,
+    bcc,
+    when,
+    body,
+    source: srcOf(f, "body", "body_text", "body_preview", "subject", "sender"),
+    shownLabels: MESSAGE_CARD_LABELS,
+  };
+}
+
+function messageHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
+  const msg = extractMessageRecord(obj)!;
+  const genericLabel = !obj.label || isInternalLabel(obj.label) || obj.label.trim().toLowerCase() === obj.type.toLowerCase();
+  const title = !genericLabel ? recordLabel(obj.type, obj.label) : msg.subject;
+  const subline = msg.sender && msg.sender.toLowerCase() !== title.toLowerCase()
+    ? msg.when ? `${msg.sender} · ${msg.when}` : msg.sender
+    : msg.when;
+  return {
+    title: title.charAt(0).toUpperCase() + title.slice(1),
+    subline: subline ?? null,
+    lead: fallbackLead(obj),
+    badges: [],
+    stats: [],
+    keyFacts: cleanFacts(f, /^name$/i, 8),
+    askLabel: title,
+  };
+}
+
 /** The page's head, by record type. */
 export function recordHead(obj: ObjectPage): RecordHead {
   const f = factMap(obj.facts);
@@ -782,6 +1061,7 @@ export function recordHead(obj: ObjectPage): RecordHead {
   if (/^Shipment$/.test(obj.type)) return shipmentHead(obj, f);
   if (/^Receipt$/.test(obj.type)) return receiptHead(obj, f);
   if (/^(?:SupplierInvoice|PurchaseInvoice|RelSageApOpenDocument)$/.test(obj.type)) return supplierInvoiceHead(obj, f);
+  if (IS_MESSAGE_RECORD.test(obj.type)) return messageHead(obj, f);
   return genericHead(obj, f);
 }
 
@@ -921,10 +1201,10 @@ export function linkSections(obj: Pick<ObjectPage, "type" | "links">, shownInHea
   for (const g of groups) sameType.set(g.type, (sameType.get(g.type) ?? 0) + 1);
   const out: Record<LinkPlace, { group: LinkGroup; heading: string; records: (LinkRef & { times?: number })[] }[]> = { fulfilment: [], linked: [] };
   for (const g of groups) {
-    const tl = g.type_label || typeLabel(g.type);
+    const tl = fixBrokenSingular(g.type_label || typeLabel(g.type));
     const records = (g.records ?? []).filter((r) => {
       if (r.object_id === shownInHeader) return false;
-      const l = r.label.trim().toLowerCase();
+      const l = fixBrokenSingular(r.label.trim()).toLowerCase();
       return l !== tl.toLowerCase() && l.replace(/\s+/g, "") !== r.type.toLowerCase() && !/^(?:(?:PO|order|sales order|invoice|shipment|credit memo) line|Receipt|Aged (?:payable|receivable))$/i.test(r.label.trim());
     });
     if (records.length === 0) continue;
@@ -937,7 +1217,7 @@ export function linkSections(obj: Pick<ObjectPage, "type" | "links">, shownInHea
       if (seen) seen.times = (seen.times ?? 1) + 1;
       else once.set(k, { ...r });
     }
-    const heading = g.role === "same_record" ? g.words : (sameType.get(g.type) ?? 0) > 1 ? `${tl} · ${g.words.toLowerCase()}` : tl;
+    const heading = fixBrokenSingular(g.role === "same_record" ? g.words : (sameType.get(g.type) ?? 0) > 1 ? `${tl} · ${g.words.toLowerCase()}` : tl);
     out[g.role === "fulfilment" ? "fulfilment" : "linked"].push({ group: g, heading, records: [...once.values()] });
   }
   return out;
@@ -980,9 +1260,10 @@ const LINKED_PLAIN_LABELS: Readonly<Record<string, string>> = {
 
 /** Maps internal Sage/BC technical entity labels in the Linked rail to plain English. */
 export function plainLinkedHeading(heading: string): string {
-  const [base, ...rest] = heading.split(" · ");
+  const fixed = fixBrokenSingular(heading);
+  const [base, ...rest] = fixed.split(" · ");
   const mapped = LINKED_PLAIN_LABELS[base.trim().toLowerCase()];
-  if (!mapped) return heading;
+  if (!mapped) return fixed;
   return rest.length > 0 ? `${mapped} · ${rest.join(" · ")}` : mapped;
 }
 

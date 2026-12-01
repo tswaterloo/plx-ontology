@@ -88,9 +88,36 @@ def confirmed() -> frozenset[str]:
                      if _GUID.match(e.strip().lower()))
 
 
+_FUNCTIONAL_LOCAL_RE = re.compile(
+    r"^(?:info|admin|administrator|ship|shipping|compounding|label|labels|"
+    r"petralab|petracustomlabels|warehouse|wh|[a-z]+wh|receiving|dispatch|"
+    r"order|orders|sales|support|helpdesk|cos|steward|uat|machineshop|"
+    r"documents?|recruitment|recruiting|rndlab|rdlab|sage\d*|"
+    r"billing|accounting|accounts|ap|ar|invoices|purchasing|procurement|"
+    r"quality|qc|qa|lab|production|operations|ops|office|reception|contact|"
+    r"hr|payroll|careers|jobs|marketing|service|returns|claims|customercare|"
+    r"customer[._-]?service|logistics|inventory|finance|regulatory|"
+    r"noreply|no[._-]?reply|donotreply|notifications?|alerts?|system|"
+    r"scanner|printer|fax|edi)(?:[._+-]\d+)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_functional_mailbox(row: Mapping[str, Any]) -> bool:
+    """True when every non-external address on ``row`` is a functional/station/department
+    mailbox (e.g. ``ship@``, ``compounding@``, ``info@``, ``label@``, ``petralab@``)."""
+    raw_addrs = [str(a).strip().lower() for a in (row.get("addresses") or ()) if str(a or "").strip()]
+    addrs = [a for a in raw_addrs if "@" in a and "#ext#@" not in a]
+    if not addrs:
+        return False
+    return all(_FUNCTIONAL_LOCAL_RE.match(a.partition("@")[0]) for a in addrs)
+
+
 def is_shared(oid: str, row: Mapping[str, Any], state_dir: Any) -> bool:
     oid = oid.lower()
     if oid in confirmed():
+        return True
+    if isinstance(row, Mapping) and _is_functional_mailbox(row):
         return True
     shared, bare = sets(state_dir)
     return oid in shared or (row.get("name_from") == "address" and oid in bare)
@@ -99,13 +126,17 @@ def is_shared(oid: str, row: Mapping[str, Any], state_dir: Any) -> bool:
 def shared_ids(state_dir: Any, people: Mapping[str, Any] | None = None) -> frozenset[str]:
     """Every lower-cased object id that is a shared mailbox or unprofiled address-only account:
     owner-confirmed shared logins (``PLX_TEAM_SHARED_ACCOUNTS``), mailboxes recorded as
-    ``shared`` in the mail capture, and (when ``people`` from the team snapshot is given)
-    address-only accounts with no org-chart profile."""
+    ``shared`` in the mail capture, functional/station mailboxes, and (when ``people`` from
+    the team snapshot is given) address-only accounts with no org-chart profile."""
     shared, bare = sets(state_dir)
     out = set(confirmed()) | set(shared)
-    if people and bare:
+    if people:
         for oid, row in people.items():
             lo = str(oid).lower()
-            if lo in bare and isinstance(row, Mapping) and row.get("name_from") == "address":
+            if not isinstance(row, Mapping):
+                continue
+            if _is_functional_mailbox(row):
+                out.add(lo)
+            elif bare and lo in bare and row.get("name_from") == "address":
                 out.add(lo)
     return frozenset(out)

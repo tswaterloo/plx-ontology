@@ -6,6 +6,7 @@ import type { InsightInfo, InsightList } from "@/lib/types";
 const getObserved = vi.fn();
 const getGaps = vi.fn();
 const getInsight = vi.fn();
+const readStatement = vi.fn();
 const saveInsight = vi.fn();
 const deleteInsight = vi.fn();
 const setInsightSchedule = vi.fn();
@@ -25,6 +26,7 @@ vi.mock("@/lib/api", () => ({
   getObserved: (...a: unknown[]) => getObserved(...a),
   getGaps: (...a: unknown[]) => getGaps(...a),
   getInsight: (...a: unknown[]) => getInsight(...a),
+  readStatement: (...a: unknown[]) => readStatement(...a),
   saveInsight: (...a: unknown[]) => saveInsight(...a),
   deleteInsight: (...a: unknown[]) => deleteInsight(...a),
   setInsightSchedule: (...a: unknown[]) => setInsightSchedule(...a),
@@ -218,8 +220,8 @@ beforeEach(() => {
 describe("BenchmarksPanel", () => {
   it("lists real saved monitors on tab 1, runs live getInsight on Run now, and opens the in-page CreateTriggerModal", async () => {
     render(<BenchmarksPanel list={list} />);
-    await waitFor(() => expect(screen.getByTestId("bench-kpi-accuracy")).toHaveTextContent("90%"));
-    expect(screen.getByTestId("bench-kpi-speed")).toHaveTextContent("2.4s");
+    // Executive Triggers tab hides noisy engineering telemetry; Accuracy checks tab shows it
+    expect(screen.queryByTestId("bench-kpi-accuracy")).toBeNull();
     expect(screen.getByTestId("monitors-table")).toHaveTextContent("Late POs by supplier");
 
     fireEvent.click(screen.getByTestId("run-monitor-saved_late_pos"));
@@ -316,6 +318,52 @@ describe("BenchmarksPanel", () => {
     const savedRaw = window.localStorage.getItem(BENCHMARKS_STORAGE_KEY);
     expect(savedRaw).toContain("What are the top 5 late suppliers by open value?");
   });
+
+  it("executes custom SQL checks live via readStatement and resolves measure-matched custom checks", async () => {
+    readStatement.mockReset().mockResolvedValue({
+      sql: "SELECT COUNT(*) AS cnt FROM purchase_orders",
+      columns: ["cnt"],
+      rows: [["14"]],
+      row_count: 1,
+      truncated: false,
+      read_at: "2026-11-28T12:00:00Z",
+    });
+    window.localStorage.setItem(
+      BENCHMARKS_STORAGE_KEY,
+      JSON.stringify({
+        custom: [
+          {
+            id: "custom_sql_1",
+            question: "How many open POs exist?",
+            category: "Purchasing",
+            expectedMeasure: "Custom check",
+            customRule: "SELECT COUNT(*) AS cnt FROM purchase_orders",
+            createdAt: "2026-11-28T10:00:00Z",
+          },
+          {
+            id: "custom_measure_1",
+            question: "Verify revenue invoiced total",
+            category: "Finance",
+            expectedMeasure: "Revenue invoiced",
+            createdAt: "2026-11-28T10:00:00Z",
+          },
+        ],
+        verdicts: {},
+        runs: {},
+      }),
+    );
+
+    render(<BenchmarksPanel list={list} initialSubTab="checks" />);
+    fireEvent.click(screen.getByTestId("run-check-custom_sql_1"));
+    await waitFor(() =>
+      expect(readStatement).toHaveBeenCalledWith("SELECT COUNT(*) AS cnt FROM purchase_orders", []),
+    );
+    await waitFor(() => expect(screen.getByTestId("check-status-custom_sql_1")).toHaveTextContent("Ran"));
+    expect(screen.getByTestId("check-run-meta-custom_sql_1")).toHaveTextContent("14");
+
+    fireEvent.click(screen.getByTestId("run-check-custom_measure_1"));
+    await waitFor(() => expect(getInsight).toHaveBeenCalledWith("measure_revenue", expect.any(AbortSignal), true));
+  });
 });
 
 describe("CreateInsightModal", () => {
@@ -341,6 +389,25 @@ describe("CreateInsightModal", () => {
 
     expect(onAddTile).toHaveBeenCalledWith("measure_revenue", { size: "l", chartKind: "horizontal_bar" });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("supports selecting area and pie chart kinds in CreateInsightModal", () => {
+    const onAddTile = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <CreateInsightModal
+        open
+        onClose={onClose}
+        items={list.items}
+        measures={list.measures}
+        canvasIdSet={new Set()}
+        onAddTile={onAddTile}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("create-insight-option-measure_revenue"));
+    fireEvent.click(screen.getByTestId("create-insight-chart-area"));
+    fireEvent.click(screen.getByTestId("create-insight-submit"));
+    expect(onAddTile).toHaveBeenCalledWith("measure_revenue", { size: "m", chartKind: "area" });
   });
 
   it("supports plain-English custom chart mode with transparent Instant live tile vs Custom AI query indicator", async () => {

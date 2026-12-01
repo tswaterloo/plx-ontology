@@ -7,7 +7,7 @@
 
 import Link from "next/link";
 import { formatDate, namesOrCount, objectHref, plural, recordLabel } from "@/lib/format";
-import { linkSections } from "@/lib/record";
+import { IS_MESSAGE_RECORD, linkSections } from "@/lib/record";
 import { SITUATION_TYPES } from "./situation";
 import type { ObjectPage } from "@/lib/types";
 
@@ -29,6 +29,17 @@ export function latest(obj: Pick<ObjectPage, "timeline">) {
   return dated[0] ?? null;
 }
 
+function readableName(raw: string): string {
+  const s = raw.trim();
+  if (!s.includes("@")) return s;
+  const local = s.split("@")[0].replace(/[._-]+/g, " ").trim();
+  if (!local) return s;
+  return local
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
+
 export function answersOf(obj: ObjectPage): Answer[] {
   const people = obj.people ?? [];
   const related = obj.related ?? [];
@@ -48,7 +59,7 @@ export function answersOf(obj: ObjectPage): Answer[] {
     {
       q: "Who is on it",
       // up to three by name and role; more are counted, each listed under People
-      a: people.length === 0 ? "No person named on record" : people.length > 3 ? `${plural(people.length, "person", "people")} named on record` : people.map((p) => `${p.name} (${p.role}${p.organisation ? `, ${p.organisation}` : ""})`).join("; "),
+      a: people.length === 0 ? "No person named on record" : people.length > 3 ? `${plural(people.length, "person", "people")} named on record` : people.map((p) => `${readableName(p.name)} (${p.role}${p.organisation ? `, ${p.organisation}` : ""})`).join("; "),
       empty: people.length === 0,
     },
     {
@@ -63,17 +74,17 @@ export function answersOf(obj: ObjectPage): Answer[] {
 }
 
 export function OnRecord({ obj }: { obj: ObjectPage }) {
-  if (DESIGNED_TYPES.has(obj.type)) return null;
+  if (DESIGNED_TYPES.has(obj.type) || IS_MESSAGE_RECORD.test(obj.type)) return null;
   // a row shows only when its fact is on record ("Next step" always has one); the last change
   // is said once, in the situation strip above, for a type that has one
   const rows = answersOf(obj).filter((r) => !r.empty && !(r.q === "Last change" && SITUATION_TYPES.has(obj.type)));
   return (
     <section aria-label="On record" data-testid="on-record">
-      <dl className="grid grid-cols-[132px_minmax(0,1fr)] border-t border-border text-[13px] leading-5">
+      <dl className="grid grid-cols-[minmax(96px,132px)_minmax(0,1fr)] items-start border-t border-border text-[13px] leading-5">
         {rows.map((r) => (
           <div key={r.q} className="contents">
             <dt className="border-b border-border py-1.5 text-muted">{r.q}</dt>
-            <dd className={`border-b border-border py-1.5 ${r.empty ? "text-faint" : ""}`}>
+            <dd className={`min-w-0 border-b border-border py-1.5 break-words [overflow-wrap:anywhere] ${r.empty ? "text-faint" : ""}`}>
               {r.href ? (
                 <Link href={r.href} className="text-accent hover:underline">
                   {r.a}

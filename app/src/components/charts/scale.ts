@@ -86,30 +86,63 @@ export function inkOn(v: number, lo: number, hi: number, theme: Theme): string {
 
 /** Round ticks covering lo..hi, 1, 2 or 5 times a power of ten apart (the last >= hi). */
 export function ticks(lo: number, hi: number, count = 5): number[] {
-  if (!(hi > lo)) hi = lo + 1;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  if (!(hi > lo)) {
+    if (lo === 0) {
+      lo = 0;
+      hi = 1;
+    } else {
+      const pad = Math.abs(lo) * 0.2 || 1;
+      lo = lo - pad;
+      hi = hi + pad;
+    }
+  }
   const raw = (hi - lo) / Math.max(1, count - 1);
   const power = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= raw) ?? raw;
   const out = [Math.floor(lo / step) * step];
   while (out[out.length - 1] < hi - step * 1e-9 && out.length < 14) out.push(out[out.length - 1] + step);
-  return out.map((v) => Number(v.toPrecision(12)));
+  return out.map((v) => {
+    const clean = Number(v.toPrecision(12));
+    return Object.is(clean, -0) ? 0 : clean;
+  });
 }
 
 /** A number as an axis label (1.2M, 34k, 512, 0.25). */
 export function short(n: number): string {
+  if (!Number.isFinite(n)) return "";
+  if (Object.is(n, -0)) n = 0;
   const a = Math.abs(n);
   if (a >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
   if (a >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   if (a >= 1e4) return `${Math.round(n / 1e3)}k`;
+  // 1,000 to 9,999 as 6.9k, so one axis never mixes 12k with 6898
+  if (a >= 1e3) return `${Number((n / 1e3).toFixed(1))}k`;
   if (Number.isInteger(n)) return String(n);
   return a >= 100 ? n.toFixed(0) : String(Number(n.toFixed(2)));
 }
 
 /** A number in full, as a tooltip or a table shows it (1,234.5; with its currency). */
 export function full(n: number | null | undefined, currency?: string | null): string {
-  if (n === null || n === undefined) return "no value";
-  const text = n.toLocaleString("en-US", { maximumFractionDigits: Math.abs(n) < 1 ? 4 : 2 });
+  if (n === null || n === undefined || !Number.isFinite(n)) return "no value";
+  const clean = Object.is(n, -0) ? 0 : n;
+  const text = clean.toLocaleString("en-US", { maximumFractionDigits: Math.abs(clean) < 1 ? 4 : 2 });
   return currency ? `${text} ${currency}` : text;
+}
+
+const PCT_SERIES = /(?:^|_)(?:pct|percent|percentage|rate|score|sla|attainment|on_time)(?:$|_)/i;
+
+/** Tooltip/detail formatting that preserves currency and adds % for percentage-named series. */
+export function formatTooltipValue(
+  n: number | null | undefined,
+  seriesName?: string,
+  currency?: string | null,
+): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "no value";
+  if (!currency && seriesName && PCT_SERIES.test(seriesName)) {
+    return `${full(n, null)}%`;
+  }
+  return full(n, currency);
 }
 
 /** A column name as people read it (mail_sent -> Mail sent). */
@@ -159,7 +192,7 @@ export function extent(series: { values: (number | null | undefined)[] }[], stac
       let neg = 0;
       for (const s of series) {
         const v = s.values[i];
-        if (v === null || v === undefined) continue;
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
         if (v >= 0) pos += v;
         else neg += v;
       }
@@ -167,7 +200,7 @@ export function extent(series: { values: (number | null | undefined)[] }[], stac
       lo = Math.min(lo, neg);
     }
   } else {
-    for (const s of series) for (const v of s.values) if (v !== null && v !== undefined) {
+    for (const s of series) for (const v of s.values) if (v !== null && v !== undefined && Number.isFinite(v)) {
       hi = Math.max(hi, v);
       lo = Math.min(lo, v);
     }

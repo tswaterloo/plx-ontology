@@ -69,14 +69,20 @@ export function askUrlKey(p: { q: string | null; object: string | null; source?:
 export interface RunSpaceOptions {
   promptPrefix?: string;
   spaceLabel?: string;
+  displayQuestion?: string;
 }
 
 /** The request a turn was sent with, kept whole so Retry sends exactly it again. */
+export type AskRunExtra = Pick<
+  AskRequest,
+  "context" | "mode" | "display_format" | "skill" | "sources" | "instruction" | "clarified" | "deep"
+>;
+
 export interface TurnRequest {
   objectId?: string;
   source?: string;
   files: Attachment[];
-  extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep">;
+  extra: AskRunExtra;
   promptPrefix?: string;
   spaceLabel?: string;
 }
@@ -88,7 +94,7 @@ export interface QueuedFollowUp {
   objectId?: string;
   source?: string;
   files: Attachment[];
-  extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep">;
+  extra: AskRunExtra;
   queuedAt: string;
   promptPrefix?: string;
   spaceLabel?: string;
@@ -474,7 +480,7 @@ class ThreadStore {
     objectId?: string,
     source?: string,
     files: Attachment[] = [],
-    extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+    extra: AskRunExtra = {},
     spaceOpts?: RunSpaceOptions,
   ): Promise<void> {
     const rec = this.threads.get(cid);
@@ -493,6 +499,7 @@ class ThreadStore {
     if (from && !files.length) files = prior.find((t) => t.answer?.answer_id === from)?.request?.files ?? [];
     const promptPrefix = spaceOpts?.promptPrefix?.trim() || undefined;
     const spaceLabel = spaceOpts?.spaceLabel?.trim() || undefined;
+    const shownQuestion = spaceOpts?.displayQuestion?.trim() || question;
     const request: TurnRequest = {
       ...(objectId ? { objectId } : {}),
       ...(source ? { source } : {}),
@@ -501,7 +508,7 @@ class ThreadStore {
       ...(promptPrefix ? { promptPrefix } : {}),
       ...(spaceLabel ? { spaceLabel } : {}),
     };
-    const turn: Turn = { id, question, phase: "thinking", streamed: "", request, ...(spaceLabel ? { spaceLabel } : {}) };
+    const turn: Turn = { id, question: shownQuestion, phase: "thinking", streamed: "", request, ...(spaceLabel ? { spaceLabel } : {}) };
     rec.turns = [...prior, turn];
     rec.startedAt = new Date().toISOString();
     this.emit();
@@ -535,7 +542,7 @@ class ThreadStore {
     objectId?: string,
     source?: string,
     files: Attachment[] = [],
-    extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+    extra: AskRunExtra = {},
     spaceOpts?: RunSpaceOptions,
   ): Promise<void> {
     let rec = this.currentId ? this.threads.get(this.currentId) : undefined;
@@ -543,7 +550,7 @@ class ThreadStore {
       const cid = newConversationId();
       rec = {
         conversationId: cid,
-        title: question.trim().slice(0, 120) || "Untitled",
+        title: (spaceOpts?.displayQuestion ?? question).trim().slice(0, 120) || "Untitled",
         startedAt: new Date().toISOString(),
         turns: [],
         queue: [],
@@ -563,7 +570,7 @@ class ThreadStore {
     objectId?: string,
     source?: string,
     files: Attachment[] = [],
-    extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+    extra: AskRunExtra = {},
     spaceOpts?: RunSpaceOptions,
   ): void {
     const rec = this.currentId ? this.threads.get(this.currentId) : undefined;
@@ -603,7 +610,7 @@ class ThreadStore {
     objectId?: string,
     source?: string,
     files: Attachment[] = [],
-    extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+    extra: AskRunExtra = {},
     spaceOpts?: RunSpaceOptions,
   ): Promise<void> {
     const rec = this.currentId ? this.threads.get(this.currentId) : undefined;
@@ -750,7 +757,7 @@ export function useThread(scope = "ask") {
       objectId?: string,
       source?: string,
       files: Attachment[] = [],
-      extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+      extra: AskRunExtra = {},
       spaceOpts?: RunSpaceOptions,
     ) => store.run(question, objectId, source, files, extra, spaceOpts),
     [store],
@@ -763,7 +770,7 @@ export function useThread(scope = "ask") {
       objectId?: string,
       source?: string,
       files: Attachment[] = [],
-      extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+      extra: AskRunExtra = {},
       spaceOpts?: RunSpaceOptions,
     ) => store.queueFollowUp(question, objectId, source, files, extra, spaceOpts),
     [store],
@@ -776,7 +783,7 @@ export function useThread(scope = "ask") {
       objectId?: string,
       source?: string,
       files: Attachment[] = [],
-      extra: Pick<AskRequest, "context" | "mode" | "instruction" | "clarified" | "deep"> = {},
+      extra: AskRunExtra = {},
       spaceOpts?: RunSpaceOptions,
     ) => store.steer(question, objectId, source, files, extra, spaceOpts),
     [store],

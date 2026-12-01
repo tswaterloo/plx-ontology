@@ -41,9 +41,9 @@ ALIASES: dict[str, tuple[str, dict[str, Any]]] = {
 }
 # what one answer draws (Genie plan v2 item 5: raised; every cut is said on the chart,
 # ``shown`` of ``rows`` and ``omitted`` series, and the app's notes read them)
-MAX_PIE_SLICES = 8         # the rest one "All others" slice
+MAX_PIE_SLICES = 10        # the rest one "All others" slice
 MAX_BINS = 40
-MAX_TIME_POINTS = 60       # daily/weekly time-series past this aggregate to weekly/monthly totals
+MAX_TIME_POINTS = 180      # daily/weekly time-series past 6 months aggregate to weekly/monthly totals
 # kinds whose meaning is a whole: never of a result cut short
 WHOLE = frozenset({"pie", "donut", "waterfall", "histogram"})
 FACETED = frozenset({"bar", "line", "area", "waterfall", "kpi", "pie", "donut"})
@@ -350,7 +350,7 @@ def _aggregate_one(labels: list[str], series: list[dict[str, Any]]
             )
             if len(wk_labels) <= MAX_TIME_POINTS:
                 return wk_labels, wk_series, f"{n} daily points shown as {len(wk_labels)} weekly totals"
-            # Still over cap (> 60 weeks): aggregate to monthly buckets
+            # Still over cap (> MAX_TIME_POINTS weeks): aggregate to monthly buckets
             mo_labels, mo_series = _bucket_series(
                 labels, series,
                 lambda lbl: f"{day_map[lbl].year:04d}-{day_map[lbl].month:02d}",

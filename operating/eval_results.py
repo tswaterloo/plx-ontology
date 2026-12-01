@@ -124,10 +124,10 @@ def record(path: Path, set_name: str, split: str, outcomes: Mapping[str, Any], *
     except (OSError, ValueError, AttributeError):
         sets = {}
     sets[set_name] = {**(sets.get(set_name) or {}), split: new}
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({"schema": SCHEMA, "sets": sets}, indent=1, sort_keys=True),
                    encoding="utf-8")
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o640)
     os.replace(tmp, path)
     return new

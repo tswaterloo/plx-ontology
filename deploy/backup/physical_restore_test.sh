@@ -17,22 +17,44 @@ B='$HOME/plx-replica/pg17/bin'
 T='$HOME/'"${RESTORE_DIR:-plx-restore-test}"
 # WAL_DIR (under the sb4ec home): the archive the copy replays (the receiver's folder since 11-22: plx-backup/wal-1122)
 WAL=${WAL_DIR:-plx-backup/wal}
+# Sealed archive (docs/data-protection-around-db.md 1.3): SEALED_WAL_DIR (under the sb4ec home)
+# is read first through wal_seal.py (a segment that does not open aborts the replay), then the
+# plain WAL_DIR while it still exists; a sealed base (base.tar.zst.plxf, <oid>.tar.zst.plxf) is
+# opened with the recipient file RECIPIENT (on sb4ec).
+SWAL=${SEALED_WAL_DIR:-plx-backup/wal-sealed}
+REC=${RECIPIENT:-.config/plx/backup-recipient.json}
+TOOLS='$HOME/plx-backup/tools'
+[[ "$SWAL" =~ ^[a-z0-9][a-z0-9/_-]{0,60}$ ]] || { echo '{"restorable": false, "error": "bad SEALED_WAL_DIR"}'; exit 3; }
+[[ "$REC" =~ ^[a-zA-Z0-9][a-zA-Z0-9/._-]{0,80}$ ]] || { echo '{"restorable": false, "error": "bad RECIPIENT"}'; exit 3; }
 [[ "$WAL" =~ ^[a-z0-9][a-z0-9/_-]{0,60}$ ]] || { echo '{"restorable": false, "error": "bad WAL_DIR"}'; exit 3; }
 [[ "${RESTORE_DIR:-plx-restore-test}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo '{"restorable": false, "error": "bad RESTORE_DIR"}'; exit 3; }
 t0=$(date +%s)
 # a server in recovery refuses to replay with these below the primary's: read them from it
 prim=$(psql -X -d "$DSN" -Atc "select string_agg(name || ' = ' || setting, E'\n') from pg_settings where name in ('max_connections', 'max_worker_processes', 'max_wal_senders', 'max_prepared_transactions', 'max_locks_per_transaction')")
 [ -n "$prim" ] || { echo '{"restorable": false, "error": "primary_settings_unread"}'; exit 3; }
-base=$(rs 'for d in $(ls -d $HOME/plx-backup/base-* 2>/dev/null | grep -v "\.log$" | sort -r); do grep -qx done $d.log 2>/dev/null && [ -f $d/backup_manifest ] && { echo $d; break; }; done')
+base=$(rs 'for d in $(ls -d $HOME/plx-backup/base-* 2>/dev/null | grep -v "\.log$" | sort -r); do grep -qx done $d.log 2>/dev/null && { [ -f $d/backup_manifest ] || [ -f $d/base.tar.zst.plxf ]; } && { echo $d; break; }; done')
 [ -n "$base" ] || { echo '{"restorable": false, "error": "no_complete_base_backup"}'; exit 2; }
 rs "set -e; rm -rf $T; mkdir -p -m 700 $T/run; mkdir -m 700 $T/pg; cd $T/pg
-    zstd -q -d -c $base/base.tar.zst | tar -x
+    if [ -f $base/base.tar.zst.plxf ]; then
+      # sealed: opened chunk by chunk (each authenticated) straight into tar; a file that does
+      # not open whole fails the pipeline (pipefail)
+      set -o pipefail
+      for s in $base/*.tar.zst.plxf; do
+        n=\$(basename \$s .plxf); oid=\${n%.tar.zst}
+        if [ \$oid = base ]; then dest=.; else mkdir -p -m 700 $T/ts/\$oid; dest=$T/ts/\$oid; fi
+        python3 -I $TOOLS/filestream.py open --recipient \$HOME/$REC --label \$(basename $base)/\$n --in \$s \
+          | zstd -q -d -c | tar -x -C \$dest
+        [ \$oid = base ] || ln -sfn $T/ts/\$oid pg_tblspc/\$oid
+      done
+    else
+      zstd -q -d -c $base/base.tar.zst | tar -x
+    fi
     # a backup taken with -X stream carries the WAL to its own end
     for w in $base/pg_wal.tar $base/pg_wal.tar.zst $base/pg_wal.tar.gz; do
       [ -f \$w ] || continue
       case \$w in *.zst) zstd -q -d -c \$w | tar -x -C pg_wal ;; *.gz) tar -xzf \$w -C pg_wal ;; *) tar -xf \$w -C pg_wal ;; esac
     done
-    cp $base/backup_manifest $T/backup_manifest
+    if [ -f $base/backup_manifest ]; then cp $base/backup_manifest $T/backup_manifest; else cp $T/pg/backup_manifest $T/backup_manifest; fi
     # SKIP_VERIFY=1 (a build copy in a hurry): the checksum pass runs beside the replay instead
     if [ "${SKIP_VERIFY:-0}" = 1 ]; then (nohup $B/pg_verifybackup -q -n -m $T/backup_manifest $T/pg > $T/verify.out 2>&1 || echo verify_failed > $T/verify.status) >/dev/null 2>&1 & else
     $B/pg_verifybackup -q -n -m $T/backup_manifest $T/pg > $T/verify.out 2>&1 || { echo verify_failed > $T/verify.status; }; fi
@@ -47,7 +69,7 @@ unix_socket_permissions = 0700
 shared_buffers = 8GB
 $prim
 hot_standby = on
-restore_command = 'f=\$HOME/$WAL/%f; if [ -f \\\$f.lz4 ]; then \$HOME/plx-backup/tools/root/usr/bin/lz4 -q -d -c \\\$f.lz4 > %p; elif [ -f \\\$f ]; then cp \\\$f %p; else exit 1; fi'
+restore_command = 'if [ -f \$HOME/plx-backup/tools/wal_seal.py ] && [ -d \$HOME/$SWAL ]; then PATH=\$HOME/plx-backup/tools/root/usr/bin:\$PATH python3 -I \$HOME/plx-backup/tools/wal_seal.py restore %f %p --archive \$HOME/$SWAL --recipient \$HOME/$REC; r=\\\$?; [ \\\$r = 1 ] || exit \\\$r; fi; f=\$HOME/$WAL/%f; if [ -f \\\$f.lz4 ]; then \$HOME/plx-backup/tools/root/usr/bin/lz4 -q -d -c \\\$f.lz4 > %p; elif [ -f \\\$f ]; then cp \\\$f %p; else exit 1; fi'
 recovery_target_timeline = 'latest'
 recovery_target_action = 'promote'
 fsync = off

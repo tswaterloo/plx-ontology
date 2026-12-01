@@ -85,7 +85,7 @@ RETRY_SECONDS = 3600         # a rebuild after one that failed: not sooner
 STALE_ACTIVE_SECONDS = 6 * 3600
 DEAD = "build stopped without finishing (no refresher holds its lock)"
 STALE = f"build still active after {STALE_ACTIVE_SECONDS} s: taken as stalled"
-WORKERS = max(1, min(16, os.cpu_count() or 4))   # every core the server has (16 on the box)
+WORKERS = max(1, min(int(os.environ.get("PLX_LINK_MARKS_WORKERS", "4") or "4"), os.cpu_count() or 4))
 BROKEN = "link_rows written outside a delta layer during the build"
 FAILED = "link_rows or the data version changed during the refresh, or track_counts is off"
 
@@ -97,6 +97,7 @@ WORK_ID = "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
 PARTS = "ontology.link_marks_parts"
 NEXT = "ontology.link_marks_next"
 CATCHUP = "ontology.link_marks_catchup"
+RANGES = "ontology.link_marks_ranges"
 
 # the build record: migration 0032 makes it; this text only for a database without 0032
 # (``_ensure_build``), the same columns
@@ -118,6 +119,7 @@ INSERT INTO {BUILD} (one) VALUES (true) ON CONFLICT DO NOTHING;
 """
 
 UNDO_SQL = f"""
+DROP TABLE IF EXISTS {RANGES};
 DROP TABLE IF EXISTS {PARTS};
 DROP TABLE IF EXISTS {NEXT};
 DROP TABLE IF EXISTS {CATCHUP};
@@ -180,6 +182,19 @@ def _schemes() -> list[str]:
     return sorted(GATED_SCHEMES)
 
 
+def _resumable_progress(cur: Any) -> tuple[int, int]:
+    """``(done, total)`` ranges recorded in ``RANGES`` while all work tables needed to
+    resume (``PARTS``, ``CATCHUP``, ``RANGES``) exist; ``(0, 0)`` otherwise."""
+    cur.execute(f"SELECT to_regclass('{PARTS}') IS NOT NULL "
+                f"AND to_regclass('{CATCHUP}') IS NOT NULL "
+                f"AND to_regclass('{RANGES}') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return 0, 0
+    cur.execute(f"SELECT count(*) FILTER (WHERE done), count(*) FROM {RANGES}")
+    done, total = cur.fetchone()
+    return int(done or 0), int(total or 0)
+
+
 def _build_row(cur: Any) -> dict[str, Any] | None:
     cur.execute(f"SELECT to_regclass('{BUILD}') IS NOT NULL")
     if not cur.fetchone()[0]:
@@ -191,7 +206,12 @@ def _build_row(cur: Any) -> dict[str, Any] | None:
         return None
     keys = ("active", "started_at", "failed_at", "why", "kept_at", "layers", "broken",
             "seconds")
-    return {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in zip(keys, row)}
+    out = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in zip(keys, row)}
+    done, total = _resumable_progress(cur)
+    if total > 0:
+        out["ranges_done"] = done
+        out["ranges_total"] = total
+    return out
 
 
 def status(conn: Any) -> dict[str, Any]:
@@ -203,8 +223,14 @@ def status(conn: Any) -> dict[str, Any]:
                     "readers_use_it": False}
         cur.execute("SELECT phase, why, built_at, data_version FROM ontology.link_marks_state")
         phase, why, built, version = cur.fetchone()
-        cur.execute("SELECT count(*) FROM ontology.link_marks")
-        rows = cur.fetchone()[0]
+        cur.execute(
+            "SELECT CASE "
+            "WHEN c.reltuples >= 0 THEN c.reltuples::bigint "
+            "WHEN EXISTS (SELECT 1 FROM ontology.link_marks LIMIT 1) THEN 1::bigint "
+            "ELSE 0::bigint END "
+            "FROM pg_class c WHERE c.oid = 'ontology.link_marks'::regclass"
+        )
+        rows = int(cur.fetchone()[0])
         cur.execute("SELECT ontology.link_marks_vouched(%s::text[])", (_schemes(),))
         usable = bool(cur.fetchone()[0])
         build = _build_row(cur)
@@ -235,6 +261,7 @@ def _take_writers(cur: Any) -> None:
 
 
 def _drop_work(cur: Any) -> None:
+    cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
     cur.execute(f"DROP TABLE IF EXISTS {PARTS}")
     cur.execute(f"DROP TABLE IF EXISTS {NEXT}")
     cur.execute(f"DROP TABLE IF EXISTS {CATCHUP}")
@@ -295,10 +322,12 @@ def _reset_dead(cur: Any) -> str | None:
     no refresher can finish taken off. Dead when nobody holds the refresher's lock (killed
     without cleanup: a refresh holds it from before it marks the record active until after
     it clears it) or active past ``STALE_ACTIVE_SECONDS`` (hung). Marked failed (``why``,
-    ``failed_at``: the usual back-off applies), so the layer neither extends its chain nor
-    keeps filling its catch-up table, and the delta starts a rebuild; a dead one's work
-    tables dropped (a hung one's are its own: it drops them when it fails). The reason, or
-    None when there was nothing to reset."""
+    ``failed_at``: the usual back-off applies), so the delta starts a rebuild. When a dead
+    build already persisted completed ranges in ``RANGES`` and is within
+    ``STALE_ACTIVE_SECONDS``, its staging and catch-up tables are kept so the next refresh
+    resumes only unfinished ranges instead of discarding hours of work; otherwise a dead
+    one's work tables are dropped (a hung one's are its own: it drops them when it fails).
+    The reason, or None when there was nothing to reset."""
     cur.execute(f"SELECT active, started_at < now() - make_interval(secs => %s) FROM {BUILD}",
                 (STALE_ACTIVE_SECONDS,))
     row = cur.fetchone()
@@ -315,7 +344,9 @@ def _reset_dead(cur: Any) -> str | None:
     cur.execute("UPDATE ontology.link_marks_state SET why = %s WHERE phase <> 'kept'",
                 (f"build failed: {why}",))
     if free:
-        _drop_work(cur)
+        done, total = _resumable_progress(cur)
+        if not (done > 0 and total > 0 and not row[1]):
+            _drop_work(cur)
     return why
 
 
@@ -344,7 +375,8 @@ def refresh(dsn: str, *, workers: int = WORKERS, log: Any = None,
             except BaseException as error:   # any failure stamped: the back-off holds
                 why = str(error) if isinstance(error, _Failed) else \
                     f"{type(error).__name__}: {(str(error).splitlines() or [''])[0][:300]}"
-                _fail(dsn, why, time.monotonic() - began)
+                keep_checkpoint = not (isinstance(error, _Failed) and why in (BROKEN, FAILED))
+                _fail(dsn, why, time.monotonic() - began, keep_checkpoint=keep_checkpoint)
                 say(f"failed: {why}")
                 if not isinstance(error, Exception):
                     raise   # interrupted: stamped, then on its way
@@ -356,18 +388,25 @@ def refresh(dsn: str, *, workers: int = WORKERS, log: Any = None,
     return out
 
 
-def _fail(dsn: str, why: str, seconds: float) -> None:
-    """The failure on the build record (its own connection: the builder's may be broken)
-    and the build's tables dropped; the state left as it is (not kept)."""
+def _fail(dsn: str, why: str, seconds: float, *, keep_checkpoint: bool = False) -> None:
+    """The failure on the build record (its own connection: the builder's may be broken);
+    the build's work tables are dropped unless ``keep_checkpoint`` holds and valid
+    completed range progress exists with an unbroken chain."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
         _ensure_build(cur)
+        preserve = False
         with conn.transaction():
             cur.execute(f"UPDATE {BUILD} SET active = false, failed_at = now(), why = %s, "
-                        "seconds = %s", (why, round(seconds, 1)))
+                        "seconds = %s RETURNING broken IS NULL", (why, round(seconds, 1)))
+            chain_ok = bool(cur.fetchone()[0])
             cur.execute("UPDATE ontology.link_marks_state SET why = %s "
                         "WHERE phase <> 'kept'", (f"build failed: {why}",))
-        _drop_work(cur)
+            if keep_checkpoint and chain_ok:
+                done, total = _resumable_progress(cur)
+                preserve = done > 0 and total > 0
+        if not preserve:
+            _drop_work(cur)
 
 
 def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
@@ -376,30 +415,72 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
     from operating.pg.ontology_reader import LINK_ODD_CAP, LINK_ODD_ROWS_SQL, LINK_ODD_SQL, \
         link_slice_sql
     began = time.monotonic()
-    # 1. start: the chain's first link, under the writers' lock for one short transaction
+    resumed = False
+    done_before = 0
+    total_ranges = 0
+    remaining: list[tuple[int, str | None, str | None]] = []
+    # 1. start or resume: under the writers' lock for one short transaction
     with conn.cursor() as cur:
         _ensure_build(cur)
-        _drop_work(cur)   # a killed build's leftovers
-        cur.execute(f"CREATE UNLOGGED TABLE {PARTS} ({WORK_ID}, LIKE ontology.link_marks "
-                    "INCLUDING DEFAULTS)")
-        cur.execute(f"CREATE UNLOGGED TABLE {CATCHUP} ({WORK_ID}, object_id text NOT NULL)")
-        _take_writers(cur)
-        try:
-            with conn.transaction():
-                cur.execute(f"UPDATE {BUILD} SET active = true, started_at = now(), "
-                            "counter = ontology.link_marks_counter(), "
-                            "data_version = ontology.sq_data_version(), "
-                            "generation = ontology.link_marks_generation(), layers = 0, "
-                            "broken = NULL, failed_at = NULL, why = NULL, seconds = NULL "
-                            "RETURNING counter")
-                if cur.fetchone()[0] is None:
-                    raise _Failed(FAILED)
-                cur.execute("UPDATE ontology.link_marks_state SET phase = 'building', "
-                            "why = NULL WHERE phase <> 'building'")
-        finally:
-            cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
-    say("start: building beside the delta layers")
-    # 2. read, no lock: each range appended to the staging table by one worker
+        done_cnt, total_cnt = _resumable_progress(cur)
+        if done_cnt > 0 and total_cnt > 0:
+            _take_writers(cur)
+            try:
+                with conn.transaction():
+                    cur.execute(
+                        f"SELECT broken IS NULL "
+                        f"AND started_at >= now() - make_interval(secs => %s) "
+                        f"AND counter IS NOT DISTINCT FROM ontology.link_marks_counter() "
+                        f"AND counter IS NOT NULL "
+                        f"AND data_version IS NOT DISTINCT FROM ontology.sq_data_version() "
+                        f"AND generation IS NOT DISTINCT FROM ontology.link_marks_generation() "
+                        f"FROM {BUILD} FOR UPDATE",
+                        (STALE_ACTIVE_SECONDS,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        cur.execute(f"UPDATE {BUILD} SET active = true, failed_at = NULL, "
+                                    "why = NULL, seconds = NULL")
+                        cur.execute("UPDATE ontology.link_marks_state SET phase = 'building', "
+                                    "why = NULL WHERE phase <> 'building'")
+                        cur.execute(f"SELECT span_idx, lo, hi FROM {RANGES} "
+                                    "WHERE NOT done ORDER BY span_idx")
+                        remaining = [(int(i), lo, hi) for i, lo, hi in cur.fetchall()]
+                        done_before = done_cnt
+                        total_ranges = total_cnt
+                        resumed = True
+            finally:
+                cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
+        if not resumed:
+            _drop_work(cur)   # a killed or invalidated build's leftovers
+            cur.execute(f"CREATE UNLOGGED TABLE {PARTS} ({WORK_ID}, LIKE ontology.link_marks "
+                        "INCLUDING DEFAULTS)")
+            cur.execute(f"CREATE UNLOGGED TABLE {CATCHUP} ({WORK_ID}, object_id text NOT NULL)")
+            cur.execute(f"CREATE UNLOGGED TABLE {RANGES} ("
+                        "span_idx integer PRIMARY KEY, lo text, hi text, "
+                        "done boolean NOT NULL DEFAULT false, "
+                        "rows_staged bigint NOT NULL DEFAULT 0, done_at timestamptz)")
+            _take_writers(cur)
+            try:
+                with conn.transaction():
+                    cur.execute(f"UPDATE {BUILD} SET active = true, started_at = now(), "
+                                "counter = ontology.link_marks_counter(), "
+                                "data_version = ontology.sq_data_version(), "
+                                "generation = ontology.link_marks_generation(), layers = 0, "
+                                "broken = NULL, failed_at = NULL, why = NULL, seconds = NULL "
+                                "RETURNING counter")
+                    if cur.fetchone()[0] is None:
+                        raise _Failed(FAILED)
+                    cur.execute("UPDATE ontology.link_marks_state SET phase = 'building', "
+                                "why = NULL WHERE phase <> 'building'")
+            finally:
+                cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
+    if resumed:
+        say(f"resume: {done_before}/{total_ranges} ranges already staged; "
+            f"reading {len(remaining)} remaining")
+    else:
+        say("start: building beside the delta layers")
+    # 2. read, no lock: each unfinished range appended to the staging table by one worker
     with conn.cursor() as cur:
         cur.execute(LINK_ODD_SQL, {"cap": LINK_ODD_CAP + 1})
         texts = cur.fetchone()[0] or []
@@ -417,56 +498,83 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         odd = []
     else:
         slice_sql = link_slice_sql(ranged=True)
-    cuts = _bounds(conn, workers * 4)
-    spans = list(zip(cuts, cuts[1:]))
+    if not resumed:
+        cuts = _bounds(conn, workers * 4)
+        spans = list(zip(cuts, cuts[1:]))
+        remaining = [(idx, lo, hi) for idx, (lo, hi) in enumerate(spans)]
+        total_ranges = len(remaining)
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany(
+                f"INSERT INTO {RANGES} (span_idx, lo, hi) VALUES (%s, %s, %s)",
+                remaining,
+            )
     stop = threading.Event()
 
-    def add(span: tuple[str | None, str | None]) -> int:
+    def add(item: tuple[int, str | None, str | None]) -> int:
+        span_idx, lo, hi = item
         if stop.is_set():
             return 0
-        with psycopg.connect(dsn, autocommit=True) as part:
-            with part.transaction(), part.cursor() as cur:
-                cur.execute("SET LOCAL enable_nestloop = off")
-                cur.execute("SET LOCAL enable_sort = off")
-                cur.execute(_STAGE.format(slice=slice_sql),
-                            {"schemes": schemes, "odd": odd, "lo": span[0], "hi": span[1]})
-                return cur.rowcount
+        try:
+            with psycopg.connect(dsn, autocommit=True) as part:
+                with part.transaction(), part.cursor() as cur:
+                    cur.execute("SET LOCAL enable_nestloop = off")
+                    cur.execute("SET LOCAL enable_sort = off")
+                    cur.execute(_STAGE.format(slice=slice_sql),
+                                {"schemes": schemes, "odd": odd, "lo": lo, "hi": hi})
+                    staged = cur.rowcount
+                    cur.execute(f"UPDATE {RANGES} SET done = true, rows_staged = %s, "
+                                "done_at = now() WHERE span_idx = %s", (staged, span_idx))
+                    return staged
+        except BaseException:
+            stop.set()
+            raise
 
     def broken() -> str | None:
         with conn.cursor() as cur:
             cur.execute(f"SELECT broken FROM {BUILD}")
             return cur.fetchone()[0]
 
-    pool = ThreadPoolExecutor(max_workers=workers)
-    try:
-        pending = {pool.submit(add, span) for span in spans}
-        done = 0
-        while pending:
-            finished, pending = wait_for(pending, timeout=30, return_when=FIRST_COMPLETED)
-            for future in finished:
-                future.result()   # a worker's error fails the build
-                done += 1
-            why = broken()
-            if why:
-                raise _Failed(why)
-            if finished:
-                say(f"read {done}/{len(spans)} ranges, {time.monotonic() - began:.0f} s")
-    except BaseException:
-        stop.set()
-        raise
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+    if remaining:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            pending = {pool.submit(add, item) for item in remaining}
+            done = 0
+            while pending:
+                finished, pending = wait_for(pending, timeout=30, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    future.result()   # a worker's error fails the build
+                    done += 1
+                why = broken()
+                if why:
+                    raise _Failed(why)
+                if finished:
+                    say(f"read {done_before + done}/{total_ranges} ranges, "
+                        f"{time.monotonic() - began:.0f} s")
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     # 3. merge, no lock: one keyed table, then the layers' records so far
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(f"CREATE TABLE {NEXT} (LIKE ontology.link_marks INCLUDING DEFAULTS)")
         cur.execute(f"SET LOCAL max_parallel_workers_per_gather = {min(workers, 8)}")
+        cur.execute("SET LOCAL work_mem = '256MB'")
+        cur.execute("SET LOCAL maintenance_work_mem = '1GB'")
+        try:
+            with conn.transaction():
+                cur.execute("SET LOCAL temp_file_limit = -1")
+        except Exception:  # noqa: BLE001 - non-superuser roles keep host default
+            pass
         cur.execute(f"INSERT INTO {NEXT} (link_type, markings, handle, until) "
                     f"SELECT link_type, markings, handle, max(until) FROM {PARTS} "
                     "GROUP BY 1, 2, 3")
         cur.execute(f"SET LOCAL max_parallel_maintenance_workers = {min(workers, 8)}")
         cur.execute(f"ALTER TABLE {NEXT} ADD CONSTRAINT link_marks_next_pkey "
                     "PRIMARY KEY (link_type, markings, handle)")
+        cur.execute(f"ANALYZE {NEXT}")
         cur.execute(f"DROP TABLE {PARTS}")
+        cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
         _copy_owner_and_grants(cur)
     say(f"merged, {time.monotonic() - began:.0f} s")
     _catch_up(conn, schemes)
@@ -543,24 +651,33 @@ def layer_start(cur: Any) -> dict[str, bool]:
     cur.execute(f"SELECT to_regclass('{BUILD}') IS NOT NULL")
     if not cur.fetchone()[0]:
         return out
-    if _reset_dead(cur):
+    reset_why = _reset_dead(cur)
+    done, total = _resumable_progress(cur)
+    resumable = done > 0 and total > 0
+    if reset_why and not resumable:
         return out
     cur.execute(f"SELECT to_regclass('{CATCHUP}') IS NOT NULL")
     if not cur.fetchone()[0]:
         return out
     deadline = time.monotonic() + LAYER_SETTLE_SECONDS
     while True:
-        cur.execute(f"SELECT active AND broken IS NULL, counter IS NOT DISTINCT FROM "
-                    f"ontology.link_marks_counter() AND counter IS NOT NULL FROM {BUILD} "
-                    "FOR UPDATE")
+        cur.execute(
+            f"SELECT (active OR (%s AND started_at >= now() - make_interval(secs => %s))) "
+            f"AND broken IS NULL, active, counter IS NOT DISTINCT FROM "
+            f"ontology.link_marks_counter() AND counter IS NOT NULL FROM {BUILD} "
+            "FOR UPDATE",
+            (resumable, STALE_ACTIVE_SECONDS),
+        )
         row = cur.fetchone()
         if not row or not row[0]:
             return out
-        if row[1]:
+        if row[2]:
             out["build"] = True
             return out
         if time.monotonic() >= deadline:   # a write outside the layers: the build is lost
             cur.execute(f"UPDATE {BUILD} SET broken = %s", (BROKEN,))
+            if not row[1]:
+                _drop_work(cur)
             return out
         time.sleep(0.25)   # the last commit's counts on their way to the shared counters
 

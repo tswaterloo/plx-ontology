@@ -45,8 +45,8 @@ from ontology.mentions import corroboration_objects, reader_view
 PAGE = 25                    # changes per page
 MAX_CHANGES = 40             # property changes listed per change
 MAX_SIDE = 10                # values listed on each side of one property change
-LINK_BATCH = 60              # link rows read per query
-LINK_SCAN_CAP = 1200         # link rows read per kind per call before the page ends there
+LINK_BATCH = 250             # link rows read per query (avoids 8-20 round-trips on high-mention batches)
+LINK_SCAN_CAP = 500          # link rows read per kind per call before the page ends there
 
 # Within one time, newest first: the record's removal or return, its values, then links.
 RANK = {"removed_from_source": 5, "restored": 5, "first_recorded": 4, "changed": 4,
@@ -400,8 +400,27 @@ def _links(tools: Any, scope: Any, object_id: str, kind: str, after: _Position |
                     shown_marks.setdefault(value["object_id"], set()).update(
                         json.loads(value["markings"] or "[]"))
         handles: dict[str, Any] = {}
+        corrob_cited: dict[int, set[str] | None] = {}
+        all_cited: set[str] = set()
+        for idx, row in enumerate(rows):
+            if row["tier"] != "corroborated":
+                continue
+            forward = row["from_object"] == object_id
+            other = row["to_object"] if forward else row["from_object"]
+            if other not in visible:
+                continue
+            try:
+                reason = json.loads(row["reason"])
+            except ValueError:
+                continue
+            cited = corroboration_objects(tools.store.conn, reason, handles)
+            corrob_cited[idx] = cited
+            if cited:
+                all_cited.update(cited)
+        visible_cited_map = tools._visible_versions(scope, sorted(all_cited)) if all_cited else {}
+        visible_cited = set(visible_cited_map)
         last = None
-        for row in rows:
+        for idx, row in enumerate(rows):
             moment = parse(row[column])
             if moment is None:
                 continue
@@ -422,17 +441,16 @@ def _links(tools: Any, scope: Any, object_id: str, kind: str, after: _Position |
                 withheld.add("audience")   # said, never counted, as plx.identity does
                 continue
             tier = row["tier"]
+            cited = None
             if tier == "corroborated":   # the reader's view of it (plx.object's)
                 try:
                     reason = json.loads(row["reason"])
                 except ValueError:
                     continue
-                cited = corroboration_objects(tools.store.conn, reason, handles)
-                tier = reader_view(tier, reason, [], cited is not None and cited <= set(
-                    tools._visible_versions(scope, cited)))[0]
-            if whole:
-                cited = corroboration_objects(tools.store.conn, json.loads(row["reason"]), handles) \
-                    if row["tier"] == "corroborated" else set()
+                cited = corrob_cited.get(idx)
+                tier = reader_view(tier, reason, [], cited is not None and cited <= visible_cited)[0]
+            elif whole:
+                cited = set()
             link = {"link_type": row["link_type"],
                     "direction": "forward" if forward else "reverse", "tier": tier,
                     "basis": row["binding_kind"],
@@ -440,8 +458,8 @@ def _links(tools: Any, scope: Any, object_id: str, kind: str, after: _Position |
                               "display": displays.get(other),
                               "lineage": visible[other]["lineage"]}}
             if whole:
-                corr = [] if cited is None else [_held_by(v, gated) for _, v in sorted(
-                    tools._visible_versions(scope, cited).items())]
+                corr = [] if cited is None else [_held_by(visible_cited_map[c], gated)
+                                                 for c in sorted(cited) if c in visible_cited_map]
                 if cited is None or len(corr) != len(cited):
                     # a corroboration naming no stored record, or one even this reader may not
                     # read: no reader reads it (``never``: the lead it is, for everyone)

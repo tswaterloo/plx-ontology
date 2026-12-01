@@ -477,3 +477,107 @@ class UndecidedListAlarmTest(unittest.TestCase):
                                  expected == "breach")
             conn.close()
             self.assertTrue("capture_undecided_list".startswith(ops_alarms.PAGED_HEALTH))
+
+
+class CarriedCalendarAndPortalNewestTest(unittest.TestCase):
+    """Regression tests: ``capture:calendar`` must ignore ``no_calendar`` (HTTP 404) runs
+    so broken active calendars breach, and ``newest_record(state, 'portal')`` must read the
+    Portal mirror's ``capture`` table."""
+
+    def test_calendar_ignores_no_calendar_and_portal_newest_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_state(Path(tmp))
+            # Configure meetings and portal in host.sqlite
+            host_db = root / "host" / "host.sqlite"
+            conn = sqlite3.connect(host_db)
+            conn.executemany(
+                "INSERT OR REPLACE INTO source_state VALUES (?, ?, NULL, 1)",
+                [("meetings", "2030-01-02T11:55:00Z"), ("portal", "2030-01-02T11:55:00Z")],
+            )
+            conn.commit()
+            conn.close()
+            # Meetings DB: active calendar last completed 7 days ago, while a calendar-less
+            # mailbox finished 'complete' with reason='no_calendar' 5 minutes ago.
+            _db(root / "meetings-capture" / "capture.db",
+                "CREATE TABLE runs (run_id INTEGER PRIMARY KEY, kind TEXT, state TEXT, "
+                "finished_at TEXT, reason TEXT)",
+                [(1, "calendar_event", "complete", "2029-12-26T12:00:00Z", None),
+                 (2, "calendar_event", "in_progress", None, "source_error:SourceUnavailable:http_400"),
+                 (3, "calendar_event", "complete", "2030-01-02T11:55:00Z", "no_calendar"),
+                 (4, "planner_task", "complete", "2030-01-02T11:55:00Z", None)],
+                "INSERT INTO runs VALUES (?, ?, ?, ?, ?)")
+            # Portal mirror DB: capture table with a changed row at 11:30Z
+            _db(root / "case-runtime" / "source-mirror.sqlite",
+                "CREATE TABLE capture (capture_id INTEGER PRIMARY KEY, started_at TEXT, "
+                "finished_at TEXT, keys_new INTEGER, keys_changed INTEGER)",
+                [(1, "2030-01-02T11:29:00Z", "2030-01-02T11:30:00Z", 2, 1),
+                 (2, "2030-01-02T11:50:00Z", "2030-01-02T11:51:00Z", 0, 0)],
+                "INSERT INTO capture VALUES (?, ?, ?, ?, ?)")
+
+            report = ops_health.collect(root, now=NOW, environ={}, include_api=False)
+            by_name = {c["name"]: c for c in report["checks"]}
+            self.assertEqual(by_name["capture:calendar"]["state"], "breach")
+            self.assertEqual(by_name["capture:planner"]["state"], "ok")
+            self.assertEqual(by_name["capture:portal"]["newest_record_at"],
+                             "2030-01-02T11:30:00Z")
+            self.assertEqual(ops_health.newest_record(root, "portal"),
+                             datetime(2030, 1, 2, 11, 30, tzinfo=timezone.utc))
+
+
+class LinkMarksHealthTest(unittest.TestCase):
+    """Ops freshness alarm when ontology.link_marks_state.phase != 'kept' for > 2 hours."""
+
+    def _run_with_rows(self, state_row, build_row=None, *, has_state=True):
+        from operating import ops_alarms
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql):
+                if "to_regclass('ontology.link_marks_state')" in sql:
+                    return mock.Mock(fetchone=lambda: (has_state,))
+                if "FROM ontology.link_marks_state" in sql:
+                    return mock.Mock(fetchone=lambda: state_row)
+                if "to_regclass('ontology.link_marks_build')" in sql:
+                    return mock.Mock(fetchone=lambda: (build_row is not None,))
+                if "FROM ontology.link_marks_build" in sql:
+                    return mock.Mock(fetchone=lambda: build_row)
+                raise AssertionError(f"unexpected sql: {sql}")
+
+        t = ops_health.targets({})
+        with mock.patch("psycopg.connect", lambda *a, **k: Conn()):
+            chk = ops_health.link_marks_check(NOW, t, "postgresql:///x")
+        self.assertTrue("link_marks".startswith(ops_alarms.PAGED_HEALTH))
+        self.assertIn("link_marks", ops_alarms.LABELS)
+        return chk
+
+    def test_kept_and_fresh_building_are_ok_but_stuck_over_two_hours_breaches(self) -> None:
+        from datetime import timedelta
+        # No DSN -> unknown
+        self.assertEqual(ops_health.link_marks_check(NOW, ops_health.targets({}), None)["state"],
+                         "unknown")
+        # Not migrated -> unknown
+        self.assertEqual(self._run_with_rows(None, has_state=False)["state"], "unknown")
+        # Kept -> ok
+        ok = self._run_with_rows(("kept", None, NOW - timedelta(days=5)),
+                                 (False, NOW - timedelta(days=5), None, None))
+        self.assertEqual((ok["state"], ok["value"]), ("ok", 0.0))
+        # Building for 30 min -> ok (within 2h target)
+        building_ok = self._run_with_rows(("building", None, NOW - timedelta(days=5)),
+                                          (True, NOW - timedelta(minutes=30), None, None))
+        self.assertEqual((building_ok["state"], building_ok["value"]), ("ok", 0.5))
+        # Stuck building for 5 hours -> breach
+        stuck = self._run_with_rows(("building", "build failed: dead", NOW - timedelta(days=10)),
+                                    (False, NOW - timedelta(hours=5), NOW - timedelta(hours=4),
+                                     "dead"))
+        self.assertEqual((stuck["state"], stuck["value"]), ("breach", 5.0))
+        self.assertIn("phase=building", stuck["detail"])
+        self.assertIn("inactive", stuck["detail"])
+        # Stale and never built -> breach
+        never = self._run_with_rows(("stale", "never built", None), None)
+        self.assertEqual(never["state"], "breach")
+        self.assertIn("never built", never["detail"])

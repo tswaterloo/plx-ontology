@@ -3,12 +3,13 @@
 // Close a purchase order inside the Workbench: for everyone, with an optional reason, and undoable.
 // Nothing is written to Business Central, the Portal or Sage; the words say so.
 
-import { Loader2 } from "lucide-react";
+import { Loader2 } from "@/lib/icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { closePo, getPoClosure, reopenPo, type PoKey } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
 import type { PoClosure } from "@/lib/types";
 
 const REASONS = ["Received", "Cancelled", "Wrong data"] as const;
@@ -40,6 +41,12 @@ export function CloseControl({
   const [reason, setReason] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
+  useEffect(() => {
+    setReadOnly(Boolean(viewingAs()));
+    return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
+  }, []);
+  const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
   const key = order.handle ?? order.object_id ?? "";
   const wrapRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -104,7 +111,8 @@ export function CloseControl({
           )}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || readOnly}
+            title={readOnlyTip}
             onClick={() => void run(true)}
             className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
           >
@@ -129,7 +137,8 @@ export function CloseControl({
         )}
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || readOnly}
+          title={readOnlyTip}
           onClick={() => void run(true)}
           className="mt-1 inline-flex items-center gap-1 text-muted underline underline-offset-2 hover:text-fg disabled:opacity-50 cursor-pointer"
         >
@@ -227,8 +236,10 @@ export function CloseControl({
         <button
           type="button"
           aria-expanded={open}
+          disabled={readOnly}
+          title={readOnlyTip}
           onClick={() => setOpen((v) => !v)}
-          className="inline-flex h-8 items-center rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-muted transition-[background-color,border-color,color,transform] duration-150 hover:border-border-strong hover:bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.98] cursor-pointer"
+          className="inline-flex h-8 items-center rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-muted transition-[background-color,border-color,color,transform] duration-150 hover:border-border-strong hover:bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
           data-testid="po-close-open"
         >
           Close this order

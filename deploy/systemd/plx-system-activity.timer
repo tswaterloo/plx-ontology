@@ -1,8 +1,8 @@
 [Unit]
-Description=PLX system activity snapshot daily (02:50 ET; the Team view reads its last 35 days)
+Description=PLX system activity snapshot daily (03:05 ET; the Team view reads its last 35 days)
 
 [Timer]
-OnCalendar=*-*-* 02:50:00 America/New_York
+OnCalendar=*-*-* 03:05:00 America/New_York
 Persistent=true
 RandomizedDelaySec=300
 

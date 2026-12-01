@@ -41,7 +41,8 @@ cd "${PLX_PLAN_TOP:-/data/OntologyProject}" || exit 2
 # the shards' units start together and spark_run.sh pushes the commit to one ref on the Spark: a
 # push that finds the ref being written is refused, so each shard waits its turn
 sleep $(( ${shard%/*} * 6 ))
-SPARK_SKIP_LOGIN_CHECK=1 exec "$here/spark_run.sh" --host "$host" --pg standby --sha "$sha" \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-8} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-50} \
+  exec "$here/spark_run.sh" --host "$host" --pg standby --sha "$sha" \
   --ship "$(dirname "$PLX_BATCH_HOST_CONFIG")" --spark-out "$out" --spark-out "$queue" \
   --env PLX_PG_DSN --name "plan-resident-${shard%/*}" -- \
   python3 -m operator_api.plan_resident --out "$out" --queue "$queue" --shard "$shard"

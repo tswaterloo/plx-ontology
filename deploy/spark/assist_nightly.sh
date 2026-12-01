@@ -20,7 +20,8 @@ fi
 out=${PLX_ASSIST_SCORE_DIR:-/data/plx-scores/assist}
 mkdir -p "$out"
 cd "${PLX_PLAN_TOP:-/data/OntologyProject}" || exit 2
-SPARK_SKIP_LOGIN_CHECK=1 exec "$here/spark_run.sh" --host "$host" --pg standby --sha "$sha" \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-12} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-50} \
+  exec "$here/spark_run.sh" --host "$host" --pg standby --sha "$sha" \
   --out "$out" --name "assist-nightly" -- sh -c '
     gen=$(python3 -c "import json;print(json.load(open(\"/data/plx-state/projection/CURRENT\"))[\"generation\"])") &&
     PLX_ONTOLOGY_PG=only exec python3 -m operating.assist_nightly --source postgres \

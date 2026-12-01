@@ -31,6 +31,7 @@ single blended score: a score would rank people by what the captured systems hap
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 from collections import Counter
 from datetime import date, timedelta
@@ -73,7 +74,12 @@ _PARTS_LOCK = threading.Lock()
 _NON_HUMAN_LOCAL_RE = re.compile(
     r"^(?:printer|noreply|no-reply|donotreply|do-not-reply|mailer-daemon|"
     r"postmaster|bounces?|scanner|copier|fax|notifications?|automated|"
-    r"quarantine|calendar-notification)(?:[._+-].*)?$",
+    r"quarantine|calendar-notification|uat|test|testing|sandbox|staging|"
+    r"demo|qa|bot|service-?account|svc)(?:[._+-].*)?$",
+    re.IGNORECASE,
+)
+_NON_HUMAN_NAME_RE = re.compile(
+    r"^(?:uat\s+testing|test\s+account|test\s+user|qa\s+testing|sandbox|demo\s+user)$",
     re.IGNORECASE,
 )
 _EXTERNAL_PERSONAL_DOMAINS = frozenset({
@@ -106,14 +112,16 @@ def _is_non_human_or_external_account(
     row: Mapping[str, Any],
     domains: Iterable[str] = (),
 ) -> bool:
-    """True for obvious automated/device accounts (printer@, noreply@, mailer-daemon@) or
-    external personal-mail non-staff accounts (@gmail.com, @yahoo.com, etc.) with no
-    internal company address."""
+    """True for automated/device/test accounts (printer@, noreply@, uat@, UAT Testing),
+    Entra B2B external guest accounts (#ext#@), or external personal-mail non-staff
+    accounts (@gmail.com, @yahoo.com, etc.) with no non-guest internal company address."""
     own = {str(d).strip().lower() for d in domains if str(d or "").strip()}
     name = str(row.get("name") or "").strip().lower()
+    if _NON_HUMAN_NAME_RE.match(name):
+        return True
     if "@" in name:
         nlocal, _, ndom = name.partition("@")
-        if _NON_HUMAN_LOCAL_RE.match(nlocal):
+        if _NON_HUMAN_LOCAL_RE.match(nlocal) or "#ext#" in nlocal:
             return True
         if ndom in _EXTERNAL_PERSONAL_DOMAINS and not row.get("addresses"):
             return True
@@ -127,10 +135,49 @@ def _is_non_human_or_external_account(
     parsed = [(a.partition("@")[0], a.partition("@")[2]) for a in addrs]
     if all(_NON_HUMAN_LOCAL_RE.match(local) for local, _dom in parsed):
         return True
-    has_internal = bool(own and any(dom in own and not _NON_HUMAN_LOCAL_RE.match(local) for local, dom in parsed))
-    if not has_internal and all(dom in _EXTERNAL_PERSONAL_DOMAINS for _local, dom in parsed):
+    has_internal = bool(
+        own and any(
+            dom in own and "#ext#" not in local and not _NON_HUMAN_LOCAL_RE.match(local)
+            for local, dom in parsed
+        )
+    )
+    if not has_internal and all(
+        "#ext#" in local or dom in _EXTERNAL_PERSONAL_DOMAINS
+        for local, dom in parsed
+    ):
         return True
     return False
+
+
+def _primary_address(row: Mapping[str, Any]) -> Optional[str]:
+    """Choose the cleanest non-guest, non-onmicrosoft address for disambiguating duplicate names."""
+    addrs = [
+        str(a).strip().lower()
+        for a in (row.get("addresses") or ())
+        if isinstance(a, str) and "@" in a and "#ext#@" not in a.lower()
+    ]
+    if not addrs:
+        return None
+    non_onms = [a for a in addrs if not a.endswith(".onmicrosoft.com")]
+    return (non_onms or addrs)[0]
+
+
+def _disambiguate_name(oid: str, people: Mapping[str, Mapping[str, Any]], shown: Iterable[str]) -> str:
+    """When two or more shown rows share the same display name (e.g. duplicate ``info``
+    mailboxes), disambiguate with the account's full email address."""
+    row = people[oid]
+    base = str(row.get("name") or "").strip()
+    low = base.lower()
+    dup = sum(1 for o in shown if str(people[o].get("name") or "").strip().lower() == low) > 1
+    if not dup:
+        return base
+    addr = _primary_address(row)
+    if not addr:
+        return base
+    local, _, _dom = addr.partition("@")
+    if local == low or "@" in base:
+        return addr
+    return f"{base} ({addr})"
 
 
 def key_of(oid: str) -> str:
@@ -334,25 +381,67 @@ def open_counts(rows: Iterable[Mapping[str, Any]], closed: Iterable[Mapping[str,
 
 
 _NAME_RANK = {"teams": 0, "calendar": 1, "address": 2}
+_ROLE_NAME_SUFFIX_RE = re.compile(
+    r"\s+(?:ap|ar|hr|qa|qc|it|ops|admin|finance|sales|billing|shipping|warehouse|purchasing)$",
+    re.IGNORECASE,
+)
+
+
+def _canonical_person_base_name(row: Mapping[str, Any]) -> Optional[str]:
+    """Normalized multi-word person name for identity merging, stripping trailing role tags
+    such as 'AP' ('Roshanthy Nicholas AP' -> 'roshanthy nicholas'). Returns None for
+    single-word names, address-only rows, or group mailboxes."""
+    if row.get("group_address") or row.get("name_from") not in ("teams", "calendar"):
+        return None
+    raw = clean_text(row.get("name")) or str(row.get("name") or "").strip()
+    if not raw or "@" in raw:
+        return None
+    stripped = _ROLE_NAME_SUFFIX_RE.sub("", raw).strip()
+    low = " ".join(stripped.lower().split())
+    parts = low.split()
+    if len(parts) < 2:
+        return None
+    return low
+
+
+def _has_internal_domain(row: Mapping[str, Any], own: frozenset[str]) -> bool:
+    if not own:
+        return False
+    for a in row.get("addresses") or ():
+        local, _, dom = str(a).lower().partition("@")
+        if local and dom in own and "#ext#" not in local:
+            return True
+    return False
+
+
+def _is_ext_guest_row(row: Mapping[str, Any]) -> bool:
+    return any("#ext#@" in str(a).lower() for a in (row.get("addresses") or ()))
 
 
 def merge_identities(people: Mapping[str, Mapping[str, Any]], shown: Iterable[str],
                      counts: Mapping[str, Counter], domains: Iterable[str] = ()
                      ) -> tuple[dict[str, dict[str, Any]], dict[str, Counter], dict[str, frozenset[str]]]:
     """One row per person: the snapshot keeps one row per directory object, and one person
-    can hold several (a work address and a second brand's address, a tenant sign-in).
+    can hold several (a work address and a second brand's address, a tenant sign-in, a
+    calendar alias, or an Entra B2B guest alias).
 
-    Two rows are one person only when every join below holds; otherwise they stay apart:
-    * they share the local part of an address at one of the directory's own ``domains``
-      (none known: nothing is joined);
-    * at least one has a display name a colleague gave it in Teams (a person's evidence), and
-      the other has either no name (an address only) or the same Teams name;
-    * neither is a directory group (``group_address``).
-    Two rows with no Teams name are never joined: a role mailbox (info@ at two brands) and
-    two people who share a first name look the same there. A calendar's name never anchors a
-    join (it can name a mailbox's alias). Counts add; the reply times of the row with the
-    most replies stand (a median cannot be added); partners are re-pointed to the merged
-    rows. Returns (people with the merged rows, their open counts, representative -> members)."""
+    Two non-group rows are merged into one person when ``domains`` is known and any of:
+    1. They share the local part of an address at one of the directory's own ``domains``,
+       at least one has a Teams display name, and the other has either no name (address only)
+       or the same Teams name (at most one name-less row per local part).
+    2. Both have internal addresses at ``domains`` and share the same multi-word human name
+       (from Teams or Calendar, stripping trailing role suffixes such as 'AP', e.g.
+       'Vince Alton' + 'Vince Alton', 'Greg Mitchell' + 'Greg Mitchell',
+       'Roshanthy Nicholas' + 'Roshanthy Nicholas AP').
+    3. An Entra B2B guest row (``#ext#@``) shares an email local part with a Teams-named
+       internal row whose single-word name is the first name of the guest's multi-word name
+       (e.g. 'Rishi' + 'Rishi Rais').
+
+    Two rows with no Teams/Calendar full name are never joined (role mailboxes like info@ at
+    two brands stay apart), nor is a Calendar row joined to a name-less address row.
+    Counts add; the reply times of the row with the most replies stand (a median cannot be
+    added); partners are re-pointed to the merged rows. Returns (people with the merged rows,
+    their open counts, representative -> members)."""
     own = frozenset(str(d).lower() for d in domains)
     shown = [o for o in shown if o in people]
     parent = {o: o for o in shown}
@@ -363,15 +452,22 @@ def merge_identities(people: Mapping[str, Mapping[str, Any]], shown: Iterable[st
             o = parent[o]
         return o
 
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
     def named(o: str) -> Optional[str]:
         row = people[o]
         return str(row.get("name")).strip().lower() if row.get("name_from") == "teams" else None
+
     by_local: dict[str, list[str]] = {}
     for oid in shown:
         for a in people[oid].get("addresses") or ():
             local, _, dom = str(a).lower().partition("@")
             if local and dom in own and not people[oid].get("group_address"):
                 by_local.setdefault(local, []).append(oid)
+    # Rule 1: same internal local part with one Teams display name (+ at most one address-only row)
     for oids in by_local.values():
         oids = list(dict.fromkeys(oids))
         anchors = [o for o in oids if people[o].get("name_from") == "teams"]
@@ -385,14 +481,69 @@ def merge_identities(people: Mapping[str, Mapping[str, Any]], shown: Iterable[st
         if len(anchors) + len(plain) < 2:
             continue
         for other in anchors[1:] + plain:
-            a, b = find(anchors[0]), find(other)
-            if a != b:
-                parent[b] = a
+            union(anchors[0], other)
+
+    # Rule 2: identical multi-word full name (Teams/Calendar, ignoring trailing role tags like 'AP')
+    # across internal company domains (e.g. Vince Alton, Greg Mitchell, Roshanthy Nicholas / AP)
+    if own:
+        by_fullname: dict[str, list[str]] = {}
+        for oid in shown:
+            row = people[oid]
+            if not _has_internal_domain(row, own) or _is_ext_guest_row(row):
+                continue
+            base = _canonical_person_base_name(row)
+            if base:
+                by_fullname.setdefault(base, []).append(oid)
+        for oids in by_fullname.values():
+            oids = list(dict.fromkeys(oids))
+            if len(oids) < 2:
+                continue
+            for other in oids[1:]:
+                union(oids[0], other)
+
+        # Rule 3: Entra B2B #ext#@ guest duplicate of a Teams-named internal person with matching
+        # email local part and matching first name (e.g. 'Rishi' + 'Rishi Rais')
+        teams_by_local: dict[str, list[str]] = {}
+        for oid in shown:
+            row = people[oid]
+            if row.get("group_address") or row.get("name_from") != "teams" or _is_ext_guest_row(row):
+                continue
+            for a in row.get("addresses") or ():
+                local, _, dom = str(a).lower().partition("@")
+                if local and dom in own and "#ext#" not in local:
+                    teams_by_local.setdefault(local, []).append(oid)
+        for oid in shown:
+            row = people[oid]
+            if row.get("group_address") or not _is_ext_guest_row(row):
+                continue
+            g_name = " ".join(str(row.get("name") or "").strip().lower().split())
+            if not g_name:
+                continue
+            g_locals = {
+                str(a).lower().partition("@")[0]
+                for a in (row.get("addresses") or ())
+                if "@" in str(a) and "#ext#" not in str(a).lower()
+            }
+            for gl in g_locals:
+                cands = list(dict.fromkeys(teams_by_local.get(gl) or ()))
+                if len(cands) != 1:
+                    continue
+                t_oid = cands[0]
+                t_name = " ".join(str(people[t_oid].get("name") or "").strip().lower().split())
+                if t_name and (g_name == t_name or g_name.startswith(t_name + " ")):
+                    union(t_oid, oid)
+                    break
+
     groups: dict[str, list[str]] = {}
     for oid in shown:
         groups.setdefault(find(oid), []).append(oid)
     for members in groups.values():
-        members.sort(key=lambda o: (_NAME_RANK.get(str(people[o].get("name_from")), 3), o))
+        members.sort(key=lambda o: (
+            1 if _is_ext_guest_row(people[o]) else 0,
+            _NAME_RANK.get(str(people[o].get("name_from")), 3),
+            1 if _ROLE_NAME_SUFFIX_RE.search(str(people[o].get("name") or "").strip()) else 0,
+            o,
+        ))
     alias = {m: members[0] for members in groups.values() for m in members}
     merged = {o: people[o] for o in people if o not in alias}
     new_counts: dict[str, Counter] = {o: c for o, c in counts.items() if o not in alias}
@@ -416,6 +567,15 @@ def merge_identities(people: Mapping[str, Mapping[str, Any]], shown: Iterable[st
                 if target != rep:
                     partners[target] += int(n)
         row0 = dict(rows[0])
+        # If the representative has a single-word first name (e.g. 'Rishi') and a merged
+        # member carries the full multi-word name ('Rishi Rais'), prefer the full name.
+        rep_name = str(row0.get("name") or "").strip()
+        if rep_name and " " not in rep_name:
+            for r in rows[1:]:
+                cand = str(r.get("name") or "").strip()
+                if cand and cand.lower().startswith(rep_name.lower() + " ") and not _ROLE_NAME_SUFFIX_RE.search(cand):
+                    row0["name"] = cand
+                    break
         row0.update({
             "roles": sorted({r for row in rows for r in row.get("roles") or ()}),
             "department": next((r.get("department") for r in rows if r.get("department")), None),
@@ -508,124 +668,151 @@ def enrich_from_pg(
     window_start = min(until, today) - timedelta(days=35)
     latest_day = until
 
+    from contextlib import nullcontext
+    tx_fn = getattr(pg, "transaction", None)
+    def _subtx() -> Any:
+        return tx_fn() if callable(tx_fn) else nullcontext()
+
+    has_actions = False
     try:
-        has_actions = pg.execute("SELECT to_regclass('assist.actions') IS NOT NULL").fetchone()[0]
+        with _subtx():
+            has_actions = bool(pg.execute("SELECT to_regclass('assist.actions') IS NOT NULL").fetchone()[0])
     except Exception:  # noqa: BLE001
-        return out_people, out_counts, until
+        has_actions = False
 
     if has_actions:
         try:
-            since_ts = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
-            pg_days: dict[str, dict[str, Counter]] = {}
-            for person, system, kind, day, n in pg.execute(
-                "SELECT lower(person), system, kind, "
-                "(at AT TIME ZONE 'America/New_York')::date AS day, count(*) "
-                "FROM assist.actions "
-                "WHERE coalesce(not_human, '') = '' AND at >= %s "
-                "GROUP BY 1, 2, 3, 4",
-                (since_ts,),
-            ).fetchall():
-                rep = oid_to_rep.get(str(person or "").strip().lower())
-                if not rep or day is None:
-                    continue
-                chan = _action_channel(system, kind)
-                if not chan:
-                    continue
-                day_iso = day.isoformat() if hasattr(day, "isoformat") else str(day)[:10]
-                if hasattr(day, "isoformat") and day > latest_day:
-                    latest_day = day
-                pg_days.setdefault(rep, {}).setdefault(day_iso, Counter())[chan] += int(n or 0)
-            for rep, by_day in pg_days.items():
-                days = out_people[rep]["days"]
-                for day_iso, ch_counts in by_day.items():
-                    slot = days.setdefault(day_iso, {})
-                    for chan, n in ch_counts.items():
-                        if n > int(slot.get(chan, 0)):
-                            slot[chan] = n
-        except Exception:  # noqa: BLE001
+            with _subtx():
+                since_ts = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
+                pg_days: dict[str, dict[str, Counter]] = {}
+                for person, system, kind, day, n in pg.execute(
+                    "SELECT lower(person), system, kind, "
+                    "(at AT TIME ZONE 'America/New_York')::date AS day, count(*) "
+                    "FROM assist.actions "
+                    "WHERE coalesce(not_human, '') = '' AND at >= %s "
+                    "GROUP BY 1, 2, 3, 4",
+                    (since_ts,),
+                ).fetchall():
+                    rep = oid_to_rep.get(str(person or "").strip().lower())
+                    if not rep or day is None:
+                        continue
+                    chan = _action_channel(system, kind)
+                    if not chan:
+                        continue
+                    day_iso = day.isoformat() if hasattr(day, "isoformat") else str(day)[:10]
+                    if hasattr(day, "isoformat") and day > latest_day:
+                        latest_day = day
+                    pg_days.setdefault(rep, {}).setdefault(day_iso, Counter())[chan] += int(n or 0)
+                for rep, by_day in pg_days.items():
+                    days = out_people[rep]["days"]
+                    for day_iso, ch_counts in by_day.items():
+                        slot = days.setdefault(day_iso, {})
+                        for chan, n in ch_counts.items():
+                            if n > int(slot.get(chan, 0)):
+                                slot[chan] = n
+        except Exception:  # noqa: BLE001 - plx_api lacks SELECT on assist.actions; savepoint prevents tx poison
             pass
 
-    try:
-        has_matters = pg.execute("SELECT to_regclass('assist.matters') IS NOT NULL").fetchone()[0]
-    except Exception:  # noqa: BLE001
-        has_matters = False
-
-    if has_matters:
+    matters_read = False
+    for matter_rel, closed_expr in (
+        ("assist.matters", "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '14 days')"),
+        ("assist.matter_items", "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '14 days')"),
+    ):
+        if matters_read:
+            break
         try:
-            open_by_rep: Counter = Counter()
-            closed_by_rep: Counter = Counter()
-            for owner, open_n, closed_14d in pg.execute(
-                "SELECT lower(owner_person), "
-                "count(*) FILTER (WHERE state IN ('open', 'unverified')) AS open_n, "
-                "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '14 days') AS closed_14d "
-                "FROM assist.matters "
-                "WHERE owner_person NOT LIKE 'pool:%%' "
-                "GROUP BY 1"
-            ).fetchall():
-                rep = oid_to_rep.get(str(owner or "").strip().lower())
-                if not rep:
+            with _subtx():
+                has_rel = bool(pg.execute(f"SELECT to_regclass('{matter_rel}') IS NOT NULL").fetchone()[0])
+                if not has_rel:
                     continue
-                open_by_rep[rep] += int(open_n or 0)
-                closed_by_rep[rep] += int(closed_14d or 0)
-            for rep in set(open_by_rep) | set(closed_by_rep):
-                slot = out_counts.setdefault(rep, Counter())
-                if open_by_rep[rep] > slot.get("tasks", 0):
-                    slot["tasks"] = open_by_rep[rep]
-                if closed_by_rep[rep] > slot.get("alerts_closed", 0):
-                    slot["alerts_closed"] = closed_by_rep[rep]
-        except Exception:  # noqa: BLE001
-            pass
+                open_tasks_by_rep: Counter = Counter()
+                open_alerts_by_rep: Counter = Counter()
+                closed_by_rep: Counter = Counter()
+                for row_vals in pg.execute(
+                    f"SELECT lower(owner_person), "
+                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind = 'task') AS open_tasks, "
+                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind IS DISTINCT FROM 'task') AS open_alerts, "
+                    f"{closed_expr} AS closed_14d "
+                    f"FROM {matter_rel} "
+                    "WHERE owner_person NOT LIKE 'pool:%%' "
+                    "GROUP BY 1"
+                ).fetchall():
+                    if len(row_vals) >= 4:
+                        owner, open_tasks_n, open_alerts_n, closed_14d = row_vals[0], row_vals[1], row_vals[2], row_vals[3]
+                    else:
+                        owner, open_tasks_n, closed_14d = row_vals[0], row_vals[1], row_vals[2]
+                        open_alerts_n = 0
+                    rep = oid_to_rep.get(str(owner or "").strip().lower())
+                    if not rep:
+                        continue
+                    open_tasks_by_rep[rep] += int(open_tasks_n or 0)
+                    open_alerts_by_rep[rep] += int(open_alerts_n or 0)
+                    closed_by_rep[rep] += int(closed_14d or 0)
+                for rep in set(open_tasks_by_rep) | set(open_alerts_by_rep) | set(closed_by_rep):
+                    slot = out_counts.setdefault(rep, Counter())
+                    if open_tasks_by_rep[rep] > slot.get("tasks", 0):
+                        slot["tasks"] = open_tasks_by_rep[rep]
+                    if open_alerts_by_rep[rep] > slot.get("alerts", 0):
+                        slot["alerts"] = open_alerts_by_rep[rep]
+                    if closed_by_rep[rep] > slot.get("alerts_closed", 0):
+                        slot["alerts_closed"] = closed_by_rep[rep]
+                matters_read = True
+        except Exception:  # noqa: BLE001 - fall back from assist.matters to API-granted assist.matter_items
+            continue
 
+    has_meetings = False
     try:
-        has_meetings = pg.execute("SELECT to_regclass('biz.meetings') IS NOT NULL").fetchone()[0]
+        with _subtx():
+            has_meetings = bool(pg.execute("SELECT to_regclass('biz.meetings') IS NOT NULL").fetchone()[0])
     except Exception:  # noqa: BLE001
         has_meetings = False
 
     if has_meetings:
         try:
-            since_ts = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
-            seen_mtgs: dict[str, set[tuple[str, str]]] = {}
-            mtg_days: dict[str, Counter] = {}
-            for start_at, start_date, ical_uid, mailbox, organizer, attendees in pg.execute(
-                "SELECT start_at, start_date, ical_uid, lower(coalesce(mailbox, '')), "
-                "lower(coalesce(organizer, '')), attendees "
-                "FROM biz.meetings "
-                "WHERE start_at >= %s AND start_at <= now() "
-                "AND COALESCE(excluded, false) = false "
-                "AND COALESCE(is_cancelled, false) = false",
-                (since_ts,),
-            ).fetchall():
-                if start_at is None:
-                    continue
-                day_iso = (
-                    start_date.isoformat() if hasattr(start_date, "isoformat")
-                    else start_at.date().isoformat()
-                )
-                uid_key = (str(ical_uid or ""), str(start_at))
-                matched_reps: set[str] = set()
-                if mailbox and mailbox in oid_to_rep:
-                    matched_reps.add(oid_to_rep[mailbox])
-                if mailbox and mailbox in addr_to_rep:
-                    matched_reps.add(addr_to_rep[mailbox])
-                if organizer and organizer in addr_to_rep:
-                    matched_reps.add(addr_to_rep[organizer])
-                for a in attendees or ():
-                    al = str(a or "").strip().lower()
-                    if al in addr_to_rep:
-                        matched_reps.add(addr_to_rep[al])
-                for rep in matched_reps:
-                    if uid_key[0] and uid_key in seen_mtgs.setdefault(rep, set()):
+            with _subtx():
+                since_ts = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
+                seen_mtgs: dict[str, set[tuple[str, str]]] = {}
+                mtg_days: dict[str, Counter] = {}
+                for start_at, start_date, ical_uid, mailbox, organizer, attendees in pg.execute(
+                    "SELECT start_at, start_date, ical_uid, lower(coalesce(mailbox, '')), "
+                    "lower(coalesce(organizer, '')), attendees "
+                    f"FROM {_comms_rel('meetings', named=True)} "
+                    "WHERE start_at >= %s AND start_at <= now() "
+                    "AND COALESCE(excluded, false) = false "
+                    "AND COALESCE(is_cancelled, false) = false",
+                    (since_ts,),
+                ).fetchall():
+                    if start_at is None:
                         continue
-                    if uid_key[0]:
-                        seen_mtgs[rep].add(uid_key)
-                    mtg_days.setdefault(rep, Counter())[day_iso] += 1
-            for rep, by_day in mtg_days.items():
-                days = out_people[rep]["days"]
-                for day_iso, n in by_day.items():
-                    if n > 0:
-                        slot = days.setdefault(day_iso, {})
-                        if n > int(slot.get("meetings", 0)):
-                            slot["meetings"] = n
+                    day_iso = (
+                        start_date.isoformat() if hasattr(start_date, "isoformat")
+                        else start_at.date().isoformat()
+                    )
+                    uid_key = (str(ical_uid or ""), str(start_at))
+                    matched_reps: set[str] = set()
+                    if mailbox and mailbox in oid_to_rep:
+                        matched_reps.add(oid_to_rep[mailbox])
+                    if mailbox and mailbox in addr_to_rep:
+                        matched_reps.add(addr_to_rep[mailbox])
+                    if organizer and organizer in addr_to_rep:
+                        matched_reps.add(addr_to_rep[organizer])
+                    for a in attendees or ():
+                        al = str(a or "").strip().lower()
+                        if al in addr_to_rep:
+                            matched_reps.add(addr_to_rep[al])
+                    for rep in matched_reps:
+                        if uid_key[0] and uid_key in seen_mtgs.setdefault(rep, set()):
+                            continue
+                        if uid_key[0]:
+                            seen_mtgs[rep].add(uid_key)
+                        mtg_days.setdefault(rep, Counter())[day_iso] += 1
+                for rep, by_day in mtg_days.items():
+                    days = out_people[rep]["days"]
+                    for day_iso, n in by_day.items():
+                        if n > 0:
+                            slot = days.setdefault(day_iso, {})
+                            if n > int(slot.get("meetings", 0)):
+                                slot["meetings"] = n
         except Exception:  # noqa: BLE001
             pass
 
@@ -643,24 +830,35 @@ def enrich_from_pg(
 
 
 def _pg_alias_domains(pg: Any, existing_domains: Iterable[str]) -> tuple[str, ...]:
-    """Collect additional internal company email domains from ``biz.mailbox_owners`` and
-    ``biz.staff`` so brand-alias accounts (such as ``vince@1hourafter.com``) merge into
-    their canonical person row even when the static snapshot omitted that domain."""
+    """Collect additional internal company email domains from ``biz.staff`` and
+    ``biz.mailbox_owners`` so brand-alias accounts (such as ``vince@1hourafter.com``) merge into
+    their canonical person row even when the static snapshot omitted that domain. Each query is
+    isolated in a savepoint so a ``plx_api`` permission denial on ``biz.mailbox_owners`` never
+    skips ``biz.staff`` or poisons the surrounding Postgres transaction."""
+    from contextlib import nullcontext
     doms = {str(d).strip().lower() for d in existing_domains if str(d or "").strip()}
     if pg is None:
         return tuple(sorted(doms))
+    tx_fn = getattr(pg, "transaction", None)
+    def _subtx() -> Any:
+        return tx_fn() if callable(tx_fn) else nullcontext()
     try:
-        if pg.execute("SELECT to_regclass('biz.mailbox_owners') IS NOT NULL").fetchone()[0]:
-            for (addrs,) in pg.execute("SELECT addrs FROM biz.mailbox_owners").fetchall():
-                for a in addrs or ():
-                    _, _, d = str(a or "").strip().lower().partition("@")
+        with _subtx():
+            if pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
+                for (email,) in pg.execute("SELECT email FROM biz.staff WHERE email IS NOT NULL").fetchall():
+                    _, _, d = str(email or "").strip().lower().partition("@")
                     if d:
                         doms.add(d)
-        if pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
-            for (email,) in pg.execute("SELECT email FROM biz.staff WHERE email IS NOT NULL").fetchall():
-                _, _, d = str(email or "").strip().lower().partition("@")
-                if d:
-                    doms.add(d)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with _subtx():
+            if pg.execute("SELECT to_regclass('biz.mailbox_owners') IS NOT NULL").fetchone()[0]:
+                for (addrs,) in pg.execute("SELECT addrs FROM biz.mailbox_owners").fetchall():
+                    for a in addrs or ():
+                        _, _, d = str(a or "").strip().lower().partition("@")
+                        if d:
+                            doms.add(d)
     except Exception:  # noqa: BLE001
         pass
     return tuple(sorted(doms))
@@ -685,16 +883,35 @@ class TeamViewMixin:
 
     def my_roles(self, reader: Reader) -> list[str]:
         """The reader's own work roles in the team snapshot (``team_activity.ROLE_LABELS``
-        keys, e.g. ``purchasing``), for the app's per-role defaults (pinned pages). Only
-        the reader's own row; unknown roles are dropped; no snapshot or any failure: []."""
+        keys, e.g. ``purchasing``), falling back to ``biz.staff`` org-chart role resolution
+        when the snapshot has no role tags (e.g. executive CEO under legacy AD dept ``IT``
+        or newly added Finance/Quality/Purchasing staff)."""
         from operating import team_activity as ta
+        roles: set[str] = set()
         try:
             people = (snapshot(self._team_file()) or {}).get("people") or {}
             mine = self._my_oids(reader)   # type: ignore[attr-defined]
             roles = {str(r) for oid in mine for r in ((people.get(oid) or {}).get("roles") or ())}
         except Exception:  # noqa: BLE001 - a default, never a page failure
-            return []
-        return sorted(r for r in roles if r in ta.ROLE_LABELS)
+            roles = set()
+        kept = sorted(r for r in roles if r in ta.ROLE_LABELS)
+        if kept:
+            return kept
+        try:
+            from .home_needs import reader_primary_role
+            primary = reader_primary_role(self, reader)
+        except Exception:  # noqa: BLE001 - best-effort org-chart role fallback
+            primary = None
+        fallback_map = {
+            "executive": ["finance"],
+            "finance": ["finance"],
+            "finance_ap": ["finance", "payables"],
+            "purchasing": ["purchasing"],
+            "quality": ["quality"],
+            "customer_service": ["customer_service"],
+            "production": ["production_planning"],
+        }
+        return [r for r in fallback_map.get(primary or "", ()) if r in ta.ROLE_LABELS]
 
     def _team_scope(self, reader: Reader) -> tuple[bool, frozenset[str], Callable[[str], bool], bool]:
         """(sees everyone, the reader's own ids, whether a person is shown to nobody)."""
@@ -854,7 +1071,7 @@ class TeamViewMixin:
             if owner_flight:
                 inflight = _PARTS_INFLIGHT[cache_key] = threading.Event()
         if not owner_flight:
-            inflight.wait(timeout=30.0)
+            inflight.wait(timeout=8.0)
             with _PARTS_LOCK:
                 hit = _PARTS_CACHE.get(cache_key)
             if hit is not None:
@@ -881,16 +1098,175 @@ class TeamViewMixin:
         until = date.fromisoformat(snap["window"]["to"])
         # the list's columns read only this week and last (``thisWeek``, ``lastWeek``); the
         # whole four-week tracker comes with the person's own drill-down (``team_person``)
-        rows = [m.TeamPerson(**{**row, "weeks": row["weeks"][-LIST_WEEKS:]})
-                for row in (person_row(oid, people[oid], until=until, team=teams.get(oid),
-                                       open_=counts.get(oid, {}), is_self=oid in me,
-                                       shared=ta_accounts.is_shared(oid, people[oid],
-                                                                    getattr(self, "state_dir", None)))
-                            for oid in sorted(shown, key=lambda o: str(people[o].get("name")).lower()))]
+        rows = []
+        for oid in sorted(shown, key=lambda o: _disambiguate_name(o, people, shown).lower()):
+            row = person_row(
+                oid, people[oid], until=until, team=teams.get(oid),
+                open_=counts.get(oid, {}), is_self=oid in me,
+                shared=ta_accounts.is_shared(oid, people[oid], getattr(self, "state_dir", None)),
+            )
+            row["name"] = _disambiguate_name(oid, people, shown) or row["name"]
+            rows.append(m.TeamPerson(**{**row, "weeks": row["weeks"][-LIST_WEEKS:]}))
         return m.TeamView(scope="everyone" if everyone else "self", state="ready",
                           as_of=snap.get("generated_at"), window_to=snap["window"]["to"],
                           people=rows, note=NOTE,
                           coverage=[m.SystemCoverage(**c) for c in snap.get("coverage") or ()])
+
+    def _pg_team_person_items(
+        self,
+        reader: Reader,
+        *,
+        person_name: str,
+        match_tokens: set[str],
+        address_excluded: Callable[[str], bool],
+        today: date,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Fast Postgres door read for a person's open items (``biz_page.alerts`` and open
+        ``MCTask``/``MCApproval`` records in ``biz_page.records``), strictly through this
+        reader's own ``Door``. Returns None when doors are not configured."""
+        doors = getattr(self, "doors", None)
+        if doors is None or not match_tokens:
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None:
+            return None
+        door_obj, dsn = held[0], held[1]
+        from operating.ontology_tools_sql import Door, scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        from contextlib import nullcontext
+        page_schema = sql_views.page_schema(bv.SCHEMA)
+        toks = sorted(t for t in match_tokens if t)
+        access_mark = doors.access_mark(reader) if hasattr(doors, "access_mark") else None
+        p_cache_key = (
+            getattr(reader, "key", None),
+            access_mark,
+            doors.stamp() if hasattr(doors, "stamp") else None,
+            tuple(toks),
+            today.isoformat(),
+        )
+        now_mono = time.monotonic()
+        with _PARTS_LOCK:
+            p_cache = self.__dict__.setdefault("_team_person_pg_cache", {})
+            p_hit = p_cache.get(p_cache_key)
+            if p_hit is not None and now_mono - p_hit[0] < TEAM_CACHE_TTL_SECONDS:
+                return [dict(r) for r in p_hit[1]]
+
+        def _read_fn(conn: Any) -> list[dict[str, Any]]:
+            tx_fn = getattr(conn, "transaction", None)
+            found: list[dict[str, Any]] = []
+            try:
+                with (tx_fn() if callable(tx_fn) else nullcontext()):
+                    arows = conn.execute(
+                        f"SELECT rule, kind, handle, why, since, concerns, mailbox "
+                        f"FROM {page_schema}.alerts "
+                        "WHERE state = 'open' AND ("
+                        "  lower(coalesce(concerns, '')) = ANY(%(toks)s) "
+                        "  OR lower(coalesce(mailbox, '')) = ANY(%(toks)s)"
+                        ") ORDER BY since ASC NULLS LAST, handle LIMIT 100",
+                        {"toks": toks},
+                    ).fetchall()
+                for rule, kind, handle, why, since, _concerns, _mb in arows or ():
+                    age = max(0, (today - since.date()).days) if hasattr(since, "date") else None
+                    k_str = str(kind or rule or "alert")
+                    bucket = "awaiting_reply" if k_str == "reply_owed" else "alerts"
+                    title = clean_text(why, max_len=240, strip_email_noise=True) or k_str.replace("_", " ").title()
+                    found.append({
+                        "id": f"pg-alert:{rule}:{handle}",
+                        "bucket": bucket,
+                        "kind": k_str,
+                        "title": title,
+                        "counterpart": None,
+                        "age_days": age,
+                        "channel": "mail" if bucket == "awaiting_reply" else None,
+                        "waiting_on": person_name,
+                        "snippet": None,
+                        "record_id": str(handle) if handle else None,
+                        "record_type": None,
+                    })
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                with (tx_fn() if callable(tx_fn) else nullcontext()):
+                    trows = conn.execute(
+                        f"SELECT type, handle, label, fields FROM {page_schema}.records "
+                        "WHERE type IN ('MCTask', 'MCApproval') "
+                        "  AND lower(coalesce(fields->>'status', '')) NOT IN ('done', 'closed', 'completed', 'approved', 'rejected', 'cancelled') "
+                        "  AND ("
+                        "    lower(coalesce(fields->>'assignee', '')) = ANY(%(toks)s) "
+                        "    OR lower(coalesce(fields->>'assigned_to', '')) = ANY(%(toks)s) "
+                        "    OR lower(coalesce(fields->>'approver', '')) = ANY(%(toks)s) "
+                        "    OR lower(coalesce(fields->>'requested_by', '')) = ANY(%(toks)s)"
+                        "  ) LIMIT 60",
+                        {"toks": toks},
+                    ).fetchall()
+                for rtype, handle, rname, fields in trows or ():
+                    f = fields if isinstance(fields, Mapping) else {}
+                    counterpart = str(f.get("requested_by") or f.get("created_by") or "").strip()
+                    if counterpart and "@" in counterpart and address_excluded(counterpart):
+                        continue
+                    dt_raw = str(f.get("requested_at") or f.get("created_at") or "").strip()
+                    age = None
+                    if dt_raw:
+                        try:
+                            age = max(0, (today - date.fromisoformat(dt_raw[:10])).days)
+                        except ValueError:
+                            age = None
+                    title = clean_text(f.get("title") or f.get("reason") or rname or rtype, max_len=240) or str(rtype)
+                    found.append({
+                        "id": f"pg-rec:{rtype}:{handle}",
+                        "bucket": "tasks",
+                        "kind": "mc_approval_pending" if rtype == "MCApproval" else "mc_task_stuck",
+                        "title": title,
+                        "counterpart": clean_person(counterpart) if counterpart else None,
+                        "age_days": age,
+                        "channel": "mission_control",
+                        "waiting_on": person_name,
+                        "snippet": None,
+                        "record_id": str(handle) if handle else None,
+                        "record_type": str(rtype),
+                    })
+            except Exception:  # noqa: BLE001
+                pass
+            return found
+
+        def _after_ids(conn: Any, rows_in: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+            handles = [r["record_id"] for r in rows_in if r.get("record_id")]
+            if not handles:
+                return {}
+            out: dict[str, tuple[str, str]] = {}
+            for h_val, oid_val, otype in conn.execute(
+                "SELECT v.l1_handle, o.object_id, o.object_type FROM ontology.object_versions v "
+                "JOIN ontology.objects o ON o.object_id = v.object_id "
+                "WHERE v.l1_handle = ANY(%s) AND v.superseded_at IS NULL",
+                (handles,),
+            ).fetchall():
+                out.setdefault(str(h_val), (str(oid_val), str(otype)))
+            return out
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                rows_out, id_map = scoped_read(
+                    pg, Door(door_obj.grant), _read_fn, 3.0,
+                    person=True, as_role=True, lock_ms=200, after=_after_ids,
+                )
+        except Exception:  # noqa: BLE001
+            return None
+        for r in rows_out:
+            hit = id_map.get(r.get("record_id") or "")
+            if hit:
+                r["record_id"], r["record_type"] = hit
+            elif r.get("record_id") and "://" in str(r["record_id"]):
+                r["record_id"] = None
+        with _PARTS_LOCK:
+            p_cache = self.__dict__.setdefault("_team_person_pg_cache", {})
+            p_cache[p_cache_key] = (time.monotonic(), [dict(r) for r in rows_out])
+            if len(p_cache) > 128:
+                oldest = min(p_cache, key=lambda k: p_cache[k][0])
+                p_cache.pop(oldest, None)
+        return rows_out
 
     def team_person(self, reader: Reader, key: str) -> m.TeamPersonDetail:
         """One person's drill-down; 404 for a key the reader may not open (never 403, so a
@@ -907,12 +1283,14 @@ class TeamViewMixin:
         person = person_row(oid, row, until=until, team=teams.get(oid), shared=ta_accounts.is_shared(
             oid, row, getattr(self, "state_dir", None)),
                             open_=counts.get(oid, {}), is_self=oid in me)
+        person["name"] = _disambiguate_name(oid, people, shown) or person["name"]
         days = row.get("days") or {}
         timeline = [m.TeamDay(day=d, counts={k: int(v) for k, v in
                                              (days.get(d) or {}).items() if v})
                     for d in ((until - timedelta(days=i)).isoformat() for i in range(27, -1, -1))]
         partners = [m.TeamPartner(key=key_of(o) if o in shown else None,
-                                  name=str(people[o].get("name")), n=int(n))
+                                  name=_disambiguate_name(o, people, shown) if o in shown else str(people[o].get("name")),
+                                  n=int(n))
                     for o, n in (row.get("with") or {}).items()
                     if known and o in people and not gone(o)]   # owner unknown: name no one
         people_guard = br.env_people()
@@ -924,48 +1302,71 @@ class TeamViewMixin:
             except Exception:  # noqa: BLE001 - an undecidable counterpart is never shown
                 return True
 
-        # the list is read from what the count counts: only the kinds this person has open
-        # (the read's limit follows the inbox's order, late orders first, then priority, so
-        # a whole-inbox read never reached a person's low-priority replies), kinds the alert
-        # registry keeps off Home included (counted, so listed), still trimmed to the reader
-        store = getattr(self, "store_path", None)
         mine = members.get(oid) or frozenset({oid})   # every row this one person is
-        kinds = sorted({r["kind"] for r in (it.open_rows(pe.inbox_path(store)) if store
-                                            else ())
-                        if r.get("owner") in mine and isinstance(r.get("kind"), str)})
+        today_d = date.today()
+        match_tokens = {m_id.lower() for m_id in mine}
+        if person.get("name"):
+            match_tokens.add(str(person["name"]).strip().lower())
+        if row.get("name"):
+            match_tokens.add(str(row["name"]).strip().lower())
+        for addr in (row.get("addresses") or ()):
+            if isinstance(addr, str) and addr.strip():
+                match_tokens.add(addr.strip().lower())
 
-        def job(view: Any) -> Any:
-            found = view.gap_inbox(limit=br_max(), all_owners=everyone, kinds=kinds,
-                                   include_off=True)
-            if not isinstance(found, Mapping) or found.get("status") != "read":
-                return None
-            return found.get("gaps") or ()
-        unread = False
-        try:
-            gaps = None if not known else () if not kinds else \
-                self._brief_run(reader, job)   # type: ignore[attr-defined]
-        except (UserFacing, TimeoutError):
-            # a busy or slow old-engine read must not fail the panel: its counts, days and
-            # partners stand, and the open items say they could not be read just now
-            gaps, unread = None, True
+        pg_items = (
+            TeamViewMixin._pg_team_person_items(
+                self,
+                reader,
+                person_name=person["name"],
+                match_tokens=match_tokens,
+                address_excluded=address_excluded,
+                today=today_d,
+            )
+            if known
+            else None
+        )
         items: list[dict[str, Any]] = []
-        for bucket in it.BUCKETS:
-            for member in sorted(mine):
-                for x in it.owner_items(gaps or (), person=member, bucket=bucket,
-                                        owner_kinds=OWNER_KINDS, excluded=lambda o: gone(o)
-                                        or excluded(o), address_excluded=address_excluded,
-                                        today=date.today()):
-                    if x["waiting_on"] in mine:
-                        x["waiting_on"] = person["name"]
-                    else:
-                        x["waiting_on"] = clean_person(x.get("waiting_on")) or person["name"]
-                    if x.get("summary"):
-                        x["summary"] = clean_text(x["summary"], strip_email_noise=True)
-                    if x.get("counterpart"):
-                        x["counterpart"] = clean_person(x["counterpart"])
-                    if x.get("subject"):
-                        x["subject"] = clean_subject(x["subject"], fallback="") or None
-                    items.append({**x, "bucket": bucket})
+        unread = False
+        gaps: Any = ()
+        if pg_items is not None:
+            items = pg_items
+        else:
+            # Fallback for non-Postgres / fixture environments without doors: bounded timeout
+            store = getattr(self, "store_path", None)
+            kinds = sorted({r["kind"] for r in (it.open_rows(pe.inbox_path(store)) if store
+                                                else ())
+                            if r.get("owner") in mine and isinstance(r.get("kind"), str)})
+
+            def job(view: Any) -> Any:
+                found = view.gap_inbox(limit=br_max(), all_owners=everyone, kinds=kinds,
+                                       include_off=True)
+                if not isinstance(found, Mapping) or found.get("status") != "read":
+                    return None
+                return found.get("gaps") or ()
+            try:
+                gaps = None if not known else () if not kinds else \
+                    self._brief_run(reader, job, timeout=5.0)   # type: ignore[attr-defined]
+            except (UserFacing, TimeoutError):
+                # a busy or slow old-engine read must not fail the panel: its counts, days and
+                # partners stand, and the open items say they could not be read just now
+                gaps, unread = None, True
+            for bucket in it.BUCKETS:
+                for member in sorted(mine):
+                    for x in it.owner_items(gaps or (), person=member, bucket=bucket,
+                                            owner_kinds=OWNER_KINDS, excluded=lambda o: gone(o)
+                                            or excluded(o), address_excluded=address_excluded,
+                                            today=today_d):
+                        if x["waiting_on"] in mine:
+                            x["waiting_on"] = person["name"]
+                        else:
+                            x["waiting_on"] = clean_person(x.get("waiting_on")) or person["name"]
+                        if x.get("summary"):
+                            x["summary"] = clean_text(x["summary"], strip_email_noise=True)
+                        if x.get("counterpart"):
+                            x["counterpart"] = clean_person(x["counterpart"])
+                        if x.get("subject"):
+                            x["subject"] = clean_subject(x["subject"], fallback="") or None
+                        items.append({**x, "bucket": bucket})
         counted = sum(counts.get(oid, {}).get(b, 0) for b in it.BUCKETS)
         items.sort(key=lambda r: (-(r["age_days"] if r["age_days"] is not None else -1),
                                   r["id"]))

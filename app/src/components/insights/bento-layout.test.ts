@@ -4,15 +4,20 @@ import {
   BENTO_STORAGE_KEY,
   MAX_STORED_CANVAS_TILES,
   applyBentoOrder,
+  applyChartKindOverride,
+  balanceCanvasSizes,
   clearBentoState,
+  compatibleChartKinds,
   defaultTileSize,
   extractKpiSummary,
   formatResizeBadge,
   loadBentoState,
   moveIdStep,
   nextBentoSize,
+  normalizeInsightDomain,
   pickDefaultCanvasIds,
   reorderIds,
+  rowsToDrawnChart,
   saveBentoState,
   snapColsToBentoSize,
   snapHeightDeltaToBentoHeight,
@@ -154,6 +159,34 @@ describe("extractKpiSummary", () => {
     expect(summary?.headline).toBe("45,200.5 CAD");
     expect(summary?.currency).toBe("CAD");
   });
+
+  it("replaces raw lowercase 'value' label on Late sales orders and balances the 6 default executive tiles into 6-col rows", () => {
+    const lateItem: InsightInfo = {
+      ...baseInfo,
+      id: "measure_late_orders",
+      title: "Late sales orders",
+      group: "Measures: Sales",
+    };
+    const summary = extractKpiSummary(
+      lateItem,
+      baseResult({ drawn: null, columns: ["value"], rows: [["58"]], row_count: 1 }),
+    );
+    expect(summary?.label).toBe("Open orders past promised date");
+    expect(summary?.sparkline).toEqual([]);
+
+    const defaultSix: InsightInfo[] = [
+      "measure_revenue",
+      "measure_gross_margin",
+      "receivables_to_chase",
+      "measure_orders_booked",
+      "measure_late_orders",
+      "supplier_lead_time",
+    ].map((id) => ({ ...baseInfo, id, title: id }));
+    const balanced = balanceCanvasSizes(defaultSix, {}, {});
+    expect(Object.values(balanced)).toEqual(["m", "m", "m", "m", "m", "m"]);
+    expect(normalizeInsightDomain("QA/QC")).toBe("Quality");
+    expect(normalizeInsightDomain("Quality")).toBe("Quality");
+  });
 });
 
 describe("order and persistence helpers", () => {
@@ -210,5 +243,116 @@ describe("order and persistence helpers", () => {
     const deliberate = Array.from({ length: MAX_STORED_CANVAS_TILES }, (_, i) => `tile_${i + 1}`);
     saveBentoState({ sizes: {}, order: [], hidden: [], canvasIds: [...deliberate, "tile_1"] });
     expect(loadBentoState().canvasIds).toEqual(deliberate);
+  });
+
+  it("persists chartKinds overrides and transforms drawn charts cleanly via applyChartKindOverride", () => {
+    saveBentoState({ sizes: {}, order: [], hidden: [], chartKinds: { t1: "area", t2: "pie", t3: "table" } });
+    expect(loadBentoState().chartKinds).toEqual({ t1: "area", t2: "pie", t3: "table" });
+
+    const baseChart = {
+      kind: "bar" as const,
+      title: "Revenue",
+      x: "month",
+      labels: ["Oct", "Nov"],
+      series: [{ name: "revenue", values: [100, 140] }],
+    };
+    expect(applyChartKindOverride(baseChart, "area").kind).toBe("area");
+    expect(applyChartKindOverride(baseChart, "line").kind).toBe("line");
+    expect(applyChartKindOverride(baseChart, "pie").kind).toBe("pie");
+    expect(applyChartKindOverride(baseChart, "horizontal_bar").spec?.horizontal).toBe(true);
+    expect(applyChartKindOverride(baseChart, "kpi").kind).toBe("kpi");
+    expect(applyChartKindOverride(baseChart, "table").kind).toBe("table");
+    expect(applyChartKindOverride(baseChart, "donut").kind).toBe("donut");
+    expect(applyChartKindOverride(baseChart, "waterfall").kind).toBe("waterfall");
+    expect(applyChartKindOverride(baseChart, "funnel").kind).toBe("funnel");
+    expect(applyChartKindOverride(baseChart, "histogram").kind).toBe("histogram");
+
+    const multiSeries = {
+      ...baseChart,
+      labels: ["Oct", "Nov", "Dec", "Jan"],
+      series: [
+        { name: "revenue", values: [100, 140, 160, 180] },
+        { name: "margin", values: [30, 42, 48, 55] },
+      ],
+    };
+    const stacked = applyChartKindOverride(multiSeries, "stacked_bar");
+    expect(stacked.kind).toBe("bar");
+    expect(stacked.spec?.stacked).toBe(true);
+    const combo = applyChartKindOverride(multiSeries, "combo");
+    expect(combo.kind).toBe("combo");
+    expect(combo.series[0].axis).toBeNull();
+    expect(combo.series[1].axis).toBe("right");
+    const scatter = applyChartKindOverride(multiSeries, "scatter");
+    expect(scatter.kind).toBe("scatter");
+    expect(scatter.xs).toEqual([100, 140, 160, 180]);
+    expect(applyChartKindOverride(multiSeries, "heatmap").kind).toBe("heatmap");
+
+    const kinds = compatibleChartKinds(multiSeries).map((k) => k.kind);
+    expect(kinds).toEqual(
+      expect.arrayContaining(["bar", "horizontal_bar", "stacked_bar", "line", "area", "pie", "donut", "combo", "waterfall", "funnel", "scatter", "heatmap", "histogram", "kpi", "table"]),
+    );
+
+    const negChart = {
+      ...baseChart,
+      series: [{ name: "delta", values: [-10, 20] }],
+    };
+    const negKinds = compatibleChartKinds(negChart).map((k) => k.kind);
+    expect(negKinds).not.toContain("pie");
+    expect(negKinds).not.toContain("donut");
+    expect(negKinds).not.toContain("funnel");
+  });
+
+  it("synthesizes a plottable DrawnChart from any raw tabular result so no tile is locked to table-only", () => {
+    const rawTable = baseResult({
+      drawn: null,
+      columns: ["supplier", "open_value", "open_value_currency"],
+      rows: [
+        ["DSM", "12000", "USD"],
+        ["BASF", "8500", "USD"],
+      ],
+      row_count: 2,
+    });
+    const drawn = rowsToDrawnChart(baseInfo, rawTable);
+    expect(drawn).not.toBeNull();
+    expect(drawn?.kind).toBe("bar");
+    expect(drawn?.labels).toEqual(["DSM", "BASF"]);
+    expect(drawn?.series[0]).toEqual({ name: "open_value", values: [12000, 8500] });
+    expect(drawn?.currency).toBe("USD");
+  });
+
+  it("appends days unit on supplier lead time KPI headlines and prioritizes executive revenue/margin/AR on default canvas", () => {
+    const leadItem: InsightInfo = {
+      ...baseInfo,
+      id: "supplier_lead_time",
+      title: "Supplier lead time: days from PO to first receipt",
+      group: "Purchasing",
+    };
+    const leadResult = baseResult({
+      ...leadItem,
+      drawn: {
+        kind: "bar",
+        title: leadItem.title,
+        x: "supplier",
+        labels: ["Supplier A", "Supplier B"],
+        series: [{ name: "median_days", values: [56, 12] }],
+      },
+    });
+    const kpi = extractKpiSummary(leadItem, leadResult);
+    expect(kpi?.headline).toBe("56 days");
+
+    const catalog: InsightInfo[] = [
+      { ...baseInfo, id: "measure_invoices_issued", group: "Measures: Finance" },
+      { ...baseInfo, id: "measure_batches_produced", group: "Measures: Operations" },
+      { ...baseInfo, id: "measure_revenue", group: "Measures: Finance" },
+      { ...baseInfo, id: "measure_gross_margin", group: "Measures: Finance" },
+      { ...baseInfo, id: "receivables_to_chase", group: "Finance" },
+      { ...baseInfo, id: "measure_orders_booked", group: "Measures: Sales" },
+      { ...baseInfo, id: "measure_late_orders", group: "Measures: Customer Service" },
+      { ...baseInfo, id: "supplier_lead_time", group: "Purchasing" },
+      { ...baseInfo, id: "measure_batches_on_hold", group: "Measures: Quality" },
+    ];
+    const defaults = pickDefaultCanvasIds(catalog, 6);
+    expect(defaults.slice(0, 3)).toEqual(["measure_revenue", "measure_gross_margin", "receivables_to_chase"]);
+    expect(defaults).not.toContain("measure_batches_on_hold");
   });
 });

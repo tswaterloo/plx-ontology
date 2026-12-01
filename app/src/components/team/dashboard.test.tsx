@@ -6,7 +6,8 @@ import type { TeamPerson, TeamView } from "@/lib/types";
 import { PLANNER_INSIGHT, readPlannerAhead, TeamDashboard, WeekTracker, busiest, minutes } from "./dashboard";
 
 const planner = vi.hoisted(() => ({ rows: [] as string[][], people: [] as (string | null)[] }));
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api")>()),
   getInsight: vi.fn(async () => ({ columns: ["person", "department", "open_tasks", "overdue", "overdue_90_days", "person_id"], rows: planner.rows, people: planner.people })),
   getTeamPerson: vi.fn(async (key: string) => ({ person: person(key, "Avery Lindqvist"), items: [], withheld: 0, truncated: false, timeline: [], partners: [] })),
 }));
@@ -123,6 +124,27 @@ describe("Team dashboard", () => {
     fireEvent.change(screen.getByTestId("filter-role"), { target: { value: "" } });
     fireEvent.change(screen.getByTestId("filter-system"), { target: { value: "teams" } });
     expect(names()).toEqual(["Avery Lindqvist"]);
+  });
+
+  it("updates department count, avoids false calendar-disconnected copy on empty filter, and formats closed counts with commas", () => {
+    const rich: TeamView = {
+      ...view,
+      people: [
+        person("k1", "Avery Lindqvist", { team: "Purchasing", alerts_closed: 1200, d7: { mail_sent: 12, meetings: 3 } }),
+        person("k2", "Bea Okafor", { team: "Finance", alerts_closed: 823, d7: { mail_sent: 30 } }),
+      ],
+    };
+    render(<TeamDashboard data={rich} />);
+    const totals = screen.getByTestId("team-totals");
+    expect(totals).toHaveTextContent("2 departments represented");
+    expect(totals).toHaveTextContent("2,023 closed");
+
+    fireEvent.change(screen.getByTestId("filter-team"), { target: { value: "Purchasing" } });
+    expect(totals).toHaveTextContent("1 department represented");
+
+    fireEvent.change(screen.getByLabelText("Find a person"), { target: { value: "zzzz-no-match" } });
+    expect(totals).toHaveTextContent("0 departments represented");
+    expect(totals).not.toHaveTextContent("Calendar meetings not connected");
   });
 
   it("with no team or role on record for anyone, the Team column and the Team and Role filters are left out", () => {
@@ -295,5 +317,28 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
 
     fireEvent.click(within(watchlist).getByRole("button", { name: /Avery Lindqvist/ }));
     await waitFor(() => expect(getTeamPerson).toHaveBeenCalledWith("k1", expect.anything()));
+  });
+
+  it("paints PersonSheet immediately from fallbackPerson while getTeamPerson is still pending", async () => {
+    let resolveDetail!: (v: unknown) => void;
+    vi.mocked(getTeamPerson).mockImplementationOnce(
+      () => new Promise((r) => {
+        resolveDetail = r;
+      }) as never,
+    );
+    render(<TeamDashboard data={view} />);
+    const averyRow = screen.getAllByTestId("team-row").find((r) => r.textContent?.includes("Avery Lindqvist"))!;
+    fireEvent.click(averyRow);
+
+    // Immediately painted on frame 0 — no full-drawer Pending spinner blocking known metrics
+    const sheet = screen.getByTestId("team-person");
+    expect(sheet).toHaveTextContent("Avery Lindqvist");
+    expect(sheet).toHaveTextContent("Purchasing");
+    expect(screen.getByTestId("team-window")).toHaveTextContent("Counts for the last 28 days");
+    expect(screen.getByTestId("team-hours")).toBeTruthy();
+    expect(sheet).toHaveTextContent("Reading open items...");
+
+    resolveDetail({ person: person("k1", "Avery Lindqvist", { team: "Purchasing" }), items: [], withheld: 0, truncated: false, timeline: [], partners: [] });
+    await waitFor(() => expect(sheet).not.toHaveTextContent("Reading open items..."));
   });
 });

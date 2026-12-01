@@ -39,6 +39,16 @@ export function kindOf(system: SourceSystem, title: string): HistoryKind {
 const LINK_KIND: Record<LinkedItem["kind"], HistoryKind | null> = { email: "Mail", teams: "Teams", document: "Files", task: "Tasks", record: null };
 const LINK_SYSTEM: Record<LinkedItem["kind"], SourceSystem> = { email: "Email", teams: "Teams", document: "File", task: "Portal", record: "BC" };
 
+const DEDUPE_LINKED_KINDS: ReadonlySet<HistoryKind> = new Set(["Files", "Mail", "Teams"]);
+
+function normalizedLinkedTitle(title: string): string {
+  return title
+    .replace(/^(?:(?:re|fwd|fw)\s*:\s*)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 export function buildHistory(events: TimelineEvent[], linked: LinkedItem[]): HistoryRow[] {
   const rows: HistoryRow[] = [];
   const day = (at: string | null) => (at ?? "").slice(0, 10);
@@ -50,7 +60,7 @@ export function buildHistory(events: TimelineEvent[], linked: LinkedItem[]): His
     rows.push({ at: e.at ?? null, system: e.system, kind: kindOf(e.system, e.title), title: e.title, summary: e.summary ?? null, source: e.source ?? null, count: 1 });
   }
   // a linked item that is the same source on the same day as a timeline event is that event;
-  // two linked items collapse only when they are the same source at the same moment
+  // two linked items collapse when they are the same source at the same moment
   const linkedSeen = new Set<string>();
   for (const l of linked) {
     const at = l.at ?? null;
@@ -65,7 +75,20 @@ export function buildHistory(events: TimelineEvent[], linked: LinkedItem[]): His
   // dated newest first, then the undated; stable within a day
   rows.sort((a, b) => (a.at && b.at ? b.at.localeCompare(a.at) : a.at ? -1 : b.at ? 1 : 0));
   const out: HistoryRow[] = [];
+  const seenFilesAndThreads = new Map<string, HistoryRow>();
   for (const r of rows) {
+    if (DEDUPE_LINKED_KINDS.has(r.kind)) {
+      const norm = normalizedLinkedTitle(r.title);
+      if (norm) {
+        const key = `${r.system}|${r.kind}|${norm}`;
+        const existing = seenFilesAndThreads.get(key);
+        if (existing) {
+          if (!existing.source && r.source) existing.source = r.source;
+          continue;
+        }
+        seenFilesAndThreads.set(key, r);
+      }
+    }
     const prev = out[out.length - 1];
     if (prev && prev.title === r.title && prev.system === r.system && prev.kind === r.kind && (prev.at ?? "").slice(0, 10) === (r.at ?? "").slice(0, 10) && !r.source && !prev.source) prev.count += 1;
     else out.push(r);

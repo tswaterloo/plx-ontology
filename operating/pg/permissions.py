@@ -51,6 +51,8 @@ from integrations.knowledge_source import is_personal as _personal_namespace
 from integrations.people_exclusion import PeopleExclusion, is_object_id
 from ontology import store_ddl
 from ontology.types import Actor
+from operating import audience_names as _audience_names
+from operating.crypto.audience import token_policy as _token_policy
 from operating.ontology_tools_policy import ReadPolicy
 
 SEARCH_TABLES = ("chunks", "entities")
@@ -181,6 +183,9 @@ def scope_for(policy: Any, actor: Any, audience_keys: Iterable[str], *,
     if not isinstance(exclusion, PeopleExclusion):
         exclusion = PeopleExclusion(unavailable="excluded_people_oids_absent")
     units = units or {}
+    if _audience_names.ACTIVE:
+        # stored tokens (PLX_AUDIENCE_TOKENS): decided as their written keys
+        return _token_scope(policy, actor, audience_keys, units, exclusion)
     allowed: set[str] = set()
     countable: dict[str, str | None] = {}
     for key in audience_keys:
@@ -193,6 +198,62 @@ def scope_for(policy: Any, actor: Any, audience_keys: Iterable[str], *,
         if readable:
             allowed.add(key)
         countable[key] = _label(key, unit) if readable or is_shared(key, unit) else None
+    withheld = WITHHELD_EXCLUSION if exclusion.unavailable else None
+    return SearchScope(tuple(allowed), tuple(policy.held_markings(actor)),
+                       {} if withheld else countable, withheld)
+
+
+_FACTS: list = [None, None]   # [(listing, units, exclusion, names version), facts]
+_FACTS_LOCK = threading.Lock()
+
+
+def _listing_facts(keys: Any, units: Mapping[str, Unit], exclusion: PeopleExclusion
+                   ) -> tuple[tuple[str, str | None, bool], ...]:
+    """Per stored key of a listing, what no reader changes: dropped when it is not a key, a
+    token this process cannot name, or excluded (decided on its written unit); else (key,
+    label, shared). Kept for the same listing, units and exclusion objects and names load
+    (``ScopeCache`` shares one listing among every reader of a write generation), so a
+    reader's scope then costs one policy decision per key."""
+    stamp = (keys, units, exclusion, _audience_names.VERSION)
+    with _FACTS_LOCK:
+        hit = _FACTS[0]
+        if hit is not None and all(a is b for a, b in zip(hit[:3], stamp[:3])) \
+                and hit[3] == stamp[3]:
+            return _FACTS[1]
+    from operating.crypto.audience import written_index
+    resolve = written_index(keys)
+    out = []
+    for key in keys:
+        if not isinstance(key, str) or not key or "*" in key or ":" not in key:
+            continue
+        written = resolve.get(key)
+        if written is None:
+            continue   # a token this process cannot name: neither allowed nor counted
+        unit = units.get(key)
+        if is_excluded(written, unit, exclusion):
+            continue
+        out.append((key, _label(written, unit), is_shared(written, unit)))
+    facts = tuple(out)
+    with _FACTS_LOCK:
+        _FACTS[0], _FACTS[1] = stamp, facts
+    return facts
+
+
+def _token_scope(policy: Any, actor: Any, keys: Any, units: Mapping[str, Unit],
+                 exclusion: PeopleExclusion) -> SearchScope:
+    """``scope_for`` over stored tokens: the exclusion and labels from the written units
+    (``_listing_facts``), the policy (``token_policy``: keyed as stored) on the tokens."""
+    if not isinstance(keys, (list, tuple)):
+        keys = list(keys)
+    policy = _token_policy(policy)
+    may = policy.may_read
+    allowed: set[str] = set()
+    countable: dict[str, str | None] = {}
+    for key, label, shared in _listing_facts(keys, units, exclusion):
+        readable = may(actor, key)
+        if readable:
+            allowed.add(key)
+        countable[key] = label if readable or shared else None
     withheld = WITHHELD_EXCLUSION if exclusion.unavailable else None
     return SearchScope(tuple(allowed), tuple(policy.held_markings(actor)),
                        {} if withheld else countable, withheld)
@@ -247,7 +308,8 @@ def load_exclusion(environ: Mapping[str, str] | None = None) -> PeopleExclusion:
         mtime = Path(path).stat().st_mtime_ns if path else None
     except OSError:
         mtime = -1
-    stamp = (environ.get("PLX_EXCLUDED_PEOPLE_OIDS"), path, mtime)
+    stamp = (environ.get("PLX_EXCLUDED_PEOPLE_OIDS"), path, mtime,
+             environ.get("PLX_EXCLUDED_PEOPLE_CLEAR"))
     with _EXCLUSION_LOCK:
         if _EXCLUSION is None or _EXCLUSION[0] != stamp:
             try:
@@ -286,8 +348,12 @@ def _exclusion_digest(environ: Mapping[str, str] | None, set_part: Any) -> str:
         mtime = Path(path).stat().st_mtime_ns if path else None
     except OSError:
         mtime = -1
-    body = json.dumps([environ.get("PLX_EXCLUDED_PEOPLE_OIDS"), path, mtime,
-                       getattr(guard, "unavailable", None), set_part])
+    clear_env = environ.get("PLX_EXCLUDED_PEOPLE_CLEAR")
+    parts: list[Any] = [environ.get("PLX_EXCLUDED_PEOPLE_OIDS"), path, mtime,
+                        getattr(guard, "unavailable", None), set_part]
+    if clear_env:
+        parts.append(clear_env)
+    body = json.dumps(parts)
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -471,7 +537,9 @@ class ScopeCache:
             self.listings += 1
             self._put(("listing", db, generation), listing)
         # the exclusion set's stamp too: a scope decided before the set grew is not reused
-        key = ("scope", db, generation, _fingerprint(policy, actor), exclusion_set_stamp())
+        excl_stamp = exclusion_set_stamp()
+        excl_key = tuple(excl_stamp) if isinstance(excl_stamp, list) else excl_stamp
+        key = ("scope", db, generation, _fingerprint(policy, actor), excl_key)
         scope = self._get(key, exclusion)
         if scope is None:
             scope = scope_for(policy, actor, listing[0], units=listing[1], exclusion=exclusion)

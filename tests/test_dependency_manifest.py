@@ -28,6 +28,8 @@ IMPORT_TO_DIST = {
     "transformers": "transformers", "sentence_transformers": "sentence-transformers",
     "vllm": "vllm",  # the GPU OCR worker, on a GPU host only (requirements-gpu-ocr.txt)
     "docx": "python-docx", "pptx": "python-pptx", "mypy": "mypy",
+    "cryptography": "cryptography",  # operating/crypto (data-level protection)
+    "orjson": "orjson",  # operator_api/app.py (fast JSON response serialization)
     "azure": "azure-eventhub",  # the only azure.* import: integrations/graph_notifications.py
 }
 # A submodule import that needs another distribution at import time (the module raises

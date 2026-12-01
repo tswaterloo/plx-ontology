@@ -36,6 +36,14 @@ NOT_DECLARED = {
     # the stored plan sections: the same, one small table swapped in beside the served one
     "operating/pg/plan_sections.py",
     "operating/ai_watcher.py", "operating/proactive_engine.py", "operating/pg/migrate.py",
+    # Postgres, not a SQLite store: the comms key table an ops step makes (never a migration),
+    # and the OFF/ON comparison's own schemas on a Spark copy, dropped at its end
+    "operating/crypto/comms_setup.py", "tools/comms_crypto_compare.py",
+    "tools/comms_crypto_layouts.py",
+    # Postgres, not SQLite stores: the data-protection conversion and coverage tools, the vault
+    # database's own setup, and two comparison/prototype tools that run on Spark copies
+    "operating/crypto/convert.py", "operating/crypto/coverage.py", "operating/crypto/vault_pg.py",
+    "tools/audience_door_compare.py", "tools/crypto_pg_proto/run_proto.py",
     # the proactive engine's Postgres read attach (``_attach_postgres``), split out of it
     "operating/proactive_engine_inbox.py",
     # build-side projection stores added by migration-next (scratch SQLite the build writes and drops)

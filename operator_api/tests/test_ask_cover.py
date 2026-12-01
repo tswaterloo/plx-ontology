@@ -299,6 +299,68 @@ class CoverTests(unittest.TestCase):
         self.assertEqual(timed.final_text, written)
         self.assertEqual(timed.usage["cover_repair"], "timeout")
 
+    def test_cover_repair_rejects_broken_refs_so_question_mark_never_leaks(self):
+        """Post-cover_repair print_refs guard: if a cover patch or whole-answer rewrite
+        introduces an unresolvable {{...}} reference that would print as [?], reject it
+        and preserve the pre-cover valid text."""
+        from dataclasses import dataclass, field
+        from operator_api import ask_refs, simple_ask as sa
+
+        @dataclass
+        class FakeRun:
+            final_text: str
+            events: list = field(default_factory=list)
+            usage: dict = field(default_factory=dict)
+
+        rid = "sql://0123456789abcdef0123"
+        sql_ev = {
+            "type": "tool_call",
+            "name": "plx.sql",
+            "arguments": {"sql": "SELECT n FROM t"},
+            "result": json.dumps({
+                "result": rid,
+                "columns": ["n"],
+                "rows": [{"cite": "c1", "cells": [5]}],
+                "row_count": 1,
+                "profile": {"rows": 1, "exact": True,
+                            "columns": [{"column": "n", "sum": "5"}]},
+            }),
+        }
+        written = f"Intro. There are {{{{count({rid})}}}} open items. Tail."
+        sent = f"There are {{{{count({rid})}}}} open items."
+        start = written.index(sent)
+        p = [ask_patch.Patch(start, start + len(sent), sent, "scope")]
+        first = FakeRun(final_text=written, events=[sql_ev], usage={"subtype": "success"})
+
+        # patched_cover: broken {{count(sql://deadbeefdeadbeefdead)}} is rejected; pre-cover kept
+        bad_patch = sa.patched_cover(
+            first,
+            FakeRun(final_text="1. There are {{count(sql://deadbeefdeadbeefdead)}} open items."),
+            p,
+            written,
+        )
+        self.assertEqual(bad_patch.final_text, written)
+        self.assertEqual(bad_patch.usage["cover_repair"], "rejected_bad_refs")
+        printed, bad = ask_refs.print_refs(bad_patch.final_text, bad_patch.events)
+        self.assertEqual(bad, [])
+        self.assertNotIn("[?]", printed)
+
+        # covered: whole-answer rewrite with broken ref is rejected; pre-cover text kept
+        bad_whole = sa.covered(
+            first,
+            FakeRun(final_text="Revised total: {{sum(sql://deadbeefdeadbeefdead.total, CAD)}}."),
+        )
+        self.assertEqual(bad_whole.final_text, written)
+        self.assertEqual(bad_whole.usage["cover_repair"], "rejected_bad_refs")
+
+        # covered_retry: retry introducing a broken ref is rejected; previous text kept
+        bad_retry = sa.covered_retry(
+            first,
+            FakeRun(final_text="Standalone total: {{sum(sql://deadbeefdeadbeefdead.total, CAD)}}."),
+        )
+        self.assertEqual(bad_retry.final_text, written)
+        self.assertEqual(bad_retry.usage["cover_retry"], "rejected_bad_refs")
+
     def test_warm_turn_bounds_cover_repair_timeout_and_keeps_answer(self):
         """A hung cover_repair turn must time out at cover_repair_seconds and preserve the
         already-complete answer instead of stalling for 60 s."""
@@ -376,11 +438,11 @@ class CoverTests(unittest.TestCase):
         self.assertEqual(captured["effort"], "low")
         self.assertEqual(captured["seconds"], ac.SECONDS)
         self.assertEqual(captured["feature"], ac.FEATURE)
-        self.assertEqual(captured["model"], "haiku")
+        self.assertEqual(captured["model"], "claude-sonnet-5-5")
         self.assertEqual(captured["system_prompt"], ac.PROMPT)
         self.assertEqual(captured["caller"], "operator_api.ask_cover")
-        with mock.patch.dict("os.environ", {ac.MODEL_ENV: "sonnet"}):
-            self.assertEqual(ac.model(), "sonnet")
+        with mock.patch.dict("os.environ", {ac.MODEL_ENV: "opus"}):
+            self.assertEqual(ac.model(), "opus")
 
     def test_needs_sync_check_skips_low_risk_and_triggers_on_risky_or_untraced_answers(self):
         complete_sql = {
@@ -509,6 +571,35 @@ class CoverTests(unittest.TestCase):
         self.assertIn("widened: also items holding some words", prompt)
         self.assertIn("UNTRACED FIGURES", prompt)
         self.assertIn("20311", prompt)
+
+    def test_needs_sync_check_defers_complete_rankings_and_totals_but_syncs_absence_claims(self):
+        agg_sql = {
+            "type": "tool_call",
+            "name": "plx.sql",
+            "arguments": {"sql": "SELECT customer, SUM(amount) AS total FROM invoices GROUP BY 1"},
+            "result": json.dumps({
+                "result": "sql://" + "d" * 20,
+                "columns": ["customer", "total"],
+                "rows": [{"cite": "c", "cells": ["Acme", "1000"]}],
+                "row_count": 1,
+                "profile": {"rows": 1, "limit_hit": False, "grouped_by": ["customer"], "columns": []},
+            }),
+        }
+        sync_total, reason_total = ac.needs_sync_check(
+            "Both currencies show totals; the largest top 5 accounts are listed below.", [agg_sql])
+        self.assertFalse(sync_total)
+        self.assertEqual(reason_total, "low_risk_reads_complete")
+
+        sync_abs, reason_abs = ac.needs_sync_check(
+            "There are no open orders and only 2 invoices were billed.", [agg_sql])
+        self.assertTrue(sync_abs)
+        self.assertEqual(reason_abs, "scoped_universal_or_aggregate")
+
+    def test_meta_framing_catches_legs_redirection_narration(self):
+        self.assertTrue(ac.meta_framing(
+            "The step that records a question's parts isn't available to me in this session.\n"
+            "Nothing was left unread, so the answer is the same:\nWe have 590 open orders."))
+        self.assertFalse(ac.meta_framing("We have 590 open sales orders of record."))
 
 
 if __name__ == "__main__":

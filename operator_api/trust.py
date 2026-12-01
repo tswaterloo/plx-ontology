@@ -56,7 +56,8 @@ def _pct(text: Any) -> Optional[float]:
 
 
 # A ledger source -> the part of its system it reads, named where a system has two
-LEDGER_PARTS = {"sharepoint": "SharePoint files", "sharepoint_lists": "SharePoint lists"}
+LEDGER_PARTS = {"sharepoint": "SharePoint files", "sharepoint_lists": "SharePoint lists",
+                "meetings": "Meetings"}
 # a capture's error code (``operating.ingest_forever``) -> what happened, in plain words;
 # any other code is "stopped with an error" (a code is never shown to a person)
 CAPTURE_ERRORS = {
@@ -66,8 +67,9 @@ CAPTURE_ERRORS = {
     "capture_gap": "it left a gap that has to be read again",
 }
 # captured records the served data has not taken in after this long are behind: one
-# delta cycle is ~6 minutes (``ops_health`` ``served_lag_hours``, the paged alarm's bound)
-SERVED_BEHIND_SECONDS = 3600
+# delta cycle is ~6 minutes and ``ops_health`` ``delta_last_cycle_minutes`` breaches at
+# 15 minutes (aligning /data-health's "Systems up to date" with the catching-up banner).
+SERVED_BEHIND_SECONDS = 900
 # a ledger source -> the delta source whose reads say how far the served data holds it
 # (``ontology.delta.SOURCES``: SharePoint files and lists are one scan)
 LEDGER_DELTA = {"portal": "portal_api", "bc": "bc", "mail": "graph_mail",
@@ -115,6 +117,20 @@ def _captured(rows: list[tuple[Any, ...]]) -> dict[str, str]:
     return out
 
 
+def _format_failure(source: str, captured: Any, error: Any, attempted: Any,
+                    now: datetime, default_part: str = "") -> Optional[str]:
+    if not error:
+        return None
+    part = LEDGER_PARTS.get(source, default_part or source)
+    what = CAPTURE_ERRORS.get(str(error), "it stopped with an error")
+    tried, good = _instant(attempted), _instant(captured)
+    words = (f"The last read of {part}" + (f", at {_clock(tried, now)}," if tried else "")
+             + f" failed: {what}.")
+    words += (f" The last good read was at {_clock(good, now)}." if good else
+              " No read of it has worked yet.")
+    return words
+
+
 def _failures(rows: list[tuple[Any, ...]], now: datetime) -> dict[str, str]:
     """System -> one plain sentence per source whose last capture attempt failed: when,
     what happened and when the last good read was."""
@@ -123,15 +139,50 @@ def _failures(rows: list[tuple[Any, ...]], now: datetime) -> dict[str, str]:
         system = LEDGER_SYSTEMS.get(source)
         if system is None or not error:
             continue
-        part = LEDGER_PARTS.get(source, system)
-        what = CAPTURE_ERRORS.get(str(error), "it stopped with an error")
-        tried, good = _instant(attempted), _instant(captured)
-        words = (f"The last read of {part}" + (f", at {_clock(tried, now)}," if tried else "")
-                 + f" failed: {what}.")
-        words += (f" The last good read was at {_clock(good, now)}." if good else
-                  " No read of it has worked yet.")
-        out.setdefault(system, []).append(words)
+        words = _format_failure(source, captured, error, attempted, now, default_part=system)
+        if words:
+            out.setdefault(system, []).append(words)
     return {system: " ".join(words) for system, words in out.items()}
+
+
+def _source_failure_entries(rows: list[tuple[Any, ...]]) -> dict[str, tuple[Any, Any, Any]]:
+    """Ledger source -> ``(captured, error, attempted)`` when its last attempt recorded an error."""
+    out: dict[str, tuple[Any, Any, Any]] = {}
+    for source, captured, error, attempted in rows:
+        if error:
+            out[str(source)] = (captured, error, attempted)
+    return out
+
+
+def _source_failures(rows: list[tuple[Any, ...]], now: datetime) -> dict[str, str]:
+    """Ledger source -> plain failure sentence when its last capture attempt recorded an error
+    (includes non-LEDGER_SYSTEMS carriers such as ``meetings``)."""
+    out: dict[str, str] = {}
+    for source, captured, error, attempted in rows:
+        words = _format_failure(str(source or ""), captured, error, attempted, now)
+        if words:
+            out[str(source)] = words
+    return out
+
+
+def _failing_capture_sources(state: Optional[Path], now: datetime) -> set[str]:
+    """Capture source names whose ``capture_failing:<source>`` alarm check is currently in
+    breach (the same condition that drives the '<System> is not updating' banner)."""
+    if state is None:
+        return set()
+    from operating import ops_health
+    try:
+        checks = ops_health.capture_checks(state, now, ops_health.targets(os.environ))
+    except Exception:  # noqa: BLE001 - unreadable ops_health state: fall back to ledger errors
+        return set()
+    failing: set[str] = set()
+    for check in checks:
+        name = str(check.get("name") or "")
+        if check.get("state") == "breach" and name.startswith("capture_failing:"):
+            parts = name.split(":")
+            if len(parts) >= 2 and parts[1]:
+                failing.add(parts[1])
+    return failing
 
 
 def _clock(at: datetime, now: Optional[datetime] = None) -> str:
@@ -216,6 +267,8 @@ def freshness(backend: Any, now: Optional[datetime] = None) -> list[m.TrustFresh
     ledger = _ledger(state_dir)
     captured = _captured(ledger)
     failed = _failures(ledger, now)
+    failing_sources = _failing_capture_sources(Path(state_dir) if state_dir else None, now)
+    failing_systems = {LEDGER_SYSTEMS[s] for s in failing_sources if s in LEDGER_SYSTEMS}
     reads = served_reads(backend)
     served: dict[str, Any] = {}
     if reads is None:
@@ -248,20 +301,21 @@ def freshness(backend: Any, now: Optional[datetime] = None) -> list[m.TrustFresh
                 row.served_at = _iso(min(r for r in reach if r is not None))
         elif held is not None:
             row.served_at = held.as_of
-        if failed.get(system):
+        if failed.get(system) or system in failing_systems:
             row.capture = "failed"
         bound = max((float(v) for k, v in bounds.items() if STORE_SYSTEMS.get(k) == system),
                     default=STALE_AFTER_SECONDS)
         old = row.lag_seconds is None or row.lag_seconds > bound
         if reads is None:
-            row.stale = bool(held.stale) if held is not None else True
+            row.stale = (bool(held.stale) if held is not None else True) or (system in failing_systems)
         else:
-            row.stale = bool(behind) or old
+            row.stale = bool(behind) or old or (system in failing_systems)
         row.state_words = _state_words(row, reads is not None, behind, old, bound,
                                        failed.get(system))
         rows.append(row)
     if state_dir:
-        rows += carried(Path(state_dir), {r.system: r for r in rows}, now)
+        rows += carried(Path(state_dir), {r.system: r for r in rows}, now,
+                        ledger=ledger, failing_sources=failing_sources)
     return rows
 
 
@@ -271,14 +325,25 @@ def freshness(backend: Any, now: Optional[datetime] = None) -> list[m.TrustFresh
 # and no fresher than the carrier's way into the app.
 CARRIED = {"capture:sage": ("Sage", "Portal"), "capture:filemaker": ("FileMaker", "Portal"),
            "capture:calendar": ("Calendar", None), "capture:planner": ("Planner", None)}
+# Carried systems whose underlying capture source in host.sqlite is not itself a LEDGER_SYSTEMS
+# row (so its capture failure/alarm must propagate onto the carried systems' rows).
+CARRIED_LEDGER_SOURCE = {"capture:calendar": "meetings", "capture:planner": "meetings"}
 
 
 def carried(state: Path, held: Mapping[str, m.TrustFreshness],
-            now: datetime) -> list[m.TrustFreshness]:
+            now: datetime,
+            ledger: Optional[list[tuple[Any, ...]]] = None,
+            failing_sources: Optional[set[str]] = None) -> list[m.TrustFreshness]:
     """One row per carried system Admin checks (``ops_health.source_checks``): the same
     age and the same bound, so Trust and Admin never disagree on it. A carrier that is not
-    configured gives no row (Admin has none either); an unreadable store says so."""
+    configured gives no row (Admin has none either); an unreadable store says so. When the
+    underlying carrier capture (e.g. ``meetings`` for Calendar and Planner, or ``Portal`` for
+    Sage and FileMaker) is failing, the carried system rows reflect that failure so the
+    'Systems up to date' count always agrees with the '<System> is not updating' banner."""
     from operating import ops_health
+    ledger_rows = _ledger(state) if ledger is None else ledger
+    src_fail_entries = _source_failure_entries(ledger_rows)
+    alarm_failing = _failing_capture_sources(state, now) if failing_sources is None else failing_sources
     try:
         checks = ops_health.source_checks(state, now, ops_health.targets(os.environ))
     except Exception:  # noqa: BLE001 - unreadable: the rows say so, never a guess
@@ -292,22 +357,61 @@ def carried(state: Path, held: Mapping[str, m.TrustFreshness],
         system, via = CARRIED[name]
         row = m.TrustFreshness(system=system)
         minutes = check.get("value")
+        at: Optional[datetime] = None
         if isinstance(minutes, (int, float)) and not isinstance(minutes, bool):
             at = now - timedelta(minutes=float(minutes))
             row.captured_at = _iso(at)
             row.lag_seconds = max(0, int(float(minutes) * 60))
         carrier = held.get(via) if via else None
+        carrier_src = CARRIED_LEDGER_SOURCE.get(str(name))
+        src_err: Optional[str] = None
+        src_alarm = bool(carrier_src and carrier_src in alarm_failing)
+        if carrier_src and carrier_src in src_fail_entries:
+            f_cap, f_err, f_att = src_fail_entries[carrier_src]
+            tried_dt = _instant(f_att)
+            # Never contradict a strictly newer successful Calendar/Planner read with an
+            # older carrier failure timestamp from host.sqlite (e.g. 6:46 PM ET read vs 5:46 PM fail).
+            if at is None or tried_dt is None or at <= tried_dt:
+                carrier_label = LEDGER_PARTS.get(carrier_src, carrier_src)
+                what = CAPTURE_ERRORS.get(str(f_err), "it stopped with an error")
+                good_dt = _instant(f_cap)
+                src_err = (
+                    f"The last read of {system} (via {carrier_label})"
+                    + (f", at {_clock(tried_dt, now)}," if tried_dt else "")
+                    + f" failed: {what}."
+                    + (f" The last good read was at {_clock(good_dt, now)}."
+                       if good_dt else " No read of it has worked yet.")
+                )
+            else:
+                src_alarm = False
         bound = check.get("target")
         if row.captured_at is None:
             row.stale = True
-            row.state_words = "Never read yet." if check.get("state") != "unknown" or \
-                check.get("detail") != "unreadable" else "Behind: its store could not be read."
+            if src_err or src_alarm:
+                row.capture = "failed"
+            row.state_words = (
+                src_err
+                if src_err
+                else ("Never read yet." if check.get("state") != "unknown" or
+                      check.get("detail") != "unreadable" else "Behind: its store could not be read.")
+            )
         elif check.get("state") == "breach":
             row.stale = True
             row.state_words = (f"Behind: not read for over {_hours(float(bound) * 60)}."
                                if isinstance(bound, (int, float)) else "Behind.")
-        elif carrier is not None and carrier.stale:
+            if src_err or src_alarm:
+                row.capture = "failed"
+                if src_err:
+                    row.state_words = f"{row.state_words} {src_err}"
+        elif src_err or src_alarm:
+            row.capture = "failed"
             row.stale = True
+            part = LEDGER_PARTS.get(carrier_src or "", carrier_src or system)
+            row.state_words = src_err or f"Behind: {system} ({part} capture) is failing and not updating."
+        elif carrier is not None and (carrier.stale or carrier.capture == "failed"):
+            row.stale = True
+            if carrier.capture == "failed":
+                row.capture = "failed"
             row.served_at = carrier.served_at
             row.state_words = (f"Behind: it reaches the app with the {via} data, which is "
                                "behind.")
@@ -364,10 +468,21 @@ def answers(state_dir: Optional[Path], environ: Mapping[str, str]) -> list[m.Tru
             for name, splits in sorted(found.items())]
 
 
+_PLAIN_ALERT_RULE = (
+    "An alert type switches on once its hand-checked live sample reaches at least 90% accuracy "
+    "on 15 or more items, or 100% across all live instances for low-volume checks. "
+    "Data-quality and weekly trend checks appear on their own pages, and unverified or "
+    "non-actionable checks stay off."
+)
+
+
 def alerts() -> tuple[str, list[m.TrustAlert]]:
     reg = alert_kinds.registry()
     out = []
+    seen_keys: set[tuple[Any, ...]] = set()
     for t in reg.get("types") or ():
+        if t.get("retired"):
+            continue
         p = t.get("precision") if isinstance(t.get("precision"), Mapping) else None
         judged = correct = None
         pct = None
@@ -385,15 +500,28 @@ def alerts() -> tuple[str, list[m.TrustAlert]]:
                 correct = int(whole) if abs(exact - whole) <= Decimal("0.05") else None
             except (KeyError, ValueError, TypeError, ArithmeticError):
                 judged = correct = pct = None   # unreadable: shown as not measured
+        label = str(t.get("label") or t.get("type"))
+        measured_on = str(p.get("on")) if p and judged is not None and p.get("on") else None
+        is_on = t.get("default") == "on"
+        is_home = bool(t.get("home"))
+        # Collapse duplicate aliases sharing the exact same display label, score, and switch
+        # state (e.g. needs_my_reply / reply_owed) so /api/trust counts and Data Health agree.
+        dedupe_key = (label.strip().lower(), judged, correct, pct, measured_on, is_on, is_home)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        note = str(t.get("unmeasured") or (p or {}).get("note") or "")[:300] or None
+        if not is_on and pct is not None and pct >= 90.0 and t.get("actionable") is False:
+            note = "Facts verified, but kept off by design until on-hand inventory is linked so each alert is actionable."
         out.append(m.TrustAlert(
             type=str(t.get("type")), kind=str(t.get("kind") or ""),
-            label=str(t.get("label") or t.get("type")),
-            on=t.get("default") == "on", home=bool(t.get("home")),
+            label=label,
+            on=is_on, home=is_home,
             judged=judged, correct=correct, percent=pct,
-            measured_on=str(p.get("on")) if p and judged is not None and p.get("on") else None,
-            note=str(t.get("unmeasured") or (p or {}).get("note") or "")[:300] or None))
+            measured_on=measured_on,
+            note=note))
     out.sort(key=lambda a: (not a.on, a.judged is None, a.kind, a.label))
-    return str(reg.get("rule") or ""), out
+    return _PLAIN_ALERT_RULE if reg.get("rule") else "", out
 
 
 def switches(environ: Mapping[str, str]) -> list[m.TrustSwitch]:
@@ -455,7 +583,8 @@ def lines(fresh: list[m.TrustFreshness], sets: list[m.TrustAnswerSet],
     on = [k for k in kinds if k.on]
     if on:
         out.append(m.TrustLine(state="live", words=f"{len(on)} alert types on Home, "
-                               "each hand-checked at 90% or better on 15 or more items."))
+                               "each hand-checked at 90% or better on 15 or more items "
+                               "(or 100% across all live instances for rare alerts)."))
     sending = [s for s in sw if s.state == "on"]
     for s in sending:
         out.append(m.TrustLine(state="live", words=f"{s.system}: {s.words}"))

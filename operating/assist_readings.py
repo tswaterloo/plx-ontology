@@ -59,6 +59,7 @@ Evidence: isolated-fixture (``operating/tests/test_assist_readings.py``: the mai
 fixture's real capture, people exclusion and guarded views, a stand-in model) and the live
 counts in MASTER."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import concurrent.futures as cf
@@ -75,6 +76,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating.crypto import app_seal
 from operating.pg import business_views as bv
 
 log = logging.getLogger(__name__)
@@ -97,9 +99,9 @@ FRESH_DAYS = 3            # newer: read first at once; older: the backlog, newes
 # The model's window: a message is read whole; one longer than the window is read in pages
 # (``paged``) and the pages' readings merged, said in text_basis (never cut):
 MODEL_WINDOW_CHARS = 400000   # of one message's own text per call (the model's window, with room)
-EARLIER_MAX_MESSAGES = 12     # at most this many earlier thread messages sent per reading
-EARLIER_MAX_CHARS = 8_000     # total character cap for earlier thread context per reading
-THREAD_HISTORY_LIMIT = 20     # per-thread/chat row cap loaded from PG in thread_rows()
+EARLIER_MAX_MESSAGES = 40     # at most this many earlier thread messages sent per reading
+EARLIER_MAX_CHARS = 32_000    # total character cap for earlier thread context per reading
+THREAD_HISTORY_LIMIT = 50     # per-thread/chat row cap loaded from PG in thread_rows()
 OWN_TEXT_CHARS = MODEL_WINDOW_CHARS
 TEXT_READ = 2 ** 30       # of the stored text read to find its own part: all of it
 BATCH = 8                 # messages per model call
@@ -195,6 +197,11 @@ def ensure(conn: Any, s: str = SCHEMA) -> str:
                                         ).fetchone()[0]:
             for stmt in comms_findings.feed_ddl():
                 conn.execute(stmt)
+        if s == SCHEMA and app_seal.reading() and not conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = %s::regclass AND "
+                "attname = 'message_key' AND NOT attisdropped)", (comms_findings.FEED,)).fetchone()[0]:
+            for stmt in comms_findings.feed_key_ddl():
+                conn.execute(stmt)
         comms_findings.create_view(conn)
     return s
 
@@ -239,7 +246,7 @@ def candidates_sql(s: str, view: str, *, count: bool = False, stored: bool = Tru
             "customer, bool_or(e.is_bulk OR coalesce(e.bulk_sender, false)) AS bulk, "
             f"bool_and({_rule('e')}) AS door, (array_agg(e.handle ORDER BY e.handle))[1] AS "
             "handle, (array_agg(e.object_ids[1] ORDER BY e.handle))[1] AS oid "
-            f"FROM {s}.emails e WHERE e.received_at >= %(since)s AND e.received_at < %(until)s "
+            f"FROM {_comms_rel('emails', schema=s)} e WHERE e.received_at >= %(since)s AND e.received_at < %(until)s "
             f"AND {_due_to_read(key, view, stored)} GROUP BY {key}")
     else:
         inner = (
@@ -257,7 +264,7 @@ def candidates_sql(s: str, view: str, *, count: bool = False, stored: bool = Tru
             "lower(split_part(t.sender, '@', 2)) = ANY(%(ours)s::text[]) "
             "ELSE lower(coalesce(t.sender, '')) = ANY(%(pids)s::text[]) END AS from_us, "
             f"cardinality(t.customers) > 0 AS customer, false AS bulk, ({_rule('t')}) AS door, "
-            f"t.handle, t.object_ids[1] AS oid FROM {s}.teams_messages t WHERE t.created_at >= "
+            f"t.handle, t.object_ids[1] AS oid FROM {_comms_rel('teams_messages', schema=s)} t WHERE t.created_at >= "
             f"%(since)s AND t.created_at < %(until)s AND {_due_to_read('t.handle', view, stored)}")
     if count:
         return f"SELECT count(*), count(*) FILTER (WHERE NOT door) FROM ({inner}) c"
@@ -284,7 +291,10 @@ def message_texts(pg: Any, wanted: Sequence[tuple[str, str]]
     out: dict[tuple[str, str], tuple[Optional[str], str]] = {p: (None, "no_text") for p in pairs}
     if not pairs:
         return out
-    rows = pg.execute(TEXT_SQL, {"h": [h for h, _o in pairs], "o": [o for _h, o in pairs],
+    from operating.crypto import comms
+    comms.attach(pg)   # comms switch not off: the session opens sealed text
+    rows = pg.execute(TEXT_SQL.replace("c.start, c.body FROM", "c.start, "
+                                       + comms.body_col("c.body", "c.chunk_id") + " FROM", 1), {"h": [h for h, _o in pairs], "o": [o for _h, o in pairs],
                                  "upto": TEXT_READ}).fetchall()
     grouped: dict[tuple[str, str], list] = {}
     for h, o, fid, marks, start, body in rows:
@@ -718,7 +728,7 @@ def thread_rows(pg: Any, s: str, page: Sequence[Mapping[str, Any]], covered: int
                 "(array_agg(e.handle ORDER BY e.handle))[1] AS handle, "
                 "(array_agg(e.object_ids[1] ORDER BY e.handle))[1] AS obj, "
                 "ROW_NUMBER() OVER (PARTITION BY e.thread ORDER BY min(e.received_at) DESC) AS rn "
-                f"FROM {s}.emails e WHERE e.thread = ANY(%(t)s) AND {_rule('e')} GROUP BY 1, 2"
+                f"FROM {_comms_rel('emails', schema=s)} e WHERE e.thread = ANY(%(t)s) AND {_rule('e')} GROUP BY 1, 2"
                 ") sub WHERE rn <= %(lim)s ORDER BY received_at DESC"
             )
         else:
@@ -726,7 +736,7 @@ def thread_rows(pg: Any, s: str, page: Sequence[Mapping[str, Any]], covered: int
                 "SELECT chat, handle, created_at, sender, handle, obj FROM ("
                 "SELECT t.chat, t.handle, t.created_at, t.sender, t.object_ids[1] AS obj, "
                 "ROW_NUMBER() OVER (PARTITION BY t.chat ORDER BY t.created_at DESC) AS rn "
-                f"FROM {s}.teams_messages t WHERE t.chat = ANY(%(t)s) AND {_rule('t')}"
+                f"FROM {_comms_rel('teams_messages', schema=s)} t WHERE t.chat = ANY(%(t)s) AND {_rule('t')}"
                 ") sub WHERE rn <= %(lim)s ORDER BY created_at DESC"
             )
         for thread, *row in pg.execute(sql, {"t": threads, "covered": covered,
@@ -1086,6 +1096,24 @@ def _row(row: Mapping[str, Any]) -> dict[str, Any]:
     return vals
 
 
+def audiences(pg: Any, rows: Sequence[Mapping[str, Any]]) -> list[list[str]]:
+    """For each reading, the audience keys (``audience_keys[1]``) of every copy of its message
+    still in the business tables (one per mailbox the message is kept in; [] when none is):
+    the key scope its sealed fields take is that copy set's (``app_seal.copy_source``: one
+    copy, its own audience; several, the set's, which a reader of any of them opens)."""
+    want: dict[str, set[str]] = {r["source"]: set() for r in rows}
+    for r in rows:
+        want[r["source"]].update(h for h in (r.get("handles") or []) if h)
+    found: dict[tuple[str, str], Optional[str]] = {}
+    for view, handles in want.items():
+        if handles:
+            found.update({(view, h): a for h, a in pg.execute(
+                f"SELECT handle, audience_keys[1] FROM biz.{view} WHERE handle = ANY(%s)",
+                (sorted(handles),)).fetchall()})
+    return [sorted({found[(r["source"], h)] for h in (r.get("handles") or [])
+                    if found.get((r["source"], h))}) for r in rows]
+
+
 def put_rows(pg: Any, rows: Sequence[Mapping[str, Any]]) -> None:
     """Upsert readings, one statement for all of them (one row per message key; a later row
     for the same key in ``rows`` wins). A failure adds an attempt to the failure it replaces;
@@ -1094,6 +1122,10 @@ def put_rows(pg: Any, rows: Sequence[Mapping[str, Any]]) -> None:
     keyed: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         keyed[(r["source"], r["message_key"])] = _row(r)
+    if app_seal.mode() == "on":   # sealed under each message's audience (app_seal); off: as is
+        vals = list(keyed.values())
+        sealed = app_seal.seal_rows(f"assist.{TABLE}", vals, audiences(pg, vals))
+        keyed = {(r["source"], r["message_key"]): r for r in sealed}
     t = f"{SCHEMA}.{TABLE}"
     cols = ", ".join(COLUMNS)
     sets = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS

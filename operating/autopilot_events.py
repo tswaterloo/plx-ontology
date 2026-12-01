@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _body
 from collections import Counter, defaultdict
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -159,13 +161,15 @@ def approvals_cleared(st: Any, events: list[dict[str, Any]], people: Any,
                 except (ValueError, IndexError):
                     key = {}
                 key = key if isinstance(key, dict) else {}
-                raw = capture_rows(reader.conn, key.get("scope"), key.get("id"))
-                if raw is not None and (
-                        not mc_clear(people, raw[0] or unit, raw[1], raw[2])
-                        or gate_closure(reader.conn, key["scope"], raw[1].get("task_id"),
-                                        f"{key['scope']}/approvals/{key['id']}", people,
-                                        raw[2]) is None):
-                    withheld.add(id(e))
+                cm = reader.connect() if hasattr(reader, "connect") else contextlib.nullcontext(reader.conn)
+                with cm as mc_conn:
+                    raw = capture_rows(mc_conn, key.get("scope"), key.get("id"))
+                    if raw is not None and (
+                            not mc_clear(people, raw[0] or unit, raw[1], raw[2])
+                            or gate_closure(mc_conn, key["scope"], raw[1].get("task_id"),
+                                            f"{key['scope']}/approvals/{key['id']}", people,
+                                            raw[2]) is None):
+                        withheld.add(id(e))
     except Exception:  # noqa: BLE001 - an exclusion that cannot decide withholds
         withheld = {id(e) for e in gates}
     if withheld:
@@ -459,7 +463,8 @@ def teams_bodies(st: Any, handles: Sequence[str]) -> dict[str, str]:
     try:
         for start in range(0, len(handles), 500):
             for handle, at, body in st.conn.execute(
-                    "SELECT f.citation, k.start, k.body FROM text_fields f JOIN text_chunks k "
+                    f"SELECT f.citation, k.start, {_body('k.body', 'k.chunk_id')} FROM "
+                    "text_fields f JOIN text_chunks k "
                     "ON k.field_id = f.field_id WHERE f.citation IN (SELECT value FROM "
                     "json_each(?)) AND f.field_path = ? ORDER BY f.citation, k.start",
                     (json.dumps(handles[start:start + 500]), TEAMS_BODY)):

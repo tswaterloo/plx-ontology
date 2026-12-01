@@ -12,6 +12,9 @@ export function splitReference(message: string): { text: string; reference: stri
   return { text, reference: m[1] };
 }
 
+const RATE_LIMIT_RE =
+  /asking again before then will not help|wait until\b.*\bbefore asking|\b(?:usage|rate|daily)\s+limit\b|\bquota\s+(?:reached|exceeded)\b/i;
+
 /** Plain-language error block with an optional retry; an incident id moves to a "Reference" line. */
 export function ErrorNotice({
   message,
@@ -27,8 +30,8 @@ export function ErrorNotice({
 }) {
   const { text: rawText, reference } = splitReference(message);
   const text = humanizeIsoTimestamps(rawText);
-  // a missing record or a refused access is the same on a second try: no "Try again" for those
-  const retry = FINAL_ERRORS.has(text) ? undefined : onRetry;
+  // a missing record, refused access, or active usage/rate limit is the same on a second try: no "Try again"
+  const retry = FINAL_ERRORS.has(text) || RATE_LIMIT_RE.test(text) ? undefined : onRetry;
   // viewing as someone, a page outside My work, alerts and drafts says so as a note, not an error
   const tone = ACCESS_NOTES.has(text) ? "info" : asked;
   return (

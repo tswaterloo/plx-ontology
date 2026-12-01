@@ -30,10 +30,13 @@ SPEC = {
 }
 
 
+_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+
+
 def tools(backend: Any, reader: Any) -> list[Any]:
-    """``plx.insight`` bound to ``reader``; none while the flag is off or the backend has no
-    Insights."""
-    if os.environ.get(FLAG) != "1" or not callable(getattr(backend, "insight_result", None)):
+    """``plx.insight`` bound to ``reader``; on by default unless opted out via
+    ``PLX_ASK_INSIGHT_TOOL=0|off`` or when the backend has no Insights."""
+    if (os.environ.get(FLAG) or "").strip().lower() in _OFF_VALUES or not callable(getattr(backend, "insight_result", None)):
         return []
     return [LocalTool(spec=SPEC, call=lambda arguments: read(backend, reader, arguments))]
 

@@ -2,6 +2,7 @@ import { readPath } from "./api";
 import { afterReady } from "./ready";
 import { EARLY_ROUTE_READS } from "./ticket-boot";
 import { readAhead } from "./use-read";
+import { viewingAs } from "./view-as";
 
 // One route table: `EARLY_ROUTE_READS` (ticket-boot.ts) names each route's main read; the HTML's
 // early read, this read-ahead and the idle warm-up all use it. A read-ahead only helps a page that
@@ -9,13 +10,14 @@ import { readAhead } from "./use-read";
 // test holds each to its table entry. Reads are looked up when called, not when this module loads.
 
 /** Routes whose page draws its main read from the kept reads (`useRead`, keyed by that URL). */
-export const STORED_ROUTES: readonly string[] = ["/", "/assist", "/ops", "/data-health", "/activity", "/templates", "/meetings", "/team", "/orders", "/customers", "/suppliers", "/products", "/more"];
+export const STORED_ROUTES: readonly string[] = ["/", "/ops", "/data-health", "/templates", "/meetings", "/team", "/orders", "/customers", "/suppliers", "/products", "/more"];
 
 /** The path of `href` without its query or fragment. */
 const routeOf = (href: string): string => href.split(/[?#]/)[0];
 
 /** Read the page at `href` ahead, when it draws from the kept reads. */
 export function readAheadRoute(href: string): void {
+  if (viewingAs()) return;
   const route = routeOf(href);
   const url = EARLY_ROUTE_READS[route];
   if (url && STORED_ROUTES.includes(route)) readAhead(url, (s) => readPath(url, s, true));
@@ -47,11 +49,12 @@ export function aheadProps(href: string) {
 export function warmStoredRoutes(): () => void {
   let off: (() => void) | undefined;
   const cancel = afterReady(() => {
+    if (viewingAs()) return;
     let i = 0;
     // only the pages in this person's own menu (the server leaves the others out): a refused route is never asked
     const mine = STORED_ROUTES.filter((r) => document.querySelector(`a[href="${r}"]`) !== null);
     const next = () => {
-      if (i >= mine.length) return;
+      if (viewingAs() || i >= mine.length) return;
       const batch = mine.slice(i, i + 4);
       i += 4;
       batch.forEach(readAheadRoute);

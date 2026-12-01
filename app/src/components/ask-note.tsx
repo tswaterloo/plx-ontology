@@ -1,6 +1,6 @@
 "use client";
 
-import { StickyNote } from "lucide-react";
+import { StickyNote } from "@/lib/icons";
 import { useState } from "react";
 import { saveMemory } from "@/lib/api";
 import { plainError } from "@/lib/errors";

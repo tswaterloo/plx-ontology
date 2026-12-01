@@ -71,15 +71,15 @@ def origins(pg: Any, cursor: Any) -> list[tuple[Optional[str], Optional[str]]]:
 
 def roles(found: Sequence[tuple[Optional[str], Optional[str]]]
           ) -> tuple[list[Optional[str]], dict[int, Optional[int]]]:
-    """Per column its declared kind where it reads a business view's column ("money",
-    "currency" or None), and for each money column the index of its own currency column in
-    the result (None: the result does not hold it)."""
+    """Per column its declared kind where it reads a business view's column (e.g. "money",
+    "currency", "integer", "number", etc., or None for untyped/computed columns), and for
+    each money column the index of its own currency column in the result (None: the result
+    does not hold it)."""
     kinds: list[Optional[str]] = []
     for rel, name in found:
         view = bv.VIEWS.get(rel or "")
         col = view.col(name) if view is not None and name else None
-        kinds.append(col.kind if col is not None and col.kind in ("money", "currency")
-                     else None)
+        kinds.append(col.kind if col is not None else None)
     pair: dict[int, Optional[int]] = {}
     for i, kind in enumerate(kinds):
         if kind == "money":
@@ -142,7 +142,11 @@ def _split(cats: Sequence[str], kinds: Sequence[Optional[str]],
             continue
         if kinds[i] == "money":
             out[i] = pair.get(i) if pair.get(i) is not None else "currency_missing"
-        elif kinds[i] is None and found_none(i, pair) and len(currencies) > 1:
+        elif kinds[i] is not None:
+            # A declared non-money view column (quantity, integer, numeric, days, etc.):
+            # always one plain sum, never blocked or split by an unrelated currency column.
+            out[i] = None
+        elif found_none(i, pair) and len(currencies) > 1:
             # a computed number beside several currency columns: which one it is in is
             # not known, so it is never summed across them
             out[i] = "currency_ambiguous"
@@ -177,8 +181,8 @@ PLAIN_NOTE = ("summed as plain numbers: a computed column and no currency column
 
 
 def _sum_note(cols: Sequence[str], found: Sequence[tuple[Optional[str], Optional[str]]],
-              i: int) -> str:
-    if found[i][1] is None:
+              i: int, how: Optional[str] = None) -> str:
+    if how == "currency_ambiguous" or (how is None and found[i][1] is None):
         return ("not summed: a computed number beside several currency columns (which "
                 "currency it is in is not known): GROUP BY its currency")
     return (f"not summed: its currency column {found[i][1]}_currency is not in this result "
@@ -210,7 +214,7 @@ def from_rows(cols: Sequence[str], rows: Sequence[Sequence[Any]], cats: Sequence
                 entry["min"], entry["max"] = _text(min(nums)), _text(max(nums))
             how = split.get(i)
             if isinstance(how, str):
-                entry["sum"], entry["note"] = None, _sum_note(cols, found, i)
+                entry["sum"], entry["note"] = None, _sum_note(cols, found, i, how)
             elif how is None:
                 entry["sum"] = _text(sum(nums, Decimal(0)))
                 if found[i] == (None, None):
@@ -288,7 +292,7 @@ def from_aggregate(cols: Sequence[str], cats: Sequence[str],
         if cats[i] == NUMBER:
             how = split.get(i)
             if isinstance(how, str):
-                entry["sum"], entry["note"] = None, _sum_note(cols, found, i)
+                entry["sum"], entry["note"] = None, _sum_note(cols, found, i, how)
             elif how is None or group is None or how != group:
                 if how is None:
                     entry["sum"] = _text(_decimal(cells[4]) or Decimal(0)) if cells[4] is not None else "0"

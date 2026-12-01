@@ -434,6 +434,95 @@ class OpsAlerts(Engine):
                     self.assertEqual(len(found), 2 * n if kind == ops.SLOW else n, kind)
                     self.assertEqual(len({g["object_id"] for g in found}), len(found), kind)
 
+    def test_certificate_expiring_filters_to_held_on_hand_lots_and_deduplicates_bare_copies(self):
+        """When Lot.of_item stock links exist, only certificates matching an active held lot
+        (Released/Quarantine, not Finished) with positive Product.quantity_on_hand fire, and
+        bare/missing-lot copies collapse into the richer certificate."""
+        w = World()
+        # Active held lot with positive BC stock via FM<->BC twin
+        fm_held = w.obj("Product", {"code": "R-100"}, binding="portal.fm_raw_material")
+        bc_held = w.obj("Product", {"code": "R-100", "quantity_on_hand": ("42.5", "KG")},
+                        binding="bc.items")
+        w.link("Product.same_record_as", fm_held, bc_held, "corroborated")
+        lot_held = w.obj("Lot", {"lot_number": "LOT-HELD", "qc_status": "Released",
+                                 "expiry_date": ahead(20)})
+        w.link("Lot.of_item", lot_held, fm_held, "verified")
+
+        # Active lot with prefix match (e.g. COA says LOT-PREF01-999, Lot says LOT-PREF01)
+        lot_pref = w.obj("Lot", {"lot_number": "LOT-PREF01", "qc_status": "Released",
+                                 "expiry_date": ahead(24)})
+        w.link("Lot.of_item", lot_pref, fm_held, "verified")
+
+        # Finished lot (even with positive item stock -> must NOT fire)
+        lot_done = w.obj("Lot", {"lot_number": "LOT-DONE", "qc_status": "Finished",
+                                 "expiry_date": ahead(15)})
+        w.link("Lot.of_item", lot_done, fm_held, "verified")
+
+        # Zero-stock item lot (Released, but 0 on hand -> must NOT fire)
+        fm_zero = w.obj("Product", {"code": "R-000"}, binding="portal.fm_raw_material")
+        bc_zero = w.obj("Product", {"code": "R-000", "quantity_on_hand": ("0", "KG")},
+                        binding="bc.items")
+        w.link("Product.same_record_as", fm_zero, bc_zero, "corroborated")
+        lot_zero = w.obj("Lot", {"lot_number": "LOT-ZERO", "qc_status": "Released",
+                                 "expiry_date": ahead(12)})
+        w.link("Lot.of_item", lot_zero, fm_zero, "verified")
+
+        # Rich COA + bare duplicate + missing-lot duplicate for LOT-HELD
+        rich = coa(w, ahead(20), lot_no="LOT-HELD", product="Held Raw Mat", supplier="GoodCo")
+        coa(w, ahead(20), lot_no="LOT-HELD", product=None, supplier=None)
+        coa(w, ahead(20), lot_no=None, product="Held Raw Mat", supplier="GoodCo")
+        # Prefix-matched COA
+        pref = coa(w, ahead(24), lot_no="LOT-PREF01-999", product=None, supplier=None)
+        # Should be filtered out: Finished lot, zero-stock lot, unreceived lot
+        coa(w, ahead(15), lot_no="LOT-DONE", product="Done Mat", supplier="GoodCo")
+        coa(w, ahead(12), lot_no="LOT-ZERO", product="Zero Mat", supplier="GoodCo")
+        coa(w, ahead(18), lot_no="LOT-NEVER", product="Never Received", supplier="GoodCo")
+
+        summary = self.run_rules(w)
+        self.assertEqual(summary["detectors"][ops.CERT_RULE], "complete")
+        gaps = sorted(self.kinds(ops.CERT_EXPIRING), key=lambda g: g["event"]["days"])
+        self.assertEqual([g["object_id"] for g in gaps], [rich, pref])
+        self.assertIn("42.5 kg on hand", gaps[0]["summary"])
+        self.assertEqual(gaps[0]["event"]["on_hand"], "42.5")
+        self.assertEqual(gaps[0]["event"]["item_code"], "R-100")
+
+    def test_lot_near_expiry_filters_to_positive_on_hand_stock_and_deduplicates_receipts(self):
+        """When Lot.of_item links exist, lot_near_expiry keeps only lots with positive
+        Product.quantity_on_hand, deduplicates twin receipt rows of the same lot/item/date,
+        and elevates priority."""
+        w = World()
+        fm_pos = w.obj("Product", {"code": "R-200"}, binding="portal.fm_raw_material")
+        bc_pos = w.obj("Product", {"code": "R-200", "quantity_on_hand": ("120", "KG")},
+                       binding="bc.items")
+        w.link("Product.same_record_as", fm_pos, bc_pos, "lead")
+
+        fm_neg = w.obj("Product", {"code": "R-NEG"}, binding="portal.fm_raw_material")
+        bc_neg = w.obj("Product", {"code": "R-NEG", "quantity_on_hand": ("-5", "KG")},
+                       binding="bc.items")
+        w.link("Product.same_record_as", fm_neg, bc_neg, "corroborated")
+
+        # Two receipt rows for the same lot/item/expiry -> deduplicated to 1
+        l1 = w.obj("Lot", {"lot_number": "L-200", "qc_status": "Released",
+                           "expiry_date": ahead(5)})
+        l2 = w.obj("Lot", {"lot_number": "L-200", "qc_status": "Released",
+                           "expiry_date": ahead(5)})
+        l_neg = w.obj("Lot", {"lot_number": "L-NEG", "qc_status": "Released",
+                              "expiry_date": ahead(3)})
+        w.link("Lot.of_item", l1, fm_pos, "verified")
+        w.link("Lot.of_item", l2, fm_pos, "verified")
+        w.link("Lot.of_item", l_neg, fm_neg, "verified")
+
+        w.build(self.store)
+        summary = pe.run(self.store, self.inbox, AS_OF, only=("lot_attention",))
+        self.assertEqual(summary["detectors"]["lot_attention"], "complete")
+        gaps = self.kinds("lot_near_expiry")
+        self.assertEqual(len(gaps), 1)
+        self.assertIn(gaps[0]["object_id"], (l1, l2))
+        self.assertEqual(gaps[0]["follow_up"]["priority"], "high")
+        self.assertIn("120 kg on hand for R-200", gaps[0]["summary"])
+        self.assertEqual(gaps[0]["event"]["on_hand"], "120")
+        self.assertEqual(gaps[0]["event"]["item_code"], "R-200")
+
 
 if __name__ == "__main__":
     unittest.main()

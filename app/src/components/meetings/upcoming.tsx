@@ -1,6 +1,7 @@
 "use client";
 
-import { Building2, Calendar, ChevronLeft, ChevronRight, ListChecks, Lock, MapPin, Search, Truck, Users, Video, X } from "lucide-react";
+import { SlideSeg } from "@/app/(w)/glass";
+import { ArrowUpRight, Building2, Calendar, ChevronLeft, ChevronRight, ListChecks, Lock, MapPin, Search, Truck, Users, Video, X } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useRead } from "@/lib/use-read";
@@ -10,9 +11,11 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Pending } from "@/components/ui/skeleton";
 import { LoadProblem } from "@/components/ui/notice";
 import { getUpcomingMeetings } from "@/lib/api";
+import { meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
 import { noticeKind, plainError } from "@/lib/errors";
 import { objectHref, plural, safeHref } from "@/lib/format";
+import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import type { ObjectRef, UpcomingMeeting, UpcomingMeetings } from "@/lib/types";
 import {
   addDays,
@@ -23,8 +26,10 @@ import {
   dayTitle,
   durationText,
   endOf,
+  hourLabel,
   hourSpan,
   layoutDay,
+  MEETING_TZ,
   minutes,
   mondayOf,
   outsideDomains,
@@ -34,6 +39,7 @@ import {
   type Placed,
   weekBounds,
   whenOf,
+  zonedParts,
 } from "./calendar";
 import { MeetingSheet } from "./meeting-sheet";
 
@@ -50,6 +56,21 @@ function useNow(): Date {
 }
 
 export function Upcoming() {
+  const [hydrated, setHydrated] = useState(false);
+  const [va, setVa] = useState<ViewingAs | null>(null);
+  useEffect(() => {
+    setVa(viewingAs());
+    setHydrated(true);
+    return onViewingAs(() => setVa(viewingAs()));
+  }, []);
+  if (!hydrated) return <Pending label="Reading your calendar" />;
+  if (va) {
+    return <EmptyState title="Calendar stays private while viewing as someone else." line="Exit View As to see your own upcoming meetings." />;
+  }
+  return <UpcomingLoaded />;
+}
+
+function UpcomingLoaded() {
   const { data: list, error, retry, at } = useRead<UpcomingMeetings>("/api/brief/meetings", (s) => getUpcomingMeetings(s));
   const [layout, setLayout] = useState<Layout>("agenda");
   const [filter, setFilter] = useState<MeetingFilter>("all");
@@ -79,46 +100,74 @@ export function Upcoming() {
 
   if (error) return <LoadProblem message={plainError(error)} busy={noticeKind(error) === "busy"} onRetry={retry} />;
   if (!list) return <Pending label="Reading your calendar" />;
+  const calBlocked = list.calendar_status === "blocked" || list.calendar_status === "not_synced";
   if (meetings.length === 0) {
+    if (calBlocked) {
+      return (
+        <EmptyState
+          title="Your calendar isn't connected yet."
+          line={list.calendar_note ?? "Calendar sync doesn't have permission to read your mailbox yet. A customer or supplier page still has a Prep button for any meeting."}
+        />
+      );
+    }
+    if (list.calendar_status === "no_calendar") {
+      return (
+        <EmptyState
+          title="No calendar found for your account."
+          line={list.calendar_note ?? "A customer or supplier page has a Prep button for any meeting."}
+        />
+      );
+    }
     return <EmptyState title="No meetings today or in the next two weeks." line="A customer or supplier page has a Prep button for any meeting." />;
   }
 
-  const hasFilter = filter !== "all" || query.trim().length > 0;
   const externalCount = meetings.filter((m) => (m.parties ?? []).length > 0 || outsideDomains(m).length > 0).length;
   const carriedCount = meetings.filter((m) => (m.open_items ?? []).length > 0).length;
+  const filterOptions = [
+    ["all", "All", meetings.length] as const,
+    ...(externalCount > 0 ? [["external", "External", externalCount] as const] : []),
+    ...(carriedCount > 0 ? [["carried", "With action items", carriedCount] as const] : []),
+  ];
 
   return (
     <div className="space-y-5" data-testid="upcoming-meetings">
       <StoredAge at={at} />
+      {calBlocked && (
+        <div
+          role="status"
+          data-testid="calendar-disconnected-banner"
+          className="rounded-[12px] border border-border/80 bg-surface px-4 py-2.5 text-[13px] text-muted"
+        >
+          {list.calendar_note ?? "Your own calendar isn't connected yet."} Only meetings from connected calendars are shown.
+        </div>
+      )}
       <Summary meetings={meetings} now={now} onOpen={setOpen} />
 
       <div className="flex flex-wrap items-center justify-between gap-2.5" data-testid="meetings-filters">
-        <div role="group" aria-label="Filter meetings" className="inline-flex flex-wrap items-center gap-1">
-          {(
-            [
-              ["all", "All", meetings.length],
-              ...(externalCount > 0 ? [["external", "External", externalCount] as const] : []),
-              ...(carriedCount > 0 ? [["carried", "With action items", carriedCount] as const] : []),
-            ] as const
-          ).map(([key, label, count]) => {
-            const active = filter === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setFilter(key)}
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] transition-colors duration-150 active:scale-[0.98] cursor-pointer",
-                  active ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
-                )}
-              >
-                {label}
-                <span className="num text-[11.5px] text-muted">{count}</span>
-              </button>
-            );
-          })}
-        </div>
+        {filterOptions.length > 1 ? (
+          <div role="group" aria-label="Filter meetings" className="inline-flex flex-wrap items-center gap-1 rounded-[12px] border border-border/70 bg-bg/95 p-1 shadow-xs">
+            {filterOptions.map(([key, label, count]) => {
+              const active = filter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilter(key)}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12.5px] transition-colors duration-150 active:scale-[0.98] cursor-pointer",
+                    active ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  {label}
+                  <span className="num text-[11.5px] text-muted">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div />
+        )}
 
         <div className="flex flex-wrap items-center gap-2 max-sm:w-full">
           <label className="relative inline-flex items-center max-sm:flex-1">
@@ -133,9 +182,9 @@ export function Upcoming() {
                   setQuery("");
                 }
               }}
-              placeholder="Filter meetings or people"
+              placeholder="Filter by meeting or person"
               aria-label="Filter meetings or people"
-              className="h-8 w-56 max-w-full rounded-md border border-border bg-surface pl-8 pr-7 text-[12.5px] text-fg outline-none transition-colors hover:border-border-strong focus:border-border-strong focus-visible:ring-2 focus-visible:ring-ring/40 placeholder:text-muted max-sm:w-full"
+              className="h-8 w-64 max-w-full rounded-md border border-border/80 bg-bg/95 pl-8 pr-7 text-[12.5px] text-fg shadow-xs outline-none transition-colors hover:border-border-strong focus:border-border-strong focus-visible:ring-2 focus-visible:ring-ring/40 placeholder:text-muted max-sm:w-full"
             />
             {query && (
               <button
@@ -148,7 +197,7 @@ export function Upcoming() {
               </button>
             )}
           </label>
-          {hasFilter && (
+          {filter !== "all" && (
             <button
               type="button"
               onClick={() => {
@@ -160,28 +209,12 @@ export function Upcoming() {
               Clear
             </button>
           )}
-          <div className="inline-flex h-8 items-center rounded-md border border-border bg-surface p-0.5 text-[12.5px]" role="tablist" aria-label="Calendar layout">
-            {(["agenda", "week"] as const).map((l) => (
-              <button
-                key={l}
-                type="button"
-                role="tab"
-                aria-selected={layout === l}
-                onClick={() => setLayout(l)}
-                className={cn(
-                  "h-full cursor-pointer rounded-[4px] px-2.5 capitalize font-medium transition-[background-color,color,transform] duration-150 active:scale-[0.98]",
-                  layout === l ? "bg-fg text-bg" : "text-muted hover:text-fg",
-                )}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
+          <SlideSeg small label="Calendar layout" value={layout} onChange={setLayout} options={[["agenda", "Agenda"], ["week", "Week"]] as const} />
         </div>
       </div>
 
       {filtered.length === 0 ? (
-        <div className="py-10 text-center text-[13.5px] text-muted">
+        <div className="rounded-[14px] border border-border/70 bg-bg/95 py-10 text-center text-[13.5px] text-muted shadow-xs">
           <p>No meetings match these filters.</p>
           <Button
             size="sm"
@@ -224,7 +257,7 @@ function Summary({
   const next = meetings.find((m) => whenOf(m, now) === "now" || whenOf(m, now) === "soon");
   return (
     <dl
-      className="grid grid-cols-2 border-y border-border divide-y divide-border sm:grid-cols-4 sm:divide-x sm:divide-y-0"
+      className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-[14px] border border-border/70 bg-bg/95 px-5 shadow-xs sm:grid-cols-4 sm:divide-x sm:divide-y-0"
       data-testid="meetings-summary"
     >
       {today.length > 0 && <Fig label="Today" value={`${left.length} of ${today.length}`} sub="still to come" />}
@@ -288,8 +321,8 @@ function Agenda({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; now: D
               </span>
             </h3>
             <ol className="divide-y divide-border/70 border-b border-border">
-              {day.meetings.map((m) => (
-                <AgendaRow key={m.object.object_id} m={m} now={now} onOpen={onOpen} />
+              {day.meetings.map((m, idx) => (
+                <AgendaRow key={`${m.object.object_id}-${m.start}-${idx}`} m={m} now={now} onOpen={onOpen} />
               ))}
             </ol>
           </section>
@@ -365,7 +398,7 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
               {m.location}
             </span>
           )}
-          {m.online && (
+          {m.online && !/teams/i.test(m.location ?? "") && (
             <span className="inline-flex items-center gap-1">
               <Video className="size-3.5" strokeWidth={1.8} aria-hidden />
               Teams
@@ -406,11 +439,33 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
         )}
         {!m.private && (
           <Link
-            href={safeHref(m.brief_url) ?? "/meetings"}
-            className="inline-flex h-7 items-center rounded-md px-2 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+            href="/ask?port=1"
+            onClick={() => {
+              const title = m.object.label;
+              portToAsk(
+                meetingPortPayload(
+                  {
+                    object: m.object,
+                    when: s ? `${dayTitle(s, now)} ${clock(s)}` : undefined,
+                    organizer: m.organizer ?? null,
+                    attendees: m.attendees ?? [],
+                    agenda: agenda.length > 0 ? agenda.join("\n") : m.agenda ?? null,
+                    open_items: m.open_items ?? [],
+                  },
+                  null,
+                  {
+                    backHref: "/meetings",
+                    prefillPrompt: `Prepare a meeting brief for "${title}" with key context, open items, and risks. Keep it structured so we can add sections in chat.`,
+                    autoSubmit: true,
+                  },
+                ),
+              );
+            }}
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
             data-testid="prep-link"
           >
-            Prep
+            <span>Open in Ask</span>
+            <ArrowUpRight className="size-3.5" strokeWidth={1.8} aria-hidden />
           </Link>
         )}
       </div>
@@ -438,17 +493,17 @@ function Rail({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; now: Dat
   const seen = new Set<string>();
   const unique = items.filter(({ i }) => (seen.has(i.label) ? false : (seen.add(i.label), true)));
   return (
-    <aside className="space-y-6 text-[13.5px] xl:sticky xl:top-[64px] xl:self-start xl:border-l xl:border-border xl:pl-6" data-testid="meetings-rail">
-      <div>
+    <aside className="space-y-4 text-[13.5px] xl:sticky xl:top-[64px] xl:self-start" data-testid="meetings-rail">
+      <div className="rounded-[14px] border border-border/70 bg-bg/95 p-4 shadow-xs">
         <div className="border-b border-border pb-2">
-          <h3 className="text-[12px] font-semibold text-fg">Prepare for</h3>
+          <h3 className="text-[12.5px] font-semibold text-fg">Prepare for</h3>
         </div>
         {prep.length === 0 ? (
-          <p className="py-3 text-[12.5px] text-muted">No customer or supplier meeting in the next two days.</p>
+          <p className="pt-3 text-[12.5px] text-muted">No customer or supplier meeting in the next two days.</p>
         ) : (
-          <ul className="divide-y divide-border/70">
-            {prep.map((m) => (
-              <li key={m.object.object_id} className="py-2.5 transition-colors duration-150 hover:bg-row-on">
+          <ul className="divide-y divide-border/70 pt-1">
+            {prep.map((m, idx) => (
+              <li key={`${m.object.object_id}-${m.start}-${idx}`} className="py-2.5 transition-colors duration-150 hover:bg-row-on">
                 <button type="button" className="text-left font-medium text-fg hover:text-accent hover:underline cursor-pointer" onClick={() => onOpen(m)}>
                   {m.object.label}
                 </button>
@@ -460,14 +515,14 @@ function Rail({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; now: Dat
           </ul>
         )}
       </div>
-      <div>
+      <div className="rounded-[14px] border border-border/70 bg-bg/95 p-4 shadow-xs">
         <div className="border-b border-border pb-2">
-          <h3 className="text-[12px] font-semibold text-fg">Still open from earlier meetings</h3>
+          <h3 className="text-[12.5px] font-semibold text-fg">Still open from earlier meetings</h3>
         </div>
         {unique.length === 0 ? (
-          <p className="py-3 text-[12.5px] text-muted">Nothing carried over.</p>
+          <p className="pt-3 text-[12.5px] text-muted">Nothing carried over.</p>
         ) : (
-          <ul className="divide-y divide-border/70" data-testid="carried-items">
+          <ul className="divide-y divide-border/70 pt-1" data-testid="carried-items">
             {unique.map(({ i, m }) => (
               <li key={i.label} className="py-2.5 transition-colors duration-150 hover:bg-row-on">
                 <p className="text-fg">{i.label.replace(/^Action item: /, "")}</p>
@@ -498,7 +553,8 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
   const inWeek = days.flatMap((d) => byKey.get(dayKey(d)) ?? []);
   const { first, last } = hourSpan(inWeek);
   const hours = Array.from({ length: last - first }, (_, i) => first + i);
-  const nowTop = ((now.getHours() - first) * 60 + now.getMinutes()) * (HOUR_PX / 60);
+  const nowParts = zonedParts(now);
+  const nowTop = ((nowParts.hour - first) * 60 + nowParts.minute) * (HOUR_PX / 60);
   const anyAllDay = inWeek.some((m) => m.all_day);
   return (
     <div className="min-w-0 space-y-3" data-testid="meetings-week">
@@ -513,7 +569,7 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
           <ChevronLeft className="size-4" aria-hidden />
         </button>
         <span className="min-w-[11rem] text-center font-semibold text-fg tabular-nums">
-          Week of {monday.toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace("Sept", "Sep")}
+          Week of {monday.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: MEETING_TZ }).replace("Sept", "Sep")}
         </span>
         <button
           type="button"
@@ -541,8 +597,8 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
             const today = dayKey(d) === dayKey(now);
             return (
               <div key={dayKey(d)} className={cn("border-r border-b border-border px-2.5 py-2 text-[12.5px] last:border-r-0", today && "bg-surface-2/60")}>
-                <span className={cn("font-medium", today ? "text-fg" : "text-muted")}>{d.toLocaleDateString("en-CA", { weekday: "short" })}</span>{" "}
-                <span className={cn("num", today ? "font-semibold text-accent" : "text-fg")}>{d.getDate()}</span>
+                <span className={cn("font-medium", today ? "text-fg" : "text-muted")}>{d.toLocaleDateString("en-CA", { weekday: "short", timeZone: MEETING_TZ })}</span>{" "}
+                <span className={cn("num", today ? "font-semibold text-accent" : "text-fg")}>{zonedParts(d).day}</span>
               </div>
             );
           })}
@@ -553,7 +609,7 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
                 <div key={dayKey(d)} className="space-y-0.5 border-r border-b border-border p-1 last:border-r-0" data-testid="week-all-day">
                   {(byKey.get(dayKey(d)) ?? []).filter((m) => m.all_day).map((m) => (
                     <button
-                      key={m.object.object_id}
+                      key={`${m.object.object_id}-${m.start}`}
                       type="button"
                       onClick={() => onOpen(m)}
                       className="block w-full truncate rounded-[4px] border-l-[3px] border-accent bg-raised px-1.5 py-0.5 text-left text-[11px] leading-[15px] shadow-[0_0_0_1px_var(--border)] hover:bg-row-on cursor-pointer"
@@ -570,7 +626,7 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
           <div className="relative border-r border-border" style={{ height: hours.length * HOUR_PX }}>
             {hours.map((h, i) => (
               <span key={h} className="num absolute right-2 text-[11px] text-muted" style={{ top: i * HOUR_PX - 7 }}>
-                {i === 0 ? "" : clock(new Date(2000, 0, 1, h)).replace(":00", "")}
+                {i === 0 ? "" : hourLabel(h)}
               </span>
             ))}
           </div>
@@ -601,8 +657,9 @@ export function Week({ meetings, now, onOpen }: { meetings: UpcomingMeeting[]; n
 function WeekBlock({ p, first, last, now, onOpen }: { p: Placed; first: number; last: number; now: Date; onOpen: (m: UpcomingMeeting) => void }) {
   const m = p.m;
   const s = startOf(m)!;
+  const sp = zonedParts(s);
   const mins = minutes(m) ?? 30;
-  const top = ((s.getHours() - first) * 60 + s.getMinutes()) * (HOUR_PX / 60);
+  const top = ((sp.hour - first) * 60 + sp.minute) * (HOUR_PX / 60);
   const height = Math.max(20, Math.min(mins * (HOUR_PX / 60), (last - first) * HOUR_PX - top) - 2);
   const when = whenOf(m, now);
   const outside = (m.parties ?? []).length > 0;

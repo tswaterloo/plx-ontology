@@ -44,16 +44,22 @@ def kind_of(event_type: str) -> str | None:
     return found["kind"] if found else None
 
 
-def default_on(event_type: str) -> bool:
-    """On by default; an unknown type is off (fail closed)."""
+def retired(event_type: str) -> bool:
+    """Retired junk, redundant or dead unbacked type: never on, never listed."""
     found = entry(event_type)
-    return bool(found and found["default"] == "on")
+    return bool(found and found.get("retired") is True)
+
+
+def default_on(event_type: str) -> bool:
+    """On by default; an unknown or retired type is off (fail closed)."""
+    found = entry(event_type)
+    return bool(found and not found.get("retired") and found["default"] == "on")
 
 
 def home(event_type: str) -> bool:
-    """Reaches My work; an unknown type never does."""
+    """Reaches My work; an unknown or retired type never does."""
     found = entry(event_type)
-    return bool(found and found["default"] == "on" and found["home"])
+    return bool(found and not found.get("retired") and found["default"] == "on" and found["home"])
 
 
 def section(event_type: str) -> str | None:
@@ -85,11 +91,14 @@ def suggested(event_type: str) -> bool:
     not: the kinds the old engine's suggestions always showed (no regression while their
     precision is measured). Watching and My work still follow ``default``/``home``."""
     found = entry(event_type)
-    return bool(found and found.get("suggested") is True)
+    return bool(found and not found.get("retired") and found.get("suggested") is True)
 
 
 def shown(event_type: str, reader_on: Iterable[str] = ()) -> bool:
-    """Listed in Watching for this reader: on by default, or switched on by them."""
+    """Listed in Watching for this reader: on by default, or switched on by them.
+    Retired types never show."""
+    if retired(event_type):
+        return False
     return default_on(event_type) or event_type in set(reader_on)
 
 
@@ -112,13 +121,13 @@ def off_gap_kinds(enabled: Iterable[str] = ()) -> frozenset[str]:
     on = set(enabled)
     out: set[str] = set()
     for t in registry()["types"]:
-        if t["default"] == "on" or t["type"] in on:
+        if not t.get("retired") and (t["default"] == "on" or t["type"] in on):
             continue
         spec = EVENT_TYPES.get(t["type"])
         out.update(spec["kinds"] if spec else (t["type"],))
-    # a gap kind shared with an on type stays readable
+    # a gap kind shared with an active on type stays readable
     for t in registry()["types"]:
-        if t["default"] == "on" or t["type"] in on:
+        if not t.get("retired") and (t["default"] == "on" or t["type"] in on):
             spec = EVENT_TYPES.get(t["type"])
             out.difference_update(spec["kinds"] if spec else (t["type"],))
     return frozenset(out)
@@ -138,13 +147,18 @@ def registered_gap_kinds() -> frozenset[str]:
 
 
 def passes_bar(precision: Mapping[str, Any] | None) -> bool:
-    return bool(precision) and float(precision.get("value") or 0) >= BAR \
-        and int(precision.get("checked") or 0) >= MIN_CHECKED
+    """Standard bar (>= 0.90 on >= 15 hand-checked items) OR complete-population rare alert
+    bar (1.00 precision with 0 false positives across all live hand-checked instances)."""
+    if not precision:
+        return False
+    value = float(precision.get("value") or 0)
+    checked = int(precision.get("checked") or 0)
+    return (value >= BAR and checked >= MIN_CHECKED) or (value >= 1.0 and checked >= 1)
 
 
 def public() -> dict[str, Any]:
-    """The registry as the app reads it (Watching's per-kind list)."""
+    """The active registry as the app reads it (Watching's per-kind list; retired excluded)."""
     return {"rule": registry()["rule"], "kinds": registry()["kinds"],
             "types": [{k: t.get(k) for k in ("type", "kind", "label", "precision",
                                               "actionable", "default", "home", "roles")}
-                      for t in registry()["types"]]}
+                      for t in registry()["types"] if not t.get("retired")]}

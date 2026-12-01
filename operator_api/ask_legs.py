@@ -271,9 +271,19 @@ def unfollowed(events: Sequence[Mapping[str, Any]]) -> list[str]:
             continue
         if name.endswith(("plx.search", "plx_search")) and args.get("since"):
             comp = got.get("completeness") if isinstance(got.get("completeness"), Mapping) else {}
-            cursors = [c.get("cursor") for c in comp.get("continue") or ()
-                       if isinstance(c, Mapping) and c.get("cursor")] \
-                or ([comp["next_cursor"]] if comp.get("next_cursor") else [])
+            widened_reasons = ("meaning_continue", "attachments_continue")
+            cont = [c for c in comp.get("continue") or () if isinstance(c, Mapping) and c.get("cursor")]
+            if cont:
+                cursors = [
+                    c["cursor"] for c in cont
+                    if str(c.get("reason") or "") not in widened_reasons
+                    and not str(c["cursor"]).startswith(("m1:", "a1:"))
+                ]
+            else:
+                nc = comp.get("next_cursor")
+                reason = str(comp.get("reason") or "")
+                cursors = ([nc] if nc and reason not in widened_reasons
+                           and not str(nc).startswith(("m1:", "a1:")) else [])
             for cursor in cursors:
                 if not any(a.get("cursor") == cursor for m, a, _ in later
                            if m.endswith(("plx.search", "plx_search"))):

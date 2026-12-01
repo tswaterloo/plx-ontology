@@ -59,7 +59,9 @@ PROMPT_LINE = (
     "or search source holds what is asked (the dictionary has no such data, or the values "
     "you read show it is not filled in for these rows), say so plainly, never answer "
     "another question in its place, and end with a ```gap block holding {\"missing\": "
-    "\"what is not recorded\", \"would_live\": \"where it would be kept\"}.")
+    "\"what is not recorded\", \"would_live\": \"where it would be kept\"}. Emit ```gap "
+    "only when the core question has no answer across any source; if you answer using "
+    "other fields or messages, state sparse-field coverage in prose without ```gap.")
 
 
 def _text(value: Any, most: int) -> Optional[str]:

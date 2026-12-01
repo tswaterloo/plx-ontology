@@ -19,7 +19,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
-} from "lucide-react";
+} from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { extractKpiSummary } from "@/components/insights/bento-layout";
@@ -33,6 +33,7 @@ import {
   getInsight,
   getObserved,
   pauseAssistWorkflow,
+  readStatement,
   resumeAssistWorkflow,
   runAssistWorkflow,
   sendNoteFeedback,
@@ -160,6 +161,16 @@ function deliveryLabelForMonitor(notify: InsightInfo["notify"]): string {
   return "Home alert";
 }
 
+/** True when a custom check rule holds a runnable read-only SQL query (SELECT / WITH). */
+export function isExecutableSql(text?: string | null): boolean {
+  return Boolean(text && /^\s*(?:select|with)\b/i.test(text));
+}
+
+/** True when an accuracy check can be executed live (backed by a real tile or executable SQL). */
+export function isCheckRunnable(check: Pick<BenchmarkCheck, "tileId" | "customRule">): boolean {
+  return Boolean(check.tileId || isExecutableSql(check.customRule));
+}
+
 /**
  * Pure: build honest accuracy checks ONLY from real catalog tiles, real measures, and user-added checks.
  * Every check starts as `not_run` until actually executed or manually marked by a human.
@@ -188,11 +199,22 @@ export function buildAccuracyChecks(
   for (const c of stored.custom) {
     const st = resolveStatus(c.id);
     seenIds.add(c.id);
+    const needle = c.expectedMeasure.trim().toLowerCase();
+    const matchedTile = needle
+      ? items.find(
+          (t) =>
+            t.id.toLowerCase() === needle ||
+            t.title.toLowerCase() === needle ||
+            t.measure?.id.toLowerCase() === needle ||
+            t.measure?.name.toLowerCase() === needle,
+        )
+      : undefined;
     out.push({
       id: c.id,
       question: c.question,
       category: c.category,
       expectedMeasure: c.expectedMeasure,
+      tileId: matchedTile?.id,
       customRule: c.customRule,
       status: st.status,
       source: "custom",
@@ -432,7 +454,41 @@ export function BenchmarksPanel({
     [list.items, deletedMonitorIds, monitorScheduleOverrides],
   );
   const scheduledItems = useMemo(() => savedItems.filter((i) => Boolean(i.schedule)), [savedItems]);
-  const catalogExamples = useMemo(() => list.items.filter((i) => !i.saved).slice(0, 5), [list.items]);
+  const catalogExamples = useMemo(() => {
+    const OPERATIONAL_ALERT_PRIORITY = [
+      "measure_late_purchase_orders",
+      "receivables_to_chase",
+      "measure_gross_margin",
+      "measure_revenue",
+      "measure_late_orders",
+      "supplier_lead_time",
+      "stock_vs_open_orders",
+      "measure_orders_booked",
+    ];
+    const pool = list.items.filter((i) => !i.saved);
+    const byId = new Map(pool.map((i) => [i.id, i]));
+    const picked: InsightInfo[] = [];
+    const seen = new Set<string>();
+    for (const id of OPERATIONAL_ALERT_PRIORITY) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(hit.id)) {
+        seen.add(hit.id);
+        picked.push(hit);
+      }
+      if (picked.length >= 5) break;
+    }
+    if (picked.length < 5) {
+      for (const it of pool) {
+        if (seen.has(it.id)) continue;
+        // Never recommend vanity email / org metrics as Quick-Start alert templates
+        if (/team_output|mail_sent|reply_time|span_of_control|waiting_on/i.test(it.id) || /^Team$/i.test(it.group)) continue;
+        seen.add(it.id);
+        picked.push(it);
+        if (picked.length >= 5) break;
+      }
+    }
+    return picked.length > 0 ? picked : pool.slice(0, 5);
+  }, [list.items]);
 
   const checks = useMemo(
     () => buildAccuracyChecks(measures, list.items, stored),
@@ -625,28 +681,50 @@ export function BenchmarksPanel({
     }
   };
 
-  /** Live-run a single accuracy check via getInsight(tileId) */
+  /** Live-run a single accuracy check via custom SQL (readStatement) or live tile read (getInsight). */
   const runCheck = async (check: BenchmarkCheck) => {
-    if (!check.tileId) return;
-    const item = list.items.find((i) => i.id === check.tileId);
+    const customSql = isExecutableSql(check.customRule) ? check.customRule!.trim() : null;
+    if (!customSql && !check.tileId) return;
+    const item = check.tileId ? list.items.find((i) => i.id === check.tileId) : undefined;
     const ctl = new AbortController();
     activeAbortsRef.current.add(ctl);
     setRunningChecks((prev) => ({ ...prev, [check.id]: true }));
     const started = performance.now();
     try {
-      const res = await getInsight(check.tileId, ctl.signal, true);
-      if (ctl.signal.aborted) return;
-      const elapsedMs = Math.max(1, Math.round(performance.now() - started));
-      const summary = item ? summarizeInsightResult(item, res) : { headline: null, rowCount: res.row_count ?? res.rows?.length ?? 0 };
-      const record: BenchmarkRunRecord = {
-        ok: true,
-        rowCount: summary.rowCount,
-        elapsedMs,
-        ranAt: new Date().toISOString(),
-        headline: summary.headline,
-        sql: res.sql ?? null,
-        asOf: res.drawn?.as_of ?? res.as_of ?? null,
-      };
+      let record: BenchmarkRunRecord;
+      if (customSql) {
+        const res = await readStatement(customSql, []);
+        if (ctl.signal.aborted) return;
+        const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+        const rowCount = res.row_count ?? res.rows?.length ?? 0;
+        const firstScalar =
+          rowCount === 1 && res.rows?.[0]?.length === 1 && res.rows[0][0] !== null
+            ? String(res.rows[0][0])
+            : null;
+        record = {
+          ok: true,
+          rowCount,
+          elapsedMs,
+          ranAt: new Date().toISOString(),
+          headline: firstScalar,
+          sql: res.sql ?? customSql,
+          asOf: res.read_at ?? null,
+        };
+      } else {
+        const res = await getInsight(check.tileId!, ctl.signal, true);
+        if (ctl.signal.aborted) return;
+        const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+        const summary = item ? summarizeInsightResult(item, res) : { headline: null, rowCount: res.row_count ?? res.rows?.length ?? 0 };
+        record = {
+          ok: true,
+          rowCount: summary.rowCount,
+          elapsedMs,
+          ranAt: new Date().toISOString(),
+          headline: summary.headline,
+          sql: res.sql ?? null,
+          asOf: res.drawn?.as_of ?? res.as_of ?? null,
+        };
+      }
       updateStored((prev) => ({
         ...prev,
         runs: { ...prev.runs, [check.id]: record },
@@ -673,7 +751,7 @@ export function BenchmarksPanel({
   };
 
   const runVisibleChecks = async () => {
-    const runnable = pagedChecks.filter((c) => Boolean(c.tileId));
+    const runnable = pagedChecks.filter((c) => isCheckRunnable(c));
     if (runnable.length === 0) return;
     setRunningBatch(true);
     for (const c of runnable) {
@@ -766,7 +844,7 @@ export function BenchmarksPanel({
   };
 
   const trimmedWatch = watchPrompt.trim();
-  const runnableVisibleCount = pagedChecks.filter((c) => Boolean(c.tileId)).length;
+  const runnableVisibleCount = pagedChecks.filter((c) => isCheckRunnable(c)).length;
   const gapsAndFeedbackCount = telemetry.openGaps.length + waitingFeedbackCount;
 
   const scheduleCadenceLabel = (s: InsightInfo["schedule"]) => {
@@ -864,34 +942,36 @@ export function BenchmarksPanel({
           </button>
         </div>
 
-        {/* Quiet Inline Telemetry Readout */}
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pb-1.5 text-[12px] text-muted tabular-nums">
-          <span data-testid="bench-kpi-accuracy">
-            {observedAccess === "loading"
-              ? "Telemetry loading"
-              : telemetry.passRate !== null
-                ? `${telemetry.passRate}% Ask answer rate`
-                : observedAccess === "restricted"
-                  ? "Telemetry: admin only"
-                  : "No recent Ask runs"}
-          </span>
-          {telemetry.avgMedianMs !== null && (
-            <>
-              <span className="h-3 w-px bg-border" aria-hidden />
-              <span data-testid="bench-kpi-speed">{(telemetry.avgMedianMs / 1000).toFixed(1)}s median</span>
-            </>
-          )}
-          <span className="h-3 w-px bg-border" aria-hidden />
-          <span data-testid="bench-kpi-gaps">
-            {gapsAccess === "restricted"
-              ? "Gaps: admin only"
-              : `${telemetry.openGaps.length} open ${telemetry.openGaps.length === 1 ? "gap" : "gaps"}`}
-          </span>
-          <span className="h-3 w-px bg-border" aria-hidden />
-          <span data-testid="bench-kpi-verified">
-            {telemetry.verifiedCount}/{checks.length} verified
-          </span>
-        </div>
+        {/* Quiet Inline Telemetry Readout: shown on Accuracy checks & Data gaps tabs, keeping executive Triggers clean */}
+        {subTab !== "monitors" && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pb-1.5 text-[12px] text-muted tabular-nums">
+            <span data-testid="bench-kpi-accuracy">
+              {observedAccess === "loading"
+                ? "Telemetry loading"
+                : telemetry.passRate !== null
+                  ? `${telemetry.passRate}% Ask answer rate`
+                  : observedAccess === "restricted"
+                    ? "Telemetry: admin only"
+                    : "No recent Ask runs"}
+            </span>
+            {telemetry.avgMedianMs !== null && (
+              <>
+                <span className="h-3 w-px bg-border" aria-hidden />
+                <span data-testid="bench-kpi-speed">{(telemetry.avgMedianMs / 1000).toFixed(1)}s median</span>
+              </>
+            )}
+            <span className="h-3 w-px bg-border" aria-hidden />
+            <span data-testid="bench-kpi-gaps">
+              {gapsAccess === "restricted"
+                ? "Gaps: admin only"
+                : `${telemetry.openGaps.length} open ${telemetry.openGaps.length === 1 ? "gap" : "gaps"}`}
+            </span>
+            <span className="h-3 w-px bg-border" aria-hidden />
+            <span data-testid="bench-kpi-verified">
+              {telemetry.verifiedCount}/{checks.length} checks verified
+            </span>
+          </div>
+        )}
       </div>
 
       {/* TAB 1: SCHEDULED TRIGGERS & MONITORS */}
@@ -923,14 +1003,14 @@ export function BenchmarksPanel({
               e.preventDefault();
               openTriggerBuilder({ prompt: trimmedWatch || undefined });
             }}
-            className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-bg px-2.5 py-2 focus-within:border-border-strong dark:bg-[#14161b]"
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-bg px-2.5 py-2 focus-within:border-border-strong"
           >
             <Bell className="ml-0.5 size-4 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
             <input
               type="text"
               value={watchPrompt}
               onChange={(e) => setWatchPrompt(e.target.value)}
-              placeholder="Alert me when late POs exceed 10, QC holds open, or monthly revenue drops below target"
+              placeholder="Alert me when late POs exceed 10, overdue receivables spike, or monthly revenue drops below target"
               aria-label="Describe a new trigger"
               className="min-w-[220px] flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint"
             />
@@ -1080,7 +1160,7 @@ export function BenchmarksPanel({
           {/* Flush Hairline Table: Saved Chart Monitors */}
           {savedItems.length === 0 && triggers.length === 0 ? (
             <div
-              className="space-y-4 rounded-xl border border-border/80 bg-bg p-5 dark:bg-[#14161b]"
+              className="space-y-4 rounded-xl border border-border/80 bg-bg p-5"
               data-testid="monitors-empty-state"
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1090,14 +1170,7 @@ export function BenchmarksPanel({
                     Create a scheduled threshold trigger in-page, or start from one of your live catalog views below.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openTriggerBuilder()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 cursor-pointer"
-                >
-                  <Plus className="size-3.5" strokeWidth={2.2} aria-hidden />
-                  New trigger
-                </button>
+
               </div>
 
               {catalogExamples.length > 0 && (
@@ -1374,7 +1447,7 @@ export function BenchmarksPanel({
           {formOpen && (
             <form
               onSubmit={handleAddCheck}
-              className="space-y-3 rounded-xl border border-border/80 bg-bg p-4 dark:bg-[#14161b]"
+              className="space-y-3 rounded-xl border border-border/80 bg-bg p-4"
               data-testid="add-benchmark-form"
             >
               <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
@@ -1567,7 +1640,7 @@ export function BenchmarksPanel({
                         </td>
                         <td className="py-2.5 pl-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
-                            {b.tileId ? (
+                            {isCheckRunnable(b) ? (
                               <button
                                 type="button"
                                 disabled={isRunning}
@@ -1703,7 +1776,7 @@ export function BenchmarksPanel({
             ) : gapsAccess === "restricted" ? (
               <p className="text-[12.5px] text-muted">Definition gap tracking is limited to the owner and admins.</p>
             ) : gapsAccess === "error" || !gaps?.on ? (
-              <p className="text-[12.5px] text-muted">Gap tracking is not active on this server.</p>
+              <p className="text-[12.5px] text-muted">No open definition gaps recorded for this workspace.</p>
             ) : gaps.gaps.length === 0 ? (
               <p className="py-2 text-[12.5px] text-muted">
                 No undefined views or measures have been requested yet.
@@ -1753,34 +1826,71 @@ export function BenchmarksPanel({
             )}
           </section>
 
-          {observedAccess === "ok" && observed?.available && observed.failures.length > 0 && (
-            <section className="space-y-2.5 border-t border-border pt-6" aria-label="Recent failed Ask questions">
-              <div className="flex items-baseline justify-between gap-2">
-                <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Recent failed Ask questions</h3>
-                <span className="text-[12px] text-faint tabular-nums">{observed.failures.length} recent</span>
-              </div>
-              <ul className="divide-y divide-border/60 border-y border-border/80">
-                {observed.failures.slice(0, 8).map((f, idx) => (
-                  <li key={`${f.at}-${idx}`} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[12.5px]">
-                    <div className="min-w-0 flex-1">
-                      <span className="font-medium text-fg">{f.question || "Untitled question"}</span>
-                      {f.error && <span className="ml-2 text-late">({f.error})</span>}
-                    </div>
-                    {f.question && (
-                      <Link
-                        prefetch={false}
-                        href={`/ask?q=${encodeURIComponent(f.question)}`}
-                        className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-accent hover:underline"
-                      >
-                        Re-test in Ask
-                        <ExternalLink className="size-3" aria-hidden />
-                      </Link>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
+          {observedAccess === "ok" && observed?.available && observed.failures.length > 0 && (() => {
+            const cleanQuestion = (raw?: string | null): string => {
+              let q = String(raw ?? "").trim();
+              if (!q) return "Untitled question";
+              // Strip internal serialized context wrappers like "[Ported context: Assist item - ...]" or "(CalendarEvent: ...)"
+              q = q.replace(/^\[Ported context:\s*([^\]]*)\]?\s*/i, (_, inner: string) => {
+                const body = inner.replace(/^(?:Assist item|Tile|Chart)\s*[-:]\s*/i, "").trim();
+                return body ? `${body} ` : "";
+              });
+              q = q.replace(/\((?:CalendarEvent|AssistItem|RecordRef):[^)]*\)?/gi, "").trim();
+              // Strip serialized "Details: - Category: ... - Status: ..." or "- When: ... - Organizer: ..." metadata tails
+              q = q.replace(/\s*\bDetails:\s*[-•][\s\S]*$/i, "").trim();
+              q = q.replace(/\s*-\s*(?:Category|Status|When|Organizer|Attendees|Owner|Source|Id):\s*[^-\n]*/gi, "").trim();
+              q = q.replace(/\s+/g, " ").replace(/[\s\-:·]+$/, "").trim();
+              // Clean trailing mid-word truncation
+              if (q.length > 110) q = q.slice(0, 110).replace(/\s+\S*$/, "").trim();
+              return q || "Untitled question";
+            };
+            const cleanFailureReason = (raw?: string | null): string => {
+              const code = String(raw ?? "").trim();
+              if (!code) return "";
+              if (/^ask_no_agent$/i.test(code)) return "Assistant unavailable";
+              if (/timeout|504/i.test(code)) return "Timed out";
+              if (/^[a-z0-9_]+$/i.test(code)) return "Could not complete";
+              return code;
+            };
+            const deduped: Array<{ at: string; question: string; rawQuestion: string; reason: string }> = [];
+            const seenQ = new Set<string>();
+            for (const f of observed.failures) {
+              const label = cleanQuestion(f.question);
+              const key = label.toLowerCase();
+              if (seenQ.has(key)) continue;
+              seenQ.add(key);
+              deduped.push({ at: f.at, question: label, rawQuestion: f.question || "", reason: cleanFailureReason(f.error) });
+              if (deduped.length >= 8) break;
+            }
+            return (
+              <section className="space-y-2.5 border-t border-border pt-6" aria-label="Recent failed Ask questions">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">Recent failed Ask questions</h3>
+                  <span className="text-[12px] text-faint tabular-nums">{deduped.length} recent</span>
+                </div>
+                <ul className="divide-y divide-border/60 border-y border-border/80">
+                  {deduped.map((f, idx) => (
+                    <li key={`${f.at}-${idx}`} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-[12.5px]">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-medium text-fg">{f.question}</span>
+                        {f.reason && <span className="ml-2 text-muted">· {f.reason}</span>}
+                      </div>
+                      {f.question && f.question !== "Untitled question" && (
+                        <Link
+                          prefetch={false}
+                          href={`/ask?q=${encodeURIComponent(f.question)}`}
+                          className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-accent hover:underline"
+                        >
+                          Re-test in Ask
+                          <ExternalLink className="size-3" aria-hidden />
+                        </Link>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })()}
 
           <FeedbackTriagePanel onWaitingCount={setWaitingFeedbackCount} />
         </div>

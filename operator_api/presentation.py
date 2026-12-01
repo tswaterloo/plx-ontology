@@ -98,14 +98,24 @@ def handle_words(handle: str) -> str:
         "`").startswith(("graph-mail", "mail", "teams")) else "the cited record"
 
 
+def _label_case(said: str) -> str:
+    """Sentence-case a human label while keeping known business acronyms uppercase
+    (``bc invoiced`` -> ``BC invoiced``, ``po number`` -> ``PO number``)."""
+    if not said:
+        return said
+    parts = [ACRONYMS.get(w.lower(), w) for w in said.split()]
+    out = " ".join(parts)
+    return out[:1].upper() + out[1:]
+
+
 def _relabel_prefix(match: re.Match) -> str:
     lead, code = match.group(1), match.group(2)
     if code in DROPPED_LABELS:
         return lead
     if "_" not in code:
         return match.group(0)        # a plain word label ("Status:") is the reader's own
-    said = words(code)
-    return f"{lead}{said[:1].upper()}{said[1:]}: "
+    said = _label_case(words(code))
+    return f"{lead}{said}: "
 
 
 def _plain_words(text: str, keep: frozenset[str] = frozenset()) -> str:
@@ -236,7 +246,7 @@ def fact_text(text: str, claim: Mapping[str, Any]) -> str:
         kind = record_kind(citation or "")
         if kind and not said.lower().startswith(kind.lower()):
             said = f"{kind} {said}"
-    said = said[:1].upper() + said[1:]
+    said = _label_case(said)
     return f"{said}: {phrase}"
 
 
@@ -245,9 +255,11 @@ def fact_text(text: str, claim: Mapping[str, Any]) -> str:
 # Systems a property name may start with (``bc_fully_received``): said after the field.
 SYSTEM_PREFIXES = {"bc": "BC", "portal": "Portal", "fm": "FileMaker", "sage": "Sage"}
 # Short words a field name spells in capitals.
-ACRONYMS = {"po": "PO", "so": "SO", "ao": "AO", "eta": "ETA", "uom": "UOM", "gl": "GL",
-            "sku": "SKU", "id": "ID", "url": "URL", "coa": "COA", "upc": "UPC", "qc": "QC",
-            "qa": "QA", "gst": "GST", "hst": "HST", "mo": "MO", "sds": "SDS", "tds": "TDS"}
+ACRONYMS = {"bc": "BC", "po": "PO", "so": "SO", "ao": "AO", "eta": "ETA", "uom": "UOM",
+            "gl": "GL", "ar": "AR", "ap": "AP", "oe": "OE", "fm": "FM", "erp": "ERP",
+            "cad": "CAD", "usd": "USD", "sku": "SKU", "id": "ID", "url": "URL", "coa": "COA",
+            "upc": "UPC", "qc": "QC", "qa": "QA", "gst": "GST", "hst": "HST", "mo": "MO",
+            "sds": "SDS", "tds": "TDS"}
 # Fields that are keys, hashes or plumbing, never business facts.
 INTERNAL_FIELD = re.compile(
     r"(?:^|[._])(?:id|uuid|guid|etag|sha256|content_sha256|digest|change_key|row_version|"
@@ -297,16 +309,56 @@ def record_currency(values: Any) -> Optional[str]:
     return codes.pop() if len(codes) == 1 else None
 
 
+_SAGE_DATE_KEY = re.compile(
+    r"(?:^|_)(?:date|due|datedue|date_due|shipped|invoiced|ordered|paid|promised|"
+    r"requested|expected|scheduled|realized|released)(?:_|$)", re.I)
+_SAGE_YYYYMMDD = re.compile(r"^(19\d{2}|20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$")
+
+
+def format_sage_date(text: str) -> Optional[str]:
+    """Parse an 8-digit Sage integer date (``20261216``) into ``Dec 16, 2026``; None otherwise."""
+    m = _SAGE_YYYYMMDD.match(str(text or "").strip())
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        import datetime as _dt
+        day = _dt.date(y, mo, d)
+    except ValueError:
+        return None
+    return f"{_MONTHS[day.month - 1]} {day.day}, {day.year}"
+
+
+def sage_iso_date(text: str) -> Optional[str]:
+    """Parse an 8-digit Sage integer date (``20261216``) into ISO ``2026-12-16``; None otherwise."""
+    m = _SAGE_YYYYMMDD.match(str(text or "").strip())
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        import datetime as _dt
+        return _dt.date(y, mo, d).isoformat()
+    except ValueError:
+        return None
+
+
 def value_words(name: str, shown: str, currency: Optional[str]) -> str:
     """A record's value as said beside its label: a currency spelling as its code
-    (``CAD$`` -> ``CAD``), an amount of money with the record's currency, an ISO date as
-    a date, ``_x0020_`` as the space it encodes."""
+    (``CAD$`` -> ``CAD``), an amount of money with the record's currency, an ISO or Sage
+    YYYYMMDD date as a date, ``_xHHHH_`` (e.g. ``_x0020_``) decoded to text (blank BC
+    ``blocked`` -> ``No``)."""
     from ontology.units import currency_code
 
-    text = str(shown).replace("_x0020_", " ").strip()
+    text = XML_ESCAPE.sub(_unescaped, str(shown)).strip()
     key = str(name or "").lower()
+    if key in ("blocked", "bc_blocked") and not text:
+        return "No"
     if key in ("currency", "currency_code"):
         return currency_code(text)[0] or text
+    if _SAGE_DATE_KEY.search(key):
+        sage_day = format_sage_date(text)
+        if sage_day is not None:
+            return sage_day
     if currency and MONEY_FIELD.search(key) and not NOT_MONEY.search(key) and re.fullmatch(r"-?\d+(?:\.\d+)?", text):
         return f"{money_words(text)} {currency}"
     return date_words(text)
@@ -325,17 +377,38 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
            "Dec")
 ISO_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
                       r"(?:Z|[+-]\d{2}:?\d{2})?)?\b")
+_FILE_EXT_RE = re.compile(r"\.(?:csv|pdf|xlsx?|docx?|pptx?|txt|json|xml|zip|png|jpe?g|mjs|js|ts|py|md|html?)\b", re.I)
 
 
 def date_words(text: str) -> str:
-    """Every ISO date or timestamp in ``text`` as ``Jul 10, 2026``: the business day it
-    names (``operating.time_window.business_day``: a timestamp is the Eastern day it falls
-    on, a date or a midnight written as a timestamp is its own day; the time is not
-    shown)."""
+    """Every standalone ISO date or timestamp in ``text`` as ``Jul 10, 2026``: the business
+    day it names (``operating.time_window.business_day``: a timestamp is the Eastern day it
+    falls on, a date or a midnight written as a timestamp is its own day; the time is not
+    shown). Never mutates ISO dates embedded inside filenames or paths (e.g.
+    ``app_attachment-plxsite-eight-2026-11-05.csv``)."""
     from operating.time_window import business_day
 
     def said(found: re.Match) -> str:
         whole = found.group(0)
+        start, end = found.start(), found.end()
+        # Do not rewrite dates embedded inside filenames or path tokens:
+        # e.g. `foo-2026-11-05.csv`, `2026-11-05_report.pdf`, `/2026-11-05/`
+        before = text[start - 1] if start > 0 else ""
+        after = text[end] if end < len(text) else ""
+        if before in ("-", "_", "/", "\\") or after in ("-", "_", "/", "\\"):
+            return whole
+        if after == "." and _FILE_EXT_RE.match(text[end:]):
+            return whole
+        # Also skip when the surrounding whitespace-delimited token ends with a file extension
+        tok_start = start
+        while tok_start > 0 and not text[tok_start - 1].isspace():
+            tok_start -= 1
+        tok_end = end
+        while tok_end < len(text) and not text[tok_end].isspace():
+            tok_end += 1
+        token = text[tok_start:tok_end].rstrip("),;:")
+        if _FILE_EXT_RE.search(token):
+            return whole
         if not 1 <= int(found.group(2)) <= 12:
             return whole
         day = business_day(whole)
@@ -368,7 +441,16 @@ CODE_WORDS = {"LINE_NOT_INVOICED": "line not invoiced",
               "CITED_VALUE_UNRESOLVED": "a figure did not match its record"}
 PHRASES = ((re.compile(r"\bclaim check failed\b", re.I),
             "figures not confirmed against the records"),
-           (re.compile(r"\bcheck(?:ed)? claims?\b", re.I), "checked figures"))
+           (re.compile(r"\bcheck(?:ed)? claims?\b", re.I), "checked figures"),
+           (re.compile(r"\s*\(the FileMaker import seeds 0\)", re.I), ""),
+           (re.compile(r";\s*FileMaker\s*$", re.I), ""),
+           (re.compile(r"\bentrie\b", re.I), "entry"),
+           (re.compile(r"\bShare point\b", re.I), "SharePoint"),
+           (re.compile(r"\b(Sage|BC|Portal|FileMaker)\s+\1\b", re.I), r"\1"),
+           (re.compile(r"\bPortal Customer order\b"), "Portal customer order"),
+           (re.compile(r"\bSage oe order header\b", re.I), "Sage order"),
+           (re.compile(r"\bPortal oe order header\b", re.I), "Sage order"),
+           (re.compile(r"(?:^|(?<=[\n:;·•]\s)|(?<=^Sources:\s))Bc\b"), "BC"))
 XML_ESCAPE = re.compile(r"(?:_x[0-9A-Fa-f]{4}_)+")   # a run: a pair is one character
 
 

@@ -18,8 +18,14 @@ Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 Environment=QBANK_DIR=/data/scratch/qbank
 Environment=QBANK_PG_CONNS=6
-ExecStart=/data/venv/bin/python3 -m evals.qbank.bank refresh --workers 12
+ExecStart=@PLX_CURRENT@/deploy/spark/qbank_refresh.sh /data/scratch/qbank
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 CPUWeight=20
+IOWeight=20
+MemoryHigh=3G
 MemoryMax=4G
+MemorySwapMax=512M
 TimeoutStartSec=2h
 UMask=0077

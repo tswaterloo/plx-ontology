@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ThumbsDown, ThumbsUp } from "lucide-react";
+import { Check, ThumbsDown, ThumbsUp } from "@/lib/icons";
 import { useId, useState } from "react";
 import { sendFeedback } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -177,7 +177,7 @@ export function Feedback({ answerId, facts = [] }: { answerId: string; facts?: s
             <button
               type="submit"
               disabled={reasons.length === 0 && note.trim() === "" && claims.length === 0 && expected.trim() === ""}
-              className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[13px] font-medium text-accent-fg hover:brightness-110 disabled:opacity-50 cursor-pointer disabled:cursor-default"
+              className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[13px] font-medium text-accent-fg hover:brightness-110 disabled:opacity-100 disabled:bg-surface-2 disabled:text-muted disabled:border disabled:border-border cursor-pointer disabled:cursor-default"
             >
               Submit feedback
             </button>

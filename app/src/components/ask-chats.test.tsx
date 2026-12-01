@@ -210,11 +210,42 @@ describe("Ask's chats list", () => {
     expect(activeRow?.className).toContain("bg-row-on");
     expect(activeRow?.className).toContain("font-medium");
 
-    // Hover quick Pin and Hide actions work directly
+    // Pin and Delete live cleanly inside the More menu (no redundant inline destructive hover button)
+    expect(screen.queryByLabelText("Delete Last Week Margins")).toBeNull();
     api.updateAskChat.mockResolvedValue(bucketed);
-    await userEvent.click(screen.getByLabelText("Pin Today PO Check"));
+    await userEvent.click(screen.getByLabelText("More for Today PO Check"));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Pin" }));
     expect(api.updateAskChat).toHaveBeenCalledWith("today-1", { pinned: true });
-    await userEvent.click(screen.getByLabelText("Hide Last Week Margins"));
+    await userEvent.click(screen.getByLabelText("More for Last Week Margins"));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     expect(screen.getByRole("group", { name: "Delete this chat" })).toBeInTheDocument();
+  });
+
+  it("immediately clears the sidebar spinner when a live chat finishes even if the server still reports running: true", async () => {
+    const staleRunning: AskChats = {
+      available: true,
+      chats: [
+        { conversation_id: "c_live", title: "How many open POs?", named: false, pinned: false, questions: 1, last_at: hoursAgo(0), running: true },
+      ],
+    };
+    api.getAskChats.mockResolvedValue(staleRunning);
+    const { rerender } = render(
+      <AskChatList
+        current="c_live"
+        liveChats={[{ conversation_id: "c_live", title: "How many open POs?", named: false, pinned: false, questions: 1, last_at: hoursAgo(0), running: true }]}
+        onNew={() => undefined}
+      />,
+    );
+    await screen.findByText("How Many Open POs");
+    expect(screen.getByTestId("chat-running-indicator")).toBeInTheDocument();
+
+    rerender(
+      <AskChatList
+        current="c_live"
+        liveChats={[{ conversation_id: "c_live", title: "How many open POs?", named: false, pinned: false, questions: 1, last_at: hoursAgo(0), running: false }]}
+        onNew={() => undefined}
+      />,
+    );
+    expect(screen.queryByTestId("chat-running-indicator")).toBeNull();
   });
 });

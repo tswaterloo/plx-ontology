@@ -30,6 +30,7 @@ closed. Evidence: isolated-fixture (``operator_api/tests/test_doc_read_tool.py``
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
 import time
@@ -37,6 +38,7 @@ from collections import OrderedDict
 from typing import Any, Mapping, Optional
 
 from operating import doc_read
+from operating.limits import cut_list
 
 from . import ocr_background
 
@@ -45,8 +47,8 @@ KEEP_SECONDS = 900
 # a file whose original is not held is read from its captured text: its name carries this
 # for the read, which the answer then states
 CAPTURED_SUFFIX = ".captured.txt"
-KEEP_DOCS = 6
-KEEP_CHARS = 12_000_000
+KEEP_DOCS = max(1, int(os.environ.get("PLX_DOC_KEEP_DOCS") or 32))
+KEEP_CHARS = max(100_000, int(os.environ.get("PLX_DOC_KEEP_CHARS") or 64_000_000))
 
 SPEC = {
     "name": NAME,
@@ -64,7 +66,7 @@ SPEC = {
         "Rows read 'r<row> | cell | cell'. To count, total or filter a sheet or CSV, send "
         "where (conditions {column: a header or a letter, op, value}, all must hold; none: "
         "every row) and sum (columns to total): it scans every row and answers matched, "
-        "sums and the first 100 rows; sheet names one when there are several, header_row "
+        "sums and the first 500 rows (configurable); sheet names one when there are several, header_row "
         "when the header is not the first row. Never count or total rows from one part. "
         "table: true makes the sheet (after where, if sent) a result you can cite and compute "
         "from, like a plx.sql result: it returns result doc://<id>, columns, rows "
@@ -84,15 +86,15 @@ SPEC = {
                        "offset": {"type": "integer", "minimum": 0},
                        "chars": {"type": "integer", "minimum": 1000,
                                  "maximum": doc_read.MAX_WINDOW},
-                       "find": {"type": "string", "maxLength": 200},
-                       "sheet": {"type": "string", "maxLength": 200},
-                       "where": {"type": "array", "maxItems": 8, "items": {
+                       "find": {"type": "string", "maxLength": 1000},
+                       "sheet": {"type": "string", "maxLength": 500},
+                       "where": {"type": "array", "maxItems": 32, "items": {
                            "type": "object", "required": ["column", "op"],
                            "properties": {"column": {"type": "string"},
                                           "op": {"type": "string",
                                                  "enum": list(doc_read.OPS)},
                                           "value": {}}}},
-                       "sum": {"type": "array", "maxItems": 8,
+                       "sum": {"type": "array", "maxItems": 32,
                                "items": {"type": "string"}},
                        "header_row": {"type": "integer", "minimum": 1},
                        "table": {"type": "boolean"},
@@ -136,9 +138,9 @@ def _error(code: str, message: str) -> dict[str, Any]:
 
 
 def _outline(text: str) -> list[str]:
-    import re
-    return [m.group(0).strip("[]") for m in re.finditer(r"^\[(?:sheet [^\]]*|slide \d+)\]",
-                                                        text, re.M)][:80]
+    found = [m.group(0).strip("[]") for m in re.finditer(
+        r"^\[(?:sheet [^\]]*|slide \d+|page \d+|rows[^\]]*)\]", text, re.M)]
+    return cut_list(found, 1000).items
 
 
 def _open(backend: Any, reader: Any, citation: str) -> Any:
@@ -271,7 +273,7 @@ def _sheets_for(text: str, about: Mapping[str, Any]) -> list:
     return sheets
 
 
-TABLE_PAGE = 100   # rows one call shows; skip reads on (the result is the whole sheet)
+TABLE_PAGE = max(1, int(os.environ.get("PLX_DOC_TABLE_PAGE") or 500))   # rows one call shows; skip reads on (the result is the whole sheet)
 
 
 def _table(out: dict[str, Any], text: str, about: Mapping[str, Any], citation: str, sha: str,
@@ -320,6 +322,9 @@ def _table(out: dict[str, Any], text: str, about: Mapping[str, Any], citation: s
         "rows": [{"cite": f"{rid}#row={n}", "cells": [
             None if v is None else str(v) for v in cells]} for (n, _), cells in shown],
         "row_count": len(rows),
+        "returned": len(shown),
+        "total_available": len(rows),
+        "truncated": skip + len(shown) < len(rows) or skip > 0,
         "document": {"citation": citation, "sheet": got["sheet"], **notes}})
     if skip + TABLE_PAGE < len(rows):
         out["next_skip"] = skip + TABLE_PAGE
@@ -464,7 +469,8 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
         out["content"] = {"untrusted_text": "\n".join(got["rows"])}
         return out
     if words is not None:
-        got = doc_read.find(text, words, skip=arguments.get("skip") or 0)
+        got = doc_read.find(text, words, skip=arguments.get("skip") or 0,
+                            max_line_chars=doc_read.FIND_LINE_CHARS)
         out.update(got)
         out["content"] = {"untrusted_text": "\n".join(
             f"@{m['offset']} [{m['in'] or '-'}] {m['line']}" for m in got["matches"])}
@@ -473,6 +479,11 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
     if offset is None:
         out["outline"] = about["outline"]
     out.update({"offset": page["offset"], "next_offset": page["next_offset"],
+                "total_chars": page["total_chars"],
+                "total_available": page["total_available"],
+                "returned": page["returned"],
+                "truncated": bool(page["next_offset"] is not None or page["offset"] > 0
+                                  or about["not_read"]),
                 "complete": page["next_offset"] is None and page["offset"] == 0
                 and not about["not_read"],
                 "content": {"untrusted_text": page["text"]}})

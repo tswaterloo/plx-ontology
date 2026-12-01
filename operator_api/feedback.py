@@ -293,6 +293,8 @@ def owner_open(session: Any) -> bool:
     now. ``SessionIdentity.access`` is ``EmployeeEntitlement.full_read_code()``, set by the
     access layer at sign-in and on every request; None when the grant is missing, refused or
     the people exclusion cannot be decided, so it is exactly ``unrestricted()``."""
+    if getattr(session, "view_as", False):
+        return False
     try:
         from operating.employee_permissions import FULL_READ_SCOPES
         code = "full_read:" + "+".join(sorted(FULL_READ_SCOPES)) + ":mail_all"

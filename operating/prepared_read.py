@@ -149,6 +149,7 @@ class SystemReader:
                 ("calendar_write", operation in ("event_update", "event_respond")): self._event,
                 ("sharepoint_write", operation == "list_item_update"): self._list_item,
                 ("mc_approval", operation == "approval_decide"): self._gate,
+                ("mc_task", operation == "task_update"): self._mc_task,
                 ("portal_write", True): self._portal_record}.get((kind, True))
         if step is None:
             return None
@@ -171,16 +172,27 @@ class SystemReader:
         line = getattr(adapter, "LINE_UPDATES", {}).get(operation)
         delete = getattr(adapter, "DELETES", {}).get(operation)
         spec = doc or line or delete
-        if spec is None:
+        if spec is None and operation != "purchase_order_line_update":
             return None                        # a new document or line: nothing to read
         tenant = str(self.environ.get("BC_TENANT_ID") or "").strip().lower()
         # the company the write goes to: the one the action names among the configured
         # ones, else the configured default (``BCAdapter._company``)
         ids = {"tenant": tenant, "environment": adapter._environment(),
                "company": adapter._company({"target": dict(target)})}
+        get = self.bc()
+        if operation == "purchase_order_line_update":
+            record_id = str(target.get("record_id") or "")
+            record = get(grammar.url("bc.entity", entity="purchaseOrderLines",
+                                     record=record_id, **ids), {})
+            if not isinstance(record, Mapping) or str(record.get("id") or "").lower() \
+                    != record_id.lower():
+                raise Unreadable("not the purchase order line")
+            label = record.get("description") or record.get("lineObjectNumber") or record.get("sequence") or record_id
+            return {"name": f"Purchase order line {label}",
+                    "values": self._fields(record, payload),
+                    "condition": {"etag": record.get("@odata.etag")}}
         document = str(target.get("document_id") or "")
         entity = spec.get("set") or spec.get("parent")
-        get = self.bc()
         record = get(grammar.url("bc.entity", entity=entity, record=document, **ids), {})
         if not isinstance(record, Mapping) or str(record.get("id") or "").lower() \
                 != document.lower():
@@ -252,8 +264,11 @@ class SystemReader:
             raise Unreadable("not the task")
         assigned = task.get("assignments") if isinstance(task.get("assignments"), Mapping) \
             else {}
+        cond: dict[str, Any] = {"etag": task.get("@odata.etag")}
+        if isinstance(task.get("planId"), str) and task.get("planId"):
+            cond["plan_id"] = task["planId"]
         return {"name": str(task.get("title") or ""), "values": self._fields(task, payload),
-                "condition": {"etag": task.get("@odata.etag")},
+                "condition": cond,
                 "people": sorted(str(k).lower() for k in assigned)}
 
     def _event(self, person: Any, operation: str, target: Mapping[str, Any],
@@ -323,6 +338,17 @@ class SystemReader:
                 "blocked": None if status == "pending" else (
                     f"That gate is {status or 'not open'} in Mission Control now: nothing to "
                     "decide.")}
+
+    def _mc_task(self, person: Any, operation: str, target: Mapping[str, Any],
+                 payload: Mapping[str, Any]) -> dict[str, Any]:
+        task_id = str(target.get("task_id") or "")
+        data = self.mc()(task_id)
+        task = data.get("task") if isinstance(data, Mapping) else None
+        if not isinstance(task, Mapping) or str(task.get("id") or "") != task_id:
+            raise Unreadable("task not found")
+        return {"name": str(task.get("title") or task_id),
+                "values": self._fields(task, payload),
+                "condition": {}}
 
     # ---- shared --------------------------------------------------------------------------
 

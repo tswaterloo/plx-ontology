@@ -38,33 +38,75 @@ UPCOMING_CACHE_FRESH_SECONDS = 60.0
 UPCOMING_CACHE_STALE_SECONDS = 1800.0
 UPCOMING_PG_TIMEOUT_MS = 5000
 _CALENDAR_AUTO_RESPONSE_RE = re.compile(
-    r"^(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation)\s*:",
+    r"^(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|new\s+time\s+proposed)\s*:",
     re.IGNORECASE,
 )
+_QUOTED_CALENDAR_RSVP_RE = re.compile(
+    r'wrote\s+"(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|new\s+time\s+proposed)\s*:',
+    re.IGNORECASE,
+)
+_WHY_SENDER_SUBJECT_RE = re.compile(r'^\s*([^"]+?)\s+wrote\s+"([^"]*)"', re.IGNORECASE)
 _COS_SYSTEM_BRIEF_RE = re.compile(
     r"(?:cos@petrasoap\.com|\b(?:staging|gha\s+dispatch|github\s+actions?|email[- ]relay|"
     r"merge[- ]class|health\s+check|status\s+report|stale\s+views?|storage[- ]finalize|"
-    r"work[- ]routing|ci\s+red)\b)",
+    r"work[- ]routing|ci\s+red|uat\s+loop\s+failed)\b)",
+    re.IGNORECASE,
+)
+_AUTO_RECEIPT_OR_BOT_SENDER_RE = re.compile(
+    r"(?:^(?:\*)?(?:quickbooks|billing-noreply|statements?|noreply|no-reply|do-not-reply|"
+    r"order-confirmation|shipmentconfirmation|report-phishing)@"
+    r"|@notifications?\.|@notification\.intuit\.com$)",
+    re.IGNORECASE,
+)
+_AUTO_RECEIPT_SUBJECT_RE = re.compile(
+    r"(?:^\s*\[request\s+received\]|\(custom\s+statement\s+print\)|^report#[a-z0-9_-]+"
+    r"|^(?:re:\s*)?(?:automatic\s+reply|auto-?reply|out\s+of\s+office)\b"
+    r"|\bshared\s+[\"'][^\"']+[\"']\s+with\s+you\b"
+    r"|^advance\s+ship\s+notification\s+for\b"
+    r"|^your\s+order\s*#?\s*[a-z0-9-]+\s+has\s+been\s+placed\b"
+    r"|^order\s+confirmation\s+for\b"
+    r"|\bmorning\s+headcount\s+logged\b)",
     re.IGNORECASE,
 )
 
 
+def _extract_reply_sender_subject(why: str) -> tuple[str, str]:
+    """Parse ``<sender> wrote "<subject>" ...`` from a ``needs_my_reply`` alert sentence."""
+    match = _WHY_SENDER_SUBJECT_RE.match(str(why or ""))
+    if not match:
+        return "", ""
+    return match.group(1).strip(), match.group(2).strip()
+
+
 def _is_reply_noise(text: Any = "", *, sender: Any = "", subject: Any = "") -> bool:
-    """True for calendar auto-responses (Accepted/Declined/Tentative/Canceled/Invitation)
-    or automated Chief-of-Staff / staging / GHA relay notices."""
+    """True for calendar auto-responses (Accepted/Declined/Tentative/Canceled/Invitation),
+    automated billing/statement/ticket-receipt notices, or Chief-of-Staff / staging / GHA
+    relay notices."""
     s_sender = str(sender or "").strip().lower()
     s_subject = str(subject or "").strip()
     s_text = str(text or "").strip()
+    if not s_sender and not s_subject and s_text:
+        parsed_sender, parsed_subject = _extract_reply_sender_subject(s_text)
+        s_sender = parsed_sender.lower()
+        s_subject = parsed_subject
     if s_subject and _CALENDAR_AUTO_RESPONSE_RE.match(s_subject):
         return True
-    if s_text and _CALENDAR_AUTO_RESPONSE_RE.match(s_text):
+    if s_text and (_CALENDAR_AUTO_RESPONSE_RE.match(s_text) or _QUOTED_CALENDAR_RSVP_RE.search(s_text)):
+        return True
+    if s_sender and _AUTO_RECEIPT_OR_BOT_SENDER_RE.search(s_sender):
+        return True
+    if s_subject and _AUTO_RECEIPT_SUBJECT_RE.search(s_subject):
+        return True
+    if s_text and _AUTO_RECEIPT_SUBJECT_RE.search(s_text):
         return True
     if s_sender == "cos@petrasoap.com":
         return True
     combined = " ".join(x for x in (s_sender, s_subject, s_text) if x)
     if "cos@petrasoap.com" in combined.lower():
         return True
-    if s_sender and ("@petrasoap.com" in s_sender) and _COS_SYSTEM_BRIEF_RE.search(combined):
+    if _COS_SYSTEM_BRIEF_RE.search(combined) and (
+        not s_sender or "@petrasoap.com" in s_sender or "staging" in combined.lower()
+    ):
         return True
     return False
 # The weekly review is read whole (owner 11-23, no limit on what a page reads): no time
@@ -120,11 +162,17 @@ def late_from_home(brief: m.Brief, late: Any) -> m.Brief:
         if not any(s.key == "late_pos" for s in brief.sections):
             sections.insert(1, section)
         return brief.model_copy(update={"sections": sections})
+    from . import page_sql
     rows = []
     for po in got.items:
-        days_word = "1 day late" if po.days_late == 1 else f"{po.days_late} days late"
+        live_days = page_sql._purchase_order_live_days_late(
+            {"status": "open", "verdict": "late", "requested_date": po.due_date,
+             "days_late": po.days_late},
+        )
+        eff_days = live_days if isinstance(live_days, int) and live_days > 0 else po.days_late
+        days_word = "1 day late" if eff_days == 1 else f"{eff_days} days late"
         bits = [clean_text(po.supplier) if po.supplier else "",
-                days_word if po.days_late else "",
+                days_word if eff_days else "",
                 f"needed {po.due_date}" if po.due_date else ""]
         po_label = clean_text(fix_po_prefix("PO", po.label)) or po.label
         rows.append(m.BriefRow(
@@ -425,6 +473,9 @@ def action_items_of(view: Any, person: Optional[str], who: Any, state_dir: Any
     return mf.my_items(store, _viewer(who, held), person)
 
 
+WEEKLY_ARCHIVE_VERSION = "v3"
+
+
 def _grant_key(view: Any, held: frozenset[str]) -> Optional[str]:
     """The reader's grant now (policy fingerprint, owner-open, people exclusion stamp and
     held markings): a kept week is served only under the same one. None: never kept."""
@@ -432,8 +483,8 @@ def _grant_key(view: Any, held: frozenset[str]) -> Optional[str]:
     try:
         from operating.pg.permissions import _fingerprint, exclusion_stamp
         gated, policy = view.access.reader_policy()
-        parts = [str(_fingerprint(policy, gated)), str(bool(getattr(policy, "unrestricted",
-                                                                       False))),
+        parts = [WEEKLY_ARCHIVE_VERSION, str(_fingerprint(policy, gated)),
+                 str(bool(getattr(policy, "unrestricted", False))),
                  str(exclusion_stamp()), ",".join(sorted(held))]
     except Exception as error:  # noqa: BLE001 - an undecidable grant keeps nothing
         import logging
@@ -445,7 +496,7 @@ def _grant_key(view: Any, held: frozenset[str]) -> Optional[str]:
 
 def weekly_review_of(view: Any, week: Optional[date], *, archive: Any = None,
                      reader: Optional[str] = None, today: Optional[date] = None,
-                     built: Any = None) -> Optional[dict[str, Any]]:
+                     built: Any = None, alerts_cache: Any = None) -> Optional[dict[str, Any]]:
     """The weekly review as this reader reads it, whole (no time budget; ``built(seconds)``
     is told how long a build took, never an archive read); a finished week is
     kept in ``archive`` for ``reader`` and served from it while the grant is the same and
@@ -465,7 +516,21 @@ def weekly_review_of(view: Any, week: Optional[date], *, archive: Any = None,
             return kept
     import time
     began = time.monotonic()
-    alerts = _alerts(view, resolved=True)
+    alerts = None
+    alerts_key = None
+    if alerts_cache is not None:
+        from .backend import reader_key
+        with view._request():
+            alerts_key = reader_key(view, ("weekly_alerts_resolved",), watcher=False)
+        if alerts_key is not None:
+            cached = alerts_cache.get(alerts_key)
+            if isinstance(cached, Mapping):
+                alerts = cached
+    if alerts is None:
+        alerts = _alerts(view, resolved=True)
+        if alerts_cache is not None and alerts_key is not None and isinstance(alerts, Mapping):
+            if alerts.get("status") == "read":
+                alerts_cache.put(alerts_key, alerts)
     kept = archive is not None and bool(reader) and grant is not None \
         and start + timedelta(days=7) <= today
     with view._request():
@@ -497,6 +562,17 @@ def _people() -> Any:
     return address_guard()
 
 
+class _CachedFollowUps:
+    """Single-request wrapper over ``FollowUps`` that runs ``store.all()`` (with live
+    ``readmit`` exclusion re-checking) once per request instead of N*M times per meeting."""
+
+    def __init__(self, records: list[dict[str, Any]]) -> None:
+        self._records = records
+
+    def all(self) -> list[dict[str, Any]]:
+        return self._records
+
+
 def _attach_open_items(raw: list[dict[str, Any]], who: Any, held: frozenset[str],
                        state_dir: Any) -> list[dict[str, Any]]:
     store = _follow_ups(state_dir) if who is not None else None
@@ -504,13 +580,20 @@ def _attach_open_items(raw: list[dict[str, Any]], who: Any, held: frozenset[str]
         return raw
     from operating import meeting_followup as mf
     viewer = _viewer(who, held)
+    if any(not (e.get("private") or e.get("people_withheld")) for e in raw):
+        try:
+            cached_store: Any = _CachedFollowUps(store.all())
+        except Exception:  # noqa: BLE001 - fall back cleanly on unreadable store
+            cached_store = store
+    else:
+        cached_store = store
     for e in raw:
         if e.get("private") or e.get("people_withheld"):
             continue
         meeting = {"title": e.get("label"), "start": e.get("start") or "",
                    "organizer": e.get("organizer") or {}}
         try:
-            e["open_items"] = mf.carried_items(store, meeting, viewer)[:10]
+            e["open_items"] = mf.carried_items(cached_store, meeting, viewer)[:10]
         except Exception:  # noqa: BLE001 - an unreadable store shows no item
             e["open_items"] = []
     return raw
@@ -576,6 +659,86 @@ def upcoming_of(view: Any, who: Any = None, state_dir: Any = None, *,
     return _attach_open_items(raw, who, frozenset(held), state_dir)
 
 
+_GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _reader_mailbox_oids(who: Any) -> list[str]:
+    """The signed-in reader's own Entra object ids (never anyone else's)."""
+    if who is None:
+        return []
+    session = getattr(who, "session", None)
+    raw_vals: list[str] = []
+    subj = getattr(session, "subject_oid", None)
+    if isinstance(subj, str):
+        raw_vals.append(subj)
+    for ident in getattr(session, "identities", ()) or ():
+        if isinstance(ident, str):
+            raw_vals.append(ident)
+    for prin in getattr(session, "principals", ()) or ():
+        if isinstance(prin, str) and prin.startswith("employee:"):
+            raw_vals.append(prin.split(":", 1)[1])
+    oids = sorted({v.strip().lower() for v in raw_vals if _GUID_RE.match(v.strip().lower())})
+    return oids
+
+
+def _calendar_connection_status(
+    who: Any, state_dir: Any,
+) -> tuple[Optional[str], Optional[str]]:
+    """Inspect only the signed-in reader's own calendar capture state in
+    ``<state_dir>/meetings-capture/capture.db`` so ``/meetings`` tells the user honestly
+    when their calendar is blocked or not connected instead of saying 'No meetings'."""
+    oids = _reader_mailbox_oids(who)
+    if not oids:
+        return None, None
+    root = state_dir or os.environ.get("PLX_WORKBENCH_STATE_DIR")
+    if not root:
+        return None, None
+    db_path = Path(root) / "meetings-capture" / "capture.db"
+    if not db_path.is_file():
+        return None, None
+    import sqlite3
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            units = [f"meetings:calendar:{oid}" for oid in oids]
+            placeholders = ",".join("?" for _ in units)
+            rows = conn.execute(
+                f"SELECT state, reason FROM runs "
+                f"WHERE kind = 'calendar_event' AND unit IN ({placeholders}) "
+                f"ORDER BY run_id DESC LIMIT 1",
+                units,
+            ).fetchall()
+            if rows:
+                state, reason = rows[0][0], rows[0][1] or ""
+                if reason.startswith("blocked:"):
+                    return (
+                        "blocked",
+                        "Calendar sync does not have permission to read your mailbox yet. "
+                        "Ask an admin to check calendar access for your account.",
+                    )
+                if reason == "no_calendar":
+                    return (
+                        "no_calendar",
+                        "No Exchange calendar was found for your account.",
+                    )
+                if state == "complete" and not reason:
+                    return "connected", None
+                return None, None
+            any_cal = conn.execute(
+                "SELECT 1 FROM runs WHERE kind = 'calendar_event' LIMIT 1"
+            ).fetchone()
+            if any_cal:
+                return (
+                    "not_synced",
+                    "Your calendar hasn't been synced into Workbench yet.",
+                )
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - capture store probe is best-effort
+        return None, None
+    return None, None
+
+
 def upcoming_model(view: Any, who: Any = None, state_dir: Any = None, *,
                    pg: Any = None) -> m.UpcomingMeetings:
     """``upcoming_of`` as the route's model (no meeting for a reader without a grant)."""
@@ -583,7 +746,12 @@ def upcoming_model(view: Any, who: Any = None, state_dir: Any = None, *,
         raw = upcoming_of(view, who, state_dir, pg=pg) or []
     except TypeError:
         raw = upcoming_of(view, who, state_dir) or []
-    return m.UpcomingMeetings(meetings=[upcoming_entry(e) for e in raw])
+    cal_status, cal_note = _calendar_connection_status(who, state_dir)
+    return m.UpcomingMeetings(
+        meetings=[upcoming_entry(e) for e in raw],
+        calendar_status=cal_status,
+        calendar_note=cal_note,
+    )
 
 
 def upcoming_entry(e: Mapping[str, Any]) -> m.UpcomingMeeting:
@@ -699,9 +867,239 @@ def reply_card(line: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             "teams_draft": None, "playbook": True}
 
 
-def replies_of(view: Any, today: Optional[date] = None) -> Optional[dict[str, Any]]:
-    """The reader's "needs my reply" list from their own trimmed alert list (owner kinds
-    reach only their owner: ``proactive_engine.read_inbox``)."""
+def _reader_reply_identities(reader: Any, extra: Iterable[str] = ()) -> list[str]:
+    """All lowercase mailbox/OID/address tokens belonging to ``reader`` for scoping
+    ``biz.alerts`` ``needs_my_reply`` rows."""
+    from operating.proactive_commitments import owner_ids
+    session = getattr(reader, "session", None)
+    principals = ",".join(sorted(getattr(session, "principals", ()) or ()))
+    tokens: set[str] = {o.lower() for o in owner_ids(principals) if o}
+    for raw in (
+        getattr(reader, "email", None),
+        getattr(session, "subject_oid", None),
+        *(getattr(session, "identities", ()) or ()),
+        *extra,
+    ):
+        val = str(raw or "").strip().lower()
+        if val and val != "unknown":
+            tokens.add(val)
+    return sorted(tokens)
+
+
+def _pg_replies_from_pool(
+    pool_or_fn: Any,
+    reader: Any,
+    view: Any,
+    *,
+    today: Optional[date] = None,
+    extra_identities: Iterable[str] = (),
+    grant_override: Optional[tuple[Any, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Read open ``needs_my_reply`` / ``reply_owed`` alerts from Postgres ``biz.alerts``,
+    strictly fail-closed on ``view.access.grant()`` (or pre-decided door ``grant_override``),
+    comms units, people exclusion, and the reader's own mailboxes/identities."""
+    from contextlib import nullcontext
+    from operating.pg import alerts as pg_alerts
+    my_tokens = _reader_reply_identities(reader, extra=extra_identities)
+    if not my_tokens:
+        return None
+    if grant_override is not None:
+        may_read, held = grant_override
+    else:
+        grant = getattr(getattr(view, "access", None), "grant", None)
+        if grant is None:
+            return None
+        req_ctx = view._request() if callable(getattr(view, "_request", None)) else nullcontext()
+        try:
+            with req_ctx:
+                may_read, held = grant()
+        except Exception:  # noqa: BLE001 - fail closed
+            return None
+    held_set = set(held or ())
+    if callable(may_read):
+        def _allows(ak: str) -> bool:
+            try:
+                return bool(may_read(ak))
+            except Exception:  # noqa: BLE001 - fail closed
+                return False
+    else:
+        may_set = set(may_read or ())
+        if not may_set:
+            return None
+        def _allows(ak: str) -> bool:
+            return ak in may_set
+    ref_today = today or date.today()
+    people_guard = _people()
+    try:
+        pool = pool_or_fn() if callable(pool_or_fn) else pool_or_fn
+        if pool is None:
+            return None
+        with pool.connection() as conn:
+            tx_fn = getattr(conn, "transaction", None)
+            def _subtx() -> Any:
+                return tx_fn() if callable(tx_fn) else nullcontext()
+
+            unit_rows = conn.execute(
+                "SELECT unit, audience_key, marks FROM biz.comms_units"
+            ).fetchall()
+            units = [
+                int(u) for u, ak, marks in unit_rows
+                if _allows(ak) and set(marks or ()) <= held_set
+            ]
+            if not units:
+                return {
+                    "as_of": ref_today.isoformat(), "total": 0,
+                    "lines": [], "sent": 0, "writes": 0,
+                }
+            # Expand mailbox keys via biz.staff (plx_api-readable) and biz.mailbox_owners
+            # (when permitted); each optional query runs in its own savepoint so a privilege
+            # denial never poisons the Postgres transaction before pg_alerts.read().
+            mailboxes = set(my_tokens)
+            staff_names: dict[str, str] = {}
+            try:
+                with _subtx():
+                    st_rows = conn.execute(
+                        "SELECT person_id, email, name FROM biz.staff "
+                        "WHERE email IS NOT NULL AND trim(email) <> ''"
+                    ).fetchall()
+                for pid, email, sname in st_rows or ():
+                    pid_l = str(pid or "").strip().lower()
+                    email_l = str(email or "").strip().lower()
+                    sname_c = str(sname or "").strip()
+                    if email_l and sname_c:
+                        staff_names[email_l] = sname_c
+                    if (pid_l and pid_l in mailboxes) or (email_l and email_l in mailboxes):
+                        if pid_l:
+                            mailboxes.add(pid_l)
+                        if email_l:
+                            mailboxes.add(email_l)
+            except Exception:  # noqa: BLE001 - biz.staff optional in minimal fixtures
+                pass
+            try:
+                with _subtx():
+                    mb_rows = conn.execute(
+                        "SELECT mailbox, addrs FROM biz.mailbox_owners "
+                        "WHERE lower(mailbox) = ANY(%s) OR EXISTS ("
+                        "  SELECT 1 FROM unnest(addrs) a WHERE lower(a) = ANY(%s)"
+                        ")",
+                        (my_tokens, my_tokens),
+                    ).fetchall()
+                for mb, addrs in mb_rows or ():
+                    if mb:
+                        mailboxes.add(str(mb).strip().lower())
+                    for a in (addrs or ()):
+                        if a:
+                            mailboxes.add(str(a).strip().lower())
+            except Exception:  # noqa: BLE001 - table optional or restricted to plx_api
+                pass
+            rows = pg_alerts.read(
+                conn, classes=(), units=units,
+                mailboxes=sorted(mailboxes), me=sorted(mailboxes),
+                kinds=["reply_owed"], state="open", ai=False, limit=bf_max(),
+            )
+            # Filter out alerts tied to excluded people when the exclusion table is present
+            excluded_handles: set[str] = set()
+            if rows:
+                try:
+                    handles = [str(r["handle"]) for r in rows if r.get("handle")]
+                    with _subtx():
+                        ex_rows = conn.execute(
+                            "SELECT e.handle FROM biz.emails e "
+                            "WHERE e.handle = ANY(%s) AND ("
+                            "  e.excluded IS TRUE OR EXISTS ("
+                            "    SELECT 1 FROM unnest(coalesce(e.object_ids, '{}')) o(id) "
+                            "    JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
+                            "  )"
+                            ")",
+                            (handles,),
+                        ).fetchall()
+                    excluded_handles = {str(r[0]) for r in ex_rows or () if r and r[0]}
+                except Exception:  # noqa: BLE001 - best-effort table check; people_guard still runs below
+                    excluded_handles = set()
+    except Exception:  # noqa: BLE001 - fail closed, fall back to gap_inbox if needed
+        return None
+    lines: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("rule") and row.get("rule") != "needs_my_reply" and row.get("kind") != "reply_owed":
+            continue
+        handle = str(row.get("handle") or "")
+        if handle and handle in excluded_handles:
+            continue
+        since = row.get("since")
+        days = max(0, (ref_today - since.date()).days) if since is not None else 0
+        why_clean = clean_text(row["why"], strip_email_noise=True)
+        sender, parsed_subject = _extract_reply_sender_subject(why_clean)
+        if (
+            sender
+            and "@" in sender
+            and people_guard is not None
+            and not getattr(people_guard, "unavailable", None)
+        ):
+            try:
+                inner = getattr(people_guard, "_guard", people_guard)
+                decides = getattr(inner, "decides", None)
+                domains_fn = getattr(people_guard, "known_domains", None)
+                has_dir = bool(callable(domains_fn) and domains_fn()) or bool(
+                    callable(decides) and decides(sender)
+                )
+                if has_dir and people_guard.is_excluded(sender):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+        subject_clean = clean_subject(parsed_subject, fallback="") if parsed_subject else None
+        if (
+            days > pg_alerts.REPLY_DAYS
+            or pg_alerts.is_automated_reply_alert(why_clean, sender=sender, subject=parsed_subject)
+            or _is_reply_noise(why_clean, sender=sender, subject=parsed_subject)
+        ):
+            continue
+        # Replace a raw staff email address at the start of the summary with their display name
+        # while keeping the exact email address in draft.to.
+        summary_text = why_clean
+        if sender and "@" in sender:
+            display_name = staff_names.get(sender.strip().lower())
+            if display_name and why_clean.lower().startswith(sender.strip().lower() + " wrote "):
+                summary_text = display_name + why_clean[len(sender.strip()):]
+        draft_subject = (
+            subject_clean if subject_clean and subject_clean.lower().startswith("re:")
+            else (f"Re: {subject_clean}" if subject_clean else "Re: Needs your reply")
+        )
+        lines.append({
+            "id": f"pg:{row['rule']}:{row['handle']}",
+            "kind": row["kind"],
+            "summary": summary_text,
+            "channel": "mail",
+            "sent": since.isoformat() if since is not None else None,
+            "subject": subject_clean,
+            "days": days,
+            "records_named": {},
+            "customer_tier": None,
+            "chases": 0,
+            "rank": [0, 0, 0, min(days, 99)],
+            "new_inquiry": False,
+            "object_id": row["handle"],
+            "citations": [row["handle"]],
+            "draft": {
+                "channel": "email", "status": "draft_not_sent", "sent": False,
+                "to": [{"address": sender}] if sender and "@" in sender else [],
+                "subject": draft_subject, "body": "",
+            },
+        })
+    return {
+        "as_of": ref_today.isoformat(), "total": len(lines),
+        "lines": lines, "sent": 0, "writes": 0,
+    }
+
+
+def replies_of(view: Any, today: Optional[date] = None, *, pg: Any = None,
+               reader: Any = None) -> Optional[dict[str, Any]]:
+    """The reader's "needs my reply" list: reads live Postgres ``biz.alerts``
+    (``rule = 'needs_my_reply'``, ``state = 'open'``) when Postgres and ``reader`` are
+    available, falling back to ``view.gap_inbox(...)`` only when Postgres is unavailable."""
+    if pg is not None and reader is not None:
+        live = _pg_replies_from_pool(pg, reader, view, today=today)
+        if live is not None:
+            return live
     from operating import inbox_triage as it
     found = view.gap_inbox(kinds=list(it.TRIAGE_KINDS), limit=bf_max())
     if not isinstance(found, Mapping) or found.get("status") != "read":
@@ -742,11 +1140,55 @@ def labour_held(reader: Reader) -> bool:
     return lh.holds_labour(getattr(reader.session, "principals", ()) or (), lh.load_grants())
 
 
+_LABOUR_CACHE_LOCK = threading.Lock()
+_LABOUR_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_LABOUR_CACHE_TTL_S = 60.0
+
+_WORKLOAD_ROWS_LOCK = threading.Lock()
+_WORKLOAD_ROWS_CACHE: dict[tuple[str, int, int], tuple[float, tuple[dict[str, Any], ...]]] = {}
+_WORKLOAD_ROWS_TTL_S = 30.0
+
+
+def _file_sig(path: Optional[Path]) -> Optional[tuple[str, int, int]]:
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+        wal = Path(str(path) + "-wal")
+        wal_m = 0
+        try:
+            wst = os.stat(wal)
+            wal_m = wst.st_mtime_ns ^ wst.st_size
+        except OSError:
+            pass
+        return (str(path), st.st_mtime_ns ^ wal_m, st.st_size)
+    except OSError:
+        return None
+
+
 def labour_page_of(state_dir: Any, reader: Reader, weeks: Optional[int] = None
                    ) -> dict[str, Any]:
     from operating import labour_hours as lh
     held = labour_held(reader)
-    return lh.labour_page(lh.open_store(state_dir) if held else None, held, weeks)
+    if not held or state_dir is None:
+        return lh.labour_page(None, held, weeks)
+    db_path = Path(state_dir) / "labour" / "labour.db"
+    sig = _file_sig(db_path)
+    if sig is not None:
+        cache_key = (sig, held, weeks)
+        now = time.monotonic()
+        with _LABOUR_CACHE_LOCK:
+            hit = _LABOUR_CACHE.get(cache_key)
+            if hit is not None and now - hit[0] < _LABOUR_CACHE_TTL_S:
+                return dict(hit[1])
+    out = lh.labour_page(lh.open_store(state_dir), held, weeks)
+    if sig is not None:
+        with _LABOUR_CACHE_LOCK:
+            _LABOUR_CACHE[(sig, held, weeks)] = (time.monotonic(), dict(out))
+            if len(_LABOUR_CACHE) > 32:
+                oldest = min(_LABOUR_CACHE, key=lambda k: _LABOUR_CACHE[k][0])
+                _LABOUR_CACHE.pop(oldest, None)
+    return out
 
 
 def labour_answer_of(state_dir: Any, reader: Reader, question: str) -> dict[str, Any]:
@@ -824,8 +1266,126 @@ class BriefsMixin:
             raise UserFacing("not_found", "No meeting follow-ups are kept here.", 404)
         return m.MyActionItems(person=person, items=raw)
 
+    def _pg_approvals(self, reader: Reader) -> Optional[dict[str, Any]]:
+        """Fast, reader-scoped approvals queue over the Postgres door (``biz_page.records``
+        for pending ``MCApproval`` records and ``biz_page.alerts`` for open approval alerts),
+        strictly through the reader's own ``Door``. Returns None when doors are not configured."""
+        doors = getattr(self, "doors", None)
+        if doors is None:
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None:
+            return None
+        door_obj, dsn = held[0], held[1]
+        from operating import proactive_threads as pt
+        from operating.ontology_tools_sql import Door, scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        today = self.today() if getattr(self, "today", None) else date.today()
+        page_schema = sql_views.page_schema(bv.SCHEMA)
+        people_guard = _people()
+
+        def _is_excluded(addr: str) -> bool:
+            if not addr or people_guard is None or getattr(people_guard, "unavailable", None):
+                return False
+            try:
+                return bool(people_guard.is_excluded(addr))
+            except Exception:  # noqa: BLE001 - fail closed on undecidable person
+                return True
+
+        def _read_fn(conn: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
+            from contextlib import nullcontext
+            tx_fn = getattr(conn, "transaction", None)
+            staff_names: dict[str, str] = {}
+            try:
+                with (tx_fn() if callable(tx_fn) else nullcontext()):
+                    for em, nm in conn.execute(
+                        f"SELECT lower(email), name FROM {page_schema}.staff "
+                        "WHERE email IS NOT NULL AND name IS NOT NULL"
+                    ).fetchall():
+                        if em and nm:
+                            staff_names[str(em).strip().lower()] = str(nm).strip()
+            except Exception:  # noqa: BLE001
+                pass
+            found_rows: list[dict[str, Any]] = []
+            try:
+                with (tx_fn() if callable(tx_fn) else nullcontext()):
+                    mc_rows = conn.execute(
+                        f"SELECT handle, name, fields FROM {page_schema}.records "
+                        "WHERE type = 'MCApproval' "
+                        "  AND lower(coalesce(fields->>'status', '')) = 'pending' "
+                        "ORDER BY coalesce(fields->>'requested_at', '') ASC, handle LIMIT 200"
+                    ).fetchall()
+                for h_val, r_name, fields in mc_rows or ():
+                    f = fields if isinstance(fields, Mapping) else {}
+                    req_by = str(f.get("requested_by") or "").strip()
+                    approver = str(f.get("approver") or f.get("assigned_to") or f.get("waiting_on") or "").strip()
+                    if (req_by and _is_excluded(req_by)) or (approver and _is_excluded(approver)):
+                        continue
+                    req_at = str(f.get("requested_at") or "").strip()
+                    days = 0
+                    if req_at:
+                        try:
+                            d_parsed = date.fromisoformat(req_at[:10])
+                            days = max(0, (today - d_parsed).days)
+                        except ValueError:
+                            days = 0
+                    title = str(f.get("reason") or f.get("title") or r_name or "Pending approval").strip()
+                    wait_list = [approver] if approver else ([req_by] if req_by else [])
+                    wait_disp = [staff_names.get(w.lower(), w) for w in wait_list]
+                    found_rows.append({
+                        "id": f"mc-approval:{h_val}",
+                        "kind": "mc_approval_pending",
+                        "state": "open",
+                        "summary": clean_text(title, max_len=240) or "Pending approval",
+                        "object_id": str(h_val),
+                        "citations": [str(h_val)],
+                        "event": {
+                            "channel": "mission_control",
+                            "days": days,
+                            "family": str(f.get("action_type") or f.get("category") or "mission_control"),
+                            "asked_by": staff_names.get(req_by.lower(), req_by) if req_by else None,
+                            "waiting_on": wait_disp,
+                        },
+                    })
+            except Exception:  # noqa: BLE001
+                pass
+            return found_rows, staff_names
+
+        def _after_ids(conn: Any, payload: tuple[list[dict[str, Any]], dict[str, str]]
+                       ) -> dict[str, str]:
+            items_in = payload[0]
+            handles = [r["object_id"] for r in items_in if r.get("object_id")]
+            if not handles:
+                return {}
+            out: dict[str, str] = {}
+            for h_val, oid in conn.execute(
+                "SELECT l1_handle, object_id FROM ontology.object_versions "
+                "WHERE l1_handle = ANY(%s) AND superseded_at IS NULL",
+                (handles,),
+            ).fetchall():
+                out.setdefault(str(h_val), str(oid))
+            return out
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                (gap_rows, _staff), id_map = scoped_read(
+                    pg, Door(door_obj.grant), _read_fn, 3.0,
+                    person=True, as_role=True, lock_ms=200, after=_after_ids,
+                )
+        except Exception:  # noqa: BLE001 - fall back cleanly if door/pool busy
+            return None
+        for r in gap_rows:
+            if r["object_id"] in id_map:
+                r["object_id"] = id_map[r["object_id"]]
+        return pt.approvals_queue(gap_rows, today)
+
     def approvals_queue(self, reader: Reader) -> m.ApprovalsQueue:
-        raw = self._brief_run(reader, lambda view: approvals_of(view), priority=ENRICH_PRIORITY)
+        raw = self._pg_approvals(reader)
+        if raw is None:
+            raw = self._brief_run(reader, lambda view: approvals_of(view), priority=ENRICH_PRIORITY)
         if raw is None:
             raise alerts_not_read()
         for group in raw["groups"]:
@@ -838,7 +1398,9 @@ class BriefsMixin:
 
     def nudge_card_of(self, reader: Reader, card_id: str) -> Optional[dict[str, Any]]:
         """The nudge card ``card_id`` rebuilt from this reader's own queue (None: gone)."""
-        raw = self._brief_run(reader, lambda view: approvals_of(view))
+        raw = self._pg_approvals(reader)
+        if raw is None:
+            raw = self._brief_run(reader, lambda view: approvals_of(view))
         for group in (raw or {}).get("groups") or ():
             for item in group["items"]:
                 card = nudge_card(item)
@@ -846,12 +1408,29 @@ class BriefsMixin:
                     return card
         return None
 
-    def reply_triage(self, reader: Reader) -> m.ReplyTriage:
-        raw = self._brief_run(
-            reader,
-            lambda view: self._pg_replies(reader, view) or replies_of(view),
-            priority=ENRICH_PRIORITY,
+    def _pg_replies_fast(self, reader: Reader) -> Optional[dict[str, Any]]:
+        """Read open reply-owed alerts directly from Postgres using the pre-decided door
+        grant without queuing behind slow reads on ``self.reads``."""
+        if not getattr(self, "pg_dsn", None) or not callable(getattr(self, "pg", None)):
+            return None
+        resolved = self._upcoming_fast_grant(reader)
+        if resolved is None:
+            return None
+        today = self.today() if getattr(self, "today", None) else date.today()
+        return _pg_replies_from_pool(
+            self.pg, reader, None, today=today,
+            extra_identities=self._my_oids(reader),
+            grant_override=resolved,
         )
+
+    def reply_triage(self, reader: Reader) -> m.ReplyTriage:
+        raw = self._pg_replies_fast(reader)
+        if raw is None:
+            raw = self._brief_run(
+                reader,
+                lambda view: self._pg_replies(reader, view) or replies_of(view),
+                priority=ENRICH_PRIORITY,
+            )
         if raw is None:
             raise alerts_not_read()
         lines = raw["lines"] = self._owed_lines(reader, raw["lines"])
@@ -867,81 +1446,13 @@ class BriefsMixin:
     def _pg_replies(self, reader: Reader, view: Any) -> Optional[dict[str, Any]]:
         """Read open ``reply_owed`` (``needs_my_reply``) alerts from ``biz.alerts`` when
         Postgres is configured, strictly fail-closed on ``view.access.grant()``, comms
-        units, and own mailboxes."""
+        units, people exclusion, and own mailboxes."""
         if not getattr(self, "pg_dsn", None) or not callable(getattr(self, "pg", None)):
             return None
-        my_oids = self._my_oids(reader)
-        if not my_oids:
-            return None
-        grant = getattr(getattr(view, "access", None), "grant", None)
-        if grant is None:
-            return None
-        try:
-            may_read, held = grant()
-        except Exception:  # noqa: BLE001 - fail closed
-            return None
-        may_set = set(may_read or ())
-        held_set = set(held or ())
-        if not may_set:
-            return None
-        from operating.pg import alerts as pg_alerts
         today = self.today() if getattr(self, "today", None) else date.today()
-        try:
-            with self.pg().connection() as conn:
-                unit_rows = conn.execute(
-                    "SELECT unit, audience_key, marks FROM biz.comms_units"
-                ).fetchall()
-                units = [
-                    int(u) for u, ak, marks in unit_rows
-                    if ak in may_set and set(marks or ()) <= held_set
-                ]
-                if not units:
-                    return {
-                        "as_of": today.isoformat(), "total": 0,
-                        "lines": [], "sent": 0, "writes": 0,
-                    }
-                rows = pg_alerts.read(
-                    conn, classes=(), units=units,
-                    mailboxes=sorted(my_oids), me=sorted(my_oids),
-                    kinds=["reply_owed"], state="open", ai=False, limit=bf_max(),
-                )
-        except Exception:  # noqa: BLE001 - fail closed, fall back to gap_inbox if needed
-            return None
-        lines: list[dict[str, Any]] = []
-        for row in rows:
-            since = row.get("since")
-            days = max(0, (today - since.date()).days) if since is not None else 0
-            why_clean = clean_text(row["why"], strip_email_noise=True)
-            if (
-                days > pg_alerts.REPLY_DAYS
-                or pg_alerts.is_automated_reply_alert(why_clean)
-                or _is_reply_noise(why_clean)
-            ):
-                continue
-            lines.append({
-                "id": f"pg:{row['rule']}:{row['handle']}",
-                "kind": row["kind"],
-                "summary": why_clean,
-                "channel": "mail",
-                "sent": since.isoformat() if since is not None else None,
-                "subject": None,
-                "days": days,
-                "records_named": {},
-                "customer_tier": None,
-                "chases": 0,
-                "rank": [0, 0, 0, min(days, 99)],
-                "new_inquiry": False,
-                "object_id": row["handle"],
-                "citations": [row["handle"]],
-                "draft": {
-                    "channel": "email", "status": "draft_not_sent", "sent": False,
-                    "subject": "Re: Needs your reply", "body": "",
-                },
-            })
-        return {
-            "as_of": today.isoformat(), "total": len(lines),
-            "lines": lines, "sent": 0, "writes": 0,
-        }
+        return _pg_replies_from_pool(
+            self.pg, reader, view, today=today, extra_identities=self._my_oids(reader),
+        )
 
     def _owed_lines(self, reader: Reader, lines: list[dict[str, Any]]
                     ) -> list[dict[str, Any]]:
@@ -984,7 +1495,12 @@ class BriefsMixin:
 
     def reply_card_of(self, reader: Reader, card_id: str) -> Optional[dict[str, Any]]:
         """The reply card ``card_id`` rebuilt from this reader's own list (None: gone)."""
-        raw = self._brief_run(reader, lambda view: replies_of(view))
+        raw = self._pg_replies_fast(reader)
+        if raw is None:
+            raw = self._brief_run(
+                reader,
+                lambda view: self._pg_replies(reader, view) or replies_of(view),
+            )
         lines = (raw or {}).get("lines") or []
         # the same kept model draft the list shows: the send dialog sends what the person
         # read on the line, never the holding body
@@ -995,14 +1511,58 @@ class BriefsMixin:
                 return card
         return None
 
+    def _kept_gap_inbox(self, view: Any, tag: str, kinds: Sequence[str], *,
+                        object_id: Optional[str] = None) -> Optional[Mapping[str, Any]]:
+        """Read ``view.gap_inbox(kinds=kinds)`` once per reader and inbox state (kept in
+        ``page_cache`` under ``reader_key``) so opening record pages does not rescan the
+        proactive inbox on every ``/api/label-revisions`` or ``/api/label-changes`` call.
+        When ``object_id`` is given, filter strictly to that record so unrelated SharePoint/
+        attachment citations on other records are never decided."""
+        from .backend import reader_key
+        cache = getattr(self, "page_cache", None)
+        key = None
+        if cache is not None:
+            with view._request():
+                key = reader_key(view, (tag, object_id) if object_id is not None else (tag,),
+                                 watcher=False)
+            held = cache.get(key) if key is not None else None
+            if isinstance(held, Mapping):
+                return held
+        if object_id is not None:
+            try:
+                found = view.gap_inbox(kinds=list(kinds), object_id=object_id, limit=bf_max())
+            except TypeError:
+                found = view.gap_inbox(kinds=list(kinds), limit=bf_max())
+        else:
+            found = view.gap_inbox(kinds=list(kinds), limit=bf_max())
+        if not isinstance(found, Mapping) or found.get("status") != "read":
+            return None
+        if cache is not None and key is not None:
+            cache.put(key, found)
+        return found
+
     def label_changes(self, reader: Reader, object_id: str) -> m.LabelChanges:
-        raw = self._brief_run(reader, lambda view: label_changes_of(view, object_id))
+        from operating import label_changes as lc
+
+        def _read(view: Any) -> Optional[dict[str, Any]]:
+            found = self._kept_gap_inbox(view, "label_changes_inbox", lc.KINDS,
+                                         object_id=object_id)
+            return None if found is None else lc.item_section(found.get("gaps") or (), object_id)
+
+        raw = self._brief_run(reader, _read)
         if raw is None:
             raise alerts_not_read()
         return m.LabelChanges(**raw)
 
     def label_revisions(self, reader: Reader, object_id: str) -> m.LabelRevisions:
-        raw = self._brief_run(reader, lambda view: label_revisions_of(view, object_id))
+        from operating import label_revisions as lr
+
+        def _read(view: Any) -> Optional[dict[str, Any]]:
+            found = self._kept_gap_inbox(view, "label_revisions_inbox", lr.KINDS,
+                                         object_id=object_id)
+            return None if found is None else lr.history(found.get("gaps") or (), object_id)
+
+        raw = self._brief_run(reader, _read)
         if raw is None:
             raise alerts_not_read()
         return m.LabelRevisions(**raw)
@@ -1027,7 +1587,9 @@ class BriefsMixin:
         session carries the full-read code the access layer set when it resolved the signed-in
         reader, only for a grant over every source and every mailbox that is usable now
         (``EmployeeEntitlement.full_read_code``; the same rule as ``unrestricted``); nothing
-        in a request can claim it."""
+        in a request can claim it. A view-as session is never treated as the owner."""
+        if getattr(getattr(reader, "session", None), "view_as", False):
+            return False
         from operator_api.feedback import owner_open
         return owner_open(getattr(reader, "session", None))
 
@@ -1045,7 +1607,28 @@ class BriefsMixin:
         from operating.proactive_commitments import OWNER_KINDS, owner_ids
         grants = self._workload_grants()
         store = getattr(self, "store_path", None)
-        rows = it.open_rows(pe.inbox_path(store)) if store else []
+        inbox = pe.inbox_path(store) if store else None
+        rows: Any = []
+        if inbox is not None:
+            sig = _file_sig(inbox)
+            cached_rows = None
+            if sig is not None:
+                now_mono = time.monotonic()
+                with _WORKLOAD_ROWS_LOCK:
+                    hit = _WORKLOAD_ROWS_CACHE.get(sig)
+                    if hit is not None and now_mono - hit[0] < _WORKLOAD_ROWS_TTL_S:
+                        cached_rows = hit[1]
+            if cached_rows is not None:
+                rows = cached_rows
+            else:
+                loaded = tuple(it.open_rows(inbox))
+                rows = loaded
+                if sig is not None:
+                    with _WORKLOAD_ROWS_LOCK:
+                        _WORKLOAD_ROWS_CACHE[sig] = (time.monotonic(), loaded)
+                        if len(_WORKLOAD_ROWS_CACHE) > 4:
+                            oldest = min(_WORKLOAD_ROWS_CACHE, key=lambda k: _WORKLOAD_ROWS_CACHE[k][0])
+                            _WORKLOAD_ROWS_CACHE.pop(oldest, None)
         from .team_view import (HIDDEN_ENV, OWNER_IDS_FILE, _learn_owner, _learned_owners,
                                 _listed, hidden_people, snapshot)
         guard = it.excluded_by(br.env_people())
@@ -1143,11 +1726,101 @@ class BriefsMixin:
         return self.reads.run(reader, job, timeout=timeout,  # type: ignore
                               priority=priority, long=long or priority >= ENRICH_PRIORITY)
 
+    def _partial_meeting_brief_from_pg(
+        self, reader: Reader, object_type: str, object_id: str
+    ) -> Optional[dict[str, Any]]:
+        """Best-effort fast partial brief built strictly through the reader's Postgres door
+        (``biz_person.meetings`` / ``biz_person.emails``) when full prep timed out."""
+        doors = getattr(self, "doors", None)
+        if doors is None:
+            return None
+        held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
+        if held is None or len(held) < 3 or not held[2]:
+            return None
+        _door, dsn, comms = held[0], held[1], held[2]
+        from operating.ontology_tools_sql import scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        person_schema = sql_views.person_schema(bv.SCHEMA)
+        today = self.today() if getattr(self, "today", None) else date.today()
+        try:
+            with pool_for(dsn).connection() as pg:
+                with pg.transaction():
+                    pg.execute("SET TRANSACTION READ ONLY")
+                    pg.execute("SET LOCAL statement_timeout = 2000")
+                    if object_type in br.MEETING_TYPES:
+                        hrow = pg.execute(
+                            "SELECT l1_handle FROM ontology.object_versions "
+                            "WHERE object_id = %s AND superseded_at IS NULL LIMIT 1",
+                            (object_id,),
+                        ).fetchone()
+                    else:
+                        view = "customers" if object_type == "Customer" else "suppliers"
+                        hrow = pg.execute(
+                            f"SELECT handle FROM {bv.SCHEMA}.lineage "
+                            "WHERE view = %s AND object_ids @> ARRAY[%s]::text[] "
+                            "ORDER BY handle LIMIT 1",
+                            (view, object_id),
+                        ).fetchone()
+                if not hrow or not isinstance(hrow[0], str):
+                    return None
+                handle = hrow[0]
+
+                def _read_min(conn: Any) -> Optional[dict[str, Any]]:
+                    if object_type in br.MEETING_TYPES:
+                        mrow = conn.execute(
+                            f"SELECT subject, start_at, organizer, attendees, handle "
+                            f"FROM {person_schema}.meetings WHERE handle = %s LIMIT 1",
+                            (handle,),
+                        ).fetchone()
+                        if mrow is None:
+                            return None
+                        return {
+                            "title": mrow[0] or "Meeting",
+                            "when": mrow[1].isoformat(timespec="seconds") if isinstance(mrow[1], datetime) else (str(mrow[1]) if mrow[1] else None),
+                            "organizer": mrow[2],
+                            "attendees": list(mrow[3] or ()),
+                            "handle": mrow[4],
+                        }
+                    return {"title": object_type, "when": None, "organizer": None, "attendees": [], "handle": handle}
+
+                info = scoped_read(pg, None, _read_min, 2.5, person=True, as_role=False, extra=comms, lock_ms=200)
+                if info is None:
+                    return None
+        except Exception:  # noqa: BLE001
+            return None
+        title = str(info.get("title") or "Meeting prep")
+        return {
+            "kind": "meeting",
+            "title": title,
+            "subject": {"object_id": object_id, "type": object_type, "label": title},
+            "subject_sources": [info["handle"]] if info.get("handle") else [],
+            "when": info.get("when"),
+            "as_of": today.isoformat(),
+            "parties": [],
+            "possible_parties": [],
+            "sections": [
+                {
+                    "key": "notes",
+                    "title": "Meeting context",
+                    "state": "partial",
+                    "note": "Full brief timed out while loading linked records; showing the calendar event details.",
+                    "rows": [],
+                    "more": 0,
+                    "figures": [],
+                }
+            ],
+            "gaps": [],
+            "basis": "Partial brief from calendar records (full cross-system prep timed out).",
+        }
+
     def meeting_brief(self, reader: Reader, object_type: str, object_id: str) -> m.Brief:
         """The brief, built fast through the reader's Postgres door (``operating.
         meeting_brief_door``) when available; else drawn from the one prepared ahead or built
-        whole via the primitives fallback. The person's own notes about the meeting and its
-        parties are added to the draw."""
+        via a bounded primitives fallback (<= 8s). The person's own notes about the meeting
+        and its parties are added to the draw."""
         from operating import meeting_brief_door as mbd
         from . import meeting_briefs as mb
         if object_type not in br.MEETING_TYPES + br.PARTY_TYPES \
@@ -1169,9 +1842,17 @@ class BriefsMixin:
         try:
             raw = self._brief_run(reader, lambda view: meeting_brief_of(
                 view, object_id, reader, getattr(self, "state_dir", None), store=store,
-                reader=reader.key), timeout=None, long=True)
+                reader=reader.key), timeout=8.0, long=True)
         except br.BriefRefused:
             raw = None
+        except (TimeoutError, UserFacing):
+            raw = self._partial_meeting_brief_from_pg(reader, object_type, object_id)
+            if raw is None:
+                raise UserFacing(
+                    "timeout",
+                    "Meeting prep took too long to gather linked records; try again in a moment.",
+                    504,
+                )
         if raw is None:
             raise UserFacing("not_found", "That record is not one you can open.", 404)
         if raw.get("kept") and raw.get("kept_age", 0) > mb.REFRESH_AFTER:
@@ -1183,6 +1864,8 @@ class BriefsMixin:
         if doors is None:
             return frozenset()
         held = doors.get(reader)
+        if held is None and callable(getattr(doors, "decide_now", None)):
+            held = doors.decide_now(reader)
         if held is None:
             return frozenset()
         return frozenset(getattr(getattr(held[0], "grant", None), "held", ()) or ())
@@ -1215,36 +1898,77 @@ class BriefsMixin:
 
     def _prepare_ahead(self, reader: Reader, object_ids: list[str], *,
                        refresh: bool = False) -> None:
-        """        A
-        failure is logged and the brief is built when the person opens it."""
+        """Build and keep these briefs for ``reader`` on a single bounded background worker,
+        deduplicated per (reader, object_id), with a finite timeout so old-engine link walks
+        never saturate the live read workers or balloon API memory."""
+        from concurrent.futures import ThreadPoolExecutor
         import logging
-        import threading
         log = logging.getLogger("operator_api")
         store = self._meeting_store()
-        if store is None:
+        if store is None or not object_ids:
+            return
+        lock = self.__dict__.get("_brief_ahead_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self.__dict__["_brief_ahead_lock"] = lock
+        inflight = self.__dict__.setdefault("_brief_ahead_inflight", set())
+        pool = self.__dict__.get("_brief_ahead_pool")
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brief-ahead")
+            self.__dict__["_brief_ahead_pool"] = pool
+
+        todo: list[str] = []
+        with lock:
+            for oid in dict.fromkeys(object_ids):
+                slot = (reader.key, oid)
+                if slot not in inflight:
+                    inflight.add(slot)
+                    todo.append(oid)
+        if not todo:
             return
 
         def run() -> None:
-            for oid in object_ids:
+            for oid in todo:
+                slot = (reader.key, oid)
                 try:
                     self._brief_run(reader, lambda view, oid=oid: meeting_brief_of(
                         view, oid, None, None, store=store, reader=reader.key,
-                        refresh=refresh), timeout=None, priority=ENRICH_PRIORITY, long=True)
+                        refresh=refresh), timeout=45.0, priority=ENRICH_PRIORITY, long=True)
                 except Exception as error:  # noqa: BLE001 - built on open instead
                     log.info("meeting brief not prepared ahead: %s", type(error).__name__)
-        threading.Thread(target=run, name="brief-ahead", daemon=True).start()
+                finally:
+                    with lock:
+                        inflight.discard(slot)
+        try:
+            pool.submit(run)
+        except RuntimeError:
+            with lock:
+                for oid in todo:
+                    inflight.discard((reader.key, oid))
 
     def prepare_day_ahead(self, reader: Reader, model: m.UpcomingMeetings) -> None:
         """After the reader's upcoming meetings were read: prepare the briefs of today's and
-        tomorrow's, at most one pass per reader every ``AHEAD_EVERY`` seconds."""
+        tomorrow's, at most one pass per reader every ``AHEAD_EVERY`` seconds.
+
+        When the fast Postgres door (``self.doors``) is active, ``meeting_brief()`` serves
+        directly through ``operating.meeting_brief_door`` and never reads the old-engine
+        ``meeting-briefs/`` files — skip the heavy old-engine link walk completely."""
+        if getattr(self, "doors", None) is not None:
+            return
         import time
         from datetime import datetime
         from zoneinfo import ZoneInfo
         from operating.time_window import BUSINESS_TZ
         from . import meeting_briefs as mb
-        passes = self.__dict__.setdefault("_ahead_passes", {})
-        if time.monotonic() - passes.get(reader.key, -1e9) < mb.AHEAD_EVERY:
-            return
+        lock = self.__dict__.get("_brief_ahead_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self.__dict__["_brief_ahead_lock"] = lock
+        with lock:
+            passes = self.__dict__.setdefault("_ahead_passes", {})
+            if time.monotonic() - passes.get(reader.key, -1e9) < mb.AHEAD_EVERY:
+                return
+            passes[reader.key] = time.monotonic()
         today = datetime.now(ZoneInfo(BUSINESS_TZ)).date()
         ids = []
         for e in model.meetings:
@@ -1254,7 +1978,6 @@ class BriefsMixin:
                 continue    # no readable start: prepared when opened
             if 0 <= (day - today).days <= 1 and e.object is not None and not e.private:
                 ids.append(e.object.object_id)
-        passes[reader.key] = time.monotonic()
         if ids:
             self._prepare_ahead(reader, ids)
 
@@ -1345,7 +2068,8 @@ class BriefsMixin:
         started[reader.key] = time.monotonic()
         try:
             raw = self.weekly_run(reader, lambda view: weekly_review_of(
-                view, week, archive=archive, reader=reader.key, built=self._weekly_took))
+                view, week, archive=archive, reader=reader.key, built=self._weekly_took,
+                alerts_cache=getattr(self, "page_cache", None)))
         except br.BriefRefused:
             raise UserFacing("invalid_request", "That week has not started yet.", 422)
         finally:
@@ -1440,7 +2164,12 @@ class BriefsMixin:
             return None
         state_dir = getattr(self, "state_dir", None)
         _attach_open_items(raw, reader, held, state_dir)
-        return m.UpcomingMeetings(meetings=[upcoming_entry(e) for e in raw])
+        cal_status, cal_note = _calendar_connection_status(reader, state_dir)
+        return m.UpcomingMeetings(
+            meetings=[upcoming_entry(e) for e in raw],
+            calendar_status=cal_status,
+            calendar_note=cal_note,
+        )
 
     def upcoming_meetings(self, reader: Reader) -> m.UpcomingMeetings:
         raw_state = getattr(self, "state_dir", None)

@@ -367,7 +367,12 @@ def search(understanding: Any, actor: Any, *, k: int = 20,
             # Nothing granted: no retriever can return a row; only the hidden count runs.
             jobs = {k: v for k, v in jobs.items() if k == "hidden"}
             notes.append("no_granted_unit")
+        from operating import sealed_search
+        fallbacks = sealed_search.fallback_count()
         lists, hidden_lists = _run(jobs, target, timings, notes)
+        if sealed_search.fallback_count() != fallbacks:
+            # process-wide count: a concurrent search's fallback may also be named here
+            notes.append("sealed_search_fallback:sql")
         if embedding is not None:
             # As if embedded before the retrievers ran: its failure is a note ahead of
             # theirs, and without vectors no dense list was asked for.

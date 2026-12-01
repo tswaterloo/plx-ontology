@@ -37,8 +37,15 @@ ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock
 # the tables and the guarded findings view exist before anything reads (idempotent: a no-op once made)
 ExecStartPre=/data/venv/bin/python3 -m operating.assist_readings install
 ExecStart=/data/venv/bin/python3 -m operating.assist_readings run --seconds 600
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+CPUWeight=30
+CPUQuota=200%
+IOWeight=30
 MemoryHigh=1500M
 MemoryMax=2G
+MemorySwapMax=512M
 TimeoutStartSec=20min
 TimeoutStopSec=1min
 UMask=0077

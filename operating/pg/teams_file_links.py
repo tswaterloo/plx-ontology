@@ -28,6 +28,7 @@ starts) calls ``run(new=True)`` whatever its own model status: no timer of its o
 there is logged and never fails the reading run.
 """
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import collections
@@ -173,9 +174,9 @@ def write_links(conn: Any, links: Mapping[tuple, tuple], *, chunk: int = 20000,
                 "w.via, m.audience_keys AS ma, m.rec_marks AS mr, m.col_marks AS mc, "
                 "m.ai_ok AS mo, f.audience_keys AS fa, f.rec_marks AS fr, f.col_marks AS fc, "
                 f"f.ai_ok AS fo FROM {stage} w JOIN (SELECT handle, audience_keys, rec_marks, "
-                "col_marks, ai_ok, unnest(object_ids) AS oid FROM biz.teams_messages) m ON "
+                f"col_marks, ai_ok, unnest(object_ids) AS oid FROM {_comms_rel('teams_messages', named=True)}) m ON "
                 "m.oid = w.message_oid JOIN (SELECT handle, audience_keys, rec_marks, "
-                "col_marks, ai_ok, unnest(object_ids) AS oid FROM biz.sharepoint_files) f ON "
+                f"col_marks, ai_ok, unnest(object_ids) AS oid FROM {_comms_rel('sharepoint_files', named=True)}) f ON "
                 "f.oid = w.file_oid ORDER BY m.handle, f.handle, w.via")
             if not keep:
                 conn.execute(f"DELETE FROM {LINKS} l WHERE NOT EXISTS (SELECT 1 FROM "

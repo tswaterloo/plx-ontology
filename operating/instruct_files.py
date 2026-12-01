@@ -39,7 +39,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from xml.sax.saxutils import escape
 import zipfile
 from operating.card_text import mask_served
@@ -1056,9 +1056,17 @@ class UploadDesk:
 
     def file(self, reader_key: str, file_id: str) -> Optional[bytes]:
         """A kept file, only for the reader an upload of it was prepared for."""
+        return self.file_for((reader_key,), file_id)
+
+    def file_for(self, reader_keys: Iterable[str], file_id: str) -> Optional[bytes]:
+        """A kept file, only when an upload of it was prepared for one of ``reader_keys``
+        (the reader's own session key or verified identity ids)."""
         if not re.fullmatch(r"f_[0-9a-f]{24}", file_id or ""):
             return None
-        if not any(r["reader"] == reader_key and r.get("file_id") == file_id
+        allowed = {str(k) for k in reader_keys if isinstance(k, str) and k}
+        if not allowed:
+            return None
+        if not any(r.get("reader") in allowed and r.get("file_id") == file_id
                    for r in self._rows() if r["event"] == "prepared"):
             return None
         if self.dir is None:

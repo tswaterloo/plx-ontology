@@ -14,3 +14,5 @@ pypdf==6.21.4             # PDF text and fields
 reportlab==5.1.0          # PDF output (PO drafts, packs)
 pillow==13.0.0            # image OCR capture
 markitdown==0.1.7         # integrations/doc_convert.py (Office documents to text)
+cryptography==50.0.2      # operating/crypto (AES-256-GCM, HKDF; already installed in /data/venv)
+orjson==3.13.0            # operator_api/app.py (fast JSON response serialization; already installed in /data/venv)

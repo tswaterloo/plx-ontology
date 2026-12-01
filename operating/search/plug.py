@@ -215,17 +215,23 @@ def _gated(result: Ranked, policy: Any, actor: Any, item_gate: Any) -> Ranked:
     return Ranked(out, "hybrid:" + digest, failed=result.failed)
 
 
-def prefetch(policy: Any, actor: Any, item_gate: Any, query: str) -> None:
+def _prefetch_key(query: str, kinds: Sequence[str] | None) -> tuple[str, tuple[str, ...]]:
+    return (query, tuple(kinds or ()))
+
+
+def prefetch(policy: Any, actor: Any, item_gate: Any, query: str, *,
+             kinds: Sequence[str] | None = None) -> None:
     """Start the ranking now, beside the caller's own search (it runs on a search
     thread: the database and the models, never the caller's store or gate), for the
     call's later ``ranked``; nothing when search is off or no call state is open."""
     state = _CALL.get()
-    if state is not None and enabled() and query not in state["prefetched"]:
-        state["prefetched"][query] = _POOL.submit(_rank, policy, actor, query)
+    key = _prefetch_key(query, kinds)
+    if state is not None and enabled() and key not in state["prefetched"]:
+        state["prefetched"][key] = _POOL.submit(_rank, policy, actor, query, kinds=kinds)
 
 
 def ranked(policy: Any, actor: Any, item_gate: Any, query: str, *,
-           wait: float | None = None) -> Ranked:
+           wait: float | None = None, kinds: Sequence[str] | None = None) -> Ranked:
     """The call's ranking of ``query`` (prefetched, else run now), gated for this
     reader (``_gated``) and recorded as the call's mode. Search off: an empty
     ``index`` ranking. ``wait``: the longest the call waits for a prefetched ranking
@@ -234,10 +240,11 @@ def ranked(policy: Any, actor: Any, item_gate: Any, query: str, *,
         return Ranked()
     from operating.call_phases import phase
     state = _CALL.get()
-    found = state["prefetched"].get(query) if state is not None else None
+    key = _prefetch_key(query, kinds)
+    found = state["prefetched"].get(key) if state is not None else None
     with phase("documents.ranking"):
         if found is None:
-            result = _rank(policy, actor, query)
+            result = _rank(policy, actor, query, kinds=kinds)
         else:
             try:
                 result = found.result(timeout=RANK_WAIT_S if wait is None

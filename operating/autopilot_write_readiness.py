@@ -52,11 +52,14 @@ SCHEMA = "plx-write-readiness/v1"
 ENV_FILES_ENV = "PLX_WRITE_ENV_FILES"               # glob of credential env files
 ENV_FILES_DEFAULT = "/etc/plx/vince-*.env"
 # what an env file may add: credentials and where to write, never a switch (the
-# PLX_WRITES_*/PLX_AUTOPILOT_WRITES*/PLX_APPROVED_WRITES/kill/live switches stay a person's)
+# PLX_WRITES_*/PLX_AUTOPILOT_WRITES*/PLX_APPROVED_WRITES/PLX_ACTIONS_LIVE/kill/live switches
+# stay a person's)
 ENV_FILE_KEYS = re.compile(r"^(?:AZURE_[A-Z0-9_]{1,60}|BC_[A-Z0-9_]{1,60}|MC_[A-Z0-9_]{1,60}"
                            r"|GRAPH_[A-Z0-9_]{1,60}|PLX_ACTIONS_GRAPH_CREDENTIALS"
                            r"|PLX_BC_SANDBOX_ENVIRONMENT|PLX_AUTOPILOT_BC_COMPANY_IDS?"
-                           r"|PLX_AUTOPILOT_BC_ENVIRONMENT)$")
+                           r"|PLX_AUTOPILOT_BC_ENVIRONMENT"
+                           r"|PORTAL_WRITE_URL|PORTAL_WRITE_KEY|PLX_PORTAL_WRITE_ROUTES"
+                           r"|PLX_TEAMS_REDIRECT_URI)$")
 MAX_AGE = timedelta(minutes=45)        # a record older than three probes counts as none
 GRAPH_NEEDS = {"calendar": "Calendars.ReadWrite", "planner": "Tasks.ReadWrite.All",
                "sharepoint": "Sites.Selected (or Sites.ReadWrite.All)"}
@@ -74,7 +77,7 @@ BC_COMPANY_DENIED: tuple[str, ...] = ()
 # must be verified by the probe before BC opens at all
 COMPANY_ENV = "PLX_AUTOPILOT_BC_COMPANY_ID"
 EXTRA_COMPANIES_ENV = "PLX_AUTOPILOT_BC_COMPANY_IDS"
-SYSTEMS = ("bc", "calendar", "planner", "sharepoint", "mc")
+SYSTEMS = ("bc", "calendar", "planner", "sharepoint", "mc", "portal", "teams")
 _GUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -261,17 +264,79 @@ def _probe_mc(env: Mapping[str, str]) -> tuple[list[str], bool, dict[str, Any]]:
     return missing, False, info
 
 
+def _probe_portal(env: Mapping[str, str]) -> tuple[list[str], bool, dict[str, Any]]:
+    """Configuration-only readiness check for the Portal write adapter (zero network I/O;
+    never records ``PORTAL_WRITE_KEY``). Live Portal writes stay confirm-gated and off
+    unless the owner's ``live-portal`` file AND an explicit write switch are set."""
+    from integrations import live_source_guard as guard
+    from integrations.write_transports import PortalWriteTransport
+    from operating.autopilot_write_adapters import portal_routes
+    missing: list[str] = []
+    host = guard.portal_write_host(env)
+    if host is None:
+        missing.append(f"the Portal write API's address is not configured "
+                       f"({guard.PORTAL_URL_ENV}, https://host)")
+    key = str(env.get(PortalWriteTransport.KEY_ENV) or "").strip()
+    if not key:
+        missing.append(f"the Portal write key is not configured ({PortalWriteTransport.KEY_ENV})")
+    elif not key.startswith("plx_"):
+        missing.append(f"{PortalWriteTransport.KEY_ENV} is not a Portal workbench_write key "
+                       "(plx_...)")
+    info = {
+        "host": host,
+        "routes": sorted(portal_routes(env)),
+        "confirm_gated": True,
+        "verified": "configuration only (no Portal call is made by the probe)",
+    }
+    return missing, False, info
+
+
+def _probe_teams(state: Path, env: Mapping[str, str]) -> tuple[list[str], bool, dict[str, Any]]:
+    """Configuration-only readiness check for delegated Teams posting (zero network I/O;
+    never reads or exposes any token). Graph refuses app-only Teams posting: each person
+    signs in with their own delegated ``ChatMessage.Send`` / ``ChannelMessage.Send`` grant,
+    and live posts stay confirm-gated behind ``live-teams``, ``PLX_ACTIONS_LIVE=1``, and an
+    explicit Teams write switch."""
+    from integrations import teams_delegated as td
+    missing = td.missing(env)
+    store_root = td.Store(Path(state)).root
+    connected = 0
+    try:
+        if store_root.is_dir():
+            connected = sum(1 for p in store_root.iterdir()
+                            if p.is_file() and p.suffix == ".json" and not p.name.startswith("."))
+    except OSError:
+        connected = 0
+    info = {
+        "delegated_only": True,
+        "confirm_gated": True,
+        "connected_users": connected,
+        "required_scopes": [td.NEEDED_SCOPE, "ChannelMessage.Send"],
+        "verified": "configuration only (per-person delegated sign-in checked at post time)",
+    }
+    return missing, False, info
+
+
+def _csv_tokens(value: Any) -> frozenset[str]:
+    return frozenset(part.strip().lower() for part in str(value or "").replace(" ", ",").split(",")
+                     if part.strip())
+
+
 def probe(state: Path, environ: Mapping[str, str] | None = None, *,
           now: datetime | None = None,
           graph_token: Callable[[], str] | None = None,
           bc_token: Callable[[], str] | None = None,
           bc_get: Callable[[str, str], Any] | None = None) -> dict[str, Any]:
     """Every system's status (module doc); never raises for a system's failure."""
+    from integrations import live_source_guard as guard
     from operating import autopilot_write as aw
     given = os.environ if environ is None else environ
     env = write_environ(given) if given is os.environ or ENV_FILES_ENV in given \
         else dict(given)
     live = aw.live_systems(state, env)
+    explicit_writes = _csv_tokens(env.get(guard.WRITES_FLAG))
+    approved_kinds = _csv_tokens(env.get(aw.APPROVED_ENV))
+    actions_live = str(env.get(guard.ACTION_FLAG) or "").strip() == "1"
     now = now or datetime.now(timezone.utc)
     systems: dict[str, Any] = {}
     for system in SYSTEMS:
@@ -281,6 +346,10 @@ def probe(state: Path, environ: Mapping[str, str] | None = None, *,
                 missing, scope, info = _probe_bc(env, bc_token, bc_get)
             elif system == "mc":
                 missing, scope, info = _probe_mc(env)
+            elif system == "portal":
+                missing, scope, info = _probe_portal(env)
+            elif system == "teams":
+                missing, scope, info = _probe_teams(Path(state), env)
             else:
                 missing, scope = _probe_graph(system, env, graph_token)
         except Exception as error:  # noqa: BLE001 - one system's failure never hides others
@@ -290,6 +359,17 @@ def probe(state: Path, environ: Mapping[str, str] | None = None, *,
             # Production goes live only with the owner's second file as well
             info["production_flag"] = aw.bc_production_on(state, env)
             flag = flag and info["production_flag"]
+        elif system == "portal":
+            # Portal writes stay strictly confirm-gated: require explicit env opt-in too
+            info["explicit_env_flag"] = ("portal" in explicit_writes
+                                         or "portal_write" in approved_kinds)
+            flag = flag and info["explicit_env_flag"]
+        elif system == "teams":
+            # Delegated Teams posting requires PLX_ACTIONS_LIVE=1 plus explicit env opt-in
+            info["actions_live_flag"] = actions_live
+            info["explicit_env_flag"] = ("teams" in explicit_writes
+                                         or "send_teams" in approved_kinds)
+            flag = flag and info["actions_live_flag"] and info["explicit_env_flag"]
         systems[system] = {"status": _status(missing, scope, flag),
                            "missing": missing, "live_flag": flag, **info}
     return {"schema": SCHEMA, "checked_at": now.isoformat(timespec="seconds"),

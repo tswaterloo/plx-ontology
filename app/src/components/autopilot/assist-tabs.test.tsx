@@ -215,4 +215,63 @@ describe("Assist Suggestions and Memory tabs", () => {
     await waitFor(() => expect(mocks.forgetMemory).toHaveBeenCalledWith(1));
     expect(container.textContent).not.toContain("\u2014");
   });
+
+  it("retries GET /api/memory when Try again is clicked on unavailable memory", async () => {
+    mocks.getMemory
+      .mockResolvedValueOnce({ available: false, items: [] })
+      .mockResolvedValueOnce({
+        available: true,
+        items: [{ id: 9, kind: "instruction", text: "Keep replies concise", source: "you", at: "2026-11-25T10:00:00Z", records: [] }],
+      });
+
+    render(<AssistMemoryView />);
+    await screen.findByText(/Memory cannot be read right now/i);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mocks.getMemory).toHaveBeenCalledTimes(2));
+    await screen.findByText("Keep replies concise");
+  });
+
+  it("renders Draft for review (never primary Send email) for internal role recipients and collapses secondary offers into More", async () => {
+    mocks.getSuggestions.mockResolvedValue({
+      status: "read",
+      total: 1,
+      more: 0,
+      items: [
+        {
+          id: "sug-int",
+          headline: "Order 20057259 lost money on item cost",
+          subject: { type: "SalesOrder", object_id: "SalesOrder:bc:20057259", label: "Order 20057259", open_url: "/so/20057259" },
+          action: { text: "Review item price against cost" },
+          impact: { orders: [] },
+          confidence: { level: "high", why: "Verified from ERP" },
+          draft: {
+            audience: "internal",
+            channel: "email",
+            subject: "Order 20057259 margin check",
+            body: "Please review pricing.",
+            to: { name: "Sales and Finance", address: "" },
+            sent: false,
+            status: "draft_not_sent",
+          },
+          reasoning: [],
+          missing: [],
+          actions: [
+            { kind: "snooze", label: "Snooze" },
+            { kind: "teams_message", label: "Teams message" },
+            { kind: "mark_done", label: "Mark done" },
+          ],
+        },
+      ],
+    });
+    mocks.getActionStates.mockResolvedValue({ cards: {} });
+    mocks.getAssistWorkflows.mockResolvedValue({ status: "ok", workflows: [], templates: [], routines: [] });
+
+    render(<AssistSuggestionsView />);
+    await screen.findByTestId("assist-suggestions-list");
+
+    const cta = screen.getByTestId("suggestion-send-email");
+    expect(cta).toHaveTextContent("Draft for review");
+    expect(cta.className).not.toContain("bg-accent");
+    expect(screen.getByTestId("suggestion-more-actions")).toBeInTheDocument();
+  });
 });

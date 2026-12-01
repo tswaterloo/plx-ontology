@@ -11,6 +11,7 @@
  "transcripts_granted": true,
  "plan_groups": true,
  "directory_credentials": "MICROSOFT_GRAPH",
+ "calendar_credentials": "MICROSOFT_GRAPH",
  "window_days_back": 3650,
  "window_days_ahead": 90,
  "page_size": 100,

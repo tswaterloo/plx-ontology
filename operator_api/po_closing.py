@@ -16,6 +16,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
+from operating.crypto import app_seal
+
 from . import models as m
 from .errors import UserFacing
 
@@ -61,35 +63,75 @@ def _messages(backend: Any, record_ids: list[str]) -> dict[str, list[datetime]]:
     return out
 
 
+_PARAMS_CACHE_LOCK = __import__("threading").Lock()
+_PARAMS_CACHE: dict[tuple[Any, Any, str], tuple[float, dict[str, str]]] = {}
+_PARAMS_INFLIGHT: dict[tuple[Any, Any, str], Any] = {}
+_PARAMS_TTL_SECONDS = 30.0
+
+
 def params(backend: Any, reader: Any) -> dict[str, str]:
     """The ``closed`` and ``alive`` parameters of the late reads: the orders a person closed, and
     the very late orders a mail or Teams post names on or after their needed-by date (a sign of
     life the door cannot read itself). One definition of "stale" for Home, the late list, the
-    sidebar and the order's page (``operating.page_reads.STALE``)."""
+    sidebar and the order's page (``operating.page_reads.STALE``). Coalesces concurrent cold
+    reads per ``(backend, reader, closed)`` so parallel View-As/Home GETs never duplicate work."""
+    import threading as _threading
+    import time as _time
     from . import page_sql
     closed = closed_param(backend)
-    from operating.page_reads import MAX_ROWS
-    cands: list[dict[str, Any]] = []
-    after = ""
-    while True:                      # every page of candidates, until a short one: no row is cut
-        rows, _ids = page_sql.read(backend, reader, [
-            {"name": "late_po_candidates", "params": {"closed": closed, "after": after}}])
-        page = rows["late_po_candidates"]
-        cands += page
-        if len(page) < MAX_ROWS:
-            break
-        after = page[-1]["handle"]
-    by_record: dict[str, list[datetime]] = {}
-    ids = [r for c in cands for r in (c.get("record_ids") or [])]
-    for k in range(0, len(ids), CHUNK):      # the message index in chunks of ids
-        by_record.update(_messages(backend, ids[k:k + CHUNK]))
-    alive = []
-    for c in cands:
-        need = c.get("requested_date")
-        if any(at.date() >= need for r in (c.get("record_ids") or []) for at in by_record.get(r, [])
-               ) if need is not None else False:
-            alive.append(c["handle"])
-    return {"closed": closed, "alive": "\n".join(alive)}
+    cache_key = (id(backend), getattr(reader, "key", id(reader)), closed)
+    now = _time.monotonic()
+    with _PARAMS_CACHE_LOCK:
+        hit = _PARAMS_CACHE.get(cache_key)
+        if hit is not None and now - hit[0] < _PARAMS_TTL_SECONDS:
+            return dict(hit[1])
+        existing = _PARAMS_INFLIGHT.get(cache_key)
+        if existing is None:
+            mine = _threading.Event()
+            _PARAMS_INFLIGHT[cache_key] = mine
+        else:
+            mine = None
+    if existing is not None:
+        existing.wait(timeout=15.0)
+        with _PARAMS_CACHE_LOCK:
+            hit = _PARAMS_CACHE.get(cache_key)
+            if hit is not None and _time.monotonic() - hit[0] < _PARAMS_TTL_SECONDS:
+                return dict(hit[1])
+        # Leader failed or timed out: compute directly rather than stalling
+    try:
+        from operating.page_reads import MAX_ROWS
+        cands: list[dict[str, Any]] = []
+        after = ""
+        while True:                      # every page of candidates, until a short one: no row is cut
+            rows, _ids = page_sql.read(backend, reader, [
+                {"name": "late_po_candidates", "params": {"closed": closed, "after": after}}])
+            page = rows["late_po_candidates"]
+            cands += page
+            if len(page) < MAX_ROWS:
+                break
+            after = page[-1]["handle"]
+        by_record: dict[str, list[datetime]] = {}
+        ids = [r for c in cands for r in (c.get("record_ids") or [])]
+        for k in range(0, len(ids), CHUNK):      # the message index in chunks of ids
+            by_record.update(_messages(backend, ids[k:k + CHUNK]))
+        alive = []
+        for c in cands:
+            need = c.get("requested_date")
+            if any(at.date() >= need for r in (c.get("record_ids") or []) for at in by_record.get(r, [])
+                   ) if need is not None else False:
+                alive.append(c["handle"])
+        result = {"closed": closed, "alive": "\n".join(alive)}
+        with _PARAMS_CACHE_LOCK:
+            if len(_PARAMS_CACHE) > 64:
+                _PARAMS_CACHE.clear()
+            _PARAMS_CACHE[cache_key] = (_time.monotonic(), dict(result))
+        return result
+    finally:
+        if mine is not None:
+            with _PARAMS_CACHE_LOCK:
+                if _PARAMS_INFLIGHT.get(cache_key) is mine:
+                    _PARAMS_INFLIGHT.pop(cache_key, None)
+            mine.set()
 
 
 def stamp(backend: Any) -> Optional[int]:
@@ -130,7 +172,11 @@ def status(backend: Any, reader: Any, handle: str, *, must_see: bool = False) ->
     if pool is None:
         return m.PoClosure(closed=False)
     with pool.connection() as pg:
+        # the door (must_see) above; sealed: the reason opened in the statement (app_seal)
+        reason = app_seal.opened_sql("c.reason", "assist.po_closures", "reason", "c")
         row = pg.execute(
+            f"SELECT action, {reason}, by_person, at, receipts FROM assist.po_closures c WHERE "
+            "handle = %s ORDER BY closure_id DESC LIMIT 1" if reason != "c.reason" else
             "SELECT action, reason, by_person, at, receipts FROM assist.po_closures WHERE "
             "handle = %s ORDER BY closure_id DESC LIMIT 1", (handle,)).fetchone()
     if row is None or row[0] != "closed":
@@ -167,7 +213,9 @@ def _append(backend: Any, reader: Any, handle: str, action: str, reason: Optiona
     with pool.connection() as pg:
         pg.execute("INSERT INTO assist.po_closures (handle, action, reason, by_person, receipts) "
                    "VALUES (%s, %s, %s, %s, %s)",
-                   (handle, action, note, reader.display_name, int(signs["receipts"])))
+                   (handle, action, app_seal.seal_row("assist.po_closures", {
+                       "handle": handle, "action": action, "by_person": reader.display_name,
+                       "reason": note})["reason"], reader.display_name, int(signs["receipts"])))
         pg.commit()           # the pool's hand-back rolls an open transaction back
     return status(backend, reader, handle)
 

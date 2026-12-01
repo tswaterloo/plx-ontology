@@ -1990,11 +1990,20 @@ _W_SITE = (r"(?:[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,5},)?"
            r"[0-9a-fA-F-]{36},[0-9a-fA-F-]{36}")
 _W_DRIVE = r"[A-Za-z0-9!_-]{1,200}"
 _W_NAME = r"(?:[A-Za-z0-9._()-]|%20){1,200}"
+_W_RELPATH = rf"{_W_NAME}(?:/{_W_NAME}){{0,12}}"
 _W_GUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _W_BC_ROOT = (rf"/v2\.0/{_W_GUID}/[A-Za-z0-9_-]{{1,50}}/api/v2\.0/companies\({_W_GUID}\)")
 _W_BC_DOC = r"(?:salesOrders|purchaseOrders)"
 _W_BC_LINES = r"(?:salesOrderLines|purchaseOrderLines)"
 UPLOAD_QUERY = "@microsoft.graph.conflictBehavior=fail"
+UPLOAD_QUERIES = (
+    UPLOAD_QUERY,
+    "@microsoft.graph.conflictBehavior=rename",
+    "@microsoft.graph.conflictBehavior=replace",
+)
+_SP_UPLOAD_RE = re.compile(
+    rf"/v1\.0/drives/{_W_DRIVE}/(?:root|items/{_W_DRIVE}):/{_W_RELPATH}:/content"
+)
 # (system, method, host, path, query allowed)
 WRITE_SHAPES = (
     ("planner", "POST", GRAPH_HOST, re.compile(r"/v1\.0/planner/tasks"), None),
@@ -2015,9 +2024,12 @@ WRITE_SHAPES = (
      re.compile(rf"/v1\.0/sites/{_W_SITE}/lists/{_W_ID}/items/\d{{1,12}}/fields"), None),
     ("sharepoint", "DELETE", GRAPH_HOST,
      re.compile(rf"/v1\.0/sites/{_W_SITE}/lists/{_W_ID}/items/\d{{1,12}}"), None),
-    ("sharepoint", "PUT", GRAPH_HOST,
-     re.compile(rf"/v1\.0/drives/{_W_DRIVE}/items/{_W_DRIVE}:/{_W_NAME}:/content"),
-     UPLOAD_QUERY),
+    ("sharepoint", "POST", GRAPH_HOST,
+     re.compile(rf"/v1\.0/drives/{_W_DRIVE}/(?:root|items/{_W_DRIVE})/children"), None),
+    ("sharepoint", "POST", GRAPH_HOST,
+     re.compile(rf"/v1\.0/drives/{_W_DRIVE}/(?:root|items/{_W_DRIVE}):/{_W_RELPATH}:/children"),
+     None),
+    *(("sharepoint", "PUT", GRAPH_HOST, _SP_UPLOAD_RE, q) for q in UPLOAD_QUERIES),
     ("sharepoint", "DELETE", GRAPH_HOST,
      re.compile(rf"/v1\.0/drives/{_W_DRIVE}/items/{_W_DRIVE}"), None),
     # a document's edit: its whole new content over the version read (If-Match required,
@@ -2124,7 +2136,7 @@ def write_shape(method: str, url: str, environ: Mapping[str, str] | None = None
     for system, verb, where, pattern, query in WRITE_SHAPES:
         if verb == method and where == host and pattern.fullmatch(path) \
                 and (parts.query == (query or "")):
-            if "%20" in path and not (system == "sharepoint" and verb == "PUT"):
+            if "%20" in path and not (system == "sharepoint" and verb in ("PUT", "POST")):
                 return None
             return system
     env = os.environ if environ is None else environ

@@ -1,4 +1,4 @@
-import { Activity, ChartColumn, BookMarked, BookOpen, Bot, BellRing, Briefcase, Calculator, ClipboardCheck, Building2, ClipboardList, Truck, Database, FileText, FlaskConical, Gauge, Layers, ListChecks, Mail, Package, CalendarClock, Clock3, History, Inbox, MessageCircle, MessageSquareText, Users, type LucideIcon } from "lucide-react";
+import { Activity, ChartColumn, BookMarked, BookOpen, Bot, BellRing, Briefcase, Calculator, ClipboardCheck, Building2, ClipboardList, Truck, Database, FileText, FlaskConical, Gauge, Layers, ListChecks, Mail, Package, CalendarClock, Clock3, History, Inbox, MessageCircle, MessageSquareText, Users, type LucideIcon } from "@/lib/icons";
 import { cn } from "@/lib/cn";
 
 /** Not on record: a closed ring with a bar (static; a dashed ring read as a loading spinner). */
@@ -82,7 +82,7 @@ export function SystemCode({ system, size = 18, className, bare = false }: { sys
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-[5px] leading-none font-medium",
+        "inline-flex shrink-0 items-center gap-[5px] whitespace-nowrap leading-none font-medium",
         size <= 16 ? "h-4 text-[11px]" : size <= 20 ? "h-5 text-[11px]" : "h-8 text-[12px]",
         className,
       )}

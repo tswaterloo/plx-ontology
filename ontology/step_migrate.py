@@ -623,13 +623,33 @@ COLLAPSE_SAFE: dict[str, str] = {
     "text_index": "reads_no_links",
 }
 COLLAPSE_REFUSAL = "collapsed_store:"
+# The exact three steps whose prefixes ``operating.pg.mention_collapse`` ever rewrites
+# (``mention:``, ``crb-mid:``, ``crb-mcid:``). When a migration replaces all three whole
+# (``from`` is None), zero folded rows enter the build input and zero remain after apply.
+COLLAPSE_OWNERS = frozenset({"mentions", "unique_mentions", "task_ids"})
+COLLAPSE_PREFIXES = frozenset({"mention:", "crb-mid:", "crb-mcid:"})
+
+
+def replaces_all_folded(run_or_owned: Any) -> bool:
+    """Whether a plan's ``run`` mapping or a built layer's ``owned`` list replaces every
+    prefix ``mention_collapse`` ever folded, whole (``from`` is None)."""
+    if isinstance(run_or_owned, Mapping):
+        return all(name in run_or_owned and run_or_owned[name] is None
+                   for name in COLLAPSE_OWNERS)
+    if isinstance(run_or_owned, Sequence) and not isinstance(run_or_owned, (str, bytes)):
+        full = {o.get("prefix") for o in run_or_owned
+                if isinstance(o, Mapping) and o.get("from") is None}
+        return COLLAPSE_PREFIXES <= full
+    return False
 
 
 def collapse_refusals(run: Iterable[str], store_collapsed: bool,
                       safe: Mapping[str, str] = COLLAPSE_SAFE) -> list[str]:
     """``collapsed_store:<step>`` for each step of ``run`` not :data:`COLLAPSE_SAFE`, when the
-    store is collapsed; nothing otherwise."""
+    store is collapsed; nothing otherwise (or when ``run`` replaces all folded prefixes whole)."""
     if not store_collapsed:
+        return []
+    if isinstance(run, Mapping) and replaces_all_folded(run):
         return []
     return [f"{COLLAPSE_REFUSAL}{name}" for name in sorted(set(run)) if name not in safe]
 
@@ -661,10 +681,14 @@ def store_collapsed(cur: Any) -> bool:
     return False
 
 
-def collapse_refusal(cur: Any, run: Iterable[str]) -> str | None:
+def collapse_refusal(cur: Any, run: Iterable[str],
+                     owned: Sequence[Mapping[str, Any]] | None = None) -> str | None:
     """Why the steps ``run`` may not be re-run or applied on the store of cursor ``cur``
     (``collapsed_store:<step>,...`` when ``mention_collapse`` folded it and one of them is
     not :data:`COLLAPSE_SAFE`), else None. Raises when the store cannot be read."""
+    if (isinstance(run, Mapping) and replaces_all_folded(run)) or (
+            owned is not None and replaces_all_folded(owned)):
+        return None
     run = sorted(set(run))
     if not [n for n in run if n not in COLLAPSE_SAFE]:
         return None
@@ -1573,14 +1597,50 @@ def _insert(builder: Any, table: str, rows: Iterable[Sequence[Any]]) -> None:
                                    f"({', '.join('?' for _ in cols)})", rows)
 
 
-def _fetched(cur: Any, sql: str, params: Any = (), size: int = 20_000
+def _fetched(cur: Any, sql: str, params: Any = (), size: int = 50_000
              ) -> Iterator[tuple[Any, ...]]:
+    """Stream rows from ``cur`` with a bounded background prefetch queue so Postgres fetch
+    and SQLite executemany overlap; the reader thread joins before returning."""
+    import queue
+    import threading
     cur.execute(sql, params)
-    while True:
-        batch = cur.fetchmany(size)
-        if not batch:
-            return
-        yield from batch
+    q: queue.Queue[Any] = queue.Queue(maxsize=4)
+    stop = threading.Event()
+    sentinel = object()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                batch = cur.fetchmany(size)
+                if not batch:
+                    break
+                q.put(batch)
+        except BaseException as exc:  # noqa: BLE001
+            q.put(exc)
+        finally:
+            q.put(sentinel)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        while True:
+            item = q.get()
+            if item is sentinel:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield from item
+    finally:
+        stop.set()
+        while True:
+            try:
+                if q.get_nowait() is sentinel:
+                    break
+            except queue.Empty:
+                if not t.is_alive():
+                    break
+                time.sleep(0.001)
+        t.join()
 
 
 def _by_parts(builder: Any, workers: int) -> bool:
@@ -2372,27 +2432,54 @@ def _wave(names: Sequence[str], i: int, run: Mapping[str, Any],
 
 _LINK_STATEMENT = re.compile(r"\b(links|link_rows)\b", re.I)
 _LITERAL = re.compile(r"'((?:[^']|'')*)'")
+_ONLY_VERIFIED = re.compile(r"\btier\s*=\s*'verified'", re.I)
+_ONLY_CONTRADICTED = re.compile(r"\btier\s*=\s*'contradicted'", re.I)
+
+
+def _literal_tokens(literal: str) -> Iterable[str]:
+    """Plain SQL literal, plus string elements if it is a JSON array (``json_each``)."""
+    yield literal
+    if literal.startswith("[") and literal.endswith("]"):
+        try:
+            parsed = json.loads(literal)
+        except ValueError:
+            return
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, str) and item:
+                    yield item
 
 
 def link_reads(sql: str, type_steps: Mapping[str, Iterable[str]],
-               specs: Mapping[str, Spec]) -> set[str] | None:
+               specs: Mapping[str, Spec],
+               known_types: Iterable[str] | None = None) -> set[str] | None:
     """The steps whose links statement ``sql`` (its bound values written in) reads: by
-    the link types it names (``type_steps``: link type -> the steps writing links of it)
-    and the link id prefixes; None when it reads links without naming a type or a
-    prefix (any step's). A statement not on the links: none."""
+    the link types it names (``type_steps``: link type -> the steps writing links of it;
+    ``known_types``: every schema link type, so a named non-step FK link type resolves to
+    none rather than undetermined), by tier (``verified`` is never step-written;
+    ``contradicted`` is ``reviews``'s alone), and by link id prefix; None when it reads
+    links without any of those. A statement not on the links: none."""
     if not _LINK_STATEMENT.search(sql):
         return set()
+    if _ONLY_VERIFIED.search(sql) and not re.search(r"\bOR\b", sql, re.I):
+        return set()
+    if _ONLY_CONTRADICTED.search(sql) and not re.search(r"\bOR\b", sql, re.I):
+        return {"reviews"}
+    known = set(known_types) if known_types else None
     by_type: set[str] = set()
     by_prefix: set[str] = set()
     named = False
     for literal in (m.group(1).replace("''", "'") for m in _LITERAL.finditer(sql)):
-        if literal in type_steps:
-            by_type |= set(type_steps[literal])
-            named = True
-        step = step_of(literal, specs) if literal else None
-        if step is not None:
-            by_prefix.add(step)
-            named = True
+        for token in _literal_tokens(literal):
+            if token in type_steps:
+                by_type |= set(type_steps[token])
+                named = True
+            elif known is not None and token in known:
+                named = True
+            step = step_of(token, specs) if token else None
+            if step is not None:
+                by_prefix.add(step)
+                named = True
     if not named:
         return None
     # a link id range keeps the read to its steps' links whatever types it names
@@ -2401,19 +2488,25 @@ def link_reads(sql: str, type_steps: Mapping[str, Iterable[str]],
 
 def undeclared_reads(name: str, statements: Iterable[str],
                      type_steps: Mapping[str, Iterable[str]],
-                     specs: Mapping[str, Spec]) -> set[str]:
+                     specs: Mapping[str, Spec], *,
+                     known_types: Iterable[str] | None = None,
+                     wave_before: Iterable[str] | None = None) -> set[str]:
     """The steps (or "undetermined") whose links step ``name``'s ``statements`` read
     without its declaring them (:func:`step_waits_for`). Only steps before it in name
     order count: a later step's links are not there yet when it runs, one at a time or
-    beside it."""
+    beside it. When ``wave_before`` is empty (first step in a wave), every step before
+    ``name`` is already committed in the snapshot, so an undetermined read cannot miss
+    an in-flight wave peer."""
+    before = set(wave_before) if wave_before is not None else None
     allowed = step_waits_for(name, specs) | {name}
     out: set[str] = set()
     for sql in statements:
         if re.match(r"(?is)\s*(DELETE|INSERT|UPDATE)\b", sql):
             continue   # its own writes (a side-by-side step may only clear empty rows)
-        owners = link_reads(sql, type_steps, specs)
+        owners = link_reads(sql, type_steps, specs, known_types=known_types)
         if owners is None:
-            out.add("undetermined")
+            if before is None or before:
+                out.add("undetermined")
         else:
             out |= {o for o in owners - allowed if o < name}
     return out
@@ -2493,8 +2586,9 @@ class _SideConnection:
 class _SideBuilder:
     """The builder as a side-by-side step sees it: its links go to its part."""
 
-    def __init__(self, store: str, part: Any) -> None:
+    def __init__(self, store: str, part: Any, *, allow_temp: bool = False) -> None:
         self._store = Path(store)
+        self._allow_temp = allow_temp
         self.added = False
         self.statements: list[str] = []
         self._part = part
@@ -2512,13 +2606,17 @@ class _SideBuilder:
         return self._part.add("links", rows)
 
     def __getattr__(self, name: str) -> Any:
-        # ``temp`` too: worker processes the step starts would read the file untraced
+        if name == "temp" and self._allow_temp:
+            return self._store
+        # ``temp`` too when earlier wave peers are in flight: worker processes read untraced
         raise _NotHere(f"builder.{name}")
 
 
 def _side_step(name: str, step: Callable[..., Any], new: Any, sources: Mapping[str, Any],
                normalizer: Any, store: str, part_path: str, send: Any,
-               type_steps: Mapping[str, Iterable[str]], specs: Mapping[str, Spec]) -> None:
+               type_steps: Mapping[str, Iterable[str]], specs: Mapping[str, Spec],
+               known_types: frozenset[str] = frozenset(),
+               wave_before: frozenset[str] | None = None) -> None:
     """A forked process: ``step`` over the input, its links into a part; sends
     ("ok", report, part, seconds) or ("here", why)."""
     from ontology.store import StoreBuilder
@@ -2526,9 +2624,13 @@ def _side_step(name: str, step: Callable[..., Any], new: Any, sources: Mapping[s
     t = time.monotonic()
     part = StoreBuilder(Path(part_path), foreign_keys=False)
     try:
-        builder = _SideBuilder(store, part)
+        # First step in a wave sees the exact committed serial snapshot, so read-only
+        # worker pools opening ``builder.temp`` cannot miss any wave peer's links.
+        allow_temp = wave_before is not None and not wave_before
+        builder = _SideBuilder(store, part, allow_temp=allow_temp)
         result = step(builder, _projector(new, sources, normalizer))
-        wrong = undeclared_reads(name, builder.statements, type_steps, specs)
+        wrong = undeclared_reads(name, builder.statements, type_steps, specs,
+                                 known_types=known_types, wave_before=wave_before)
         if wrong:   # it read links of a step it may run beside: its turn, one at a time
             raise _NotHere("undeclared_read:" + ",".join(sorted(wrong)))
         path = part.keep_as_part()
@@ -2563,13 +2665,15 @@ def run_side_by_side(wave: Sequence[str], steps: Mapping[str, Any], new: Any,
         return {name: ("here", "threads") for name in wave}
     if timeout is None:
         timeout = float(os.environ.get(STEP_TIMEOUT_ENV, 4 * 3600))
+    known_types = frozenset((_get(new, "link_types") or {}).keys())
     ctx = multiprocessing.get_context("fork")
     procs = {}
-    for name in wave:
+    for idx, name in enumerate(wave):
         recv, send = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_side_step, args=(
             name, steps[name], new, sources, normalizer, store,
-            str(folder / f"step-{name}.sqlite"), send, dict(type_steps or {}), specs),
+            str(folder / f"step-{name}.sqlite"), send, dict(type_steps or {}), specs,
+            known_types, frozenset(wave[:idx])),
             daemon=True)
         proc.start()
         send.close()

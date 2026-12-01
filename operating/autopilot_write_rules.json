@@ -63,7 +63,7 @@
     },
     "send_mail": {
       "label": "Send the prepared email",
-      "max_recipients": 3,
+      "max_recipients": 10,
       "known_domains_only": true,
       "deny_term_classes": ["money", "price", "credit", "permission", "new_party",
                             "legal_or_people"]

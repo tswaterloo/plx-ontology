@@ -107,24 +107,33 @@ def _impact_top() -> "Query":
                      if rule.impact)
     days = int(PRICE_DAYS)
     return Query(
-        "WITH a AS (SELECT rule, kind, record_table, handle, topic, why, since, first_seen "
+        "WITH a AS MATERIALIZED (SELECT rule, kind, record_table, handle, topic, why, since, first_seen "
         "FROM alerts WHERE state = 'open' AND rule = ANY(string_to_array(%(rules)s, ',')) "
         "AND " + _FRESH + "), "
-        "l AS (SELECT a.rule, a.handle, a.topic, l.quantity, l.revenue, l.margin, "
-        "l.margin_basis, l.revenue_currency AS cur, l.invoice_date > current_date - "
-        f"{days} AS recent, {COST_LOOKS_WRONG_SQL} AS wrong "
-        "FROM a JOIN sales_invoice_lines l ON l.customer_handle = a.handle "
-        "AND l.item_code || '|' || l.quantity_unit || '|' || l.revenue_currency = a.topic "
+        "pairs AS MATERIALIZED (SELECT DISTINCT handle, topic, split_part(topic, '|', 1) AS item_code "
+        "FROM a), "
+        "recent_lines AS MATERIALIZED (SELECT l.customer_handle, l.item_code, l.quantity_unit, "
+        "l.revenue_currency, l.quantity, l.revenue, l.margin, l.margin_basis, "
+        f"l.invoice_date > current_date - {days} AS recent, {COST_LOOKS_WRONG_SQL} AS wrong "
+        "FROM sales_invoice_lines l "
         "WHERE l.pilot IS NOT TRUE AND l.quantity > 0 AND l.revenue > 0 AND "
-        f"l.invoice_date > current_date - {2 * days} AND l.invoice_date <= current_date), "
-        "s AS (SELECT rule, handle, topic, max(cur) AS cur, "
+        f"l.invoice_date > current_date - {2 * days} AND l.invoice_date <= current_date "
+        "AND l.customer_handle IN (SELECT handle FROM pairs) "
+        "AND l.item_code IN (SELECT item_code FROM pairs)), "
+        "l AS (SELECT p.handle, p.topic, r.quantity, r.revenue, r.margin, "
+        "r.margin_basis, r.revenue_currency AS cur, r.recent, r.wrong "
+        "FROM pairs p JOIN recent_lines r ON r.customer_handle = p.handle "
+        "AND r.item_code = p.item_code "
+        "AND r.item_code || '|' || r.quantity_unit || '|' || r.revenue_currency = p.topic), "
+        "s AS MATERIALIZED (SELECT handle, topic, max(cur) AS cur, "
         "sum(-margin) FILTER (WHERE recent AND NOT wrong AND margin_basis IN "
         "('same_currency', 'cost_converted_at_invoice_rate')) AS below, "
         "sum(quantity) FILTER (WHERE recent) AS q, sum(revenue) FILTER (WHERE recent) AS rev, "
         "sum(revenue) FILTER (WHERE NOT recent) / nullif(sum(quantity) FILTER "
-        "(WHERE NOT recent), 0) AS prior_price FROM l GROUP BY rule, handle, topic), "
-        "t AS (SELECT a.*, s.cur, CASE s.rule " + cases + " END AS impact FROM a "
-        "LEFT JOIN s ON s.rule = a.rule AND s.handle = a.handle AND s.topic = a.topic), "
+        "(WHERE NOT recent), 0) AS prior_price FROM l GROUP BY handle, topic), "
+        "t AS (SELECT a.*, s.cur, CASE WHEN s.handle IS NOT NULL THEN CASE a.rule "
+        + cases + " END END AS impact FROM a "
+        "LEFT JOIN s ON s.handle = a.handle AND s.topic = a.topic), "
         "n AS (SELECT t.*, row_number() OVER (PARTITION BY rule ORDER BY impact DESC NULLS "
         "LAST, since, handle, topic) AS place FROM t) "
         "SELECT rule, kind, record_table, handle, topic, why, since, first_seen, "
@@ -253,7 +262,7 @@ _NUMBERED_PREFIXES = {
 }
 # Search kinds whose results open the record page the Ask opens (the record's object), not
 # an account or order page.
-OBJECT_KINDS = ("product", "batch", "sales_invoice", "supplier_invoice", *NUMBERED_RECORDS)
+OBJECT_KINDS = ("product", "batch", "assembly_order", "sales_invoice", "supplier_invoice", *NUMBERED_RECORDS)
 
 
 def _label_number(prefixes: tuple[str, ...] | str) -> tuple[str, str]:
@@ -277,6 +286,7 @@ def _label_number(prefixes: tuple[str, ...] | str) -> tuple[str, str]:
 # The legs found by number only, and the number columns each is narrowed by (``_narrow``).
 NUMBER_LEGS = {"sales_orders": ("order_number", "customer_po"), "purchase_orders": ("po_number",),
                "batches": ("batch_code", "lot_number"),
+               "assembly_orders": ("order_number", "batch_code"),
                "sales_invoices": ("invoice_number", "customer_po"),
                "supplier_invoices": ("document_number",)}
 
@@ -297,10 +307,15 @@ def _find_sql() -> str:
     ix, ip = _num("i.item_code")
     bx, bp = _num("b.batch_code")
     lx, lp = _num("b.lot_number")
+    ax, ap = _num("ao.order_number")
+    abx, abp = _num("ao.batch_code")
     vx, vp = _num("v.invoice_number")
     vcx, vcp = _num("v.customer_po")
     dx, dp = _num("d.document_number")
     no = "false"
+    is_batch_kw = f"({Q} IN ('batch', 'batches'))"
+    is_inv_kw = f"({Q} IN ('invoice', 'invoices'))"
+    is_ao_kw = f"({Q} IN ('assembly', 'assembly order', 'assembly orders'))"
     parts = [
         ("customer", "c.handle", "c.name", "c.customer_code", "c.chain", "NULL::text", "NULL::bigint",
          _rank(cx, cp, "c.name"), no, f"customers c WHERE {_may(cp, 'c.name')}"),
@@ -331,12 +346,30 @@ def _find_sql() -> str:
         ("product", "i.handle", "i.name", "i.item_code", "i.category", "i.active", "NULL::bigint",
          _rank(ix, ip, "i.name"), no, f"products i WHERE {_may(ip, 'i.name')}"),
         ("batch", "b.handle", "b.batch_code", "b.lot_number", "b.product", "b.status", "NULL::bigint",
-         f"LEAST({_rank(bx, bp)}, {_rank(lx, lp)})", no, f"batches b, {_HEADS} WHERE {_narrow(*_cols('b', 'batches'))}"),
+         f"CASE WHEN {is_batch_kw} THEN 3 ELSE LEAST({_rank(bx, bp)}, {_rank(lx, lp)}) END", no,
+         f"((SELECT b.* FROM batches b, {_HEADS} "
+         f"WHERE {_narrow(*_cols('b', 'batches'))}) "
+         f"UNION ALL "
+         f"(SELECT b.* FROM batches b WHERE {is_batch_kw} AND b.batch_code IS NOT NULL "
+         f"ORDER BY b.scheduled_date DESC NULLS LAST, b.batch_code DESC LIMIT 20)) b"),
+        ("assembly_order", "ao.handle", "ao.order_number", "ao.batch_code", "ao.product", "ao.status", "NULL::bigint",
+         f"CASE WHEN {is_ao_kw} THEN 3 ELSE LEAST({_rank(ax, ap)}, CASE WHEN {abx} THEN 2 WHEN {abp} THEN 4 ELSE 9 END) END", no,
+         f"((SELECT ao.* FROM assembly_orders ao, {_HEADS} "
+         f"WHERE {_narrow(*_cols('ao', 'assembly_orders'))}) "
+         f"UNION ALL "
+         f"(SELECT ao.* FROM assembly_orders ao WHERE {is_ao_kw} AND ao.order_number IS NOT NULL "
+         f"ORDER BY ao.scheduled_date DESC NULLS LAST, ao.order_number DESC LIMIT 20)) ao"),
         ("sales_invoice", "v.handle", "v.invoice_number", "v.customer_po", "v.customer",
          "v.status", "NULL::bigint",
-         f"LEAST({_rank(vx, vp)}, CASE WHEN {vcx} THEN 2 ELSE 9 END)",
+         f"CASE WHEN {is_inv_kw} AND COALESCE(v.invoice_number, '') !~* '(TEST|UAT)' THEN 3 "
+         f"ELSE LEAST({_rank(vx, vp)}, CASE WHEN {vcx} THEN 2 ELSE 9 END) END",
          "coalesce(v.pilot, false)",
-         f"sales_invoices v, {_HEADS} WHERE {_narrow(*_cols('v', 'sales_invoices'))}"),
+         f"((SELECT v.* FROM sales_invoices v, {_HEADS} "
+         f"WHERE {_narrow(*_cols('v', 'sales_invoices'))}) "
+         f"UNION ALL "
+         f"(SELECT v.* FROM sales_invoices v WHERE {is_inv_kw} "
+         f"AND NOT COALESCE(v.pilot, false) AND COALESCE(v.invoice_number, '') !~* '(^SH[0-9]|TEST|UAT)' "
+         f"ORDER BY v.invoice_date DESC NULLS LAST, v.invoice_number DESC LIMIT 20)) v"),
         ("supplier_invoice", "d.handle", "d.document_number", "d.po_number", "d.supplier",
          "d.document_type", "NULL::bigint", _rank(dx, dp), "coalesce(d.pilot, false)",
          f"supplier_invoices d, {_HEADS} WHERE {_narrow(*_cols('d', 'supplier_invoices'))}"),
@@ -354,8 +387,12 @@ def _find_sql() -> str:
         for kind, h, t, c, ctx, st, n, r, pilot, frm in parts)
     # under two characters: no result (``search`` asks for none; the statement holds it too)
     return (f"SELECT kind, handle, title, code, context, status, members, rank FROM ({union}) "
-            "hit WHERE length(btrim(%(q)s)) >= 2 ORDER BY rank, pilot, CASE kind WHEN 'chain' THEN 0 WHEN 'customer' THEN 1 "
-            "WHEN 'staff' THEN 2 WHEN 'supplier' THEN 3 ELSE 4 END, length(title), title, handle "
+            "hit WHERE length(btrim(%(q)s)) >= 2 "
+            "ORDER BY (COALESCE(title, '') ~* '(INVOICETEST|[-_ ]UAT\\y|\\yUAT[-_ ]|TEST#)'), "
+            "rank, pilot, CASE kind WHEN 'chain' THEN 0 WHEN 'customer' THEN 1 "
+            "WHEN 'staff' THEN 2 WHEN 'supplier' THEN 3 WHEN 'purchase_order' THEN 4 "
+            "WHEN 'sales_order' THEN 4 WHEN 'sales_invoice' THEN 4 WHEN 'batch' THEN 4 "
+            "WHEN 'assembly_order' THEN 4 ELSE 5 END, length(title), title, handle "
             "LIMIT %(limit)s")
 
 
@@ -427,31 +464,62 @@ STALE_CORE = (
     "AND r.changed_at IS DISTINCT FROM r.first_seen AND r.changed_at::timestamptz::date > p.requested_date)")
 STALE = ("(" + LEGACY_PO + " OR (" + STALE_CORE + " AND NOT (p.handle = ANY(string_to_array(%(alive)s, E'\\n')))))")
 _NOT_CLOSED = CLOSED.replace("p.handle", "handle")   # an alert on a closed order is no open item
+_PO_FALLBACK_AMOUNT = (
+    "CASE WHEN (p.total IS NULL OR p.total = 0 OR p.total_currency IS NULL) "
+    "AND NOT ('total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) "
+    "AND NOT ('lines_total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) THEN "
+    "COALESCE((to_jsonb(p) ->> 'lines_total')::numeric, "
+    "(SELECT CASE WHEN count(*) > 0 AND count(DISTINCT l.line_total_currency) = 1 "
+    "AND bool_and(l.line_total IS NOT NULL) THEN sum(l.line_total) END "
+    "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
+    "ELSE (to_jsonb(p) ->> 'lines_total')::numeric END AS lines_total, "
+    "CASE WHEN (p.total IS NULL OR p.total = 0 OR p.total_currency IS NULL) "
+    "AND NOT ('total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) "
+    "AND NOT ('lines_total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) THEN "
+    "COALESCE(to_jsonb(p) ->> 'lines_total_currency', "
+    "(SELECT CASE WHEN count(*) > 0 AND count(DISTINCT l.line_total_currency) = 1 "
+    "AND bool_and(l.line_total IS NOT NULL) THEN min(l.line_total_currency) END "
+    "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
+    "ELSE to_jsonb(p) ->> 'lines_total_currency' END AS lines_total_currency"
+)
 LIST_COLS = ("p.po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
-             "p.total, p.total_currency, p.purchaser, p.line_count, p.handle, p.withheld")
+             "p.total, p.total_currency, p.lines_total, p.lines_total_currency, "
+             "p.purchaser, p.line_count, p.handle, p.withheld")
 
 
 def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
     """The count, the list and the suppliers of the live late orders, and the count and list of
-    the stale ones, over ``frm`` (aliased ``p``) restricted by ``base``; all drop the closed."""
-    live = f"{base} AND {CLOSED} AND {STALE} IS NOT TRUE"
-    old = f"{base} AND {CLOSED} AND {STALE} IS TRUE"
+    the stale ones, over ``frm`` (aliased ``p``) restricted by ``base``; all drop the closed.
+    Materializes the base join first so Postgres never pushes ``STALE``'s correlated
+    ``record_links`` / ``records`` subplans across every row of ``purchase_orders`` before
+    joining against ``alerts`` (1,455 ms -> ~5 ms on ``alerts_late_po_stale_count``)."""
+    base_cols = (
+        "p.po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
+        f"p.order_date, p.total, p.total_currency, {_PO_FALLBACK_AMOUNT}, "
+        "p.purchaser, p.line_count, p.handle, p.withheld"
+    )
+    cte = f"WITH base AS MATERIALIZED (SELECT {base_cols} FROM {frm} WHERE {base} AND {CLOSED}) "
     order = " ORDER BY p.days_late DESC NULLS LAST, p.po_number, p.handle "
     page = "LIMIT %(limit)s OFFSET %(offset)s"
     return {
-        f"{prefix}_count": Query(f"SELECT count(DISTINCT p.handle) AS late FROM {frm} WHERE {live}",
-                                 ("closed", "alive")),
-        f"{prefix}_list": Query(f"SELECT {LIST_COLS} FROM {frm} WHERE {live}{order}{page}",
-                                ("closed", "alive", "limit", "offset"), MAX_ROWS),
+        f"{prefix}_count": Query(
+            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS NOT TRUE",
+            ("closed", "alive")),
+        f"{prefix}_list": Query(
+            f"{cte}SELECT {LIST_COLS} FROM base p WHERE {STALE} IS NOT TRUE{order}{page}",
+            ("closed", "alive", "limit", "offset"), MAX_ROWS),
         f"{prefix}_suppliers": Query(
-            "SELECT supplier, late, count(*) OVER () AS suppliers FROM (SELECT p.supplier, "
-            f"count(DISTINCT p.handle) AS late FROM {frm} WHERE {live} AND p.supplier IS NOT NULL "
-            "GROUP BY p.supplier) s ORDER BY late DESC, supplier LIMIT %(limit)s",
+            f"{cte}SELECT supplier, late, count(*) OVER () AS suppliers FROM (SELECT p.supplier, "
+            f"count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS NOT TRUE "
+            "AND p.supplier IS NOT NULL GROUP BY p.supplier) s "
+            "ORDER BY late DESC, supplier LIMIT %(limit)s",
             ("closed", "alive", "limit"), MAX_ROWS),
         f"{prefix}_stale_count": Query(
-            f"SELECT count(DISTINCT p.handle) AS late FROM {frm} WHERE {old}", ("closed", "alive")),
-        f"{prefix}_stale_list": Query(f"SELECT {LIST_COLS} FROM {frm} WHERE {old}{order}{page}",
-                                      ("closed", "alive", "limit", "offset"), MAX_ROWS),
+            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS TRUE",
+            ("closed", "alive")),
+        f"{prefix}_stale_list": Query(
+            f"{cte}SELECT {LIST_COLS} FROM base p WHERE {STALE} IS TRUE{order}{page}",
+            ("closed", "alive", "limit", "offset"), MAX_ROWS),
     }
 
 
@@ -530,15 +598,34 @@ QUERIES: dict[str, Query] = {
         "SELECT count(*) AS accounts FROM customers WHERE chain = (SELECT chain FROM "
         "customers WHERE handle = %(handle)s)", ("handle",)),
     "customer_open_orders": Query(
-        "SELECT order_number, customer, customer_po, order_date, required_date, days_late, "
-        "value, value_currency, salesperson, line_count, handle, withheld FROM sales_orders "
-        f"WHERE status = 'open' AND {_CUSTOMER} ORDER BY required_date NULLS LAST, "
-        "order_number, handle LIMIT %(limit)s", ("handle", "chain", "limit"), MAX_ROWS),
+        "SELECT order_number, customer, customer_po, order_date, required_date, "
+        "days_late, value, value_currency, salesperson, line_count, of_record, "
+        "source_systems, handle, withheld FROM sales_orders "
+        f"WHERE status = 'open' AND {_CUSTOMER} "
+        "AND NOT (order_number IS NULL AND order_date IS NULL AND value IS NULL "
+        "         AND customer_po IS NOT NULL AND EXISTS ("
+        "           SELECT 1 FROM sales_orders s2 WHERE s2.status = 'open' "
+        "           AND s2.customer_handle = sales_orders.customer_handle "
+        "           AND s2.customer_po = sales_orders.customer_po AND s2.order_number IS NOT NULL)) "
+        "ORDER BY required_date NULLS LAST, order_number NULLS LAST, handle LIMIT %(limit)s",
+        ("handle", "chain", "limit"), MAX_ROWS),
     "customer_open_totals": Query(
         "SELECT value_currency AS currency, count(*) AS orders, sum(value) AS value, "
         "count(*) FILTER (WHERE value IS NULL) AS unvalued, "
-        "count(*) FILTER (WHERE " + where_sql("late_orders") + ") AS late FROM sales_orders "
-        f"WHERE status = 'open' AND {_CUSTOMER} GROUP BY 1 ORDER BY 1 NULLS LAST",
+        "count(*) FILTER (WHERE " + where_sql("late_orders") + ") AS late "
+        "FROM sales_orders "
+        f"WHERE status = 'open' AND {_CUSTOMER} "
+        "AND NOT (order_number IS NULL AND order_date IS NULL AND value IS NULL "
+        "         AND customer_po IS NOT NULL AND EXISTS ("
+        "           SELECT 1 FROM sales_orders s2 WHERE s2.status = 'open' "
+        "           AND s2.customer_handle = sales_orders.customer_handle "
+        "           AND s2.customer_po = sales_orders.customer_po AND s2.order_number IS NOT NULL)) "
+        "AND NOT (NOT COALESCE(of_record, true) AND source_systems = 'bc' "
+        "         AND customer_po IS NOT NULL AND EXISTS ("
+        "           SELECT 1 FROM sales_orders s3 WHERE s3.status = 'open' "
+        "           AND s3.customer_handle = sales_orders.customer_handle "
+        "           AND s3.customer_po = sales_orders.customer_po AND COALESCE(s3.of_record, false))) "
+        "GROUP BY 1 ORDER BY 1 NULLS LAST",
         ("handle", "chain"), 64),
     "customer_owed": Query(
         "SELECT amount_due_currency AS currency, aging_bucket, count(*) AS documents, "
@@ -548,13 +635,14 @@ QUERIES: dict[str, Query] = {
     "customer_invoices": Query(
         "SELECT invoice_number, customer, invoice_date, due_date, order_number, total, "
         "total_currency, remaining, remaining_currency, handle, withheld FROM sales_invoices "
-        f"WHERE NOT COALESCE(pilot, false) AND {_CUSTOMER} ORDER BY invoice_date DESC "
-        "NULLS LAST, invoice_number DESC, handle LIMIT %(limit)s",
+        f"WHERE NOT COALESCE(pilot, false) AND COALESCE(invoice_number, '') !~* '^SH[0-9]' "
+        f"AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
+        "LIMIT %(limit)s",
         ("handle", "chain", "limit"), MAX_ROWS),
     "customer_sales_years": Query(
         "SELECT subtotal_currency AS currency, " + _YEARS.format(day="invoice_date",
                                                                   amount="subtotal")
-        + f" FROM sales_invoices, d WHERE NOT COALESCE(pilot, false) AND {_CUSTOMER} "
+        + f" FROM sales_invoices, d WHERE {_CUSTOMER} "
         "AND invoice_date >= d.last_start GROUP BY 1 ORDER BY 1 NULLS LAST",
         ("handle", "chain", "as_of"), 64, with_day=True),
     # ---- the supplier's account page (``handle``)
@@ -644,7 +732,14 @@ QUERIES: dict[str, Query] = {
         "SELECT item_code, item_name, description, ordered_quantity, shipped_quantity, "
         "outstanding_quantity, uom, unit_price, unit_price_currency, line_amount, "
         "line_amount_currency, handle, withheld FROM sales_order_lines "
-        "WHERE order_handle = %(handle)s ORDER BY item_code NULLS LAST, description, handle "
+        "WHERE order_handle = %(handle)s "
+        "AND NOT ("
+        "  NULLIF(trim(coalesce(item_code, '')), '') IS NULL "
+        "  AND NULLIF(trim(coalesce(item_name, '')), '') IS NULL "
+        "  AND NULLIF(trim(coalesce(description, '')), '') IS NULL "
+        "  AND coalesce(ordered_quantity, 0) = 0 "
+        "  AND coalesce(line_amount, 0) = 0"
+        ") ORDER BY item_code NULLS LAST, description, handle "
         "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     # ---- the item's page (``handle``): its row, its stock from the stock view, its batches
     "product": Query(
@@ -669,10 +764,69 @@ QUERIES: dict[str, Query] = {
         "handle, withheld FROM supplier_invoices WHERE handle = %(handle)s", ("handle",)),
     # ---- the batch's page (``handle``)
     "batch": Query(
+        "SELECT b.batch_code, b.lot_number, b.product, b.item_code, b.status, b.quality_status, "
+        "b.on_hold, b.scheduled_date, b.realized_date, b.released_date, b.planned_quantity, "
+        "b.produced_quantity, to_jsonb(b) ->> 'planned_quantity_unit' AS planned_quantity_unit, "
+        "to_jsonb(b) ->> 'produced_quantity_unit' AS produced_quantity_unit, "
+        "to_jsonb(b) ->> 'order_list' AS order_list, "
+        "(SELECT p.uom FROM products p WHERE p.item_code = b.item_code AND b.item_code IS NOT NULL LIMIT 1) AS product_uom, "
+        "(SELECT string_agg(DISTINCT s.order_number, ', ' ORDER BY s.order_number) "
+        " FROM record_links l JOIN sales_orders s ON s.handle = l.to_handle "
+        " WHERE l.from_handle = b.handle AND l.link_type = 'Batch.for_sales_order' "
+        " AND s.order_number IS NOT NULL) AS linked_orders, "
+        "(SELECT a.why FROM alerts a WHERE a.handle = b.handle "
+        " AND a.rule IN ('lot_on_hold', 'batch_hold', 'quality_hold', 'qc_hold') "
+        " ORDER BY (a.state = 'open') DESC, a.since DESC NULLS LAST LIMIT 1) AS hold_reason, "
+        "b.production_line, b.po_number, b.qc_ph_24h, b.qc_viscosity_24h, b.qc_tpc_yeast, "
+        "b.tested_by, b.checked_by, b.handle, b.withheld FROM batches b WHERE b.handle = %(handle)s",
+        ("handle",)),
+    # ---- fast door-scoped record-page enrichments (single transaction, ACL-enforced)
+    "sales_invoice_by_number": Query(
+        "SELECT invoice_number, customer, customer_code, invoice_date, due_date, order_number, "
+        "customer_po, status, subtotal, subtotal_currency, tax, tax_currency, total, total_currency, "
+        "remaining, remaining_currency, source_systems, handle, withheld FROM sales_invoices "
+        "WHERE invoice_number = %(number)s ORDER BY COALESCE(pilot, false), handle LIMIT 2",
+        ("number",), 2),
+    "sales_invoice_lines_by_number": Query(
+        "SELECT item_code, item_name, description, line_type, quantity, quantity_unit, "
+        "unit_price, unit_price_currency, revenue, revenue_currency, handle, withheld "
+        "FROM sales_invoice_lines WHERE invoice_number = %(number)s "
+        "ORDER BY handle LIMIT %(limit)s",
+        ("number", "limit"), MAX_ROWS),
+    "receivable_by_number": Query(
+        "SELECT document_number, document_type, document_date, due_date, paid_date, status, "
+        "original_amount, original_amount_currency, amount_due, amount_due_currency, "
+        "order_number, customer_po, handle, withheld FROM receivable_documents "
+        "WHERE document_number = %(number)s ORDER BY (status = 'open') DESC, handle LIMIT 4",
+        ("number",), 4),
+    "po_lines_by_number": Query(
+        "SELECT po_number, item_code, description, ordered_quantity, received_quantity, "
+        "invoiced_quantity, uom, unit_price, unit_price_currency, line_total, "
+        "line_total_currency, expected_date, po_handle, source_systems, handle, withheld "
+        "FROM purchase_order_lines WHERE po_number = %(number)s "
+        "AND (%(po_handle)s = '' OR po_handle = %(po_handle)s) "
+        "ORDER BY expected_date NULLS LAST, item_code NULLS LAST, handle LIMIT %(limit)s",
+        ("number", "po_handle", "limit"), MAX_ROWS),
+    "assembly_order_by_code": Query(
+        "SELECT order_number, status, product, item_code, scheduled_date, realized_date, "
+        "expected_quantity, ordered_pieces, ordered_boxes, sample_quantity, batch_code, "
+        "created_by, product_handle, batch_handle, handle, withheld FROM assembly_orders "
+        "WHERE order_number = %(code)s LIMIT 2",
+        ("code",), 2),
+    "batch_by_code": Query(
         "SELECT batch_code, lot_number, product, item_code, status, quality_status, on_hold, "
         "scheduled_date, realized_date, released_date, planned_quantity, produced_quantity, "
-        "production_line, po_number, qc_ph_24h, qc_viscosity_24h, qc_tpc_yeast, tested_by, "
-        "checked_by, handle, withheld FROM batches WHERE handle = %(handle)s", ("handle",)),
+        "to_jsonb(b) ->> 'order_list' AS order_list, handle, withheld FROM batches b "
+        "WHERE batch_code = %(code)s LIMIT 2",
+        ("code",), 2),
+    "sales_orders_by_numbers": Query(
+        "SELECT order_number, customer, customer_po, status, value, value_currency, "
+        "order_date, required_date, of_record, source_systems, handle, withheld "
+        "FROM sales_orders WHERE order_number = ANY(string_to_array(%(numbers)s, ',')) "
+        "OR customer_po = ANY(string_to_array(%(numbers)s, ',')) "
+        "ORDER BY COALESCE(of_record, false) DESC, (value IS NOT NULL) DESC, "
+        "(status = 'open') DESC, order_number, handle LIMIT 20",
+        ("numbers",), 20),
 }
 # Home / My work / Watching: the late purchase orders (the PO view's own verdict) ...
 # one purchase order as this reader sees it: receipts linked to it and the mail and Teams posts
@@ -693,12 +847,20 @@ QUERIES["late_po_candidates"] = Query(
 # (a page of MAX_ROWS handles after ``after``: ``po_closing.params`` reads on until a short page)
 QUERIES.update(_late_family("late_po", "purchase_orders p",
                             "(" + where_sql("late_purchase_orders") + ")"))
-# ... and as the po_late alert rule found them: the alert joined to the order's own row (both
-# guarded views: a row only when the reader may see the alert AND the order)
+# ... and as the po_late alert rule found them: open po_late alerts joined to the order's
+# guarded row, plus any genuinely overdue non-legacy BC-only PO (e.g. PO100109) so Home's
+# Late purchase orders never hides real BC-only overdue orders even before the next alert
+# cycle runs (both guarded views: a row only when the reader may see the order and the
+# po_late rule is fresh).
 QUERIES.update(_late_family(
-    "alerts_late_po", "alerts a JOIN purchase_orders p ON p.handle = a.handle",
-    "a.rule = 'po_late' AND a.state = 'open' AND NOT " + bc_pilot_po_sql("p") + " AND "
-    + _FRESH.replace("rule", "a.rule", 1)))
+    "alerts_late_po", "purchase_orders p",
+    "("
+    "EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
+    "AND a.handle = p.handle AND " + _FRESH.replace("rule", "a.rule", 1) + ") "
+    "OR (" + where_sql("late_purchase_orders") + " AND p.days_late > 0 "
+    "AND NOT " + LEGACY_PO + " AND " + bc_pilot_po_sql("p") + " AND "
+    + _FRESH.replace("rule", "'po_late'", 1) + ")"
+    ")"))
 
 
 class PageReadError(Exception):
@@ -786,7 +948,8 @@ def _ids(pg: Any, handles: list[str]) -> dict[str, dict[str, str]]:
                 "SELECT v.l1_handle, o.object_id, o.object_type FROM ontology.object_versions v "
                 "JOIN ontology.objects o ON o.object_id = v.object_id "
                 "WHERE v.l1_handle = ANY(%s) AND v.superseded_at IS NULL "
-                "ORDER BY v.l1_handle, o.object_id", (handles,)).fetchall():
+                "ORDER BY v.l1_handle, (o.object_type = 'CustomerPurchaseOrder'), o.object_id",
+                (handles,)).fetchall():
             out.setdefault(handle, {"object_id": oid, "object_type": otype})
     return out
 

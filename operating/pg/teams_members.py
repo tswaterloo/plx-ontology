@@ -11,6 +11,7 @@ marking is withheld (empty member arrays, counted in ``marked_withheld``), and a
 never reaches an unmarked message row. Excluded chats are already hidden per row by
 ``business_comms._where`` (``excluded = true`` on every message of the chat)."""
 from __future__ import annotations
+from operating.crypto import cells as _cells
 
 import json
 import logging
@@ -92,7 +93,7 @@ def _load_conversations(write: Any, chats: set[str] | None = None
             "FROM ontology.object_versions v "
             "JOIN ontology.objects o ON o.object_id = v.object_id "
             "JOIN ontology.value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-            "JOIN ontology.value_cells c ON c.src = s.src "
+            f"JOIN {_cells.relation()} c ON c.src = s.src "
             "JOIN ontology.value_fields f ON f.field = c.field "
             "LEFT JOIN ontology.value_kinds k ON k.kind = c.kind "
             "WHERE v.superseded_at IS NULL AND o.object_type = ANY(%s) "
@@ -151,7 +152,7 @@ def changed_chats(write: Any, lo_ver: int, hi_ver: int) -> list[str]:
         "SELECT DISTINCT c.value FROM ontology.object_versions v "
         "JOIN ontology.objects o ON o.object_id = v.object_id "
         "JOIN ontology.value_sources s ON s.ver = v.ver "
-        "JOIN ontology.value_cells c ON c.src = s.src "
+        f"JOIN {_cells.relation()} c ON c.src = s.src "
         "JOIN ontology.value_fields f ON f.field = c.field "
         "WHERE v.ver > %s AND v.ver <= %s AND o.object_type = ANY(%s) "
         "AND f.property IN ('chat_id', 'channel_id') AND c.value IS NOT NULL",
@@ -188,8 +189,17 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
                     cp.write_row((cid, topic, ctype, members, addrs, doms, mids))
                 else:
                     cp.write_row((cid, None, None, [], [], [], []))
+        from operating.crypto import comms
+        topic = comms.sealed("m.chat_topic", "biz.teams_messages", "chat_topic", "t")
+        if topic != "m.chat_topic":   # sealed: the keys of the rows it sets first
+            from operating.crypto import comms_keys
+            comms.attach(write if hasattr(write, "cursor") else write.connection)
+            comms_keys.runtime().prepare(write.execute(
+                comms.scope_keys_sql("biz.teams_messages", "chat_topic", "t", table)
+                + f" WHERE t.chat IN (SELECT chat_key FROM pg_temp.tm_members) AND ({where})"
+            ).fetchall())
         write.execute(
-            f"UPDATE {table} t SET chat_topic = m.chat_topic, chat_type = m.chat_type, "
+            f"UPDATE {table} t SET chat_topic = {topic}, chat_type = m.chat_type, "
             "members = m.members, addresses = m.addresses, domains = m.domains, "
             f"member_ids = m.member_ids FROM pg_temp.tm_members m WHERE m.chat_key = t.chat "
             f"AND ({where})")

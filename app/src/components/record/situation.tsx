@@ -40,6 +40,17 @@ const of = (obj: ObjectPage, ...types: string[]) => (obj.related ?? []).filter((
 /** The party cells a counterpart can fill when the related list does not carry it. */
 const PARTY = new Set(["Supplier", "Customer"]);
 
+function readableName(raw: string): string {
+  const s = raw.trim();
+  if (!s.includes("@")) return s;
+  const local = s.split("@")[0].replace(/[._-]+/g, " ").trim();
+  if (!local) return s;
+  return local
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
+
 export function cellsOf(obj: ObjectPage, party?: ObjectRef | null): Cell[] {
   const people = obj.people ?? [];
   // the record's own events only: a linked customer's orders are not this record's change
@@ -57,7 +68,7 @@ export function cellsOf(obj: ObjectPage, party?: ObjectRef | null): Cell[] {
     {
       label: "Who",
       refs: [],
-      text: people.length ? people.slice(0, 2).map((p) => `${p.name} (${p.role})`).join(", ") + (people.length > 2 ? ` +${people.length - 2}` : "") : undefined,
+      text: people.length ? people.slice(0, 2).map((p) => `${readableName(p.name)} (${p.role})`).join(", ") + (people.length > 2 ? ` +${people.length - 2}` : "") : undefined,
     },
     { label: "Last change", refs: [], text: last ? `${last.title}, ${formatDate(last.at)}` : undefined },
   ];

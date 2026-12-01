@@ -399,11 +399,14 @@ def _note_generation(conn: sqlite3.Connection, detector: str, digest: str | None
                                   sort_keys=True)))
 
 
-def engine_code() -> str | None:
+def engine_code(state_dir: Path | None = None) -> str | None:
     """The deployed engine's code version (``operating.derived_status``): what each rule's
     record names, so findings of older code are told apart from this code's."""
     from . import derived_status
-    return derived_status.version("proactive-inbox")
+    if state_dir is None:
+        env_sd = os.environ.get("PLX_STATE_DIR")
+        state_dir = Path(env_sd) if env_sd else None
+    return derived_status.version("proactive-inbox", state_dir=state_dir)
 
 
 def _moment(text: Any) -> datetime | None:

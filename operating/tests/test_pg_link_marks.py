@@ -738,6 +738,109 @@ class LinkMarks(unittest.TestCase):
             self.assertEqual(self.work_tables(), [("link_marks_catchup",)])
             self.assertEqual(build["layers"], 1, "not counted in any more")
 
+    def test_interrupted_build_resumes_only_unfinished_ranges_across_delta_layers(self):
+        import psycopg
+        from operating.pg import link_marks
+        # Force 4 explicit spans across ROWS (L1..L9)
+        fixed_cuts = [None, "L3", "L6", "L8", None]
+        executed_spans: list[tuple] = []
+        fail_once = {"armed": True}
+        real_connect = psycopg.connect
+
+        class _FailSpanCursor:
+            def __init__(self, cur):
+                self._cur = cur
+
+            def __enter__(self):
+                self._cur.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self._cur.__exit__(*a)
+
+            def __getattr__(self, name):
+                return getattr(self._cur, name)
+
+            def execute(self, sql, params=None):
+                if isinstance(sql, str) and "INSERT INTO ontology.link_marks_parts" in sql:
+                    span = (params["lo"], params["hi"])
+                    if fail_once["armed"] and span == ("L6", "L8"):
+                        fail_once["armed"] = False
+                        raise RuntimeError("simulated mid-build interruption")
+                    executed_spans.append(span)
+                return self._cur.execute(sql, params) if params is not None else self._cur.execute(sql)
+
+        class _WrapConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __enter__(self):
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self._conn.__exit__(*a)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def cursor(self, *a, **kw):
+                return _FailSpanCursor(self._conn.cursor(*a, **kw))
+
+        # Run single-worker first so spans (None, "L3") and ("L3", "L6") finish before ("L6", "L8") fails
+        with mock.patch.object(link_marks, "_bounds", return_value=fixed_cuts), \
+                mock.patch("psycopg.connect", side_effect=lambda *a, **kw: _WrapConn(real_connect(*a, **kw))):
+            out = link_marks.refresh(self.dsn, workers=1, log=io.StringIO(), settle=0)
+        self.assertFalse(out["readers_use_it"], out)
+        done_first = out["build"].get("ranges_done", 0)
+        self.assertEqual(done_first, 2)
+        self.assertEqual(out["build"].get("ranges_total"), 4)
+        self.assertEqual(len(executed_spans), 2)
+        # A delta layer arriving while paused keeps the chain intact instead of discarding progress
+        moved = INSERT.replace("'a', 'b'", "'a2', 'b'")
+        self.fold([(moved, ("R1", "R.r", '["resumed"]', None, 0, [], "[]", None))])
+        self.assertEqual(self.build()["layers"], 1)
+        # Second refresh resumes ONLY the 2 unfinished spans (never re-reading the first 2!)
+        resumed_log = io.StringIO()
+        with mock.patch.object(link_marks, "_bounds", side_effect=AssertionError("should not recompute bounds")), \
+                mock.patch("psycopg.connect", side_effect=lambda *a, **kw: _WrapConn(real_connect(*a, **kw))):
+            out2 = link_marks.refresh(self.dsn, workers=1, log=resumed_log, settle=0)
+        self.assertTrue(out2["readers_use_it"], out2)
+        self.assertIn(f"resume: {done_first}/4 ranges already staged", resumed_log.getvalue())
+        self.assertEqual(len(executed_spans), 4, "each of the 4 spans was read exactly once")
+        self.assertEqual(len(set(executed_spans)), 4, "no span was re-read on resume")
+        self.assertCovers(self.slice_of(True), self.slice_of(False))
+        self.assertIn('["resumed"]', self.slice_of(True)["R.r"][0])
+        self.assertEqual(self.work_tables(), [])
+        self.assertGreater(out2["rows"], 0)
+        # status() must NOT run SELECT count(*) FROM ontology.link_marks
+        seen_sql: list[str] = []
+        with real_connect(self.dsn, autocommit=True) as pg:
+            real_cursor = pg.cursor
+
+            class _SpyCursor:
+                def __init__(self, c):
+                    self._c = c
+
+                def __enter__(self):
+                    self._c.__enter__()
+                    return self
+
+                def __exit__(self, *a):
+                    return self._c.__exit__(*a)
+
+                def __getattr__(self, name):
+                    return getattr(self._c, name)
+
+                def execute(self, sql, params=None):
+                    seen_sql.append(str(sql))
+                    return self._c.execute(sql, params) if params is not None else self._c.execute(sql)
+
+            with mock.patch.object(pg, "cursor", side_effect=lambda *a, **kw: _SpyCursor(real_cursor(*a, **kw))):
+                st = link_marks.status(pg)
+        self.assertGreater(st["rows"], 0)
+        self.assertFalse(any("count(*) from ontology.link_marks" in s.lower() for s in seen_sql), seen_sql)
+
 
 class PlainLinkMarks(LinkMarks):
     """The same over a link_rows that is not partitioned (the served table today)."""

@@ -36,6 +36,8 @@ import zlib
 from collections import defaultdict
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from operating.crypto import identity
+
 MAX_DOMAINS = 8
 MIN_SINGLE = 6
 MAX_NAME_HITS = 40000
@@ -156,6 +158,10 @@ def load_parties(conn: Any) -> tuple[list[dict], list[str]]:
                 f"SELECT name, email, {website}, handle, {active} FROM biz.{view} p"):
             rows.append({"kind": kind, "name": name, "email": email, "website": site,
                          "handle": handle, "active": bool(ok)})
+    if identity.state():   # party addresses are vault tokens: the rules read written forms
+        for r, email in zip(rows, identity.plain_values([r["email"] for r in rows],
+                                                         purpose="message_parties")):
+            r["email"] = email
     # the addresses party records and BC contacts hold (comm_links.identities) are the party's
     # too: its domain rule reads them as it reads the party row's own email
     from operating.pg import comm_links
@@ -167,9 +173,18 @@ def load_parties(conn: Any) -> tuple[list[dict], list[str]]:
         extra = held.get(r["handle"])
         if extra:
             r["email"] = " ".join(filter(None, [r["email"], *sorted(extra)]))
-    own = [r[0] for r in conn.execute(
-        "SELECT DISTINCT split_part(lower(email), '@', 2) FROM biz.staff WHERE email LIKE '%@%'")]
-    people = [r[0] for r in conn.execute("SELECT name FROM biz.staff WHERE name IS NOT NULL")]
+    if identity.state():   # staff addresses and names are vault tokens: read back
+        own = sorted({e.lower().split("@")[1] for e in identity.plain_values(
+            [r[0] for r in conn.execute("SELECT email FROM biz.staff WHERE email IS NOT NULL")],
+            purpose="message_parties") if "@" in e})
+        people = identity.plain_values(
+            [r[0] for r in conn.execute("SELECT name FROM biz.staff WHERE name IS NOT NULL")],
+            purpose="message_parties")
+    else:
+        own = [r[0] for r in conn.execute(
+            "SELECT DISTINCT split_part(lower(email), '@', 2) FROM biz.staff "
+            "WHERE email LIKE '%@%'")]
+        people = [r[0] for r in conn.execute("SELECT name FROM biz.staff WHERE name IS NOT NULL")]
     rows.append({"people": people})
     return rows, own
 

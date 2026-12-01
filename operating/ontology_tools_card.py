@@ -26,6 +26,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from operating import card_text
+from operating.crypto import app_seal
 from operating import ontology_tools_chain as chain
 from operating.ontology_tools_identity import ToolError
 from operating.pg.sql_views import _literal
@@ -257,6 +258,19 @@ def _who_owes_whom(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def readings_sql(rel: str, where_extra: str = "") -> str:
+    """The card's readings statement over ``rel`` for one ``%s`` list of message handles: the
+    sealed columns opened in the statement (app_seal); off: exactly today's statement."""
+    alias, cols_sql = "", ", ".join(_READINGS_COLS)
+    if app_seal.reading():
+        alias = " r"
+        cols_sql = ", ".join(app_seal.opened_sql(f"r.{c}", "assist.readings", c, "r", alias=c)
+                             if f"assist.readings.{c}" in app_seal.BY_NAME else f"r.{c}"
+                             for c in _READINGS_COLS)
+    return (f"SELECT {cols_sql} FROM {rel}{alias} WHERE {where_extra}handles && %s::text[] "
+            "ORDER BY read_ver DESC, read_at DESC")
+
+
 def _fetch_readings(conn: Any, visible_handles: Sequence[str]
                     ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Read stored ``ok`` readings for ``visible_handles`` ONLY in one read-only statement.
@@ -270,7 +284,6 @@ def _fetch_readings(conn: Any, visible_handles: Sequence[str]
     import psycopg
     from operating import ontology_tools_sql as sql_mod
 
-    cols_sql = ", ".join(_READINGS_COLS)
     try:
         with sql_mod._lent(conn) as pg:
             kept = (pg.isolation_level, pg.read_only)
@@ -286,9 +299,7 @@ def _fetch_readings(conn: Any, visible_handles: Sequence[str]
                         where_extra = "status = 'ok' AND "
                     else:
                         return None, "not_built: assist.readings is not built in this store"
-                    sql = (f"SELECT {cols_sql} FROM {rel} "
-                           f"WHERE {where_extra}handles && %s::text[] "
-                           "ORDER BY read_ver DESC, read_at DESC")
+                    sql = readings_sql(rel, where_extra)
                     raw = pg.execute(sql, (list(visible_handles),)).fetchall()
             finally:
                 if not pg.closed and pg.info.transaction_status == 0:

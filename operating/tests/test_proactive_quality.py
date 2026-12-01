@@ -220,6 +220,10 @@ class QualityAlerts(Engine):
                   code="C100", bc_email="ap@trading.example")      # the same party, company 2
         party(w, "Customer", "bc.customers", "SYNTH Trading Inc", audience=one,
               code="C100-2", bc_email="ship@trading.example")      # a suffixed sibling code
+        party(w, "Customer", "bc.customers", "SYNTH Branch Chain Inc", audience=one,
+              code="UNIS06", bc_email="ap@branchchain.example")    # numbered branch 6
+        party(w, "Customer", "bc.customers", "SYNTH Branch Chain Inc", audience=one,
+              code="UNIS12", bc_email="ap@branchchain.example")    # numbered branch 12
         party(w, "Customer", "bc.customers", "SYNTH Trading Inc Toronto", audience=one,
               code="C300", bc_email="to@trading.example")          # a location: prefix only
         cad = party(w, "Customer", "bc.customers", "SYNTH Metals Ltd", audience=one,

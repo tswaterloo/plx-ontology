@@ -1,9 +1,9 @@
 "use client";
 
-import { Eye } from "lucide-react";
+import { Eye } from "@/lib/icons";
 import { useSyncExternalStore } from "react";
 import { markViewAs } from "@/lib/api";
-import { onViewingAs, setViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
+import { onViewingAs, setViewingAsSilent, viewingAs, type ViewingAs } from "@/lib/view-as";
 
 export function useViewingAs(): ViewingAs | null {
   return useSyncExternalStore(onViewingAs, viewingAs, () => null);
@@ -23,13 +23,11 @@ export function useReaderWords(): { you: string; your: string; You: string; Your
 /** Start or stop viewing (each audited), then reload so every screen reads again as the new reader. */
 export async function switchTo(v: ViewingAs | null) {
   const was = viewingAs();
-  // the marks go out with no view-as header: stop after leaving the view, start before entering it
-  setViewingAs(null);
+  // ownPath("/api/view-as/...") already omits X-PLX-View-As; update storage silently right before
+  // reloading so mounted components do not fire duplicate /api/home/needs reads mid-transition.
   if (was && was.key !== v?.key) await markViewAs("stop", was.key);
-  if (v) {
-    await markViewAs("start", v.key);
-    setViewingAs(v);
-  }
+  if (v) await markViewAs("start", v.key);
+  setViewingAsSilent(v);
   window.location.assign("/");
 }
 
@@ -49,7 +47,7 @@ export function ViewAsBar() {
       <Eye className="size-3.5 shrink-0 text-accent" strokeWidth={2} aria-hidden />
       <span className="min-w-0 flex-1 truncate">
         <span className="font-semibold">Viewing as {v.name}</span>
-        <span className="text-muted"> · Home, alerts and drafts as {v.name} sees them. Read only: nothing is sent, approved or logged as {v.name}, and each view is audited.</span>
+        <span className="text-muted"> · Read-only view (audited)</span>
       </span>
       <button type="button" onClick={() => switchTo(null)} className="shrink-0 font-medium text-accent hover:underline cursor-pointer" data-testid="view-as-stop">
         Stop viewing

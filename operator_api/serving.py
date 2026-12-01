@@ -15,6 +15,8 @@ import logging
 import os
 from pathlib import Path
 import collections
+import ctypes
+import gc
 import queue
 import re
 import threading
@@ -27,7 +29,40 @@ from operating import currency_display
 from .auth import Reader
 
 
-MAX_WORKSPACES = 64
+def _max_workspaces_default() -> int:
+    raw = str(os.environ.get("PLX_MAX_WORKSPACES", "")).strip()
+    try:
+        return max(4, min(64, int(raw))) if raw else 6
+    except ValueError:
+        return 6
+
+
+MAX_WORKSPACES = _max_workspaces_default()
+
+
+_LIBC_TRIM: Any = None
+
+
+def trim_allocator() -> bool:
+    """Reclaim freed Python cycles and return idle glibc arena pages to the OS.
+    Best-effort no-op on non-glibc platforms."""
+    global _LIBC_TRIM
+    gc.collect()
+    try:
+        if _LIBC_TRIM is None:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _LIBC_TRIM = fn
+            else:
+                _LIBC_TRIM = False
+        if callable(_LIBC_TRIM):
+            return bool(_LIBC_TRIM(0))
+    except Exception:  # noqa: BLE001 - non-glibc or unavailable
+        _LIBC_TRIM = False
+    return False
 MAX_FACTS = 12
 # The late purchase orders Home lists and the late-list answer names: one limit, one list.
 LATE_LIST_LIMIT = MAX_FACTS
@@ -371,7 +406,7 @@ CHECK_WORKERS = 2
 # The weekly-review workers (7-12 min builds), on their own queue so no page read waits behind
 # one: the API's, and the warm-up process's (its screens read side by side).
 WEEKLY_WORKERS = 1
-WEEKLY_WORKERS_WARM = 2
+WEEKLY_WORKERS_WARM = 1
 SECTION_START_SECONDS = 300   # how long the API waits for the pool before it serves
 PREWARM_SECONDS = 60          # the known readers' policies decided before it serves
 # The readers' kept pages on disk (``page_store``) and the attachment page counts, in the
@@ -423,13 +458,13 @@ FIRST_HANDOFF_SECONDS = 30
 # read as before.
 FIRST_PARTIAL: contextvars.ContextVar[bool] = contextvars.ContextVar("plx_first_partial",
                                                                      default=False)
-LAST_GOOD_KEPT = 400
+LAST_GOOD_KEPT = 200
 # Snapshot first (owner 2026-11-11: every page under 1 s): a main screen's last good page
 # read under the inputs served now (``WorkspaceBackend.inputs_stamp``: the store, its delta
 # layers, the gap inbox) and younger than this is served as it is, no read started; one
 # read under other inputs is served marked ``stale_since`` while it is read again.
 SNAPSHOT_FRESH_SECONDS = 600
-INPUTS_POLL_SECONDS = 2.0      # the inputs stamp is read at most this often
+INPUTS_POLL_SECONDS = 5.0      # the inputs stamp is read at most this often (non-blocking SWR)
 # On an inputs change, the screens read within this long are read again off the request,
 # one at a time, at most SNAPSHOT_REFRESH_KEPT of them (newest first).
 SNAPSHOT_RECENT_SECONDS = 3600
@@ -445,8 +480,8 @@ FILES_STAMP_MOST = 2000
 SLOW_CHECK_JOB_SECONDS = 5.0   # a check worker's job this long is logged by name
 ACCESS_WAIT_SECONDS = 3       # reading the reader's access state to keep or serve a page
 REWARM_SECONDS = 900
-READER_CACHE_KEPT = 512
-CARD_WORDS_KEPT = 20000
+READER_CACHE_KEPT = 96
+CARD_WORDS_KEPT = 8000
 # The readers warmed at start and again on each new projection generation: employees whose
 # last real session is unexpired and not revoked, at most KNOWN_READERS (object id, when
 # seen, that session's reference and expiry, and the record pages they opened last; no
@@ -500,14 +535,16 @@ DEPARTMENTS = {"ACCTMGMT": "Account Management", "ARTWORK": "Artwork", "COMPOUND
 
 # L1 handle scheme -> the contract's system label.
 SCHEMES = (("bc://", "BC"), ("api://sage.", "Sage"), ("api://", "Portal"), ("graph-mail://", "Email"),
-           ("mail://", "Email"), ("teams", "Teams"), ("sharepoint", "File"),
-           ("original://", "File"), ("repo://", "File"), ("mc://", "MC"),
+           ("mail://", "Email"), ("teams", "Teams"), ("calendar-event://", "Calendar"),
+           ("calendar://", "Calendar"), ("planner-task://", "Planner"), ("planner://", "Planner"),
+           ("sharepoint", "File"), ("original://", "File"), ("repo://", "File"), ("mc://", "MC"),
            ("sage", "Sage"), ("filemaker", "FileMaker"), ("fm://", "FileMaker"))
 # Whom to ask about an item of a family the reader may not open (its owner, in words).
 FAMILY_OWNER = {"BC": "Finance (Business Central owners)", "Portal": "the Portal admins",
                 "Email": "the mailbox owner", "Teams": "the channel or chat members",
                 "File": "the document's owner", "MC": "the Mission Control bucket owner",
-                "Sage": "Finance", "FileMaker": "Operations"}
+                "Sage": "Finance", "FileMaker": "Operations",
+                "Calendar": "the calendar owner", "Planner": "the Planner plan owner"}
 # Host ledger sources -> system labels.
 LEDGER_SYSTEMS = {"portal": "Portal", "bc": "BC", "mail": "Email", "sharepoint": "File",
                   "sharepoint_lists": "File", "teams": "Teams", "mc": "MC"}
@@ -603,6 +640,8 @@ def system_of(handle: str) -> str:
 
 _BC_ID = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|"
                     r"production|sandbox)$", re.I)
+_MC_ENV = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+|"
+                     r"live|production|staging|sandbox|dev)$", re.I)
 
 
 def record_words(handle: str) -> str:
@@ -616,6 +655,12 @@ def record_words(handle: str) -> str:
         segs = [unquote(x) for x in [path.netloc, *path.path.split("/")] if x]
         part = next((x for x in segs if not _BC_ID.match(x)), "")
         part = re.sub(r"s$", "", part) if part.endswith("s") and not part.endswith("ss") else part
+    elif handle.startswith("mc://"):
+        # mc://<environment>/<collection>/<id>: the collection names the record, never
+        # the environment ("MC live")
+        segs = [unquote(x) for x in [path.netloc, *path.path.split("/")] if x]
+        part = next((x for x in segs if not _MC_ENV.match(x)), "")
+        part = re.sub(r"s$", "", part) if part.endswith("s") and not part.endswith("ss") else part
     part = unquote(part).split(".")[-1]
     part = re.sub(r"^app_", "", part)
     part = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", part).replace("_", " ").strip().lower()
@@ -627,8 +672,14 @@ def record_words(handle: str) -> str:
         return "Email message"
     if system == "Teams":
         return "Teams message"
+    if system == "Calendar":
+        return "Calendar event"
+    if system == "Planner":
+        return "Planner task"
     if system == "File":
         return "Document"
+    if part and system and re.match(rf"^{re.escape(system.lower())}(?:\s+|$)", part):
+        part = part[len(system):].strip()
     return f"{system} {part}".strip() if part and len(part) <= 40 else system
 
 
@@ -801,6 +852,8 @@ class ReaderCache:
                                       and now - held[2] > self.fresh_for):
                     del self._items[key]
                 else:
+                    # LRU touch so active readers stay hot while idle entries evict first.
+                    self._items[key] = self._items.pop(key)
                     return held[1]
         if self.store is None:
             return None
@@ -958,11 +1011,15 @@ class Worker:
         key = ",".join(sorted(session.principals))
         view = self.cache.get(key)
         if view is None:
-            if len(self.cache) >= MAX_WORKSPACES:
+            while len(self.cache) >= MAX_WORKSPACES:
                 gone = next(iter(self.cache))
                 self.served.discard(gone)
                 self.cache.pop(gone).close()
+                gc.collect(0)
             view = self.cache[key] = self.objects_for(session)
+        else:
+            # LRU touch: keep active readers warm and evict least-recently-used workspaces.
+            self.cache[key] = self.cache.pop(key)
         view.bind(session)
         return view
 
@@ -1292,6 +1349,14 @@ class _Watched:
                     # (``operating.card_text``)
                     from operating.card_text import mask_served_in
                     response = {**response, "result": mask_served_in(response["result"])}
+                elif called and isinstance(response, dict) \
+                        and isinstance(response.get("result"), dict):
+                    # host code reads people's names as written, as the model does
+                    # (``operating.crypto.identity``; off: the result itself)
+                    from operating.crypto import identity
+                    shown = identity.served(response["result"], purpose="host_code")
+                    if shown is not response["result"]:
+                        response = {**response, "result": shown}
                 return response
         return Server()
 

@@ -1053,3 +1053,158 @@ class UpcomingCalendar(unittest.TestCase):
             self.assertEqual(len({e["object_id"] for e in got}), n, n)
             self.assertEqual([e["start"] for e in got], sorted(e["start"] for e in got))
             self.assertLess(time.monotonic() - started, 5.0, n)
+
+
+class WeeklyReviewLiveShapeTests(unittest.TestCase):
+    """Weekly review over live ``plx.sql`` dict-row shape (``{"cite": ..., "cells": [...]}``
+    with pagination) and live ``read_inbox`` alert shape (``citations: [...]``)."""
+
+    def test_on_time_sql_reads_dict_rows_and_paginates(self):
+        calls = []
+
+        def fake_call(name, args):
+            calls.append((name, args))
+            if name != "plx.sql":
+                return {}
+            if "page" not in args:
+                return {
+                    "result": "sql://r1",
+                    "columns": ["ship_date", "required_date", "on_time", "handle"],
+                    "rows": [
+                        {"cite": "sql://r1#row=0", "cells": ["2026-11-24", "2026-11-25", True, "Shipment:s1"]},
+                        {"cite": "sql://r1#row=1", "cells": ["2026-11-25", "2026-11-24", False, "Shipment:s2"]},
+                        {"cite": "sql://r1#row=2", "cells": ["2026-11-26", None, None, "Shipment:s3"]},
+                    ],
+                    "continue": {"shown": 3, "rows_found": 5, "next": {"page": "sql://r1", "offset": 3}},
+                    "truncated": True,
+                }
+            return {
+                "result": "sql://r1",
+                "columns": ["ship_date", "required_date", "on_time", "handle"],
+                "rows": [
+                    {"cite": "sql://r1#row=3", "cells": ["2026-11-27", "2026-11-28", True, {"untrusted_text": "Shipment:s4"}]},
+                    {"cite": "sql://r1#row=4", "cells": ["2026-11-28", "2026-11-29", True, "Shipment:s5"]},
+                ],
+                "truncated": False,
+            }
+
+        reads = br.Reads(fake_call, frozenset({"ops"}), budget_seconds=None)
+        got = br._on_time_sql(reads, date(2026, 11, 23), date(2026, 11, 30))
+        self.assertIsNotNone(got)
+        self.assertEqual((got["on_time"], got["late"], got["undated"]), (3, 1, 1))
+        self.assertFalse(got["partial"])
+        self.assertEqual(got["sources"], ["Shipment:s1", "Shipment:s2", "Shipment:s4", "Shipment:s5"])
+        self.assertEqual(got["late_sources"], ["Shipment:s2"])
+        self.assertEqual(len(calls), 2)
+
+    def test_weekly_review_reads_citations_field_and_gates_finance(self):
+        def fake_call(name, args):
+            if name == "plx.sql":
+                return {
+                    "columns": ["ship_date", "required_date", "on_time", "handle"],
+                    "rows": [
+                        {"cite": "sql://x#row=0", "cells": ["2026-11-24", "2026-11-25", True, "h-ship-1"]},
+                        {"cite": "sql://x#row=1", "cells": ["2026-11-25", "2026-11-24", False, "h-ship-2"]},
+                    ],
+                    "truncated": False,
+                }
+            return {"groups": [], "count": 0, "objects": []}
+
+        alerts = {
+            "status": "read",
+            "with_resolved": True,
+            "gaps": [
+                {
+                    "id": "g1", "kind": "lot_on_hold", "state": "open",
+                    "object_id": "Batch:b1", "summary": "Batch B1 on hold",
+                    "first_seen": "2026-11-25T10:00:00+00:00",
+                    "last_seen": "2026-11-29T10:00:00+00:00",
+                    "citations": ["h-batch-1"],
+                    "follow_up": {"priority": "high"},
+                },
+                {
+                    "id": "g2", "kind": "late_po", "state": "resolved",
+                    "object_id": "PurchaseOrder:p1", "summary": "PO 100 received",
+                    "first_seen": "2026-11-18T10:00:00+00:00",
+                    "last_seen": "2026-11-26T10:00:00+00:00",
+                    "citations": ["h-po-1"],
+                    "follow_up": {"priority": "medium"},
+                },
+                {
+                    "id": "g3", "kind": "negative_margin", "state": "open",
+                    "object_id": "SalesOrder:s1", "summary": "Negative margin",
+                    "first_seen": "2026-11-25T10:00:00+00:00",
+                    "last_seen": "2026-11-29T10:00:00+00:00",
+                    "citations": ["h-fin-1"],
+                    "follow_up": {"priority": "high"},
+                },
+            ],
+        }
+        # Non-finance reader: sees Shipped on time (50.0%), 1 opened, 1 closed, quality hold,
+        # and finance sections marked finance_marked (never leaking negative_margin)
+        non_fin = br.weekly_review(
+            fake_call, frozenset({"ops"}), alerts,
+            week=date(2026, 11, 23), today=date(2026, 11, 30),
+            decide=lambda hs: {h: None for h in hs},
+            people=type("P", (), {"unavailable": None})(),
+        )
+        by_key = {s["key"]: s for s in non_fin["sections"]}
+        figs = {f["label"]: f for f in by_key["figures"]["figures"]}
+        self.assertEqual(figs["Shipped on time"]["value"], "50.0")
+        self.assertEqual(figs["Shipped late"]["value"], "1")
+        af_figs = {f["label"]: f["value"] for f in by_key["alert_flow"]["figures"]}
+        self.assertEqual(af_figs, {"Alerts opened": "1", "Alerts closed": "1"})
+        self.assertEqual(len(by_key["quality"]["rows"]), 1)
+        self.assertEqual(by_key["cash"]["state"], "finance_marked")
+        self.assertEqual(by_key["margin"]["state"], "finance_marked")
+        self.assertNotIn("Negative margin", str(non_fin))
+
+    def test_weekly_sql_fast_paths_counts_sums_and_cash_aging(self):
+        # Fast paths use single door-guarded plx.sql queries and fail closed on hidden/masked rows.
+        def ok_call(name, args):
+            self.assertEqual(name, "plx.sql")
+            sql = args["sql"]
+            if "FROM sales_orders" in sql:
+                return {"rows": [{"cells": [12, 9, ["h-so-1"], ["h-so-0"]]}]}
+            if "FROM sales_invoices" in sql and "GROUP BY" in sql:
+                return {"rows": [
+                    {"cells": ["now", "CAD", "1500.50", 0, ["h-inv-1"]]},
+                    {"cells": ["prev", "CAD", "1000.00", 0, ["h-inv-0"]]},
+                ]}
+            if "FROM customer_balances" in sql:
+                return {"rows": [
+                    {"cells": ["CAD", "420.00", 0, ["h-ar-1"]]},
+                ]}
+            return {"error": {"code": "unexpected"}}
+
+        reads = br.Reads(ok_call, frozenset(FIN), budget_seconds=None)
+        counts = br._counts_sql(reads, "SalesOrder", "order_date",
+                                date(2026, 11, 16), date(2026, 11, 23), date(2026, 11, 30))
+        self.assertEqual(counts, ((12, ["h-so-1"], False), (9, ["h-so-0"], False)))
+        sums = br._sums_sql(reads, date(2026, 11, 16), date(2026, 11, 23), date(2026, 11, 30))
+        self.assertEqual(sums, (
+            {"CAD": (Decimal("1500.50"), ["h-inv-1"])},
+            {"CAD": (Decimal("1000.00"), ["h-inv-0"])},
+        ))
+        cash = br._cash_aging_sql(reads, "customer_balances", "Owed to us (aged receivables)")
+        self.assertIsNotNone(cash)
+        self.assertEqual(len(cash), 1)
+        self.assertEqual(cash[0]["label"], "Owed to us (aged receivables)")
+        self.assertEqual(cash[0]["value"], "420.00")
+        self.assertEqual(cash[0]["currency"], "CAD")
+
+        # Fail closed (return None so caller falls back) when any row has hidden_cnt > 0 or error
+        def masked_call(name, args):
+            sql = args["sql"]
+            if "FROM sales_invoices" in sql and "GROUP BY" in sql:
+                return {"rows": [{"cells": ["now", "CAD", "100.00", 1, ["h-inv-1"]]}]}
+            if "FROM customer_balances" in sql:
+                return {"rows": [{"cells": ["CAD", "50.00", 1, ["h-ar-1"]]}]}
+            return {"error": {"code": "door_unavailable"}}
+
+        masked_reads = br.Reads(masked_call, frozenset(FIN), budget_seconds=None)
+        self.assertIsNone(br._counts_sql(masked_reads, "SalesOrder", "order_date",
+                                         date(2026, 11, 16), date(2026, 11, 23), date(2026, 11, 30)))
+        self.assertIsNone(br._sums_sql(masked_reads, date(2026, 11, 16), date(2026, 11, 23), date(2026, 11, 30)))
+        self.assertIsNone(br._cash_aging_sql(masked_reads, "customer_balances", "Owed to us (aged receivables)"))
+

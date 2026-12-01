@@ -4,6 +4,7 @@
 
 import { StoredAge } from "@/components/ui/stored-age";
 import { useRead } from "@/lib/use-read";
+import { viewingAs } from "@/lib/view-as";
 import { useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
@@ -21,7 +22,7 @@ const WHY: Record<string, string> = {
 
 export function TeamsConnect() {
   const params = useSearchParams();
-  const { data: state, set: setState, at } = useRead<TeamsConnection>("/api/teams/connection", getTeamsConnection);
+  const { data: state, set: setState, at } = useRead<TeamsConnection>("/api/teams/connection", getTeamsConnection, !viewingAs());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const failed = params?.get("teams") === "failed" ? WHY[params.get("why") ?? ""] ?? "The Teams sign-in did not complete." : null;

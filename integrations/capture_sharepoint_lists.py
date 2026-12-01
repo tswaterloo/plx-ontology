@@ -170,11 +170,11 @@ MAX_DISCOVERED_COLUMNS = 100
 # listing, after a pause (``ListCapture._reread_transient``).
 TRANSIENT_ACL_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 ACL_RETRY_PAUSE_SECONDS = 10.0
-# A list's item-permission reads stop once this many fail transiently in a row, or once
-# the list has spent this long on them (live 11-13: 19 timed-out reads in a row in one list
-# ran every host run past its time limit, so the lists after it were never read). The rest
-# of that list's items are saved unreadable (served to no reader who needs a source ACL)
-# and the list is incomplete with the reason, read again next run.
+# A list's item-permission reads stop once this many fail transiently in a row (saving
+# remaining items unreadable), or once the list has spent ``ACL_LIST_BUDGET_SECONDS`` on
+# them (pausing cleanly with its page cursor so the next run resumes without overwriting
+# unread items as unreadable; live 11-13..12-01: overwriting remaining items on budget
+# caused an infinite read/unreadable version flip-flop on 3,300-item lists).
 ACL_MAX_TRANSIENT_IN_A_ROW = 3
 ACL_LIST_BUDGET_SECONDS = 180.0
 # A pass's own time budget (``--budget-seconds``; the host passes its source budget and
@@ -191,10 +191,11 @@ THROTTLE_REASON = "throttle_hold"
 # window instead of landing together), and an item is read again by the first run in a slot
 # later than the one it was last seen in. A revoked grant therefore stays in a saved ACL
 # for at most one slot plus the gap between two runs (the serving side's own bound,
-# ``ITEM_ACL_MAX_AGE``, still applies on top); before this every run re-read every item
-# (11-14..11-19: 93 of 123 list runs throttled on exactly those reads). An item whose
-# permissions were not read is never reused.
-ACL_REFRESH_SECONDS = 4 * 3600
+# ``ITEM_ACL_MAX_AGE`` = 48 h, still applies on top, and SharePoint drives use 24 h);
+# 12 h spreads a 3,300-item list to ~275 refreshes/hour (well inside ACL_LIST_BUDGET_SECONDS)
+# instead of overflowing 180 s every hourly run. An item whose permissions were not read
+# is never reused.
+ACL_REFRESH_SECONDS = 12 * 3600
 RETRY_BUDGET_SECONDS = 240   # the run's GET retry sleep, within the host's list timeout
 
 
@@ -675,6 +676,7 @@ class ListCapture:
                 return self._result(result, reasons | self._acl_reasons(acl_state, counts)
                                     | {failed})
             records, dropped = [], 0
+            acl_budget_hit = False
             for raw in page["value"]:
                 row = item_row(target, raw)
                 if row == "folder":
@@ -696,6 +698,13 @@ class ListCapture:
                         self.store.pause_run(run_id, reason=THROTTLE_REASON)
                         return self._result(result, reasons | self._acl_reasons(
                             acl_state, counts) | {THROTTLE_REASON})
+                    if acl_state["blocked"] == "acl_list_budget":
+                        # Per-list ACL budget spent: commit items already read on this
+                        # page with cursor at this page's URL and pause resumably so
+                        # remaining items are never overwritten with unreadable ACLs.
+                        counts["acl_unreadable"] -= 1
+                        acl_budget_hit = True
+                        break
                 else:
                     counts["acl_reused"] += 1
                     counts["acl_read"] += 1
@@ -703,6 +712,15 @@ class ListCapture:
                     target.path(row["id"]),
                     {"row": row, "meta": {"source_acl": acl, "source_api": "graph.list_items"}},
                     row["eTag"], LINEAGE))
+            if acl_budget_hit:
+                if records or dropped:
+                    saved = self.store.save_page(run_id, records, url, dropped=dropped)
+                    counts["items_read"] += len(records)
+                    counts["versions_new"] += saved["new_versions"]
+                    counts["unchanged"] += saved["unchanged"]
+                    counts["provenance_dropped"] += dropped
+                self.store.pause_run(run_id, reason="acl_list_budget")
+                return self._result(result, reasons | self._acl_reasons(acl_state, counts))
             saved = self.store.save_page(run_id, records, next_url, dropped=dropped)
             counts["pages"] += 1
             counts["items_read"] += len(records)

@@ -5,7 +5,8 @@ Description=PLX open-replies drafts 3 minutes after the last run ended
 OnBootSec=15min
 OnUnitInactiveSec=3min
 AccuracySec=30s
-OnCalendar=*:0/15
+OnCalendar=*:8/15
+RandomizedDelaySec=45
 
 [Install]
 WantedBy=timers.target

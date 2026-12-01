@@ -229,7 +229,7 @@ AO_BATCH_LINKS = ("AssemblyOrder.fills_from", "AssemblyOrder.for_batch")
        ("batch_handle", "text", "handle of the linked bulk batch (join batches on handle)")],
       reads=("AssemblyOrder", "Product", "Batch"),
       memos=("products",),
-      covers=False)   # keep AssemblyOrder in generic records too so source measures keep working
+      covers=False, version=2)   # keep AssemblyOrder in generic records too so source measures keep working
 def _assembly_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("AssemblyOrder", ASSEMBLY_ORDER_PROPS)
     if not recs:
@@ -251,9 +251,32 @@ def _assembly_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "status", "status")
         fill(row, thing, "pick_request_status", "pick_request_status")
 
-        product = name_linked(
-            row, [e for m in thing.members for e in makes.get(m.object_id, ())],
-            pthings, "product")
+        ao_ends = [e for m in thing.members for e in makes.get(m.object_id, ())]
+        fm_ends = [e for m in thing.members if m.binding == "portal.fm_assembly_order"
+                   for e in makes.get(m.object_id, ())]
+        product = name_linked(row, ao_ends, pthings, "product", of_record=fm_ends)
+        if product is None and ao_ends:
+            # Portal FM-migration copies (fm-mo-* -> app_product:fm-fp-*) may remain
+            # unmerged from the canonical app_product even when both name the same product.
+            held_prods = [(c, lmarks) for c, lmarks in ao_ends if c in pthings]
+            uniq = {pthings[c].rep.object_id: pthings[c] for c, _ in held_prods}
+            names = {
+                (_text(pick(pt, "name")[0].value) or "").strip().lower()
+                for pt in uniq.values()
+                if pick(pt, "name")[0] is not None
+            }
+            names.discard("")
+            if len(uniq) > 1 and len(names) == 1:
+                chosen = sorted(
+                    uniq.values(),
+                    key=lambda pt: (":fm-fp-" in pt.rep.object_id, pt.rep.object_id),
+                )[0]
+                for _c, lmarks in held_prods:
+                    row.marks.add(lmarks)
+                row.add_thing(chosen)
+                cell, prec = pick(chosen, "name")
+                row.read(cell, "product", _text(cell.value) if cell else None, rec=prec)
+                product = chosen
         if product is not None:
             row.values["product_handle"] = _rep_handle(product.rep)
             if fill(row, product, "item_code", "code") is None:

@@ -37,14 +37,16 @@ beforeEach(() => {
 });
 
 describe("a Records list", () => {
-  it("shows money, counts and dates formatted, a dash for no value, and a link on every row", async () => {
+  it("shows money, counts and dates formatted, hides a column with no value on the page, and a link on every row", async () => {
     render(<RecordList view="batches" />);
     expect(await screen.findByRole("link", { name: "BC-1" })).toHaveAttribute("href", "/object/Batch/b1");
     const row = screen.getAllByRole("row")[1];
     expect(within(row).getByText("$1,234,567.50 CAD")).toBeInTheDocument();
     expect(within(row).getByText("120,000.25 kg")).toBeInTheDocument();
     expect(within(row).getByText("5 Mar 2020")).toBeInTheDocument();
-    expect(within(row).getByLabelText("none")).toHaveTextContent("—");
+    // a column empty on every row of the page starts hidden; the Columns picker offers it back
+    expect(screen.queryByRole("columnheader", { name: "Note" })).toBeNull();
+    expect(screen.getByTestId("record-list-columns")).toHaveTextContent("Columns");
     await userEvent.click(within(row).getByText("Base"));
     expect(asked.push).toHaveBeenCalledWith("/object/Batch/b1");
     expect(screen.getByTestId("record-list-total")).toHaveTextContent("1 to 25 of 30 records");
@@ -109,7 +111,7 @@ describe("a Records list", () => {
     expect(formatStatusLabel("open")).toBe("Open");
     expect(formatStatusLabel("closed")).toBe("Closed");
     expect(formatStatusLabel("cancelled")).toBe("Cancelled");
-    expect(formatVerdict("neither")).toMatchObject({ label: "—" });
+    expect(formatVerdict("neither")).toMatchObject({ label: "-" });
     expect(formatVerdict("nothing_outstanding")).toMatchObject({ label: "Closed" });
     expect(formatVerdict("stale")).toMatchObject({ label: "Stale" });
     expect(formatVerdict("late (not counted)")).toMatchObject({ label: "Late (excluded)" });

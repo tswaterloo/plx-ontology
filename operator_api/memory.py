@@ -70,6 +70,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import queue
 import re
 import sys
@@ -79,6 +80,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating.limits import cut, cut_list
 from . import feedback as fb
 from . import work_log as wl
 
@@ -97,7 +99,7 @@ SOURCES = frozenset({"ask", "clarify", "assist", "autopilot", "feedback", "actio
                      "working", "you"})
 # What a person may write or correct themselves on the Memory screen (``Memory.write``).
 WRITE_KINDS = ("instruction", "preference", "commitment", "fact")
-MAX_WRITE = 1000
+MAX_WRITE = max(1000, int(os.environ.get("PLX_MEMORY_MAX_WRITE") or 8000))
 # Why a person's own write was not kept, in their words (``Memory.write``).
 WRITE_REFUSED = {
     "view_as": "Viewing as someone changes nothing of theirs.",
@@ -111,20 +113,20 @@ WRITE_REFUSED = {
     "not_found": "That item isn't in your memory any more.",
     "records": "That note names a record by something that is not a record id.",
 }
-MAX_TEXT = 8000
-ANSWER_CHARS = 3000
-MAX_CITATIONS = 60         # a summary carries its turns' citations
-ANSWER_CITATIONS = 12
-MAX_TOOL_CALLS = 40
+MAX_TEXT = max(8000, int(os.environ.get("PLX_MEMORY_MAX_TEXT") or 32_000))
+ANSWER_CHARS = max(3000, int(os.environ.get("PLX_MEMORY_ANSWER_CHARS") or 12_000))
+MAX_CITATIONS = 200        # a summary carries its turns' citations
+ANSWER_CITATIONS = 60
+MAX_TOOL_CALLS = 120
 
-CORE_CHARS = 6000          # ~1.5k tokens of core memory in every turn
-WORK_CHARS = 8000          # the conversation so far
+CORE_CHARS = max(6000, int(os.environ.get("PLX_MEMORY_CORE_CHARS") or 24_000))
+WORK_CHARS = max(8000, int(os.environ.get("PLX_MEMORY_WORK_CHARS") or 24_000))  # the conversation so far
 FOLD_AT = 0.7              # verbatim until this share of WORK_CHARS, then fold
 RECENT_SHARE = 0.45        # what stays verbatim after a fold
 SUMMARY_SHARE = 0.4        # the running summary's most
-SESSION_CHARS = 1500       # the last session's summary at a new conversation's start
-RETRIEVE_CHARS = 3000      # the top results from items and the log
-RETRIEVE_MOST = 6
+SESSION_CHARS = max(1500, int(os.environ.get("PLX_MEMORY_SESSION_CHARS") or 6000))  # the last session's summary at a new conversation's start
+RETRIEVE_CHARS = max(3000, int(os.environ.get("PLX_MEMORY_RETRIEVE_CHARS") or 16_000))  # the top results from items and the log
+RETRIEVE_MOST = max(6, int(os.environ.get("PLX_MEMORY_RETRIEVE_MOST") or 20))
 CONTEXT_MS = 120           # the whole start-of-turn read
 CONTEXT_GRACE_MS = 20      # past the budget, the turn waits no longer than this
 CORE_SECONDS = 300.0       # core memory held per person between their writes
@@ -159,12 +161,12 @@ TOOL_SPEC: dict[str, Any] = {
     "inputSchema": {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 400},
-            "records": {"type": "array", "maxItems": 10,
+            "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "records": {"type": "array", "maxItems": 50,
                         "items": {"type": "string", "minLength": 1, "maxLength": 700}},
-            "ids": {"type": "array", "maxItems": 20, "items": {"type": "integer",
-                                                                "minimum": 1}},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20}}},
+            "ids": {"type": "array", "maxItems": 100, "items": {"type": "integer",
+                                                                 "minimum": 1}},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100}}},
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
                     "openWorldHint": False},
 }
@@ -250,13 +252,13 @@ _STOP = frozenset(
 _DIGIT = re.compile(r"\d")
 
 
-def _terms(text: Any, most: int = 12) -> list[str]:
+def _terms(text: Any, most: int = 32) -> list[str]:
     out: list[str] = []
     for word in _WORD.findall(str(text or "").lower()):
         for part in [word] if _DIGIT.search(word) else re.split(r"[-/]", word):
             if len(part) >= 2 and part not in _STOP and part not in out:
                 out.append(part)
-    return out[:most]
+    return cut_list(out, most).items
 
 
 def _stem(word: str) -> str:
@@ -404,6 +406,9 @@ class Stated:
 
 # how long a stated instruction waits for the excluded names' first read (a new process)
 STATE_NAMES_SECONDS = 8.0
+# bounded first-read wait on /api/memory list/write so a cold process does not falsely say unavailable
+ITEMS_NAMES_SECONDS = 0.45
+ITEMS_MS = 2000
 
 
 from .memory_due import due_of  # noqa: E402,F401 - read as memory.due_of
@@ -413,6 +418,7 @@ from .memory_due import due_of  # noqa: E402,F401 - read as memory.due_of
 
 DECIDE_SECONDS = 300.0     # a decision on a cited source is used this long, then asked again
 DECIDE_MOST = 20000        # decisions held in all (oldest dropped first)
+DECIDE_WAIT_SECONDS = 3.0  # bounded wait when coalescing onto an in-flight background decision
 
 
 def _not_theirs(reader: Any) -> bool:
@@ -430,13 +436,14 @@ class Decisions:
     ``decider(reader, wait=False)``: what a read passes as ``decide``: the held decisions,
     with the rest asked for in the background and, until they arrive, missing (withheld:
     ``Memory._openable`` shows only what is decided openable); ``wait``: asked now (the
-    tool and the review screen, which may take the time). ``warm``: ask ahead."""
+    tool and the review screen, coalescing onto any in-flight batch). ``warm``: ask ahead."""
 
     def __init__(self, ask: Callable[[Any, list[str]], Mapping[str, Any]], *,
                  seconds: float = DECIDE_SECONDS, most: int = DECIDE_MOST) -> None:
         self.ask, self.seconds, self.most = ask, seconds, most
         self._held: dict[tuple[str, str], tuple[float, Any]] = {}
         self._asking: set[tuple[str, str]] = set()
+        self._inflight: dict[tuple[str, str], threading.Event] = {}
         self._lock = threading.Lock()
 
     def _fresh(self, key: str, handles: Iterable[str]) -> dict[str, Any]:
@@ -445,7 +452,8 @@ class Decisions:
             return {h: got[1] for h in handles
                     if (got := self._held.get((key, h))) and now - got[0] <= self.seconds}
 
-    def _fill(self, reader: Any, handles: list[str]) -> dict[str, Any]:
+    def _fill(self, reader: Any, handles: list[str],
+              done: Optional[threading.Event] = None) -> dict[str, Any]:
         try:
             decided = dict(self.ask(reader, handles))
         except Exception as error:  # noqa: BLE001 - undecided: withheld, asked again later
@@ -454,32 +462,64 @@ class Decisions:
         now = time.monotonic()
         with self._lock:
             for handle in handles:
-                self._asking.discard((reader.key, handle))
+                k = (reader.key, handle)
+                self._asking.discard(k)
+                if done is not None and self._inflight.get(k) is done:
+                    self._inflight.pop(k, None)
                 if handle in decided:
-                    self._held[(reader.key, handle)] = (now, decided[handle])
+                    self._held[k] = (now, decided[handle])
             while len(self._held) > self.most:
                 self._held.pop(next(iter(self._held)))
+        if done is not None:
+            done.set()
         return {h: decided[h] for h in handles if h in decided}
 
     def warm(self, reader: Any, handles: Iterable[str]) -> None:
         """Ask for the decisions not held yet, in the background."""
         key = reader.key
         held = self._fresh(key, handles)
+        done = threading.Event()
         with self._lock:
             missing = [h for h in dict.fromkeys(handles) if h not in held
                        and (key, h) not in self._asking]
-            self._asking.update((key, h) for h in missing)
+            for h in missing:
+                k = (key, h)
+                self._asking.add(k)
+                self._inflight[k] = done
         if missing:
-            threading.Thread(target=self._fill, args=(reader, missing), daemon=True,
+            threading.Thread(target=self._fill, args=(reader, missing, done), daemon=True,
                              name="plx-memory-decide").start()
 
     def decider(self, reader: Any, *, wait: bool = False
                 ) -> Callable[[list[str]], Mapping[str, Any]]:
         def decide(handles: list[str]) -> Mapping[str, Any]:
             held = self._fresh(reader.key, handles)
-            missing = [h for h in handles if h not in held]
+            missing = [h for h in dict.fromkeys(handles) if h not in held]
             if missing and wait:
-                held.update(self._fill(reader, missing))
+                events: list[threading.Event] = []
+                to_ask: list[str] = []
+                mine = threading.Event()
+                with self._lock:
+                    for h in missing:
+                        k = (reader.key, h)
+                        existing = self._inflight.get(k)
+                        if existing is not None:
+                            if existing not in events:
+                                events.append(existing)
+                        else:
+                            self._asking.add(k)
+                            self._inflight[k] = mine
+                            to_ask.append(h)
+                if to_ask:
+                    held.update(self._fill(reader, to_ask, mine))
+                if events:
+                    deadline = time.monotonic() + DECIDE_WAIT_SECONDS
+                    for ev in events:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        ev.wait(timeout=left)
+                    held.update(self._fresh(reader.key, missing))
             elif missing:
                 self.warm(reader, missing)
             return held
@@ -489,6 +529,7 @@ class Decisions:
 # ---- the excluded people's names ---------------------------------------------------------
 
 NAMES_SECONDS = 3600.0     # the names are read again (in the background) after this
+FAIL_RETRY_SECONDS = 30.0  # retry sooner after a transient read failure (still fail-closed)
 
 
 class ExcludedNames:
@@ -501,9 +542,11 @@ class ExcludedNames:
 
     def __init__(self, read: Optional[Callable[[], Optional[frozenset[str]]]] = None, *,
                  seconds: float = NAMES_SECONDS,
+                 retry_seconds: float = FAIL_RETRY_SECONDS,
                  key: Optional[Callable[[], Any]] = None) -> None:
         self.read = read or _graph_names
         self.seconds = seconds
+        self.retry_seconds = retry_seconds
         # the list the names are read under (``_list_key``), taken before each read
         self.key = key or (lambda: _list_key(fb.exclusion()))
         self._under: Any = _UNKNOWN
@@ -552,7 +595,8 @@ class ExcludedNames:
 
     def __call__(self) -> Optional[frozenset[str]]:
         with self._lock:
-            stale = self._at is None or time.monotonic() - self._at > self.seconds
+            ttl = self.seconds if self._held is not None else min(self.seconds, self.retry_seconds)
+            stale = self._at is None or time.monotonic() - self._at > ttl
             start = stale and not self._reading
             if start:
                 self._reading = True
@@ -564,6 +608,10 @@ class ExcludedNames:
 
 
 def _graph_names() -> Optional[frozenset[str]]:
+    guard = fb.exclusion()
+    if guard is not None and not getattr(guard, "unavailable", True) \
+            and int(getattr(guard, "count", -1)) == 0:
+        return frozenset()
     from integrations.graph_read import build_graph
     api, _transport = build_graph()
     return listed_names(api, api.people)
@@ -705,9 +753,17 @@ class Memory:
     @classmethod
     def for_backend(cls, backend: Any) -> Optional["Memory"]:
         """The backend's memory over its Postgres (None: no Postgres configured, so
-        nothing is remembered and nothing is offered)."""
+        nothing is remembered and nothing is offered). Starts the non-blocking background
+        excluded-names warm-up immediately so the first ``/api/memory`` visit is ready."""
         dsn = getattr(backend, "pg_dsn", None)
-        return cls.for_dsn(dsn) if dsn else None
+        if not dsn:
+            return None
+        store = cls.for_dsn(dsn)
+        try:
+            store.names()
+        except Exception:  # noqa: BLE001 - fail closed; retried on demand
+            pass
+        return store
 
     # -- background writes --
 
@@ -980,7 +1036,7 @@ class Memory:
         rows = self._query(conn, budget_ms, (
             "SELECT " + ", ".join(self._ITEM_COLUMNS) + " FROM memory.item WHERE reader = %s "
             "AND kind = ANY(%s) AND superseded_by IS NULL AND deleted_at IS NULL" + ANSWER_FACT
-            + " ORDER BY importance DESC, at DESC LIMIT 400"), (reader.key, list(CORE_KINDS)))
+            + " ORDER BY importance DESC, at DESC LIMIT 1000"), (reader.key, list(CORE_KINDS)))  # guard-ok: core profile read bounded at 1000 active items
         now = self.clock()
         items = [_row(self._ITEM_COLUMNS, r) for r in rows]
         items = [i for i in items if self._clear(guard, i)]
@@ -989,11 +1045,20 @@ class Memory:
                 now, item["at"], CORE_HALF_LIFE_DAYS) * (0.6 + 0.4 * float(item["confidence"]))
         items.sort(key=lambda i: (-i["rank"], -i["id"]))
         out, size = [], 0
+        seen_learn: set[tuple[str, str]] = set()
         for item in self._openable(items, decide):
-            line = len(say(item)) + 3
+            pub = self._public(item)
+            if not pub.get("text"):
+                continue
+            if pub.get("source") == "learn":
+                dedupe_key = (str(pub.get("kind") or ""), str(pub["text"]).strip().lower())
+                if dedupe_key in seen_learn:
+                    continue
+                seen_learn.add(dedupe_key)
+            line = len(say(pub)) + 3
             if size + line > chars:
                 continue
-            out.append(self._public(item))
+            out.append(pub)
             size += line
         return out
 
@@ -1010,6 +1075,7 @@ class Memory:
 
     @staticmethod
     def _public(row: Mapping[str, Any]) -> dict[str, Any]:
+        from operating.learning import clean_memory_item_text
         out = {k: v for k, v in row.items() if k not in ("people", "rank", "lex", "tri",
                                                           "rec")}
         if isinstance(out.get("at"), datetime):
@@ -1021,6 +1087,10 @@ class Memory:
         out["citations"] = list(out.get("citations") or ())
         if "log_ids" in out:
             out["log_ids"] = [int(i) for i in out["log_ids"] or ()]
+        if out.get("source") == "learn" and out.get("kind") == "preference":
+            out["text"] = clean_memory_item_text(
+                out.get("source"), out.get("kind"), out.get("subject"), out.get("text"),
+            )
         return out
 
     def core_held(self, reader: Any, *, conn: Any = None, budget_ms: Optional[float] = None,
@@ -1069,7 +1139,7 @@ class Memory:
             return []
         rows = [_row(self._LOG_COLUMNS, r) for r in self._query(None, None, (
             "SELECT " + ", ".join(self._LOG_COLUMNS) + " FROM memory.log WHERE reader = %s "
-            "AND id = ANY(%s) ORDER BY id"), (reader.key, [int(i) for i in ids][:50]))]  # guard-ok: one tool call's read budget; the caller pages by id
+            "AND id = ANY(%s) ORDER BY id"), (reader.key, [int(i) for i in ids][:100]))]  # guard-ok: one tool call's read budget; the caller pages by id
         rows = [r for r in rows if self._clear(guard, r)]
         return [self._public(r) for r in self._openable(rows, decide)]
 
@@ -1087,8 +1157,7 @@ class Memory:
         if guard is None:
             return []
         terms = _terms(query)
-        # guard-ok: a bounded retrieval probe, newest first; the docstring above states the design
-        records = [str(r) for r in records if r][:10]
+        records = [str(r) for r in records if r][:50]  # guard-ok: bounded retrieval probe; matches TOOL_SPEC maxItems
         if not terms and not records:
             return []
         # Candidates come from bounded probes, newest first, so a word in every row (the
@@ -1101,14 +1170,14 @@ class Memory:
                   "codes": " | ".join(t for t in terms if _DIGIT.search(t) and len(t) >= 3)
                   # guard-ok: bounded retrieval probe terms
                   or "x_no_term_x", "near": [t for t in terms if len(t) >= 5
-                                             and not _DIGIT.search(t)][:3]}
+                                             and not _DIGIT.search(t)][:8]}
         probes = (("tsv @@ (to_tsquery('english', %(every)s) || to_tsquery('simple', "
-                   "%(every)s))", 30),
-                  ("tsv @@ to_tsquery('simple', %(codes)s)", 30),
-                  ("records && %(records)s::text[]", 30),
+                   "%(every)s))", 100),
+                  ("tsv @@ to_tsquery('simple', %(codes)s)", 100),
+                  ("records && %(records)s::text[]", 100),
                   ("tsv @@ (to_tsquery('english', %(either)s) || to_tsquery('simple', "
-                   "%(either)s))", 40),
-                  ("text %%> ANY(%(near)s::text[])", 15))
+                   "%(either)s))", 120),
+                  ("text %%> ANY(%(near)s::text[])", 40))
 
         def sql(table: str, columns: Sequence[str], active: str) -> str:
             found = " UNION ".join(
@@ -1181,7 +1250,21 @@ class Memory:
             out.append(row)
             if len(out) >= limit * 2:
                 break
-        return [self._public(r) for r in self._openable(out, decide)][:limit]
+        res: list[dict[str, Any]] = []
+        seen_learn: set[tuple[str, str]] = set()
+        for r in self._openable(out, decide):
+            pub = self._public(r)
+            if not pub.get("text"):
+                continue
+            if pub.get("source") == "learn" and pub.get("where") == "core":
+                dedupe_key = (str(pub.get("kind") or ""), str(pub["text"]).strip().lower())
+                if dedupe_key in seen_learn:
+                    continue
+                seen_learn.add(dedupe_key)
+            res.append(pub)
+            if len(res) >= limit:
+                break
+        return res
 
     # -- tier 2: the conversation --
 
@@ -1191,8 +1274,8 @@ class Memory:
                            ) -> list[dict[str, Any]]:
         rows = [_row(self._LOG_COLUMNS, r) for r in self._query(conn, budget_ms, (
             "SELECT " + ", ".join(self._LOG_COLUMNS) + " FROM memory.log WHERE reader = %s "
-            "AND conversation = %s AND kind <> 'tool_call' ORDER BY id DESC LIMIT 400"),
-            (reader.key, conversation))]
+            "AND conversation = %s AND kind <> 'tool_call' ORDER BY id DESC LIMIT 1000"),
+            (reader.key, conversation))]  # guard-ok: conversation working-window history read capped at 1000 turns
         rows.reverse()
         return self._openable([r for r in rows if self._clear(guard, r)], decide)
 
@@ -1211,7 +1294,7 @@ class Memory:
         room allows, one line per turn; every line names the log ids it came from."""
         decisions = [f"#{r['id']} {r['text']}" for r in rows
                      if r["kind"] in ("clarify", "decision", "action", "edit")]
-        open_items = [f"#{r['id']} {_first_sentence(r['text'], 200)}" for r in rows
+        open_items = [f"#{r['id']} {_first_sentence(r['text'], 500)}" for r in rows
                       if r["kind"] == "answer" and r["text"].startswith(OPEN_MARK)]
         entities: dict[str, list[int]] = {}
         for r in rows:
@@ -1220,26 +1303,26 @@ class Memory:
         head = [f"Summary of {len(rows)} earlier entries (log ids "
                 f"#{rows[0]['id']}-#{rows[-1]['id']}; plx.memory ids reads any in full)."]
         if decisions:
-            head.append("Decisions: " + "; ".join(decisions[-8:]))
+            head.append("Decisions: " + "; ".join(decisions[-25:]))
         if open_items:
-            head.append("Open: " + "; ".join(open_items[-6:]))
+            head.append("Open: " + "; ".join(open_items[-20:]))
         if entities:
             head.append("Records: " + ", ".join(
-                f"{rec} (#{', #'.join(map(str, ids[-3:]))})"
-                for rec, ids in list(entities.items())[-12:]))
+                f"{rec} (#{', #'.join(map(str, ids[-5:]))})"
+                for rec, ids in list(entities.items())[-40:]))
         text = "\n".join(head)
         lines = []
         for r in reversed(rows):
             if r["kind"] not in ("question", "answer"):
                 continue
-            said = _first_sentence(r["text"], 160 if r["kind"] == "question" else 200)
+            said = _first_sentence(r["text"], 400 if r["kind"] == "question" else 500)
             line = f"#{r['id']} {'asked' if r['kind'] == 'question' else 'answer'}: {said}"
             if len(text) + sum(len(x) + 1 for x in lines) + len(line) + 8 > chars:
                 break
             lines.append(line)
         if lines:
             text += "\nTurns:\n" + "\n".join(reversed(lines))
-        return text[:chars]
+        return cut(text, chars).text
 
     def working(self, reader: Any, conversation: str, *, chars: int = WORK_CHARS,
                 conn: Any = None, budget_ms: Optional[float] = None,
@@ -1392,24 +1475,34 @@ class Memory:
         from operating.agent_session import LocalTool
 
         def call(arguments: dict[str, Any]) -> dict[str, Any]:
+            props = TOOL_SPEC["inputSchema"]["properties"]
+            max_query = props["query"]["maxLength"]
+            max_records = props["records"]["maxItems"]
+            max_ids = props["ids"]["maxItems"]
+            max_limit = props["limit"]["maximum"]
             query, ids = arguments.get("query"), arguments.get("ids") or []
-            records, limit = arguments.get("records") or [], arguments.get("limit") or 8
-            if set(arguments) - set(TOOL_SPEC["inputSchema"]["properties"]) \
+            records, limit = arguments.get("records") or [], arguments.get("limit") or 20
+            if set(arguments) - set(props) \
                     or (query is not None and (not isinstance(query, str)
-                                               or not query.strip() or len(query) > 400)) \
+                                               or not query.strip() or len(query) > max_query)) \
                     or (query is None and not ids) \
-                    or not isinstance(records, list) \
+                    or not isinstance(records, list) or len(records) > max_records \
                     or not all(isinstance(r, str) for r in records) \
-                    or not isinstance(ids, list) \
+                    or not isinstance(ids, list) or len(ids) > max_ids \
                     or not all(type(i) is int and i > 0 for i in ids) \
-                    or type(limit) is not int or not 1 <= limit <= 20:
+                    or type(limit) is not int or not 1 <= limit <= max_limit:
                 return {"ok": False, "error": "invalid_arguments"}
             # guard-ok: an ISO timestamp's first sixteen characters are its minute, not a cut
             out = [{"log_id": r["id"], "at": r["at"][:16], "kind": r["kind"],
                     "text": r["text"], "records": r["records"],
                     "sources": [c["label"] for c in r["citations"] if c.get("label")]}
-                   for r in self.turns(reader, ids[:20], decide=decide)]  # guard-ok: one tool call's read budget; the caller pages by id
+                   for r in self.turns(reader, ids, decide=decide)]
+            search_more = False
             if query:
+                found = self.search(reader, query, records=records,
+                                    limit=limit + 1, decide=decide,
+                                    budget_ms=TOOL_MS)
+                search_more = len(found) > limit
                 # guard-ok: an ISO timestamp's first sixteen characters are its minute, not a cut
                 out += [{("item_id" if r["where"] == "core" else "log_id"): r["id"],
                          "at": r["at"][:16], "kind": r["kind"], "text": r["text"],
@@ -1418,17 +1511,26 @@ class Memory:
                          **({"from_log": r["log_ids"]} if r.get("log_ids") else {}),
                          **({"superseded": "a later answer replaced this"}
                             if r.get("superseded") else {})}
-                        # guard-ok: bounded retrieval probe
-                        for r in self.search(reader, query, records=records[:10],
-                                             limit=limit, decide=decide,
-                                             budget_ms=TOOL_MS)]
-            return {"ok": True, "items": out, "note": "Memory is what was said then: read a "
-                                                      "record again before stating it."}
+                        for r in found[:limit]]  # guard-ok: limit checked against TOOL_SPEC; search_more surfaces truncation
+            return {"ok": True, "items": out, "returned": len(out),
+                    "truncated": bool(search_more),
+                    "note": "Memory is what was said then: read a record again before stating it."}
         return LocalTool(TOOL_SPEC, call)
 
     # -- the person's own review --
 
-    def items(self, reader: Any, *, kinds: Sequence[str] = CORE_KINDS, limit: Optional[int] = 200,
+    def _settle_names_if_cold(self, seconds: float) -> None:
+        """If ``ExcludedNames`` has never finished its first read yet (cold server start),
+        wait briefly (up to ``seconds``) so the first ``/api/memory`` request does not
+        falsely report unavailable while the initial directory read is still in flight.
+        Never waits after a completed failure (returns immediately, fail-closed)."""
+        if getattr(self.names, "_at", True) is not None:
+            return
+        settle = getattr(self.names, "settle", None)
+        if callable(settle):
+            settle(seconds)
+
+    def items(self, reader: Any, *, kinds: Sequence[str] = CORE_KINDS, limit: Optional[int] = 1000,
               decide: Optional[Callable[[list[str]], Mapping[str, Any]]] = None,
               about: Optional[Sequence[str]] = None) -> list[dict[str, Any]]:
         """The person's own items as they now stand (newest first). ``limit`` None: all of
@@ -1436,6 +1538,9 @@ class Memory:
         if any(k not in ITEM_KINDS for k in kinds):
             raise ValueError("memory_kind_unknown")
         guard = self._reading(reader)
+        if guard is None and not _not_theirs(reader):
+            self._settle_names_if_cold(ITEMS_NAMES_SECONDS)
+            guard = self._reading(reader)
         if guard is None:
             return []
         args: list[Any] = [reader.key, list(kinds)]
@@ -1447,12 +1552,25 @@ class Memory:
         if limit is not None:
             tail = " LIMIT %s"
             args.append(int(limit))
-        rows = [_row(self._ITEM_COLUMNS, r) for r in self._query(None, None, (
+        rows = [_row(self._ITEM_COLUMNS, r) for r in self._query(None, ITEMS_MS, (
             "SELECT " + ", ".join(self._ITEM_COLUMNS) + " FROM memory.item WHERE reader = %s "
             "AND kind = ANY(%s) AND deleted_at IS NULL AND superseded_by IS NULL" + ANSWER_FACT
             + where + " ORDER BY at DESC, id DESC" + tail), tuple(args))]
-        return [self._public(r) for r in self._openable(
-            [r for r in rows if self._clear(guard, r)], decide)]
+        out = []
+        seen_learn: set[tuple[str, str]] = set()
+        for r in self._openable(
+            [r for r in rows if self._clear(guard, r)], decide
+        ):
+            pub = self._public(r)
+            if not pub.get("text"):
+                continue
+            if pub.get("source") == "learn":
+                dedupe_key = (str(pub.get("kind") or ""), str(pub["text"]).strip().lower())
+                if dedupe_key in seen_learn:
+                    continue
+                seen_learn.add(dedupe_key)
+            out.append(pub)
+        return out
 
     def handles(self, reader: Any, most: int = 2000) -> list[str]:
         """The sources the person's standing items and recent log rows cite (what a turn
@@ -1529,7 +1647,9 @@ class Memory:
         if not personal and finance_text(text):
             return None, "finance"
         if self._guard() is None:
-            return None, "unavailable"
+            self._settle_names_if_cold(ITEMS_NAMES_SECONDS)
+            if self._guard() is None:
+                return None, "unavailable"
         subject = None
         if replaces is not None:
             with self.connect() as conn:
@@ -1664,7 +1784,7 @@ class Memory:
         gaps = [finance_free(f"{n.get('what')}") for n in answer.get("not_found") or ()
                 if isinstance(n, Mapping)]
         if any(gaps):
-            said += " Not found: " + "; ".join(g for g in gaps if g)[:400]  # guard-ok: memory is a distilled recall layer, not the system of record
+            said += " Not found: " + "; ".join(g for g in gaps if g)[:1200]  # guard-ok: memory is a distilled recall layer, not the system of record
         if said.strip():
             replied = self.log_event(reader, kind="answer", text=said,
                                      conversation=conversation, records=records,
@@ -1739,7 +1859,7 @@ class Memory:
                 continue
             # guard-ok: memory is a distilled recall layer, not the system of record
             arguments = json.dumps(call.get("arguments") or {}, ensure_ascii=False,
-                                   sort_keys=True, default=str)[:600]
+                                   sort_keys=True, default=str)[:2400]
             got = self.log_event(reader, kind="tool_call", text=f"{name} {arguments}",
                                  conversation=conversation, source_ref=f"t:{answer_id}#{n}")
             out += [got] if got is not None else []
@@ -1835,7 +1955,7 @@ class Memory:
             return []
         got = self.log_event(reader, kind="action", records=records, people=to,
                              text=f"{verb.capitalize()} \"{title}\""
-                                  + (f" to {', '.join(list(to)[:6])}" if to else ""),  # guard-ok: memory is a distilled recall layer, not the system of record
+                                  + (f" to {', '.join(list(to)[:16])}" if to else ""),  # guard-ok: memory is a distilled recall layer, not the system of record
                              source_ref=f"act:{ref}")
         return [got] if got is not None else []
 
@@ -1855,8 +1975,8 @@ def say(item: Mapping[str, Any]) -> str:
     text = " / ".join(part.strip() for part in str(item["text"]).splitlines() if part.strip())
     ref = f"#{item['id']}" if item.get("where", "log") == "log" and "log_ids" not in item \
         else f"item {item['id']}"
-    tail = f" (records: {', '.join(list(item['records'])[:4])})" if item.get("records") else ""  # guard-ok: one context line's budget; the item itself is retrievable whole
-    return f"[{ref}, {at[:10]}, {_SAY_KIND.get(item['kind'], item['kind'])}] {text[:600]}{tail}"  # guard-ok: one context line's budget and ISO date prefix; the item itself is retrievable whole
+    tail = f" (records: {', '.join(list(item['records'])[:12])})" if item.get("records") else ""  # guard-ok: one context line's budget; the item itself is retrievable whole
+    return f"[{ref}, {at[:10]}, {_SAY_KIND.get(item['kind'], item['kind'])}] {text[:2400]}{tail}"  # guard-ok: one context line's budget and ISO date prefix; the item itself is retrievable whole
 
 
 # ---- the command line -----------------------------------------------------------------------

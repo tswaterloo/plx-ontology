@@ -1,15 +1,20 @@
 "use client";
 
-import { ArrowDown, ArrowUp, ChevronDown, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Building2, Calendar, Check, ChevronDown, CircleDollarSign, CircleDot, Columns3, FileText, Hash, MessageSquareText, Search, Type, UserRound, Workflow, X } from "@/lib/icons";
+import Link from "next/link";
+import { DropdownMenu } from "radix-ui";
+import { ExcelExportButton } from "@/components/excel-export-button";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { StoredAge } from "@/components/ui/stored-age";
-import { getRecordList, recordListPath } from "@/lib/api";
+import { getRecordList, isSsrHydratingInBrowser, prefetchRecordHref, prefetchRecordList, recordListPath, requestAssistJob } from "@/lib/api";
+import { askPortHref, portToAsk } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { safeHref } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useRead } from "@/lib/use-read";
 import type { BizCell, RecordList as List } from "@/lib/types";
 import { Cell } from "./biz-page";
@@ -22,12 +27,12 @@ function startsDescending(rows: BizCell[][], i: number): boolean {
   return rows.some((r) => r[i]?.money || r[i]?.day || r[i]?.number);
 }
 
-/** The cell of a row that says nothing (no value on record) reads as an em-dash, never dot spam. */
+/** The cell of a row that says nothing (no value on record) reads blank, never dot spam. */
 function isEmpty(c: BizCell | undefined): boolean {
   if (!c) return true;
   if (c.hidden || c.number != null || c.day || c.money) return false;
   const t = c.text?.trim() ?? "";
-  return t === "" || t === "·" || t === "-" || t === "–";
+  return t === "" || t === "·" || t === "-" || t === "\u2013" || t === "\u2014";
 }
 
 const NON_LATE_VERDICTS = new Set([
@@ -54,7 +59,7 @@ const NON_LATE_VERDICTS = new Set([
 export function formatVerdict(raw: string): { label: string; title?: string; tone?: string; dot?: string } | null {
   const key = raw.trim().toLowerCase();
   if (!key || key === "neither" || key === "none" || key === "n/a") {
-    return { label: "—", tone: "text-faint" };
+    return { label: "-", tone: "text-faint" };
   }
   if (key === "nothing_outstanding" || key === "nothing outstanding") {
     return {
@@ -131,6 +136,10 @@ export function isRowActivelyLate(row: BizCell[], columnKeys: string[]): boolean
 }
 
 const UNIT_RATE_COL = /(?:^|_)(?:unit_price|unit_cost|price_per|cost_per|rate)(?:$|_)/i;
+const LOW_PRIORITY_META_COL = /^(?:as_of|source_of_record|is_source_of_record|source_system|updated_at|synced_at|created_at|captured_at)$/i;
+const WIDE_NAME_COL = /^(?:name|customer|supplier|vendor|product|description|title|account|company)$/i;
+const CLOSED_STATUS_KEYS = new Set(["closed", "completed", "received", "invoiced", "paid", "shipped", "posted"]);
+const DEFAULT_MAX_COLS = 7;
 
 type QuickFilterMode = "all" | "open" | "late";
 type ListReadOptions = { filters?: Record<string, string>; q?: string; sort?: string; direction?: string; offset?: number; facets?: boolean };
@@ -166,15 +175,29 @@ export function RecordList({
   initialSort,
   externalQuery,
   onClearExternalQuery,
+  onMatchCountChange,
+  searchHint,
+  segments,
+  hideFilters,
 }: {
   view: string;
+  /** The list's own quick segments (each a set of filters), in place of All / Open / Late. */
+  segments?: { id: string; label: string; filters: Record<string, string> }[];
+  /** Filter keys the segments already cover, so their dropdowns are not shown twice. */
+  hideFilters?: string[];
   initialSort?: { key: string; direction: "asc" | "desc" };
   externalQuery?: string;
   onClearExternalQuery?: () => void;
+  /** Reports loaded row count for the current query (or null while reading/debouncing). */
+  onMatchCountChange?: (count: number | null) => void;
+  /** The placeholder of the list's own search, where it stands in for a page's search row. */
+  searchHint?: string;
 }) {
   const router = useRouter();
   const restored = useRef<SavedListState | null | undefined>(undefined);
-  if (restored.current === undefined) restored.current = consumeListState(view);
+  if (restored.current === undefined) {
+    restored.current = isSsrHydratingInBrowser() ? null : consumeListState(view);
+  }
   const [filters, setFilters] = useState<Record<string, string>>(() => restored.current?.filters ?? {});
   const [text, setText] = useState(() => restored.current?.text ?? "");
   const controlledSearch = externalQuery !== undefined;
@@ -186,6 +209,20 @@ export function RecordList({
   const [page, setPage] = useState(() => restored.current?.page ?? 0);
   const [offered, setOffered] = useState<List["filters"]>([]);
   const [clientQuickMode, setClientQuickMode] = useState<QuickFilterMode>("all");
+
+  useEffect(() => {
+    if (restored.current !== null) return;
+    const savedState = consumeListState(view);
+    if (!savedState) return;
+    restored.current = savedState;
+    if (savedState.filters) setFilters(savedState.filters);
+    if (!controlledSearch && typeof savedState.text === "string") {
+      setText(savedState.text);
+      setQ(savedState.text.trim());
+    }
+    if ("sort" in savedState) setSort(savedState.sort ?? null);
+    if (typeof savedState.page === "number") setPage(savedState.page);
+  }, [controlledSearch, view]);
 
   const persistBeforeLeave = () => {
     try {
@@ -224,16 +261,27 @@ export function RecordList({
 
   const shown = got && got.view === view ? got : null;
   const rawRows = useMemo(() => shown?.table?.rows ?? [], [shown]);
-  const choices = offered.length ? offered : (shown?.filters ?? []);
+  const allChoices = offered.length ? offered : (shown?.filters ?? []);
+  const choices = hideFilters?.length ? allChoices.filter((f) => !hideFilters.includes(f.key)) : allChoices;
+  const segKeys = useMemo(() => [...new Set((segments ?? []).flatMap((g) => Object.keys(g.filters)))], [segments]);
+  const activeSegment = segments
+    ? (segments.find((g) => { const ks = Object.keys(g.filters); return segKeys.every((k) => (filters[k] ?? "") === (g.filters[k] ?? "")) && (ks.length > 0 || segKeys.every((k) => !filters[k])); })?.id ?? null)
+    : null;
+  const applySegment = (g: { filters: Record<string, string> }) => {
+    setPage(0);
+    setClientQuickMode("all");
+    setFilters((cur) => { const next = { ...cur }; for (const k of segKeys) delete next[k]; return { ...next, ...g.filters }; });
+  };
 
-  // Quick filter capabilities: detect server-side `status` ("Open") and `verdict` ("late") choices
+  // Quick filter capabilities: only show All | Open | Late on order views (never Suppliers, Customers, Products, or Invoices)
   const columnKeys = shown?.column_keys ?? [];
-  const statusFacet = choices.find((f) => f.key === "status");
-  const verdictFacet = choices.find((f) => f.key === "verdict");
+  const statusFacet = allChoices.find((f) => f.key === "status");
+  const verdictFacet = allChoices.find((f) => f.key === "verdict");
   const openServerOption = (statusFacet?.options ?? []).find((o) => (o.value ?? "").trim().toLowerCase() === "open");
   // Strictly exact "late" (NEVER "late (not counted)", "nothing_outstanding", or "stale")
   const lateServerOption = (verdictFacet?.options ?? []).find((o) => (o.value ?? "").trim().toLowerCase() === "late");
-  const hasQuickFilter = Boolean(openServerOption || lateServerOption || columnKeys.includes("verdict") || columnKeys.includes("status"));
+  const nonOrderQuickView = /(?:supplier|customer|chain|product|item|invoice|credit_memo|shipment|receipt|quote|person|people|contact)/i.test(view);
+  const hasQuickFilter = !nonOrderQuickView && Boolean(openServerOption || lateServerOption || columnKeys.includes("verdict") || columnKeys.includes("status"));
 
   const activeQuickMode: QuickFilterMode = useMemo(() => {
     if (lateServerOption && filters.verdict === lateServerOption.value) return "late";
@@ -300,7 +348,64 @@ export function RecordList({
     });
   }, [shown, rawRows, clientQuickMode]);
 
+  // columns: an empty column, or one that repeats another (a lot number equal to its batch code),
+  // starts hidden; anyone can show or hide any column, kept per list in this browser
+  const colKey = `workbench.list.cols:${view}`;
+  const [colPrefs, setColPrefs] = useState<Record<string, boolean>>({});
+  useEffect(() => { try { setColPrefs(JSON.parse(localStorage.getItem(colKey) || "{}")); } catch { setColPrefs({}); } }, [colKey]);
+  const autoHidden = useMemo(() => {
+    const hide = new Set<number>();
+    const text = (c: BizCell | undefined) => String(c?.text ?? c?.number ?? c?.money?.amount ?? "").trim();
+    // Low-priority metadata columns (As of, Source of record, timestamps) start tucked in Columns
+    // when a table is wide, preventing right-edge clipping at 1440px (e.g. Sales orders, Late POs).
+    if (columnKeys.length > DEFAULT_MAX_COLS) {
+      columnKeys.forEach((k, i) => {
+        if (i === 0) return;
+        if (LOW_PRIORITY_META_COL.test(k)) hide.add(i);
+      });
+    }
+    // an empty/mostly-blank column needs >= 5 rows to tell; an exact duplicate (lot === batch)
+    // is already clear across 2+ rows
+    if (rows.length >= 2) {
+      columnKeys.forEach((k, i) => {
+        if (i === 0 || hide.has(i)) return;
+        if (rows.length >= 5) {
+          const blank = rows.filter((r) => isEmpty(r[i]) || text(r[i]) === "-" || text(r[i]) === "\u2014").length;
+          if (blank === rows.length) { hide.add(i); return; }
+          // a column nearly always blank (a code filled on one row in ten) starts hidden too; a name
+          // column stays, its blanks simply left blank
+          if (blank / rows.length >= 0.8 && !/(product|name|description|title|customer|supplier)/.test(k)) { hide.add(i); return; }
+        }
+        for (let j = 0; j < i; j++) if (rows.every((r) => text(r[i]) !== "" && text(r[i]) === text(r[j]))) { hide.add(i); return; }
+      });
+    }
+    // Cap default visible columns to DEFAULT_MAX_COLS even when a quick filter narrows to 1-4 rows
+    // (e.g. Purchase orders -> Late), hiding trailing overflow columns behind the Columns picker.
+    const remaining = columnKeys.map((_, i) => i).filter((i) => !hide.has(i));
+    if (remaining.length > DEFAULT_MAX_COLS) {
+      for (let idx = remaining.length - 1; idx >= 0 && remaining.length - (hide.size > 0 ? 0 : 0) > DEFAULT_MAX_COLS; idx--) {
+        const colIdx = remaining[idx];
+        if (colIdx === 0) continue;
+        hide.add(colIdx);
+        remaining.splice(idx, 1);
+      }
+    }
+    return hide;
+  }, [rows, columnKeys]);
+  const visible = (i: number) => colPrefs[columnKeys[i] ?? String(i)] ?? !autoHidden.has(i);
+  const setCol = (i: number, on: boolean) => { const next = { ...colPrefs, [columnKeys[i] ?? String(i)]: on }; setColPrefs(next); try { localStorage.setItem(colKey, JSON.stringify(next)); } catch { /* this visit only */ } };
+  // selection for bulk actions, by row
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  useEffect(() => { setPicked(new Set()); }, [view, shown?.offset]);
+  const [handing, setHanding] = useState<"idle" | "busy" | "done" | "failed">("idle");
+  useEffect(() => { setHanding("idle"); }, [picked]);
+
   const busy = !shown || at !== null;
+  const querySettled = !busy && activeText.trim() === q;
+  useEffect(() => {
+    if (!onMatchCountChange) return;
+    onMatchCountChange(querySettled ? rows.length : null);
+  }, [onMatchCountChange, querySettled, rows.length]);
   if (problem) return <LoadProblem message={plainError(problem)} onRetry={retry} />;
   if (!shown) return <Pending label="Reading the list" />;
 
@@ -330,10 +435,25 @@ export function RecordList({
     <section aria-label={shown.title} data-testid={`record-list-${view}`} aria-busy={busy} className="space-y-3">
       <StoredAge at={at} />
 
-      {/* Compact Operational Filter Bar — every control aligned on one crisp horizontal baseline */}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          {hasQuickFilter && (
+      {/* Compact Operational Filter Bar: every control aligned on one crisp horizontal baseline */}
+      <div className="rl-bar flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+        <div className="rl-filters flex flex-wrap items-center gap-x-3 gap-y-2">
+          {segments && (
+            <div role="group" aria-label="Quick filter" data-testid="record-quick-filter" className="inline-flex h-8 items-center rounded-md border border-border bg-bg p-0.5">
+              {segments.map((g) => {
+                const segFilters = (() => { const next = { ...filters }; for (const k of segKeys) delete next[k]; return { ...next, ...g.filters }; })();
+                return (
+                <button key={g.id} type="button" aria-pressed={activeSegment === g.id} onClick={() => applySegment(g)}
+                  {...hoverPrefetchProps(activeSegment !== g.id ? `rl-seg:${view}:${g.id}` : null, () => prefetchRecordList?.(view, { filters: segFilters, q, sort: sort?.key, direction: sort?.direction, offset: 0, facets: false }))}
+                  data-testid={`quick-filter-${g.id}`}
+                  className={cn("h-6.5 whitespace-nowrap rounded px-2.5 text-[12px] font-medium transition-colors cursor-pointer", activeSegment === g.id ? "bg-surface-2 text-fg" : "text-muted hover:text-fg")}>
+                  {g.label}
+                </button>
+                );
+              })}
+            </div>
+          )}
+          {!segments && hasQuickFilter && (
             <div
               role="group"
               aria-label="Quick filter"
@@ -351,7 +471,7 @@ export function RecordList({
                     onClick={() => applyQuickFilter(mode)}
                     data-testid={`quick-filter-${mode}`}
                     className={cn(
-                      "h-6.5 rounded px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                      "h-6.5 whitespace-nowrap rounded px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
                       isActive ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
                     )}
                   >
@@ -365,11 +485,11 @@ export function RecordList({
           {shown.searchable && !controlledSearch && (
             <label className="inline-flex items-center gap-1.5 text-[12px] font-medium text-muted">
               <span className="sr-only">Search this list</span>
-              <span className="relative inline-block w-56 max-w-full">
+              <span className="relative inline-block w-64 max-w-full">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" aria-hidden />
                 <input
                   type="search"
-                  placeholder="Search this list"
+                  placeholder={searchHint ?? "Search this list"}
                   value={text}
                   onChange={(e) => setText(e.target.value)}
                   onKeyDown={(e) => {
@@ -442,13 +562,38 @@ export function RecordList({
           )}
         </div>
 
-        <p className="text-[12px] tabular-nums text-faint" data-testid="record-list-total">
-          {shown.total === 0
-            ? "Nothing to show"
-            : clientQuickMode !== "all"
-              ? `${group(rows.length)} matching on this page (${group(shown.total)} total)`
-              : `${group(first)} to ${group(last)} of ${group(shown.total)} ${shown.total === 1 ? "record" : "records"}`}
-        </p>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {shown && rows.length > 0 && (() => {
+            const prettyTitle = view.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+            return (
+              <ExcelExportButton title={prettyTitle} label="Export to Excel" className="rl-cols inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium"
+                req={() => { const vis = shown.table.columns.map((_, i) => i).filter((i) => visible(i)); return { title: prettyTitle, tables: [{ title: prettyTitle, columns: vis.map((i) => shown.table.columns[i]), rows: rows.map((r) => vis.map((i) => String(r[i]?.text ?? r[i]?.number ?? (r[i]?.money ? `${r[i]!.money!.amount} ${r[i]!.money!.currency}` : "")))), sql: null, as_of: null, total_rows: rows.length, records: rows.length, truncated: false }] }; }} />
+            );
+          })()}
+          {shown && shown.table.columns.length > 2 && (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button type="button" className="rl-cols inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium" data-testid="record-list-columns"><Columns3 className="size-4" aria-hidden />Columns<span className="text-faint tabular-nums">{shown.table.columns.filter((_, i) => visible(i)).length}/{shown.table.columns.length}</span></button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content data-dir="w" align="end" sideOffset={6} className="wn glass menu z-50 max-h-[60vh] min-w-[240px] overflow-y-auto rounded-[14px] p-1.5">
+                  {shown.table.columns.map((c, i) => (
+                    <DropdownMenu.CheckboxItem key={`${columnKeys[i] ?? c}-${i}`} checked={visible(i)} disabled={i === 0} onSelect={(e) => e.preventDefault()} onCheckedChange={(v) => setCol(i, !!v)} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[14px] outline-none data-[highlighted]:bg-[var(--w-select)] data-[disabled]:opacity-50">
+                      <span className="grid size-4 place-items-center">{visible(i) && <Check className="size-4" />}</span>{c}{autoHidden.has(i) && <span className="ml-auto text-[12px] text-faint">{rows.every((r) => isEmpty(r[i])) ? "empty here" : "repeats"}</span>}
+                    </DropdownMenu.CheckboxItem>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
+          <p className="shrink-0 whitespace-nowrap text-[12px] tabular-nums text-faint" data-testid="record-list-total">
+            {shown.total === 0
+              ? "Nothing to show"
+              : clientQuickMode !== "all"
+                ? `${group(rows.length)} matching on this page (${group(shown.total)} total)`
+                : `${group(first)} to ${group(last)} of ${group(shown.total)} ${shown.total === 1 ? "record" : "records"}`}
+          </p>
+        </div>
       </div>
 
       {/* Linear-Style Operational Data Grid */}
@@ -468,11 +613,13 @@ export function RecordList({
           )}
         </div>
       ) : (
-        <div className="overflow-x-auto border-y border-border/80">
-          <table className="w-full border-collapse text-[12.5px]">
+        <div className="min-w-0 max-w-full overflow-x-auto border-y border-border/80">
+          <table className="rl-table w-full border-collapse text-[12.5px]">
             <thead className="sticky top-0 z-[1] bg-bg">
               <tr className="border-b border-border text-left text-[11.5px] text-faint">
+                <th scope="col" className="w-8 py-2 pr-2"><input type="checkbox" className="check" aria-label="Select every row on this page" checked={rows.length > 0 && picked.size === rows.length} onChange={(e) => setPicked(e.target.checked ? new Set(rows.map((_, k) => k)) : new Set())} /></th>
                 {shown.table.columns.map((c, i) => {
+                  if (!visible(i)) return null;
                   const on = columnKeys[i] === active;
                   const numeric = rows.some((r) => r[i]?.money || r[i]?.number);
                   return (
@@ -486,10 +633,11 @@ export function RecordList({
                         type="button"
                         onClick={() => choose(i)}
                         className={cn(
-                          "inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 transition-colors hover:text-fg",
+                          "inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded px-0.5 transition-colors hover:text-fg",
                           on && "text-fg",
                         )}
                       >
+                        <ColIcon k={columnKeys[i] ?? ""} cells={rows.map((r) => r[i])} />
                         {c}
                         {on && (direction === "asc" ? <ArrowUp className="size-3" aria-hidden /> : <ArrowDown className="size-3" aria-hidden />)}
                       </button>
@@ -511,16 +659,20 @@ export function RecordList({
                   <tr
                     key={`${shown.offset}-${j}`}
                     className={cn("transition-colors", open && "cursor-pointer hover:bg-hover/70")}
+                    {...hoverPrefetchProps(open ? `rl-row:${open}` : null, () => prefetchRecordHref?.(open))}
                     onClick={(e) => {
                       if (!open) return;
                       persistBeforeLeave();
                       if (!(e.target as HTMLElement).closest("a,button")) router.push(open);
                     }}
                   >
+                    <td className="w-8 py-2 pr-2 align-middle" onClick={(e) => e.stopPropagation()}><input type="checkbox" className="check" aria-label={`Select ${r[0]?.text ?? "row"}`} checked={picked.has(j)} onChange={() => setPicked((p) => { const n = new Set(p); if (n.has(j)) n.delete(j); else n.add(j); return n; })} /></td>
                     {r.map((c, i) => {
+                      if (!visible(i)) return null;
                       const colKey = shown.column_keys[i] ?? "";
                       const numeric = rows.some((x) => x[i]?.money || x[i]?.number);
-                      const verdict = colKey === "verdict" && c.text && !c.hidden && !c.href ? formatVerdict(c.text) : null;
+                      const verdict = colKey === "verdict" && c.text && !c.hidden && !c.href && !/^unknown$/i.test(c.text.trim()) ? formatVerdict(c.text) : null;
+                      if (colKey === "verdict" && /^unknown$/i.test((c.text ?? "").trim())) return <td key={i} className="py-2 pr-4 align-middle"><span className="text-faint" aria-label="Not judged">-</span></td>;
                       const isStatus = colKey === "status" && c.text && !c.hidden && !c.href;
                       const isDaysLate = colKey === "days_late";
 
@@ -536,26 +688,51 @@ export function RecordList({
                           className={cn("py-2 pr-4 last:pr-0 align-middle whitespace-nowrap tabular-nums", numeric && "text-right")}
                         >
                           {isEmpty(c) || mutedZeroDays ? (
-                            <span className="text-faint" aria-label="none">—</span>
+                            <span className="rl-blank" aria-label="none" />
                           ) : verdict ? (
                             <span
                               className={cn("inline-flex max-w-[22ch] items-center gap-1.5 truncate", verdict.tone)}
                               title={verdict.title ?? c.text ?? undefined}
                             >
-                              {verdict.dot && <span className={cn("size-1.5 shrink-0 rounded-full", verdict.dot)} aria-hidden />}
+                              {verdict.dot && <span className={cn("size-1.5 shrink-0 rounded-[999px]", verdict.dot)} aria-hidden />}
                               <span className="truncate">{verdict.label}</span>
                             </span>
-                          ) : isStatus ? (
-                            <span
-                              className={cn("block max-w-[20ch] truncate", statusTone(c.text ?? ""))}
-                              title={formatStatusLabel(c.text ?? "") || undefined}
-                            >
-                              {formatStatusLabel(c.text ?? "")}
-                            </span>
-                          ) : (
-                            <span className="block max-w-[24ch] truncate" title={c.text ?? undefined}>
-                              <Cell c={c} numeric={numeric} fixedCents={!UNIT_RATE_COL.test(colKey)} />
-                            </span>
+                          ) : isStatus ? (() => {
+                            const statusKey = (c.text ?? "").trim().toLowerCase().replace(/[^a-z]+/g, "-");
+                            const isClosedBadge = CLOSED_STATUS_KEYS.has(statusKey);
+                            return (
+                              <span
+                                className={
+                                  isClosedBadge
+                                    ? "inline-flex h-[22px] max-w-[20ch] items-center truncate whitespace-nowrap rounded-[6px] bg-[var(--w-green-tint,rgba(22,163,74,0.1))] px-2 text-[12px] font-medium text-[var(--w-green,#15803d)]"
+                                    : cn("status-pill block max-w-[20ch] truncate whitespace-nowrap", statusTone(c.text ?? ""))
+                                }
+                                data-s={statusKey}
+                                title={formatStatusLabel(c.text ?? "") || undefined}
+                              >
+                                {formatStatusLabel(c.text ?? "")}
+                              </span>
+                            );
+                          })() : (
+                            colKey === "on_hold" && /^(yes|true)$/i.test((c.text ?? "").trim()) ? (() => {
+                              // the source marks every batch not yet released "on hold": that is a hold only on a batch
+                              // that was made; a cancelled one has none, and one not made yet is just not made yet
+                              const st = (statusColIdx >= 0 ? r[statusColIdx]?.text ?? "" : "").trim().toLowerCase();
+                              if (/cancel|void/.test(st)) return <span className="text-faint" aria-label="none">-</span>;
+                              if (/allocat|generat|plan|commit|draft/.test(st)) return <span className="text-[13px] text-muted whitespace-nowrap" title="Not made yet, so not released">Not made yet</span>;
+                              return <span className="status-pill block max-w-[24ch] truncate whitespace-nowrap" data-s="on-hold" title="Made and on quality hold">On hold</span>;
+                            })() : (() => {
+                              const visibleCount = shown.table.columns.filter((_, idx) => visible(idx)).length;
+                              const isWideName = WIDE_NAME_COL.test(colKey) || /(?:_name|description|title)$/i.test(colKey);
+                              const widthClass = isWideName
+                                ? (visibleCount <= 6 ? "max-w-[44ch]" : "max-w-[34ch]")
+                                : "max-w-[24ch]";
+                              return (
+                                <span className={cn("block overflow-hidden truncate", widthClass)} title={c.text ?? undefined}>
+                                  <Cell c={c} numeric={numeric} fixedCents />
+                                </span>
+                              );
+                            })()
                           )}
                         </td>
                       );
@@ -568,13 +745,127 @@ export function RecordList({
         </div>
       )}
 
+      {rows.length > 0 && (() => {
+        const vis = shown.table.columns.map((_, i) => i).filter((i) => visible(i));
+        const target = picked.size ? rows.filter((_, k) => picked.has(k)) : rows;
+        // money on the rows shown, per currency (never one sum across currencies; never sum unrelated unit prices/rates)
+        const sums = vis.flatMap((i) => {
+          const ck = shown.column_keys[i] ?? "";
+          const colLabel = shown.table.columns[i] ?? "";
+          if (UNIT_RATE_COL.test(ck) || /\b(?:unit\s*price|unit\s*cost|price\s*per|cost\s*per|rate)\b/i.test(colLabel)) {
+            return [];
+          }
+          const per = new Map<string, number>();
+          for (const r of target) {
+            const m = r[i]?.money;
+            if (m && Number.isFinite(Number(m.amount))) {
+              const prev = per.get(m.currency) ?? 0;
+              per.set(m.currency, Math.round((prev + Number(m.amount)) * 100) / 100);
+            }
+          }
+          return [...per.entries()].map(([cur, v]) => `${colLabel} ${v.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${cur}`);
+        });
+        const label = (r: BizCell[]) => String(r[0]?.text ?? "").trim();
+        const title = `${view.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())}${picked.size ? `, ${picked.size} selected` : ""}`;
+        return (
+          <div className="rl-foot" data-testid="record-list-footer">
+            <span className="tabular-nums">{picked.size ? `${picked.size} selected` : shown.total > rows.length ? `${group(first)} to ${group(last)} of ${group(shown.total)}` : `${rows.length} on this page`}{sums.length ? ` · ${sums.slice(0, 3).join(" · ")}` : ""}</span>
+            <span className="ml-auto flex flex-wrap items-center gap-1.5">
+              {picked.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="rl-act"
+                    onClick={() => {
+                      const selectedLabels = target.map(label).filter(Boolean).slice(0, 20);
+                      const question = `What is the status of ${selectedLabels.join(", ")}, and what needs doing?`;
+                      const viewTitle = shown.title || view.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+                      const summaryRows = target.slice(0, 20).map((r) =>
+                        vis
+                          .slice(0, 5)
+                          .map((i) => {
+                            const cell = r[i];
+                            const val =
+                              cell?.text ??
+                              (cell?.number != null
+                                ? String(cell.number)
+                                : cell?.money
+                                  ? `${cell.money.amount} ${cell.money.currency}`
+                                  : cell?.day ?? "");
+                            return val ? `${shown.table.columns[i]}: ${val}` : "";
+                          })
+                          .filter(Boolean)
+                          .join(" | "),
+                      );
+                      const linkedRecords = target
+                        .map((r) => {
+                          const href = r.find((c) => c.href)?.href ?? "";
+                          const m = /^\/object\/([^/]+)\/([^/?#]+)/.exec(href);
+                          const lbl = label(r);
+                          if (!m || !lbl) return null;
+                          return {
+                            type: decodeURIComponent(m[1]),
+                            object_id: decodeURIComponent(m[2]),
+                            label: lbl,
+                          };
+                        })
+                        .filter((x): x is { type: string; object_id: string; label: string } => x !== null)
+                        .slice(0, 12);
+                      const port = portToAsk({
+                        kind: "record",
+                        title: `${picked.size} selected ${viewTitle.toLowerCase()}`,
+                        subtitle:
+                          selectedLabels.slice(0, 4).join(", ") +
+                          (selectedLabels.length > 4 ? ` (+${selectedLabels.length - 4} more)` : ""),
+                        backHref:
+                          typeof window !== "undefined"
+                            ? `${window.location.pathname}${window.location.search}`
+                            : "/records",
+                        backLabel: viewTitle,
+                        metadata: [
+                          { label: "List", value: viewTitle },
+                          { label: "Selected", value: String(picked.size) },
+                          ...(sums.length ? [{ label: "Totals", value: sums.slice(0, 2).join(" · ") }] : []),
+                        ],
+                        summaryMarkdown:
+                          summaryRows.length > 0 ? summaryRows.map((line) => `- ${line}`).join("\n") : undefined,
+                        linkedRecords,
+                        suggestedPrompts: [
+                          question,
+                          `Compare due dates, risks, and blockers across these ${picked.size} records`,
+                          `Which of these ${picked.size} records need follow-up first?`,
+                        ],
+                        prefillPrompt: question,
+                      });
+                      router.push(askPortHref(port.id));
+                    }}
+                  >
+                    <MessageSquareText className="size-4" aria-hidden />
+                    Ask about these
+                  </button>
+                  <button type="button" className="rl-act" disabled={handing === "busy"} onClick={async () => { setHanding("busy"); try { await requestAssistJob(`Look at these records and prepare what needs doing: ${target.map(label).filter(Boolean).slice(0, 40).join(", ")}`); setHanding("done"); } catch { setHanding("failed"); } }}><Workflow className="size-4" aria-hidden />{handing === "busy" ? "Handing over..." : handing === "done" ? "Assist is on it" : handing === "failed" ? "Try again" : "Hand to Assist"}</button>
+                  {handing === "done" && (
+                    <Link href="/assist?tab=working" className="ml-1 text-[12px] font-medium text-accent hover:underline">
+                      Open Assist
+                    </Link>
+                  )}
+                </>
+              )}
+              {picked.size > 0 && <ExcelExportButton title={title} label="Export selected" className="rl-act"
+                req={() => ({ title, tables: [{ title, columns: vis.map((i) => shown.table.columns[i]), rows: target.map((r) => vis.map((i) => String(r[i]?.text ?? r[i]?.number ?? (r[i]?.money ? `${r[i]!.money!.amount} ${r[i]!.money!.currency}` : "")))), sql: null, as_of: null, total_rows: target.length, records: target.length, truncated: false }] })} />}
+            </span>
+          </div>
+        );
+      })()}
+
       {(page > 0 || shown.more) && (
         <nav aria-label="Pages" className="flex items-center gap-2 text-[12px]">
           <button
             type="button"
             disabled={busy || page === 0}
             onClick={() => setPage((n) => n - 1)}
-            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-bg px-2.5 font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45"
+            {...hoverPrefetchProps(!busy && page > 0 ? `rl-pg:${view}:${page - 1}` : null, () => prefetchRecordList?.(view, { filters, q, sort: sort?.key, direction: sort?.direction, offset: (page - 1) * PAGE, facets: false }))}
+            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-bg px-2.5 font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover disabled:cursor-not-allowed disabled:bg-surface disabled:text-muted disabled:opacity-75"
           >
             Previous
           </button>
@@ -585,7 +876,8 @@ export function RecordList({
             type="button"
             disabled={busy || !shown.more}
             onClick={() => setPage((n) => n + 1)}
-            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-bg px-2.5 font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-45"
+            {...hoverPrefetchProps(!busy && shown.more ? `rl-pg:${view}:${page + 1}` : null, () => prefetchRecordList?.(view, { filters, q, sort: sort?.key, direction: sort?.direction, offset: (page + 1) * PAGE, facets: false }))}
+            className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-bg px-2.5 font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover disabled:cursor-not-allowed disabled:bg-surface disabled:text-muted disabled:opacity-75"
           >
             Next
           </button>
@@ -593,4 +885,19 @@ export function RecordList({
       )}
     </section>
   );
+}
+
+/** A column's type, shown as a small icon before its name (dates, money, numbers, states, people,
+ *  companies, record links, text), read from the cells the column actually holds. */
+function ColIcon({ k, cells }: { k: string; cells: (BizCell | undefined)[] }) {
+  const has = (f: (c: BizCell) => unknown) => cells.some((c) => c && f(c));
+  const cls = "size-3.5 shrink-0 opacity-70";
+  if (/(^|_)(status|verdict|stage|state)$/.test(k)) return <CircleDot className={cls} aria-hidden />;
+  if (has((c) => c.money)) return <CircleDollarSign className={cls} aria-hidden />;
+  if (has((c) => c.day)) return <Calendar className={cls} aria-hidden />;
+  if (has((c) => c.number)) return <Hash className={cls} aria-hidden />;
+  if (has((c) => c.href)) return <FileText className={cls} aria-hidden />;
+  if (/(supplier|customer|vendor|company|carrier|account)/.test(k)) return <Building2 className={cls} aria-hidden />;
+  if (/(owner|buyer|person|contact|rep|by|assignee)$/.test(k)) return <UserRound className={cls} aria-hidden />;
+  return <Type className={cls} aria-hidden />;
 }

@@ -820,6 +820,97 @@ class EstateDiscoveryTests(EstateCase):
         self.assertNotIn("walk_slices", roots[first])
         self.assertTrue(all(r.get("deferred") for d, r in roots.items() if d != first))
 
+    def test_transient_429_during_walk_pauses_at_folder_without_poisoning_walk_position(self):
+        # Live 2026-10-28..12-01: a single 429 on a folder listing whose Retry-After
+        # exceeded _wait_left() popped the folder off walk_positions.queue and permanently
+        # recorded source_error:http_429 in walk_positions.reasons, discarding the entire
+        # multi-week walk at completion and restarting from folder 1.
+        self.drive.folder("01SUB1", "Sub 1")
+        self.drive.file("01SUB1F", "sub1.txt", "01SUB1", b"sub1 content", mime="text/plain")
+        self.drive.folder("01SUB2", "Sub 2")
+        self.drive.file("01SUB2F", "sub2.txt", "01SUB2", b"sub2 content", mime="text/plain")
+        throttle_sub2 = [True]
+        inner = self.drive
+
+        def throttled_call(method, url, headers, body, timeout, max_bytes):
+            path = unquote(urlsplit(url).path)
+            if throttle_sub2[0] and path.endswith("/items/01SUB2/children"):
+                return (429, {"Retry-After": "999"},
+                        json.dumps({"error": {"code": "activityLimitReached"}}).encode())
+            return inner(method, url, headers, body, timeout, max_bytes)
+
+        self.drive = throttled_call
+        try:
+            run1 = self.capture(budget_seconds=120, monotonic=lambda: 0.0).run(estate_scope())
+            root1 = self.roots(run1)[ts.DRIVE]
+            self.assertEqual((root1["status"], root1["reason"], root1["cursor"]),
+                             ("incomplete", cs.TIME_BUDGET, "walk_position"))
+            pos = self.store.walk_position(ts.DRIVE, "/")
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["reasons"], [])   # never poisoned with source_error:http_429
+            self.assertEqual(pos["queue"][0]["id"], "01SUB2")   # folder kept at head of queue
+            self.assertIsNotNone(self.store.current(ts.DRIVE, "01SUB1F"))
+            self.assertIsNone(self.store.current(ts.DRIVE, "01SUB2F"))
+            # Next run clears throttle: resumes 01SUB2, captures its file, completes and
+            # enters drive_delta sync cleanly without restarting from folder 1.
+            throttle_sub2[0] = False
+            run2 = self.capture(budget_seconds=120, monotonic=lambda: 0.0).run(estate_scope())
+            root2 = self.roots(run2)[ts.DRIVE]
+            self.assertEqual((root2["status"], root2["reason"], root2["full_walk_reason"],
+                              root2["cursor"]),
+                             ("complete", None, "resumed", "drive_delta"))
+            self.assertIsNone(self.store.walk_position(ts.DRIVE, "/"))
+            self.assertIsNotNone(self.store.current(ts.DRIVE, "01SUB2F"))
+            self.assertIsNotNone(self.store.walked_at(ts.DRIVE, "/"))
+        finally:
+            self.drive = inner
+
+    def test_new_daily_refresh_does_not_starve_never_completed_walk_reserve(self):
+        # Live 2026-10-28..12-01: unsliced daily walk_due refreshes of already-complete
+        # drives ran in Pass 1 and consumed the entire 50% reserve, starving never-completed
+        # large drives (QCQA, VincePersonal) to a single tiny Pass 1 slice per cycle.
+        self.capture().run(estate_scope())
+        # Advance clock past full_walk_hours so existing complete drives are walk_due.
+        self.store._clock.now += dt.timedelta(hours=25)
+        # Add a large never-completed drive (7 folders total, 10 s per listing = 70 s).
+        large = "b!personal-Drive_99"
+        mine = personal_drive()
+        for n in range(5):
+            mine.folder(f"01LRG{n}", f"Large {n}")
+            mine.file(f"01LRGF{n}", f"lrg {n}.txt", f"01LRG{n}", b"large %d" % n,
+                      mime="text/plain", acl=(OWNER,))
+        self.drive.personal[large] = mine
+        self.drive.libraries = {**LIBRARIES, PERSONAL_SITE: [*LIBRARIES[PERSONAL_SITE],
+                                                             (large, "Documents")]}
+        mark = len(self.drive.calls)
+
+        def tick():   # 10 s per folder listing
+            return 10 * sum(1 for _m, u in self.drive.calls[mark:]
+                            if u.split("?")[0].endswith("/children"))
+
+        # 90 s budget: Pass 1 gives large a 45 s slice (reserve = 45 s); Pass 2 reserve
+        # resumes and completes large (70 s total) BEFORE starting any brand-new daily
+        # refresh; the daily refreshes run only with whatever budget remains (or defer).
+        run = self.capture(budget_seconds=90, monotonic=tick).run(estate_scope())
+        roots = self.roots(run)
+        self.assertEqual((roots[large]["status"], roots[large]["reason"], roots[large]["cursor"]),
+                         ("complete", None, "drive_delta"))
+        self.assertGreaterEqual(roots[large].get("walk_slices", 1), 2)
+        self.assertIsNotNone(self.store.walked_at(large, "/"))
+        # Already-complete drives stayed complete (deferred if budget was spent).
+        self.assertEqual(roots[ts.DRIVE]["status"], "complete")
+
+    def test_opening_repair_respects_slice_share_not_full_run_deadline(self):
+        # Live 2026-11..12 (QCQA): opening _repair computed share against _deadline (7200 s)
+        # rather than min(_slice, _deadline), burning an entire slice on degraded retries.
+        capture = self.capture(budget_seconds=7200, monotonic=lambda: 100.0)
+        capture._slice = 300.0   # 200 s slice inside a 7200 s run
+        until = capture._share_until(cs.REEXTRACT_SHARE)
+        self.assertAlmostEqual(until, 100.0 + cs.REEXTRACT_SHARE * 200.0)
+        capture._slice = None
+        until_unsliced = capture._share_until(cs.REEXTRACT_SHARE)
+        self.assertAlmostEqual(until_unsliced, 100.0 + cs.REEXTRACT_SHARE * 7200.0)
+
     def test_a_locked_personal_site_is_counted_never_a_gap(self):
         # Live 2026-10-16: one OneDrive answered its library listing HTTP 423 (Locked: a
         # OneDrive held for a removed user, readable by nobody).

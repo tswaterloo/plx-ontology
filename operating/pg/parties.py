@@ -41,6 +41,7 @@ import sys
 from collections import defaultdict
 from typing import Any, Iterable, Mapping, Sequence
 
+from operating.crypto import identity
 from operating.label_changes import SETTLED  # one definition of the settled link tiers
 
 KINDS = {"customer": ("customers", "Customer.same_record_as"),
@@ -178,7 +179,13 @@ def _rows(conn: Any, view: str) -> list[dict[str, Any]]:
     cur = conn.execute(f"SELECT handle, name, codes, email, phone, access_class, col_class, "
                        f"{chain} FROM biz.{view} WHERE handle IS NOT NULL")
     cols = [d.name for d in cur.description]
-    return [dict(zip(cols, r)) for r in cur.fetchall()]
+    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    if identity.state():   # the rule matches written forms: tokens revealed for this build
+        found = identity.plain_values([[r["email"], r["phone"]] for r in rows],
+                                      purpose="parties.build")
+        for r, (email, phone) in zip(rows, found):
+            r["email"], r["phone"] = email, phone
+    return rows
 
 
 def _links(conn: Any, view: str, link_type: str) -> list[tuple[str, str, str]]:
@@ -190,6 +197,12 @@ def _links(conn: Any, view: str, link_type: str) -> list[tuple[str, str, str]]:
         "JOIN biz.lineage lb ON lb.view = %s AND l.to_object = ANY(lb.object_ids) "
         "WHERE l.link_type = %s AND l.superseded_at IS NULL AND la.handle <> lb.handle",
         (view, view, link_type)).fetchall()]
+
+
+def _tokenised(rows: list[tuple], at: int, table: str) -> list[tuple]:
+    """``rows`` with the JSON evidence at ``at`` carrying vault tokens (one vault batch)."""
+    evs = identity.tokenise_rows(table, ["evidence"], [(json.loads(r[at]),) for r in rows])
+    return [(*r[:at], json.dumps(e[0]), *r[at + 1:]) for r, e in zip(rows, evs)]
 
 
 def build(dsn: str, write: bool = True) -> dict[str, Any]:
@@ -247,6 +260,9 @@ def build(dsn: str, write: bool = True) -> dict[str, Any]:
                          "members_by_tier": dict(tiers),
                          "undecided": len(undecided),
                          "decided_kept": sum(1 for (a, b) in decided if a in seen and b in seen)}
+        if identity.state():   # evidence names an address or a number: stored as tokens
+            members = _tokenised(members, 5, "biz.party_members")
+            candidates = _tokenised(candidates, 2, "biz.party_candidates")
         if not write:   # counted only (a read-only standby works)
             out["_parties"], out["_members"], out["_candidates"] = parties, members, candidates
             return out

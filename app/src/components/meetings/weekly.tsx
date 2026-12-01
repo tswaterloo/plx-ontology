@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownRight, ArrowUpRight, ChevronLeft, ChevronRight, MapPin, MessageCircle, Users, Video } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, ChevronLeft, ChevronRight, MapPin, MessageCircle, Users, Video } from "@/lib/icons";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { figureText, mondayBefore, signedDelta } from "@/components/brief-view";
@@ -8,6 +8,7 @@ import { SourceChips } from "@/components/source-chip";
 import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { getUpcomingMeetings, getWeeklyReview } from "@/lib/api";
+import { briefPortPayload, portToAsk } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
 import { noticeKind, plainError } from "@/lib/errors";
 import { formatDate, formatMoney, objectHref, readable, safeHref } from "@/lib/format";
@@ -17,6 +18,17 @@ import { MeetingSheet } from "./meeting-sheet";
 
 const CONTEXT = new Set(["alert_flow", "cash", "margin", "suppliers", "top_alerts"]);
 const READING_AGAIN_MS = 10_000;
+
+const inFlightWeekly = new Map<string, Promise<Brief>>();
+function readWeeklyDeduped(monday: string): Promise<Brief> {
+  const existing = inFlightWeekly.get(monday);
+  if (existing) return existing;
+  const req = getWeeklyReview(monday).finally(() => {
+    if (inFlightWeekly.get(monday) === req) inFlightWeekly.delete(monday);
+  });
+  inFlightWeekly.set(monday, req);
+  return req;
+}
 
 function worseWhenUp(label: string): boolean {
   return /late|missed|hold|opened|over \d+ days|ap due/i.test(label);
@@ -32,21 +44,22 @@ export function WeeklyReview() {
   const retry = useCallback(() => setRound((n) => n + 1), []);
   const monday = mondayBefore(new Date(), weeks);
   useEffect(() => {
-    const ctl = new AbortController();
+    let active = true;
     let again: ReturnType<typeof setTimeout> | undefined;
     setError(null);
     setBrief(null);
-    getWeeklyReview(monday, ctl.signal).then(
+    readWeeklyDeduped(monday).then(
       (b) => {
+        if (!active) return;
         setBrief(b);
-        if (b.reading && !ctl.signal.aborted) again = setTimeout(() => setRound((n) => n + 1), READING_AGAIN_MS);
+        if (b.reading) again = setTimeout(() => setRound((n) => n + 1), READING_AGAIN_MS);
       },
       (e) => {
-        if (!ctl.signal.aborted) setError(e);
+        if (active) setError(e);
       },
     );
     return () => {
-      ctl.abort();
+      active = false;
       if (again) clearTimeout(again);
     };
   }, [monday, round]);
@@ -63,9 +76,21 @@ export function WeeklyReview() {
   const figures = sections.find((s) => s.key === "figures");
   const discuss = sections.filter((s) => s.key !== "figures" && !CONTEXT.has(s.key));
   const context = sections.filter((s) => CONTEXT.has(s.key));
+  const isZeroAlertFlow = (s: BriefSection) => {
+    if (s.key !== "alert_flow") return false;
+    if ((s.rows ?? []).length > 0) return false;
+    if (s.state === "unread" || s.state === "blocked" || s.state === "partial") return false;
+    const figs = s.figures ?? [];
+    return figs.length > 0 && figs.every((f) => f.value === "0" || Number(f.value) === 0);
+  };
   const splitQuiet = (list: BriefSection[]) => {
-    const shown = list.filter((s) => (s.rows ?? []).length > 0 || (s.figures ?? []).length > 0 || (s.state === "unread" && !!s.note));
-    const left = list.filter((s) => !shown.includes(s));
+    const visible = list.filter((s) => s.state !== "finance_marked");
+    const shown = visible.filter(
+      (s) =>
+        !isZeroAlertFlow(s) &&
+        ((s.rows ?? []).length > 0 || (s.figures ?? []).length > 0 || (s.state === "unread" && !!s.note)),
+    );
+    const left = visible.filter((s) => !shown.includes(s));
     const unread = left.filter((s) => s.state === "unread" || s.state === "blocked" || s.state === "partial");
     const quiet = left.filter((s) => !unread.includes(s));
     return { shown, unread, quiet };
@@ -105,21 +130,43 @@ export function WeeklyReview() {
               This week
             </button>
           )}
-          {brief && (
+          {brief && !brief.reading && (
             <span className="ml-2 text-[12.5px] whitespace-nowrap text-muted">
-              Read {formatDate(brief.as_of)}{brief.stored_at ? ` · kept ${formatDate(brief.stored_at)}` : ""}
+              Updated {formatDate(brief.stored_at || brief.as_of)}
             </span>
           )}
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-2 text-[13px]">
           {next && <NextReview m={next} onOpen={setOpen} />}
+          {brief && !brief.reading && (
+            <Link
+              href="/ask?port=1"
+              onClick={() => portToAsk(briefPortPayload(brief, { kind: "weekly", backHref: "/meetings?view=weekly", backLabel: "Weekly review" }))}
+              data-testid="weekly-open-in-ask"
+              className="liquid-glass-surface inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/80 px-3 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover active:scale-[0.98]"
+            >
+              <span>Open in Ask</span>
+              <ArrowUpRight className="size-3.5 text-muted" strokeWidth={1.85} aria-hidden />
+            </Link>
+          )}
           {brief?.summary_question && (
             <Link
               href={`/ask?q=${encodeURIComponent(brief.summary_question)}`}
+              onClick={() =>
+                portToAsk(
+                  briefPortPayload(brief, {
+                    kind: "weekly",
+                    backHref: "/meetings?view=weekly",
+                    backLabel: "Weekly review",
+                    autoSubmit: true,
+                    matchQuery: brief.summary_question ?? undefined,
+                  }),
+                )
+              }
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-fg px-3 text-[12.5px] font-medium text-bg transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.98]"
             >
               <MessageCircle className="size-3.5" strokeWidth={1.85} aria-hidden />
-              Summarise
+              Summarize
             </Link>
           )}
         </div>
@@ -147,8 +194,8 @@ export function WeeklyReview() {
               <Sections shown={contextSplit.shown} />
             </div>
           </div>
-          {(allQuiet.length > 0 || allUnread.length > 0) && (
-            <div className="space-y-1 border-t border-border pt-4">
+          {(allQuiet.length > 0 || allUnread.length > 0 || brief.basis) && (
+            <div className="space-y-1.5 rounded-[14px] border border-border/70 bg-bg/90 px-4 py-3 shadow-xs">
               {allQuiet.length > 0 && (
                 <p className="text-[12.5px] text-muted" title={allQuiet.map((s) => s.title).join(" · ")} data-testid="weekly-quiet">
                   {allQuiet.length === 1
@@ -162,9 +209,9 @@ export function WeeklyReview() {
                   Not read in full, so not known: {allUnread.map((s) => s.title.charAt(0).toLowerCase() + s.title.slice(1)).join(", ")}.
                 </p>
               )}
+              {brief.basis && <p className="text-[12.5px] text-muted">{brief.basis}</p>}
             </div>
           )}
-          <p className="text-[12.5px] text-muted">{brief.basis}</p>
         </>
       )}
       <MeetingSheet meeting={open} now={new Date()} onClose={() => setOpen(null)} />
@@ -228,7 +275,9 @@ function pairFigures(figures: BriefFigure[]): TileModel[] {
 }
 
 function FigureStrip({ section }: { section: BriefSection }) {
-  const figures = section.figures ?? [];
+  const figures = (section.figures ?? []).filter(
+    (f) => !(f.value == null && /not readable for you/i.test(f.note ?? "")),
+  );
   const tiles = pairFigures(figures);
   const cols = tiles.length <= 3 ? "sm:grid-cols-3" : tiles.length === 4 ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-2 lg:grid-cols-3";
   return (
@@ -267,12 +316,12 @@ function InvoicedPairTile({ items }: { items: BriefFigure[] }) {
     <div className="min-w-0 rounded-xl border border-border bg-surface p-4 tabular-nums" data-testid="brief-figure">
       <dt className="text-[12px] font-medium text-muted">Invoiced</dt>
       <div className="mt-2 space-y-2.5">
-        {items.map((f) => {
+        {items.map((f, idx) => {
           const text = figureText(f);
           const moneyMatch = f.value != null && f.unit === "money" ? /^(.*?)\s+([A-Z]{3})$/.exec(text) : null;
           const prev = f.previous != null ? figureText({ value: f.previous, unit: f.unit, currency: f.currency }) : null;
           return (
-            <div key={f.label} className="space-y-0.5 border-t border-border pt-2 first:border-0 first:pt-0">
+            <div key={`${f.label}-${idx}`} className="space-y-0.5 border-t border-border pt-2 first:border-0 first:pt-0">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <dd className="text-[18px] leading-6 font-semibold tracking-[-0.02em] whitespace-nowrap tabular-nums text-fg">
                   {moneyMatch ? (
@@ -334,11 +383,11 @@ function Sections({ shown }: { shown: BriefSection[] }) {
   }
   return (
     <div className="space-y-4">
-      {shown.map((s) => {
+      {shown.map((s, sIdx) => {
         const count = (s.rows ?? []).length + (s.more ?? 0);
         return (
           <section
-            key={s.key}
+            key={`${s.key}-${sIdx}`}
             className="overflow-hidden rounded-xl border border-border bg-surface"
             data-testid={`brief-section-${s.key}`}
           >
@@ -354,8 +403,8 @@ function Sections({ shown }: { shown: BriefSection[] }) {
               {s.note && s.state !== "shown" && <p className="text-[13px] text-muted">{readable(s.note)}</p>}
               {(s.figures ?? []).length > 0 && s.key !== "late_pos" && (
                 <dl className="mb-2 grid grid-cols-2 gap-3 sm:flex sm:flex-wrap sm:gap-x-6 sm:gap-y-2">
-                  {(s.figures ?? []).map((f) => (
-                    <div key={f.label}>
+                  {(s.figures ?? []).map((f, fIdx) => (
+                    <div key={`${f.label}-${fIdx}`}>
                       <dt className="text-[12px] text-muted">{f.label}</dt>
                       <dd className="mt-0.5 text-[16px] font-semibold tabular-nums text-fg">
                         {f.unit === "money" && f.value != null && f.currency ? formatMoney(f.value, f.currency) : figureText(f)}

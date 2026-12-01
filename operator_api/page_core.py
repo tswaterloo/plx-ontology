@@ -150,6 +150,37 @@ _ENUM_LABELS: dict[str, dict[str, str]] = {
         "realized": "Realized",
         "on-hold": "On hold",
         "on_hold": "On hold",
+        "lead": "Lead",
+        "pending": "Pending",
+        "approved": "Approved",
+        "rejected": "Rejected",
+        "passed": "Passed",
+        "failed": "Failed",
+        "partial": "Partial",
+        "none": "None",
+    },
+    "verdict": {
+        "late": "Late",
+        "late (not counted)": "Late (not counted)",
+        "neither": "Neither",
+        "on_time": "On time",
+        "unknown": "Unknown",
+    },
+    "quote_kind": {
+        "forwarder": "Forwarder",
+        "supplier": "Supplier",
+        "customer": "Customer",
+        "freight": "Freight",
+    },
+    "aging_bucket_cell": {
+        "current": "Not yet due",
+        "not_due": "Not yet due",
+        "0": "Not yet due",
+        "1-30": "1-30 days",
+        "31-60": "31-60 days",
+        "61-90": "61-90 days",
+        "over 90": "Over 90 days",
+        "90+": "Over 90 days",
     },
     "document_type": {
         "invoice": "Invoice",
@@ -293,9 +324,79 @@ def fix_po_prefix(word: str, number: Any) -> str:
     return f"{word} {text}".strip()
 
 
+_NAME_ANGLE_EMAIL_RE = re.compile(r'^\s*"?([^"<>]+?)"?\s*<[^<>@\s]+@[^<>@\s]+>\s*$')
+_BARE_EMAIL_RE = re.compile(r"^([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})$")
+_FUNCTIONAL_EMAIL_LOCAL_RE = re.compile(
+    r"^(?:info|admin|administrator|support|help|helpdesk|sales|orders|order|"
+    r"billing|accounting|accounts|ap|ar|invoices|invoice|shipping|ship|"
+    r"warehouse|receiving|dispatch|purchasing|procurement|quality|qc|qa|lab|"
+    r"production|operations|ops|office|reception|contact|hr|payroll|careers|"
+    r"jobs|marketing|service|services|returns|claims|noreply|no-reply|"
+    r"donotreply|do-not-reply|notifications?|mailer-daemon|postmaster|uat|test|"
+    r"testing|label|labels|compounding|petralab|customercare|customer[._-]?service)$",
+    re.IGNORECASE,
+)
+# Safe, unambiguous English given-name prefixes (len >= 5) used only when splitting a
+# concatenated all-lowercase personal email handle with a >= 4-letter surname tail
+# (e.g. "taylorvalton@gmail.com" -> "Taylor Valton").
+_CONCAT_FIRST_NAMES = (
+    "alexander", "alexandra", "amanda", "andrea", "andrew", "angela", "anthony",
+    "ashley", "benjamin", "brandon", "brenda", "brian", "brittany", "cameron",
+    "catherine", "charles", "charlotte", "christian", "christina", "christopher",
+    "claire", "courtney", "crystal", "cynthia", "daniel", "danielle", "david",
+    "deborah", "denise", "derek", "diana", "donald", "donna", "dorothy", "dylan",
+    "edward", "elizabeth", "emily", "ethan", "evelyn", "frances", "frank", "gabriel",
+    "george", "grace", "gregory", "hannah", "heather", "henry", "jacob", "james",
+    "jason", "jeffrey", "jennifer", "jeremy", "jessica", "jonathan", "jordan",
+    "joseph", "joshua", "julia", "justin", "karen", "katherine", "kathleen",
+    "katie", "kayla", "keith", "kelly", "kenneth", "kevin", "kimberly", "kristen",
+    "kristin", "laura", "lauren", "lawrence", "linda", "logan", "lucas", "madison",
+    "margaret", "maria", "marie", "marilyn", "martha", "martin", "matthew", "megan",
+    "melissa", "michael", "michelle", "morgan", "nancy", "natalie", "nathan",
+    "nicholas", "nicole", "olivia", "pamela", "patricia", "patrick", "peter",
+    "philip", "rachel", "raymond", "rebecca", "ricardo", "richard", "robert",
+    "robin", "roger", "ronald", "russell", "samantha", "samuel", "sandra", "sarah",
+    "scott", "sharon", "shirley", "sophia", "stephanie", "stephen", "steven",
+    "susan", "taylor", "teresa", "thomas", "timothy", "tyler", "valerie",
+    "victoria", "vincent", "virginia", "walter", "wayne", "william", "zachary",
+)
+
+
+def _humanize_email_handle(raw: str) -> str:
+    """Turn a personal email handle like ``taylorvalton@gmail.com`` or ``john.doe@acme.com``
+    into a clean display name (``Taylor Valton``, ``John Doe``); keep functional/shared
+    mailboxes (``info@``, ``orders@``, etc.) as-is."""
+    m_email = _BARE_EMAIL_RE.fullmatch(raw)
+    if not m_email:
+        return raw
+    local = m_email.group(1).split("+", 1)[0].strip()
+    if not local or _FUNCTIONAL_EMAIL_LOCAL_RE.match(local):
+        return raw
+    if re.search(r"[._-]", local):
+        parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[._-]+", local)]
+        words = [p for p in parts if p and p.isalpha()]
+        if words:
+            return " ".join(w[0].upper() + w[1:].lower() for w in words)
+        return raw
+    stripped = re.sub(r"\d+$", "", local)
+    if not stripped or not stripped.isalpha():
+        return raw
+    # Split camelCase (e.g. taylorValton -> Taylor Valton)
+    camel = re.sub(r"([a-z])([A-Z])", r"\1 \2", stripped).split()
+    if len(camel) >= 2:
+        return " ".join(w[0].upper() + w[1:].lower() for w in camel)
+    low = stripped.lower()
+    if len(low) >= 9:
+        for fn in _CONCAT_FIRST_NAMES:
+            if low.startswith(fn) and len(low) - len(fn) >= 4:
+                tail = low[len(fn):]
+                return f"{fn.capitalize()} {tail.capitalize()}"
+    return low.capitalize()
+
+
 def clean_person(value: Any) -> Optional[str]:
-    """Turn a raw sender/person field (Teams JSON blob, GUID, relay email, etc.) into a
-    clean human name or address; None when empty or an opaque identifier."""
+    """Turn a raw sender/person field (Teams JSON blob, GUID, relay email, raw email handle,
+    etc.) into a clean human name; None when empty or an opaque identifier."""
     if value is None:
         return None
     raw = str(value).strip()
@@ -309,7 +410,7 @@ def clean_person(value: Any) -> Optional[str]:
         if isinstance(parsed, dict):
             name = str(parsed.get("display_name") or parsed.get("name") or "").strip()
             if name and not _BARE_GUID_RE.fullmatch(name):
-                return clean_text(name) or None
+                return clean_person(name)
             return None
     if _BARE_GUID_RE.fullmatch(raw):
         return None
@@ -317,11 +418,16 @@ def clean_person(value: Any) -> Optional[str]:
         return None
     if _AMAZON_RELAY_RE.fullmatch(raw):
         return "Amazon Marketplace"
+    m_angle = _NAME_ANGLE_EMAIL_RE.fullmatch(raw)
+    if m_angle:
+        raw = m_angle.group(1).strip()
     if raw.startswith("@") and "." in raw and " " not in raw:
         raw = raw[1:]
     cleaned = clean_text(raw)
     if not cleaned or cleaned.lower() in _NONE_LITERALS:
         return None
+    if _BARE_EMAIL_RE.fullmatch(cleaned):
+        cleaned = _humanize_email_handle(cleaned)
     return cleaned
 
 
@@ -501,6 +607,8 @@ def clean_text(value: Any, *, max_len: Optional[int] = None, strip_email_noise: 
     text = _DOUBLE_APPROVAL_RE.sub("Approval requested for", text)
     text = _DOUBLE_PO_RE.sub(r"\1", text)
     text = _DOUBLE_SO_RE.sub(r"\1", text)
+    text = re.sub(r"\b(Sage|BC|Portal|FileMaker)\s+\1\b", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?:^|(?<=[\n:;·•]\s))Bc\b", "BC", text)
     text = _EMPTY_QUOTED_PREFIX_RE.sub("wrote (no subject)", text)
     text = _CAMEL_COUNT_RE.sub(
         lambda m_: f"{m_.group(1)} {_CAMEL_NOUNS[m_.group(2)][0 if m_.group(1) == '1' else 1]}",
@@ -539,6 +647,8 @@ def clean_subject(value: Any, *, fallback: str = "", max_len: Optional[int] = 20
     if synced:
         text = synced.group(1).strip()
     text = clean_text(text, strip_email_noise=False)
+    if text.endswith("}") and "{" not in text:
+        text = text.rstrip("}").strip()
     if _STACKED_PREFIX_RE.match(text):
         first = text.split(":", 1)[0].strip().capitalize()
         rest = _STACKED_PREFIX_RE.sub("", text).strip()

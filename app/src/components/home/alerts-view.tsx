@@ -1,7 +1,7 @@
 "use client";
 
 import { ALERTS_HREF, useHash } from "@/components/shell";
-import { ArrowLeft, Loader2, RefreshCw } from "lucide-react";
+import { Loader2, RefreshCw } from "@/lib/icons";
 import { Pending } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { AlertKindsSection, DataHealthSection } from "@/components/watching/alert-kinds";
@@ -9,6 +9,7 @@ import { AlertFeed, FiredKind, firedKinds } from "@/components/watching/fired";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LoadProblem } from "@/components/ui/notice";
+import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
 import { compileRule, createRule, deleteRule, getAlertKinds, getBriefing, getWatchlist, markAlertsRead, setFollowing } from "@/lib/api";
@@ -122,10 +123,13 @@ export function AlertsView() {
     });
   const unread = (data?.alerts ?? []).filter((a) => !a.read).map((a) => a.alert_id);
 
+  const alertsPinHref = forRole ? `/?show=alerts&for=${encodeURIComponent(forRole)}` : "/?show=alerts";
+  const alertsPinLabel = forRole && ROLE_WORDS[forRole] ? `Alerts · ${ROLE_WORDS[forRole]}` : "Alerts";
+
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-list">
       <Toolbar
-        pin="Alerts"
+        pin={false}
         heading
         parent={{ label: "Home", href: "/" }}
         title={
@@ -136,6 +140,14 @@ export function AlertsView() {
         }
         actions={
           <>
+            <SidebarPinButton
+              id={`view:${alertsPinHref}`}
+              label={alertsPinLabel}
+              href={alertsPinHref}
+              kind="view"
+              compact
+              testId="pin-alerts-view"
+            />
             <ToolbarButton
               onClick={() => {
                 load();
@@ -181,15 +193,6 @@ export function AlertsView() {
           </>
         }
       />
-      <nav aria-label="Breadcrumb" className="border-b border-border/60 px-6 py-2">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-muted transition-colors hover:text-fg"
-        >
-          <ArrowLeft className="size-3.5" aria-hidden />
-          <span>Home</span>
-        </Link>
-      </nav>
       <PageIntro path="/?show=alerts" />
       <div className="w-full overflow-y-auto px-6 py-5">
         {problem ? <LoadProblem message={plainError(problem)} onRetry={load} /> : null}
@@ -271,17 +274,21 @@ export function AlertsView() {
               {busy && !draft ? "Checking" : "Check"}
             </button>
           </div>
-          <p className="text-[12px] text-faint">
-            For example:{" "}
-            {EXAMPLES.map((ex, i) => (
-              <span key={ex}>
-                {i > 0 ? " · " : ""}
-                <button type="button" className="text-left underline-offset-2 hover:underline cursor-pointer" onClick={() => { setText(ex); setDraft(null); }}>
+          <div className="space-y-1.5 text-[12px] text-faint">
+            <p>For example:</p>
+            <div className="flex flex-wrap gap-1.5">
+              {EXAMPLES.map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  className="rounded-md border border-border/70 bg-bg/70 px-2 py-1 text-left text-[11.5px] leading-snug text-muted transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
+                  onClick={() => { setText(ex); setDraft(null); }}
+                >
                   “{ex}”
                 </button>
-              </span>
-            ))}
-          </p>
+              ))}
+            </div>
+          </div>
           {refused && <p role="alert" className="text-[13px] text-late">{refused}</p>}
           {draft && (
             <div className="space-y-2 rounded-lg border border-border p-3">

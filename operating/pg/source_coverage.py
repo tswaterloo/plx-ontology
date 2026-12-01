@@ -41,7 +41,8 @@ from typing import Any, Mapping, Sequence
 from operating.pg import business_views as bv
 from operating.pg import sql_views
 
-PROBE_MS = 120_000
+PROBE_MS = 240_000
+WORK_MEM = "128MB"
 RETRY_WAIT_S = 90
 DROP_SHARE = 0.02
 # A message or document row whose text was not read when it was built is ``ai_ok`` NULL:
@@ -128,9 +129,15 @@ def _owner_counts(pg: Any, s: str, held: Sequence[int]) -> dict[str, Any]:
             continue
         prefix = v.reads[0] + ":"
         if v.fill:
-            n = pg.execute(f"SELECT count(DISTINCT t.object_ids[1]) FROM {s}.{name} t WHERE "
-                           "t.ai_ok AND t.excluded IS FALSE AND starts_with(t.object_ids[1], "
-                           "%s)", (prefix,)).fetchone()[0]
+            # GROUP BY subquery lets Postgres use Seq Scan + HashAggregate instead of a
+            # random-IO Index Scan over emails_ship_object_ids_idx (11 GB -> >120s timeout
+            # vs ~10s sequential hash aggregate).
+            n = pg.execute(
+                f"SELECT count(*) FROM (SELECT t.object_ids[1] FROM {s}.{name} t WHERE "
+                "t.ai_ok AND t.excluded IS FALSE AND starts_with(t.object_ids[1], %s) "
+                "GROUP BY 1) _d",
+                (prefix,),
+            ).fetchone()[0]
             out[name] = {"type": v.reads[0], "records": int(n), "rows": None}
             continue
         if not door.is_v2(pg, s, name):
@@ -138,9 +145,9 @@ def _owner_counts(pg: Any, s: str, held: Sequence[int]) -> dict[str, Any]:
             continue
         rows, n = pg.execute(
             f"SELECT (SELECT count(*) FROM {s}.{name} t WHERE t.ai_ok AND t.access_class = "
-            f"ANY(%s)), (SELECT count(DISTINCT o) FROM {s}.{name} t JOIN {s}.lineage l ON "
+            f"ANY(%s)), (SELECT count(*) FROM (SELECT o FROM {s}.{name} t JOIN {s}.lineage l ON "
             "l.view = %s AND l.handle = t.handle CROSS JOIN unnest(l.object_ids) o WHERE "
-            "t.ai_ok AND t.access_class = ANY(%s) AND starts_with(o, %s))",
+            "t.ai_ok AND t.access_class = ANY(%s) AND starts_with(o, %s) GROUP BY 1) _d)",
             (list(held), name, list(held), prefix)).fetchone()
         out[name] = {"type": v.reads[0], "records": int(n), "rows": int(rows)}
     return out
@@ -168,6 +175,7 @@ def check(dsn: str, biz: str | None = None, *, now: dt.datetime | None = None
     now = now or dt.datetime.now(dt.timezone.utc)
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute(f"SET statement_timeout = {PROBE_MS}")
+        pg.execute(f"SET work_mem = '{WORK_MEM}'")
         catalog = pg.execute(f"SELECT type, systems, rows, newest, declared, tables FROM "
                              f"{s}.record_types WHERE rows > 0 ORDER BY type").fetchall()
         settings, held = full_scope(pg, s)

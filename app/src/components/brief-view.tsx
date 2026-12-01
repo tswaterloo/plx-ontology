@@ -1,7 +1,8 @@
 "use client";
 
-import { MessageCircle } from "lucide-react";
+import { ArrowUpRight, MessageCircle } from "@/lib/icons";
 import Link from "next/link";
+import { briefPortPayload, portToAsk } from "@/lib/ask-port";
 import type { Brief, BriefFigure, BriefRow, BriefSection } from "@/lib/types";
 import { formatDate, formatMoney, objectHref, readable, safeHref } from "@/lib/format";
 import { SourceChips } from "./source-chip";
@@ -90,7 +91,7 @@ function Figure({ f }: { f: BriefFigure }) {
 }
 
 const EMPTY: Record<string, string> = {
-  empty: "Nothing here you may read.",
+  empty: "Nothing to show yet.",
   finance_marked: "Finance-marked: shown only to readers who hold finance.",
   quality_marked: "Quality-marked: shown only to readers who hold quality control.",
   not_available: "Not captured yet.",
@@ -147,7 +148,8 @@ export function BriefSectionView({ section, repeat = false }: { section: BriefSe
 /** A section read in full with nothing in it and no note of its own: said in one line under the
  * brief, not one "nothing here" each. A section with a note keeps its heading, so the note is never lost. */
 function quiet(s: BriefSection): boolean {
-  return (s.state === "empty" || s.state === "shown") && !(s.rows ?? []).length && !(s.figures ?? []).length && !s.more && !s.note;
+  // a section with nothing in it folds into one line, whatever its description says
+  return (s.state === "empty" || s.state === "shown") && !(s.rows ?? []).length && !(s.figures ?? []).length && !s.more;
 }
 
 function listWords(xs: string[]): string {
@@ -178,16 +180,36 @@ export function BriefView({ brief, level = 1 }: { brief: Brief; eyebrow?: string
           (brief.stored_at ? ` · kept ${formatDate(brief.stored_at)}` : "")
         }
         actions={
-          ask && (
+          <div className="flex flex-wrap items-center gap-2">
+            {ask && (
+              <Link
+                href={ask}
+                onClick={() =>
+                  portToAsk(
+                    briefPortPayload(brief, {
+                      autoSubmit: true,
+                      matchQuery: brief.summary_question ?? undefined,
+                    }),
+                  )
+                }
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-3 text-[13px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.98]"
+                title="Ask for a checked summary"
+              >
+                <MessageCircle className="size-[15px] text-muted" strokeWidth={2} aria-hidden />
+                Summarize
+              </Link>
+            )}
             <Link
-              href={ask}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-3 text-[13px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.98]"
-              title="Ask for a checked summary"
+              href="/ask?port=1"
+              onClick={() => portToAsk(briefPortPayload(brief))}
+              data-testid="brief-open-in-ask"
+              className="liquid-glass-surface inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/80 px-3 text-[13px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.98]"
+              title="Open this brief in Ask with full structured context"
             >
-              <MessageCircle className="size-[15px] text-muted" strokeWidth={2} aria-hidden />
-              Summarise
+              <span>Open in Ask</span>
+              <ArrowUpRight className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
             </Link>
-          )
+          </div>
         }
       />
       {(parties.length > 0 || possible.length > 0) && (
@@ -221,7 +243,7 @@ export function BriefView({ brief, level = 1 }: { brief: Brief; eyebrow?: string
           )}
         </p>
       )}
-      <div className="grid gap-4">
+      <div className="brief-sheet grid gap-4">
         {brief.sections.map((section, i) =>
           quiet(section) ? null : (
             <BriefSectionView key={section.key} section={section} repeat={sameUnreadNote(brief.sections[i - 1], section)} />
@@ -230,10 +252,13 @@ export function BriefView({ brief, level = 1 }: { brief: Brief; eyebrow?: string
       </div>
       {brief.sections.some(quiet) && (
         <p className="text-[13px] text-muted" data-testid="brief-quiet">
-          Nothing you may read under {listWords(brief.sections.filter(quiet).map((s) => s.title))}.
+          Nothing yet under {listWords(brief.sections.filter(quiet).map((s) => s.title))}.
         </p>
       )}
-      <p className="text-[12px] text-muted">{brief.basis}</p>
+      <details className="brief-basis text-[12.5px] text-muted">
+        <summary className="cursor-pointer">How this brief was made</summary>
+        <p className="mt-1.5">{brief.basis}</p>
+      </details>
     </div>
   );
 }

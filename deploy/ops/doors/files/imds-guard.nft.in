@@ -1,0 +1,24 @@
+# Instance metadata guard (deploy/ops/doors/doors.py imds; docs/data-protection-doors.md item 1).
+# Rendered by doors.py; do not edit by hand. Only root and @ALLOWED_NAMES@ reach the instance
+# metadata service, where the EC2 instance role's credentials are served. Every other local
+# user is refused at once (no hang). Nothing routed through this host reaches it at all.
+# The Amazon DNS resolver (169.254.169.253) and time service (169.254.169.123) are not touched.
+# Only the table plx_imds is replaced; no other table or rule on the host changes.
+table inet plx_imds
+delete table inet plx_imds
+table inet plx_imds {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		ip daddr 169.254.169.254 meta skuid { @ALLOWED_UIDS@ } accept
+		ip6 daddr fd00:ec2::254 meta skuid { @ALLOWED_UIDS@ } accept
+		ip daddr 169.254.169.254 limit rate 10/minute log prefix "plx-imds-refused: " level warn
+		ip6 daddr fd00:ec2::254 limit rate 10/minute log prefix "plx-imds-refused: " level warn
+		ip daddr 169.254.169.254 counter reject with icmpx admin-prohibited
+		ip6 daddr fd00:ec2::254 counter reject with icmpx admin-prohibited
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		ip daddr 169.254.169.254 counter drop
+		ip6 daddr fd00:ec2::254 counter drop
+	}
+}

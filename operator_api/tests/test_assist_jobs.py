@@ -140,13 +140,81 @@ class Jobs(unittest.TestCase):
         self.assertEqual(ok.status_code, 200, ok.text)
         piece = ok.json()["pieces"][0]
         self.assertEqual((piece["decision"], piece["proposals"][0]["arguments"]["change"]["body"]), ("edited", "Hello"))
-        for bad in ({"decision": "edited", "edits": {"0": {"to": ["z@evil.example"]}}},
+        for bad in ({"decision": "edited", "edits": {"0": {"bcc": ["z@evil.example"]}}},
+                    {"decision": "edited", "edits": {"0": {"to": ["not-an-email"]}}},
+                    {"decision": "edited", "edits": {"0": {"to": []}}},
+                    {"decision": "edited", "edits": {"0": {"subject": ["not-a-str"]}}},
                     {"decision": "edited", "edits": {"7": {"body": "x"}}},
                     {"decision": "edited"}):
             self.assertEqual(c.post(f"/api/assist/jobs/{jid}/pieces/1/decision", json=bad).status_code, 422, bad)
         self.assertEqual(c.post(f"/api/assist/jobs/{jid}/pieces/9/decision", json={"decision": "approved"}).status_code, 404)
         self.assertEqual(self.log.whats(jid)[-1], "decided")
         self.assertEqual(self.bc.calls, [])
+
+    def test_to_and_cc_edits_normalize_show_and_apply_on_prepare(self):
+        jid = self.finished_job()
+        c = self.client(OWNER)
+        # Accept string (comma/semicolon) or list forms for to/cc, plus clearing cc
+        res = c.post(
+            f"/api/assist/jobs/{jid}/pieces/1/decision",
+            json={
+                "decision": "edited",
+                "edits": {
+                    "0": {
+                        "to": "Vendor Rep <rep@vendor.example>, ops@vendor.example",
+                        "cc": ["buyer@petrasoap.com", "BUYER@petrasoap.com"],
+                        "subject": "Updated PO subject",
+                        "body": "Updated body",
+                    }
+                },
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        change = res.json()["pieces"][0]["proposals"][0]["arguments"]["change"]
+        self.assertEqual(change["to"], ["rep@vendor.example", "ops@vendor.example"])
+        self.assertEqual(change["cc"], ["buyer@petrasoap.com"])
+        self.assertEqual(change["subject"], "Updated PO subject")
+        self.assertEqual(change["body"], "Updated body")
+
+        # Clearing cc is allowed
+        cleared = c.post(f"/api/assist/jobs/{jid}/pieces/1/decision",
+                         json={"decision": "edited", "edits": {"0": {"cc": ""}}})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json()["pieces"][0]["proposals"][0]["arguments"]["change"]["cc"], [])
+
+        # Prepare applies the edited to/cc/subject/body through backend.prepare_proposal
+        prepared: list = []
+        backend = self.backend
+        backend.prepare_proposal = lambda who, proposal, origin, citations=(): (prepared.append(proposal) or "pw_to")
+        desk = type("D", (), {"card": lambda s, person, pid: {"prepared_id": pid}})()
+        backend._pw_desk = lambda who: desk
+        backend._pw_person = lambda who: "person"
+        backend._pw_do = lambda step: step()
+        backend._apa_job_stage = lambda card: "open"
+        backend._pw_card = lambda card: m.PreparedWrite(prepared_id=card["prepared_id"], state="prepared")
+        got = c.post(f"/api/assist/jobs/{jid}/pieces/1/changes/0/prepare")
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertEqual(len(prepared), 1)
+        sent_change = prepared[0]["arguments"]["change"]
+        self.assertEqual(sent_change["to"], ["rep@vendor.example", "ops@vendor.example"])
+        self.assertEqual(sent_change["cc"], [])
+        self.assertEqual(sent_change["subject"], "Updated PO subject")
+        self.assertEqual(sent_change["body"], "Updated body")
+
+    def test_job_request_accepts_structured_options_and_strips_bracketed_metadata(self):
+        got = self.client(OWNER).post(
+            "/api/assist/jobs",
+            json={
+                "text": "Chase PO100109 with Croda [Prepare all required cross-system writes]",
+                "options": {"prepare_writes": True, "note": "card 4111 1111 1111 1111"},
+            },
+        )
+        self.assertEqual(got.status_code, 200, got.text)
+        body = got.json()
+        self.assertEqual(body["text"], "Chase PO100109 with Croda")
+        stored_detail = self.log.rows[-1]["detail"]
+        self.assertEqual(stored_detail["options"]["prepare_writes"], True)
+        self.assertNotIn("4111 1111 1111 1111", stored_detail["options"]["note"])
 
     def test_a_change_is_prepared_once_with_the_persons_edit_and_a_reopen_answers_the_same_card(self):
         jid = self.finished_job()
@@ -190,21 +258,23 @@ class Jobs(unittest.TestCase):
         self.assertIn("0082", got.json()["reason"])
         self.assertEqual(self.client(OWNER).post("/api/assist/jobs", json={"text": "chase"}).status_code, 409)
 
-    def test_piece_with_more_than_four_changes_reports_over_limit_and_explains_refusal(self):
+    def test_piece_with_more_than_limit_changes_reports_over_limit_and_explains_refusal(self):
+        from operating import autopilot_jobs as ajobs
         jid = "m" * 24
+        total = ajobs.MOST + 2
         aj.append(self.log, jid, OWNER[1], "requested", {"text": "many changes"})
         aj.append(self.log, jid, OWNER[1], "started", {})
         aj.append(self.log, jid, OWNER[1], "planned", {"summary": "s", "checklist": [], "found": "", "not_found": "",
                                                        "nothing": "", "pieces": 1})
         aj.append(self.log, jid, OWNER[1], "piece", {"n": 1, "title": "Many", "instruction": "i", "status": "prepared",
-                                                     "proposals": [MAIL] * 6, "reads": ["po://1"], "tool_reads": []})
+                                                     "proposals": [MAIL] * total, "reads": ["po://1"], "tool_reads": []})
         aj.append(self.log, jid, OWNER[1], "finished", {})
         listed = self.client(OWNER).get("/api/assist/jobs").json()["jobs"]
         piece = listed[0]["pieces"][0]
-        self.assertEqual((len(piece["proposals"]), piece["changes_over_limit"]), (6, 2))
-        over = self.client(OWNER).post(f"/api/assist/jobs/{jid}/pieces/1/changes/4/prepare")
+        self.assertEqual((len(piece["proposals"]), piece["changes_over_limit"]), (total, 2))
+        over = self.client(OWNER).post(f"/api/assist/jobs/{jid}/pieces/1/changes/{ajobs.MOST}/prepare")
         self.assertEqual(over.status_code, 409)
-        self.assertIn("4", over.json()["error"]["message"])
+        self.assertIn(str(ajobs.MOST), over.json()["error"]["message"])
 
 
 class Notes(unittest.TestCase):
@@ -214,6 +284,36 @@ class Notes(unittest.TestCase):
         notes = ac.person_notes(type("Mem", (), {"pool": None})())
         with self.assertLogs("operator_api.autopilot_context", level="INFO"):
             self.assertEqual(notes("not-a-person-id"), [])
+
+    def test_person_notes_includes_instructions_and_preferences(self):
+        """Standing instructions and preferences in Memory must reach Assist jobs and prepared sessions."""
+        from operator_api import autopilot_context as ac
+        from operator_api.memory import CORE_KINDS
+        seen: dict = {}
+
+        class FakeMem:
+            pool = None
+
+            def items(self, reader, *, kinds=(), limit=None):
+                seen["kinds"] = tuple(kinds)
+                seen["limit"] = limit
+                return [
+                    {"kind": "instruction", "text": "Always CC purchasing on PO delays", "records": ["po://1"]},
+                    {"kind": "preference", "text": "Keep replies under 4 lines", "records": []},
+                    {"kind": "fact", "text": "Croda lead time is 6 weeks", "records": []},
+                ]
+
+        notes = ac.person_notes(FakeMem())
+        # Patch DraftContext._key via closure cell
+        from unittest import mock
+        with mock.patch.object(ac.DraftContext, "_key", return_value="u-1"):
+            got = notes("ana@plx.example")
+        self.assertEqual(seen["kinds"], CORE_KINDS)
+        self.assertEqual(got, [
+            "[instruction] Always CC purchasing on PO delays (about po://1)",
+            "[preference] Keep replies under 4 lines",
+            "Croda lead time is 6 weeks",
+        ])
 
 
 if __name__ == "__main__":

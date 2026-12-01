@@ -1,11 +1,12 @@
 "use client";
 
+import { ArrowRight } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { getAsOf, getHistory } from "@/lib/api";
+import { getAsOf, getHistory, historyReadPath, peekFresh } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
-import type { HistoryEntry, RecordAsOf } from "@/lib/types";
+import type { HistoryEntry, RecordAsOf, RecordHistory as RecordHistoryData } from "@/lib/types";
 import { nodeHref } from "./link-explorer";
 import { SectionTitle } from "./record/parts";
 
@@ -46,7 +47,7 @@ function Entry({ e }: { e: HistoryEntry }) {
                         <span className="text-muted line-through decoration-faint">
                           <Values items={c.before ?? []} />
                         </span>
-                        <span aria-hidden> → </span>
+                        <ArrowRight className="mx-1.5 inline size-3 text-muted" aria-hidden />
                         <span className="sr-only"> changed to </span>
                       </>
                     )}
@@ -147,23 +148,36 @@ function AsOf({ type, id }: { type: string; id: string }) {
  * some are hidden without a number.
  */
 const HISTORY_RETRY_MS = 3000;
+const HISTORY_MAX_RETRIES = 2;
 
 export function RecordHistory({ type, id }: { type: string; id: string }) {
-  const [entries, setEntries] = useState<HistoryEntry[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [partial, setPartial] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const initial = peekFresh?.<RecordHistoryData>(historyReadPath(type, id)) ?? null;
+  const [entries, setEntries] = useState<HistoryEntry[]>(() => initial?.entries ?? []);
+  const [cursor, setCursor] = useState<string | null>(() => initial?.next_cursor ?? null);
+  const [partial, setPartial] = useState(() => !!initial?.partial);
+  const [message, setMessage] = useState<string | null>(() => initial?.message ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initial);
 
   useEffect(() => {
     const c = new AbortController();
+    const cached = peekFresh?.<RecordHistoryData>(historyReadPath(type, id)) ?? null;
+    if (cached) {
+      setEntries(cached.entries ?? []);
+      setCursor(cached.next_cursor ?? null);
+      setPartial(!!cached.partial);
+      setMessage(cached.message ?? null);
+      setError(null);
+      setLoading(false);
+      return () => c.abort();
+    }
     setEntries([]);
     setCursor(null);
     setPartial(false);
     setMessage(null);
     setError(null);
     setLoading(true);
+    let retries = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = () =>
       getHistory(type, id, null, c.signal)
@@ -179,11 +193,16 @@ export function RecordHistory({ type, id }: { type: string; id: string }) {
         .catch((e) => {
           if (c.signal.aborted) return;
           if (e?.status === 503 && e?.code === "page_unavailable") {
-            // the server is preparing this history (it asked for it on this visit): ask again
-            // until it is there, saying so; nothing here gives up
+            if (retries < HISTORY_MAX_RETRIES) {
+              retries += 1;
+              setError(null);
+              setMessage("This history is being prepared; it will appear here.");
+              timer = setTimeout(read, HISTORY_RETRY_MS);
+              return;
+            }
             setError(null);
-            setMessage("This history is being prepared; it will appear here.");
-            timer = setTimeout(read, HISTORY_RETRY_MS);
+            setMessage("Change history has not been built for this record yet.");
+            setLoading(false);
             return;
           }
           setError(e?.status === 404 ? "You can't see this record's history." : plainError(e));
@@ -222,6 +241,9 @@ export function RecordHistory({ type, id }: { type: string; id: string }) {
           </ul>
         )}
         {!error && loading && <p className="mt-2 text-[13px] text-muted" role="status">Reading changes</p>}
+        {!error && !loading && !message && entries.length === 0 && (
+          <p className="text-[13px] text-muted" data-testid="history-empty">No changes recorded for this record yet.</p>
+        )}
         {!error && message && !partial && <p className="text-[13px] text-muted" role="status">{message}</p>}
         {partial && (
           <p className="mt-2 text-[13px] text-muted" role="status" data-testid="history-partial">

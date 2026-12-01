@@ -9,9 +9,10 @@ import {
   FolderUp,
   Loader2,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import {
   uploadArtifactToSharePoint,
@@ -19,6 +20,7 @@ import {
   type SharePointUploadResponse,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { plainError } from "@/lib/errors";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts-studio";
 
 const UPLOAD_FORMATS = [
@@ -67,7 +69,9 @@ export function SharePointUploadPopover({
   const [folderPath, setFolderPath] = useState(defaultFolder);
   const [format, setFormat] = useState(() => defaultFormatForType(artifact.type));
   const [createIfMissing, setCreateIfMissing] = useState(true);
+  const [mounted, setMounted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  useEffect(() => setMounted(true), []);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SharePointUploadResponse | null>(null);
 
@@ -107,40 +111,40 @@ export function SharePointUploadPopover({
       });
       setResult(res);
     } catch (err) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : "Could not prepare SharePoint upload. Try again.",
-      );
+      setError(plainError(err));
     } finally {
       setSubmitting(false);
     }
   }
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+  if (!mounted) return null;
+
+  const modalTree = (
+    <div data-dir="w" className="contents">
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--w-scrim)] p-4 backdrop-blur-xs"
+        role="presentation"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="sp-upload-title"
         data-testid="sharepoint-upload-popover"
-        className="w-full max-w-[480px] rounded-xl border border-border-strong bg-surface shadow-2xl"
+        className="glass plx-panel-animate w-full max-w-[480px] rounded-[16px] border border-border/80 bg-bg/95 shadow-[var(--w-shadow-2)]"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0 space-y-0.5">
+          <div className="min-w-0 flex-1 space-y-1">
             <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted">
               <FolderUp className="size-3.5" aria-hidden />
               <span>Save to SharePoint</span>
             </div>
             <h3
               id="sp-upload-title"
-              className="truncate text-[14.5px] font-semibold tracking-[-0.01em] text-fg"
+              title={artifact.title}
+              className="line-clamp-2 break-words text-[14.5px] leading-5 font-semibold tracking-[-0.01em] text-fg"
             >
               {artifact.title}
             </h3>
@@ -161,15 +165,15 @@ export function SharePointUploadPopover({
               className={cn(
                 "rounded-lg border p-3.5 text-[13px]",
                 result.status === "uploaded"
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-fg"
-                  : "border-border-strong bg-surface-2/80 text-fg",
+                  ? "border-ok-line bg-ok-soft text-fg"
+                  : "border-border-strong bg-surface/80 text-fg",
               )}
             >
               <div className="flex items-start gap-2.5">
                 <CheckCircle2
                   className={cn(
                     "mt-0.5 size-4 shrink-0",
-                    result.status === "uploaded" ? "text-emerald-400" : "text-fg",
+                    result.status === "uploaded" ? "text-ok" : "text-fg",
                   )}
                   aria-hidden
                 />
@@ -190,8 +194,8 @@ export function SharePointUploadPopover({
                 <dd className="truncate font-mono text-fg">{result.folder_path}</dd>
                 {result.draft_id && (
                   <>
-                    <dt className="text-faint">Draft ID</dt>
-                    <dd className="truncate font-mono text-muted">{result.draft_id}</dd>
+                    <dt className="text-faint">Approval</dt>
+                    <dd className="truncate text-muted">Prepared for review in Assist</dd>
                   </>
                 )}
               </dl>
@@ -329,7 +333,7 @@ export function SharePointUploadPopover({
             )}
 
             <div className="flex items-center justify-end gap-2 border-t border-border pt-3.5">
-              <Button type="button" variant="secondary" size="sm" onClick={onClose}>
+              <Button type="button" variant="secondary" size="md" onClick={onClose}>
                 Cancel
               </Button>
               <Button
@@ -355,6 +359,9 @@ export function SharePointUploadPopover({
           </form>
         )}
       </div>
+      </div>
     </div>
   );
+
+  return createPortal(modalTree, document.body);
 }

@@ -25,7 +25,7 @@ def scan_threads(environ: Mapping[str, str] | None = None) -> int:
             return max(1, int(raw))
         except ValueError:
             return 1
-    return max(1, os.cpu_count() or 1)
+    return max(1, min(4, os.cpu_count() or 1))
 
 
 def _connect(path: Path, file_only: bool = False) -> sqlite3.Connection:

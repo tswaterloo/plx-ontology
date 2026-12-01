@@ -5,7 +5,7 @@
 // happens before its confirm.
 
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { Check, Copy, MoreHorizontal } from "lucide-react";
+import { Check, Copy, MoreHorizontal } from "@/lib/icons";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
 import { draftText } from "@/components/proactive-suggestions";

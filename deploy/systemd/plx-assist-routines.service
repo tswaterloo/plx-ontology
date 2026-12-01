@@ -15,4 +15,13 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 ExecStart=/bin/bash -lc '/data/venv/bin/python3 -m operating.assist_routines --since "$(date -u -d "60 days ago" +%%Y-%%m-%%d)" --until "$(date -u +%%Y-%%m-%%d)" mine'
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=20
+IOWeight=20
+MemoryHigh=1500M
+MemoryMax=2G
+MemorySwapMax=512M
+TimeoutStartSec=30min
 UMask=0077

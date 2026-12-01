@@ -103,7 +103,7 @@ export function Pending({ label, className, testId, page, after = 0, limit = LIM
     <div
       role="status"
       aria-label={label}
-      className={cn("py-3 text-meta text-muted", page && "flex min-h-[40vh] flex-col items-center justify-center text-center", className)}
+      className={cn("py-3 text-meta text-muted-foreground", page && "flex min-h-[40vh] flex-col items-center justify-center text-center", className)}
       data-testid={testId}
       data-pending=""
     >
@@ -114,8 +114,8 @@ export function Pending({ label, className, testId, page, after = 0, limit = LIM
           ))}
         </div>
       )}
-      <span className="text-[12px] text-muted">{label}</span>
-      {slow && !over && <span className="mt-1 block text-faint" data-testid="slow-note">{SLOW_WORDS}{waited > 0 ? ` ${waited} s so far.` : ""}</span>}
+      <span className="text-[12px] text-muted-foreground">{label}</span>
+      {slow && !over && <span className="mt-1 block text-muted-foreground" data-testid="slow-note">{SLOW_WORDS}{waited > 0 ? ` ${waited} s so far.` : ""}</span>}
       {over && <StillReading label={label} onRetry={onRetry} since={Date.now() - limit} />}
     </div>
   );

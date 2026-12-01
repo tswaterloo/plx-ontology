@@ -20,15 +20,20 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 Environment=PLX_ONTOLOGY_PG=only
-ExecStart=/data/venv/bin/python3 -m operating.learning distil --state-dir ${PLX_INGEST_STATE}
+Environment=PLX_PG_DSN=postgresql:///plx
+ExecStart=/data/venv/bin/python3 -m operator_api.learning_memory distil --state-dir ${PLX_INGEST_STATE}
 ProtectSystem=strict
 ReadOnlyPaths=/data/plx-state
 ReadWritePaths=/data/plx-state/learning
 NoNewPrivileges=true
 PrivateTmp=true
 Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 CPUWeight=20
+IOWeight=20
 MemoryHigh=2G
 MemoryMax=4G
+MemorySwapMax=512M
 TimeoutStartSec=30min
 UMask=0077

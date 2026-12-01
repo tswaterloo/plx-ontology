@@ -221,6 +221,15 @@ function Chart({
       {/* rows */}
       {tracks.map((l) => {
         const empty = !events.some((e) => e.track === l);
+        const todayX = x(today);
+        const dueX = due !== null ? x(due) : null;
+        let labelX = GUTTER + 6;
+        if (Math.abs(todayX - (labelX + 24)) < 36) {
+          labelX = todayX + 10 + 52 <= width - PAD_R ? todayX + 10 : Math.max(GUTTER + 6, todayX - 62);
+        }
+        if (dueX !== null && Math.abs(dueX - (labelX + 24)) < 36) {
+          labelX = dueX + 10 + 52 <= width - PAD_R ? dueX + 10 : Math.max(GUTTER + 6, dueX - 62);
+        }
         return (
           <g key={l}>
             <text x={0} y={trackY(l) + 4} className="fill-muted text-[11px] font-medium">
@@ -228,9 +237,12 @@ function Chart({
             </text>
             <line x1={GUTTER} x2={width - PAD_R} y1={trackY(l)} y2={trackY(l)} className="stroke-border" strokeDasharray={empty ? "1 3" : undefined} />
             {empty && (
-              <text x={GUTTER + 6} y={trackY(l) - 5} className="fill-faint text-[10px]">
-                no events
-              </text>
+              <g>
+                <rect x={labelX - 3} y={trackY(l) - 14} width={52} height={12} rx={2} className="fill-bg" />
+                <text x={labelX} y={trackY(l) - 5} className="fill-faint text-[10px]">
+                  no events
+                </text>
+              </g>
             )}
           </g>
         );

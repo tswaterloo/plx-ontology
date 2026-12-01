@@ -110,7 +110,14 @@ class AskMixin:
                 def job(view: Any) -> dict[str, Any]:
                     with view._request():
                         return dict(view.access.decide(list(handles)))
-                return self.reads.run(reader, job, timeout=MEMORY_DECIDE_SECONDS)
+                # Run access decisions on the fast check/access workers instead of the
+                # heavy page read pool so memory decisions never time out behind slow walks.
+                worker = getattr(self, "check_worker", None)
+                if worker is None or worker.stopped.is_set():
+                    worker = getattr(self, "access_worker", None)
+                if worker is None or worker.stopped.is_set():
+                    worker = self.reads
+                return worker.run(reader, job, timeout=MEMORY_DECIDE_SECONDS, priority=-1)
             held = self._memory_decided = Decisions(ask)
         return held
 
@@ -492,10 +499,34 @@ class AskMixin:
 
         out = []
         for found in tool_conflicts(raw, visible=visible, subject=subject):
-            items = [m.ConflictValue(
-                value=v["value"], trusted=v["trusted"], why=v["why"][:600],
-                source=self._source(view, v["source"], fields={found["field"]: v["value"]}))
-                for v in found["values"]]
+            winner = next((v for v in found["values"] if v.get("trusted")), None)
+            winner_src = self._source(view, winner["source"]) if winner is not None else None
+            winner_label = (winner_src.label if winner_src is not None else "") or ""
+            winner_label = re.sub(r"\b(?:Portal|Sage)\s+oe\s+order\s+header\b", "Sage order",
+                                  winner_label, flags=re.I)
+            items = []
+            for v in found["values"]:
+                why_text = str(v["why"] or "")
+                why_text = re.sub(r"\b(?:Portal|Sage)\s+oe\s+order\s+header\b", "Sage order",
+                                  why_text, flags=re.I)
+                if v.get("trusted"):
+                    # Keep the winning side's explanation free of "trusted here" /
+                    # "declared precedence" so the UI never labels the winner as
+                    # "The other record wins for this field."
+                    why_text = re.sub(
+                        r"(?:Declared precedence:\s*|which is trusted here[:.]?\s*|trusted here[:.]?\s*)",
+                        "",
+                        why_text,
+                        flags=re.I,
+                    ).strip()
+                    if not why_text or why_text.lower().startswith("system of record"):
+                        why_text = f"Authoritative source ({winner_label or 'system of record'})."
+                elif winner_label and re.search(r"trusted here|declared precedence", why_text, re.I):
+                    if not re.search(r"with the .+? record, which is trusted here", why_text, re.I):
+                        why_text = f"Disagrees with the {winner_label} record, which is trusted here."
+                items.append(m.ConflictValue(
+                    value=v["value"], trusted=v["trusted"], why=why_text[:600],
+                    source=self._source(view, v["source"], fields={found["field"]: v["value"]})))
             out.append(m.Conflict(field=found["field"], subject=subject, values=items))
         return out
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { Bookmark, ChevronDown, Clock3, Loader2, Search, X } from "lucide-react";
+import { Bookmark, ChevronDown, Clock3, Loader2, Search, X } from "@/lib/icons";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -10,10 +10,11 @@ import { LoadProblem } from "@/components/ui/notice";
 import { SLOW_WORDS, useSlow } from "@/components/ui/skeleton";
 import { StoredAge } from "@/components/ui/stored-age";
 import { RecordList } from "@/components/record-list";
-import { getRecordViews, suggest } from "@/lib/api";
+import { getRecordViews, prefetchRecordHref, prefetchRecordList, suggest } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDateTime, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useWaiting } from "@/lib/ready";
 import { useRecentRecords, useSaved } from "@/lib/saved";
 import { useRead } from "@/lib/use-read";
@@ -95,7 +96,17 @@ function RecordsTableSkeleton({ label, after = 0 }: { label: string; after?: num
   );
 }
 
-function AllLists({ view, onView }: { view: string; onView: (v: string) => void }) {
+function AllLists({
+  view,
+  onView,
+  externalQuery,
+  onClearExternalQuery,
+}: {
+  view: string;
+  onView: (v: string) => void;
+  externalQuery?: string;
+  onClearExternalQuery?: () => void;
+}) {
   const { data, error, retry, at } = useRead<RecordViews>("/api/records/views", getRecordViews);
   const views = data?.views ?? null;
   if (error) return <LoadProblem message={plainError(error)} onRetry={retry} />;
@@ -107,7 +118,7 @@ function AllLists({ view, onView }: { view: string; onView: (v: string) => void 
   return (
     <div className="space-y-3">
       <StoredAge at={at} />
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-border/70 bg-bg/95 px-4 py-3 shadow-xs">
         <label className="flex flex-wrap items-center gap-2.5 text-[12.5px] font-medium text-muted">
           <span>Business view</span>
           <span className="relative inline-block w-72 max-w-full">
@@ -128,7 +139,12 @@ function AllLists({ view, onView }: { view: string; onView: (v: string) => void 
         </label>
         <span className="num text-[12px] text-faint">{views.length} views available</span>
       </div>
-      <RecordList key={current.view} view={current.view} />
+      <RecordList
+        key={current.view}
+        view={current.view}
+        externalQuery={externalQuery}
+        onClearExternalQuery={onClearExternalQuery}
+      />
     </div>
   );
 }
@@ -143,9 +159,14 @@ function RecordsWorkspaceInner() {
   const [q, setQ] = useState(params.get("q") ?? "");
   const searchRef = useRef<HTMLInputElement>(null);
   const [found, setFound] = useState<SuggestResponse | null>(null);
+  const [listMatches, setListMatches] = useState<number | null>(null);
   const [problem, setProblem] = useState<unknown>(null);
   const [round, setRound] = useState(0);
   const [slow, setSlow] = useState(false);
+
+  useEffect(() => {
+    setListMatches(null);
+  }, [listView, q]);
 
   const saved = useSaved();
   const mine = useMemo(
@@ -211,18 +232,20 @@ function RecordsWorkspaceInner() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-bg" data-testid="records-explorer">
-      <Toolbar heading title="Data" pin={`Data: ${kind.label}`} />
+      <Toolbar heading title={areaTitle(params)} pin={`Data: ${kind.label}`} />
 
       {/* Single Clean Top Toolbar: Liquid Glass Domain Switcher + Orders Toggle + Unified Search */}
-      <div className="sticky top-12 z-10 border-b border-border/70 bg-bg/95 py-2 backdrop-blur-sm">
+      <div className="rw-sticky sticky top-12 z-10 border-b border-border/70 bg-bg/95 py-2 backdrop-blur-sm" hidden={!!params.get("area")}>
         <div className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-2.5 px-4 sm:px-6">
           <div
             role="tablist"
             aria-label="Kind of record"
+            hidden={!!params.get("area")}
             className="liquid-glass-pill flex items-center gap-0.5 overflow-x-auto rounded-lg p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {RECORD_KINDS.map((k) => {
               const active = k.key === kind.key;
+              const targetList = "list" in k ? k.list : "";
               return (
                 <button
                   key={k.key}
@@ -230,6 +253,7 @@ function RecordsWorkspaceInner() {
                   role="tab"
                   aria-selected={active}
                   onClick={() => go(k.key)}
+                  {...hoverPrefetchProps(!active && targetList ? `rec-kind:${targetList}` : null, () => prefetchRecordList?.(targetList, { facets: true }))}
                   className={cn(
                     "inline-flex h-7 shrink-0 items-center rounded-md px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer",
                     active ? "liquid-glass-active" : "text-muted hover:text-fg",
@@ -242,7 +266,7 @@ function RecordsWorkspaceInner() {
           </div>
 
           <div className="flex flex-1 flex-wrap items-center justify-end gap-2 sm:flex-none">
-            {kind.key === "orders" && (
+            {kind.key === "orders" && !params.get("area") && (
               <div
                 role="group"
                 aria-label="Which orders"
@@ -257,6 +281,7 @@ function RecordsWorkspaceInner() {
                     type="button"
                     aria-pressed={ordersMode === v}
                     onClick={() => go("orders", { list: v === "sales_orders" ? "sales_orders" : null })}
+                    {...hoverPrefetchProps(ordersMode !== v ? `rec-ord:${v}` : null, () => prefetchRecordList?.(v, { facets: true }))}
                     className={cn(
                       "h-7 cursor-pointer rounded-md px-2.5 font-medium transition-colors duration-150",
                       ordersMode === v ? "liquid-glass-active" : "text-muted hover:text-fg",
@@ -320,7 +345,7 @@ function RecordsWorkspaceInner() {
 
       <PageIntro path="/records" className="mx-auto w-full max-w-[1440px] px-4 sm:px-6" />
 
-      <div className="mx-auto w-full max-w-[1440px] flex-1 space-y-3.5 overflow-y-auto px-4 py-3.5 sm:px-6">
+      <div className="rl-scroll mx-auto w-full max-w-[1440px] flex-1 space-y-3.5 overflow-y-auto px-4 py-3.5 sm:px-6">
         {/* Compact single-line Recent & Saved inline quick-jump strip (clean inline links, no box pills) */}
         {hasRecentOrSaved && !query && (
           <div
@@ -338,6 +363,7 @@ function RecordsWorkspaceInner() {
                     {idx > 0 && <span className="h-2.5 w-px bg-border" aria-hidden />}
                     <Link
                       href={r.href}
+                      {...hoverPrefetchProps(`rec-recent:${r.href}`, () => prefetchRecordHref?.(r.href))}
                       title={`${r.label} (${formatDateTime(r.at)})`}
                       className="max-w-[190px] truncate font-medium text-muted underline-offset-4 transition-colors duration-150 hover:text-fg hover:underline"
                     >
@@ -358,6 +384,7 @@ function RecordsWorkspaceInner() {
                     {idx > 0 && <span className="h-2.5 w-px bg-border" aria-hidden />}
                     <Link
                       href={s.href}
+                      {...hoverPrefetchProps(`rec-saved:${s.href}`, () => prefetchRecordHref?.(s.href))}
                       title={s.label}
                       className="max-w-[190px] truncate font-medium text-muted underline-offset-4 transition-colors duration-150 hover:text-fg hover:underline"
                     >
@@ -379,7 +406,7 @@ function RecordsWorkspaceInner() {
             />
           ) : query ? (
             rows.length ? (
-              <section aria-label="Direct matches" className="overflow-x-auto border-y border-border/70">
+              <section aria-label="Direct matches" className="overflow-x-auto rounded-[14px] border border-border/70 bg-bg/95 shadow-xs">
                 <table className="w-full border-collapse text-[13px]">
                   <thead className="sticky top-0 z-[1] bg-bg-subtle/80">
                     <tr className="h-9 border-b border-border/70 text-left text-[11.5px] font-medium text-muted">
@@ -428,8 +455,8 @@ function RecordsWorkspaceInner() {
                   </tbody>
                 </table>
               </section>
-            ) : (
-              <div className="flex flex-wrap items-center gap-3 border-y border-border/60 py-4">
+            ) : !listView || listMatches === 0 ? (
+              <div className="flex flex-wrap items-center gap-3 rounded-[14px] border border-border/70 bg-bg/95 px-5 py-4 shadow-xs">
                 <p className="text-[13px] text-muted" data-testid="records-none">
                   No {kind.label.toLowerCase()} match &ldquo;{query}&rdquo;. Try a different spelling, or a number.
                   {elsewhere > 0 && ` ${elsewhere} other ${elsewhere === 1 ? "record matches" : "records match"} under another tab.`}
@@ -454,7 +481,7 @@ function RecordsWorkspaceInner() {
                   Clear search
                 </button>
               </div>
-            )
+            ) : null
           ) : null}
 
           {/* Orders default to newest/active orders (server native newest date desc, NEVER days_late desc) */}
@@ -462,14 +489,30 @@ function RecordsWorkspaceInner() {
             <RecordList
               key={listView}
               view={listView}
-              externalQuery={q}
-              onClearExternalQuery={() => setQ("")}
+              // batches open on the latest made, not on placeholder batches scheduled far ahead
+              initialSort={listView === "batches" ? { key: "realized_date", direction: "desc" } : undefined}
+              hideFilters={listView === "batches" ? ["on_hold"] : undefined}
+              segments={
+                listView === "batches"
+                  ? [
+                      { id: "all", label: "All", filters: {} },
+                      { id: "hold", label: "On hold", filters: { on_hold: "yes", status: "Realized" } },
+                      { id: "released", label: "Released", filters: { on_hold: "no" } },
+                    ]
+                  : undefined
+              }
+              externalQuery={params.get("area") ? undefined : q}
+              onClearExternalQuery={params.get("area") ? undefined : () => setQ("")}
+              onMatchCountChange={setListMatches}
+              searchHint={params.get("area") ? (kind.key === "orders" ? "Search POs and orders" : `Search ${kind.label.toLowerCase()}`) : undefined}
             />
           )}
 
-          {kind.key === "lists" && !query && (
+          {kind.key === "lists" && (
             <AllLists
               view={params.get("view") ?? ""}
+              externalQuery={params.get("area") ? undefined : q}
+              onClearExternalQuery={params.get("area") ? undefined : () => setQ("")}
               onView={(v) => {
                 const next = new URLSearchParams(params.toString());
                 next.set("view", v);
@@ -481,6 +524,12 @@ function RecordsWorkspaceInner() {
       </div>
     </div>
   );
+}
+
+/** The page's name for the part of the company the sidebar opened it on (Purchasing, Sales, ...); "Data" otherwise. */
+function areaTitle(p: URLSearchParams | { get: (k: string) => string | null }): string {
+  const area = p.get("area");
+  return area === "purchasing" ? "Purchasing" : area === "sales" ? "Sales" : area === "production" ? "Production" : area === "finance" ? "Finance" : "Data";
 }
 
 export function RecordsWorkspace() {

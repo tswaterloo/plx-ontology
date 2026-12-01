@@ -2141,6 +2141,7 @@ def read_inbox(inbox: Any, store: Any, *, reader: str, may_read: Callable[[str],
                held: Iterable[str], decide: Callable[[Sequence[str]], Mapping[str, Any]],
                states: Sequence[str] = ("open", "acknowledged"),
                limit: int = MAX_SHOWN, kinds: Sequence[str] | None = None,
+               object_id: str | None = None,
                today: date | None = None, since: str | None = None,
                all_owners: bool = False, include_off: bool = False,
                enabled: Iterable[str] = (),
@@ -2191,6 +2192,39 @@ def read_inbox(inbox: Any, store: Any, *, reader: str, may_read: Callable[[str],
     unknown = set(states) - set(STATES)
     if unknown:
         raise ValueError("gap_state_unknown")
+    stored = {"open"} if set(states) & {"open", "acknowledged"} else set()
+    stored |= {"resolved"} & set(states)
+    global_states = json.dumps(sorted(stored))
+    # Fast path when narrowed to a single object_id (e.g. /api/label-revisions/{id},
+    # /api/label-changes/{id}, or listed_late for a single PO): probe the local inbox SQLite
+    # file first without copying 129k Postgres rows (_attach_postgres) or walking the repo AST
+    # (derived_status.deployed). If no matching row exists in gaps at all, no reader can see
+    # one (100% fail-closed and exact).
+    if object_id is not None and not include_hidden:
+        try:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as probe:
+                probe.execute("PRAGMA query_only = ON")
+                schema_row = probe.execute(
+                    "SELECT value FROM meta WHERE key = 'schema'").fetchone()
+                if schema_row is not None and schema_row[0] == INBOX_SCHEMA:
+                    hit = probe.execute(
+                        "SELECT 1 FROM gaps g WHERE g.object_id = :oid "
+                        "AND g.state IN (SELECT value FROM json_each(:states)) "
+                        "AND (:kinds IS NULL OR g.kind IN (SELECT value FROM json_each(:kinds))) "
+                        "AND g.kind NOT IN (SELECT value FROM json_each(:off)) LIMIT 1",
+                        {"oid": object_id, "states": global_states,
+                         "kinds": None if kinds is None else json.dumps(list(kinds)),
+                         "off": json.dumps(off_kinds)},
+                    ).fetchone()
+                    if hit is None:
+                        return {"status": "read", "gaps": [], "scanned": 0, "truncated": False,
+                                "max_objects": None, "unscanned": None, "unread": {},
+                                "complete": True, "not_run": {}, "run_at": None,
+                                "checked_on": None, "rules": {}, "detector_run_at": {},
+                                "reasons": {}, "detectors": {}, "history": {},
+                                "first_found": {}, "late_skips": None}
+        except sqlite3.Error:
+            pass
     from . import feedback_signals
     # people's feedback on a gap (not useful, wrong): suppressed for whom it covers
     hide = feedback_signals.suppressor(feedback_signals.state_of(store))
@@ -2267,7 +2301,8 @@ def read_inbox(inbox: Any, store: Any, *, reader: str, may_read: Callable[[str],
                 "SELECT g.*, (SELECT at FROM acks a WHERE a.gap_id = g.gap_id AND a.reader = "
                 ":reader) AS acked FROM gaps g WHERE g.state IN (SELECT value FROM "
                 "json_each(:states)) AND (:kinds IS NULL OR g.kind IN (SELECT value FROM "
-                "json_each(:kinds))) AND g.kind NOT IN (SELECT value FROM json_each(:off)) "
+                "json_each(:kinds))) AND (:object_id IS NULL OR g.object_id = :object_id) "
+                "AND g.kind NOT IN (SELECT value FROM json_each(:off)) "
                 "AND (:since IS NULL OR julianday(g.first_seen) >= "
                 "julianday(:since)) AND " + _OBJECT_VISIBLE.format(o="g.object_id")
                 + " ORDER BY CASE WHEN :since IS NOT NULL THEN julianday(g.first_seen) END "
@@ -2279,7 +2314,7 @@ def read_inbox(inbox: Any, store: Any, *, reader: str, may_read: Callable[[str],
                 "g.priority, g.last_seen DESC, g.gap_id LIMIT :page OFFSET :offset",
                 {**params, "reader": reader, "states": global_states, "page": page,
                  "soonest": kinds is not None and list(kinds) == ["lot_near_expiry"],
-                 "offset": offset, "since": since,
+                 "offset": offset, "since": since, "object_id": object_id,
                  "kinds": None if kinds is None else json.dumps(list(kinds)),
                  "off": json.dumps(off_kinds)}).fetchall()
             if not rows:
@@ -2545,6 +2580,8 @@ def hidden_counts(inbox: Any, store: Any, *, kinds: Sequence[str],
 # each request (live 11-23: p50 5.1 s, each read attached the inbox and walked every gap).
 _KEPT_COUNTS: dict[tuple, Any] = {}
 _KEPT_MAX = 16
+_KEPT_LOCK = threading.Lock()
+_KEPT_INFLIGHT: dict[tuple, threading.Event] = {}
 
 
 def _inbox_stamp(path: Path, store: Any) -> tuple | None:
@@ -2579,18 +2616,81 @@ def _kept(name: str, path: Path, store: Any, kinds: Sequence[str], compute: Call
     if stamp is None:
         return compute()
     key = (name, str(path), tuple(sorted(kinds)), tuple(sorted(alert_kinds.off_gap_kinds())))
-    held = _KEPT_COUNTS.get(key)
-    if held is not None and held[0] == stamp:
-        return held[1]
-    value = compute()
-    # kept under the stamp as it is after counting, and only when nothing moved while counting
-    # (opening a WAL database may itself create its -wal file: that alone is not a change)
-    after = _inbox_stamp(path, store)
-    moved = after is None or after[:2] != stamp[:2] or after[3] != stamp[3] \
-        or (stamp[2] is not None and after[2] != stamp[2])
-    if value is not None and not moved and (key in _KEPT_COUNTS or len(_KEPT_COUNTS) < _KEPT_MAX):
-        _KEPT_COUNTS[key] = (after, value)
-    return value
+    while True:
+        flight = None
+        with _KEPT_LOCK:
+            held = _KEPT_COUNTS.get(key)
+            if held is not None and held[0] == stamp:
+                return held[1]
+            flight = _KEPT_INFLIGHT.get(key)
+            if flight is None:
+                flight = threading.Event()
+                _KEPT_INFLIGHT[key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            flight.wait()
+            with _KEPT_LOCK:
+                held = _KEPT_COUNTS.get(key)
+                if held is not None and held[0] == stamp:
+                    return held[1]
+            stamp = _inbox_stamp(path, store)
+            if stamp is None:
+                return compute()
+            continue
+        value = None
+        ok = False
+        try:
+            value = compute()
+            ok = True
+            return value
+        finally:
+            after = _inbox_stamp(path, store) if (ok and value is not None) else None
+            moved = after is None or after[:2] != stamp[:2] or after[3] != stamp[3] \
+                or (stamp[2] is not None and after[2] != stamp[2])
+            # Store the result before releasing waiters so coalesced callers hit
+            # _KEPT_COUNTS instead of re-entering compute() in a race.
+            with _KEPT_LOCK:
+                if ok and value is not None and not moved:
+                    if key in _KEPT_COUNTS or len(_KEPT_COUNTS) < _KEPT_MAX:
+                        _KEPT_COUNTS[key] = (after, value)
+                _KEPT_INFLIGHT.pop(key, None)
+                flight.set()
+
+
+def _open_counts_pg(path: Path, kinds: Sequence[str]) -> dict[str, int] | None:
+    """Fast Postgres-only ``_open_counts``: validates ``whole()`` and ``store_meta.format``
+    directly without copying/attaching the 129k-object ``st`` SQLite file since
+    ``_open_counts`` queries only ``main.gaps``."""
+    from operating.pg import ontology_reader
+    if not ontology_reader.pg_only():
+        return None
+    problem = ontology_reader.whole()
+    if problem is not None:
+        raise ostore.StoreError("store_not_whole", problem)
+    meta = ontology_reader.store_meta(["format"])
+    if not meta or meta.get("format") != ostore.FORMAT:
+        raise ostore.StoreError("store_format_mismatch")
+    served_stamp = ontology_reader.change_stamp()
+    if served_stamp is None:
+        return None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+        if row is None or row[0] != INBOX_SCHEMA:
+            raise ValueError("gap_inbox_schema_mismatch")
+        current, behind = _current_since(conn, served_stamp)
+        total = Counter(row["kind"] for row in conn.execute(
+            "SELECT kind, detector, last_seen FROM gaps WHERE state = 'open' AND kind IN "
+            "(SELECT value FROM json_each(:kinds))", {"kinds": json.dumps(list(kinds))})
+            if (_of_served(row, current) or row["detector"] in behind)
+            and row["kind"] not in _OWNER_KINDS)
+    finally:
+        conn.close()
+    return {k: total[k] for k in kinds}
 
 
 def open_counts(inbox: Any, store: Any, *, kinds: Sequence[str]) -> dict[str, int] | None:
@@ -2609,6 +2709,9 @@ def open_counts(inbox: Any, store: Any, *, kinds: Sequence[str]) -> dict[str, in
 def _open_counts(path: Path, store: Any, kinds: Sequence[str]) -> dict[str, int] | None:
     off = alert_kinds.off_gap_kinds()
     kinds = [k for k in kinds if k not in off]
+    pg_fast = _open_counts_pg(path, kinds)
+    if pg_fast is not None:
+        return pg_fast
     with closing(_attach(path, Path(store))) as conn:
         served = _served_digest(conn, store)
         current, behind = _current_since(conn, served[0] if served else None)

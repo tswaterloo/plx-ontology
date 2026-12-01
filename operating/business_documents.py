@@ -91,6 +91,7 @@ runs are ``isolated-fixture``; live runs on the store are live-unverified.
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _body
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -1346,7 +1347,8 @@ def _issue_records(conn, ans: Answer) -> dict[str, tuple[str, str]]:
         out = []
         try:
             for oid, body in c.execute(
-                    "SELECT f.object_id, k.body FROM chunk_text ct JOIN text_chunks k ON "
+                    f"SELECT f.object_id, {_body('k.body', 'k.chunk_id')} FROM chunk_text ct "
+                    "JOIN text_chunks k ON "
                     "k.chunk_id = ct.rowid JOIN text_fields f ON f.field_id = k.field_id WHERE "
                     "chunk_text MATCH ? AND (f.object_id LIKE 'TeamsChatMessage:%' OR "
                     "f.object_id LIKE 'TeamsChannelMessage:%')", (q,)):

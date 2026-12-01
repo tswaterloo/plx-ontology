@@ -17,10 +17,11 @@ PY
 folds="$out/folds"
 mkdir -p -m 700 "$folds"
 started=$(date +%s)
-host=${SPARK_HOST:-s7d3d}
+host=${SPARK_HOST:-sb4ec}
 rules=()
 [ -z "${WHOLE_RULES:-}" ] || rules=(--whole-rules "$WHOLE_RULES")
-SPARK_SKIP_LOGIN_CHECK=1 "$here/spark_run.sh" --host "$host" --sha "$sha" --state copy --pg standby \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-20} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-40} \
+  "$here/spark_run.sh" --host "$host" --sha "$sha" --state copy --pg standby \
   --name plx-proactive-whole --ship "$(dirname "$config")" --out "$folds" -- \
   env PLX_ONTOLOGY_PG=only /data/venv/bin/python3 -m operating.vendor_watch \
   --state-dir "$state" --config "$config" --refresh whole --refresh-seconds "$refresh" \

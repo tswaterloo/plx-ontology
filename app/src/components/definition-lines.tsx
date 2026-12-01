@@ -1,4 +1,4 @@
-import { ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "@/lib/icons";
 import { formatDate } from "@/lib/format";
 import type { MeasureDefinition } from "@/lib/types";
 

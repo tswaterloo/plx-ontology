@@ -5,7 +5,7 @@
 // built here); a proposed update is a before/after the person applies in BC or the Portal.
 // Nothing here sends mail or writes to any system.
 
-import { ArrowUpRight, Check, ChevronRight, Copy } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, Copy } from "@/lib/icons";
 import { useState } from "react";
 import { formatDate } from "@/lib/format";
 import { draftText, mailtoHref } from "@/lib/proposals";

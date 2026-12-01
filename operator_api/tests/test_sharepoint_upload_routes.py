@@ -233,6 +233,38 @@ class SharePointUploadRoutesTest(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 422)
 
+    def test_upload_chat_artifact_uses_real_direct_answer_not_stub(self) -> None:
+        with TemporaryDirectory() as tmp:
+            backend = _SharePointBackend(state_dir=Path(tmp))
+
+            class _FakeWorkLog:
+                def events(self, *, reader=None, thread=None, limit=50):
+                    if thread == "ask:conv-42":
+                        return ([{"detail": '{"direct_answer": "Total late PO exposure is $142,500 across 9 orders."}'}], 1)
+                    return ([], 0)
+
+            backend.work_log = _FakeWorkLog()
+            client = _signed_in_client(backend)
+            resp = client.post(
+                "/api/artifacts/sharepoint-upload",
+                json={
+                    "title": "Late PO Exposure",
+                    "format": "docx",
+                    "folder_path": "Shared Documents/Purchasing",
+                    "artifact_id": "chat:conv-42",
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            dl = client.get(body["download_url"])
+            self.assertEqual(dl.status_code, 200)
+            import io
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8", "replace")
+            self.assertIn("$142,500", doc_xml)
+            self.assertNotIn("Prepared from Artifacts Studio for review", doc_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

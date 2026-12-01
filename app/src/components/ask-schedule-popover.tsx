@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarClock, Check, X } from "lucide-react";
+import { CalendarClock, Check, X } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { createAssistWorkflow, type AssistWorkflow } from "@/lib/api";
@@ -146,9 +146,11 @@ export function AskSchedulePopover({
             </button>
           </div>
 
-          <p className="mb-3 line-clamp-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[12px] leading-4 text-muted">
-            {cleanQuestion}
-          </p>
+          <div className="mb-3 rounded-lg border border-border bg-surface px-2.5 py-1.5">
+            <p className="line-clamp-2 text-[12px] leading-4 text-muted">
+              {cleanQuestion}
+            </p>
+          </div>
 
           <div className="space-y-1" role="radiogroup" aria-label="Update cadence">
             {SCHEDULE_CADENCES.map((c) => {
@@ -184,7 +186,7 @@ export function AskSchedulePopover({
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value.slice(0, 300))}
-              placeholder="e.g. Flag changes over 10% or draft summary"
+              placeholder="e.g. Flag changes over 10%"
               className="h-8 w-full rounded-lg border border-border bg-bg px-2.5 text-[12.5px] text-fg placeholder:text-faint transition-all duration-150 focus:border-fg/30 focus:ring-2 focus:ring-fg/10 focus:outline-none focus-visible:outline-none"
             />
           </div>

@@ -302,7 +302,7 @@ class TicketSessions:
     like any invalid ticket.
     """
 
-    MAX_WORKSPACES = 64
+    MAX_WORKSPACES = 16
 
     def __init__(self, resolver: Any, secret: str | None,
                  build_workspace: Callable[[SessionIdentity], CaseWorkspace], *,
@@ -350,9 +350,11 @@ class TicketSessions:
         key = session.employee.principal
         workspace = self._workspaces.get(key)
         if workspace is None:
-            if len(self._workspaces) >= self.MAX_WORKSPACES:
+            while len(self._workspaces) >= self.MAX_WORKSPACES:
                 self._workspaces.pop(next(iter(self._workspaces)))
             workspace = self._workspaces[key] = self._build(session)
+        else:
+            self._workspaces[key] = self._workspaces.pop(key)
         return session, workspace
 
     def object_workspace(self, session: SessionIdentity) -> Any:
@@ -363,9 +365,11 @@ class TicketSessions:
         key = session.employee.principal
         objects_view = self._objects.get(key)
         if objects_view is None:
-            if len(self._objects) >= self.MAX_WORKSPACES:
+            while len(self._objects) >= self.MAX_WORKSPACES:
                 self._objects.pop(next(iter(self._objects))).close()
             objects_view = self._objects[key] = self._build_objects(session)
+        else:
+            self._objects[key] = self._objects.pop(key)
         objects_view.bind(session)   # this request's session authors its reviews
         return objects_view
 

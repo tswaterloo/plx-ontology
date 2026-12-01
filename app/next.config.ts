@@ -35,10 +35,24 @@ const config: NextConfig = {
   reactStrictMode: true,
   devIndicators: false, // dev only: no floating badge over the page
   poweredByHeader: false,
-  compress: false, // never buffer the answer stream; Caddy compresses static assets
+  // Caddy sits in front of Next.js with native Go `encode zstd gzip`; skipping Node gzip lets
+  // Caddy deliver 25-35% smaller zstd SSR HTML/RSC payloads with zero Node CPU compression overhead.
+  compress: false,
   // the dev rewrite's proxy gives up at 30 s by default; a record page takes up to ~2 min
   // to gather (production goes through Caddy, not this rewrite)
-  experimental: { proxyTimeout: 300_000 },
+  experimental: {
+    proxyTimeout: 300_000,
+    optimizePackageImports: [
+      "@phosphor-icons/react",
+      "cmdk",
+      "lucide-react",
+      "radix-ui",
+      "@radix-ui/react-dialog",
+      "@radix-ui/react-dropdown-menu",
+      "@radix-ui/react-hover-card",
+      "@radix-ui/react-tooltip",
+    ],
+  },
   async rewrites() {
     return [{ source: "/api/:path*", destination: `${apiOrigin}/api/:path*` }];
   },
@@ -50,8 +64,16 @@ const config: NextConfig = {
     return [
       { source: "/autopilot", has: [{ type: "query", key: "item" }], destination: "/assist", permanent: false },
       { source: "/autopilot", destination: "/assist?show=switches", permanent: false },
-      { source: "/autopilot-log", destination: "/assist?show=log", permanent: false },
+      { source: "/autopilot-log", destination: "/assist?tab=log", permanent: false },
+      { source: "/memory", destination: "/assist?tab=memory", permanent: false },
+      { source: "/work-log", destination: "/assist?tab=log", permanent: false },
+      { source: "/activity", destination: "/assist?tab=log", permanent: false },
       { source: "/trust", destination: "/data-health", permanent: false },
+      { source: "/orders", destination: "/records?kind=orders", permanent: false },
+      { source: "/customers", destination: "/records?kind=customers", permanent: false },
+      { source: "/suppliers", destination: "/records?kind=suppliers", permanent: false },
+      { source: "/products", destination: "/records?kind=products", permanent: false },
+      { source: "/more", destination: "/records?kind=lists", permanent: false },
       { source: "/qc", destination: "/records?kind=production", permanent: false },
       { source: "/rd-projects", destination: "/records?kind=products", permanent: false },
       { source: "/watching", destination: "/?show=alerts", permanent: false },
@@ -63,7 +85,7 @@ const config: NextConfig = {
       { source: "/brief/:type/:id*", destination: "/meetings/brief/:type/:id*", permanent: false },
       { source: "/approvals", destination: "/team#approvals", permanent: false },
       { source: "/rules", destination: "/?show=alerts", permanent: false },
-      { source: "/actions", destination: "/activity", permanent: false },
+      { source: "/actions", destination: "/assist?tab=log", permanent: false },
       { source: "/replies", destination: "/?view=reply", permanent: false },
       { source: "/workload", destination: "/team#workload", permanent: false },
       { source: "/labour", destination: "/team#labour", permanent: false },

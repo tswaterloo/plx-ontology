@@ -862,3 +862,127 @@ def card(playbook: Mapping[str, Any]) -> dict[str, Any]:
             "action": {"text": change.get("do_this") or ""},
             "draft": draft, "teams_draft": {"body": teams["body"]} if teams else None,
             "playbook": True}
+
+
+DEPARTMENTS: tuple[dict[str, str], ...] = (
+    {"id": "purchasing", "label": "Purchasing", "description": "PO lateness, supplier confirmations, receipts, and terms"},
+    {"id": "sales", "label": "Sales", "description": "Customer orders, promise dates, quotes, and demand shifts"},
+    {"id": "quality", "label": "Quality", "description": "QC holds, inspections, COA expiry, label revisions, and rejects"},
+    {"id": "operations", "label": "Operations", "description": "Production runs, assembly blockers, stock-outs, and planning"},
+    {"id": "finance", "label": "Finance", "description": "Margin erosion, receivables, payables, uninvoiced shipments, and GL"},
+    {"id": "executive", "label": "Executive", "description": "Cross-system escalations, overdue commitments, and sync health"},
+)
+
+
+def alert_department(event_type: str) -> str:
+    """Classify an operational alert type into a primary department."""
+    et = str(event_type or "").lower()
+    if any(k in et for k in (
+        "margin", "receivable", "payable", "invoice", "payment", "remittance",
+        "credit", "price_below", "unit_cost", "freight", "gl_posting", "discount",
+        "short_payment", "statement_difference", "blocked_account",
+    )):
+        return "finance"
+    if any(k in et for k in (
+        "quality", "lot_", "expiring_lot", "certificate", "label_change",
+        "label_revision", "reject", "damage",
+    )):
+        return "quality"
+    if any(k in et for k in (
+        "po_", "vendor_", "supplier_", "eta_slipped", "expedite", "quantity_mismatch",
+        "reorder_soon",
+    )):
+        return "purchasing"
+    if any(k in et for k in (
+        "customer_", "quote", "promise_date", "priority_order", "return_unanswered",
+    )):
+        return "sales"
+    if any(k in et for k in (
+        "assembly", "production", "stock_out", "slow_moving", "inventory",
+        "mc_", "portal_approval", "planner_task", "rd_project",
+    )):
+        return "operations"
+    return "executive"
+
+
+def _recommended_command(event_type: str, dept: str) -> str:
+    et = str(event_type or "").lower()
+    if "po_" in et or "eta_" in et or "quantity_mismatch" in et:
+        return "/po"
+    if "vendor_" in et or "supplier_" in et or "expedite" in et:
+        return "/supplier"
+    if "customer_" in et or "promise_date" in et:
+        return "/customer"
+    if "margin" in et or "cost" in et or "price_" in et:
+        return "/compare"
+    if dept in ("purchasing", "sales") and ("chase" in et or "reply" in et or "no_reply" in et):
+        return "/chase"
+    return "/playbook"
+
+
+def list_playbook_skills(*, department: str | None = None) -> list[dict[str, Any]]:
+    """Return structured, read-only skill metadata for every playbook in ``PLAYBOOKS``."""
+    dept_filter = (department or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for event_type in sorted(PLAYBOOKS):
+        spec = PLAYBOOKS[event_type]
+        dept = alert_department(event_type)
+        if dept_filter and dept_filter != "all" and dept != dept_filter:
+            continue
+        label = (
+            event_type
+            .replace("vendor_", "supplier_")
+            .replace("_", " ")
+            .strip()
+            .capitalize()
+        )
+        # Keep display labels natural for acronyms.
+        for raw, nice in (("Po ", "PO "), (" po", " PO"), ("Qc ", "QC "), ("Mc ", "MC "),
+                          ("Gl ", "GL "), ("Rd ", "R&D "), ("Ar ", "AR "), ("Ap ", "AP "),
+                          ("Eta ", "ETA ")):
+            label = label.replace(raw, nice)
+        cmd = _recommended_command(event_type, dept)
+        party = spec.get("party")
+        markings = sorted(set(str(m) for m in (spec.get("markings") or ())))
+        sources = ["erp", "portal"]
+        if dept == "operations":
+            sources.append("mission_control")
+        if dept == "quality":
+            sources.append("sharepoint")
+        if spec.get("email"):
+            sources.append("mail")
+        if spec.get("teams"):
+            sources.append("teams")
+        if dept == "finance":
+            sources.append("genie_mcp")
+        summary_hint = str(
+            spec.get("change_why")
+            or spec.get("missing")
+            or f"Investigate {label.lower()} with cited records and open ownership."
+        )
+        out.append({
+            "id": f"alert:{event_type}",
+            "event_type": event_type,
+            "title": label,
+            "department": dept,
+            "description": summary_hint,
+            "command": cmd,
+            "mode": "deep",
+            "default_format": "cards" if dept in ("sales", "purchasing") else "table",
+            "sources": list(dict.fromkeys(sources)),
+            "party": party,
+            "markings": markings,
+            "channels": {
+                "email": spec.get("email") is not None,
+                "teams": spec.get("teams") is not None,
+                "change": spec.get("change") is not None,
+            },
+            "prompt": f"Investigate active {label.lower()} alerts, impacted orders, and recommended follow-ups.",
+            "read_only": True,
+        })
+    return out
+
+
+def list_alert_departments() -> list[dict[str, str]]:
+    """Return canonical departments used to group playbooks and skills."""
+    return [dict(d) for d in DEPARTMENTS]

@@ -1,0 +1,321 @@
+"""Targeted unit tests for business-view data integrity fixes (Track 1 audit):
+- ``to_date`` rejects implausible years (< 1900 or > 2100) such as OCR year 0023
+- ``customer_balances`` & ``receivable_documents`` read Sage ``idordernbr`` (fallback ``idorder``)
+- ``sales_order_lines.uom`` falls back to ``ordered_quantity.unit``
+- ``assembly_orders`` resolves ``product``/``item_code``/``product_handle`` via ``portal.fm_assembly_order``
+  (and same-name canonical Portal product fallback) when ``fm-mo-*`` links to unmerged ``fm-fp-*``
+- ``purchase_orders`` falls back to linked ``Supplier.code`` for ``vendor_number`` and reads BC
+  ``bc_amount_excluding_tax`` for ``lines_total``
+- ``purchase_order_lines`` resolves ``item_code`` via ``PurchaseOrderLine.for_item``, ``uom`` via
+  ``ordered_quantity.unit``, ``unit_price`` via ``bc_direct_unit_cost``/``fm_item_cost``, and
+  ``line_total`` via ``bc_amount_excluding_tax``.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import unittest
+from decimal import Decimal
+from typing import Any
+
+from operating.pg import business_views as bv
+
+
+class _FakeReader:
+    """Minimal in-memory Reader double for direct view-function testing."""
+
+    def __init__(self, records_by_type: dict[str, dict[str, bv.Rec]],
+                 links_by_type: dict[str, dict[str, list[tuple[str, str]]]],
+                 clusters_by_type: dict[str, list[bv.Thing]] | None = None) -> None:
+        self._records = records_by_type
+        self._links = links_by_type
+        self._clusters = clusters_by_type or {}
+        self._memos: dict[str, Any] = {}
+
+    def memo(self, key: str, fn: Any) -> Any:
+        if key not in self._memos:
+            self._memos[key] = fn()
+        return self._memos[key]
+
+    def records(self, object_type: str, props: Any = None) -> dict[str, bv.Rec]:
+        return dict(self._records.get(object_type, {}))
+
+    def clusters(self, object_type: str, recs: dict[str, bv.Rec]) -> list[bv.Thing]:
+        if object_type in self._clusters:
+            return list(self._clusters[object_type])
+        return [bv.Thing([r]) for r in recs.values()]
+
+    def linked(self, link_type: str, ends: Any, targets: Any, tiers: Any = None
+               ) -> dict[str, list[tuple[str, str]]]:
+        raw = self._links.get(link_type, {})
+        return {k: [(t, m) for t, m in v if t in targets]
+                for k, v in raw.items() if k in ends}
+
+    def identity_types(self, object_type: str) -> list[str]:
+        return []
+
+    def link_rows(self, link_types: Any, tiers: Any = None) -> list[Any]:
+        return []
+
+
+def _rec(oid: str, otype: str, binding: str, cells: dict[str, bv.Cell],
+         aud: str = "api:public.test") -> bv.Rec:
+    r = bv.Rec(oid, otype, binding, aud)
+    r.handles[f"test://{oid}"] = "[]"
+    for prop, cell in cells.items():
+        r.cells[prop] = [cell]
+    return r
+
+
+def _cell(value: Any, *, prop: str = "x", num: Any = None, currency: str | None = None,
+          unit: str | None = None, handle: str = "test://h") -> bv.Cell:
+    return bv.Cell(
+        value=value, num=num, currency=currency, field_path=prop,
+        rank=1, marks="[]", handle=handle, unit=unit, tax_basis=None, lineage="test")
+
+
+class BusinessViewsDataIntegrityTest(unittest.TestCase):
+    AS_OF = dt.date(2026, 11, 28)
+
+    def test_to_date_rejects_bogus_years(self) -> None:
+        self.assertIsNone(bv.to_date("0023-01-13"))
+        self.assertIsNone(bv.to_date("1023-10-12"))
+        self.assertIsNone(bv.to_date("2820-03-15"))
+        self.assertEqual(bv.to_date("2026-11-25"), dt.date(2026, 11, 25))
+        self.assertEqual(bv.to_date("20261125"), dt.date(2026, 11, 25))
+        self.assertEqual(bv.to_date("2026-11-25T23:00:00Z"), dt.date(2026, 11, 25))
+
+    def test_ar_views_read_idordernbr_and_fallback_idorder(self) -> None:
+        cust = _rec("Customer:portal.sage_ar_customer:1", "Customer",
+                    "portal.sage_ar_customer",
+                    {"name": _cell("Acme Corp"), "erp_code": _cell("ACME1")})
+        ar1 = _rec("RelSageArOpenDocument:gen.sage.ar_open_document:1", "RelSageArOpenDocument",
+                   "gen.sage.ar_open_document", {
+                       "idinvc": _cell("INV-100"),
+                       "idcust": _cell("ACME1"),
+                       "trxtypetxt": _cell("1"),
+                       "dateinvc": _cell("20261101"),
+                       "datedue": _cell("20261201"),
+                       "amtduetc": _cell("100.00", num=Decimal("100.00")),
+                       "amtinvctc": _cell("100.00", num=Decimal("100.00")),
+                       "codecurn": _cell("CAD"),
+                       "swpaid": _cell("0"),
+                       "idordernbr": _cell("OR1000999"),
+                       "idcustpo": _cell("CPO-9"),
+                   })
+        ar2 = _rec("RelSageArOpenDocument:gen.sage.ar_open_document:2", "RelSageArOpenDocument",
+                   "gen.sage.ar_open_document", {
+                       "idinvc": _cell("INV-101"),
+                       "idcust": _cell("ACME1"),
+                       "trxtypetxt": _cell("1"),
+                       "dateinvc": _cell("20261001"),
+                       "datedue": _cell("20261031"),
+                       "datepaid": _cell("20261015"),
+                       "amtduetc": _cell("0.00", num=Decimal("0.00")),
+                       "amtinvctc": _cell("50.00", num=Decimal("50.00")),
+                       "codecurn": _cell("CAD"),
+                       "swpaid": _cell("1"),
+                       "idorder": _cell("OR-LEGACY"),
+                   })
+        rd = _FakeReader(
+            {"Customer": {cust.object_id: cust},
+             "RelSageArOpenDocument": {ar1.object_id: ar1, ar2.object_id: ar2}},
+            {"RelSageArOpenDocument.customer": {
+                ar1.object_id: [(cust.object_id, "[]")],
+                ar2.object_id: [(cust.object_id, "[]")],
+            }},
+        )
+        from operating.pg import business_views_ar as bva
+        bal_rows = list(bv._customer_balances(rd, self.AS_OF))
+        self.assertEqual(len(bal_rows), 1)
+        self.assertEqual(bal_rows[0].values["order_number"], "OR1000999")
+
+        doc_rows = {r.values["document_number"]: r
+                    for r in bva._receivable_documents(rd, self.AS_OF)}
+        self.assertEqual(doc_rows["INV-100"].values["order_number"], "OR1000999")
+        self.assertEqual(doc_rows["INV-101"].values["order_number"], "OR-LEGACY")
+
+    def test_assembly_orders_resolves_product_with_unmerged_fm_fp_duplicate(self) -> None:
+        # Canonical Product cluster (merged app_product + fm_finished_product)
+        p_canon = _rec("Product:portal.app_product:{\"id\":\"cmnj1\"}", "Product",
+                       "portal.app_product",
+                       {"name": _cell("Crown Mint Rinse"), "code": _cell("CG-104")})
+        p_fm = _rec("Product:portal.fm_finished_product:{\"id\":626}", "Product",
+                    "portal.fm_finished_product",
+                    {"name": _cell("Crown Mint Rinse"), "code": _cell("CG-104")})
+        # Unmerged Portal FM-migration duplicate with -626 code suffix
+        p_dup = _rec("Product:portal.app_product:{\"id\":\"fm-fp-626\"}", "Product",
+                     "portal.app_product",
+                     {"name": _cell("Crown Mint Rinse"), "code": _cell("CG-104-626")})
+
+        ao_app = _rec("AssemblyOrder:portal.app_manufacturing_order:{\"id\":\"cmo1\"}",
+                      "AssemblyOrder", "portal.app_manufacturing_order",
+                      {"code": _cell("AO-24131A"), "status": _cell("Realized")})
+        ao_fm_mo = _rec("AssemblyOrder:portal.app_manufacturing_order:{\"id\":\"fm-mo-7\"}",
+                        "AssemblyOrder", "portal.app_manufacturing_order",
+                        {"code": _cell("AO-24131A"), "status": _cell("Realized")})
+        ao_fm = _rec("AssemblyOrder:portal.fm_assembly_order:{\"id\":7}",
+                     "AssemblyOrder", "portal.fm_assembly_order",
+                     {"ao_code": _cell("AO-24131A"), "status": _cell("Realized")})
+
+        rd = _FakeReader(
+            {
+                "Product": {p_canon.object_id: p_canon, p_fm.object_id: p_fm, p_dup.object_id: p_dup},
+                "AssemblyOrder": {ao_app.object_id: ao_app, ao_fm_mo.object_id: ao_fm_mo,
+                                  ao_fm.object_id: ao_fm},
+                "Batch": {},
+            },
+            {
+                "AssemblyOrder.makes": {
+                    ao_app.object_id: [(p_canon.object_id, "[]")],
+                    ao_fm_mo.object_id: [(p_dup.object_id, "[]")],
+                    ao_fm.object_id: [(p_fm.object_id, "[]")],
+                },
+            },
+            clusters_by_type={
+                "Product": [bv.Thing([p_canon, p_fm]), bv.Thing([p_dup])],
+                "AssemblyOrder": [bv.Thing([ao_app, ao_fm_mo, ao_fm])],
+            },
+        )
+        rows = list(bv.VIEWS["assembly_orders"].build(rd, self.AS_OF))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].values["product"], "Crown Mint Rinse")
+        self.assertEqual(rows[0].values["item_code"], "CG-104")
+        self.assertIsNotNone(rows[0].values["product_handle"])
+
+    def test_po_vendor_number_and_po_lines_bc_and_for_item_fallbacks(self) -> None:
+        from operating.pg import business_views_supply as bvs
+        sup = _rec("Supplier:portal.app_supplier:1", "Supplier", "portal.app_supplier",
+                   {"name": _cell("ChemCo"), "code": _cell("V-CHEM")})
+        prod = _rec("Product:portal.app_product:1", "Product", "portal.app_product",
+                    {"name": _cell("Glycerin"), "code": _cell("RM-GLY")})
+        po_portal = _rec("PurchaseOrder:portal.app_purchase_order:1", "PurchaseOrder",
+                         "portal.app_purchase_order", {
+                             "po_number": _cell("PO-PORTAL-1"),
+                             "currency": _cell("USD"),
+                             "status": _cell("Complete"),
+                         })
+        po_bc = _rec("PurchaseOrder:bc.purchase_orders:2", "PurchaseOrder",
+                     "bc.purchase_orders", {
+                         "po_number": _cell("PO-BC-2"),
+                         "currency": _cell("CAD"),
+                         "bc_status": _cell("Open"),
+                     })
+        ln_portal = _rec("PurchaseOrderLine:portal.app_purchase_order_line:1",
+                         "PurchaseOrderLine", "portal.app_purchase_order_line", {
+                             "ordered_quantity": _cell("10", num=Decimal("10"), unit="KG"),
+                             "unit_price": _cell("5.00", num=Decimal("5.00")),
+                             "line_total": _cell("50.00", num=Decimal("50.00")),
+                         })
+        ln_bc = _rec("PurchaseOrderLine:bc.purchase_order_lines:2",
+                     "PurchaseOrderLine", "bc.purchase_order_lines", {
+                         "ordered_quantity": _cell("20", num=Decimal("20"), unit="ea"),
+                         "bc_direct_unit_cost": _cell("3.50", num=Decimal("3.50"), currency="CAD"),
+                         "bc_amount_excluding_tax": _cell("70.00", num=Decimal("70.00"), currency="CAD"),
+                     })
+        ln_fm = _rec("PurchaseOrderLine:portal.fm_generated_purchase_order_item:3",
+                     "PurchaseOrderLine", "portal.fm_generated_purchase_order_item", {
+                         "ordered_quantity": _cell("5", num=Decimal("5")),
+                         "fm_item_cost": _cell("12.00", num=Decimal("12.00")),
+                     })
+
+        class _FakeRead:
+            need = None
+            promise = None
+            status = type("S", (), {"cls": "open", "reason": None})()
+
+        p1 = bvs.Purchase(bv.Thing([po_portal]), _FakeRead(), "unknown", "no_requested_date",
+                          None, set(), [(ln_portal.object_id, "[]"), (ln_fm.object_id, "[]")],
+                          bvs.Sources(), {})
+        p2 = bvs.Purchase(bv.Thing([po_bc]), _FakeRead(), "unknown", "no_requested_date",
+                          None, set(), [(ln_bc.object_id, "[]")], bvs.Sources(), {})
+        rd = _FakeReader(
+            {
+                "Supplier": {sup.object_id: sup},
+                "Product": {prod.object_id: prod},
+                "PurchaseOrder": {po_portal.object_id: po_portal, po_bc.object_id: po_bc},
+                "PurchaseOrderLine": {
+                    ln_portal.object_id: ln_portal,
+                    ln_bc.object_id: ln_bc,
+                    ln_fm.object_id: ln_fm,
+                },
+            },
+            {
+                "PurchaseOrder.ordered_from": {
+                    po_portal.object_id: [(sup.object_id, "[]")],
+                    po_bc.object_id: [(sup.object_id, "[]")],
+                },
+                "PurchaseOrderLine.for_item": {
+                    ln_portal.object_id: [(prod.object_id, "[]")],
+                    ln_bc.object_id: [(prod.object_id, "[]")],
+                    ln_fm.object_id: [(prod.object_id, "[]")],
+                },
+            },
+        )
+        rd._memos["purchase_orders"] = {"orders": {po_portal.object_id: p1, po_bc.object_id: p2}}
+
+        po_rows = {r.values["po_number"]: r
+                   for r in bv.VIEWS["purchase_orders"].build(rd, self.AS_OF)}
+        # Portal PO has no vendor_number prop -> falls back to linked Supplier.code
+        self.assertEqual(po_rows["PO-PORTAL-1"].values["vendor_number"], "V-CHEM")
+        # BC PO lines_total sums bc_amount_excluding_tax
+        self.assertEqual(po_rows["PO-BC-2"].values["lines_total"], Decimal("70.00"))
+        self.assertEqual(po_rows["PO-BC-2"].values["lines_total_currency"], "CAD")
+
+        line_rows = list(bv.VIEWS["purchase_order_lines"].build(rd, self.AS_OF))
+        by_oid = {r.objects[0]: r for r in line_rows}
+        # Portal line gets item_code via PurchaseOrderLine.for_item and uom from ordered_quantity.unit
+        self.assertEqual(by_oid[ln_portal.object_id].values["item_code"], "RM-GLY")
+        self.assertEqual(by_oid[ln_portal.object_id].values["uom"], "KG")
+        # BC line gets unit_price from bc_direct_unit_cost, line_total from bc_amount_excluding_tax, uom from ordered_quantity.unit
+        self.assertEqual(by_oid[ln_bc.object_id].values["unit_price"], Decimal("3.50"))
+        self.assertEqual(by_oid[ln_bc.object_id].values["line_total"], Decimal("70.00"))
+        self.assertEqual(by_oid[ln_bc.object_id].values["uom"], "EA")
+        # FM line gets unit_price from fm_item_cost
+        self.assertEqual(by_oid[ln_fm.object_id].values["unit_price"], Decimal("12.00"))
+        self.assertEqual(by_oid[ln_fm.object_id].values["unit_price_currency"], "USD")
+
+    def test_sales_order_lines_uom_falls_back_to_ordered_quantity_unit(self) -> None:
+        cust = _rec("Customer:portal.sage_ar_customer:1", "Customer",
+                    "portal.sage_ar_customer",
+                    {"name": _cell("Acme Corp"), "erp_code": _cell("ACME1")})
+        so = _rec("SalesOrder:portal.sage_oe_order_header:1", "SalesOrder",
+                  "portal.sage_oe_order_header", {
+                      "order_number": _cell("OR-500"),
+                      "order_date": _cell("2026-11-20"),
+                      "currency": _cell("CAD"),
+                  })
+        sol = _rec("SalesOrderLine:portal.sage_oe_order_detail:1", "SalesOrderLine",
+                   "portal.sage_oe_order_detail", {
+                       "sage_item_code": _cell("AC300"),
+                       "ordered_quantity": _cell("12", num=Decimal("12"), unit="cse"),
+                       "unit_price": _cell("10.00", num=Decimal("10.00"), currency="CAD"),
+                   })
+        rd = _FakeReader(
+            {"Customer": {cust.object_id: cust}, "Product": {}},
+            {"SalesOrder.ordered_by": {so.object_id: [(cust.object_id, "[]")]}},
+        )
+        fake_order = bv.Order(
+            thing=bv.Thing([so]),
+            status="open",
+            reason=None,
+            wanted=None,
+            value=None,
+            lines=[sol.object_id],
+            carrier=so,
+            reads={},
+            link_marks=set(),
+            basis="sage",
+            currency="CAD",
+            ordered_on=dt.date(2026, 11, 20),
+        )
+        rd._memos["sales_orders"] = {
+            "orders": {so.object_id: fake_order},
+            "lines": {sol.object_id: sol},
+        }
+        rows = list(bv._sales_order_lines(rd, self.AS_OF))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].values["uom"], "CSE")
+
+
+if __name__ == "__main__":
+    unittest.main()

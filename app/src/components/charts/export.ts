@@ -228,3 +228,17 @@ export function saveChartCsv(chart: ExportChart): void {
   const { columns, rows } = chartToTable(chart);
   saveCsv(columns, rows, chart.title || "Chart");
 }
+
+/** Pure: columns and rows formatted as tab-separated values for clean spreadsheet clipboard paste. */
+export function toTsv(columns: readonly string[], rows: readonly (readonly (string | number | null | undefined)[])[]): string {
+  const clean = (v: string | number | null | undefined) => {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+    return String(v).replace(/[\t\r\n]+/g, " ");
+  };
+  const lines = [columns.map(clean).join("\t")];
+  for (const row of rows) {
+    lines.push(columns.map((_, i) => clean(row[i])).join("\t"));
+  }
+  return lines.join("\n");
+}

@@ -33,6 +33,14 @@ export function noteBytes(key: string, n: number): void {
 let door: string | null = null; // the server's door value the kept reads were read under
 /** How long a value read ahead counts as current for the page it was read for. */
 export const AHEAD_FRESH_MS = 15_000;
+/** Optional synchronous fallback into api.ts's principal-scoped fresh/session cache so useRead
+ * paints on frame 0 even when another component or prefetcher populated the cache first. */
+export type FreshSeed = { value: unknown; at: number; fresh?: boolean };
+type FreshPeeker = (key: string, opts?: { allowSessionStorage?: boolean }) => FreshSeed | null;
+let freshPeeker: FreshPeeker | null = null;
+export function registerFreshPeeker(fn: FreshPeeker | null): void {
+  freshPeeker = fn;
+}
 onSessionReset(() => {
   kept.clear();
   ahead.clear();
@@ -162,6 +170,20 @@ export function readAhead(key: string, load: (signal: AbortSignal) => Promise<un
   p.then(gone, gone);
 }
 
+function initialRead<T>(key: string): { data: T | null; at: number | null } {
+  const k = keyOf(key);
+  const have = kept.get(k);
+  if (have !== undefined) {
+    const freshAhead = !have.shown && Date.now() - have.at < AHEAD_FRESH_MS;
+    return { data: have.value as T, at: freshAhead ? null : have.at };
+  }
+  const seed = freshPeeker?.(key, { allowSessionStorage: false });
+  if (seed) {
+    return { data: seed.value as T, at: seed.fresh ? null : seed.at };
+  }
+  return { data: null, at: null };
+}
+
 /**
  * A page's main read: the kept value shows at once and `load` reads it again; a new value
  * replaces it, an error shows as before (data read earlier is not passed off as current).
@@ -169,7 +191,10 @@ export function readAhead(key: string, load: (signal: AbortSignal) => Promise<un
  */
 export function useRead<T>(key: string, load: (signal: AbortSignal) => Promise<T>, on = true) {
   // `at`: when the shown answer was read, until the read behind it returns (then null)
-  const [state, setState] = useState<{ key: string; data: T | null; at: number | null }>(() => ({ key, data: keptRead<T>(key), at: keptRead<T>(key) === null ? null : keptAt(key) }));
+  const [state, setState] = useState<{ key: string; data: T | null; at: number | null }>(() => {
+    const init = initialRead<T>(key);
+    return { key, data: init.data, at: init.at };
+  });
   const [error, setError] = useState<unknown>(null);
   const [round, setRound] = useState(0);
   const loadRef = useRef(load);
@@ -180,20 +205,33 @@ export function useRead<T>(key: string, load: (signal: AbortSignal) => Promise<T
   // a new key paints its own kept value (or nothing), never the last key's
   let data = state.data;
   if (state.key !== key) {
-    data = keptRead<T>(key);
+    const init = initialRead<T>(key);
+    data = init.data;
     abortRetries.current = 0;
-    setState({ key, data, at: data === null ? null : keptAt(key) });
+    setState({ key, data: init.data, at: init.at });
   }
   useEffect(() => {
     if (!on) return;
     const ctl = new AbortController();
     setError(null);
     const k = keyOf(key);
-    const have = kept.get(k);
+    let have = kept.get(k);
     if (round === 0 && have && !have.shown && Date.now() - have.at < AHEAD_FRESH_MS) {
       // read ahead a moment ago and not shown yet: it is current, no second request
       have.shown = true;
       return;
+    }
+    if (round === 0 && !have) {
+      const seed = freshPeeker?.(key, { allowSessionStorage: false });
+      if (seed) {
+        keepRead(key, seed.value, true, undefined, seed.at);
+        have = kept.get(k);
+        if (seed.fresh) {
+          shownAt.current = seed.at;
+          setState((s) => (s.key === key && s.data === seed.value && s.at === null ? s : { key, data: seed.value as T, at: null }));
+          return;
+        }
+      }
     }
     if (have) have.shown = true;
     const began = epoch;

@@ -26,6 +26,7 @@ after ``AUTO_PAUSE_FAILURES`` consecutive failures; resuming, editing or running
 
 Evidence: isolated-fixture (``operating/tests/test_assist_workflows.py``); live-unverified."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 from contextlib import nullcontext
@@ -43,6 +44,7 @@ from typing import Any, Mapping, Optional, Sequence
 from operating import assist_job as aj
 from operating.card_text import mask_served
 from operating.recurring_instructions import EASTERN, WEEKDAYS
+from operating.crypto import app_seal
 
 LOG = logging.getLogger(__name__)
 TABLE = "assist.workflow_log"
@@ -50,8 +52,25 @@ WHATS = ("created", "updated", "paused", "resumed", "stopped", "run_now",
          "fired", "run_succeeded", "run_failed", "auto_paused")
 PERSON_WHATS = ("created", "updated", "paused", "resumed", "stopped", "run_now")
 TRIGGER_KINDS = ("schedule", "event", "manual")
-CADENCES = ("hourly", "daily", "weekdays", "weekly", "monthly")
-EVENT_KINDS = ("mail_from", "teams_from", "po_late", "mc_question", "qc_hold")
+AUTONOMY_MODES = ("off", "confirm", "auto")
+CADENCES = ("hourly", "daily", "weekdays", "weekly", "monthly", "custom_days")
+EVENT_KINDS = (
+    "mail_from",
+    "teams_from",
+    "po_late",
+    "mc_question",
+    "qc_hold",
+    "sales_order_created",
+    "shipment_posted",
+    "supplier_invoice_received",
+    "invoice_overdue",
+    "receipt_posted",
+    "batch_released",
+    "customer_change",
+    "sharepoint_updated",
+    "metric_threshold",
+    "custom",
+)
 SOURCE_KINDS = ("plain_language", "routine", "template")
 LIVE_JOB_STATES = frozenset({"queued", "running", "stopping"})
 BACKOFF_BASE_SECONDS = 300          # 5 minutes after 1st consecutive failure
@@ -193,13 +212,216 @@ def backoff_seconds(consecutive_failures: int) -> int:
 
 # ----------------------------------------------------------------------------- plain-language parser
 
-def _parse_clock(text: str) -> tuple[int, int, str]:
-    """Extract an optional leading clock time ('at 8 AM', '8:30 pm', '14:00') from ``text``."""
-    m = re.match(r"^\s*(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\b\s*[,;:-]?\s*", text, re.I)
+def normalize_autonomy_mode(value: Any, default: str = "confirm") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return default
+    if raw not in AUTONOMY_MODES:
+        raise ValueError(f"Autonomy mode must be one of {', '.join(AUTONOMY_MODES)}.")
+    return raw
+
+
+def _normalize_days(raw_days: Any) -> list[str]:
+    if not raw_days:
+        return []
+    if not isinstance(raw_days, (list, tuple, set)):
+        raise ValueError("Days must be a list of weekdays.")
+    seen: list[str] = []
+    for item in raw_days:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if not (0 <= item <= 6):
+                raise ValueError("Day index must be between 0 (Mon) and 6 (Sun).")
+            name = WEEKDAYS[item]
+        else:
+            key = str(item or "").strip().lower()
+            name = _DAY_ALIASES.get(key) or (key if key in WEEKDAYS else "")
+            if not name:
+                raise ValueError(f"Unknown weekday {item!r}.")
+        if name not in seen:
+            seen.append(name)
+    order = {d: i for i, d in enumerate(WEEKDAYS)}
+    seen.sort(key=lambda d: order[d])
+    return seen
+
+
+def _parse_hhmm(raw: Any) -> tuple[int, int]:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if not (0 <= raw <= 23):
+            raise ValueError("Hour must be between 0 and 23.")
+        return raw, 0
+    s = str(raw or "").strip()
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?$", s)
     if not m:
+        raise ValueError(f"Time {raw!r} must be HH:MM (24-hour ET).")
+    h, mi = int(m.group(1)), int(m.group(2) or 0)
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        raise ValueError("Time hour must be 0-23 and minute 0-59.")
+    return h, mi
+
+
+def _validate_active_window(raw: Any) -> Optional[dict[str, Any]]:
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("active_window must be an object with days and start/end hours.")
+    days = _normalize_days(raw.get("days"))
+    start_raw = raw.get("start") if raw.get("start") not in (None, "") else raw.get("start_hour")
+    end_raw = raw.get("end") if raw.get("end") not in (None, "") else raw.get("end_hour")
+    out: dict[str, Any] = {}
+    if days:
+        out["days"] = days
+    if start_raw is not None or end_raw is not None:
+        if start_raw is None or end_raw is None:
+            raise ValueError("Active window needs both a start and end time.")
+        sh, sm = _parse_hhmm(start_raw)
+        eh, em = _parse_hhmm(end_raw)
+        out["start"] = f"{sh:02d}:{sm:02d}"
+        out["end"] = f"{eh:02d}:{em:02d}"
+        out["start_hour"] = sh
+        out["end_hour"] = eh
+    return out or None
+
+
+def _validate_cooldown(raw: Any) -> Optional[int]:
+    if raw is None or raw == "":
+        return None
+    try:
+        mins = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Cooldown must be a whole number of minutes.") from exc
+    if mins < 0 or mins > 10080:
+        raise ValueError("Cooldown must be between 0 and 10080 minutes.")
+    return mins if mins > 0 else None
+
+
+def _format_clock(hour: int, minute: int) -> str:
+    h12 = hour % 12 or 12
+    mer = "AM" if hour < 12 else "PM"
+    return f"{h12}:{minute:02d} {mer}"
+
+
+def _format_days_short(days: Sequence[str]) -> str:
+    if not days:
+        return ""
+    norm = list(days)
+    if norm == list(WEEKDAYS[:5]):
+        return "Mon-Fri"
+    if norm == list(WEEKDAYS):
+        return "Daily"
+    return ", ".join(d[:3].capitalize() for d in norm)
+
+
+def _describe_active_window(aw_cfg: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    days = aw_cfg.get("days") or []
+    if days:
+        parts.append(_format_days_short(days))
+    if aw_cfg.get("start") and aw_cfg.get("end"):
+        sh, sm = _parse_hhmm(aw_cfg["start"])
+        eh, em = _parse_hhmm(aw_cfg["end"])
+        parts.append(f"{_format_clock(sh, sm)} to {_format_clock(eh, em)} ET")
+    return " ".join(parts)
+
+
+def in_active_window(trigger: Mapping[str, Any], at: dt.datetime) -> bool:
+    """True when ``at`` falls inside ``trigger['active_window']`` (US Eastern), or when no window is set."""
+    aw_cfg = trigger.get("active_window")
+    if not isinstance(aw_cfg, Mapping) or not aw_cfg:
+        return True
+    local = _as_utc(at).astimezone(EASTERN)
+    days = aw_cfg.get("days") or []
+    if days and WEEKDAYS[local.weekday()] not in days:
+        return False
+    start_raw = aw_cfg.get("start") if aw_cfg.get("start") not in (None, "") else aw_cfg.get("start_hour")
+    end_raw = aw_cfg.get("end") if aw_cfg.get("end") not in (None, "") else aw_cfg.get("end_hour")
+    if start_raw is not None and end_raw is not None:
+        sh, sm = _parse_hhmm(start_raw)
+        eh, em = _parse_hhmm(end_raw)
+        cur_mins = local.hour * 60 + local.minute
+        start_mins = sh * 60 + sm
+        end_mins = eh * 60 + em
+        if start_mins <= end_mins:
+            return start_mins <= cur_mins <= end_mins
+        # Overnight window (e.g. 20:00 to 06:00)
+        return cur_mins >= start_mins or cur_mins <= end_mins
+    return True
+
+
+def _parse_ampm_time(h_str: str, m_str: Optional[str], mer_str: Optional[str]) -> tuple[int, int]:
+    h = int(h_str)
+    m = int(m_str or 0)
+    mer = (mer_str or "").lower().replace(".", "")
+    if mer == "pm" and h < 12:
+        h += 12
+    elif mer == "am" and h == 12:
+        h = 0
+    return max(0, min(23, h)), max(0, min(59, m))
+
+
+def _extract_active_window(text: str) -> tuple[str, Optional[dict[str, Any]]]:
+    """Extract an optional active window like 'weekdays 8am-5pm' or 'between 8am and 5pm'."""
+    m = re.search(
+        r"(?:,?\s*(?:during|on|only\s+on)?\s*(weekdays?|mon(?:day)?\s*-\s*fri(?:day)?))?\s*"
+        r"(?:(?:between|from)\s+)?"
+        r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)\s*(?:-|to|and)\s*"
+        r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)",
+        text, re.I,
+    )
+    if not m:
+        return text, None
+    days_tok = (m.group(1) or "").strip().lower()
+    sh, sm = _parse_ampm_time(m.group(2), m.group(3), m.group(4))
+    eh, em = _parse_ampm_time(m.group(5), m.group(6), m.group(7))
+    aw_cfg: dict[str, Any] = {
+        "days": list(WEEKDAYS[:5]) if days_tok else [],
+        "start": f"{sh:02d}:{sm:02d}",
+        "end": f"{eh:02d}:{em:02d}",
+        "start_hour": sh,
+        "end_hour": eh,
+    }
+    stripped = (text[:m.start()] + " " + text[m.end():]).strip()
+    stripped = re.sub(r"\s{2,}", " ", stripped).strip(" ,;:-")
+    return stripped, aw_cfg
+
+
+def _extract_cooldown(text: str) -> tuple[str, Optional[int]]:
+    """Extract optional cooldown like 'max once per 4 hours' or 'at most once every 30 minutes'."""
+    m = re.search(
+        r",?\s*(?:at\s+most\s+once|max(?:imum)?\s+once|cooldown(?:\s+of)?)\s+(?:per|every)?\s*"
+        r"(\d+)?\s*(hours?|hrs?|minutes?|mins?|days?)\b",
+        text, re.I,
+    )
+    if not m:
+        return text, None
+    qty = max(1, int(m.group(1) or 1))
+    unit = m.group(2).lower()
+    mins = qty * 1440 if unit.startswith("d") else qty * 60 if unit.startswith("h") else qty
+    mins = min(10080, mins)
+    stripped = (text[:m.start()] + " " + text[m.end():]).strip()
+    stripped = re.sub(r"\s{2,}", " ", stripped).strip(" ,;:-")
+    return stripped, mins
+
+
+def _parse_clock(text: str) -> tuple[int, int, str]:
+    """Extract an optional leading clock time ('at 8 AM', 'morning at 8:30 AM', '8:30 pm',
+    '14:00') from ``text``."""
+    m = re.match(
+        r"^\s*(?:(?:morning|afternoon|evening|night)\s+)?"
+        r"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\b\s*[,;:-]?\s*",
+        text, re.I,
+    )
+    if not m:
+        # Handle bare "morning" / "afternoon" / "evening" right after "every weekday"
+        m_tod = re.match(r"^\s*(morning|afternoon|evening)\b\s*[,;:-]?\s*", text, re.I)
+        if m_tod:
+            tod = m_tod.group(1).lower()
+            default_h = 8 if tod == "morning" else 13 if tod == "afternoon" else 18
+            return default_h, 0, text[m_tod.end():]
         return 8, 0, text
     raw_h, raw_m, mer = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower().replace(".", "")
-    if not mer and not m.group(2) and not re.match(r"^\s*at\b", text, re.I):
+    if not mer and not m.group(2) and not re.match(
+        r"^\s*(?:(?:morning|afternoon|evening|night)\s+)?at\b", text, re.I
+    ):
         return 8, 0, text        # bare number without 'at' or am/pm is probably part of the instruction
     if mer == "pm" and raw_h < 12:
         raw_h += 12
@@ -228,13 +450,115 @@ def _stitch_instruction(before: str, after: str, fallback: str) -> str:
     return _clean_instruction(combined, fallback)
 
 
+_DAY_PAT = (
+    r"mon(?:day)?s?|tue(?:s|sday)?s?|wed(?:s|nesday)?s?|"
+    r"thu(?:r|rs|rsday)?s?|fri(?:day)?s?|sat(?:urday)?s?|sun(?:day)?s?"
+)
+
+
+def _extract_schedule(work: str) -> tuple[str, Optional[dict[str, Any]]]:
+    """Extract an explicit schedule phrase (hourly, weekly, weekdays, daily, monthly,
+    'every weekday morning at 8:30 AM', etc.) anywhere in ``work`` and return
+    ``(remaining_text, schedule_trigger)``."""
+    m_hr = re.search(r"\b(?:hourly|every\s+(?:(\d+)\s+)?hours?)\b", work, re.I)
+    if m_hr:
+        every_h = max(1, int(m_hr.group(1) or 1))
+        rest = _stitch_instruction(work[:m_hr.start()], work[m_hr.end():], work)
+        return rest, {"cadence": "hourly", "every_hours": every_h}
+
+    # guard-ok: explicit user-typed schedule syntax, confirmed in UI form
+    m_sched = re.search(
+        r"\b(?:"
+        r"weekly\s+on\s+(" + _DAY_PAT + r")|"
+        r"every\s+(working\s+day|weekdays?|morning|day|week|month|" + _DAY_PAT + r")"
+        r")\b",
+        work, re.I,
+    )
+    if not m_sched:
+        m_sched = re.search(r"\b(daily|weekdays|weekly|monthly)\b", work, re.I)
+    if not m_sched:
+        m_sched = re.search(
+            r"\b(" + _DAY_PAT + r")(?=\s+(?:(?:morning|afternoon|evening)\s+)?(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b)",
+            work, re.I,
+        )
+    if not m_sched:
+        return work, None
+
+    token = next((g for g in m_sched.groups() if g), "").lower().strip()
+    before = work[:m_sched.start()]
+    after = work[m_sched.end():]
+    day = 1
+    if token in ("month", "monthly"):
+        m_dom = re.match(r"^\s*(?:on\s+(?:the\s+|day\s+)?)?(\d{1,2})(?:st|nd|rd|th)?\b(.*)$", after, re.I)
+        if m_dom and 1 <= int(m_dom.group(1)) <= 28:
+            day = int(m_dom.group(1))
+            after = m_dom.group(2) or ""
+    hour, minute, rest_after = _parse_clock(after)
+    if rest_after == after and before:
+        m_pre_clock = re.search(
+            r"\s*\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\s*$",
+            before, re.I,
+        )
+        if m_pre_clock:
+            ph, pm, _ = _parse_clock(m_pre_clock.group(0))
+            hour, minute = ph, pm
+            before = before[:m_pre_clock.start()]
+    rest = _stitch_instruction(before, rest_after, work)
+    if token in _DAY_ALIASES:
+        trig: dict[str, Any] = {"cadence": "weekly", "weekday": _DAY_ALIASES[token], "hour": hour, "minute": minute}
+    elif token in ("weekday", "weekdays", "working day"):
+        trig = {"cadence": "weekdays", "hour": hour, "minute": minute}
+    elif token in ("day", "daily", "morning"):
+        trig = {"cadence": "daily", "hour": hour, "minute": minute}
+    elif token in ("week", "weekly"):
+        trig = {"cadence": "weekly", "weekday": "monday", "hour": hour, "minute": minute}
+    else:
+        trig = {"cadence": "monthly", "day": day, "hour": hour, "minute": minute}
+    return rest, trig
+
+
 def parse_plain_language(text: str) -> dict[str, Any]:
     """Parse a user's plain-language workflow description into a structured trigger, instruction and name.
     Matches schedule phrases and event triggers anywhere in the prompt (leading, mid-sentence, or
-    trailing), so the form shows the parsed trigger for review before saving."""
+    trailing), and preserves BOTH when a prompt specifies a schedule plus a condition."""
     raw = " ".join(str(text or "").split())
     if not raw:
         raise ValueError("Say what the workflow should do.")
+
+    work, active_window = _extract_active_window(raw)
+    work, cooldown_minutes = _extract_cooldown(work)
+    if not work:
+        work = raw
+
+    # Extract any schedule first so prompts with BOTH a schedule and an event condition
+    # (e.g. "Alert me every weekday morning at 8:30 AM when any PO is > 3 days late")
+    # preserve both the schedule and the condition cleanly.
+    work_no_sched, sched_trig = _extract_schedule(work)
+    event_work = work_no_sched if sched_trig is not None else work
+
+    def _finish(name: str, trigger_kind: str, trigger: dict[str, Any], instruction: str) -> dict[str, Any]:
+        trig = dict(trigger)
+        if active_window:
+            trig["active_window"] = active_window
+        if cooldown_minutes:
+            trig["cooldown_minutes"] = cooldown_minutes
+        return {
+            "name": name,
+            "trigger_kind": trigger_kind,
+            "trigger": trig,
+            "instruction": instruction,
+            "trigger_summary": describe_trigger(trigger_kind, trig),
+            "autonomy_mode": "confirm",
+        }
+
+    def _finish_event(label: str, event_trig: dict[str, Any], instr: str) -> dict[str, Any]:
+        if sched_trig is not None:
+            combined = dict(sched_trig)
+            combined["condition"] = dict(event_trig)
+            clean_instr = _clean_instruction(work_no_sched, work)
+            summary = describe_trigger("schedule", combined)
+            return _finish(f"{summary}: {clean_instr}", "schedule", combined, clean_instr)
+        return _finish(label, "event", event_trig, instr)
 
     # 1. Event: new Teams message from X [about Y], or "when X messages on Teams"
     # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
@@ -243,24 +567,23 @@ def parse_plain_language(text: str) -> dict[str, Any]:
         r"([^\s,;]+(?:\s+(?!about\b|with\s+subject\b|arrives\b|comes\s+in\b)[^\s,;]+)*)"
         r"(?:\s+(?:about|with\s+subject)\s+([^,;]+?))?"
         r"(?:\s+(?:arrives|comes\s+in))?(?=\s*[,;:-]|\s*$)",
-        raw, re.I,
+        event_work, re.I,
     )
     if not m_teams:
         m_teams = re.search(
             r"\b(?:when|whenever|if)\s+([^\s,;]+(?:\s+(?!messages?\b|pings?\b|writes?\b|chats?\b)[^\s,;]+){0,2})\s+"
             r"(?:messages?|pings?|writes?|chats?)\s+(?:me\s+)?(?:on|in)\s+teams"
             r"(?:\s+(?:about|with\s+subject)\s+([^,;]+?))?(?=\s*[,;:-]|\s*$)",
-            raw, re.I,
+            event_work, re.I,
         )
     if m_teams:
         sender = m_teams.group(1).strip().rstrip(".,;:")
         subject = (m_teams.group(2) or "").strip()
-        instr = _stitch_instruction(raw[:m_teams.start()], raw[m_teams.end():], raw)
+        instr = _stitch_instruction(event_work[:m_teams.start()], event_work[m_teams.end():], event_work)
         trig: dict[str, Any] = {"event": "teams_from", "sender": sender}
         if subject:
             trig["subject"] = subject
-        return {"name": f"When a Teams message arrives from {sender}", "trigger_kind": "event", "trigger": trig,
-                "instruction": instr, "trigger_summary": describe_trigger("event", trig)}
+        return _finish_event(f"When a Teams message arrives from {sender}", trig, instr)
 
     # 1b. Event: new mail from X [about Y], or "when Croda emails [about Y]"
     # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
@@ -269,150 +592,257 @@ def parse_plain_language(text: str) -> dict[str, Any]:
         r"([^\s,;]+(?:\s+(?!about\b|with\s+subject\b|arrives\b|comes\s+in\b)[^\s,;]+)*)"
         r"(?:\s+(?:about|with\s+subject)\s+([^,;]+?))?"
         r"(?:\s+(?:arrives|comes\s+in))?(?=\s*[,;:-]|\s*$)",
-        raw, re.I,
+        event_work, re.I,
     )
     if not m_mail:
         m_mail = re.search(
             r"\b(?:when|whenever|if)\s+([^\s,;]+(?:\s+(?!e-?mails?\b|sends?\b)[^\s,;]+){0,2})\s+"
             r"(?:e-?mails?(?:\s+me|\s+us)?|sends?\s+(?:an?\s+)?e-?mail)"
             r"(?:\s+(?:about|with\s+subject)\s+([^,;]+?))?(?=\s*[,;:-]|\s*$)",
-            raw, re.I,
+            event_work, re.I,
         )
     if m_mail:
         sender = m_mail.group(1).strip().rstrip(".,;:")
         subject = (m_mail.group(2) or "").strip()
-        instr = _stitch_instruction(raw[:m_mail.start()], raw[m_mail.end():], raw)
+        instr = _stitch_instruction(event_work[:m_mail.start()], event_work[m_mail.end():], event_work)
         trig = {"event": "mail_from", "sender": sender}
         if subject:
             trig["subject"] = subject
-        return {"name": f"When mail arrives from {sender}", "trigger_kind": "event", "trigger": trig,
-                "instruction": instr, "trigger_summary": describe_trigger("event", trig)}
+        return _finish_event(f"When mail arrives from {sender}", trig, instr)
 
-    # 2. Event: PO goes late (anywhere in the prompt)
+    # 2. Event: PO goes late (including "any PO more than 3 days late" / "> 3 days late")
     # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
     m_po = re.search(
         r"\b(?:when|whenever|if)\s+(?:a|any)\s+(?:po|purchase\s+order)\s+(?:from\s+([^,;]+?)\s+)?"
-        r"(?:goes|is|becomes)\s+(?:late|overdue|past\s+due)(?=\s*[,;:-]|\s*$)",
-        raw, re.I,
+        r"(?:goes|is|becomes)\s+(?:(?:more\s+than|over|>=?)\s*(\d+)\s+days?\s+)?(?:late|overdue|past\s+due)(?=\s*[,;:-]|\s*$)",
+        event_work, re.I,
     )
     if m_po:
         supplier = (m_po.group(1) or "").strip()
-        instr = _stitch_instruction(raw[:m_po.start()], raw[m_po.end():], raw)
+        days_late = int(m_po.group(2)) if m_po.group(2) else None
+        instr = _stitch_instruction(event_work[:m_po.start()], event_work[m_po.end():], event_work)
         trig = {"event": "po_late"}
         if supplier:
             trig["supplier"] = supplier
+        if days_late and days_late > 0:
+            trig["days_late"] = days_late
         label = f"When a PO from {supplier} goes late" if supplier else "When a PO goes late"
-        return {"name": label, "trigger_kind": "event", "trigger": trig,
-                "instruction": instr, "trigger_summary": describe_trigger("event", trig)}
+        return _finish_event(label, trig, instr)
+
+    m_po_days = re.search(
+        r"\b(?:any\s+|all\s+)?(?:po|pos|purchase\s+orders?)\s+(?:is\s+|are\s+)?(?:more\s+than|over|>=?)\s*(\d+)\s+days?\s+(?:late|overdue|past\s+due)\b",
+        event_work, re.I,
+    )
+    if m_po_days:
+        days_late = max(1, int(m_po_days.group(1)))
+        trig = {"event": "po_late", "days_late": days_late}
+        return _finish_event(f"Follow up on POs more than {days_late} days late", trig, _clean_instruction(event_work, event_work))
 
     # 3. Event: MC question arrives (anywhere in the prompt)
     # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
     m_mc = re.search(
         r"\b(?:when|whenever|if)\s+(?:an?\s+)?(?:mc|mission\s+control)\s+question\s+"
         r"(?:arrives|is\s+asked|comes\s+in)(?=\s*[,;:-]|\s*$)",
-        raw, re.I,
+        event_work, re.I,
     )
     if m_mc:
-        instr = _stitch_instruction(raw[:m_mc.start()], raw[m_mc.end():], raw)
+        instr = _stitch_instruction(event_work[:m_mc.start()], event_work[m_mc.end():], event_work)
         trig = {"event": "mc_question"}
-        return {"name": "When a Mission Control question arrives", "trigger_kind": "event", "trigger": trig,
-                "instruction": instr, "trigger_summary": describe_trigger("event", trig)}
+        return _finish_event("When a Mission Control question arrives", trig, instr)
 
-    # 3b. Event: QC hold (anywhere in the prompt, including "watch for any QC hold")
+    # 3b. Event: QC hold (anywhere in the prompt, including "watch Teams & mail for QC hold")
     # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
     m_qc = re.search(
-        r"\b(?:when|whenever|if|watch\s+for|monitor\s+for|alert(?:\s+me)?\s+(?:on|for))\s+(?:a|any|new)?\s*"
-        r"(?:(?:qc|quality)\s+holds?(?:\s+(?:on|for)\s+([^,;]+?))?(?:\s+(?:arrives?|happens?|occurs?|is\s+placed|is\s+opened))?|"
+        r"\b(?:when|whenever|if|watch(?:\s+[\w\s&/]{1,32})?\s+for|monitor(?:\s+[\w\s&/]{1,32})?\s+for|alert(?:\s+me)?\s+(?:on|for))\s+(?:a|any|new)?\s*"
+        r"(?:(?:qc|quality)\s+holds?(?:\s+escalations?)?(?:\s+(?:on|for)\s+([^,;]+?))?(?:\s+(?:arrives?|happens?|occurs?|is\s+placed|is\s+opened))?|"
         r"(?:batch|lot)(?:\s+of\s+([^,;]+?))?\s+(?:goes|is\s+put)\s+on\s+(?:qc|quality)\s+hold)"
         r"(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
-        raw, re.I,
+        event_work, re.I,
     )
     if m_qc:
         product = (m_qc.group(1) or m_qc.group(2) or "").strip()
-        instr = _stitch_instruction(raw[:m_qc.start()], raw[m_qc.end():], raw)
+        instr = _stitch_instruction(event_work[:m_qc.start()], event_work[m_qc.end():], event_work)
         trig = {"event": "qc_hold"}
         if product:
             trig["product"] = product
         label = f"When a QC hold occurs on {product}" if product else "When a batch goes on QC hold"
-        return {"name": label, "trigger_kind": "event", "trigger": trig,
-                "instruction": instr, "trigger_summary": describe_trigger("event", trig)}
+        return _finish_event(label, trig, instr)
 
-    # 4. Schedule: hourly / every N hours (anywhere in the prompt)
-    m_hr = re.search(r"\b(?:hourly|every\s+(?:(\d+)\s+)?hours?)\b", raw, re.I)
-    if m_hr:
-        every_h = max(1, int(m_hr.group(1) or 1))
-        instr = _stitch_instruction(raw[:m_hr.start()], raw[m_hr.end():], raw)
-        trig = {"cadence": "hourly", "every_hours": every_h}
-        return {"name": f"{describe_trigger('schedule', trig)}: {instr}", "trigger_kind": "schedule",
-                "trigger": trig, "instruction": instr, "trigger_summary": describe_trigger("schedule", trig)}
+    # 3c. Business record events: sales order created, shipment posted,
+    #     supplier invoice received, invoice overdue, receipt posted, batch released,
+    #     SharePoint document updated, metric / threshold alert.
+    # guard-ok: explicit user-typed workflow trigger syntax, confirmed in UI form
+    m_so = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*(?:sales\s+order|so)\s+"
+        r"(?:(?:for|from)\s+([^,;]+?)\s+)?(?:is\s+)?(?:created|booked|entered|placed)"
+        r"(?:\s+(?:for|from)\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
+    )
+    if m_so:
+        customer = (m_so.group(1) or m_so.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_so.start()], event_work[m_so.end():], event_work)
+        trig = {"event": "sales_order_created"}
+        if customer:
+            trig["customer"] = customer
+        label = f"When a sales order is created for {customer}" if customer else "When a sales order is created"
+        return _finish_event(label, trig, instr)
 
-    # 5. Schedule: prefer explicit multi-word schedule phrases first ("weekly on friday",
-    #    "every monday", "every weekday", "every morning", ...) before bare cadence words
-    #    ("daily", "weekdays", "weekly", "monthly") so e.g. "Send weekly scorecard weekly on
-    #    friday at 4pm" binds to "weekly on friday at 4pm" instead of the adjective "weekly".
-    # guard-ok: explicit user-typed schedule syntax, confirmed in UI form
-    _DAY_PAT = (
-        r"mon(?:day)?s?|tue(?:s|sday)?s?|wed(?:s|nesday)?s?|"
-        r"thu(?:r|rs|rsday)?s?|fri(?:day)?s?|sat(?:urday)?s?|sun(?:day)?s?"
+    m_ship = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*shipment\s+"
+        r"(?:(?:for|to)\s+([^,;]+?)\s+)?(?:is\s+)?(?:posted|shipped|dispatched)"
+        r"(?:\s+(?:for|to)\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
     )
-    m_sched = re.search(
-        r"\b(?:"
-        r"weekly\s+on\s+(" + _DAY_PAT + r")|"
-        r"every\s+(working\s+day|weekdays?|morning|day|week|month|" + _DAY_PAT + r")"
-        r")\b",
-        raw, re.I,
+    if m_ship:
+        customer = (m_ship.group(1) or m_ship.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_ship.start()], event_work[m_ship.end():], event_work)
+        trig = {"event": "shipment_posted"}
+        if customer:
+            trig["customer"] = customer
+        label = f"When a shipment is posted for {customer}" if customer else "When a shipment is posted"
+        return _finish_event(label, trig, instr)
+
+    m_sinv = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*(?:supplier|vendor|ap)\s+invoice\s+"
+        r"(?:from\s+([^,;]+?)\s+)?(?:is\s+)?(?:received|arrives|posted)"
+        r"(?:\s+from\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
     )
-    if not m_sched:
-        m_sched = re.search(r"\b(daily|weekdays|weekly|monthly)\b", raw, re.I)
-    if m_sched:
-        token = next((g for g in m_sched.groups() if g), "").lower().strip()
-        before = raw[:m_sched.start()]
-        after = raw[m_sched.end():]
-        day = 1
-        if token in ("month", "monthly"):
-            m_dom = re.match(r"^\s*(?:on\s+(?:the\s+|day\s+)?)?(\d{1,2})(?:st|nd|rd|th)?\b(.*)$", after, re.I)
-            if m_dom and 1 <= int(m_dom.group(1)) <= 28:
-                day = int(m_dom.group(1))
-                after = m_dom.group(2) or ""
-        hour, minute, rest_after = _parse_clock(after)
-        # Also check for a clock time right before the schedule token (e.g. "at 8am every weekday")
-        if rest_after == after and before:
-            m_pre_clock = re.search(
-                r"\s*\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\s*$",
-                before, re.I,
-            )
-            if m_pre_clock:
-                ph, pm, _ = _parse_clock(m_pre_clock.group(0))
-                hour, minute = ph, pm
-                before = before[:m_pre_clock.start()]
-        instr = _stitch_instruction(before, rest_after, raw)
-        if token in _DAY_ALIASES:
-            trig = {"cadence": "weekly", "weekday": _DAY_ALIASES[token], "hour": hour, "minute": minute}
-        elif token in ("weekday", "weekdays", "working day"):
-            trig = {"cadence": "weekdays", "hour": hour, "minute": minute}
-        elif token in ("day", "daily", "morning"):
-            trig = {"cadence": "daily", "hour": hour, "minute": minute}
-        elif token in ("week", "weekly"):
-            trig = {"cadence": "weekly", "weekday": "monday", "hour": hour, "minute": minute}
-        else:
-            trig = {"cadence": "monthly", "day": day, "hour": hour, "minute": minute}
-        summary = describe_trigger("schedule", trig)
-        return {"name": f"{summary}: {instr}", "trigger_kind": "schedule", "trigger": trig,
-                "instruction": instr, "trigger_summary": summary}
+    if m_sinv:
+        supplier = (m_sinv.group(1) or m_sinv.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_sinv.start()], event_work[m_sinv.end():], event_work)
+        trig = {"event": "supplier_invoice_received"}
+        if supplier:
+            trig["supplier"] = supplier
+        label = f"When a supplier invoice arrives from {supplier}" if supplier else "When a supplier invoice is received"
+        return _finish_event(label, trig, instr)
+
+    m_inv_od = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|an|any)?\s*(?:customer\s+)?invoice\s+"
+        r"(?:(?:for|from)\s+([^,;]+?)\s+)?(?:goes|is|becomes)\s+(?:overdue|past\s+due|late)"
+        r"(?:\s+(?:for|from)\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
+    )
+    if m_inv_od:
+        customer = (m_inv_od.group(1) or m_inv_od.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_inv_od.start()], event_work[m_inv_od.end():], event_work)
+        trig = {"event": "invoice_overdue"}
+        if customer:
+            trig["customer"] = customer
+        label = f"When an invoice goes overdue for {customer}" if customer else "When a customer invoice goes overdue"
+        return _finish_event(label, trig, instr)
+
+    m_rcpt = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*(?:purchase\s+|po\s+)?receipt\s+"
+        r"(?:from\s+([^,;]+?)\s+)?(?:is\s+)?(?:posted|received|recorded)"
+        r"(?:\s+from\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
+    )
+    if m_rcpt:
+        supplier = (m_rcpt.group(1) or m_rcpt.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_rcpt.start()], event_work[m_rcpt.end():], event_work)
+        trig = {"event": "receipt_posted"}
+        if supplier:
+            trig["supplier"] = supplier
+        label = f"When a receipt is posted from {supplier}" if supplier else "When a purchase receipt is posted"
+        return _finish_event(label, trig, instr)
+
+    m_rel = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*(?:batch|lot)\s+"
+        r"(?:(?:of|for)\s+([^,;]+?)\s+)?(?:is\s+)?released(?:\s+(?:from\s+qc|by\s+qc))?"
+        r"(?:\s+(?:of|for)\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
+    )
+    if m_rel:
+        product = (m_rel.group(1) or m_rel.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_rel.start()], event_work[m_rel.end():], event_work)
+        trig = {"event": "batch_released"}
+        if product:
+            trig["product"] = product
+        label = f"When a batch of {product} is released" if product else "When a batch is released from QC"
+        return _finish_event(label, trig, instr)
+
+    m_sp = re.search(
+        r"\b(?:when|whenever|if)\s+(?:a|any|new)?\s*sharepoint\s+(?:doc(?:ument)?|file|folder)\s*"
+        r"(?:(?:in|for|matching|about)\s+([^,;]+?)\s+)?(?:is\s+)?(?:updated|changed|uploaded|added)"
+        r"(?:\s+(?:in|for|matching|about)\s+([^,;]+?))?(?=\s*(?:[,;:-]|\band\b|\bthen\b)|\s*$)",
+        event_work, re.I,
+    )
+    if m_sp:
+        kw = (m_sp.group(1) or m_sp.group(2) or "").strip()
+        instr = _stitch_instruction(event_work[:m_sp.start()], event_work[m_sp.end():], event_work)
+        trig = {"event": "sharepoint_updated"}
+        if kw:
+            trig["keyword"] = kw
+        label = f"When SharePoint updates ({kw})" if kw else "When a SharePoint document updates"
+        return _finish_event(label, trig, instr)
+
+    m_metric = re.search(
+        r"\b(?:alert(?:\s+me)?\s+)?(?:when|whenever|if)\s+(.+?)\s+"
+        r"(drops?|falls?|rises?|increases?|exceeds?|goes\s+(?:over|above|below|under))\s+"
+        r"(?:by\s+|over\s+|above\s+|below\s+|under\s+)?(\d+(?:\.\d+)?%?|\$[\d,]+(?:\.\d+)?)",
+        event_work, re.I,
+    )
+    if m_metric:
+        metric_desc = m_metric.group(1).strip()
+        verb = m_metric.group(2).strip().lower()
+        threshold = m_metric.group(3).strip()
+        op = "lt" if any(w in verb for w in ("drop", "fall", "below", "under")) else "gt"
+        trig = {"event": "metric_threshold", "metric": metric_desc, "operator": op, "threshold": threshold}
+        return _finish_event(f"Metric alert: {metric_desc} ({threshold})", trig, _clean_instruction(event_work, event_work))
+
+    # Generic custom condition ("when <anything>, <do something>" / "whenever <anything>, <do something>")
+    # Mission Control approvals stay in Mission Control itself and are never workflow event triggers.
+    m_custom = re.match(
+        r"^\s*(?:when|whenever|if)\s+([^,;:\n]{6,220}?)\s*(?:,|;|\bthen\b)\s*(.+)$",
+        event_work, re.I,
+    )
+    if m_custom and sched_trig is None:
+        cond = m_custom.group(1).strip()
+        instr = m_custom.group(2).strip()
+        if cond and instr and not re.search(r"\bapproval\b", cond, re.I):
+            trig = {"event": "custom", "condition": cond, "check_every_hours": 1}
+            return _finish_event(f"When {cond}", trig, instr)
+
+    # 4 & 5. Schedule only (no event condition)
+    if sched_trig is not None:
+        summary = describe_trigger("schedule", sched_trig)
+        return _finish(f"{summary}: {work_no_sched}", "schedule", sched_trig, work_no_sched)
 
     # 6. On demand fallback (no schedule or event phrase recognized)
-    return {"name": raw, "trigger_kind": "manual", "trigger": {}, "instruction": raw,
-            "trigger_summary": describe_trigger("manual", {})}
+    return _finish(raw, "manual", {}, raw)
 
 
 def describe_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> str:
     if trigger_kind == "manual":
         return "On demand"
+    suffix_parts: list[str] = []
+    aw_cfg = trigger.get("active_window")
+    if isinstance(aw_cfg, Mapping) and aw_cfg:
+        aw_desc = _describe_active_window(aw_cfg)
+        if aw_desc:
+            suffix_parts.append(aw_desc)
+    cd = trigger.get("cooldown_minutes")
+    if isinstance(cd, int) and cd > 0:
+        if cd % 60 == 0:
+            hrs = cd // 60
+            suffix_parts.append(f"max once per {hrs}h")
+        else:
+            suffix_parts.append(f"max once per {cd}m")
+    suffix = (" · " + " · ".join(suffix_parts)) if suffix_parts else ""
+
     if trigger_kind == "schedule":
+        cond = trigger.get("condition")
+        cond_suffix = ""
+        if isinstance(cond, Mapping) and cond.get("event"):
+            cond_desc = describe_trigger("event", cond)
+            if cond_desc:
+                cond_suffix = f" · {cond_desc}"
         cadence = str(trigger.get("cadence") or "daily")
         if cadence == "hourly":
             n = int(trigger.get("every_hours") or 1)
-            return "Every hour" if n == 1 else f"Every {n} hours"
+            base = "Every hour" if n == 1 else f"Every {n} hours"
+            return base + cond_suffix + suffix
         hour = int(trigger.get("hour", 8))
         minute = int(trigger.get("minute", 0))
         h12 = hour % 12 or 12
@@ -420,49 +850,120 @@ def describe_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> str:
         clock = f"{h12}:{minute:02d} {mer} ET"
         if cadence == "weekly":
             wd = str(trigger.get("weekday") or "monday").capitalize()
-            return f"Every {wd} at {clock}"
+            return f"Every {wd} at {clock}" + cond_suffix + suffix
         if cadence == "weekdays":
-            return f"Every weekday at {clock}"
+            return f"Every weekday at {clock}" + cond_suffix + suffix
+        if cadence == "custom_days":
+            days = _format_days_short(trigger.get("days") or [])
+            return f"{days or 'Custom days'} at {clock}" + cond_suffix + suffix
         if cadence == "monthly":
             day = int(trigger.get("day") or 1)
-            return f"Monthly (day {day}) at {clock}"
-        return f"Every day at {clock}"
+            return f"Monthly (day {day}) at {clock}" + cond_suffix + suffix
+        return f"Every day at {clock}" + cond_suffix + suffix
     if trigger_kind == "event":
         ev = str(trigger.get("event") or "")
+        base = "Custom trigger"
         if ev == "mail_from":
             sender = str(trigger.get("sender") or "").strip()
             subj = str(trigger.get("subject") or "").strip()
+            kw = str(trigger.get("keyword") or "").strip()
             parts = []
             if sender:
                 parts.append(f"from {sender}")
-            if subj:
-                parts.append(f"about \"{subj}\"")
-            return "When mail arrives " + " ".join(parts) if parts else "When matching mail arrives"
-        if ev == "teams_from":
+            if subj or kw:
+                parts.append(f'about "{subj or kw}"')
+            base = "When mail arrives " + " ".join(parts) if parts else "When matching mail arrives"
+        elif ev == "teams_from":
             sender = str(trigger.get("sender") or "").strip()
             subj = str(trigger.get("subject") or "").strip()
+            kw = str(trigger.get("keyword") or "").strip()
             parts = []
             if sender:
                 parts.append(f"from {sender}")
-            if subj:
-                parts.append(f"about \"{subj}\"")
-            return "When a Teams message arrives " + " ".join(parts) if parts else "When a matching Teams message arrives"
-        if ev == "po_late":
+            if subj or kw:
+                parts.append(f'about "{subj or kw}"')
+            base = "When a Teams message arrives " + " ".join(parts) if parts else "When a matching Teams message arrives"
+        elif ev == "po_late":
             sup = str(trigger.get("supplier") or "").strip()
-            return f"When a PO from {sup} goes late" if sup else "When any PO goes late"
-        if ev == "mc_question":
-            return "When a Mission Control question arrives"
-        if ev == "qc_hold":
+            days_late = trigger.get("days_late")
+            if sup and days_late:
+                base = f"When a PO from {sup} is over {days_late}d late"
+            elif sup:
+                base = f"When a PO from {sup} goes late"
+            elif days_late:
+                base = f"When any PO is over {days_late}d late"
+            else:
+                base = "When any PO goes late"
+        elif ev == "mc_question":
+            base = "When a Mission Control question arrives"
+        elif ev == "qc_hold":
             prod = str(trigger.get("product") or "").strip()
-            return f"When a batch of {prod} goes on QC hold" if prod else "When any batch goes on QC hold"
+            base = f"When a batch of {prod} goes on QC hold" if prod else "When any batch goes on QC hold"
+        elif ev == "sales_order_created":
+            cust = str(trigger.get("customer") or "").strip()
+            base = f"When a sales order for {cust} is created" if cust else "When any sales order is created"
+        elif ev == "customer_change":
+            cust = str(trigger.get("customer") or "").strip()
+            base = f"When {cust} order activity changes" if cust else "When a customer or sales order changes"
+        elif ev == "shipment_posted":
+            cust = str(trigger.get("customer") or "").strip()
+            base = f"When a shipment for {cust} is posted" if cust else "When any shipment is posted"
+        elif ev == "supplier_invoice_received":
+            sup = str(trigger.get("supplier") or "").strip()
+            base = f"When an invoice from {sup} arrives" if sup else "When any supplier invoice arrives"
+        elif ev == "invoice_overdue":
+            cust = str(trigger.get("customer") or "").strip()
+            base = f"When an invoice for {cust} goes overdue" if cust else "When any invoice goes overdue"
+        elif ev == "receipt_posted":
+            sup = str(trigger.get("supplier") or "").strip()
+            base = f"When a receipt from {sup} is posted" if sup else "When any PO receipt is posted"
+        elif ev == "batch_released":
+            prod = str(trigger.get("product") or "").strip()
+            base = f"When a batch of {prod} is released" if prod else "When any batch is released"
+        elif ev == "sharepoint_updated":
+            kw = str(trigger.get("keyword") or trigger.get("folder") or "").strip()
+            base = f"When SharePoint updates ({kw})" if kw else "When a SharePoint document updates"
+        elif ev == "metric_threshold":
+            metric = str(trigger.get("metric") or trigger.get("keyword") or "").strip()
+            thresh = str(trigger.get("threshold") or "").strip()
+            if metric and thresh:
+                base = f"When {metric} crosses {thresh}"
+            elif metric:
+                base = f"When {metric} crosses threshold"
+            else:
+                base = "When a metric crosses threshold"
+        elif ev == "custom":
+            cond = str(trigger.get("condition") or "").strip()
+            every_h = int(trigger.get("check_every_hours") or 1)
+            cad = "checked hourly" if every_h == 1 else f"checked every {every_h}h"
+            base = f"When: {cond} ({cad})" if cond else f"Custom condition ({cad})"
+        return base + suffix
     return "Custom trigger"
+
+
+def _attach_common_trigger_opts(out: dict[str, Any], trigger: Mapping[str, Any]) -> dict[str, Any]:
+    aw_cfg = _validate_active_window(trigger.get("active_window"))
+    if aw_cfg:
+        out["active_window"] = aw_cfg
+    cd = _validate_cooldown(trigger.get("cooldown_minutes"))
+    if cd:
+        out["cooldown_minutes"] = cd
+    filters = trigger.get("filters")
+    if isinstance(filters, Mapping):
+        clean_filters = {str(k).strip(): str(v).strip() for k, v in filters.items() if str(k).strip() and str(v or "").strip()}
+        if clean_filters:
+            out["filters"] = clean_filters
+    cond = trigger.get("condition")
+    if isinstance(cond, Mapping) and str(cond.get("event") or "").strip() in EVENT_KINDS:
+        out["condition"] = dict(cond)
+    return out
 
 
 def validate_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> dict[str, Any]:
     if trigger_kind not in TRIGGER_KINDS:
         raise ValueError(f"Trigger kind must be one of {', '.join(TRIGGER_KINDS)}.")
     if trigger_kind == "manual":
-        return {}
+        return _attach_common_trigger_opts({}, trigger)
     if trigger_kind == "schedule":
         cadence = str(trigger.get("cadence") or "").strip()
         if cadence not in CADENCES:
@@ -471,7 +972,7 @@ def validate_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> dict[str,
             every_h = int(trigger.get("every_hours") or 1)
             if every_h < 1 or every_h > 168:
                 raise ValueError("Hourly interval must be between 1 and 168 hours.")
-            return {"cadence": "hourly", "every_hours": every_h}
+            return _attach_common_trigger_opts({"cadence": "hourly", "every_hours": every_h}, trigger)
         hour = int(trigger.get("hour", 8))
         minute = int(trigger.get("minute", 0))
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -482,12 +983,17 @@ def validate_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> dict[str,
             if wd not in WEEKDAYS:
                 raise ValueError("Weekly schedule needs a weekday (monday through sunday).")
             out["weekday"] = wd
+        elif cadence == "custom_days":
+            days = _normalize_days(trigger.get("days"))
+            if not days:
+                raise ValueError("Custom days schedule needs at least one weekday.")
+            out["days"] = days
         elif cadence == "monthly":
             day = int(trigger.get("day") or 1)
             if not (1 <= day <= 28):
                 raise ValueError("Monthly day must be between 1 and 28.")
             out["day"] = day
-        return out
+        return _attach_common_trigger_opts(out, trigger)
     # event
     ev = str(trigger.get("event") or "").strip()
     if ev not in EVENT_KINDS:
@@ -495,31 +1001,126 @@ def validate_trigger(trigger_kind: str, trigger: Mapping[str, Any]) -> dict[str,
     if ev in ("mail_from", "teams_from"):
         sender = str(trigger.get("sender") or "").strip()
         subject = str(trigger.get("subject") or "").strip()
-        if not sender and not subject:
+        keyword = str(trigger.get("keyword") or "").strip()
+        if not sender and not subject and not keyword:
             kind_name = "mail" if ev == "mail_from" else "Teams"
             raise ValueError(f"A {kind_name} event workflow must name a sender or subject filter.")
         out = {"event": ev, "sender": sender}
         if subject:
             out["subject"] = subject
-        return out
+        if keyword:
+            out["keyword"] = keyword
+        return _attach_common_trigger_opts(out, trigger)
     if ev == "po_late":
         supplier = str(trigger.get("supplier") or "").strip()
         out = {"event": "po_late"}
         if supplier:
             out["supplier"] = supplier
-        return out
+        if trigger.get("days_late") not in (None, ""):
+            dl = int(trigger["days_late"])
+            if dl < 0 or dl > 365:
+                raise ValueError("days_late must be between 0 and 365.")
+            if dl > 0:
+                out["days_late"] = dl
+        return _attach_common_trigger_opts(out, trigger)
     if ev == "qc_hold":
         product = str(trigger.get("product") or "").strip()
         out = {"event": "qc_hold"}
         if product:
             out["product"] = product
-        return out
-    return {"event": ev}
+        return _attach_common_trigger_opts(out, trigger)
+    if ev in ("sales_order_created", "shipment_posted", "invoice_overdue", "customer_change"):
+        customer = str(trigger.get("customer") or "").strip()
+        keyword = str(trigger.get("keyword") or "").strip()
+        out = {"event": ev}
+        if customer:
+            out["customer"] = customer
+        if keyword:
+            out["keyword"] = keyword
+        return _attach_common_trigger_opts(out, trigger)
+    if ev in ("supplier_invoice_received", "receipt_posted"):
+        supplier = str(trigger.get("supplier") or "").strip()
+        out = {"event": ev}
+        if supplier:
+            out["supplier"] = supplier
+        return _attach_common_trigger_opts(out, trigger)
+    if ev == "batch_released":
+        product = str(trigger.get("product") or "").strip()
+        out = {"event": ev}
+        if product:
+            out["product"] = product
+        return _attach_common_trigger_opts(out, trigger)
+    if ev == "sharepoint_updated":
+        out = {"event": ev}
+        for k in ("keyword", "folder", "site"):
+            v = str(trigger.get(k) or "").strip()
+            if v:
+                out[k] = v
+        return _attach_common_trigger_opts(out, trigger)
+    if ev == "metric_threshold":
+        out = {"event": ev}
+        for k in ("metric", "threshold", "operator", "op", "direction", "customer", "keyword"):
+            v = str(trigger.get(k) or "").strip()
+            if v:
+                out[k] = v
+        return _attach_common_trigger_opts(out, trigger)
+    if ev == "custom":
+        cond = str(trigger.get("condition") or "").strip()
+        if not cond:
+            raise ValueError("A custom event trigger must describe the condition to watch.")
+        if len(cond) > 500:
+            raise ValueError("Custom condition must be 500 characters or fewer.")
+        try:
+            every_h = int(trigger.get("check_every_hours") or 1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("check_every_hours must be a whole number between 1 and 168.") from exc
+        if not (1 <= every_h <= 168):
+            raise ValueError("check_every_hours must be between 1 and 168 hours.")
+        out = {"event": "custom", "condition": cond, "check_every_hours": every_h}
+        return _attach_common_trigger_opts(out, trigger)
+    return _attach_common_trigger_opts({"event": ev}, trigger)
+
+
+def _routine_event_trigger(trig_raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """Map a mined ``chain`` routine trigger to a valid ``EVENT_KINDS`` trigger when its event
+    cleanly matches a supported workflow event; return None so the caller falls back to manual."""
+    raw_ev = str(trig_raw.get("event") or "").strip().lower()
+    if not raw_ev:
+        return None
+    tail = raw_ev.split(":", 1)[-1].strip()
+    aliases = {
+        "po_late": "po_late",
+        "late_po": "po_late",
+        "qc_hold": "qc_hold",
+        "quality_hold": "qc_hold",
+        "mail_from": "mail_from",
+        "teams_from": "teams_from",
+        "mc_question": "mc_question",
+        "sales_order_created": "sales_order_created",
+        "shipment_posted": "shipment_posted",
+        "supplier_invoice_received": "supplier_invoice_received",
+        "invoice_overdue": "invoice_overdue",
+        "receipt_posted": "receipt_posted",
+        "batch_released": "batch_released",
+    }
+    mapped = aliases.get(tail) or aliases.get(raw_ev)
+    if not mapped:
+        return None
+    cand: dict[str, Any] = {"event": mapped}
+    for key in ("sender", "subject", "supplier", "product", "customer"):
+        val = str(trig_raw.get(key) or "").strip()
+        if val:
+            cand[key] = val
+    try:
+        return validate_trigger("event", cand)
+    except ValueError:
+        return None
 
 
 def from_routine(row: Mapping[str, Any]) -> dict[str, Any]:
     """Build workflow fields from a mined ``assist.routines`` row."""
-    kind = str(row.get("kind") or "routine").replace("_", " ")
+    from operating import assist_routines as ar
+    kind = ar.routine_title_label(str(row.get("kind") or "routine"))
     trig_raw = row.get("trigger") or {}
     desc = str(row.get("description") or "").strip()
     relation = str(trig_raw.get("relation") or "")
@@ -530,9 +1131,15 @@ def from_routine(row: Mapping[str, Any]) -> dict[str, Any]:
         name = f"Weekly {kind} ({wd.capitalize()})"
         instruction = desc or f"Prepare my regular {kind} work for this {wd.capitalize()}, reading open records and drafting any needed messages or entries."
     else:
-        prior = str(trig_raw.get("event") or "").split(":", 1)[-1].replace("_", " ")
-        trigger_kind = "manual"
-        trigger = {}
+        prior_raw = str(trig_raw.get("event") or "").split(":", 1)[-1]
+        prior = ar.routine_title_label(prior_raw) if prior_raw else ""
+        ev_trigger = _routine_event_trigger(trig_raw) if isinstance(trig_raw, Mapping) else None
+        if ev_trigger is not None:
+            trigger_kind = "event"
+            trigger = ev_trigger
+        else:
+            trigger_kind = "manual"
+            trigger = {}
         name = f"Routine: {kind}" + (f" after {prior}" if prior else "")
         instruction = desc or (f"Prepare my usual {kind} step after {prior}, checking the relevant records and drafting changes for my approval."
                                if prior else f"Prepare my usual {kind} work for my approval.")
@@ -554,6 +1161,9 @@ def _matches_day(trigger: Mapping[str, Any], day: dt.date) -> bool:
         return day.weekday() < 5
     if cadence == "weekly":
         return WEEKDAYS[day.weekday()] == trigger.get("weekday", "monday")
+    if cadence == "custom_days":
+        days = trigger.get("days") or []
+        return WEEKDAYS[day.weekday()] in days
     if cadence == "monthly":
         target = int(trigger.get("day") or 1)
         if target == 1:
@@ -576,9 +1186,9 @@ def next_due(trigger_kind: str, trigger: Mapping[str, Any], after: dt.datetime) 
         every = max(1, int(trigger.get("every_hours") or 1))
         # Step hour-by-hour in UTC (monotonic across DST) and check local US Eastern hour
         cur = after_utc.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
-        for _ in range(max(48, every * 2 + 24)):
+        for _ in range(max(168, every * 2 + 24)):
             local_h = cur.astimezone(EASTERN).hour
-            if local_h % every == 0:
+            if local_h % every == 0 and in_active_window(trigger, cur):
                 return cur
             cur += dt.timedelta(hours=1)
         return None
@@ -588,7 +1198,9 @@ def next_due(trigger_kind: str, trigger: Mapping[str, Any], after: dt.datetime) 
     for _ in range(400):
         candidate = dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=EASTERN)
         if candidate > local and _matches_day(trigger, day):
-            return candidate.astimezone(dt.timezone.utc)
+            cand_utc = candidate.astimezone(dt.timezone.utc)
+            if in_active_window(trigger, cand_utc):
+                return cand_utc
         day += dt.timedelta(days=1)
     return None
 
@@ -603,7 +1215,7 @@ def due_slot(trigger: Mapping[str, Any], active_since: dt.datetime, now: dt.date
         every = max(1, int(trigger.get("every_hours") or 1))
         cur = now_utc.replace(minute=0, second=0, microsecond=0)
         while cur > since_utc:
-            if cur <= now_utc and cur.astimezone(EASTERN).hour % every == 0:
+            if cur <= now_utc and cur.astimezone(EASTERN).hour % every == 0 and in_active_window(trigger, cur):
                 return cur
             cur -= dt.timedelta(hours=1)
         return None
@@ -616,7 +1228,9 @@ def due_slot(trigger: Mapping[str, Any], active_since: dt.datetime, now: dt.date
         if _matches_day(trigger, day):
             slot = dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=EASTERN)
             if local_since < slot <= local_now:
-                return slot.astimezone(dt.timezone.utc)
+                slot_utc = slot.astimezone(dt.timezone.utc)
+                if in_active_window(trigger, slot_utc):
+                    return slot_utc
         day -= dt.timedelta(days=1)
     return None
 
@@ -644,6 +1258,7 @@ def create(
     trigger: Mapping[str, Any],
     source_kind: str = "plain_language",
     source_ref: str = "",
+    autonomy_mode: str = "confirm",
 ) -> str:
     """Create a workflow (append one ``created`` row). No per-person count cap."""
     clean_name = mask_served(" ".join(str(name or "").split()))
@@ -656,12 +1271,14 @@ def create(
         clean_name = clean_instr
     if source_kind not in SOURCE_KINDS:
         raise ValueError(f"source_kind must be one of {', '.join(SOURCE_KINDS)}.")
+    clean_autonomy = normalize_autonomy_mode(autonomy_mode)
     clean_trigger = validate_trigger(trigger_kind, trigger)
     wid = new_workflow_id()
     append(pg, wid, person, "created", {
         "name": clean_name, "instruction": clean_instr,
         "trigger_kind": trigger_kind, "trigger": clean_trigger,
         "source_kind": source_kind, "source_ref": str(source_ref or ""),
+        "autonomy_mode": clean_autonomy,
     })
     return wid
 
@@ -735,6 +1352,7 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "source_kind": str(d0.get("source_kind") or "plain_language"),
         "source_ref": str(d0.get("source_ref") or ""),
         "status": "active",
+        "autonomy_mode": normalize_autonomy_mode(d0.get("autonomy_mode") or "confirm"),
         "deleted": False,
         "pause_reason": "",
         "created_at": created_at,
@@ -758,6 +1376,8 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     out[k] = str(d[k])
             if "trigger" in d and isinstance(d["trigger"], Mapping):
                 out["trigger"] = dict(d["trigger"])
+            if "autonomy_mode" in d and d["autonomy_mode"] is not None:
+                out["autonomy_mode"] = normalize_autonomy_mode(d["autonomy_mode"], default=out["autonomy_mode"])
             out["updated_at"] = at
             out["active_since"] = at
             out["consecutive_failures"] = 0
@@ -825,7 +1445,10 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def routines_of(pg: Any, person_ids: Sequence[str]) -> list[dict[str, Any]]:
-    """The person's mined routines from ``assist.routines`` (ordered by mined acts desc, no cap)."""
+    """The person's mined routines from ``assist.routines`` (ordered by mined acts desc, no cap).
+    Filters out low-signal blank clock-only messaging tautologies with zero validated acts and
+    synthesizes concrete plain-English descriptions for validated routines with blank descriptions."""
+    from operating import assist_routines as ar
     try:
         cur = pg.execute(
             "SELECT routine_id, scope, kind, trigger, description, mined, validated, status "
@@ -838,7 +1461,15 @@ def routines_of(pg: Any, person_ids: Sequence[str]) -> list[dict[str, Any]]:
             return []
         raise
     cols = ("routine_id", "scope", "kind", "trigger", "description", "mined", "validated", "status")
-    return [dict(zip(cols, r)) for r in cur.fetchall()]
+    out: list[dict[str, Any]] = []
+    for r in cur.fetchall():
+        row = dict(zip(cols, r))
+        if ar.is_low_signal_routine(row):
+            continue
+        if not str(row.get("description") or "").strip():
+            row["description"] = ar.synthesize_description(row)
+        out.append(row)
+    return out
 
 
 def _tx(pg: Any) -> Any:
@@ -892,6 +1523,7 @@ def update_workflow(
     instruction: Optional[str] = None,
     trigger_kind: Optional[str] = None,
     trigger: Optional[Mapping[str, Any]] = None,
+    autonomy_mode: Optional[str] = None,
 ) -> None:
     """Atomically edit a non-stopped, non-deleted workflow under its advisory lock."""
     wid, person = str(wf["workflow_id"]), str(wf["person"])
@@ -909,11 +1541,15 @@ def update_workflow(
         t_kind = trigger_kind or fresh["trigger_kind"]
         t_val = trigger if trigger is not None else fresh["trigger"]
         clean_trig = validate_trigger(t_kind, t_val)
+        clean_autonomy = normalize_autonomy_mode(
+            autonomy_mode if autonomy_mode is not None else fresh.get("autonomy_mode", "confirm")
+        )
         _insert_wf(pg, wid, person, "updated", {
             "name": clean_name or clean_instr,
             "instruction": clean_instr,
             "trigger_kind": t_kind,
             "trigger": clean_trig,
+            "autonomy_mode": clean_autonomy,
         })
     if not callable(getattr(pg, "transaction", None)) and not getattr(pg, "autocommit", True):
         pg.commit()
@@ -1024,20 +1660,39 @@ def _reconcile_one(pg: Any, wf: dict[str, Any], states: Mapping[str, dict[str, A
 
 
 def _person_mailboxes(pg: Any, person: str) -> list[str]:
-    """The person's own mailbox addresses/keys for scoping ``mail_from`` events."""
+    """The person's own mailbox addresses/keys for scoping ``mail_from`` events.
+    Each optional table probe runs in a savepoint when supported so a permission denial
+    (e.g. ``plx_api`` on ``biz.mailbox_owners``) never aborts the surrounding transaction."""
+    from contextlib import nullcontext
+    tx_fn = getattr(pg, "transaction", None)
     found = {person.lower()}
     try:
-        rows = pg.execute("SELECT mailbox, addrs FROM biz.mailbox_owners WHERE lower(mailbox) = lower(%s)",
-                          (person,)).fetchall()
+        with (tx_fn() if callable(tx_fn) else nullcontext()):
+            rows = pg.execute("SELECT mailbox, addrs FROM biz.mailbox_owners WHERE lower(mailbox) = lower(%s)",
+                              (person,)).fetchall()
         for mb, addrs in rows:
             if mb:
                 found.add(str(mb).lower())
             for a in (addrs or ()):
                 if a:
                     found.add(str(a).lower())
-    except Exception as exc:  # noqa: BLE001 - mailbox_owners absent in minimal fixture
+    except Exception as exc:  # noqa: BLE001 - mailbox_owners absent or restricted to plx_api
         if not is_missing_table(exc):
-            LOG.warning("assist workflows: mailbox_owners read failed (%s)", exc)
+            LOG.debug("assist workflows: mailbox_owners read skipped (%s)", type(exc).__name__)
+    try:
+        with (tx_fn() if callable(tx_fn) else nullcontext()):
+            staff_rows = pg.execute(
+                "SELECT person_id, email FROM biz.staff "
+                "WHERE lower(coalesce(person_id, '')) = lower(%s) OR lower(coalesce(email, '')) = lower(%s)",
+                (person, person),
+            ).fetchall()
+        for pid, email in staff_rows or ():
+            if pid:
+                found.add(str(pid).strip().lower())
+            if email:
+                found.add(str(email).strip().lower())
+    except Exception:  # noqa: BLE001 - biz.staff optional in minimal fixtures
+        pass
     return sorted(found)
 
 
@@ -1100,6 +1755,89 @@ def _teams_history_allows(
     return bool(identities & allowed)
 
 
+_EXEC_TITLE_RE = re.compile(
+    r"\b(?:chief\s+executive|ceo|president|founder|co-founder|owner)\b", re.I
+)
+_EXEC_DEPT_RE = re.compile(r"^(?:executive|exec)$", re.I)
+_EVENT_ALLOWED_ROLES: dict[str, frozenset[str]] = {
+    "po_late": frozenset({"purchasing", "production_planning", "finance", "payables"}),
+    "receipt_posted": frozenset({"purchasing", "production_planning", "finance", "payables", "quality"}),
+    "qc_hold": frozenset({"quality", "production_planning"}),
+    "batch_released": frozenset({"quality", "production_planning", "customer_service"}),
+    "supplier_invoice_received": frozenset({"finance", "payables"}),
+    "invoice_overdue": frozenset({"finance", "receivables", "customer_service"}),
+    "customer_change": frozenset({"customer_service", "finance", "receivables", "production_planning"}),
+    "metric_threshold": frozenset({"customer_service", "finance", "receivables"}),
+    "sales_order_created": frozenset({"customer_service", "production_planning", "finance", "receivables"}),
+    "shipment_posted": frozenset({"customer_service", "production_planning", "finance", "receivables"}),
+}
+
+
+def _person_access_profile(pg: Any, person: str) -> tuple[bool, bool, set[str], bool]:
+    """Return ``(has_org_directory, is_full_leader, matched_roles, is_non_op)`` for ``person``."""
+    identities = {
+        str(person or "").strip().lower(),
+        *(str(x).strip().lower() for x in _person_mailboxes(pg, str(person or "")) if x),
+    }
+    identities.discard("")
+    from operating import employee_permissions as ep
+    full_readers = ep.full_readers_from(os.environ.get(ep.FULL_READERS_ENV, ""))
+    is_full = bool(identities & full_readers)
+    has_org_dir = False
+    roles: set[str] = set()
+    is_non_op = False
+    try:
+        has_staff = bool(pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0])
+    except Exception:  # noqa: BLE001 - non-pg fixture without biz.staff
+        has_staff = False
+    if not has_staff:
+        return False, is_full, roles, False
+    from operating import autopilot_roster as ar_roster
+    try:
+        rows = pg.execute(
+            "SELECT lower(coalesce(person_id, '')), lower(coalesce(email, '')), "
+            "coalesce(to_jsonb(s)->>'department', ''), coalesce(to_jsonb(s)->>'title', '') "
+            "FROM biz.staff s WHERE person_id IS NOT NULL OR email IS NOT NULL"
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - optional metadata columns
+        return False, is_full, roles, False
+    matched_any_staff = False
+    for pid, email, dept, title in rows or ():
+        if dept.strip() or title.strip():
+            has_org_dir = True
+        row_ids = {x for x in (str(pid).strip().lower(), str(email).strip().lower()) if x}
+        if not (identities & row_ids):
+            continue
+        matched_any_staff = True
+        if _EXEC_DEPT_RE.match(dept.strip()) or (title.strip() and _EXEC_TITLE_RE.search(title.strip())):
+            is_full = True
+            continue
+        if ar_roster.is_non_operational_staff(dept, title):
+            is_non_op = True
+            continue
+        for role in ar_roster.DEPARTMENT_RULES:
+            if ar_roster.staff_matches_role(role, dept, title):
+                roles.add(role)
+    if has_org_dir and not is_full and not matched_any_staff:
+        is_non_op = True
+    return has_org_dir, is_full, roles, is_non_op
+
+
+def _workflow_dept_allowed(pg: Any, person: str, event: str) -> bool:
+    """Enforce departmental + leader scoping on company-wide business/alert workflow triggers."""
+    allowed_roles = _EVENT_ALLOWED_ROLES.get(event)
+    if allowed_roles is None:
+        return True
+    has_org_dir, is_full, roles, is_non_op = _person_access_profile(pg, person)
+    if is_full:
+        return True
+    if not has_org_dir:
+        return True
+    if is_non_op:
+        return False
+    return bool(roles & allowed_roles)
+
+
 def _match_alert_events(
     pg: Any,
     *,
@@ -1147,6 +1885,130 @@ def _table_columns(pg: Any, schema: str, table: str) -> set[str]:
         return set()
 
 
+def _resolve_measure_name(raw_metric: str) -> Optional[str]:
+    """Resolve a user-configured metric name or label to a canonical ``operating.measures`` key."""
+    cleaned = str(raw_metric or "").strip()
+    if not cleaned:
+        return None
+    slug = re.sub(r"[^a-z0-9]+", "_", cleaned.lower()).strip("_")
+    if not slug:
+        return None
+    try:
+        from operating import measures as _measures
+        catalog = _measures.measures()
+    except Exception:  # noqa: BLE001 - fallback to normalized slug
+        return slug
+    if cleaned in catalog:
+        return cleaned
+    if slug in catalog:
+        return slug
+    low = cleaned.lower()
+    for mid, meta in catalog.items():
+        if str(mid).lower() == low:
+            return str(mid)
+        mname = str((meta or {}).get("name") or "").strip()
+        if mname and (mname.lower() == low or re.sub(r"[^a-z0-9]+", "_", mname.lower()).strip("_") == slug):
+            return str(mid)
+    return slug
+
+
+def _parse_threshold_value(raw: Any) -> tuple[Optional[float], bool]:
+    """Parse numeric threshold (stripping ``$``, ``,``, whitespace, and trailing ``%``)."""
+    if raw is None or isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, (int, float)):
+        return float(raw), False
+    s = str(raw).strip()
+    if not s:
+        return None, False
+    is_pct = s.endswith("%")
+    num_str = s.rstrip("%").lstrip("$").replace(",", "").strip()
+    try:
+        return float(num_str), is_pct
+    except ValueError:
+        return None, False
+
+
+def _normalize_metric_op(trig: Mapping[str, Any]) -> str:
+    raw = str(trig.get("operator") or trig.get("op") or trig.get("direction") or "").strip().lower()
+    if raw in ("lt", "<", "below", "under", "drop", "drops", "fall", "falls", "down"):
+        return "lt"
+    if raw in ("lte", "<=", "at_most", "max"):
+        return "lte"
+    if raw in ("gte", ">=", "at_least", "min"):
+        return "gte"
+    return "gt"
+
+
+def _compare_threshold(value: float, op: str, threshold: float) -> bool:
+    if op == "lt":
+        return value < threshold
+    if op == "lte":
+        return value <= threshold
+    if op == "gte":
+        return value >= threshold
+    return value > threshold
+
+
+def _match_metric_threshold_events(
+    pg: Any,
+    *,
+    trig: Mapping[str, Any],
+    since: dt.datetime,
+    instr: str,
+) -> list[tuple[str, str, str]]:
+    """Evaluate a user-configured ``metric_threshold`` trigger against ``biz.measure_values``."""
+    metric_raw = str(trig.get("metric") or "").strip()
+    measure = _resolve_measure_name(metric_raw)
+    thresh, is_pct = _parse_threshold_value(trig.get("threshold"))
+    if not measure or thresh is None:
+        return []
+    cols = _table_columns(pg, "biz", "measure_values")
+    if not {"measure", "period", "as_of"}.issubset(cols) or not ({"sum", "n"} & cols):
+        return []
+    op = _normalize_metric_op(trig)
+    flt = str(trig.get("customer") or trig.get("keyword") or "").strip()
+    val_expr = (
+        "coalesce(sum(sum), sum(n)::numeric)" if {"sum", "n"}.issubset(cols)
+        else ("sum(sum)" if "sum" in cols else "sum(n)::numeric")
+    )
+    dims_expr = "coalesce(dims, '{}'::jsonb)" if "dims" in cols else "'{}'::jsonb"
+    sql = (
+        f"SELECT measure, {dims_expr} AS d, period, {val_expr}, max(as_of) AS last_as_of "
+        f"FROM biz.measure_values "
+        f"WHERE measure = %s AND as_of >= %s"
+    )
+    params: list[Any] = [measure, since]
+    if flt and "dims" in cols:
+        sql += " AND lower(coalesce(dims::text, '')) LIKE %s ESCAPE '\\'"
+        params.append(_like_contains(flt))
+    elif "dims" in cols:
+        sql += " AND NOT EXISTS (SELECT 1 FROM jsonb_object_keys(coalesce(dims, '{}'::jsonb)) k WHERE k <> '_per')"
+    sql += f" GROUP BY measure, {dims_expr}, period ORDER BY period DESC, max(as_of) DESC LIMIT 25"
+    out: list[tuple[str, str, str]] = []
+    op_words = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+    thresh_label = str(trig.get("threshold") or thresh).strip()
+    for m_name, dims, period, raw_val, _as_of in pg.execute(sql, params).fetchall():
+        if raw_val is None:
+            continue
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        cmp_val = val * 100.0 if (is_pct and abs(val) <= 1.0 and thresh > 1.0) else val
+        if not _compare_threshold(cmp_val, op, thresh):
+            continue
+        dim_map = dims if isinstance(dims, Mapping) else {}
+        dim_parts = [f"{k}={v}" for k, v in sorted(dim_map.items()) if v not in (None, "")]
+        dim_key = ",".join(dim_parts) or "all"
+        dk = f"metric_thresh:{m_name}:{period}:{dim_key}"
+        val_str = f"{cmp_val:.2f}%" if is_pct else (f"{val:,.2f}" if val % 1 else f"{int(val):,}")
+        scope_str = f" ({', '.join(dim_parts)})" if dim_parts else ""
+        note = f"Metric threshold alert: {m_name}{scope_str} is {val_str} ({op_words[op]} {thresh_label}, period {period})"
+        out.append((dk, note, f"{note}. {instr}"))
+    return out
+
+
 def _match_events(
     pg: Any,
     wf: Mapping[str, Any],
@@ -1156,17 +2018,19 @@ def _match_events(
     """Return ``[(dedupe_key, trigger_note, job_text), ...]`` for new events matching ``wf``."""
     trig = wf["trigger"]
     ev = str(trig.get("event") or "")
+    if not _workflow_dept_allowed(pg, str(wf["person"]), ev):
+        return []
     since = wf["active_since"]
     instr = str(wf["instruction"])
     out: list[tuple[str, str, str]] = []
     try:
         if ev == "mail_from":
             sender = str(trig.get("sender") or "").strip()
-            subject = str(trig.get("subject") or "").strip()
+            subject = str(trig.get("subject") or trig.get("keyword") or "").strip()
             mailboxes = _person_mailboxes(pg, str(wf["person"]))
             cols = _table_columns(pg, "biz", "emails")
             sql = (
-                "SELECT e.handle, e.sender, coalesce(e.subject, ''), e.received_at FROM biz.emails e "
+                f"SELECT e.handle, e.sender, coalesce(e.subject, ''), e.received_at FROM {_comms_rel('emails')} e "
                 "WHERE lower(e.mailbox) = ANY(%s) AND e.received_at >= %s AND NOT coalesce(e.is_bulk, false)"
             )
             if "ai_ok" in cols:
@@ -1203,11 +2067,11 @@ def _match_events(
                 out.append((dk, note, text))
         elif ev == "teams_from":
             sender = str(trig.get("sender") or "").strip()
-            subject = str(trig.get("subject") or "").strip()
+            subject = str(trig.get("subject") or trig.get("keyword") or "").strip()
             sql = (
                 f"SELECT t.handle, coalesce({_TEAMS_AUTHOR_SQL}, ''), coalesce(t.subject, ''), "
                 "r.said_at, t.created_at, t.audience_keys[1] "
-                "FROM assist.readings r JOIN biz.teams_messages t ON t.handle = r.handles[1] "
+                f"FROM assist.readings r JOIN {_comms_rel('teams_messages')} t ON t.handle = r.handles[1] "
                 "WHERE r.source = 'teams_messages' AND r.status = 'ok' "
                 "AND r.actor_person = %s AND r.said_at >= %s "
                 "AND t.ai_ok IS TRUE AND t.excluded IS FALSE "
@@ -1254,7 +2118,8 @@ def _match_events(
             )
         elif ev == "mc_question":
             rows = pg.execute(
-                "SELECT subject_key, title, basis_at FROM assist.matters "
+                "SELECT subject_key, title, basis_at FROM "
+                f"{app_seal.relation('assist.matters', named=True)} "
                 "WHERE owner_person = %s AND kind = 'task' AND subject_key LIKE 'mc-question:%%' "
                 "AND state = 'open' AND basis_at >= %s ORDER BY basis_at ASC",
                 (wf["person"], since),
@@ -1270,6 +2135,284 @@ def _match_events(
                 pg, rule="lot_on_hold", since=since, filter_text=product,
                 dk_prefix="qc_hold", note_prefix="Batch on QC hold", instr=instr,
             )
+        elif ev == "sales_order_created":
+            customer = str(trig.get("customer") or "").strip()
+            cols = _table_columns(pg, "biz", "sales_orders")
+            ts_col = "order_date" if "order_date" in cols else ("created_at" if "created_at" in cols else None)
+            if ts_col:
+                cust_col = "customer" if "customer" in cols else ("customer_name" if "customer_name" in cols else "''")
+                num_col = "order_number" if "order_number" in cols else "handle"
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.sales_orders WHERE {ts_col} >= %s"
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.sales_orders.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                params = [since.date() if ts_col == "order_date" else since]
+                if customer and cust_col != "''":
+                    sql += f" AND lower(coalesce({cust_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(customer))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, num, cust, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"so_created:{handle}"
+                    note = f"Sales order {num} created" + (f" for {cust}" if cust else "")
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "shipment_posted":
+            customer = str(trig.get("customer") or "").strip()
+            cols = _table_columns(pg, "biz", "shipments")
+            ts_col = "ship_date" if "ship_date" in cols else ("posting_date" if "posting_date" in cols else None)
+            if ts_col:
+                cust_col = "customer" if "customer" in cols else ("customer_name" if "customer_name" in cols else "''")
+                num_col = "shipment_number" if "shipment_number" in cols else "handle"
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.shipments WHERE {ts_col} >= %s"
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.shipments.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                params = [since.date()]
+                if customer and cust_col != "''":
+                    sql += f" AND lower(coalesce({cust_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(customer))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, num, cust, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"shipment:{handle}"
+                    note = f"Shipment {num} posted" + (f" for {cust}" if cust else "")
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "supplier_invoice_received":
+            supplier = str(trig.get("supplier") or "").strip()
+            cols = _table_columns(pg, "biz", "supplier_invoices")
+            ts_col = (
+                "document_date" if "document_date" in cols
+                else ("invoice_date" if "invoice_date" in cols
+                      else ("posting_date" if "posting_date" in cols else None))
+            )
+            if ts_col:
+                sup_col = "supplier" if "supplier" in cols else ("supplier_name" if "supplier_name" in cols else "''")
+                num_col = (
+                    "document_number" if "document_number" in cols
+                    else ("invoice_number" if "invoice_number" in cols else "handle")
+                )
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.supplier_invoices WHERE {ts_col} >= %s"
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.supplier_invoices.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                params = [since.date()]
+                if supplier and sup_col != "''":
+                    sql += f" AND lower(coalesce({sup_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(supplier))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, num, sup, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"sup_inv:{handle}"
+                    note = f"Supplier invoice {num} received" + (f" from {sup}" if sup else "")
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "invoice_overdue":
+            customer = str(trig.get("customer") or trig.get("keyword") or "").strip()
+            cols = _table_columns(pg, "biz", "customer_balances")
+            if "days_overdue" in cols and "amount_due" in cols:
+                num_col = "document_number" if "document_number" in cols else "handle"
+                cust_col = "customer" if "customer" in cols else "''"
+                ccy_col = "amount_due_currency" if "amount_due_currency" in cols else "''"
+                due_col = "due_date" if "due_date" in cols else "NULL"
+                date_filter_col = "as_of" if "as_of" in cols else ("due_date" if "due_date" in cols else None)
+                sql = (
+                    f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), "
+                    f"amount_due, coalesce({ccy_col}, ''), days_overdue, {due_col} "
+                    f"FROM biz.customer_balances "
+                    f"WHERE coalesce(days_overdue, 0) > 0 AND coalesce(amount_due, 0) > 0"
+                )
+                params: list[Any] = []
+                if date_filter_col:
+                    if date_filter_col == "as_of" and "due_date" in cols:
+                        sql += " AND coalesce(as_of, due_date) >= %s"
+                    else:
+                        sql += f" AND {date_filter_col} >= %s"
+                    params.append(since.date())
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.customer_balances.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                if customer and cust_col != "''":
+                    sql += f" AND lower(coalesce({cust_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(customer))
+                sql += " ORDER BY days_overdue DESC, handle ASC LIMIT 25"
+                for handle, num, cust, amt, ccy, days_od, due_dt in pg.execute(sql, params).fetchall():
+                    due_key = str(due_dt) if due_dt else "overdue"
+                    dk = f"inv_overdue:{handle}:{due_key}"
+                    amt_str = f"${float(amt):,.2f}" + (f" {ccy}" if ccy else "")
+                    note = (
+                        f"Invoice {num} overdue ({int(days_od)}d, {amt_str})"
+                        + (f" for {cust}" if cust else "")
+                    )
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "receipt_posted":
+            supplier = str(trig.get("supplier") or "").strip()
+            cols = _table_columns(pg, "biz", "receipts")
+            ts_col = (
+                "received_date" if "received_date" in cols
+                else ("receipt_date" if "receipt_date" in cols
+                      else ("posting_date" if "posting_date" in cols else None))
+            )
+            if ts_col:
+                sup_col = "supplier" if "supplier" in cols else ("supplier_name" if "supplier_name" in cols else "''")
+                num_col = "receipt_number" if "receipt_number" in cols else "handle"
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.receipts WHERE {ts_col} >= %s"
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.receipts.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                params = [since.date()]
+                if supplier and sup_col != "''":
+                    sql += f" AND lower(coalesce({sup_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(supplier))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, num, sup, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"receipt:{handle}"
+                    note = f"Receipt {num} posted" + (f" from {sup}" if sup else "")
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "batch_released":
+            product = str(trig.get("product") or "").strip()
+            cols = _table_columns(pg, "biz", "batches")
+            ts_col = (
+                "released_date" if "released_date" in cols
+                else ("released_at" if "released_at" in cols
+                      else ("release_date" if "release_date" in cols else None))
+            )
+            if ts_col:
+                prod_col = "product" if "product" in cols else ("product_name" if "product_name" in cols else "''")
+                num_col = (
+                    "batch_code" if "batch_code" in cols
+                    else ("batch_number" if "batch_number" in cols else "handle")
+                )
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({prod_col}, ''), {ts_col} FROM biz.batches WHERE {ts_col} >= %s"
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND NOT coalesce(excluded, false)"
+                if "object_id" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.batches.object_id)"
+                if "object_ids" in cols:
+                    sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                params = [since if ts_col.endswith("_at") else since.date()]
+                if product and prod_col != "''":
+                    sql += f" AND lower(coalesce({prod_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(product))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, num, prod, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"batch_rel:{handle}"
+                    note = f"Batch {num} released" + (f" ({prod})" if prod else "")
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "customer_change":
+            customer = str(trig.get("customer") or trig.get("keyword") or "").strip()
+            return _match_alert_events(
+                pg, rule="customer_demand_drop", since=since, filter_text=customer,
+                dk_prefix="cust_change", note_prefix="Customer order change", instr=instr,
+            )
+        elif ev == "metric_threshold":
+            return _match_metric_threshold_events(pg, trig=trig, since=since, instr=instr)
+        elif ev == "sharepoint_updated":
+            kw = str(trig.get("keyword") or trig.get("folder") or "").strip()
+            cols = _table_columns(pg, "biz", "sharepoint_files")
+            ts_col = (
+                "modified_at" if "modified_at" in cols
+                else ("modified_date" if "modified_date" in cols
+                      else ("updated_at" if "updated_at" in cols else None))
+            )
+            if ts_col:
+                _has_dir, is_full, _roles, _non_op = _person_access_profile(pg, str(wf["person"]))
+                identities = _person_mailboxes(pg, str(wf["person"]))
+                if "audience_keys" not in cols and not is_full:
+                    return []
+                title_col = "name" if "name" in cols else ("title" if "title" in cols else "handle")
+                path_col = "path" if "path" in cols else None
+                sql = f"SELECT handle, coalesce({title_col}, handle), {ts_col} FROM {_comms_rel('sharepoint_files')} WHERE {ts_col} >= %s"
+                params = [since.date() if ts_col.endswith("_date") else since]
+                if "ai_ok" in cols:
+                    sql += " AND ai_ok IS TRUE"
+                if "excluded" in cols:
+                    sql += " AND excluded IS FALSE"
+                if "rec_marks" in cols:
+                    sql += (
+                        " AND rec_marks IS NOT NULL "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM unnest(rec_marks) rm WHERE rm IS NULL OR btrim(rm) NOT IN ('', '[]')"
+                        ")"
+                    )
+                if "object_id" in cols:
+                    sql += (
+                        " AND (object_id IS NULL OR NOT EXISTS ("
+                        "SELECT 1 FROM ontology.people_excluded_objects px "
+                        "WHERE px.object_id = biz.sharepoint_files.object_id))"
+                    )
+                if "object_ids" in cols:
+                    sql += (
+                        " AND NOT EXISTS ("
+                        "SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) "
+                        "JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
+                    )
+                if "audience_keys" in cols:
+                    sql += " AND audience_keys IS NOT NULL AND cardinality(audience_keys) > 0"
+                    if not is_full:
+                        sql += (
+                            " AND EXISTS ("
+                            "SELECT 1 FROM unnest(audience_keys) ak(k) "
+                            "JOIN search.audience_units u ON u.audience_key = ak.k "
+                            "WHERE u.sharing = 'shared' "
+                            "OR EXISTS (SELECT 1 FROM unnest(u.people) mp WHERE lower(mp) = ANY(%s))"
+                            ")"
+                        )
+                        params.append(identities)
+                if not is_full and "security_class" in cols:
+                    sql += (
+                        " AND upper(coalesce(security_class, '')) "
+                        "NOT IN ('FINANCE', 'BUSINESS_CENTRAL', 'SCRATCH', 'RESTRICTED')"
+                    )
+                if kw and (title_col != "handle" or path_col):
+                    if path_col:
+                        sql += f" AND lower(coalesce({title_col}, '') || ' ' || coalesce({path_col}, '')) LIKE %s ESCAPE '\\'"
+                    else:
+                        sql += f" AND lower(coalesce({title_col}, '')) LIKE %s ESCAPE '\\'"
+                    params.append(_like_contains(kw))
+                sql += f" ORDER BY {ts_col} ASC LIMIT 25"
+                for handle, title, _ts in pg.execute(sql, params).fetchall():
+                    dk = f"sp_doc:{handle}"
+                    note = f"SharePoint document updated: {title}"
+                    out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+        elif ev == "custom":
+            cond = str(trig.get("condition") or "").strip()
+            if cond:
+                every_h = max(1, min(168, int(trig.get("check_every_hours") or 1)))
+                now_utc = dt.datetime.now(dt.timezone.utc)
+                bucket = int(now_utc.timestamp()) // (every_h * 3600)
+                dk = f"custom:{wf['workflow_id']}:{bucket}"
+                note = f"Custom condition check: {cond}"
+                text = (
+                    f"First verify whether this custom trigger condition currently holds on live records "
+                    f"your account can read: {cond}. "
+                    f"If the condition is NOT met right now, stop cleanly with a one-sentence status note "
+                    f"and prepare no drafts, files, or system changes. "
+                    f"If the condition IS met, carry out: {instr}"
+                )
+                out.append((dk, note, text))
     except Exception as exc:  # noqa: BLE001 - missing event source table is logged, never silent
         if is_missing_table(exc):
             LOG.warning("assist workflows: event source for %s unavailable (%s)", ev, exc)
@@ -1330,7 +2473,7 @@ def tick(
         wf = _reconcile_one(pg, wf, states, now_utc)
         if was_active and wf["status"] == "paused" and wf["pause_reason"] == "paused_after_failures":
             counts["auto_paused"] += 1
-        if wf["status"] != "active":
+        if wf["status"] != "active" or wf.get("autonomy_mode") == "off":
             continue
         if wf["backoff_until"] is not None and now_utc < wf["backoff_until"]:
             counts["skipped_backoff"] += 1
@@ -1338,6 +2481,10 @@ def tick(
         if any((states.get(r["job_id"]) or {}).get("status") in LIVE_JOB_STATES for r in wf["runs"]):
             counts["skipped_running"] += 1
             continue
+        cd_mins = wf["trigger"].get("cooldown_minutes")
+        if isinstance(cd_mins, int) and cd_mins > 0 and wf.get("last_fired_at") is not None:
+            if (now_utc - _as_utc(wf["last_fired_at"])).total_seconds() < cd_mins * 60:
+                continue
         if wf["trigger_kind"] == "schedule":
             slot = due_slot(wf["trigger"], wf["active_since"], now_utc)
             if slot is None:
@@ -1349,6 +2496,8 @@ def tick(
             if _fire_once(pg, wf, dk, note, wf["instruction"]):
                 counts["fired"] += 1
         elif wf["trigger_kind"] == "event":
+            if not in_active_window(wf["trigger"], now_utc):
+                continue
             for dk, note, job_text in _match_events(pg, wf, chat_acls=chat_acls):
                 if dk in wf["fired_keys"]:
                     continue
@@ -1356,6 +2505,86 @@ def tick(
                     counts["fired"] += 1
                     break     # one active run at a time per workflow; next tick picks up the next event
     return counts
+
+
+def dry_run_workflow(
+    pg: Any,
+    person: str,
+    *,
+    name: str,
+    instruction: str,
+    trigger_kind: str,
+    trigger: Mapping[str, Any],
+    autonomy_mode: str = "confirm",
+    now: Optional[dt.datetime] = None,
+    state_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Read-only preview of what a workflow switch would catch or when it would run next."""
+    now_utc = _as_utc(now or dt.datetime.now(dt.timezone.utc))
+    clean_instr = mask_served(" ".join(str(instruction or "").split()))
+    if not clean_instr:
+        raise ValueError("A switch needs an instruction saying what Assist should prepare.")
+    clean_autonomy = normalize_autonomy_mode(autonomy_mode)
+    clean_trigger = validate_trigger(trigger_kind, trigger)
+    summary_text = describe_trigger(trigger_kind, clean_trigger)
+    in_win = in_active_window(clean_trigger, now_utc)
+    nxt = next_due(trigger_kind, clean_trigger, now_utc) if trigger_kind == "schedule" else None
+    matches: list[dict[str, str]] = []
+
+    if trigger_kind == "event" and pg is not None:
+        lookback = now_utc - dt.timedelta(days=14)
+        fake_wf = {
+            "workflow_id": "dry-run",
+            "person": person,
+            "name": name or clean_instr,
+            "instruction": clean_instr,
+            "trigger_kind": trigger_kind,
+            "trigger": clean_trigger,
+            "active_since": lookback,
+        }
+        chat_acls = (
+            _load_teams_chat_acls(state_dir)
+            if clean_trigger.get("event") == "teams_from"
+            else None
+        )
+        try:
+            raw_matches = _match_events(pg, fake_wf, chat_acls=chat_acls)
+            for _dk, note, _text in raw_matches[:5]:
+                matches.append({"note": note, "detail": clean_instr[:140]})
+        except Exception as exc:  # noqa: BLE001 - dry-run never crashes on minimal/missing event store
+            LOG.info("assist workflows: dry-run event lookup skipped (%s)", exc)
+
+    mode_desc = {
+        "off": "Switch is off, so nothing runs until turned on.",
+        "confirm": "Prepared work waits in Assist for your confirmation.",
+        "auto": "Runs automatically within your limits; money and unclear items still wait for confirmation.",
+    }[clean_autonomy]
+
+    if trigger_kind == "schedule":
+        nxt_label = nxt.astimezone(EASTERN).strftime("%a %b %d at %I:%M %p ET").replace(" 0", " ") if nxt else "pending"
+        preview_summary = f"Next scheduled run: {nxt_label}. {mode_desc}"
+    elif trigger_kind == "event":
+        win_note = "Inside active window right now." if in_win else "Outside active window right now; holds until window opens."
+        if matches:
+            noun = "matching item" if len(matches) == 1 else "matching items"
+            preview_summary = f"Found {len(matches)} recent {noun} in the last 14 days. {win_note} {mode_desc}"
+        else:
+            preview_summary = f"No matching events in the last 14 days. Watching live. {win_note} {mode_desc}"
+    else:
+        preview_summary = f"Runs only when you click Run now. {mode_desc}"
+
+    return {
+        "ok": True,
+        "trigger_kind": trigger_kind,
+        "trigger": clean_trigger,
+        "trigger_summary": summary_text,
+        "autonomy_mode": clean_autonomy,
+        "next_run_at": nxt.isoformat() if nxt else None,
+        "in_active_window": in_win,
+        "matched_count": len(matches),
+        "matches": matches,
+        "summary": preview_summary,
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

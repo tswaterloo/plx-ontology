@@ -101,11 +101,14 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
         for h, _f, _ok in fields:
             if h not in have:
                 cp.write_row((h, None))
+    from operating.crypto import comms
+    comms.attach(_conn(write))   # comms switch not off: this session opens sealed text
+    body = comms.opened_body("body", "chunk_id")
     for lo in range(0, len(open_fields), BATCH):
         part = open_fields[lo:lo + BATCH]
         by_field: dict[int, list[tuple[int, bytes]]] = {}
         for fid, start, body in write.execute(
-                "SELECT field_id, start, body FROM ontology.text_chunks WHERE field_id = "
+                f"SELECT field_id, start, {body} FROM ontology.text_chunks WHERE field_id = "
                 "ANY(%s) ORDER BY field_id, start", ([f for _, f in part],)):
             by_field.setdefault(fid, []).append((start, body))
         rows = []
@@ -122,6 +125,12 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
             for r in rows:
                 cp.write_row(r)
         got["with_text"] += sum(1 for r in rows if r[1] is not None)
-    write.execute(f"UPDATE {table} t SET said = s.said FROM tm_said s WHERE s.handle = t.handle")
+    said = comms.sealed("s.said", "biz.teams_messages", "said", "t")
+    if said != "s.said":   # sealed: the keys of the rows it sets first
+        from operating.crypto import comms_keys
+        comms_keys.runtime().prepare(write.execute(
+            comms.scope_keys_sql("biz.teams_messages", "said", "t", table)
+            + " WHERE t.handle IN (SELECT handle FROM tm_said)").fetchall())
+    write.execute(f"UPDATE {table} t SET said = {said} FROM tm_said s WHERE s.handle = t.handle")
     write.execute("DROP TABLE pg_temp.tm_said")
     return got

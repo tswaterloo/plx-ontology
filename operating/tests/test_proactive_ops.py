@@ -373,6 +373,24 @@ class OpsAlerts(Engine):
         self.assertEqual(summary["detectors"][po.PRODUCTION], "blocked")
         self.assertEqual(summary["detector_reasons"][po.PRODUCTION], ["due_date_not_served"])
 
+    def test_production_late_counts_rescheduled_batch_from_latest_schedule_slot(self):
+        w = World()
+        batch_sources = (("Batch", "scheduled_date", "realized_date", "status", "portal.fm_"),)
+        resched = w.obj("Batch", {"scheduled_date": (AS_OF - timedelta(days=45)).isoformat(),
+                                  "status": "Allocated"},
+                        binding="portal.fm_batch", audience="api:prod")
+        still_late = w.obj("Batch", {"scheduled_date": (AS_OF - timedelta(days=45)).isoformat(),
+                                     "status": "Committed"},
+                           binding="portal.fm_batch", audience="api:prod")
+        slot = w.obj("BatchSchedule", {"status": "Allocated"},
+                     binding="portal.fm_batch_schedule", audience="api:prod")
+        w.link("BatchSchedule.for_batch", slot, resched)
+        w.event("BatchSchedule.starts", slot,
+                (AS_OF + timedelta(days=5)).isoformat() + "T08:00:00Z")
+        self.run_rules(w, sources={"production_due": batch_sources})
+        (gap,) = self.kinds(po.PRODUCTION)
+        self.assertEqual(gap["object_id"], still_late)
+
     def test_damage_spike_against_the_trailing_windows(self):
         w = World()
         spiking = w.obj("Product", {"code": "SYNTH-ITEM"}, audience="api:items")

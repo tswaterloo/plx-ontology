@@ -6,7 +6,7 @@ import { DraftNote } from "@/components/draft-note";
 import { confirmBlocked, confirmLabel, EDITABLE, edits, hasPreset, newIdempotencyKey, outcomeUnknown, sameEdits, splitAddresses, withPreset, type Preset } from "@/lib/actions";
 import { plainError } from "@/lib/errors";
 import type { ActionKind, ActionPayload, ActionPreview, ActionResult, CardActionOffer } from "@/lib/types";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/cn";
 import { Button } from "./ui/button";
 import { StatusGlyph, SystemCode } from "./ui/glyphs";
@@ -184,9 +184,9 @@ function Checks({ preview }: { preview: ActionPreview }) {
           <Heading>Figures used</Heading>
           <dl className="space-y-px">
             {cites.map((c, n) => (
-              <div key={n} className="grid grid-cols-[minmax(0,140px)_minmax(0,1fr)] items-baseline gap-3 py-[3px]" title={c.handle}>
+              <div key={n} className="grid grid-cols-[minmax(0,140px)_minmax(0,1fr)] items-start gap-3 py-[3px]" title={c.handle}>
                 <dt className="truncate text-[12px] text-muted first-letter:uppercase">{c.fact.replace(/_/g, " ")}</dt>
-                <dd className={c.present ? "min-w-0 break-words tabular-nums" : "min-w-0 break-words text-muted"}>
+                <dd className={c.present ? "min-w-0 break-words [overflow-wrap:anywhere] tabular-nums" : "min-w-0 break-words [overflow-wrap:anywhere] text-muted"}>
                   <span className={c.present ? "" : "line-through"}>{c.value}</span>
                   {!c.present && <span className="ml-1.5 text-[12px]">(no longer in the text)</span>}
                 </dd>
@@ -338,7 +338,7 @@ export default function ActionDialog({
       bodyClassName="bg-[color-mix(in_srgb,var(--surface)_70%,var(--bg))] pt-4"
       footer={
         <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
-          <span className="mr-auto min-w-0 text-[12px] leading-4 text-muted">{blocked && preview ? blocked : preview?.outbound ? "Sent as you, from your mailbox." : ""}</span>
+          <span className="mr-auto min-w-0 text-[12px] leading-4 text-muted">{blocked && preview ? blocked : preview?.outbound ? ((preview.missing ?? []).length > 0 ? "Draft saved locally; nothing is sent." : "Sent as you, from your mailbox.") : ""}</span>
           <div className="flex gap-1.5">
             <Button variant="ghost" size="sm" onClick={onClose} disabled={busy}>
               Cancel

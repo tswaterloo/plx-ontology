@@ -98,6 +98,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from operating import audience_names as _audience_names
 from operating import declared_schema as _schemas
 from operating.declared_schema import ai_watcher as _AI_WATCHER
 from operating import humanize
@@ -1797,6 +1798,9 @@ def _person_audience_withheld(key: Any, guard: Any,
     closed: a key that is not text, or a guard that cannot decide, withholds)."""
     if not isinstance(key, str) or not key:
         return True
+    key = _audience_names.written(key)   # audience tokens: decided on the written unit
+    if key is None:
+        return True   # a token this process cannot name withholds
     family = key.partition(":")[0]
     if guard is None:
         return family in _PERSON_FAMILIES and not key.startswith("teams:channel:")

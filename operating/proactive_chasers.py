@@ -58,6 +58,7 @@ customer or an item.
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _body
 from .mail_text import unquoted
 
 from collections import Counter, defaultdict
@@ -229,7 +230,8 @@ def _message_text(st: Any, handles: Mapping[str, str]) -> dict[str, str]:
         part = dict(items[start:start + 400])
         try:
             rows = st.conn.execute(
-                "SELECT f.object_id, k.body FROM text_fields f JOIN text_chunks k ON "
+                f"SELECT f.object_id, {_body('k.body', 'k.chunk_id')} FROM text_fields f "
+                "JOIN text_chunks k ON "
                 "k.field_id = f.field_id WHERE f.citation IN (SELECT value FROM json_each(?)) "
                 "AND f.field_path = 'row.body_text' AND k.start = 0",
                 (json.dumps(sorted(set(part.values()))),)).fetchall()

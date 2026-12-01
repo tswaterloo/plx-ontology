@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX Assist prepared pass: prepare proactive replies, reports and staged actions every 15 minutes
+
+[Timer]
+OnBootSec=4min
+OnUnitInactiveSec=15min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

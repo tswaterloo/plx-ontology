@@ -109,6 +109,7 @@ OPEN_INVOICE = frozenset({"open"})
 CLOSED_INVOICE = frozenset({"paid", "canceled", "cancelled", "corrective", "closed"})
 UNPOSTED_INVOICE = frozenset({"draft", "in review"})
 OVERDUE_HIGH_DAYS = 30
+MIN_OVERDUE_AMOUNT = Decimal("5")   # penny / rounding residues (e.g. $0.57) never fire
 
 PO = "PurchaseOrder"
 PO_LINE = "PurchaseOrderLine"
@@ -349,9 +350,14 @@ def stock_out_risk(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         return item_root.get(item, item)
     books: dict[str, _ItemBook] = defaultdict(_ItemBook)
 
-    # demand: each open, dated customer order's lines on its governing record
+    # demand: each open, dated, active customer order's lines on its governing record
+    # (ancient unclosed legacy orders past the active-population window are excluded so
+    # multi-year stale headers do not trigger fake stock-out alerts)
+    from . import active_population as active
     open_orders = [v for v in verdicts if v.cls == "open" and v.wanted is not None
-                   and v.wanted.day is not None and v.wanted.day <= horizon]
+                   and v.wanted.day is not None and v.wanted.day <= horizon
+                   and active.inactive_reason("open", as_of=as_of,
+                                              dates=[v.wanted.day]) != active.HISTORIC]
     so_lines: dict[str, list[dict]] = defaultdict(list)
     for link in st.links([SO_LINE_OF], settled):
         so_lines[link["to_object"]].append(link)
@@ -586,6 +592,9 @@ def overdue_receivable(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             continue
         counts["evaluated"] += 1
         if left <= 0 or due >= as_of:
+            continue
+        if left < MIN_OVERDUE_AMOUNT:
+            counts["immaterial"] += 1
             continue
         days = (as_of - due).days
         counts["overdue"] += 1
@@ -885,6 +894,12 @@ def shipped_not_invoiced(st: Any, as_of: date, *, gap: Callable, cites: Callable
             continue
         if any(m in billed_raw for m in group):
             counts["billed"] += 1
+            continue
+        # Business Central pilot sales orders are not the billing system of record (Sage
+        # bills them under its own order number); BC-only orders are skipped so migrated
+        # pilot shipments already invoiced in Sage do not false-positive.
+        if all((po_status.binding_of(m) or "").startswith("bc.") for m in group):
+            counts["bc_pilot"] += 1
             continue
         record = _governing(group, po_status.binding_of)
         cause = [(m, "[]") for m in group]

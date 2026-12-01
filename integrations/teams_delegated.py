@@ -421,8 +421,14 @@ class Transport:
         except SignInFailed as failed:
             code = failed.reason if failed.reason == "teams_not_connected" else "no_token"
             return 401, {"code": code}
+        url = str(request.get("url") or "")
+        granted = set(str(claims(token).get("scp") or "").split())
+        if "/channels/" in url and "ChannelMessage.Send" not in granted:
+            return 403, {"code": "permission_missing", "missing": "ChannelMessage.Send"}
+        if "/chats/" in url and not ({"ChatMessage.Send", "Chat.ReadWrite"} & granted):
+            return 403, {"code": "permission_missing", "missing": "ChatMessage.Send"}
         try:
-            status, _h, raw = self._post(str(request["url"]), guard.Secret(token), body)
+            status, _h, raw = self._post(url, guard.Secret(token), body)
         except guard.ReadOnlyGuardError:
             return 400, {"code": "guard_refused"}
         except guard.SourceUnavailable as error:

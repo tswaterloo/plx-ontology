@@ -164,7 +164,7 @@ class Desk(Base):
 
     def test_cardinality_rate_limit_and_the_models_tool(self):
         desk = self.desk({})
-        for n in (1, 10, 60):
+        for n in (1, 10, pw.PREPARE_PER_HOUR):
             with self.subTest(n=n):
                 made = set()
                 for i in range(n):

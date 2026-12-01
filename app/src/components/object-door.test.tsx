@@ -118,7 +118,9 @@ describe("a supplier invoice's record page", () => {
     await screen.findByTestId("lazy-section-people");
     await waitFor(() => expect(calls.some((u) => u.includes("/object-section/late/"))).toBe(true));
     expect(calls.some((u) => u.includes("/object-section/trail/"))).toBe(true);
-    expect(calls.some((u) => u.includes("/object-section/people/"))).toBe(false);
+    expect(calls.some((u) => u.includes("/object-section/landed_cost/"))).toBe(false);
+    // People follows on its own once the main sections are in; landed cost still waits for a click
+    await waitFor(() => expect(calls.some((u) => u.includes("/object-section/people/"))).toBe(true), { timeout: 3000 });
     expect(calls.some((u) => u.includes("/object-section/landed_cost/"))).toBe(false);
   });
 });

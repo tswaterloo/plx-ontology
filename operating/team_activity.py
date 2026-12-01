@@ -32,6 +32,7 @@ is opened ``mode=ro``. Fixture runs are ``isolated-fixture``.
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -151,7 +152,9 @@ def mail_rows(state: Path, since: datetime, workers: Optional[int] = None) -> li
     step = max((hi - lo) // MAIL_SLICES + 1, 1)
     jobs = [(str(path), a, min(a + step, hi), since.isoformat()) for a in range(lo, hi, step)]
     out: list[tuple] = []
-    with ProcessPoolExecutor(max_workers=workers or os.cpu_count(),
+    env_cap = int(os.environ.get("PLX_TEAM_ACTIVITY_WORKERS", "4") or "4")
+    max_workers = max(1, workers if workers is not None else min(env_cap, os.cpu_count() or 1))
+    with ProcessPoolExecutor(max_workers=max_workers,
                              **parent_watch.pool_init()) as pool:
         for part in pool.map(_mail_slice, jobs):
             out.extend(part)
@@ -488,7 +491,7 @@ def bulk_message_ids(dsn: str, since: datetime) -> frozenset:
     with psycopg.connect(dsn) as conn:
         conn.execute("SET TRANSACTION READ ONLY")
         return frozenset(r[0] for r in conn.execute(
-            "SELECT message_id FROM biz.emails WHERE sent_at >= %s AND message_id IS NOT NULL "
+            f"SELECT message_id FROM {_comms_rel('emails', named=True)} WHERE sent_at >= %s AND message_id IS NOT NULL "
             "GROUP BY message_id HAVING bool_and(is_bulk)", (since,)))
 
 

@@ -399,9 +399,15 @@ def lot_attention(st: Any, as_of: date, *, gap: Callable, cites: Callable,
 def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
                       gap: Callable, cites: Callable) -> None:
     """A lot expiring within ``EXPIRY_DAYS`` is claimed only while its QC status says it
-    holds stock: a lot used up, rejected or expired has nothing left to expire, and a lot
-    whose status is missing, disputed or unmapped is not judged (``lot_status_*``)."""
+    holds stock AND (when lot->item on-hand stock is served in the store) its linked item
+    has positive ``quantity_on_hand > 0``: a lot used up, rejected, expired or with zero
+    on-hand stock has nothing left to expire, and a lot whose status is missing, disputed
+    or unmapped is not judged (``lot_status_*``)."""
+    from . import proactive_business as pb
+    from . import proactive_stock as pstock
+
     horizon = as_of + timedelta(days=EXPIRY_DAYS)
+    candidates: list[tuple[str, date, int, dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
     for oid, entry in sorted(st.values(["Lot"], ("expiry_date", "lot_number",
                                                  "qc_status")).items()):
         props = entry["props"]
@@ -430,24 +436,58 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
             continue
         days = (day - as_of).days
         number = _one(props.get("lot_number"))
-        # no lot's quantity on hand is served (the Lot type states none): a QC status that
-        # is not used up, rejected or expired never says stock is left, so the lot is
-        # claimed with "stock unknown" and ranked last (R6)
-        gaps.append(gap(
-            "lot_near_expiry", "lot_attention", oid, "Lot", f"expiry|{day}",
-            summary=f"Expires on {day}, " + ("today" if days == 0 else
-                                               f"in {days} day{'' if days == 1 else 's'}")
-                    + "; stock on hand unknown",
-            missing="Whether any of this lot is left, and if so whether it is used, reworked "
-                    "or written off before it expires",
-            why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, and "
-                f"its QC status ({status['value']}) does not mark it used up, rejected or "
-                f"expired. Its quantity on hand is not recorded, so whether stock is left is "
-                f"unknown.",
-            priority="low", about=("Lot", "expiry_date"),
-            groups=[cites([expiry]), cites([status])],
-            extra=cites([number]) if number else (),
-            event={"days": days, "on_hand": "unknown"}))
+        candidates.append((oid, day, days, expiry, status, number))
+
+    use_stock = bool(candidates) and pstock.has_lot_item_stock(st)
+    stock_by_lot = (pstock.lot_stock_on_hand(st, [c[0] for c in candidates],
+                                             ("verified", "reviewed"), cites)
+                    if use_stock else {})
+    seen_lots: set[tuple[str, str, date]] = set()
+    for oid, day, days, expiry, status, number in candidates:
+        when = "today" if days == 0 else f"in {days} day{'' if days == 1 else 's'}"
+        if use_stock:
+            held = stock_by_lot.get(oid)
+            if held is None:
+                skipped["on_hand_unknown"] += 1
+                continue
+            if held["qty"] <= 0:
+                continue
+            lot_key = " ".join(str(number["value"]).split()).casefold() if number and number.get("value") else ""
+            if lot_key:
+                dedupe = (held["item_root"], lot_key, day)
+                if dedupe in seen_lots:
+                    continue
+                seen_lots.add(dedupe)
+            qty_text = f"{pb._text(held['qty'])} {held['unit'] or 'units'}"
+            item_part = f" for {held['code']}" if held["code"] else ""
+            gaps.append(gap(
+                "lot_near_expiry", "lot_attention", oid, "Lot", f"expiry|{day}",
+                summary=f"Expires on {day}, {when} ({qty_text} on hand{item_part})",
+                missing="Confirm whether this lot is used in production, retested for "
+                        "extension, or quarantined/written off before it expires",
+                why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, "
+                    f"its QC status is {status['value']}, and its item has {qty_text} on hand.",
+                priority="high" if days <= 7 else "medium",
+                about=("Lot", "expiry_date"),
+                groups=[cites([expiry]), cites([status]), held["group"]],
+                extra=cites([number]) if number else (),
+                event={"days": days, "on_hand": pb._text(held["qty"]),
+                       **({"unit": held["unit"]} if held["unit"] else {}),
+                       **({"item_code": held["code"]} if held["code"] else {})}))
+        else:
+            gaps.append(gap(
+                "lot_near_expiry", "lot_attention", oid, "Lot", f"expiry|{day}",
+                summary=f"Expires on {day}, {when}; stock on hand unknown",
+                missing="Whether any of this lot is left, and if so whether it is used, reworked "
+                        "or written off before it expires",
+                why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, and "
+                    f"its QC status ({status['value']}) does not mark it used up, rejected or "
+                    f"expired. Its quantity on hand is not recorded, so whether stock is left is "
+                    f"unknown.",
+                priority="low", about=("Lot", "expiry_date"),
+                groups=[cites([expiry]), cites([status])],
+                extra=cites([number]) if number else (),
+                event={"days": days, "on_hand": "unknown"}))
 
 
 def _batches_on_hold(st: Any, gaps: list, skipped: Counter, *, gap: Callable,

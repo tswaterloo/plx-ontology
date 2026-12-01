@@ -42,6 +42,7 @@ import time
 from typing import Any, Mapping, Sequence
 
 from ontology import store_ddl
+from operating.crypto import comms
 from operating.pg import whole_steps as _whole_steps
 from operating.pg.ontology_load import TABLES, _clean, _context, _number
 
@@ -122,6 +123,18 @@ def _primary_key(cur: Any, table: str, keys: dict[str, list[str]] | None) -> lis
     if keys is not None:
         keys[table] = key
     return key
+
+
+CELLS_SWITCH = "PLX_CELLS_CRYPTO"   # operating.crypto.cells.SWITCH (a test keeps them equal)
+
+
+def _cell_sealer(cur: Any) -> Any:
+    """The value-cell sealer (operating/crypto/cells.py) when its switch is set and on; unset:
+    None without importing the crypto library or querying anything."""
+    if not os.environ.get(CELLS_SWITCH):
+        return None
+    from operating.crypto import cells
+    return cells.writer(cur)
 
 
 def _copy(cur: Any, table: str, columns: Sequence[str], rows: Any, *,
@@ -415,6 +428,7 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
         ids = json.dumps(owned)
         report: dict[str, Any] = {"layer": layer.name, "owned": len(owned)}
         with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg, pg.cursor() as cur:
+            comms.attach(pg)   # comms switch not off: this session opens sealed text
             # one layer at a time (a cycle and the fold may finish together); the
             # generation is read under the lock: a load emptying the tables waits for
             # this transaction, and a load in progress refuses the layer
@@ -640,6 +654,12 @@ def _insert(conn: sqlite3.Connection, path: str, cur: Any, ids: str, *,
     src_keys = list(src)
     copied = 0
     packed: set = set()
+    # PLX_CELLS_CRYPTO on: the declared personal fields' cells are written sealed (off: None,
+    # no query, the same COPY as before)
+    sealer = _cell_sealer(cur)
+    cell_columns = TABLES["value_cells"].columns
+    if sealer is not None:
+        cell_columns = sealer.columns(cell_columns)
     for i0 in range(0, len(src_keys), _CHUNK):
         part = src_keys[i0:i0 + _CHUNK]
         cells = conn.execute(
@@ -664,10 +684,16 @@ def _insert(conn: sqlite3.Connection, path: str, cur: Any, ids: str, *,
                         context, cell):
                     yield (src[s_], fields[f], kinds[k], value,
                            _number(value) if k in numeric else None, currency, cite)
-        copied += _copy(cur, "value_cells", TABLES["value_cells"].columns, values())
+        if sealer is None:
+            copied += _copy(cur, "value_cells", TABLES["value_cells"].columns, values())
+        else:
+            copied += _copy(cur, "value_cells", cell_columns,
+                            sealer.rows(TABLES["value_cells"].columns, list(values())))
         packed.update(src[cell[0]] for cell in cells if cell[1] is None)
         del cells
     report["copied.value_cells"] = copied
+    if sealer is not None:
+        report["sealed.value_cells"] = sealer.sealed
     # its packed records' sources: their values are not word-indexed (migration 0010)
     report["copied.packed_sources"] = _copy(
         cur, "packed_sources", ("src",), sorted((p,) for p in packed))
@@ -694,9 +720,11 @@ def _insert(conn: sqlite3.Connection, path: str, cur: Any, ids: str, *,
         "(SELECT value FROM json_each(:f))", {"f": json.dumps(list(field_id))}).fetchall() \
         if text else []
     numbers = _numbers(cur, "text_chunks_id", len(chunks))
+    seal = _chunk_sealer(conn, {t[0]: t[1] for t in text})
     report["copied.text_chunks"] = _copy(
         cur, "text_chunks", TABLES["text_chunks"].columns,
-        ((n, field_id[c[0]], c[1], c[2]) for n, c in zip(numbers, chunks)), keys=keys)
+        ((n, field_id[c[0]], c[1], seal(n, c[0], c[2])) for n, c in zip(numbers, chunks)),
+        keys=keys)
     # their words (migration 0010: FTS5's own tokenizer, as the layer's ``chunk_text``)
     from operating.pg.words import chunk_word_rows
     report["copied.chunk_words"] = _copy(
@@ -882,13 +910,15 @@ def _pg_text_signatures() -> str:
     chunks (each field's chunks by ``text_chunks_by_field``)."""
     return ("SELECT p.field_id, " + ", ".join(f"p.{c}" for c in _TEXT_COLUMNS)
             + ", md5(coalesce((SELECT string_agg(c.start::text || ':' || "
-              "encode(sha256(c.body), 'hex'), '|' ORDER BY c.start) FROM "
+              f"encode(sha256({comms.opened_body('c.body', 'c.chunk_id')}), 'hex'), '|' "
+              "ORDER BY c.start) FROM "
               "ontology.text_chunks c WHERE c.field_id = p.field_id), '')) AS sig FROM "
               "ontology.text_fields p WHERE p.object_id = ANY(%(ids)s::text[])")
 
 
-_SIG_OBJECTS = 2_000    # owned objects signed by one statement
-_SIG_WORKERS = 6        # connections signing at once, on the applying transaction's snapshot
+_SIG_OBJECTS = 500      # owned objects signed by one statement (bounded RAM under MemoryHigh)
+_SIG_WORKERS = 3        # connections signing at once, on the applying transaction's snapshot
+_SIG_FETCH_BATCH = 500  # rows streamed per queue item so worker RAM stays well below 1 GB
 _SIG_LIMITS = "SET LOCAL work_mem = '64MB'; SET LOCAL temp_file_limit = '1GB'"
 # temp files of any one statement of the apply: past it the apply fails (a disk guard, not
 # a budget: the largest a layer needs is its link stage sorted, ~3.5 GB at 2.5M links)
@@ -904,12 +934,14 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
     after it reads them), else this cursor signs them in turn. Each statement reads only
     its chunk's rows by index; a statement past the temp budget fails the apply."""
     size = size or _SIG_OBJECTS
-    workers = _SIG_WORKERS if workers is None else workers
+    workers = _SIG_WORKERS if workers is None else min(workers, _SIG_WORKERS)
     parts = [list(owned[i:i + size]) for i in range(0, len(owned), size)]
     copied = 0
 
     def store(rows: Sequence[tuple]) -> None:
         nonlocal copied
+        if not rows:
+            return
         with cur.copy(f"COPY {stage} FROM STDIN") as copy:
             for row in rows:
                 copy.write_row(row)
@@ -919,7 +951,9 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
         cur.execute(_SIG_LIMITS)
         for part in parts:
             cur.execute(query, {"ids": part})
-            store(cur.fetchall())
+            rows = cur.fetchall()
+            store(rows)
+            rows = None
         cur.execute(f"SET LOCAL work_mem = DEFAULT; SET LOCAL temp_file_limit = "
                     f"'{_APPLY_TEMP_LIMIT}'")
         return copied
@@ -932,12 +966,13 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
     todo: "queue.Queue[tuple[int, list[str]] | None]" = queue.Queue()
     for item in enumerate(parts):
         todo.put(item)
-    done: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=2 * workers)
+    done: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=max(2, workers))
     stop = threading.Event()
 
     def sign() -> None:
         try:
             with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg:
+                comms.attach(pg)   # before the snapshot's transaction (attach commits)
                 pg.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
                 pg.read_only = True
                 with pg.cursor() as wcur:
@@ -951,7 +986,12 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
                         except queue.Empty:
                             break
                         wcur.execute(query, {"ids": part})
-                        done.put(("rows", wcur.fetchall()))
+                        while not stop.is_set():
+                            batch = wcur.fetchmany(_SIG_FETCH_BATCH)
+                            if not batch:
+                                break
+                            done.put(("rows", batch))
+                            batch = None
             done.put(("end", None))
         except BaseException as exc:   # noqa: BLE001 - handed to the applying thread
             done.put(("error", exc))
@@ -967,6 +1007,7 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
             if kind == "rows":
                 if error is None:
                     store(value)
+                value = None
             else:
                 running -= 1
                 if kind == "error" and error is None:
@@ -975,7 +1016,8 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
     finally:
         stop.set()
         while running:   # a failure in the copy: let the signers finish their chunk
-            kind, _ = done.get()
+            kind, value = done.get()
+            value = None
             running -= kind != "rows"
         for t in threads:
             t.join()
@@ -1079,6 +1121,10 @@ def _diff_versions(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
     copied = 0
     packed: set = set()
     src_keys = list(src)
+    sealer = _cell_sealer(cur)   # PLX_CELLS_CRYPTO on: declared cells sealed (off: None)
+    cell_columns = TABLES["value_cells"].columns
+    if sealer is not None:
+        cell_columns = sealer.columns(cell_columns)
     for i0 in range(0, len(src_keys), _CHUNK):
         part = src_keys[i0:i0 + _CHUNK]
         cells = conn.execute(
@@ -1103,13 +1149,38 @@ def _diff_versions(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
                         context, cell):
                     yield (src[s_], fields[f], kinds[k], value,
                            _number(value) if k in numeric else None, currency, cite)
-        copied += _copy(cur, "value_cells", TABLES["value_cells"].columns, values())
+        if sealer is None:
+            copied += _copy(cur, "value_cells", TABLES["value_cells"].columns, values())
+        else:
+            copied += _copy(cur, "value_cells", cell_columns,
+                            sealer.rows(TABLES["value_cells"].columns, list(values())))
         packed.update(src[cell[0]] for cell in cells if cell[1] is None)
         del cells
     report["copied.value_cells"] = copied
+    if sealer is not None:
+        report["sealed.value_cells"] = sealer.sealed
     report["copied.packed_sources"] = _copy(
         cur, "packed_sources", ("src",), sorted((p,) for p in packed))
     return report
+
+
+def _chunk_sealer(conn: sqlite3.Connection, objects: dict[Any, str]) -> Any:
+    """``seal(chunk_id, layer_field, body)``: the body as written to ``ontology.text_chunks``,
+    sealed under its object's audience scope and this month when the comms switch seals the
+    document text (``comms.sealing``), else the body itself. ``objects``: the layer's text
+    field id -> its object id."""
+    from operating.crypto import comms
+    if not comms.sealing("ontology.text_chunks", "body"):
+        return lambda _n, _f, body: body
+    from operating.crypto import comms_keys
+    keys = comms_keys.runtime()
+    audience = dict(conn.execute(
+        "SELECT object_id, coalesce(audience_key, '') FROM objects WHERE object_id IN "
+        "(SELECT value FROM json_each(:o))", {"o": json.dumps(sorted(set(objects.values())))}))
+    period = comms.current_month()
+    scopes = keys.prepare([(audience.get(o, ""), period) for o in set(objects.values())])
+    return lambda n, f, body: comms_keys.seal_body(
+        keys, str(n), scopes[audience.get(objects[f], "")], period, bytes(body))
 
 
 def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = None
@@ -1167,11 +1238,12 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
     field_id = dict(zip((t[0] for t in new), _numbers(cur, "text_fields_id", len(new))))
     report["copied.text_fields"] = _copy(cur, "text_fields", TABLES["text_fields"].columns,
                                          ((field_id[t[0]], *t[1:]) for t in new))
-    rows = [(field_id[f], start, body) for f in field_id for start, body in chunks.get(f, ())]
+    rows = [(f, start, body) for f in field_id for start, body in chunks.get(f, ())]
     numbers = _numbers(cur, "text_chunks_id", len(rows))
+    seal = _chunk_sealer(conn, {t[0]: t[1] for t in new})
     report["copied.text_chunks"] = _copy(
         cur, "text_chunks", TABLES["text_chunks"].columns,
-        ((n, *r) for n, r in zip(numbers, rows)))
+        ((n, field_id[f], start, seal(n, f, body)) for n, (f, start, body) in zip(numbers, rows)))
     from operating.pg.words import chunk_word_rows
     report["copied.chunk_words"] = _copy(
         cur, "chunk_words", ("chunk_id", "words"),

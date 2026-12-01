@@ -529,6 +529,26 @@ def private_mode(path: str | Path, base: int) -> int:
     return (base & 0o700) | 0o060
 
 
+BLOB_FILE_MODE = 0o640
+
+
+def blob_dir_mode(path: str | Path) -> int:
+    """Mode for a capture store's blob directory: group-readable (``0o750``), preserving
+    the setgid bit (``0o2750``) when ``path`` or its parent is setgid (shared ``plx-state``
+    group so read-only API users such as ``plx-workbench`` can read blobs without write
+    access; always ``o-rwx``)."""
+    try:
+        have = os.stat(path).st_mode
+    except OSError:
+        have = 0
+    try:
+        parent = os.stat(os.path.dirname(os.fspath(path)) or ".").st_mode
+    except OSError:
+        parent = 0
+    sgid = stat.S_ISGID if ((have | parent) & stat.S_ISGID) else 0
+    return 0o750 | sgid
+
+
 STORE_SIDE_FILES = ("", "-wal", "-shm")
 
 

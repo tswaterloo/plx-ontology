@@ -74,16 +74,158 @@ class ServingMixin:
         gated, policy = self._reader_policy(reader)
         return reader_scope(conn, policy, gated)
 
+    def _pg_staff_suggest(self, reader: Reader, q: str, limit: int) -> list[m.Suggestion]:
+        """Search real team members (``biz_person.staff``) strictly through this reader's
+        Postgres door (enforcing people exclusion and all reader access rules). Returns
+        at most ``limit`` matching staff suggestions; empty list if unavailable."""
+        from urllib.parse import quote
+        doors = getattr(self, "doors", None)
+        text = " ".join(str(q or "").split())[:100]
+        if doors is None or len(text) < 2:
+            return []
+        held = doors.get(reader)
+        if held is None:
+            return []
+        door, dsn = held[0], held[1]
+        from operating.ontology_tools_sql import scoped_read
+        from operating.page_reads import pool_for
+        from operating.pg import business_views as bv, sql_views
+        page_schema = sql_views.page_schema(bv.SCHEMA)
+        plain_q = text.replace("%", "").replace("_", "")
+        if len(plain_q) < 2:
+            return []
+        lo = plain_q.lower()
+
+        def _read_staff(conn: Any) -> list[tuple]:
+            return conn.execute(
+                f"SELECT person_id, name, department, title, email FROM {page_schema}.staff "
+                "WHERE name IS NOT NULL AND btrim(name) <> '' "
+                "AND (lower(name) = %(lo)s OR lower(name) LIKE %(p)s OR lower(name) LIKE %(w)s "
+                "     OR lower(coalesce(email, '')) LIKE %(p)s) "
+                "ORDER BY (lower(name) = %(lo)s) DESC, "
+                "         (lower(name) LIKE %(p)s) DESC, "
+                "         (lower(name) LIKE %(w)s) DESC, "
+                "         (department IS NOT NULL) DESC, "
+                "         length(name), name "
+                "LIMIT %(n)s",
+                {"lo": lo, "p": lo + "%", "w": "% " + lo + "%", "n": max(1, min(limit, 8))},
+            ).fetchall()
+
+        try:
+            with pool_for(dsn).connection() as pg:
+                found = scoped_read(
+                    pg, door, _read_staff, 1.5, person=True, as_role=False, lock_ms=100
+                )
+        except Exception:  # noqa: BLE001 - fail closed: fall back to team snapshot below
+            found = []
+        from . import page_sql
+        out: list[m.Suggestion] = []
+        seen_names: set[str] = set()
+        staff_cands: list[tuple[int, int, int, str, str, Any, Any, Any]] = []
+        for pid, name, dept, title, email in found or ():
+            clean_name = str(name or "").strip()
+            if not clean_name or page_sql._is_non_person_mailbox(clean_name, email):
+                continue
+            tier = page_sql._person_match_tier(clean_name, lo)
+            is_int = 0 if page_sql._is_internal_staff(
+                {"code": email, "context": dept or title or ""}, clean_name) else 1
+            staff_cands.append((tier, is_int, len(clean_name), str(pid or clean_name), clean_name, dept, title, email))
+        staff_cands.sort(key=lambda x: x[:3])
+        for tier, _is_int, _ln, pid_key, clean_name, dept, title, email in staff_cands:
+            base = page_sql._person_base_name(clean_name)
+            if not base or base in seen_names:
+                continue
+            seen_names.add(base)
+            parts = ["Person"]
+            if isinstance(dept, str) and dept.strip():
+                parts.append(dept.strip())
+            elif isinstance(title, str) and title.strip():
+                parts.append(title.strip())
+            else:
+                parts.append("Team")
+            if isinstance(email, str) and email.strip():
+                parts.append(email.strip())
+            match = "exact" if tier == 0 else ("prefix" if tier <= 2 else "fuzzy")
+            score = 1.0 if tier == 0 else (0.95 if tier <= 2 else 0.7)
+            out.append(m.Suggestion(
+                object_id=f"Person:staff:{pid_key}",
+                type="Person",
+                label=clean_name[:200],
+                sublabel=" · ".join(parts)[:200],
+                match=match,
+                score=score,
+                open_url=f"/team?person={quote(clean_name, safe='')}",
+            ))
+            if len(out) >= limit:
+                break
+        if not out and hasattr(self, "_team_file") and hasattr(self, "_team_scope"):
+            # Fallback to the in-memory team snapshot strictly filtered through this reader's
+            # ``_team_scope`` (enforcing team visibility, excluded people, and shared mailboxes).
+            try:
+                from . import team_accounts as ta_accounts, team_view as tv
+                everyone, me, gone, _known = self._team_scope(reader)
+                snap = tv.snapshot(self._team_file())
+                people = (snap or {}).get("people") if isinstance(snap, Mapping) else None
+                if isinstance(people, Mapping):
+                    cands: list[tuple[int, int, int, str, str, str]] = []
+                    for oid, row in people.items():
+                        oid_lo = str(oid).lower()
+                        if not isinstance(row, Mapping):
+                            continue
+                        if not everyone and oid_lo != me:
+                            continue
+                        if gone(oid_lo):
+                            continue
+                        if ta_accounts.is_shared(oid_lo, row, getattr(self, "state_dir", None)):
+                            continue
+                        clean_name = str(row.get("name") or "").strip()
+                        if not clean_name:
+                            continue
+                        addrs = [str(a).strip() for a in (row.get("addresses") or ())
+                                 if isinstance(a, str) and "@" in a and "#ext#@" not in a.lower()]
+                        primary_email = next((a for a in addrs if not a.lower().endswith(".onmicrosoft.com")),
+                                             addrs[0] if addrs else "")
+                        if page_sql._is_non_person_mailbox(clean_name, primary_email):
+                            continue
+                        tier = page_sql._person_match_tier(clean_name, lo)
+                        email_local = primary_email.lower().partition("@")[0]
+                        if tier > 2 and not email_local.startswith(lo):
+                            continue
+                        is_int = 0 if page_sql._is_internal_staff({"code": primary_email}, clean_name) else 1
+                        cands.append((tier, is_int, len(clean_name), oid_lo, clean_name, primary_email))
+                    cands.sort(key=lambda x: x[:3])
+                    for tier, _is_int, _ln, oid_lo, clean_name, primary_email in cands:
+                        base = page_sql._person_base_name(clean_name)
+                        if not base or base in seen_names:
+                            continue
+                        seen_names.add(base)
+                        parts = ["Person", "Team"]
+                        if primary_email:
+                            parts.append(primary_email)
+                        out.append(m.Suggestion(
+                            object_id=f"Person:team:{oid_lo}",
+                            type="Person",
+                            label=clean_name[:200],
+                            sublabel=" · ".join(parts)[:200],
+                            match="exact" if tier == 0 else ("prefix" if tier <= 2 else "fuzzy"),
+                            score=1.0 if tier == 0 else (0.95 if tier <= 2 else 0.7),
+                            open_url=f"/team?person={quote(clean_name, safe='')}",
+                        ))
+                        if len(out) >= limit:
+                            break
+            except Exception:  # noqa: BLE001 - fail closed
+                pass
+        return out
+
     def _pg_suggest(self, reader: Reader, q: str, limit: int, *,
-                    members: Optional[dict[str, list[str]]] = None
+                    members: Optional[dict[str, list[str]]] = None,
+                    exact_only: bool = False
                     ) -> Optional[list[m.Suggestion]]:
         """``search.entities`` through the reader's scope (before ranking); None when Postgres holds no entities yet.
-        ``q``: the words typed up to the caret; each trailing phrase of them is looked up,
-        longest first ("three ships", then "ships"), so a name of several words is found
-        whole. A match is an exact name, a record code, a name starting with the phrase, a
-        word of the name starting with it, or (four letters or more) a near spelling of a
-        word of it (``pg_trgm`` word similarity at least ``SUGGEST_FUZZY``). Copies of one
-        record collapse (``suggestions``)."""
+        Uses a fast staged query (exact/code, then bounded prefix/word, then fuzzy only
+        when needed) so generic words like ``PO`` or ``invoice`` never compute
+        ``word_similarity`` over 100k+ rows, and excludes noisy individual Email/Teams
+        message sender rows while merging real staff from ``biz_person.staff``."""
         pool = self.pg()
         if pool is None:
             return None
@@ -113,34 +255,156 @@ class ServingMixin:
                     if len(folded_tail) >= 2:
                         raw_by_folded.setdefault(folded_tail, set()).update(
                             (tail, tail.upper(), tail.lower()))
-                for words, needle in phrases:
+                # Exclude noisy individual email/Teams message rows indexed as type='person'
+                # (179k rows whose sender name is "Po"/"Invoice"/"Vince", drowning out real
+                # records and people). Real people come from Contacts + biz_person.staff.
+                non_msg = (
+                    " AND e.object_id IS NOT NULL"
+                    " AND e.object_id NOT LIKE 'Email:%%'"
+                    " AND e.object_id NOT LIKE 'TeamsChatMessage:%%'"
+                    " AND e.object_id NOT LIKE 'TeamsChannelMessage:%%'"
+                )
+                scope_sql = scope.clause("e")
+                iter_phrases = phrases[:1] if exact_only else phrases
+                # High-priority business entity types that must never be starved out of
+                # Stage 2 by hundreds of Product SKU variants (e.g. searching "Three Ships"
+                # must always find the Customer before 300 "Three Ships ..." SKU items).
+                priority_types = (
+                    "customer", "supplier", "purchase_order", "sales_order",
+                    "batch", "assembly_order", "lot", "sales_invoice", "supplier_invoice",
+                )
+                type_keywords = {
+                    "batch": ("batch",),
+                    "batches": ("batch",),
+                    "lot": ("lot", "batch"),
+                    "lots": ("lot", "batch"),
+                    "assembly": ("assembly_order",),
+                    "invoice": ("sales_invoice",),
+                    "invoices": ("sales_invoice",),
+                }
+                if not exact_only:
+                    from operating.chunking.entities import fold as _fold_kw
+                    folded_q = _fold_kw(q)
+                    kw_parts = folded_q.split()
+                    if kw_parts and kw_parts[0] in type_keywords:
+                        wanted_types = list(type_keywords[kw_parts[0]])
+                        rest_kw = " ".join(kw_parts[1:]).strip()
+                        if not rest_kw:
+                            kw_found = conn.execute(
+                                "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
+                                "false AS exact, false AS code, true AS prefix, false AS word, "
+                                "0.95::float8 AS s "
+                                "FROM ("
+                                "  SELECT e.object_id, e.type, e.name, e.alias, e.audience_key "
+                                "  FROM search.entities e WHERE " + scope_sql + non_msg +
+                                "  AND e.type = ANY(%(types)s::text[]) "
+                                "  AND e.name ~ '[A-Za-z0-9]{2}' "
+                                "  AND e.name !~* '(INVOICETEST|[-_ ]UAT\\y|\\yUAT[-_ ]|TEST#)' "
+                                "  LIMIT 200"
+                                ") e "
+                                "ORDER BY " + type_order + ", e.name DESC LIMIT %(n)s",
+                                scope.params(types=wanted_types, n=SUGGEST_ROWS),
+                            ).fetchall()
+                            rows += [(max(1, len(kw_parts)), *row) for row in kw_found]
+                            if len(kw_found) >= limit:
+                                iter_phrases = []
+                        elif len(rest_kw) >= 2:
+                            sub_pat = "%" + rest_kw.replace("%", "").replace("_", "") + "%"
+                            kw_found = conn.execute(
+                                "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
+                                "(e.normalized = %(rest)s) AS exact, false AS code, "
+                                "true AS prefix, true AS word, 0.96::float8 AS s "
+                                "FROM search.entities e WHERE " + scope_sql + non_msg +
+                                " AND e.type = ANY(%(types)s::text[]) "
+                                " AND e.normalized LIKE %(sub)s "
+                                "ORDER BY (e.normalized = %(rest)s) DESC, "
+                                + type_order + ", e.name DESC LIMIT %(n)s",
+                                scope.params(types=wanted_types, rest=rest_kw, sub=sub_pat,
+                                             n=SUGGEST_ROWS),
+                            ).fetchall()
+                            rows += [(len(kw_parts), *row) for row in kw_found]
+                for words, needle in iter_phrases:
                     plain_needle = needle.replace("%", "").replace("_", "")
                     codes = sorted({needle, needle.upper(),
                                     *raw_by_folded.get(needle, ())})
                     raw_lowers = sorted({c.lower() for c in codes})
-                    # a near spelling of one or two words, never of a whole clause
-                    fuzzy = len(needle) >= 4 and words <= 2
-                    found = conn.execute(
+                    p_pat = plain_needle + "%"
+                    w_pat = "% " + plain_needle + "%"
+                    # Stage 1: exact name or code match (fast GIN/btree lookup)
+                    exact_found = conn.execute(
                         "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
-                        "(e.normalized = %(q)s OR lower(e.name) = ANY(%(raw_lowers)s::text[]))"
-                        " AS exact, "
+                        "(e.normalized = %(q)s OR lower(e.name) = ANY(%(raw_lowers)s::text[])) AS exact, "
                         "(e.alias && %(codes)s::text[]) AS code, "
                         "e.normalized LIKE %(p)s AS prefix, "
                         "e.normalized LIKE %(w)s AS word, "
-                        "word_similarity(%(q)s, e.normalized) AS s "
-                        "FROM search.entities e WHERE " + scope.clause("e") +
-                        " AND e.object_id IS NOT NULL AND (e.normalized = %(q)s OR "
-                        "e.normalized LIKE %(p)s OR e.normalized LIKE %(w)s OR "
-                        "e.alias && %(codes)s::text[]"
-                        + (" OR %(q)s <%% e.normalized" if fuzzy else "") +
-                        ") ORDER BY (e.normalized = %(q)s OR "
-                        "lower(e.name) = ANY(%(raw_lowers)s::text[]) OR "
-                        "e.alias && %(codes)s::text[]) DESC, prefix DESC, word DESC, "
-                        + type_order + ", " + bc_pilot_object_sql("e.object_id")
-                        + ", s DESC, length(e.name), e.name LIMIT %(n)s",
-                        scope.params(q=needle, p=plain_needle + "%", w="% " + plain_needle + "%",
-                                     codes=codes, raw_lowers=raw_lowers,
+                        "1.0::float8 AS s "
+                        "FROM search.entities e WHERE " + scope_sql + non_msg +
+                        " AND (e.normalized = %(q)s OR e.alias && %(codes)s::text[]) "
+                        "ORDER BY " + type_order + ", " + bc_pilot_object_sql("e.object_id") +
+                        ", length(e.name), e.name LIMIT %(n)s",
+                        scope.params(q=needle, p=p_pat, w=w_pat, codes=codes,
+                                     raw_lowers=raw_lowers, n=SUGGEST_ROWS)).fetchall()
+                    if exact_only:
+                        rows += [(words, *row) for row in exact_found]
+                        break
+                    # Stage 2a: priority-type prefix/word match (Customers, Suppliers, Orders,
+                    # Batches, Invoices) queried independently so 300+ Product SKUs never
+                    # crowd out a Customer like "Three Ships" before LIMIT 300.
+                    pri_found = conn.execute(
+                        "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
+                        "(e.normalized = %(q)s OR lower(e.name) = ANY(%(raw_lowers)s::text[])) AS exact, "
+                        "(e.alias && %(codes)s::text[]) AS code, "
+                        "e.normalized LIKE %(p)s AS prefix, "
+                        "e.normalized LIKE %(w)s AS word, "
+                        "0.92::float8 AS s "
+                        "FROM ("
+                        "  SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, e.normalized "
+                        "  FROM search.entities e WHERE " + scope_sql + non_msg +
+                        "  AND e.type = ANY(%(ptypes)s::text[]) "
+                        "  AND (e.normalized LIKE %(p)s OR e.normalized LIKE %(w)s) "
+                        "  LIMIT 150"
+                        ") e "
+                        "ORDER BY " + type_order + ", (e.normalized LIKE %(p)s) DESC, "
+                        + bc_pilot_object_sql("e.object_id") +
+                        ", length(e.name), e.name LIMIT %(n)s",
+                        scope.params(q=needle, p=p_pat, w=w_pat, codes=codes,
+                                     raw_lowers=raw_lowers, ptypes=list(priority_types),
                                      n=SUGGEST_ROWS)).fetchall()
+                    # Stage 2b: bounded prefix / word match across all types (never scans/sorts 140k rows)
+                    pre_found = conn.execute(
+                        "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
+                        "(e.normalized = %(q)s OR lower(e.name) = ANY(%(raw_lowers)s::text[])) AS exact, "
+                        "(e.alias && %(codes)s::text[]) AS code, "
+                        "e.normalized LIKE %(p)s AS prefix, "
+                        "e.normalized LIKE %(w)s AS word, "
+                        "0.9::float8 AS s "
+                        "FROM ("
+                        "  SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, e.normalized "
+                        "  FROM search.entities e WHERE " + scope_sql + non_msg +
+                        "  AND (e.normalized LIKE %(p)s OR e.normalized LIKE %(w)s) "
+                        "  LIMIT 300"
+                        ") e "
+                        "ORDER BY (e.normalized LIKE %(p)s) DESC, "
+                        + type_order + ", " + bc_pilot_object_sql("e.object_id") +
+                        ", length(e.name), e.name LIMIT %(n)s",
+                        scope.params(q=needle, p=p_pat, w=w_pat, codes=codes,
+                                     raw_lowers=raw_lowers, n=SUGGEST_ROWS)).fetchall()
+                    found = list(exact_found) + list(pri_found) + list(pre_found)
+                    # Stage 3: fuzzy typo fallback ONLY when exact+prefix+word returned < limit
+                    fuzzy = len(needle) >= 4 and words <= 2
+                    if fuzzy and len({r[0] for r in found}) < limit:
+                        fuzzy_found = conn.execute(
+                            "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
+                            "false AS exact, false AS code, false AS prefix, false AS word, "
+                            "word_similarity(%(q)s, e.normalized) AS s "
+                            "FROM ("
+                            "  SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, e.normalized "
+                            "  FROM search.entities e WHERE " + scope_sql + non_msg +
+                            "  AND %(q)s <%% e.normalized LIMIT 200"
+                            ") e "
+                            "ORDER BY " + type_order + ", s DESC, length(e.name), e.name LIMIT %(n)s",
+                            scope.params(q=needle, n=SUGGEST_ROWS)).fetchall()
+                        found.extend(fuzzy_found)
                     rows += [(words, *row) for row in found]
                     strong = {r[1] for r in rows if any(r[6:10])}
                     if len(strong) >= SUGGEST_ROWS:
@@ -154,7 +418,7 @@ class ServingMixin:
                 if codes:
                     for name, alias in conn.execute(
                             "SELECT e.name, e.alias FROM search.entities e WHERE "
-                            + scope.clause("e") + " AND e.type IN ('supplier', 'customer') "
+                            + scope_sql + " AND e.type IN ('supplier', 'customer') "
                             "AND split_part(e.audience_key, ':', 1) <> ALL(%(gated)s::text[]) "
                             "AND e.alias && %(codes)s::text[] ORDER BY e.name",
                             scope.params(codes=codes, gated=gated_families)).fetchall():
@@ -165,8 +429,54 @@ class ServingMixin:
         except Exception:  # noqa: BLE001 - Postgres down: the projection answers
             return None
         rows = self._item_checked_suggestions(reader, own_issued_kept(rows))
-        return suggestions(rows, limit, members=members, parties=parties,
-                           same_record=lambda ids: self._same_record_pairs(reader, ids))
+        order_meta: dict[str, dict[str, str]] = {}
+        order_oids = [
+            str(r[1]) for r in rows
+            if len(r) >= 3 and r[2] in ("purchase_order", "sales_order") and isinstance(r[1], str)
+        ]
+        if order_oids:
+            try:
+                from operating.pg import business_views as _bv
+                with pool.connection() as conn:
+                    for otype, view_name, party_col in (
+                        ("PurchaseOrder:", "purchase_orders", "supplier"),
+                        ("SalesOrder:", "sales_orders", "customer"),
+                    ):
+                        subset = [oid for oid in dict.fromkeys(order_oids) if oid.startswith(otype)]
+                        if not subset:
+                            continue
+                        got_meta = conn.execute(
+                            f"SELECT u.oid, v.status, v.{party_col} "
+                            f"FROM unnest(%s::text[]) AS u(oid) "
+                            f"JOIN {_bv.SCHEMA}.lineage l ON l.view = %s AND l.object_ids @> ARRAY[u.oid]::text[] "
+                            f"JOIN {_bv.SCHEMA}.{view_name} v ON v.handle = l.handle",
+                            (subset, view_name),
+                        ).fetchall()
+                        for oid, st, pty in got_meta:
+                            if oid and oid not in order_meta:
+                                order_meta[str(oid)] = {
+                                    "status": str(st or "").strip(),
+                                    "party": str(pty or "").strip(),
+                                }
+            except Exception:  # noqa: BLE001 - optional display enrichment only
+                order_meta = {}
+        out = suggestions(rows, limit, members=members, parties=parties,
+                          order_meta=order_meta,
+                          same_record=lambda ids: self._same_record_pairs(reader, ids))
+        # Merge real staff hits from biz_person.staff (strictly door-scoped & exclusion-checked)
+        # ahead of ambiguous customer_po/fuzzy rows so searching e.g. "Vince" shows Vince Alton.
+        staff = self._pg_staff_suggest(reader, q, min(3, limit))
+        if staff:
+            existing_ids = {s.object_id for s in out}
+            existing_labels = {(s.type.lower(), s.label.lower()) for s in out}
+            fresh_staff = [s for s in staff if s.object_id not in existing_ids
+                           and (s.type.lower(), s.label.lower()) not in existing_labels]
+            if fresh_staff:
+                # Place exact/prefix staff hits before customer_po/fuzzy hits, after exact non-customer_po hits
+                exact_records = [s for s in out if s.match == "exact" and s.type != "CustomerPurchaseOrder"]
+                rest = [s for s in out if not (s.match == "exact" and s.type != "CustomerPurchaseOrder")]
+                out = (exact_records + fresh_staff + rest)[:limit]
+        return out
 
     def _item_checked_suggestions(self, reader: Reader, rows: list[tuple]) -> list[tuple]:
         """``rows`` (``_pg_suggest``'s, the audience key at 5) without it, each row of an

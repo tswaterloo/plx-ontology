@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX Assist workflows: evaluate scheduled and event workflows every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

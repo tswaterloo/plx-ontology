@@ -416,16 +416,18 @@ def column(n: int) -> str:
 
 
 def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
-               literal: bool = False) -> str:
+               literal: bool = False, allow_formulas: bool = False) -> str:
     """A worksheet of ``rows`` (each a list of cell texts) with typed cells, a styled and
     frozen header row and column widths from the content (module doc, **Excel**).
-    ``literal`` keeps cell text verbatim without Markdown inline parsing."""
+    ``literal`` keeps cell text verbatim without Markdown inline parsing.
+    When ``allow_formulas`` is True (and ``literal`` is False), leading ``=...`` expressions
+    are emitted as real ``<f>...</f>`` Excel formula cells."""
     def text_of(raw: str) -> str:
         return raw if literal else plain(raw)
 
     rows = [list(r)[:max_cols] if max_cols is not None else list(r) for r in rows]
     header_at = None
-    for i, r in enumerate(rows[:6]):
+    for i, r in enumerate(rows[:15]):
         texts = [text_of(c).strip() for c in r]
         if len([t for t in texts if t]) >= 2 and all(cell_value(t)[0] == "s" for t in texts if t) \
                 and i + 1 < len(rows) and len(rows[i + 1]) >= 2:
@@ -434,7 +436,10 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
     decimals: dict[int, int] = {}
     for r, row in enumerate(rows):
         for c, raw in enumerate(row):
-            kind, _v, fmt = cell_value(text_of(raw))
+            stripped = text_of(raw).strip()
+            if allow_formulas and not literal and stripped.startswith("=") and len(stripped) > 1:
+                continue
+            kind, _v, fmt = cell_value(stripped)
             if kind == "n" and fmt.startswith("dec") and r != header_at:
                 decimals[c] = max(decimals.get(c, 0), int(fmt[3:]), 2)
     widths: dict[int, int] = {}
@@ -442,16 +447,25 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
     for r, row in enumerate(rows, 1):
         xml = []
         single = len([c for c in row if c.strip()]) == 1 and len(row) == 1
+        max_lines = 1
         for c, raw in enumerate(row):
             text = text_of(raw)
             ref = f"{column(c)}{r}"
-            if not text.strip():   # a blank the line holds (a form's "Label:|") stays a cell
+            stripped = text.strip()
+            if not stripped:   # a blank the line holds (a form's "Label:|") stays a cell
                 xml.append(f'<c r="{ref}" t="inlineStr"><is><t></t></is></c>')
                 continue
             bold = False if literal else (
                 any("b" in m for _, m in runs(raw))
                 and all("b" in m for t, m in runs(raw) if t.strip())
             )
+            if allow_formulas and not literal and stripped.startswith("=") and len(stripped) > 1 \
+                    and not (header_at is not None and r - 1 == header_at):
+                f_fmt = f"bold dec2" if bold else "dec2"
+                f_style = XLSX_FORMATS.get(f_fmt, XLSX_FORMATS["dec2"])
+                xml.append(f'<c r="{ref}" s="{f_style}"><f>{escape(stripped[1:].strip())}</f></c>')
+                widths[c] = max(widths.get(c, 0), 12)
+                continue
             kind, value, fmt = cell_value(text)
             if kind == "n" and fmt in ("", "int") or fmt.startswith("dec"):
                 fmt = f"dec{decimals[c]}" if decimals.get(c) else fmt
@@ -466,14 +480,18 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
             s = f' s="{style}"' if style else ""
             if kind in ("n", "d"):
                 xml.append(f'<c r="{ref}"{s}><v>{value}</v></c>')
-                shown_len = len(text.strip()) + 2
+                shown_len = 12 if kind == "d" else len(stripped) + 2
             else:
                 xml.append(f'<c r="{ref}"{s} t="inlineStr"><is><t xml:space="preserve">'
-                           f"{escape(text.strip())}</t></is></c>")
-                shown_len = len(text.strip())
+                           f"{escape(stripped)}</t></is></c>")
+                lines_in_cell = stripped.splitlines() or [""]
+                max_lines = max(max_lines, len(lines_in_cell))
+                shown_len = max(len(part) for part in lines_in_cell)
             if not (single and fmt == "title"):
                 widths[c] = max(widths.get(c, 0), shown_len)
-        xml_rows.append(f'<row r="{r}">' + "".join(xml) + "</row>")
+        ht = f' ht="{min(120.0, 18.0 + (max_lines - 1) * 14.0):.1f}" customHeight="1"' \
+            if max_lines > 1 else ""
+        xml_rows.append(f'<row r="{r}"{ht}>' + "".join(xml) + "</row>")
     cols = "".join(f'<col min="{c + 1}" max="{c + 1}" width="{min(max(w + 2, 8), 60)}" '
                    'customWidth="1"/>' for c, w in sorted(widths.items()))
     view = ""

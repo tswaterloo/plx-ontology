@@ -53,20 +53,22 @@ def _marks_stamp(view: Any, own_issued: bool = True) -> Optional[str]:
     # one digest per (withheld set, PLX-issued stamp): the withheld set is the same object
     # while the loaded marks are (``document_marks``: kept per reader marking set), and
     # sorting and hashing a staff reader's thousands of ids on every access check cost
-    # ~11 s of CPU in one 3-visit walk (11-18 profile)
-    hit = _MARK_DIGESTS.get(id(got))
-    if hit is not None and hit[0] is got and hit[1] == own:
-        return hit[2]
+    # ~11 s of CPU in one 3-visit walk (11-18 profile). Key by (id(got), own) so the
+    # own_issued=False and own_issued=True calls in _access_job never evict each other.
+    dkey = (id(got), own)
+    hit = _MARK_DIGESTS.get(dkey)
+    if hit is not None and hit[0] is got:
+        return hit[1]
     digest = hashlib.sha256(json.dumps([sorted(got[0]), sorted(got[1])]
                                        + ([own] if own else [])).encode()).hexdigest()[:16]
-    if len(_MARK_DIGESTS) >= 64:
+    if len(_MARK_DIGESTS) >= 128:
         _MARK_DIGESTS.clear()
-    _MARK_DIGESTS[id(got)] = (got, own, digest)
+    _MARK_DIGESTS[dkey] = (got, digest)
     return digest
 
 
-# id(withheld set) -> (that set, the PLX-issued stamp, its digest) (``_marks_stamp``)
-_MARK_DIGESTS: dict[int, tuple] = {}
+# (id(withheld set), own_stamp) -> (that set, its digest) (``_marks_stamp``)
+_MARK_DIGESTS: dict[tuple[int, str], tuple] = {}
 
 
 _OWN_STAMPS: dict[frozenset, str] = {}

@@ -1095,6 +1095,11 @@ def apply_chunked(layer: str | Path | None, dsn: str, *, steps: str | Path | Non
     report["totals"] = _totals(report["chunks"])
     if write and applied_now:
         report["vacuum"] = vacuum_after_apply(dsn)
+        if not units_first or "final" in applied_now:
+            from operating.pg import link_marks
+            lm = link_marks.after_apply(dsn, "migrate_chunks")
+            if lm is not None:
+                report["link_marks"] = lm
     if units_first:   # committed units; the schema and step code switch with the steps
         report["units_first"] = True
     return {**report, "applied": write}
@@ -1263,7 +1268,8 @@ def _checks(cur: Any, record: Any, step_record: Any, key: str, write: bool,
         if held != steps_from(step_record):
             return "other_steps"
         from ontology.step_migrate import collapse_refusal
-        why = collapse_refusal(cur, step_record["steps"])
+        why = collapse_refusal(cur, step_record["steps"],
+                               owned=step_record.get("owned"))
         if why:   # a step not occurrence-safe on a store the collapse folded
             return why
     flag = _flag(cur)
@@ -1393,6 +1399,17 @@ def _final(cur: Any, record: Any, step_record: Any, key: str) -> dict[str, Any]:
         cur.execute("INSERT INTO ontology.store_meta (key, value) VALUES ('steps_digest', %s) "
                     "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                     (step_record["to"],))
+        from ontology.step_migrate import (COLLAPSE_MARK, COLLAPSE_RETIRED, COLLAPSE_UNDO,
+                                           replaces_all_folded)
+        if replaces_all_folded(step_record.get("owned")):
+            cur.execute("DELETE FROM ontology.load_state WHERE starts_with(name, %s) OR name = %s",
+                        (COLLAPSE_MARK, COLLAPSE_RETIRED))
+            cleared = cur.rowcount
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (COLLAPSE_UNDO,))
+            if cur.fetchone()[0]:
+                cur.execute(f"DELETE FROM {COLLAPSE_UNDO}")
+            if cleared:
+                stepped["collapse_cleared"] = cleared
         stepped.update(migration=step_record["id"], steps=step_record["steps"], chunked=True)
         cur.execute("INSERT INTO ontology.schema_migrations (id, from_digest, to_digest, "
                     "scope, report) VALUES (%s, %s, %s, %s, %s)",
@@ -1410,6 +1427,8 @@ def _final(cur: Any, record: Any, step_record: Any, key: str) -> dict[str, Any]:
     cur.execute("DELETE FROM ontology.load_state WHERE starts_with(name, %s)",
                 (f"{PREFIX}{key}:",))
     cur.execute("DELETE FROM ontology.store_meta WHERE key = %s", (FLAG,))
+    if cur.execute("SELECT to_regproc('ontology.link_marks_stale') IS NOT NULL").fetchone()[0]:
+        cur.execute("SELECT ontology.link_marks_stale(%s)", ("migrate_chunks final",))
     if undo:   # the run's last writes are logged; the served tables carry no trigger after
         out["undo_triggers_dropped"] = drop_undo_triggers(cur, undo)
     return out

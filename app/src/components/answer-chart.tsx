@@ -1,12 +1,12 @@
 "use client";
 
-import { BarChart3, ChevronDown, Download, ShieldCheck, Table2 } from "lucide-react";
+import { ArrowUpRight, BarChart3, ChevronDown, Download, ShieldCheck, Table2, X } from "@/lib/icons";
 import type { Answer, StatementRead } from "@/lib/types";
 import Link from "next/link";
-import { useContext, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { PinnedHere } from "@/components/insights/pinned";
-import { ChartView, chartKey, chartNotes, useChartTheme } from "@/components/charts/chart-view";
-import { FILES, chartToTable, saveChartCsv, saveFile, savePng } from "@/components/charts/export";
+import { ChartView, chartKey, chartNotes, useChartTheme, type ChartPointSelection } from "@/components/charts/chart-view";
+import { FILES, chartToTable, saveChartCsv, saveFile, savePng, toTsv } from "@/components/charts/export";
 import { EmailDraftButton } from "@/components/email-draft-button";
 import { INK, full } from "@/components/charts/scale";
 import { QueryToggle, ShowWork } from "@/components/query-work";
@@ -34,8 +34,28 @@ export function ChartSaves({
   question?: string;
 }) {
   const theme = useChartTheme();
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
+  const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
   const run = async (what: string, job: () => Promise<void>) => {
     setBusy(what);
     setProblem("");
@@ -50,54 +70,76 @@ export function ChartSaves({
   const svgs = () => Array.from(figure.current?.querySelectorAll<SVGSVGElement>("svg[data-chart-svg]") ?? []);
   // tables and KPI tiles are not drawings: Excel / PowerPoint / Word / PDF carry them
   const png = !["table", "kpi"].includes(chart.kind);
-  const menu = useRef<HTMLDetailsElement>(null);
   const pick = (what: string, job: () => Promise<void>) => {
-    if (menu.current) menu.current.open = false;
+    setOpen(false);
     return run(what, job);
   };
   return (
     <span className="inline-flex items-center gap-x-1 text-[12px] text-muted">
-      <details ref={menu} className="relative">
-        <summary className={saveTrigger} aria-label="Save the chart">
-          <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-          <span>{busy ? "Saving" : label}</span>
-          <ChevronDown className="size-3 shrink-0 opacity-70" strokeWidth={2} aria-hidden />
-        </summary>
-        <div
-          className={`absolute ${align === "right" ? "right-0" : "left-0"} z-20 mt-1 flex min-w-[10.5rem] flex-col rounded-lg border border-border bg-raised py-1 shadow-pop`}
-          role="menu"
+      <div ref={rootRef} className="relative">
+        <button
+          type="button"
+          className={saveTrigger}
+          aria-label="Save the chart"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
         >
-          {png && (
-            <button type="button" role="menuitem" className={item} disabled={!!busy}
-              onClick={() => pick("png", async () => {
-                const s = svgs();
-                const panels = chart.panels?.length ? chart.panels.map((p) => p.title) : undefined;
-                if (s.length) await savePng(panels ? s : s[0], chart.title, INK[theme].ground, INK[theme].text, { ...chartKey(chart, theme), panels, notes: [...chartNotes(chart), ...(chart.as_of ? [`As of ${formatDate(chart.as_of)}.`] : [])], muted: INK[theme].muted });
-              })}>
-              Picture (PNG)
-            </button>
-          )}
-          {FILES.map((f) => (
-            <button key={f.format} type="button" role="menuitem" className={item} disabled={!!busy} onClick={() => pick(f.format, () => saveFile(chart, f.format))}>
-              {f.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            role="menuitem"
-            className={item}
-            disabled={!!busy}
-            onClick={() => pick("csv", async () => { saveChartCsv(chart); })}
+          <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+          <span>{busy ? "Saving" : copied ? "Copied" : label}</span>
+          <ChevronDown className="size-3 shrink-0 opacity-70" strokeWidth={2} aria-hidden />
+        </button>
+        {open && (
+          <div
+            className={`absolute ${align === "right" ? "right-0" : "left-0"} z-20 mt-1 flex min-w-[10.5rem] flex-col rounded-lg border border-border bg-raised py-1 shadow-pop`}
+            role="menu"
           >
-            CSV
-          </button>
-          {includeEmail && (
-            <div className="mt-1 border-t border-border px-2 pt-1.5 pb-1">
-              <EmailDraftButton title={chart.title || question || "Chart"} summary={question || ""} charts={[chart as unknown as Record<string, unknown>]} />
-            </div>
-          )}
-        </div>
-      </details>
+            {png && (
+              <button type="button" role="menuitem" className={item} disabled={!!busy}
+                onClick={() => pick("png", async () => {
+                  const s = svgs();
+                  const panels = chart.panels?.length ? chart.panels.map((p) => p.title) : undefined;
+                  if (s.length) await savePng(panels ? s : s[0], chart.title, INK[theme].ground, INK[theme].text, { ...chartKey(chart, theme), panels, notes: [...chartNotes(chart), ...(chart.as_of ? [`As of ${formatDate(chart.as_of)}.`] : [])], muted: INK[theme].muted });
+                })}>
+                Picture (PNG)
+              </button>
+            )}
+            {FILES.map((f) => (
+              <button key={f.format} type="button" role="menuitem" className={item} disabled={!!busy} onClick={() => pick(f.format, () => saveFile(chart, f.format))}>
+                {f.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              role="menuitem"
+              className={item}
+              disabled={!!busy}
+              onClick={() => pick("csv", async () => { saveChartCsv(chart); })}
+            >
+              CSV
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className={item}
+              disabled={!!busy}
+              onClick={() => pick("copy", async () => {
+                const { columns, rows } = chartToTable(chart);
+                await navigator.clipboard.writeText(toTsv(columns, rows));
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1800);
+              })}
+            >
+              Copy data
+            </button>
+            {includeEmail && (
+              <div className="mt-1 border-t border-border px-2 pt-1.5 pb-1">
+                <EmailDraftButton title={chart.title || question || "Chart"} summary={question || ""} charts={[chart as unknown as Record<string, unknown>]} />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
       {problem && <span className="ml-1" role="alert">{problem}</span>}
     </span>
   );
@@ -159,12 +201,12 @@ export function pinChartSpec(chart: AskChart): ChartSpec | undefined {
   };
 }
 
-/** Pin a chart to Insights: its statement reads again, as whoever opens it, every time. */
-function PinChart({ chart, question }: { chart: AskChart; question: string }) {
+function PinOne({ chart, question }: { chart: AskChart; question: string }) {
   const here = useContext(PinnedHere);
   const [state, setState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [problem, setProblem] = useState("");
   if (!chart.sql) return null;
+  const spec = pinChartSpec(chart);
   const pin = async () => {
     setState("saving");
     setProblem("");
@@ -173,7 +215,7 @@ function PinChart({ chart, question }: { chart: AskChart; question: string }) {
         title: (chart.title || question).slice(0, 160) || "Pinned chart",
         question: question.slice(0, 2000),
         sql: chart.sql ?? "",
-        chart: pinChartSpec(chart),
+        chart: spec,
         schedule: "",
         notify: "never",
       });
@@ -189,11 +231,11 @@ function PinChart({ chart, question }: { chart: AskChart; question: string }) {
       {state === "pinned" ? (
         here ? <span>Added to your charts below</span> : <Link href="/insights" className="text-accent hover:underline">Pinned to your charts</Link>
       ) : (
-        <button type="button" onClick={pin} disabled={state === "saving"} className="h-7 rounded-md px-2 font-medium hover:bg-hover cursor-pointer disabled:opacity-50" data-testid="chart-pin">
+        <button type="button" onClick={pin} disabled={state === "saving"} className="h-7 rounded-md border border-border px-2 font-medium hover:bg-hover cursor-pointer disabled:opacity-50">
           {state === "saving" ? "Pinning" : "Pin to your charts"}
         </button>
       )}
-      {state === "failed" && <span className="ml-2 text-muted" role="alert">{problem}</span>}
+      {state === "failed" && problem && <span className="ml-2 text-muted" role="alert">{problem}</span>}
     </span>
   );
 }
@@ -334,6 +376,17 @@ function HowComputed({ chart }: { chart: AskChart }) {
   );
 }
 
+/** Format a chart table cell preserving 2-decimal trailing zeros for currency and decimal amounts (e.g. 522,285.50). */
+function formatChartTableNumber(cell: number, currency?: string | null): string {
+  if (!Number.isFinite(cell)) return full(cell, currency);
+  const clean = Object.is(cell, -0) ? 0 : cell;
+  if (!Number.isInteger(clean) && Math.abs(clean) >= 1) {
+    const text = clean.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return currency ? `${text} ${currency}` : text;
+  }
+  return full(clean, currency);
+}
+
 /** Interactive data table view of any drawn chart (single-series, multi-series, scatter, or faceted panels). */
 function ChartDataTable({ chart }: { chart: AskChart }) {
   const { columns, rows } = chartToTable(chart);
@@ -358,7 +411,7 @@ function ChartDataTable({ chart }: { chart: AskChart }) {
             <tr key={i} className="border-t border-border/70 first:border-t-0 hover:bg-hover/40">
               {r.map((cell, j) => (
                 <td key={j} className={`px-2.5 py-1.5 tabular-nums ${numericCol[j] ? "text-right whitespace-nowrap" : ""}`}>
-                  {typeof cell === "number" ? full(cell, chart.currency) : (cell ?? "")}
+                  {typeof cell === "number" ? formatChartTableNumber(cell, chart.currency) : (cell ?? "")}
                 </td>
               ))}
             </tr>
@@ -379,62 +432,121 @@ export function AnswerCharts({ charts, question, caption = true, hideFooter = fa
   );
 }
 
-/** Bars past this many names show the first ones and a "Show all" switch (a line keeps every point). */
-export const ANSWER_BARS = 60;
+/** Bars past this many names show the top ones by magnitude and a "Show all" switch (a line keeps every point). */
+export const ANSWER_BARS = 12;
 
-/** Pure: a bar chart cut to its first `n` names; any other chart, or one with no more names, as it is. */
+/** Pure: a bar chart cut to its top `n` names by magnitude; any other chart, or one with no more names, as it is. */
 export function firstBars(chart: AskChart, n = ANSWER_BARS): AskChart {
   if (!["bar", "stacked_bar"].includes(chart.kind) || chart.panels?.length || chart.labels.length <= n) return chart;
-  return { ...chart, labels: chart.labels.slice(0, n), series: chart.series.map((s) => ({ ...s, values: s.values.slice(0, n) })) };
+  const indices = chart.labels.map((_, i) => i);
+  const mag = (idx: number) =>
+    chart.series.reduce((sum, s) => {
+      const v = s.values[idx];
+      return sum + (typeof v === "number" && Number.isFinite(v) ? Math.abs(v) : 0);
+    }, 0);
+  indices.sort((a, b) => mag(b) - mag(a) || a - b);
+  const picked = indices.slice(0, n);
+  return {
+    ...chart,
+    labels: picked.map((i) => chart.labels[i]),
+    series: chart.series.map((s) => ({ ...s, values: picked.map((i) => s.values[i]) })),
+  };
 }
 
 function OneChart({ chart, question, caption, hideFooter = false }: { chart: AskChart; question?: string; caption: boolean; hideFooter?: boolean }) {
   const figure = useRef<HTMLElement>(null);
   const [all, setAll] = useState(false);
   const [view, setView] = useState<"chart" | "table">("chart");
+  const [selected, setSelected] = useState<ChartPointSelection | null>(null);
   const cut = firstBars(chart);
   const canToggleTable = !hideFooter && chart.kind !== "table";
+  const toggle = canToggleTable ? (
+    <div className="ask-result-seg" role="group" aria-label="Visualization view" data-testid="chart-view-toggle">
+      <button type="button" aria-pressed={view === "chart"} onClick={() => setView("chart")}>
+        <BarChart3 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+        Chart
+      </button>
+      <button type="button" aria-pressed={view === "table"} onClick={() => setView("table")}>
+        <Table2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+        Table
+      </button>
+    </div>
+  ) : null;
+  const drillHref = selected
+    ? `/ask?q=${encodeURIComponent(`Break down "${chart.title || question || "this metric"}" for ${selected.label}`)}`
+    : null;
+  // one card, as a notebook result: the title and the Chart / Table switch on top, the drawing or
+  // its rows in the middle, where it came from and what to do with it underneath
   return (
-    <figure ref={figure} className="space-y-1.5">
-      {caption && <figcaption className="text-[14px] font-semibold">{chart.title}</figcaption>}
-      {view === "table" && canToggleTable ? (
-        <ChartDataTable chart={chart} />
-      ) : (
-        <ChartView chart={all ? chart : cut} />
+    <figure ref={figure} className="ask-result min-w-0" data-view={view}>
+      {(caption || toggle) && (
+        <div className="ask-result-head">
+          {caption ? <figcaption className="min-w-0 truncate text-[14px] font-semibold">{chart.title}</figcaption> : <span />}
+          {toggle}
+        </div>
+      )}
+      <div className="ask-result-body min-w-0">
+        {view === "table" && canToggleTable ? (
+          <ChartDataTable chart={chart} />
+        ) : (
+          <ChartView
+            chart={all ? chart : cut}
+            onPointClick={(pt) => setSelected((cur) => (cur?.label === pt.label ? null : pt))}
+          />
+        )}
+      </div>
+      {selected && drillHref && (
+        <div
+          className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/80 px-2.5 py-1.5 text-[12px] text-muted tabular-nums"
+          data-testid="chart-drill-chip"
+        >
+          <span className="min-w-0 truncate">
+            <strong className="font-medium text-fg">{selected.label}</strong>
+            {selected.formatted ? <span className="ml-1.5">{selected.formatted}</span> : null}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-2">
+            <Link
+              prefetch={false}
+              href={drillHref}
+              className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
+              data-testid="chart-drill-ask"
+            >
+              Ask about {selected.label}
+              <ArrowUpRight className="size-3 shrink-0" aria-hidden />
+            </Link>
+            <button
+              type="button"
+              onClick={() => setSelected(null)}
+              aria-label="Clear selected point"
+              className="inline-flex size-5 items-center justify-center rounded text-faint hover:bg-hover hover:text-fg cursor-pointer"
+            >
+              <X className="size-3" aria-hidden />
+            </button>
+          </span>
+        </div>
       )}
       {view === "chart" && cut !== chart && (
-        <button type="button" className="cursor-pointer text-[12px] text-accent hover:underline" onClick={() => setAll((a) => !a)} data-testid="chart-all">
-          {all ? `Show the first ${ANSWER_BARS}` : `Showing the first ${ANSWER_BARS} of ${chart.labels.length}: show all`}
-        </button>
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+          <span>
+            {all
+              ? `Showing all ${chart.labels.length}`
+              : `Showing top ${ANSWER_BARS} of ${chart.labels.length}${canToggleTable ? " — see Table for all" : ""}`}
+          </span>
+          <button
+            type="button"
+            className="cursor-pointer font-medium text-accent hover:underline"
+            onClick={() => setAll((a) => !a)}
+            data-testid="chart-all"
+          >
+            {all ? `Show top ${ANSWER_BARS}` : `Show all ${chart.labels.length}`}
+          </button>
+        </div>
       )}
       {!hideFooter && (
-        <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+        <div className="ask-result-foot flex flex-wrap items-center gap-2 text-[12px] text-muted">
           {chart.as_of && <span>As of {formatDate(chart.as_of)}</span>}
-          {canToggleTable && (
-            <div className="inline-flex items-center rounded-md border border-border bg-bg p-0.5" role="group" aria-label="Visualization view" data-testid="chart-view-toggle">
-              <button
-                type="button"
-                aria-pressed={view === "chart"}
-                onClick={() => setView("chart")}
-                className={`inline-flex h-6 items-center gap-1 rounded px-2 text-[11.5px] font-medium cursor-pointer ${view === "chart" ? "bg-selected text-fg" : "text-muted hover:text-fg"}`}
-              >
-                <BarChart3 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                Chart
-              </button>
-              <button
-                type="button"
-                aria-pressed={view === "table"}
-                onClick={() => setView("table")}
-                className={`inline-flex h-6 items-center gap-1 rounded px-2 text-[11.5px] font-medium cursor-pointer ${view === "table" ? "bg-selected text-fg" : "text-muted hover:text-fg"}`}
-              >
-                <Table2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                Table
-              </button>
-            </div>
-          )}
           <ChartSaves chart={chart} figure={figure} />
-          <EmailDraftButton title={chart.title || question || "Chart"} summary={question || ""} charts={[chart as unknown as Record<string, unknown>]} />
-          {question !== undefined && <PinChart chart={chart} question={question} />}
+          {question !== undefined && <PinOne chart={chart} question={question} />}
           {question !== undefined && <ProposeChartDefinition chart={chart} question={question} />}
         </div>
       )}

@@ -1,6 +1,6 @@
 "use client";
 
-import { Maximize2, Minus, Plus } from "lucide-react";
+import { Maximize2, Minus, Plus } from "@/lib/icons";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 
@@ -37,6 +37,9 @@ export interface DotGridCanvasProps {
   emptyMessage?: string;
   ariaLabel?: string;
   className?: string;
+  /** When fitting everything would shrink the nodes below this zoom, open at this zoom on the
+   *  selected node (or the first one) instead, so the canvas starts readable; Fit still shows all. */
+  readableZoom?: number;
 }
 
 const DEFAULT_NODE_WIDTH = 236;
@@ -140,12 +143,30 @@ export function DotGridCanvas({
   emptyMessage = "No items mapped yet.",
   ariaLabel = "Interactive diagram canvas",
   className,
+  readableZoom,
 }: DotGridCanvasProps) {
+  const opening = (w: number, h: number) => {
+    const fit = computeFitViewport(nodes, w, h);
+    if (!readableZoom || fit.zoom >= readableZoom || nodes.length === 0) return fit;
+    // every column in view, centred across the whole flow, near the selected node's row
+    const xs0 = Math.min(...nodes.map((x) => x.x)), xs1 = Math.max(...nodes.map((x) => x.x + (x.width ?? DEFAULT_NODE_WIDTH)));
+    const n = nodes.find((x) => x.id === selectedId) ?? nodes[0];
+    const cx = (xs0 + xs1) / 2, cy = n.y + (n.height ?? DEFAULT_NODE_HEIGHT) / 2;
+    const z = Math.max(fit.zoom, Math.min(readableZoom, (w - 48) / Math.max(1, xs1 - xs0)));
+    // centred when it all fits; otherwise the first column (where the flow starts) sits in the
+    // middle of the space above the zoom controls
+    const ys0 = Math.min(...nodes.map((x) => x.y)), ys1 = Math.max(...nodes.map((x) => x.y + (x.height ?? DEFAULT_NODE_HEIGHT)));
+    const first = nodes.filter((x) => x.x <= xs0 + 1);
+    const f0 = Math.min(...first.map((x) => x.y)), f1 = Math.max(...first.map((x) => x.y + (x.height ?? DEFAULT_NODE_HEIGHT)));
+    const top = (ys1 - ys0) * z <= h - 64 ? Math.round((h - 56) / 2 - ((ys0 + ys1) / 2) * z) : Math.round((h - 56) / 2 - ((f0 + f1) / 2) * z);
+    void cy;
+    return { zoom: z, x: Math.round(w / 2 - cx * z), y: top };
+  };
   const uid = useId().replace(/:/g, "");
   const patternId = `${uid}-dot-grid`;
   const containerRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<{ x: number; y: number; zoom: number }>(() =>
-    computeFitViewport(nodes, 840, height),
+    opening(840, height),
   );
   const [panning, setPanning] = useState(false);
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null);
@@ -171,7 +192,7 @@ export function DotGridCanvas({
     const rect = containerRef.current?.getBoundingClientRect();
     const w = rect && rect.width > 0 ? rect.width : 840;
     const h = rect && rect.height > 0 ? rect.height : height;
-    setViewport(computeFitViewport(nodes, w, h));
+    setViewport(userMovedRef.current ? computeFitViewport(nodes, w, h) : opening(w, h));
   }, [nodes, height]);
 
   const layoutKey = useMemo(() => nodes.map((n) => `${n.id}:${n.x}:${n.y}`).join("|"), [nodes]);
@@ -180,6 +201,14 @@ export function DotGridCanvas({
       fitView();
     }
   }, [layoutKey, fitView]);
+  // the pane settles its width after mount (a split view, a sidebar folding): frame again until moved
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => { if (!userMovedRef.current) fitView(); });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fitView]);
 
   const zoomBy = useCallback((delta: number, focal?: { x: number; y: number }) => {
     userMovedRef.current = true;
@@ -378,7 +407,7 @@ export function DotGridCanvas({
                 <div
                   key={node.id}
                   data-dot-node={node.id}
-                  style={{ left: node.x, top: node.y, width: w, minHeight: h }}
+                  style={{ left: node.x, top: node.y, width: w, height: h }}
                   className="pointer-events-auto absolute"
                 >
                   {/* Left connection port */}
@@ -402,9 +431,9 @@ export function DotGridCanvas({
                     type="button"
                     aria-pressed={selected}
                     onClick={() => onSelectNode?.(node.id)}
-                    style={{ minHeight: h }}
+                    style={{ height: h }}
                     className={cn(
-                      "flex w-full flex-col justify-between rounded-xl border bg-surface/95 p-3.5 text-left shadow-sm transition-colors",
+                      "flex w-full flex-col justify-between overflow-hidden rounded-xl border bg-surface/95 p-3.5 text-left shadow-sm transition-colors",
                       selected
                         ? "border-accent ring-1 ring-accent bg-row-on"
                         : "border-border-strong hover:border-control hover:bg-row-on/90",
@@ -433,7 +462,7 @@ export function DotGridCanvas({
                         {node.title}
                       </div>
                       {node.description && (
-                        <p className="text-[12px] leading-4 text-muted">
+                        <p className="line-clamp-2 text-[12px] leading-4 text-muted" title={node.description}>
                           {node.description}
                         </p>
                       )}

@@ -200,6 +200,56 @@ PORTAL_DEPARTMENT_CODES = {name.casefold(): code for name, code in (
     ("Product Development", "RND"), ("Production", "PROD"), ("Quality", "QUALITY"),
     ("Quality Assurance", "QA"), ("Quality Control", "QC"),
     ("Sales & Business Development", "SALES"), ("Shipping", "SHIP"), ("Warehouse", "WH"))}
+# Additional real org-chart / Entra department names mapped for alert ROUTING only
+# (never widens file_clearance or qc_reader).
+_ROUTING_DEPARTMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "qa/qc": ("QUALITY", "QA", "QC"),
+    "qa / qc": ("QUALITY", "QA", "QC"),
+    "lab": ("QUALITY", "QA", "QC"),
+    "laboratory": ("QUALITY", "QA", "QC"),
+    "regulatory": ("QUALITY",),
+    "customer service": ("ACCTMGMT", "SALES"),
+    "client service": ("ACCTMGMT", "SALES"),
+    "accounting": ("FIN",),
+    "purchasing": ("PROC",),
+    "sourcing": ("PROC",),
+    "supply chain": ("PROC", "OPS"),
+    "sales": ("SALES",),
+    "receiving": ("WH",),
+    "shipping & receiving": ("SHIP", "WH"),
+    "logistics": ("WH", "OPS"),
+}
+
+
+def _routing_departments_for(
+    clearance_departments: Iterable[str] | None,
+    department: str | None,
+    job_title: str | None,
+    *,
+    full_read: Any = None,
+) -> frozenset[str]:
+    codes: set[str] = set(clearance_departments or ())
+    dept = department.strip().casefold() if isinstance(department, str) else ""
+    if dept:
+        direct = PORTAL_DEPARTMENT_CODES.get(dept)
+        if direct:
+            codes.add(direct)
+        codes.update(_ROUTING_DEPARTMENT_ALIASES.get(dept, ()))
+    if isinstance(job_title, str) and job_title.strip():
+        if job_title_matches(job_title, ("purchas", "procure", "buyer", "sourcing")):
+            codes.add("PROC")
+        if job_title_matches(job_title, ("quality", "qa", "qc", "chemist", "formulat", "regulat")):
+            codes.update(("QUALITY", "QA", "QC"))
+        if job_title_matches(job_title, ("financ", "accountant", "accounting", "controller", "payable", "receivable", "billing")):
+            codes.add("FIN")
+        if job_title_matches(job_title, ("sales", "account")):
+            if not job_title_matches(job_title, ("accountant", "accounting", "payable", "receivable")):
+                codes.update(("ACCTMGMT", "SALES"))
+        if job_title_matches(job_title, ("ceo", "president", "chief", "executive")):
+            codes.add("EXEC")
+    if full_read is not None:
+        codes.add("EXEC")
+    return frozenset(codes)
 
 
 def clearance_from_department_codes(codes: Iterable[str]) -> frozenset[str]:
@@ -1644,9 +1694,12 @@ class EmployeePermissionResolver:
                                    access.user_id, file_clearance,
                                    dict(p.library_security_classes),
                                    qc_document_reader=qc_reader, full_read=full_read,
-                                   routing_departments=frozenset(
-                                       set(access.clearance_departments or ())
-                                       | ({code} if code else set())),
+                                   routing_departments=_routing_departments_for(
+                                       access.clearance_departments,
+                                       department,
+                                       job_title,
+                                       full_read=full_read,
+                                   ),
                                    portal_role=access.role)
 
     def _fingerprint(self, actor: Actor | None, identities: frozenset[str],

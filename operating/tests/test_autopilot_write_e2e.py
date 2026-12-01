@@ -54,7 +54,14 @@ class Wired(Base):
                     "BC_TENANT_ID": TENANT, "PLX_BC_SANDBOX_ENVIRONMENT": SANDBOX,
                     "MC_MCP_API_KEY": "isolated-fixture-no-credential",
                     "MC_OPERATOR_EMAIL": OPERATOR,
-                    "MC_WRITE_LEDGER": str(Path(self.tmp.name) / "mc-ledger.jsonl")}
+                    "MC_WRITE_LEDGER": str(Path(self.tmp.name) / "mc-ledger.jsonl"),
+                    "PORTAL_WRITE_URL": "https://portal.isolated-fixture.example",
+                    "PORTAL_WRITE_KEY": "plx_isolated_fixture_portal_key",
+                    "PLX_ACTIONS_GRAPH_CREDENTIALS": "AZURE",
+                    "AZURE_TENANT_ID": TENANT,
+                    "AZURE_CLIENT_ID": PHSI,
+                    "AZURE_CLIENT_SECRET": "isolated-fixture-azure-secret",
+                    "PLX_TEAMS_REDIRECT_URI": "https://wb.isolated-fixture.example/api/teams/callback"}
 
     # ------------------------------------------------------------ wiring
     def companies(self, url: str, bearer: str):
@@ -287,8 +294,35 @@ class EndToEnd(Wired):
         self.assertEqual((got["bc"]["status"], got["calendar"]["status"],
                           got["planner"]["status"]), ("ready-live", "ready-live", "ready-dry-run"))
         text = (aw.control_dir(self.state, {}) / rd.READINESS_FILE).read_text()
-        for secret in (GRAPH_TOKEN, BC_TOKEN, "isolated-fixture-no-credential"):
+        for secret in (GRAPH_TOKEN, BC_TOKEN, "isolated-fixture-no-credential",
+                       "plx_isolated_fixture_portal_key", "isolated-fixture-azure-secret"):
             self.assertNotIn(secret, text)
+        # portal & teams stay strictly confirm-gated: live-* file alone stays ready-dry-run
+        # until the explicit env switches are also present
+        self.assertIn("portal", rd.SYSTEMS)
+        self.assertIn("teams", rd.SYSTEMS)
+        self.flag("portal", "teams")
+        gated = self.probe()["systems"]
+        self.assertEqual(gated["portal"]["status"], "ready-dry-run")
+        self.assertTrue(gated["portal"]["confirm_gated"])
+        self.assertEqual(gated["teams"]["status"], "ready-dry-run")
+        self.assertTrue(gated["teams"]["delegated_only"])
+        self.assertEqual(gated["teams"]["connected_users"], 0)
+        # explicit env flags open them only when configured + live-* flag present
+        explicit = self.probe({
+            **self.env,
+            guard.WRITES_FLAG: "portal,teams",
+            guard.ACTION_FLAG: "1",
+        })["systems"]
+        self.assertEqual(explicit["portal"]["status"], "ready-live")
+        self.assertEqual(explicit["teams"]["status"], "ready-live")
+        # bad portal key prefix stays blocked even with live-portal + env switch
+        bad_portal = self.probe({
+            **self.env,
+            "PORTAL_WRITE_KEY": "not_a_plx_key",
+            guard.WRITES_FLAG: "portal",
+        })["systems"]["portal"]
+        self.assertEqual(bad_portal["status"], "blocked")
         # owner rw + group read (the API runs as another user of the control dir's
         # group and must read it to open BC), never world-readable
         self.assertEqual(oct((aw.control_dir(self.state, {}) / rd.READINESS_FILE)

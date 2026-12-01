@@ -1,7 +1,8 @@
 "use client";
 
-import { BarChart3, Check, LineChart, Plus, RotateCcw, Search, Table2, X } from "lucide-react";
+import { BarChart3, Check, LineChart, Plus, RotateCcw, Search, Table2, X } from "@/lib/icons";
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/cn";
 import type { InsightInfo } from "@/lib/types";
 
@@ -10,23 +11,37 @@ const PAGE_SIZE = 16;
 const DOMAIN_ORDER = [
   "Pinned",
   "Finance",
+  "Sales",
   "Purchasing",
   "Operations",
   "Quality",
-  "Sales",
   "Customers",
-  "Customer Service",
-  "Decisions",
   "Team",
 ];
 
 function domainOf(item: InsightInfo): string {
   if (item.saved) return "Pinned";
-  return item.group.replace(/^Measures:\s*/i, "") || "Other";
+  const base = (item.group || "").replace(/^Measures:\s*/i, "").trim();
+  if (!base) return "Other";
+  if (/^(?:qa\/qc|qa|qc|quality)$/i.test(base)) return "Quality";
+  if (/^(?:customer\s+service|customers|service)$/i.test(base)) return "Customers";
+  if (/^(?:operations|production|manufacturing|warehouse|plant)$/i.test(base)) return "Operations";
+  if (/^(?:team|org|waiting|decisions|people|leadership|company)$/i.test(base)) return "Team";
+  return base;
+}
+
+function inferredChartKind(item: InsightInfo): string {
+  const kind = item.chart?.kind as string | undefined;
+  if (kind) return kind;
+  if (item.measure) {
+    if (/by month|over the last|last 12 months/i.test(item.about || "")) return "line";
+    return "kpi";
+  }
+  return "table";
 }
 
 function chartKindLabel(item: InsightInfo): string {
-  const kind = item.chart?.kind as string | undefined;
+  const kind = inferredChartKind(item);
   if (kind === "line" || kind === "area" || kind === "combo") return "Trend";
   if (kind === "kpi") return "KPI";
   if (kind === "bar" || kind === "stacked_bar") return "Bar";
@@ -34,7 +49,8 @@ function chartKindLabel(item: InsightInfo): string {
   return kind;
 }
 
-function ChartKindIcon({ kind }: { kind?: string | null }) {
+function ChartKindIcon({ item }: { item: InsightInfo }) {
+  const kind = inferredChartKind(item);
   if (kind === "line" || kind === "area" || kind === "combo") {
     return <LineChart className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />;
   }
@@ -64,7 +80,9 @@ export function WidgetLibraryDrawer({
   onToggleCanvas: (item: InsightInfo) => void;
   onResetCurated: () => void;
 }) {
+  const [mounted, setMounted] = useState(false);
   const [query, setQuery] = useState("");
+  useEffect(() => setMounted(true), []);
   const [domain, setDomain] = useState("All");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
@@ -103,7 +121,7 @@ export function WidgetLibraryDrawer({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return allItems.filter((it) => {
+    const matched = allItems.filter((it) => {
       const d = domainOf(it);
       if (domain !== "All" && d !== domain) return false;
       if (!q) return true;
@@ -111,7 +129,27 @@ export function WidgetLibraryDrawer({
         .toLowerCase()
         .includes(q);
     });
+    // Sort by executive domain priority (Finance, Sales, Purchasing, Operations first; Team last)
+    return [...matched].sort((a, b) => {
+      const da = domainOf(a);
+      const db = domainOf(b);
+      const ia = DOMAIN_ORDER.indexOf(da);
+      const ib = DOMAIN_ORDER.indexOf(db);
+      const ra = ia >= 0 ? ia : DOMAIN_ORDER.length;
+      const rb = ib >= 0 ? ib : DOMAIN_ORDER.length;
+      if (ra !== rb) return ra - rb;
+      return da.localeCompare(db);
+    });
   }, [allItems, domain, query]);
+
+  const domainTotalCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const it of filtered) {
+      const d = domainOf(it);
+      counts.set(d, (counts.get(d) ?? 0) + 1);
+    }
+    return counts;
+  }, [filtered]);
 
   const paged = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
   const remaining = Math.max(0, filtered.length - paged.length);
@@ -127,20 +165,24 @@ export function WidgetLibraryDrawer({
     return [...map.entries()];
   }, [paged]);
 
-  if (!open) return null;
+  if (!open || !mounted) return null;
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/50"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Widget library"
-      data-testid="widget-library-drawer"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="liquid-glass-surface flex h-full w-full max-w-[468px] flex-col border-l border-border-strong shadow-2xl">
+  const drawerTree = (
+    <div data-dir="w" className="contents">
+      <div
+        className="fixed inset-0 z-50 flex justify-end bg-black/50"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Widget library"
+        data-testid="widget-library-drawer"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
+      <div
+        style={{ backgroundColor: "var(--bg, #ffffff)" }}
+        className="flex h-full w-full max-w-[468px] flex-col border-l border-border-strong bg-bg shadow-2xl"
+      >
         {/* Drawer Header */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -175,7 +217,7 @@ export function WidgetLibraryDrawer({
               className="min-w-0 flex-1 bg-transparent text-fg outline-none focus-visible:outline-none placeholder:text-faint"
             />
           </label>
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5" role="group" aria-label="Filter widgets by domain">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter widgets by domain">
             {domains.map((d) => (
               <button
                 key={d.name}
@@ -210,9 +252,9 @@ export function WidgetLibraryDrawer({
                 <div key={groupName} className="space-y-1.5">
                   <div className="flex items-center justify-between px-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
                     <span>{groupName}</span>
-                    <span className="num">{items.length}</span>
+                    <span className="num">{domainTotalCounts.get(groupName) ?? items.length}</span>
                   </div>
-                  <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-bg/65">
+                  <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-bg">
                     {items.map((it) => {
                       const active = canvasIdSet.has(it.id);
                       return (
@@ -223,14 +265,14 @@ export function WidgetLibraryDrawer({
                         >
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-center gap-1.5">
-                              <ChartKindIcon kind={it.chart?.kind} />
+                              <ChartKindIcon item={it} />
                               <span className="truncate text-[13px] font-medium text-fg">
                                 {it.title}
                               </span>
                             </div>
                             <p className="text-[11.5px] text-muted">
                               {chartKindLabel(it)}
-                              {it.measure ? ` · ${it.measure.owner} ${it.measure.version}` : ""}
+                              {it.measure ? ` · ${it.measure.owner}` : ""}
                             </p>
                           </div>
                           <button
@@ -303,6 +345,9 @@ export function WidgetLibraryDrawer({
           </button>
         </div>
       </div>
+      </div>
     </div>
   );
+
+  return createPortal(drawerTree, document.body);
 }

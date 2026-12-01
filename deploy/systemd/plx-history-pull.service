@@ -25,7 +25,14 @@ Environment=PLX_ONTOLOGY_PG=only
 ExecStart=/data/venv/bin/python3 -m operating.pg.record_history pull --host s7d3d --dir plx-run/files/data/plx-history/out --every 5
 Restart=on-failure
 RestartSec=20
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=25
+IOWeight=25
+MemoryHigh=3G
 MemoryMax=4G
+MemorySwapMax=512M
 UMask=0077
 
 [Install]

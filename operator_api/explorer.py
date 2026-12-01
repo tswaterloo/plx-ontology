@@ -37,15 +37,42 @@ def _plain(value: Any) -> Optional[str]:
     return str(value)[:200] if isinstance(value, (str, int, float)) else None
 
 
+_LINK_NAME_LABELS = {
+    "same_record_as": SAME_RECORD,
+    "bc_posted_as": "Synced in Business Central",
+    "bc_purchase_order": "Business Central sync",
+    "of_purchase_order": "Purchase order",
+    "for_sales_order": "Sales order",
+    "ordered_from": "Supplier",
+    "billed_to": "Customer",
+    "billed_from": "Supplier",
+    "shipped_to": "Customer",
+    "received_from": "Supplier",
+    "line_of": "Order line",
+    "makes_bulk": "Product",
+    "for_item": "Product",
+}
+
+
 def kind_label(link_type: str, direction: str, target: str) -> str:
     """A link kind in words: 'Sales orders: ordered by' (the records reached, then the
-    link's own name; the same-record link is said as what it means)."""
+    link's own name; the same-record link and internal sync/FK names are said plainly)."""
     name = link_type.split(".", 1)[-1]
     if name == "same_record_as":
         return SAME_RECORD
-    kind = presentation.words(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", target or "record"))
-    kind = (kind[:1].upper() + kind[1:]) or "Records"
-    return f"{kind}: {presentation.words(name)}"
+    if name in ("bc_posted_as", "bc_purchase_order") or target == "BcEntityMapping":
+        return "Synced in Business Central"
+    kind = None
+    if target and target.startswith("Rel"):
+        from .page_parts import raw_type_label
+        kind = raw_type_label(target)
+    if not kind:
+        raw = presentation.words(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", target or "record"))
+        kind = (raw[:1].upper() + raw[1:]) or "Records"
+    pretty_name = _LINK_NAME_LABELS.get(name) or presentation.words(name)
+    if pretty_name.lower() == kind.lower():
+        return kind
+    return f"{kind}: {pretty_name}"
 
 
 def _tiers(edges: Any, other_ids: set[str], root: str) -> dict[str, str]:
@@ -74,7 +101,7 @@ def _lost(result: Mapping[str, Any]) -> bool:
 def explore(view: Any, oid: str, *, open_url) -> m.Explore:
     """``oid``'s neighbours as ``view``'s reader reads them. KeyError when the record is
     not one they may read (the same as not found)."""
-    card = view._call("plx.object", {"object_id": oid, "response_format": "detailed"})
+    card = view._call("plx.object", {"object_id": oid, "response_format": "concise"})
     code = (card.get("error") or {}).get("code")
     if code in NOT_FOUND_CODES or code == "invalid_input":
         raise RecordNotFound()   # absent and withheld read the same
@@ -94,7 +121,7 @@ def explore(view: Any, oid: str, *, open_url) -> m.Explore:
     for item in listed[:MAX_KINDS]:
         got = view._call("plx.around", {
             "from": oid, "tier_floor": "lead", "limit": NODES_PER_KIND,
-            "response_format": "detailed",
+            "response_format": "concise",
             "path": [{"link_type": item["link_type"], "direction": item["direction"]}]})
         if got.get("error"):
             partial = True   # a kind that could not be read for this reader is not shown

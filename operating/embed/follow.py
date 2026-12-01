@@ -574,9 +574,24 @@ def layers_follow(args: argparse.Namespace, state: Path, now_served: dict[str, A
                 cursor["pending_after"] = report["embed"]["pending_after"]
                 save_cursor(cursor_path, cursor)
         if wrote or "embed" in report:
-            report["newest"] = {kind: str(at) for kind, at in conn.execute(
-                "SELECT kind, max(occurred_at) FROM search.chunks WHERE occurred_at <= now() "
-                "+ interval '1 hour' GROUP BY kind ORDER BY kind").fetchall()}
+            # Recursive loose index scan over chunks_kind_occurred_at (~3 ms vs ~157 s full scan)
+            report["newest"] = {
+                kind: str(at) for kind, at in conn.execute(
+                    "WITH RECURSIVE kinds AS ("
+                    "  (SELECT kind FROM search.chunks WHERE occurred_at IS NOT NULL ORDER BY kind LIMIT 1) "
+                    "  UNION ALL "
+                    "  SELECT (SELECT c.kind FROM search.chunks c "
+                    "          WHERE c.occurred_at IS NOT NULL AND c.kind > k.kind ORDER BY c.kind LIMIT 1) "
+                    "  FROM kinds k WHERE k.kind IS NOT NULL"
+                    ") "
+                    "SELECT k.kind, ("
+                    "  SELECT c.occurred_at FROM search.chunks c "
+                    "  WHERE c.kind = k.kind AND c.occurred_at IS NOT NULL "
+                    "    AND c.occurred_at <= now() + interval '1 hour' "
+                    "  ORDER BY c.occurred_at DESC LIMIT 1"
+                    ") AS max_at FROM kinds k WHERE k.kind IS NOT NULL ORDER BY k.kind"
+                ).fetchall() if at is not None
+            }
         conn.close()
 
 
@@ -654,14 +669,18 @@ def embedded_gate(conn: Any, min_share: float = EMBEDDED_MIN_SHARE) -> dict[str,
     rows = conn.execute(
         "SELECT kind, count(*), count(embedding) FROM search.chunks GROUP BY kind "
         "ORDER BY kind").fetchall()
+    words_only = set(getattr(st, "WORDS_ONLY_KINDS", ()))
     by_kind, failing = {}, []
     for kind, total, embedded in rows:
         share = round(embedded / total, 4) if total else 1.0
-        by_kind[kind] = {"chunks": total, "embedded": embedded, "share": share}
-        if total >= EMBEDDED_MIN_CHUNKS and share < min_share:
+        entry: dict[str, Any] = {"chunks": total, "embedded": embedded, "share": share}
+        if kind in words_only:
+            entry["lexical_only"] = True
+        by_kind[kind] = entry
+        if kind not in words_only and total >= EMBEDDED_MIN_CHUNKS and share < min_share:
             failing.append(kind)
-    total = sum(v["chunks"] for v in by_kind.values())
-    done = sum(v["embedded"] for v in by_kind.values())
+    total = sum(v["chunks"] for k, v in by_kind.items() if k not in words_only)
+    done = sum(v["embedded"] for k, v in by_kind.items() if k not in words_only)
     return {"status": "fail" if failing else "pass", "min_share": min_share,
             "failing": failing, "overall_share": round(done / total, 4) if total else 1.0,
             "by_kind": by_kind}

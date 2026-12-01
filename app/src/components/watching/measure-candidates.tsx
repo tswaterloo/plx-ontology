@@ -30,7 +30,7 @@ type Filter = "all" | MeasureCandidateStatus;
  * pinned charts, and direct proposals. Non-owner admins see the list read only; only the owner
  * sees Approve and Dismiss controls.
  */
-export function MeasureCandidates() {
+export function MeasureCandidates({ onChanged }: { onChanged?: () => void } = {}) {
   const [list, setList] = useState<MeasureCandidateList | null>(null);
   const [filter, setFilter] = useState<Filter>("pending");
   const [editing, setEditing] = useState<string | null>(null);
@@ -75,6 +75,7 @@ export function MeasureCandidates() {
         : undefined;
       const got = await approveMeasureCandidate(c.id, body);
       updateOne(got);
+      onChanged?.();
       if (editing === c.id) setEditing(null);
     } catch (err) {
       setProblem(plainError(err));

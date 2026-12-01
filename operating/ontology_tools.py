@@ -157,10 +157,10 @@ from operating.ontology_tools_policy import (
 # operating/fast_answer.py (in flight tonight) still imports these through this module
 from operating.ontology_tools_policy import NAMED_READ_NOTE, run_memo  # re-export
 from operating.ontology_tools_identity import (
-    _compare_key, _error, _gap, _Key, _LiveSets, _Match, _MatchedId, _one_source_key, _query_keys,
-    _same_text, _schema_memo, _source_of, _text_tokens, bc_company, carrier_fields, compared_text,
-    Grammar, LIVE_LOOKUP_HINT, PO_TEXT_FIELD, removal_gap, SchemaView, scoped_carriers,
-    text_only_kind, ToolError, WithheldText)
+    _bound_searched, _compare_key, _error, _gap, _Key, _LiveSets, _Match, _MatchedId,
+    _one_source_key, _query_keys, _same_text, _schema_memo, _source_of, _text_tokens, bc_company,
+    carrier_fields, compared_text, Grammar, LIVE_LOOKUP_HINT, PO_TEXT_FIELD, removal_gap,
+    SchemaView, scoped_carriers, text_only_kind, ToolError, WithheldText)
 from operating.ontology_tools_results import (
     _BAD, _chunk_match, _citation_text, _completeness, _cursor_mode, _event_bound, _filter_gaps,
     _fingerprint, _fit_entities, _freshness_first, _generation, _generation_tag, _index_row_ok,
@@ -1391,14 +1391,31 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
             # no no-match: those matches stand.)
             subject = _not_found_subject(query, object_type, filters)
             tried = [f"{k.kind}:{k.normalized}" for k in keys]
-            searched: dict[str, Any] = {"queries": ([query] if query else [subject])
-                                        + tried}
+            raw_searched: dict[str, Any] = {"queries": ([query] if query else [subject])
+                                            + tried}
             if scope.sources:
-                searched["sources"] = list(scope.sources)
+                raw_searched["sources"] = list(scope.sources)
             carried, missed = ([], []) if query is None else self._carriers_searched(
                 query, keys, object_type, store_meta, scope.sources)
             if carried:
-                searched["scopes"] = carried
+                raw_searched["scopes"] = carried
+            searched, omitted = _bound_searched(raw_searched)
+            trunc_parts = [
+                f"{omitted[k]} more {label}(s)"
+                for k, label in (("queries", "query form"), ("scopes", "scope"),
+                                 ("sources", "source"))
+                if omitted.get(k)
+            ]
+            trunc_note = (
+                f" ({', '.join(trunc_parts)} searched beyond gap summary limit)"
+                if trunc_parts else ""
+            )
+
+            def _detail_with_trunc(base: str | None) -> str | None:
+                if not trunc_note or searched is None:
+                    return base
+                return f"{base}{trunc_note}" if base else trunc_note.lstrip()
+
             declared = self._declared_markings(object_type, carried, filters)
             lacking = sorted(declared - scope.held)
             withheld = bool(lacking or undecided)
@@ -1428,21 +1445,24 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
                 # A readable record holds the value in a reference: the source names a
                 # record by it, so its absence is not established.
                 gaps.append(_gap("unknown", "no_match", subject,
-                                 "a readable record holds this value in a reference that "
-                                 "names another record; the named record is not "
-                                 "established absent", searched if "sources" in searched
-                                 else None))
+                                 _detail_with_trunc(
+                                     "a readable record holds this value in a reference that "
+                                     "names another record; the named record is not "
+                                     "established absent"),
+                                 searched))
             elif access and carried and not missed:
-                gaps.append(_gap("absent_in_source", "no_match", subject, None, searched))
+                gaps.append(_gap("absent_in_source", "no_match", subject,
+                                 _detail_with_trunc(None), searched))
             elif access and query is not None:
                 # Every unit was readable, but a key search proves absence only over
                 # every identifier carrier of the type (renumbered keys included).
                 gaps.append(_gap("unknown", "no_match", subject,
-                                 ("the search did not cover every identifier carrier: "
-                                  + ", ".join(missed) if missed else
-                                  "no declared identifier carrier of a type was searched")
-                                 + "; absence from the source is not established",
-                                 searched if "sources" in searched else None))
+                                 _detail_with_trunc(
+                                     ("the search did not cover every identifier carrier: "
+                                      + ", ".join(missed) if missed else
+                                      "no declared identifier carrier of a type was searched")
+                                     + "; absence from the source is not established"),
+                                 searched))
             elif access and query is None and not self._filters_carried(
                     object_type, filters, scope.sources):
                 # A filter-only no-match proves absence only over carriers read in full.
@@ -1451,14 +1471,16 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
                                  "searched sources; absence from the source is not "
                                  "established"))
             elif access:
-                gaps.append(_gap("absent_in_source", "no_match", subject, None, searched))
+                gaps.append(_gap("absent_in_source", "no_match", subject,
+                                 _detail_with_trunc(None), searched))
             else:
                 # A permission limit, an item ACL, a past as_known_at, a capped scan
                 # or an incomplete capture: absence is not established.
                 gaps.append(_gap("unknown", "no_visible_match", subject,
-                                 "nothing matched among the records this reader can read now; "
-                                 "absence from the source is not established",
-                                 searched if "sources" in searched else None))
+                                 _detail_with_trunc(
+                                     "nothing matched among the records this reader can read now; "
+                                     "absence from the source is not established"),
+                                 searched))
         unparsed = sorted(set(self._unparsed_carriers(scope, object_type, store_meta))
                           | set(unparsed_elsewhere)) if query is not None and not rooted else []
         if unparsed:
@@ -2316,19 +2338,19 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
         result: dict[str, Any] = {
             "object": {"object_id": object_id, "object_type": object_type, "display": display,
                        "lineage": version["lineage"]},
-            "values": values, "conflicts": conflicts, "identity": identity,
-            "linked_counts": linked_counts, "gaps": gaps}
+            "values": values, "conflicts": conflicts[:50], "identity": identity[:MAX_IDENTITY],
+            "linked_counts": linked_counts[:100], "gaps": gaps[:50]}
         company = bc_company(version["lineage"], version["l1_handle"])
         if company is not None:
             result["object"]["company"] = company
         derived, checked = self._derived(scope, object_id, object_type, wanted)
         if checked is not None:
             # the header against its lines comes first: a later gap is cut before it
-            result["gaps"] = [checked, *gaps]
+            result["gaps"] = [checked, *gaps][:50]
         if derived:
             result["derived"] = derived
         if beyond:
-            result["linked_beyond"] = beyond
+            result["linked_beyond"] = beyond[:MAX_BEYOND]
         twins = self._twins_named(scope, object_id, identity)
         if twins:
             result["twins"] = twins

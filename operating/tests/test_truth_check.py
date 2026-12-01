@@ -304,6 +304,33 @@ class Health(unittest.TestCase):
         self.assertEqual(status["late_contradicted"], 1)
         self.assertNotIn("x", json.dumps(status))
 
+    def test_mirror_rows_projects_huge_line_relations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "mirror.sqlite"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                "CREATE TABLE mirror_meta (name TEXT PRIMARY KEY, value TEXT);"
+                "CREATE TABLE row_current (relation TEXT, key_json TEXT, row_json TEXT, "
+                "capture_id INTEGER, deleted_in_source TEXT);")
+            conn.execute("INSERT INTO mirror_meta VALUES ('generation', 'g1')")
+            conn.execute(
+                "INSERT INTO row_current VALUES (?, ?, ?, 7, NULL)",
+                (tc.SAGE_ORDER_LINE, '{"id":1}',
+                 json.dumps({"orduniq": "O-99", "huge_unused": "x" * 500})))
+            conn.execute(
+                "INSERT INTO row_current VALUES (?, ?, ?, 8, NULL)",
+                (tc.SALES_ORDER_LINE, '{"id":2}',
+                 json.dumps({"sales_order_id": 42, "extra": "ignored"})))
+            conn.execute(
+                "INSERT INTO row_current VALUES (?, ?, ?, 9, NULL)",
+                (tc.PO, '{"id":3}', json.dumps({"id": 3, "po_number": "PO-1"})))
+            conn.commit()
+            conn.close()
+            got = tc.mirror_rows(db, (tc.SAGE_ORDER_LINE, tc.SALES_ORDER_LINE, tc.PO))
+        self.assertEqual(got[tc.SAGE_ORDER_LINE][0]["row"], {"orduniq": "O-99"})
+        self.assertEqual(got[tc.SALES_ORDER_LINE][0]["row"], {"sales_order_id": 42})
+        self.assertEqual(got[tc.PO][0]["row"], {"id": 3, "po_number": "PO-1"})
+
 
 if __name__ == "__main__":
     unittest.main()

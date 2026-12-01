@@ -106,7 +106,7 @@ describe("GG2: Sources panel result profile and coverage rows", () => {
     const profile = screen.getByTestId("source-profile");
     expect(profile).toHaveTextContent("240 rows read (showing 2)");
     expect(profile).toHaveTextContent("2026-01-10 to 2026-11-20");
-    expect(profile).toHaveTextContent("purchase_orders");
+    expect(profile).toHaveTextContent("Purchase orders");
     expect(screen.getByTestId("source-coverage-note")).toHaveTextContent("Showing 2 of 240 rows.");
 
     // Coverage rows and missing coverage note inside Sources

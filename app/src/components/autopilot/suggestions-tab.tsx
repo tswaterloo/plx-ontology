@@ -10,6 +10,7 @@ import {
   Clock3,
   Copy,
   Mail,
+  MoreHorizontal,
   RefreshCw,
   Repeat,
   Search,
@@ -17,7 +18,8 @@ import {
   Sparkles,
   Trash2,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
+import { DropdownMenu } from "radix-ui";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActionDialog } from "@/components/card-actions";
@@ -33,10 +35,15 @@ import {
   getActionStates,
   getAssistWorkflows,
   getSuggestions,
+  peekFresh,
+  peekPane,
+  peekSessionFresh,
   type AssistMinedRoutine,
+  type AssistWorkflows,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { formatMoney, objectHref, plural, readable, safeHref } from "@/lib/format";
 import type { Status } from "@/lib/status";
 import type { ActionResult, CardActionOffer, ProactiveSuggestion, SuggestionDraft, Suggestions } from "@/lib/types";
@@ -187,7 +194,7 @@ function SuggestionDraftStudio({
     }
   }, [focusToSignal]);
 
-  const headline = suggestionHeadline(s);
+  const headline = suggestionHeadline(s).replace(/\s{2,}/g, " ").trim();
   const href =
     safeHref(s.subject?.open_url) ??
     (s.subject?.type && s.subject?.object_id ? objectHref(s.subject.type, s.subject.object_id) : "/records");
@@ -206,7 +213,8 @@ function SuggestionDraftStudio({
 
   const isInternal = s.draft?.audience === "internal";
   const effectiveEmails = splitAddresses(draftTo);
-  const needsEmail = Boolean(s.draft && !isInternal && effectiveEmails.length === 0);
+  const hasRealEmail = effectiveEmails.length > 0;
+  const needsEmail = Boolean(s.draft && !isInternal && !hasRealEmail);
   const toPlaceholder =
     s.draft?.audience === "customer" ? "Add customer email to send" : "Add supplier email to send";
   const draftHeading =
@@ -219,9 +227,8 @@ function SuggestionDraftStudio({
   const offers = s.actions ?? [];
   const sendOffer = offers.find((o) => o.kind === "send_email" || o.kind === "reply_in_thread") ?? null;
   const dismissOffer = offers.find((o) => o.kind === "dismiss") ?? null;
-  const snoozeOffer = offers.find((o) => o.kind === "snooze") ?? null;
-  const extraOffers = offers.filter(
-    (o) => o.kind !== "send_email" && o.kind !== "reply_in_thread" && o.kind !== "dismiss" && o.kind !== "snooze",
+  const secondaryOffers = offers.filter(
+    (o) => o.kind !== "send_email" && o.kind !== "reply_in_thread" && o.kind !== "dismiss",
   );
 
   const preset: Preset | undefined = useMemo(() => {
@@ -258,7 +265,7 @@ function SuggestionDraftStudio({
     <div className="space-y-6" data-testid="suggestion-detail-studio">
       {/* Context Header */}
       <header className="space-y-3 border-b border-border pb-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col gap-2.5 xl:flex-row xl:items-start xl:justify-between xl:gap-3">
           <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
               <Link
@@ -352,7 +359,7 @@ function SuggestionDraftStudio({
 
       {/* Interactive Draft Studio Surface (#14161b elevated email card) */}
       <section
-        className="overflow-hidden rounded-xl border border-border/80 bg-surface dark:bg-[#14161b]"
+        className="overflow-hidden rounded-xl border border-border/80 bg-surface"
         aria-label="Draft studio"
         data-testid="suggestion-draft"
       >
@@ -378,11 +385,11 @@ function SuggestionDraftStudio({
                   To
                 </label>
                 {isInternal ? (
-                  <span className="min-w-0 flex-1 text-fg">{recipient.display ?? "Internal team"}</span>
+                  <span className="min-w-0 flex-1 px-2 text-fg">{recipient.display ?? "Internal team"}</span>
                 ) : (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
                     {recipient.name && !recipient.hasAddress && (
-                      <span className="shrink-0 text-[12.5px] text-muted">{recipient.name}</span>
+                      <span className="shrink-0 pl-2 text-[12.5px] text-muted">{recipient.name}</span>
                     )}
                     <input
                       ref={toInputRef}
@@ -445,27 +452,34 @@ function SuggestionDraftStudio({
           </div>
         )}
 
-        {/* Unmistakable Bottom Action Bar: Send email, Copy draft, Turn into workflow, Dismiss */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-bg-subtle/60 dark:bg-[#111318] px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
+        {/* Crisp 2-tier Action Bar: Primary CTA / Draft for review, Copy, Workflow, More overflow, Dismiss */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/80 bg-bg-subtle/60 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {s.draft && (
               <button
                 type="button"
                 disabled={needsEmail && !sendOffer}
                 onClick={() => {
-                  if (sendOffer) {
+                  if (hasRealEmail && sendOffer) {
                     setActiveOffer(sendOffer);
                   } else if (needsEmail) {
                     toInputRef.current?.focus();
+                  } else if (sendOffer) {
+                    setActiveOffer(sendOffer);
                   } else {
                     copyLiveDraft();
                   }
                 }}
                 data-testid="suggestion-send-email"
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3.5 text-[12.5px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                className={cn(
+                  "inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors disabled:opacity-40 cursor-pointer",
+                  hasRealEmail
+                    ? "bg-accent text-accent-fg hover:opacity-90"
+                    : "border border-border-strong bg-bg text-fg hover:bg-surface-2",
+                )}
               >
-                <Send className="size-3.5" aria-hidden />
-                <span>Send email</span>
+                <Send className={cn("size-3.5 shrink-0", !hasRealEmail && "text-muted")} aria-hidden />
+                <span>{hasRealEmail ? "Send email" : isInternal ? "Draft for review" : "Add email to send"}</span>
               </button>
             )}
 
@@ -473,15 +487,15 @@ function SuggestionDraftStudio({
               type="button"
               onClick={copyLiveDraft}
               data-testid="copy-draft"
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[12px] font-medium whitespace-nowrap text-fg transition-colors hover:border-border-strong hover:bg-surface-2 cursor-pointer"
             >
-              {copied ? <Check className="size-3.5 text-ok" aria-hidden /> : <Copy className="size-3.5 text-muted" aria-hidden />}
+              {copied ? <Check className="size-3.5 shrink-0 text-ok" aria-hidden /> : <Copy className="size-3.5 shrink-0 text-muted" aria-hidden />}
               <span>{copied ? "Copied" : "Copy draft"}</span>
             </button>
 
             {workflowId ? (
               <span
-                className="inline-flex items-center gap-1.5 px-1 text-[12.5px] font-medium text-ok"
+                className="inline-flex items-center gap-1.5 px-1 text-[12px] font-medium text-ok"
                 data-testid="suggestion-workflow-created"
               >
                 <CheckCircle2 className="size-3.5" aria-hidden />
@@ -496,34 +510,47 @@ function SuggestionDraftStudio({
                 disabled={creating || creatingAny}
                 onClick={onMakeWorkflow}
                 data-testid="suggestion-make-workflow"
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[12px] font-medium whitespace-nowrap text-fg transition-colors hover:border-border-strong hover:bg-surface-2 disabled:opacity-50 cursor-pointer"
               >
-                <Repeat className="size-3.5 text-muted" aria-hidden />
+                <Repeat className="size-3.5 shrink-0 text-muted" aria-hidden />
                 <span>{creating ? "Saving..." : "Turn into workflow"}</span>
               </button>
             )}
 
-            {snoozeOffer && (
-              <button
-                type="button"
-                onClick={() => setActiveOffer(snoozeOffer)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
-              >
-                <Clock3 className="size-3.5" aria-hidden />
-                <span>{snoozeOffer.label}</span>
-              </button>
+            {secondaryOffers.length > 0 && (
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    data-testid="suggestion-more-actions"
+                    aria-label="More actions"
+                    className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[12px] font-medium whitespace-nowrap text-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg cursor-pointer"
+                  >
+                    <MoreHorizontal className="size-3.5 shrink-0" aria-hidden />
+                    <span>More</span>
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    data-dir="w"
+                    align="start"
+                    sideOffset={6}
+                    className="z-50 min-w-[180px] rounded-lg border border-border-strong bg-raised p-1 shadow-pop"
+                  >
+                    {secondaryOffers.map((o) => (
+                      <DropdownMenu.Item
+                        key={o.kind}
+                        onSelect={() => setActiveOffer(o)}
+                        className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-[12.5px] font-medium text-fg outline-none data-[highlighted]:bg-hover"
+                      >
+                        {o.kind === "snooze" && <Clock3 className="size-3.5 text-muted" aria-hidden />}
+                        <span>{o.label}</span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
             )}
-
-            {extraOffers.map((o) => (
-              <button
-                key={o.kind}
-                type="button"
-                onClick={() => setActiveOffer(o)}
-                className="inline-flex h-8 items-center rounded-md px-2 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
-              >
-                {o.label}
-              </button>
-            ))}
           </div>
 
           <button
@@ -533,9 +560,9 @@ function SuggestionDraftStudio({
               else onLocalDismiss(s.id);
             }}
             data-testid="suggestion-dismiss"
-            className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-late cursor-pointer"
+            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[12px] font-medium whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-late cursor-pointer"
           >
-            <Trash2 className="size-3.5" aria-hidden />
+            <Trash2 className="size-3.5 shrink-0" aria-hidden />
             <span>Dismiss</span>
           </button>
         </div>
@@ -634,9 +661,11 @@ function SuggestionDraftStudio({
  *   and unmistakable Send email, Copy draft, Turn into workflow, and Dismiss controls.
  */
 export function AssistSuggestionsView() {
-  const [data, setData] = useState<Suggestions | null>(null);
+  const [data, setData] = useState<Suggestions | null>(() => peekFresh?.<Suggestions>("/api/suggestions") ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [states, setStates] = useState<Record<string, ActionResult>>({});
+  const [states, setStates] = useState<Record<string, ActionResult>>(
+    () => peekPane?.<{ cards?: Record<string, ActionResult> }>("/api/actions/state")?.cards ?? {},
+  );
   const [localDismissed, setLocalDismissed] = useState<Set<string>>(() => new Set());
   const [putAway, setPutAway] = useState(false);
   const [viewFilter, setViewFilter] = useState<"ready" | "all" | null>(null);
@@ -644,19 +673,54 @@ export function AssistSuggestionsView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [focusToSignal, setFocusToSignal] = useState(0);
-  const [routines, setRoutines] = useState<AssistMinedRoutine[]>([]);
+  const [routines, setRoutines] = useState<AssistMinedRoutine[]>(
+    () => peekSessionFresh?.<AssistWorkflows>("/api/assist/workflows", 30_000)?.routines ?? [],
+  );
   const [creatingId, setCreatingId] = useState<string | null>(null);
   const [createdIds, setCreatedIds] = useState<Record<string, string>>({});
   const [workflowError, setWorkflowError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
+  useEffect(() => {
+    setReadOnly(Boolean(viewingAs()));
+    return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
+  }, []);
 
   const load = useCallback(() => {
     const c = new AbortController();
     setError(null);
-    getSuggestions(c.signal)
-      .then(setData)
-      .catch((e) => {
-        if (!c.signal.aborted) setError(plainError(e));
-      });
+    // Bounded exponential backoff (max 3 attempts: immediate, +1.5s, +3s) so Suggestions never
+    // loops forever on a skeleton when the server keeps returning `reading: true`.
+    const MAX_ATTEMPTS = 3;
+    const BACKOFF_MS = [1500, 3000];
+    const runSuggestions = async () => {
+      let last: Suggestions | null = null;
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        if (c.signal.aborted) return;
+        const res = await getSuggestions(c.signal, true);
+        if (c.signal.aborted) return;
+        last = res;
+        if (!res.reading || (res.items?.length ?? 0) > 0) {
+          setData(res);
+          return;
+        }
+        if (attempt < MAX_ATTEMPTS - 1) {
+          const delay = BACKOFF_MS[attempt] ?? 3000;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delay);
+            c.signal.addEventListener("abort", () => {
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+        }
+      }
+      if (!c.signal.aborted && last) {
+        setData({ ...last, reading: false });
+      }
+    };
+    runSuggestions().catch((e) => {
+      if (!c.signal.aborted) setError(plainError(e));
+    });
     getActionStates(c.signal).then((r) => setStates(r.cards ?? {}), () => undefined);
     getAssistWorkflows(c.signal)
       .then((res) => {
@@ -861,12 +925,23 @@ export function AssistSuggestionsView() {
               <RefreshCw className="size-3.5" aria-hidden />
               <span>Refresh</span>
             </Button>
-            <Link
-              href="/assist?show=workflows"
-              className="inline-flex h-8 items-center rounded-md bg-accent px-3.5 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90"
-            >
-              Create workflow
-            </Link>
+            {readOnly ? (
+              <button
+                type="button"
+                disabled
+                title="Read-only while viewing as someone else"
+                className="inline-flex h-8 cursor-not-allowed items-center rounded-md bg-accent px-3.5 text-[13px] font-medium text-accent-fg opacity-50"
+              >
+                Create workflow
+              </button>
+            ) : (
+              <Link
+                href="/assist?tab=workflows"
+                className="inline-flex h-8 items-center rounded-md bg-accent px-3.5 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90"
+              >
+                Create workflow
+              </Link>
+            )}
           </div>
         </div>
       ) : visible.length === 0 && routines.length === 0 ? (
@@ -893,16 +968,16 @@ export function AssistSuggestionsView() {
           </div>
         </div>
       ) : (
-        /* 38% / 62% Split Triage matching Inbox craft */
+        /* 36% / 64% Split Triage matching Inbox craft (compact left rail at 1024px so detail pane never crushes) */
         <div
-          className="grid h-[calc(100dvh-148px)] min-h-[560px] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(340px,38%)_1fr]"
+          className="grid h-[calc(100dvh-148px)] min-h-[560px] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(280px,35%)_1fr] xl:grid-cols-[minmax(330px,38%)_1fr]"
           data-testid="assist-suggestions-list"
         >
           {/* Left Triage Rail */}
           <aside
             aria-label="Suggestions list"
             className={cn(
-              "min-h-0 flex-col overflow-y-auto border-b border-border bg-list dark:bg-[#121418] lg:flex lg:border-r lg:border-b-0",
+              "min-h-0 flex-col overflow-y-auto border-b border-border bg-list lg:flex lg:border-r lg:border-b-0",
               mobileDetailOpen && activeSuggestion ? "hidden lg:flex" : "flex",
             )}
           >
@@ -923,7 +998,7 @@ export function AssistSuggestionsView() {
               <ul className="divide-y divide-border/70">
                 {displayed.map((s) => {
                   const isSelected = activeSuggestion?.id === s.id;
-                  const headline = suggestionHeadline(s);
+                  const headline = suggestionHeadline(s).replace(/\s{2,}/g, " ").trim();
                   const supplier = supplierNameOf(s);
                   const lateTag = extractDaysLate(headline);
                   const ready = isReadyToSend(s);
@@ -937,7 +1012,7 @@ export function AssistSuggestionsView() {
                       <div
                         className={cn(
                           "transition-colors",
-                          isSelected ? "bg-row-on dark:bg-[#1b1e25]" : "hover:bg-hover",
+                          isSelected ? "bg-row-on" : "hover:bg-hover",
                         )}
                       >
                         <button
@@ -1042,7 +1117,7 @@ export function AssistSuggestionsView() {
                     return (
                       <li
                         key={r.routine_id}
-                        className="rounded-lg border border-border bg-bg dark:bg-[#0d0e11] p-2.5 text-[12.5px]"
+                        className="rounded-lg border border-border bg-bg p-2.5 text-[12.5px]"
                       >
                         <p className="font-medium text-fg">{r.suggested_name || r.description}</p>
                         <p className="mt-0.5 text-[11.5px] text-muted">{r.suggested_trigger_summary}</p>
@@ -1080,7 +1155,7 @@ export function AssistSuggestionsView() {
           <section
             aria-label="Selected suggestion draft studio"
             className={cn(
-              "min-h-0 min-w-0 overflow-y-auto bg-bg dark:bg-[#0d0e11] px-5 py-5 lg:block lg:px-7 lg:py-6",
+              "min-h-0 min-w-0 overflow-y-auto bg-bg px-5 py-5 lg:block lg:px-7 lg:py-6",
               mobileDetailOpen && activeSuggestion ? "block" : "hidden lg:block",
             )}
           >

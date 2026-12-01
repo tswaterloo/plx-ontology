@@ -471,18 +471,38 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
             target = action.get("target") if isinstance(action.get("target"), Mapping) else {}
             ids = person.ids
             if kind == "bc_write":
+                entity: Optional[str] = None
                 line = BCAdapter.LINE_OPERATIONS.get(operation)
-                entity = (line or {}).get("lines") if line else (
-                    wi.OPERATIONS.get(operation) or {}).get("entity_set")
+                if line:
+                    entity = line.get("lines")
+                elif operation in BCAdapter.DOC_UPDATES:
+                    entity = BCAdapter.DOC_UPDATES[operation].get("set")
+                elif operation in BCAdapter.LINE_UPDATES:
+                    entity = BCAdapter.LINE_UPDATES[operation].get("lines")
+                elif operation in BCAdapter.DELETES:
+                    entity = BCAdapter.DELETES[operation].get("set")
+                elif operation in BCAdapter.CHARGE_LINES:
+                    entity = BCAdapter.CHARGE_LINES[operation].get("lines")
+                elif operation in BCAdapter.ATTACHES:
+                    entity = {
+                        "purchase_order_attach": "purchaseOrders",
+                        "sales_order_attach": "salesOrders",
+                        "sales_invoice_attach": "salesInvoices",
+                    }.get(operation)
+                else:
+                    entity = (wi.OPERATIONS.get(operation) or {}).get("entity_set")
                 return None if entity and granted(ids, "bc", str(entity)) else (
                     f"you hold no BC write grant for {entity or operation}")
             if kind == "sharepoint_write":
-                if operation in ("file_upload", "file_replace"):
+                if operation in ("file_upload", "file_replace", "upload_document", "put_file", "create_folder"):
                     drive = str(target.get("drive_id") or "")
-                    node = str(target.get("parent_id") if operation == "file_upload"
-                               else target.get("item_id") or "")
-                    held = file_role(ids, drive, node)
+                    node = str(target.get("item_id") if operation == "file_replace"
+                               else target.get("parent_id") or "")
+                    held = file_role(ids, drive, node) if (drive and node) else None
                     if held is True:
+                        return None
+                    if drive and operation in ("upload_document", "put_file", "create_folder") \
+                            and granted(ids, "sharepoint", f"drive:{drive}"):
                         return None
                     return ("SharePoint does not record a write or owner role of yours there"
                             if held is False else "its SharePoint permissions are not known")
@@ -502,9 +522,32 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
                         return "you requested it, and nobody approves their own request"
                 return None
             payload = action.get("payload") if isinstance(action.get("payload"), Mapping) else {}
-            # the plan a task is posted to (a new task's planId); a target's plan_id is
-            # never the write's (an update's task may sit in any plan: no grant decides it)
-            scope = {"planner_write": ("planner", payload.get("planId")),
+            # For planner_write: task_create carries payload.planId; task_update does not.
+            # Never trust an untrusted target.plan_id — resolve the task's authoritative planId
+            # from server-read prior state or the ontology store (or allow a wildcard planner:* grant).
+            planner_plan = payload.get("planId")
+            if kind == "planner_write" and not planner_plan:
+                if grants.holds(ids, "planner", "*"):
+                    return None
+                pre = action.get("precondition") if isinstance(action.get("precondition"), Mapping) else {}
+                prior = pre.get("prior") if isinstance(pre.get("prior"), Mapping) else (
+                    action.get("prior") if isinstance(action.get("prior"), Mapping) else {})
+                planner_plan = (pre.get("plan_id") or pre.get("planId")
+                                or prior.get("planId") or prior.get("plan_id"))
+                if not planner_plan and target.get("task_id"):
+                    store = getattr(self, "store", None)
+                    if store is not None:
+                        try:
+                            task_id = str(target.get("task_id"))
+                            hit = next((o for o in store.find(task_id, object_type="PlannerTask", limit=5)
+                                        if getattr(o, "object_id", "").endswith(task_id)), None)
+                            if hit is not None:
+                                vals = store.values(hit.object_id) if hasattr(store, "values") else {}
+                                planner_plan = (vals.get("plan_id") or vals.get("planId")
+                                                if isinstance(vals, Mapping) else None)
+                        except Exception:  # noqa: BLE001 - fail closed when plan lookup fails
+                            planner_plan = None
+            scope = {"planner_write": ("planner", planner_plan),
                      "send_teams": ("teams", target.get("chat_id") or target.get("team_id")),
                      "portal_write": ("portal", target.get("entity") or operation)}.get(kind)
             if scope and scope[1] and granted(ids, scope[0], str(scope[1])):
@@ -540,9 +583,12 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
         if not isinstance(file_id, str) or not callable(uploads):
             return None
         desk = uploads()
-        data = desk.file(reader.key, file_id)
+        key_fn = getattr(self, "_upload_reader_keys", None)
+        keys = key_fn(reader) if callable(key_fn) else (reader.key,)
+        data = desk.file_for(keys, file_id) if hasattr(desk, "file_for") else desk.file(reader.key, file_id)
+        allowed = set(keys)
         rows = [r for r in desk._rows() if r.get("event") == "prepared"
-                and r.get("reader") == reader.key and r.get("file_id") == file_id]
+                and r.get("reader") in allowed and r.get("file_id") == file_id]
         if data is None or not rows:
             return None
         # a person the file names, excluded since it was made (or no list to decide
@@ -634,9 +680,9 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
             change["attachments"] = got
         elif system == "sharepoint" and "file_id" in change:
             got = self._pw_file(reader, change.pop("file_id"))
-            if got is None or str(arguments.get("operation")) != "file_upload":
+            if got is None or str(arguments.get("operation")) not in ("file_upload", "upload_document", "put_file"):
                 return None, ("A file to save to SharePoint must be one you made here "
-                              "(plx.make_document), uploaded with file_upload.")
+                              "(plx.make_document), uploaded with file_upload, upload_document, or put_file.")
             change["content_b64"] = got["content_b64"]
             change["content_type"] = got["content_type"]
             change.setdefault("name", got["name"])

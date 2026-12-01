@@ -82,9 +82,17 @@ class _Walk:
         """The records the handle or number names (``records``), else the records the links
         name by that handle (a record the store holds no row of)."""
         kind = f" AND type = {_literal(type_)}" if type_ else ""
-        found = self.read(
-            "SELECT record_id, type, handle, label, record_date, system, fields FROM records "
-            f"WHERE (handle = {_literal(key)} OR label ILIKE {_like(key)}){kind}")
+        # Keep handle equality and label ILIKE in separate index-friendly predicates:
+        # combining them with OR across the guarded records view prevents B-tree handle
+        # lookups and triggers 60s+ scans on large record tables.
+        if "://" in key:
+            found = self.read(
+                "SELECT record_id, type, handle, label, record_date, system, fields FROM records "
+                f"WHERE handle = {_literal(key)}{kind}")
+        else:
+            found = self.read(
+                "SELECT record_id, type, handle, label, record_date, system, fields FROM records "
+                f"WHERE label ILIKE {_like(key)}{kind}")
         if found:
             return found
         out: dict[str, dict[str, Any]] = {}

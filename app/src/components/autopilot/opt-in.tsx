@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { SegmentedControl, Switch } from "glisse";
 import { useAuth } from "@/components/auth";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice } from "@/components/ui/notice";
@@ -9,13 +10,14 @@ import { optInScore, personName, suspendedWords, workflowLabel } from "@/lib/aut
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
 import type { AutopilotArea as Area, AutopilotDraftChoice, AutopilotOptIn } from "@/lib/types";
 
 // Your own switches: each workflow that passed its check for you, off until you turn it on,
 // and one pause for all of them. Nobody else can turn yours on, the owner included; the
 // owner and admins see who has what on (read only).
 
-function Row({ o, busy, onSet }: { o: AutopilotOptIn; busy: boolean; onSet: (on: boolean) => void }) {
+function Row({ o, busy, readOnly, onSet }: { o: AutopilotOptIn; busy: boolean; readOnly?: boolean; onSet: (on: boolean) => void }) {
   const can = o.on || o.eligible;
   return (
     <li className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2 py-2.5" data-testid="opt-in-row">
@@ -29,18 +31,13 @@ function Row({ o, busy, onSet }: { o: AutopilotOptIn; busy: boolean; onSet: (on:
           </p>
         )}
       </div>
-      <Button
-        size="sm"
-        variant="outline"
-        role="switch"
-        aria-checked={o.on}
+      <Switch
+        checked={o.on}
+        onCheckedChange={(next) => onSet(next)}
         aria-label={`${workflowLabel(o.workflow)}: ${o.on ? "on" : "off"}`}
-        disabled={busy || !can}
-        title={can ? undefined : "It can be turned on once it passes its check for you."}
-        onClick={() => onSet(!o.on)}
-      >
-        {o.on ? "Turn off" : "Turn on"}
-      </Button>
+        disabled={busy || readOnly || !can}
+        title={readOnly ? "Read-only while viewing as someone else" : can ? undefined : "It can be turned on once it passes its check for you."}
+      />
     </li>
   );
 }
@@ -137,13 +134,13 @@ function Limits({ c, onArea }: { c: AutopilotDraftChoice; onArea: (a: Area) => v
   );
 }
 
-function DraftRow({ c, busy, onSet, onArea, owner = false }: { c: AutopilotDraftChoice; busy: boolean; onSet: (mode: Mode) => void; onArea: (a: Area) => void; owner?: boolean }) {
+function DraftRow({ c, busy, readOnly = false, onSet, onArea, owner = false }: { c: AutopilotDraftChoice; busy: boolean; readOnly?: boolean; onSet: (mode: Mode) => void; onArea: (a: Area) => void; owner?: boolean }) {
   const on = c.partly ? "Partly on" : "On";
   const auto = c.mode === "auto";
   // the owner reads their own choices: "set by the owner" is said only to the people they set it for
   const who = c.by_owner && !owner ? ", set by the owner" : c.since && !c.partly ? ` since ${formatDateTime(c.since)}` : "";
   // what the state means, in a sentence: prepared and waiting, or sent by itself
-  const state = !c.on ? "Off. Nothing is prepared for you." : `${on}${who}. ${auto ? "Goes out by itself, within your limits." : "Prepared for you; waits for your confirm."}`;
+  const state = !c.on ? "Off. Nothing is prepared for you." : `${on}${who}. ${auto ? "Goes out by itself, within your limits." : "Prepared for you; waits for your confirmation."}`;
   return (
     <li className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2 py-3" data-testid="draft-choice">
       <div className="min-w-0 flex-1 space-y-1">
@@ -158,47 +155,32 @@ function DraftRow({ c, busy, onSet, onArea, owner = false }: { c: AutopilotDraft
         )}
         {c.on && (c.auto_ok || c.conditions) && <Limits c={c} onArea={onArea} />}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-3">
         {c.on && (
-          <div
-            className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface p-0.5 text-[12px]"
-            role="radiogroup"
-            aria-label={`${c.label}: how it goes out`}
-            data-testid="draft-choice-mode"
-          >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={!auto}
-              disabled={busy}
-              onClick={() => onSet("confirm")}
-              className={cn(
-                "inline-flex h-6 items-center rounded-md px-2.5 transition-colors cursor-pointer",
-                !auto ? "bg-bg font-medium text-fg shadow-sm" : "text-muted hover:text-fg",
-              )}
-            >
-              Confirm
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={auto}
-              disabled={busy || (!c.auto_ok && !auto)}
-              title={c.auto_ok ? undefined : "Auto opens once past days replayed score high enough for you."}
-              onClick={() => onSet("auto")}
-              className={cn(
-                "inline-flex h-6 items-center rounded-md px-2.5 transition-colors",
-                auto ? "bg-bg font-medium text-fg shadow-sm cursor-pointer" : "text-muted hover:text-fg",
-                !c.auto_ok && !auto ? "opacity-45 cursor-not-allowed" : "cursor-pointer",
-              )}
-            >
-              Auto
-            </button>
+          <div data-testid="draft-choice-mode" title={readOnly ? "Read-only while viewing as someone else" : !c.auto_ok && !auto ? "Auto opens once past days replayed score high enough for you." : undefined}>
+            <SegmentedControl
+              size="sm"
+              aria-label={`${c.label}: how it goes out`}
+              value={auto ? "auto" : "confirm"}
+              onValueChange={(next) => {
+                if (busy || readOnly) return;
+                if (next === "auto" && !c.auto_ok && !auto) return;
+                onSet(next as Mode);
+              }}
+              items={[
+                { value: "confirm", label: "Confirm" },
+                { value: "auto", label: c.auto_ok || auto ? "Auto" : <span className="opacity-45" data-auto-locked="true">Auto</span> },
+              ]}
+            />
           </div>
         )}
-        <Button size="sm" variant="outline" role="switch" aria-checked={c.on} aria-label={`${c.label}: ${c.on ? "on" : "off"}`} disabled={busy} onClick={() => onSet(c.on ? "off" : "confirm")}>
-          {c.on ? "Turn off" : "Turn on"}
-        </Button>
+        <Switch
+          checked={c.on}
+          onCheckedChange={(next) => onSet(next ? "confirm" : "off")}
+          aria-label={`${c.label}: ${c.on ? "on" : "off"}`}
+          disabled={busy || readOnly}
+          title={readOnly ? "Read-only while viewing as someone else" : undefined}
+        />
       </div>
     </li>
   );
@@ -209,11 +191,17 @@ function DraftRow({ c, busy, onSet, onArea, owner = false }: { c: AutopilotDraft
 export function DraftsPanel({ area, onArea }: { area: Area; onArea: (a: Area) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
+  useEffect(() => {
+    setReadOnly(Boolean(viewingAs()));
+    return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
+  }, []);
   const { state: auth } = useAuth();
   const owner = auth.status === "signed-in" && auth.me.owner === true;
   const choices = area.my_drafts ?? [];
   if (choices.length === 0) return null;
   const set = async (choice: string, mode: Mode) => {
+    if (readOnly) return;
     setBusy(true);
     setError(null);
     try {
@@ -235,7 +223,7 @@ export function DraftsPanel({ area, onArea }: { area: Area; onArea: (a: Area) =>
       {error && <ErrorNotice message={error} />}
       <ul className="divide-y divide-border" aria-label="What to prepare for me">
         {choices.map((c) => (
-          <DraftRow key={c.choice} c={c} busy={busy} owner={owner} onSet={(mode) => void set(c.choice, mode)} onArea={onArea} />
+          <DraftRow key={c.choice} c={c} busy={busy} readOnly={readOnly} owner={owner} onSet={(mode) => void set(c.choice, mode)} onArea={onArea} />
         ))}
       </ul>
     </section>
@@ -245,11 +233,17 @@ export function DraftsPanel({ area, onArea }: { area: Area; onArea: (a: Area) =>
 export function OptInPanel({ area, onArea }: { area: Area; onArea: (a: Area) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
+  useEffect(() => {
+    setReadOnly(Boolean(viewingAs()));
+    return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
+  }, []);
   const mine = area.my_opt_ins ?? [];
   const who = area.switched_on;
   const drafting = area.drafts_switched_on;
   if (mine.length === 0 && !area.paused && who == null && drafting == null) return null;
   const run = async (key: string, call: () => Promise<Area>) => {
+    if (readOnly) return;
     setBusy(key);
     setError(null);
     try {
@@ -270,9 +264,16 @@ export function OptInPanel({ area, onArea }: { area: Area; onArea: (a: Area) => 
               Your autopilot
             </h2>
             {(anyOn || area.paused) && (
-              <Button size="sm" variant="outline" role="switch" aria-checked={!!area.paused} disabled={busy !== null} onClick={() => void run("pause", () => setAutopilotPaused(!area.paused))}>
-                {area.paused ? "Resume" : "Pause everything"}
-              </Button>
+              <label className="inline-flex items-center gap-2 text-[12px] font-medium text-muted">
+                <span>{area.paused ? "Paused" : "Pause all"}</span>
+                <Switch
+                  checked={!!area.paused}
+                  onCheckedChange={(next) => void run("pause", () => setAutopilotPaused(next))}
+                  aria-label={area.paused ? "Resume autopilot" : "Pause everything"}
+                  disabled={busy !== null || readOnly}
+                  title={readOnly ? "Read-only while viewing as someone else" : undefined}
+                />
+              </label>
             )}
           </div>
           <p className="max-w-[46rem] text-[12px] text-muted">
@@ -286,7 +287,7 @@ export function OptInPanel({ area, onArea }: { area: Area; onArea: (a: Area) => 
           {error && <ErrorNotice message={error} />}
           <ul className="divide-y divide-border" aria-label="Your workflows">
             {mine.map((o) => (
-              <Row key={o.workflow} o={o} busy={busy !== null} onSet={(on) => void run(o.workflow, () => setAutopilotOptIn(o.workflow, on))} />
+              <Row key={o.workflow} o={o} busy={busy !== null} readOnly={readOnly} onSet={(on) => void run(o.workflow, () => setAutopilotOptIn(o.workflow, on))} />
             ))}
           </ul>
         </div>

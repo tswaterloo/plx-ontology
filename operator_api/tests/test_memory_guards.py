@@ -715,16 +715,19 @@ class MemoryTool(StoreCase):
 
     def test_an_argument_outside_the_schema_is_refused_before_any_read(self):
         tool = self.store.tool(reader("ana"))
+        props = mem.TOOL_SPEC["inputSchema"]["properties"]
+        max_query = props["query"]["maxLength"]
+        max_limit = props["limit"]["maximum"]
         for bad in ({"query": "x", "who": "ben"}, {"query": ""}, {"query": "   "},
-                    {"query": "x" * 401}, {}, {"query": 5}, {"ids": [True]}, {"ids": [0]},
-                    {"ids": ["1"]}, {"ids": 3}, {"query": "x", "limit": True},
-                    {"query": "x", "limit": 21}, {"query": "x", "limit": 2.0},
+                    {"query": "x" * (max_query + 1)}, {}, {"query": 5}, {"ids": [True]},
+                    {"ids": [0]}, {"ids": ["1"]}, {"ids": 3}, {"query": "x", "limit": True},
+                    {"query": "x", "limit": max_limit + 1}, {"query": "x", "limit": 2.0},
                     {"query": "x", "records": "K-1"}, {"query": "x", "records": [1]}):
             with self.subTest(bad):
                 self.db.statements.clear()
                 self.assertEqual(tool.call(bad), {"ok": False, "error": "invalid_arguments"})
                 self.assertEqual(self.db.memory_statements(), [])
-        self.assertTrue(tool.call({"query": "lot", "ids": [1], "limit": 20})["ok"])
+        self.assertTrue(tool.call({"query": "lot", "ids": [1], "limit": max_limit})["ok"])
 
 
 # ---- errors and time ---------------------------------------------------------------------------

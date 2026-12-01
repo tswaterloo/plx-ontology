@@ -4,7 +4,7 @@
 // prepared only when the person reviews it (read from its system, before and after), then
 // confirmed in two clicks on the prepared change itself. Nothing here writes.
 
-import { ExternalLink, Wrench } from "lucide-react";
+import { ExternalLink, Wrench } from "@/lib/icons";
 import { Fragment, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useProblem, useProblemSlot } from "@/components/ui/notice";

@@ -29,9 +29,10 @@ import json
 import re
 import threading
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Optional
 
 from operating.chunking.normalise import _CARD, _CARD_AFTER, _SEP, _issued, _luhn
+from operating.vault_token import TOKEN_LENGTH, TOKEN_PREFIX
 from operating.secret_text import _LABEL, _TRIGGER, MASK, _credential, mask_secrets
 
 DOT = "•"
@@ -165,7 +166,26 @@ def mask_served(text: str) -> str:
     of a JSON document is done on its parsed strings (``_secrets``), never across its
     quotes and escapes. (``secret_text`` itself is unchanged: the search index's chunk
     code reads it.)"""
-    return _mask_remembered(text)
+    cold: set = set()
+    shown = _mask_remembered(text, cold)
+    if cold:   # people's names not yet opened in this process: one vault call, then again
+        _identity().reveal_now(cold)
+        shown = _mask_remembered(text)
+    return shown
+
+
+def _identity() -> Any:
+    from operating.crypto import identity
+    return identity
+
+
+def _people_shown(text: str, cold: Optional[set]) -> tuple[str, bool]:
+    """``text`` with people's vault tokens turned back into what was written
+    (``operating.crypto.identity.warm_text``), and whether that may be remembered for every
+    reader; the identity vault off or no token: ``text`` itself."""
+    if TOKEN_PREFIX not in text:
+        return text, True
+    return _identity().warm_text(text, cold)
 
 
 # ``mask_served`` is a pure function of its text (fixed patterns, no settings), and every
@@ -182,16 +202,22 @@ _REMEMBERED: "OrderedDict[str, str]" = OrderedDict()
 _REMEMBERED_LOCK = threading.Lock()
 
 
-def _mask_remembered(text: str) -> str:
-    if not isinstance(text, str) or len(text) > REMEMBER_LONGEST:
+def _mask_remembered(text: str, cold: Optional[set] = None) -> str:
+    """``text`` revealed (people's tokens, only on a miss: a remembered string costs one
+    lookup, as before) and masked. ``cold``: collect tokens this process has not opened yet
+    instead of asking the vault now (the caller asks once for all, then walks again)."""
+    if not isinstance(text, str):
         return _secrets(mask_card_numbers(text))
+    if len(text) > REMEMBER_LONGEST:
+        return _secrets(mask_card_numbers(_people_shown(text, cold)[0]))
     with _REMEMBERED_LOCK:
         got = _REMEMBERED.get(text)
         if got is not None:
             _REMEMBERED.move_to_end(text)
             return got
-    got = _secrets(mask_card_numbers(text))
-    if isinstance(got, str):
+    shown, keep = _people_shown(text, cold)
+    got = _secrets(mask_card_numbers(shown))
+    if isinstance(got, str) and keep:
         with _REMEMBERED_LOCK:
             _REMEMBERED[text] = got
             while len(_REMEMBERED) > REMEMBER_MOST:
@@ -248,13 +274,29 @@ def _json_masked(value: Any, key: str = "") -> Any:
 def mask_served_in(value: Any) -> Any:
     """Every string inside a JSON-shaped value through ``mask_served`` (mapping keys
     kept; a tuple comes back a list, as JSON has it)."""
+    cold: set = set()
+    shown = _masked_in(value, cold)
+    if cold:   # people's names not yet opened in this process: one vault call, then again
+        _identity().reveal_now(cold)
+        shown = _masked_in(value)
+    return shown
+
+
+def _masked_in(value: Any, cold: Optional[set] = None) -> Any:
     if isinstance(value, str):
-        return mask_served(value)
+        return _mask_remembered(value, cold)
     if isinstance(value, dict):
-        return {k: mask_served_in(v) for k, v in value.items()}
+        return {(_key(k, cold) if isinstance(k, str) and len(k) >= TOKEN_LENGTH else k):
+                _masked_in(v, cold) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [mask_served_in(v) for v in value]
+        return [_masked_in(v, cold) for v in value]
     return value
+
+
+def _key(key: str, cold: Optional[set]) -> str:
+    """A mapping key holding a person's token (a map keyed by an address) shown as written;
+    keys are otherwise not masked, as before."""
+    return _people_shown(key, cold)[0] if TOKEN_PREFIX in key else key
 
 
 def masked_spawn(spawn: Any) -> Any:

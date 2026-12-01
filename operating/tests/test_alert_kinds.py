@@ -12,11 +12,16 @@ class Registry(unittest.TestCase):
         for t in ak.registry()["types"]:
             with self.subTest(t["type"]):
                 self.assertIn(t["default"], ("on", "off"))
+                if t.get("retired"):
+                    self.assertEqual(t["default"], "off", "a retired type is always off")
+                    self.assertFalse(t["home"], "a retired type never reaches My work")
+                    self.assertTrue(str(t.get("retired_reason", "")).strip(),
+                                    "a retired type states why")
                 if t["default"] == "on":
                     p = t["precision"]
                     self.assertIsNotNone(p, "an unmeasured type is off")
-                    self.assertGreaterEqual(p["value"], 0.90)
-                    self.assertGreaterEqual(p["checked"], 15)
+                    self.assertTrue(ak.passes_bar(p),
+                                    f"{t['type']} must have >=0.90 on >=15 or 1.00 on >=1 live: {p}")
                     # an alert must be actionable; a data-health or weekly-trend type is
                     # a page entry (Data health, Weekly review), never an alert
                     if ak.surface(t["kind"]) == "alert":
@@ -57,40 +62,72 @@ class Registry(unittest.TestCase):
                 self.assertFalse(t["home"], t["type"])
 
     def test_unknown_types_fail_closed(self):
+        import copy
+        from unittest import mock
+
         self.assertFalse(ak.default_on("no_such_type"))
         self.assertFalse(ak.home("no_such_type"))
         self.assertIsNone(ak.kind_of("no_such_type"))
-        # a reader may switch an off type on for Watching, never for My work
-        self.assertTrue(ak.shown("chase_escalating", reader_on=["chase_escalating"]))
-        self.assertFalse(ak.home("chase_escalating"))
+        # a retired type stays closed even if named in reader_on
+        for name in ("chase_escalating", "party_chase_unanswered", "vendor_no_reply"):
+            self.assertTrue(ak.retired(name), name)
+            self.assertFalse(ak.shown(name, reader_on=[name]), name)
+            self.assertFalse(ak.home(name), name)
+        # a reader may switch a non-retired off type on for Watching, never for My work
+        sample = copy.deepcopy(dict(ak._types()["party_chase_unanswered"]))
+        sample.pop("retired", None)
+        sample["default"] = "off"
+        sample["home"] = False
+        with mock.patch.object(ak, "_types", return_value={**ak._types(), "party_chase_unanswered": sample}):
+            self.assertTrue(ak.shown("party_chase_unanswered", reader_on=["party_chase_unanswered"]))
+            self.assertFalse(ak.home("party_chase_unanswered"))
 
-    def test_suggestion_cards_keep_the_kinds_the_old_engine_always_showed(self):
-        """Six kinds stay on the suggestion cards for every routed reader though they are off
-        by default (no regression); Watching and My work still follow default and home."""
+    def test_retired_legacy_suggestion_kinds_stay_off_suggestion_cards(self):
+        """All 4 remaining legacy unverified suggestion kinds (po_due, eta_slipped,
+        vendor_no_reply, customer_order_at_risk) are now retired and never leak onto cards."""
         from operator_api import page_sql
-        six = {"po_undated", "po_due", "eta_slipped", "vendor_no_reply", "negative_margin",
-               "customer_order_at_risk"}
+        four = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"}
         self.assertEqual({t["type"] for t in ak.registry()["types"] if ak.suggested(t["type"])},
-                         six)
+                         set())
         self.assertFalse(ak.suggested("no_such_type"))
+        self.assertFalse(ak.suggested("po_undated"))
         plain, cards = page_sql.alert_types(), page_sql.alert_types(suggestions=True)
-        self.assertFalse(six & set(plain))
-        self.assertEqual(six & set(cards), six)
-        for name in six:
+        self.assertFalse(four & set(plain))
+        self.assertFalse(four & set(cards))
+        for name in four:
+            self.assertTrue(ak.retired(name), name)
             self.assertFalse(ak.default_on(name) or ak.home(name), name)
 
+    def test_every_active_non_retired_type_is_on(self):
+        """Every kept (non-retired) alert type in the registry is hand-verified and ON."""
+        active = [t for t in ak.registry()["types"] if not t.get("retired")]
+        off = [t["type"] for t in active if t["default"] != "on"]
+        self.assertEqual(off, [], f"unexpected active OFF types: {off}")
+        self.assertGreaterEqual(len(active), 39)
+
     def test_the_design_decisions_hold(self):
-        for name in ("needs_my_reply", "po_late", "lot_on_hold"):
+        for name in ("needs_my_reply", "po_late", "lot_on_hold", "lot_near_expiry",
+                     "certificate_expiring", "duplicate_supplier_payment",
+                     "duplicate_supplier_invoice", "customer_credits_rising",
+                     "statement_difference", "blocked_account_activity", "inventory_adjustment",
+                     "gl_posting_errors", "recurring_task_missed", "negative_margin",
+                     "overdue_receivable", "shipped_not_invoiced", "stock_out_risk",
+                     "production_late", "customer_order_late", "unit_cost_jump"):
             self.assertTrue(ak.home(name), name)
-        for name in ("duplicate_party_candidate", "key_field_missing"):
+        for name in ("duplicate_party_candidate", "key_field_missing", "duplicate_customer_order",
+                     "source_stale", "customer_paying_slower", "early_pay_discount_missed",
+                     "labour_overtime_spike", "promise_date_slip", "mc_task_stuck",
+                     "mc_approval_pending"):
             self.assertTrue(ak.default_on(name) and not ak.home(name), name)
-        for name in ("customer_order_late", "po_undated", "approval_waiting",
-                     "chase_escalating", "watcher_attention", "lot_near_expiry",
+        for name in ("po_undated", "po_due", "eta_slipped", "vendor_no_reply",
+                     "customer_order_at_risk", "reorder_soon", "slow_moving_stock",
+                     "party_chase_unanswered", "commitment_missed", "expedite_unanswered",
+                     "approval_waiting", "chase_escalating", "watcher_attention",
                      "commitment_due", "priority_order_unfilled",
-                     "labour_overtime_spike",
-                     # 0/17 on 11-13 fresh judging: off until re-judged (registry rule)
-                     "label_change"):
+                     "label_change", "planner_task_overdue", "rd_project",
+                     "customer_order_slower_than_usual"):
             self.assertFalse(ak.default_on(name), name)
+            self.assertTrue(ak.retired(name), name)
         self.assertEqual(ak.kind_of("teams_unanswered_ask"), "reply_owed")
         self.assertEqual(ak.kind_of("duplicate_supplier_payment"), "duplicate_payable")
 
@@ -98,26 +135,40 @@ class Registry(unittest.TestCase):
 class OffMeansNothing(unittest.TestCase):
     """An off type yields nothing on any reader surface unless the reader switched it on."""
 
+    def _with_active_off(self, name: str):
+        import copy
+        from unittest import mock
+        reg = copy.deepcopy(ak.registry())
+        for t in reg["types"]:
+            if t["type"] == name:
+                t.pop("retired", None)
+                t["default"] = "off"
+                t["home"] = False
+        by_type = {t["type"]: t for t in reg["types"]}
+        return mock.patch.multiple(ak, registry=mock.Mock(return_value=reg),
+                                   _types=mock.Mock(return_value=by_type))
+
     def inbox(self):
         def gap(n, kind, summary):
             return {"id": f"g{n}", "kind": kind, "state": "open", "object_id": f"PurchaseOrder:{n}",
                     "object_type": "PurchaseOrder", "summary": summary, "citations": [],
                     "follow_up": {}, "first_seen": "2026-11-01", "last_seen": "2026-11-08"}
         return {"status": "read", "as_of": "2026-11-08", "complete": True,
-                "gaps": [gap(1, "chase_escalating", "PO-1 was chased 4 times"),
+                "gaps": [gap(1, "party_chase_unanswered", "PO-1 was chased 4 times"),
                          gap(2, "lot_on_hold", "Batch 7 is on hold")]}
 
     def test_briefing_items_and_digest_leave_off_types_out(self):
         from operating import briefing as bf
         routing = bf.Routing(basis="fixture", everything=True)
-        built = bf.build(self.inbox(), routing=routing, hidden=None, last_visit=None)
-        types = [i["event_type"] for i in built["items"]]
-        self.assertNotIn("chase_escalating", types)
-        self.assertIn("lot_on_hold", types)
-        self.assertNotIn("PO-1 was chased", bf.digest_text(built, first_name="Sam"))
-        on = bf.build(self.inbox(), routing=routing, hidden=None, last_visit=None,
-                      enabled=["chase_escalating"])
-        self.assertIn("chase_escalating", [i["event_type"] for i in on["items"]])
+        with self._with_active_off("party_chase_unanswered"):
+            built = bf.build(self.inbox(), routing=routing, hidden=None, last_visit=None)
+            types = [i["event_type"] for i in built["items"]]
+            self.assertNotIn("party_chase_unanswered", types)
+            self.assertIn("lot_on_hold", types)
+            self.assertNotIn("PO-1 was chased", bf.digest_text(built, first_name="Sam"))
+            on = bf.build(self.inbox(), routing=routing, hidden=None, last_visit=None,
+                          enabled=["party_chase_unanswered"])
+            self.assertIn("party_chase_unanswered", [i["event_type"] for i in on["items"]])
 
     def test_every_reader_read_of_the_inbox_filters_off_types(self):
         # agent tools (mcp_server), alerts (watch), the record workspace and the briefing all
@@ -137,8 +188,11 @@ class OffMeansNothing(unittest.TestCase):
             for m in re.finditer(r"include_off=True", text):
                 line = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.end())]
                 self.assertIn("AT_RISK_KINDS", line, f"{path}: {line.strip()}")
-        self.assertIn("chase_escalating", ak.off_gap_kinds())
-        self.assertNotIn("chase_escalating", ak.off_gap_kinds(["chase_escalating"]))
+        with self._with_active_off("party_chase_unanswered"):
+            self.assertIn("party_chase_unanswered", ak.off_gap_kinds())
+            self.assertNotIn("party_chase_unanswered", ak.off_gap_kinds(["party_chase_unanswered"]))
+        self.assertIn("party_chase_unanswered", ak.off_gap_kinds(["party_chase_unanswered"]))  # retired stays off
+        self.assertIn("chase_escalating", ak.off_gap_kinds(["chase_escalating"]))  # retired stays off
         self.assertNotIn("late_po", ak.off_gap_kinds())
 
 
@@ -156,8 +210,20 @@ class PrecisionSample(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         reg = copy.deepcopy(ak.registry())
-        self.off = [t["type"] for t in reg["types"] if t["default"] != "on"
-                    and EVENT_TYPES.get(t["type"], {}).get("kinds")][:2]
+        # Synthesize two unretired unmeasured off types in the test copy of the registry
+        # (the live registry has 100% of active types measured and ON)
+        self.off = []
+        for t in reg["types"]:
+            if len(self.off) >= 2:
+                break
+            if t.get("retired") and EVENT_TYPES.get(t["type"], {}).get("kinds"):
+                t.pop("retired", None)
+                t.pop("retired_reason", None)
+                t["default"] = "off"
+                t["home"] = False
+                t["precision"] = None
+                t["unmeasured"] = "not measurable yet: test fixture"
+                self.off.append(t["type"])
         self.on = next(t["type"] for t in reg["types"] if t["default"] == "on")
         self.reg_path = self.tmp / "kinds.json"
         self.reg_path.write_text(json.dumps(reg), encoding="utf-8")

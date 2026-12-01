@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarClock, ListChecks, Video } from "lucide-react";
+import { CalendarClock, ListChecks, Video } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getMyActionItems, getUpcomingMeetings } from "@/lib/api";

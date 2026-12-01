@@ -80,6 +80,8 @@ DEMAND_BASELINE_DAYS = 365
 DEMAND_MIN_ORDERS = 4
 DEMAND_DROP_SHARE = Decimal("0.5")
 DEMAND_HIGH_SHARE = Decimal("0.25")
+DEMAND_MIN_BASELINE = Decimal("15000")   # annual baseline floor (~$3.7k/qtr): excludes tiny accounts
+DEMAND_MIN_DROP = Decimal("2500")        # minimum 90-day dollar shortfall to alert
 SOURCE_CURRENT_DAYS = 30
 DEMAND_ABSENCE_TYPES = ("SalesOrder",)
 CANCELLED = frozenset({"cancelled", "canceled"})
@@ -329,7 +331,8 @@ def customer_demand_drop(st: Any, as_of: date, *, gap: Callable, cites: Callable
         before = sorted((o for o in got if o[1] <= recent_from), key=lambda o: (o[1], o[0]))
         recent = sorted((o for o in got if o[1] > recent_from), key=lambda o: (o[1], o[0]))
         base = baseline[(customer, currency)]
-        if len(before) < DEMAND_MIN_ORDERS or base <= 0 or base < floor.get(currency, base):
+        min_base = max(floor.get(currency, base), DEMAND_MIN_BASELINE)
+        if len(before) < DEMAND_MIN_ORDERS or base <= 0 or base < min_base:
             counts["below_floor"] += 1
             continue
         if customer in unknown_value or customer in twin_active \
@@ -363,7 +366,7 @@ def customer_demand_drop(st: Any, as_of: date, *, gap: Callable, cites: Callable
         counts["evaluated"] += 1
         rate = base * span
         now = sum((o[2] for o in recent), Decimal(0))
-        if now >= rate * DEMAND_DROP_SHARE:
+        if now >= rate * DEMAND_DROP_SHARE or (rate - now) < DEMAND_MIN_DROP:
             continue
         counts["drops"] += 1
         down = ((rate - now) / rate * 100).quantize(Decimal("1"))
@@ -419,8 +422,11 @@ def promise_date_slip(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     found, verdicts = orders()
     recent_from = as_of - timedelta(days=SLIP_DAYS)
     prior_from = recent_from - timedelta(days=SLIP_DAYS)
+    # Exclude orders whose required date equals their own order day (required_date_own_day:
+    # Sage EXPDATE = ORDDATE default on order entry, not an actual customer promise date).
     due = [v for v in verdicts if v.cls in ("open", "closed") and v.wanted is not None
-           and v.wanted.day is not None and prior_from < v.wanted.day < as_of]
+           and v.wanted.day is not None and v.wanted.reason != "required_date_own_day"
+           and prior_from < v.wanted.day < as_of]
     shipped: dict[str, list[dict]] = defaultdict(list)    # order record -> its shipments
     for link in st.links([SHIPS], settled):
         shipped[link["to_object"]].append(link)

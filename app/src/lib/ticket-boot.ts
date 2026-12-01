@@ -14,7 +14,7 @@ export const TICKET_BOOT_SCRIPT = `(function(){try{var h=location.hash,m=h.match
  * Windows draws text with ClearType, so its body text is set a touch heavier and its greys a
  * touch darker (globals.css).
  */
-export const OS_BOOT_SCRIPT = `(function(){try{var u=navigator.userAgent;document.documentElement.setAttribute("data-os",/Windows/.test(u)?"win":/Macintosh|Mac OS X|iPhone|iPad/.test(u)?"mac":"other")}catch(e){}})();`;
+export const OS_BOOT_SCRIPT = `(function(){try{var d=document.documentElement,u=navigator.userAgent;d.setAttribute("data-os",/Windows/.test(u)?"win":/Macintosh|Mac OS X|iPhone|iPad/.test(u)?"mac":"other");if(location.pathname!=="/signin"){d.setAttribute("data-shell","studio");d.setAttribute("data-w","")}}catch(e){}})();`;
 
 /**
  * Starts the sign-in check's two reads (/api/auth/config, /api/me) while the page's scripts
@@ -31,7 +31,7 @@ export const OS_BOOT_SCRIPT = `(function(){try{var u=navigator.userAgent;documen
  * fetch the page makes (lib/api.ts). One list, here, for the script and the tests. */
 export const EARLY_ROUTE_READS: Readonly<Record<string, string>> = {
   "/": "/api/home/needs",
-  "/assist": "/api/autopilot",
+  "/assist": "/api/assist/jobs",
   "/ops": "/api/ops/status",
   "/templates": "/api/templates",
   "/data-health": "/api/trust",
@@ -50,4 +50,4 @@ export const EARLY_ROUTE_READS: Readonly<Record<string, string>> = {
 export const EARLY_EXTRA_READS: Readonly<Record<string, readonly string[]>> = {
   "/data-health": ["/api/data-health"],
 };
-export const EARLY_READS_SCRIPT = `(function(){try{if(typeof window.__plxTicket==="string"||/(?:^#|&)ticket=/.test(location.hash)||/(?:^\\?|&)ticket=/.test(location.search)||typeof fetch!=="function")return;var f=function(p){return fetch(p,{credentials:"same-origin",headers:{Accept:"application/json"}}).then(function(r){if(!r.ok)return{ok:false,status:r.status};return r.json().then(function(b){return{ok:true,status:r.status,body:b}})}).catch(function(){return{ok:false,status:0}})};var E={at:Date.now(),config:f("/api/auth/config"),me:f("/api/me")};E["r:/api/sidebar"]=f("/api/sidebar");var M=${JSON.stringify(EARLY_ROUTE_READS)}[location.pathname];if(M)E["r:"+M]=f(M);var X=${JSON.stringify(EARLY_EXTRA_READS)}[location.pathname];if(X)for(var i=0;i<X.length;i++)E["r:"+X[i]]=f(X[i]);var O=/^\\/object\\/([A-Za-z][A-Za-z0-9_]{0,59})\\/([^\\/]+)\\/?$/.exec(location.pathname);if(O){var id;try{id=decodeURIComponent(O[2])}catch(e){id=O[2]}if(id&&id.length<=700){var b="/api/object/"+O[1]+"/"+encodeURIComponent(id);E["r:"+b+"?quick=1&core=1"]=f(b+"?quick=1&core=1");E["r:"+b+"?quick=1"]=f(b+"?quick=1");var D=${JSON.stringify(DOOR_KINDS)}[O[1]];if(D&&id.indexOf(O[1]+":")===0){var bz="/api/biz/page?"+new URLSearchParams({kind:D,record:id}).toString();E["r:"+bz]=f(bz)}}}window.__plxEarly=E}catch(e){}})();`;
+export const EARLY_READS_SCRIPT = `(function(){try{if(typeof window.__plxTicket==="string"||/(?:^#|&)ticket=/.test(location.hash)||/(?:^\\?|&)ticket=/.test(location.search)||typeof fetch!=="function")return;var f=function(p){return fetch(p,{credentials:"same-origin",headers:{Accept:"application/json"}}).then(function(r){if(!r.ok){try{if(r.body&&r.body.cancel)r.body.cancel()}catch(e){}return{ok:false,status:r.status}}return r.json().then(function(b){return{ok:true,status:r.status,body:b}})}).catch(function(){return{ok:false,status:0}})};var E={at:Date.now(),config:f("/api/auth/config")};if(location.pathname==="/signin"){window.__plxEarly=E;return}E.me=f("/api/me");var va=false;try{va=!!sessionStorage.getItem("plx-view-as")}catch(e){}if(!va){E["r:/api/sidebar"]=f("/api/sidebar");var M=${JSON.stringify(EARLY_ROUTE_READS)}[location.pathname];if(M)E["r:"+M]=f(M);var X=${JSON.stringify(EARLY_EXTRA_READS)}[location.pathname];if(X)for(var i=0;i<X.length;i++)E["r:"+X[i]]=f(X[i]);var O=/^\\/object\\/([A-Za-z][A-Za-z0-9_]{0,59})\\/([^\\/]+)\\/?$/.exec(location.pathname);if(O){var id;try{id=decodeURIComponent(O[2])}catch(e){id=O[2]}if(id&&id.length<=700){var b="/api/object/"+O[1]+"/"+encodeURIComponent(id);E["r:"+b+"?quick=1&core=1"]=f(b+"?quick=1&core=1");E["r:"+b+"?quick=1"]=f(b+"?quick=1");var D=${JSON.stringify(DOOR_KINDS)}[O[1]];if(D&&id.indexOf(O[1]+":")===0){var bz="/api/biz/page?"+new URLSearchParams({kind:D,record:id}).toString();E["r:"+bz]=f(bz)}}}}window.__plxEarly=E}catch(e){}})();`;

@@ -467,6 +467,58 @@ class AclBreakerTests(TransientAclTests):
         run = self.capture.run(scope())["lists"][0]
         self.assertEqual(run["status"], "complete", run)
 
+    def test_acl_list_budget_pauses_with_cursor_preserves_valid_acls_and_resumes_complete(self):
+        # Live 2026-12-01: 4 large lists hit acl_list_budget every hourly run, overwriting
+        # remaining items as unreadable and restarting from page 1 next run (2,764 items
+        # permanently unreadable, 85k+ flip-flop versions). On acl_list_budget the run now
+        # commits the already-read items on the current page, pauses with cursor at that
+        # page, never writes unread items as unreadable, and resumes cleanly to complete.
+        self.graph.lists[LIST]["items"] = {}
+        for i in range(1, 11):
+            self.graph.add(i)
+        self.throttle(set(), times=0)
+        # Allow 4 permission reads (page 1 items 1..3 + page 2 item 4), then hit budget on item 5.
+        ticks = iter([0.0, 0.0, 1.0, 2.0, 3.0, csl.ACL_LIST_BUDGET_SECONDS + 1]
+                     + [10_000.0] * 50)
+        self.capture._clock = lambda: next(ticks)
+        first = self.capture.run(scope(page_size=3))["lists"][0]
+        self.assertEqual((first["status"], first["reasons"]),
+                         ("incomplete", ["acl_list_budget"]))
+        self.assertEqual(first["counts"]["acl_unreadable"], 0)
+        self.assertEqual(sorted(int(r["key"]["id"]) for r in self.visible(READER)),
+                         [1, 2, 3, 4])
+        self.assertEqual(self.visible(OUTSIDER), [])
+        self.assertEqual(self.visible(WITHHELD), [])
+        stored_run = self.store.run(csl.LIST_KIND.name, self.unit)
+        self.assertEqual(stored_run["state"], "in_progress")
+        self.assertIsNotNone(stored_run["cursor"])
+        # Next run resumes at page 2, reuses item 4 without re-reading its permissions,
+        # reads items 5..10, and finishes complete with zero unreadable items.
+        self.graph.calls.clear()
+        self.capture._clock = lambda: 0.0
+        second = self.capture.run(scope(page_size=3))["lists"][0]
+        self.assertEqual((second["status"], second["reasons"], second["resumed_from"]),
+                         ("complete", [], "cursor"))
+        self.assertEqual(second["counts"]["acl_unreadable"], 0)
+        self.assertEqual(second["counts"]["acl_reused"], 1)   # item 4 on resumed page 2
+        self.assertEqual(sum(p.endswith("/permissions") for p in self.graph.gets()), 6)
+        self.assertEqual(sorted(int(r["key"]["id"]) for r in self.visible(READER)),
+                         list(range(1, 11)))
+        # Later refresh run hitting acl_list_budget mid-list never overwrites untouched
+        # items' valid read ACLs with unreadable.
+        real = self.store._clock
+        start = real()
+        self.addCleanup(setattr, self.store, "_clock", real)
+        self.store._clock = lambda: start + dt.timedelta(seconds=csl.ACL_REFRESH_SECONDS)
+        ticks2 = iter([0.0, 0.0, 1.0, csl.ACL_LIST_BUDGET_SECONDS + 1] + [10_000.0] * 50)
+        self.capture._clock = lambda: next(ticks2)
+        third = self.capture.run(scope(page_size=3))["lists"][0]
+        self.assertEqual((third["status"], third["reasons"], third["counts"]["acl_unreadable"]),
+                         ("incomplete", ["acl_list_budget"], 0))
+        self.assertEqual(sorted(int(r["key"]["id"]) for r in self.visible(READER)),
+                         list(range(1, 11)))
+        self.assertEqual(self.visible(OUTSIDER), [])
+
 
 class ResolverTests(CaptureCase):
     """The ``sharepoint-list://`` citation through the case runtime and the projected

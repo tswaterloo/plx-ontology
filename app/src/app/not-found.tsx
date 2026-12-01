@@ -1,10 +1,10 @@
 import { NotFoundBody } from "@/components/not-found-body";
-import { AppShell } from "@/components/shell";
+import WLayout from "./(w)/layout";
 
 export default function NotFound() {
   return (
-    <AppShell>
+    <WLayout>
       <NotFoundBody />
-    </AppShell>
+    </WLayout>
   );
 }

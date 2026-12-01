@@ -26,6 +26,8 @@ dropped, a required one that fails leaves no draft). Nothing here sends or write
 
 from __future__ import annotations
 
+import contextlib
+from operating.crypto.comms import body_col as _body
 import json
 import re
 import sqlite3
@@ -75,7 +77,8 @@ def _store_text(ctx: Any, handle: str, path: str) -> str | None:
     from .mail_text import joined_chunks
     try:
         rows = ctx.st.conn.execute(
-            "SELECT k.start, k.body FROM text_fields f JOIN text_chunks k "
+            f"SELECT k.start, {_body('k.body', 'k.chunk_id')} FROM text_fields f "
+            "JOIN text_chunks k "
             "ON k.field_id = f.field_id WHERE f.citation = ? AND f.field_path = ? "
             "ORDER BY k.start", (handle, path)).fetchall()
     except sqlite3.Error:
@@ -96,19 +99,31 @@ def body_text(ctx: Any, event: Mapping[str, Any]) -> str:
 
 class CaptureTexts:
     """Read-only: an attachment's captured text by its handle (the mail capture store's
-    text blob), for the attachments whose text the projection does not hold."""
+    text blob), for the attachments whose text the projection does not hold.
+
+    Opens a short-lived read-only SQLite connection per query and closes it immediately so
+    long-running consumers (``plx-autopilot-fast-serve``) never pin SQLite WAL checkpoints."""
 
     def __init__(self, state: Path | str) -> None:
         self.state = Path(state)
-        self.conn = sqlite3.connect(f"file:{self.state / 'mail-capture' / 'capture.db'}?mode=ro",
-                                    uri=True, timeout=30, check_same_thread=False)
+        self._db_path = self.state / "mail-capture" / "capture.db"
+        if not self._db_path.is_file():
+            raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
         self.dirs = [self.state / "mail-capture" / "blobs" / "sha256",
                      self.state / "mail-capture" / "blobs.nvme" / "sha256"]
 
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(f"file:{self._db_path}?mode=ro",
+                               uri=True, timeout=30, check_same_thread=False)
+
+    def connect(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        return contextlib.closing(self._connect())
+
     def text(self, handle: str) -> tuple[str | None, str | None]:
         from integrations.captured_text import read_blob
-        row = self.conn.execute("SELECT json_extract(metadata, '$.name'), text_sha256 FROM "
-                                "attachments WHERE l1_handle = ?", (handle,)).fetchone()
+        with self.connect() as conn:
+            row = conn.execute("SELECT json_extract(metadata, '$.name'), text_sha256 FROM "
+                               "attachments WHERE l1_handle = ?", (handle,)).fetchone()
         if not row or not row[1]:
             return (row[0] if row else None), None
         for d in self.dirs:
@@ -125,20 +140,22 @@ class CaptureTexts:
         try:
             # the capture's own spelling of the id, any case (the mailboxes table is small;
             # the messages index is read by its exact value)
-            ids = [r[0] for r in self.conn.execute(
-                "SELECT mailbox_id FROM mailboxes WHERE lower(mailbox_id) = ?",
-                (str(mailbox).strip().lower(),))]
-            if not ids:
-                return None
-            row = self.conn.execute(
-                "SELECT max(last_seen_at) FROM messages WHERE mailbox_id IN "
-                "(SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchone()
+            with self.connect() as conn:
+                ids = [r[0] for r in conn.execute(
+                    "SELECT mailbox_id FROM mailboxes WHERE lower(mailbox_id) = ?",
+                    (str(mailbox).strip().lower(),)).fetchall()]
+                if not ids:
+                    return None
+                row = conn.execute(
+                    "SELECT max(last_seen_at) FROM messages WHERE mailbox_id IN "
+                    "(SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchone()
         except sqlite3.OperationalError:
             return None
         return ap._instant(row[0]) if row and row[0] else None
 
     def close(self) -> None:
-        self.conn.close()
+        # Connections are opened and closed per query; nothing stays pinned.
+        return None
 
 
 class MCQuestions:
@@ -147,17 +164,27 @@ class MCQuestions:
     for the question fields the projection does not hold. ``asked`` returns the question as
     it stood when asked (addressee, text, options, context, the asker's recommended option
     and reason) and, apart, when and by whom it was answered; the answer's own text is never
-    returned (a replay of past days must not see it)."""
+    returned (a replay of past days must not see it).
+
+    Opens a short-lived read-only SQLite connection per query and closes it immediately so
+    long-running consumers never pin SQLite WAL checkpoints."""
 
     KIND = "mission_control"
 
     def __init__(self, state: Path | str) -> None:
-        path = Path(state) / "mc-capture" / "capture.sqlite"
-        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30,
-                                    check_same_thread=False)
+        self._db_path = Path(state) / "mc-capture" / "capture.sqlite"
+        if not self._db_path.is_file():
+            raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
         self._home: frozenset[str] | None = None
         self._live_since: Any = None
         self._answers: tuple[Any, list[tuple[Any, str, str]]] | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, timeout=30,
+                               check_same_thread=False)
+
+    def connect(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
+        return contextlib.closing(self._connect())
 
     ANSWER_DAYS = 28           # usual answerers: the answers of the last four weeks
     ANSWER_LEAST = 3           # ...at least this many to one addressee's questions
@@ -167,34 +194,35 @@ class MCQuestions:
         """(answered at, the question's addressee, who answered) of every question a
         person (not an agent runtime) answered, oldest first; read again when the capture
         has written since (its newest version)."""
-        stamp = self.conn.execute("SELECT max(rowid), count(*) FROM versions").fetchone()
-        if self._answers is not None and self._answers[0] == stamp:
-            return self._answers[1]
-        addressee: dict[str, str] = {}
-        answers: list[tuple[Any, str, str]] = []
-        for (raw,) in self.conn.execute(
-                "SELECT payload FROM versions WHERE kind = ? AND superseded_at IS NULL AND "
-                "path LIKE '%/task_events/%' AND json_extract(payload, '$.row.kind') IN "
-                "('question.asked', 'question.answered') ORDER BY json_extract(payload, "
-                "'$.row.ts')", (self.KIND,)):
-            try:
-                row = json.loads(raw).get("row") or {}
-            except (TypeError, ValueError, AttributeError):
-                continue
-            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
-            qid = str(payload.get("questionId") or "")
-            if row.get("kind") == "question.asked":
-                addressee[qid] = str(payload.get("addressee") or "").strip().lower()
-                continue
-            kind = str(payload.get("actorKind") or "").lower()
-            at = ap._instant(row.get("ts"))
-            if payload.get("runtime") or kind not in ("", "human") or qid not in addressee \
-                    or at is None:
-                continue
-            answers.append((at, addressee[qid],
-                            str(row.get("actor") or "").strip().lower()))
-        self._answers = (stamp, answers)
-        return answers
+        with self.connect() as conn:
+            stamp = conn.execute("SELECT max(rowid), count(*) FROM versions").fetchone()
+            if self._answers is not None and self._answers[0] == stamp:
+                return self._answers[1]
+            addressee: dict[str, str] = {}
+            answers: list[tuple[Any, str, str]] = []
+            for (raw,) in conn.execute(
+                    "SELECT payload FROM versions WHERE kind = ? AND superseded_at IS NULL AND "
+                    "path LIKE '%/task_events/%' AND json_extract(payload, '$.row.kind') IN "
+                    "('question.asked', 'question.answered') ORDER BY json_extract(payload, "
+                    "'$.row.ts')", (self.KIND,)).fetchall():
+                try:
+                    row = json.loads(raw).get("row") or {}
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+                qid = str(payload.get("questionId") or "")
+                if row.get("kind") == "question.asked":
+                    addressee[qid] = str(payload.get("addressee") or "").strip().lower()
+                    continue
+                kind = str(payload.get("actorKind") or "").lower()
+                at = ap._instant(row.get("ts"))
+                if payload.get("runtime") or kind not in ("", "human") or qid not in addressee \
+                        or at is None:
+                    continue
+                answers.append((at, addressee[qid],
+                                str(row.get("actor") or "").strip().lower()))
+            self._answers = (stamp, answers)
+            return answers
 
     def answerers(self, addressee: str, before: str) -> list[str]:
         """The people who usually answer ``addressee``'s questions (a colleague who answers
@@ -221,12 +249,14 @@ class MCQuestions:
         only place a bare MC name (``vince``) is looked up (``autopilot.handle_person``)."""
         if self._home is None:
             found = set()
-            for (who,) in self.conn.execute(
+            with self.connect() as conn:
+                rows = conn.execute(
                     "SELECT json_extract(payload, '$.row.actor') FROM versions WHERE kind = ? "
                     "AND path LIKE '%/task_events/%' AND superseded_at IS NULL UNION "
                     "SELECT json_extract(payload, '$.row.payload.addressee') FROM versions "
                     "WHERE kind = ? AND path LIKE '%/task_events/%' AND superseded_at IS NULL",
-                    (self.KIND, self.KIND)):
+                    (self.KIND, self.KIND)).fetchall()
+            for (who,) in rows:
                 if isinstance(who, str) and re.fullmatch(r"[^@\s:]+@[a-z0-9.-]+", who.lower()):
                     found.add(who.lower().rsplit("@", 1)[1])
             self._home = frozenset(found)
@@ -248,8 +278,9 @@ class MCQuestions:
         return scope, eid
 
     def _row(self, path: str) -> dict[str, Any] | None:
-        got = self.conn.execute("SELECT payload FROM versions WHERE kind = ? AND path = ? AND "
-                                "superseded_at IS NULL", (self.KIND, path)).fetchone()
+        with self.connect() as conn:
+            got = conn.execute("SELECT payload FROM versions WHERE kind = ? AND path = ? AND "
+                               "superseded_at IS NULL", (self.KIND, path)).fetchone()
         if not got:
             return None
         try:
@@ -281,12 +312,14 @@ class MCQuestions:
         if not wanted:
             return found
         marks = ",".join("?" * len(wanted))
-        for path, qid in self.conn.execute(
+        with self.connect() as conn:
+            rows = conn.execute(
                 "SELECT path, json_extract(payload, '$.row.payload.questionId') FROM versions "
                 "WHERE kind = ? AND superseded_at IS NULL AND path LIKE '%/task_events/%' AND "
                 "json_extract(payload, '$.row.kind') = 'question.asked' AND "
                 f"json_extract(payload, '$.row.payload.questionId') IN ({marks})",
-                (self.KIND, *wanted)):
+                (self.KIND, *wanted)).fetchall()
+        for path, qid in rows:
             scope, _sep, rest = str(path).partition("/task_events/")
             if scope and rest:
                 found[str(qid)] = (scope, rest)
@@ -328,9 +361,10 @@ class MCQuestions:
         (nothing known, so no MC item is judged). None only for a capture without a runs
         table (an older layout): its end is unknown and the caller sets no bound."""
         try:
-            got = [self.conn.execute(
-                "SELECT max(updated_at) FROM runs WHERE kind = ? AND unit LIKE ?",
-                (self.KIND, f"%/{unit}")).fetchone() for unit in self.UNITS]
+            with self.connect() as conn:
+                got = [conn.execute(
+                    "SELECT max(updated_at) FROM runs WHERE kind = ? AND unit LIKE ?",
+                    (self.KIND, f"%/{unit}")).fetchone() for unit in self.UNITS]
         except sqlite3.OperationalError:
             return None
         ends = [ap._instant(g[0]) if g and g[0] else None for g in got]
@@ -359,22 +393,24 @@ class MCQuestions:
                 or "/" in scope or "/" in rid:
             return None
         try:
-            if self._live_since is None:
-                got = self.conn.execute("SELECT min(started_at) FROM runs WHERE kind = ?",
-                                        (self.KIND,)).fetchone()
-                self._live_since = ap._instant(got[0] if got else None) or False
-            if not self._live_since or happened < self._live_since:
-                return None
-            got = self.conn.execute(
-                "SELECT min(recorded_at) FROM versions WHERE kind = ? AND path = ?",
-                (self.KIND, f"{scope}/{folder[0]}/{rid}")).fetchone()
+            with self.connect() as conn:
+                if self._live_since is None:
+                    got = conn.execute("SELECT min(started_at) FROM runs WHERE kind = ?",
+                                       (self.KIND,)).fetchone()
+                    self._live_since = ap._instant(got[0] if got else None) or False
+                if not self._live_since or happened < self._live_since:
+                    return None
+                got = conn.execute(
+                    "SELECT min(recorded_at) FROM versions WHERE kind = ? AND path = ?",
+                    (self.KIND, f"{scope}/{folder[0]}/{rid}")).fetchone()
         except sqlite3.OperationalError:
             return None
         held = ap._instant(got[0] if got else None)
         return held if held is not None and held >= happened else None
 
     def close(self) -> None:
-        self.conn.close()
+        # Connections are opened and closed per query; nothing stays pinned.
+        return None
 
 
 def attachments(ctx: Any, event: Mapping[str, Any], *,

@@ -356,9 +356,10 @@ def mc_tasks(st: Any, as_of: date, *, gap: Callable, cites: Callable, result: Ca
         if idle < STUCK_DAYS:
             continue
         counts["stuck"] += 1
+        stage_label = str(stage).replace("_", " ").strip()
         stuck.append(gap(
             MC_STUCK, MC_STUCK, oid, MC_TASK, stage,
-            summary=f"Mission Control task {name} has sat in stage {stage} with no update "
+            summary=f"Mission Control task {name} has sat in stage {stage_label} with no update "
                     f"for {_plural(idle, 'day')} (last {moved.date().isoformat()})",
             missing="Is it blocked, waiting on someone, or no longer needed?",
             why=f"The task is in a working stage and its last update is {STUCK_DAYS} or more "
@@ -799,6 +800,63 @@ def aged_balance_worsening(st: Any, as_of: date, *, gap: Callable, cites: Callab
 
 # --------------------------------------------------------------------------- production
 
+BATCH_SLOT_LINKS = ("BatchSchedule.for_batch", "BatchSchedule.for_batch_record")
+BATCH_SLOT_START = "BatchSchedule.starts"
+BATCH_SLOT_VOID = frozenset({"cancelled", "canceled", "void", "voided", "deleted"})
+
+
+def _batch_schedule_starts(st: Any, settled: Sequence[str],
+                           root: Mapping[str, str]) -> dict[str, tuple[date, dict[str, Any]]]:
+    """Batch cluster root -> (latest BatchSchedule.starts day, cite row) from non-cancelled
+    BatchSchedule slots linked to any member of the batch cluster. Counts rescheduled
+    batches from their latest schedule slot instead of their original due date."""
+    try:
+        slot_links = st.links(list(BATCH_SLOT_LINKS), settled)
+    except Exception:  # noqa: BLE001 - minimal test store without schedule links
+        return {}
+    if not slot_links:
+        return {}
+    slot_ids = sorted({l["from_object"] for l in slot_links})
+    slot_meta = st.values(["BatchSchedule"], ("status",), objects=slot_ids)
+    active_slots = {
+        sid for sid in slot_ids
+        if _word(_one((slot_meta.get(sid) or {}).get("props", {}).get("status")))
+        not in BATCH_SLOT_VOID
+    }
+    if not active_slots:
+        return {}
+    try:
+        rows = st.conn.execute(
+            "SELECT eo.object_id, e.time, e.l1_handle, e.markings FROM events e "
+            "JOIN event_objects eo ON eo.event_id = e.event_id "
+            "WHERE e.event_type = ? AND e.superseded_at IS NULL",
+            (BATCH_SLOT_START,),
+        )
+    except Exception:  # noqa: BLE001 - store without events table
+        return {}
+    slot_day: dict[str, tuple[date, dict[str, Any]]] = {}
+    for sid, tm, handle, marks in rows:
+        if sid not in active_slots:
+            continue
+        d = _day(tm)
+        if d is None:
+            continue
+        prev = slot_day.get(sid)
+        if prev is None or d > prev[0]:
+            slot_day[sid] = (d, {"value": d.isoformat(), "l1_handle": handle,
+                                 "object_id": sid, "markings": str(marks or "[]")})
+    starts: dict[str, tuple[date, dict[str, Any]]] = {}
+    for link in slot_links:
+        got = slot_day.get(link["from_object"])
+        if got is None:
+            continue
+        top = root.get(link["to_object"], link["to_object"])
+        prev = starts.get(top)
+        if prev is None or got[0] > prev[0]:
+            starts[top] = got
+    return starts
+
+
 def production_late(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                     result: Callable, skips: Callable, settled: Sequence[str],
                     sources: Sequence[tuple] | None = None) -> dict[str, Any]:
@@ -821,6 +879,8 @@ def production_late(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         members: dict[str, list[str]] = defaultdict(list)
         for oid in sorted(found):
             members[root.get(oid, oid)].append(oid)
+        batch_slots = (_batch_schedule_starts(st, settled, root)
+                       if object_type == "Batch" else {})
         late: list[tuple] = []
         lags: list[int] = []   # days from scheduled to realized, this type's recent records
         for _top, group in sorted(members.items()):
@@ -854,6 +914,12 @@ def production_late(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 else:
                     counts["undated"] += 1
                 continue
+            # If a Batch has a later BatchSchedule.starts slot, it was rescheduled: count
+            # lateness from its latest schedule slot rather than its original due date.
+            slot = batch_slots.get(_top)
+            if slot is not None and slot[0] > due:
+                due, due_row = slot
+                counts["rescheduled"] += 1
             status_row = _one(props.get(status_prop)) if status_prop else None
             status = _word(status_row)
             if status_prop:
@@ -881,6 +947,8 @@ def production_late(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         # 2 days past it is on time); too few realized to tell: ``PRODUCTION_HIGH_DAYS``
         allowed = _percentile(lags, LAG_QUANTILE) if len(lags) >= LAG_MIN_HISTORY else None
         allowed = PRODUCTION_HIGH_DAYS if allowed is None else max(allowed, 1)
+        type_words = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(object_type)).lower()
+        type_title = type_words[:1].upper() + type_words[1:]
         for record, due, status, due_row, status_row in late:
             days = (as_of - due).days
             if days <= allowed:
@@ -889,9 +957,9 @@ def production_late(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             counts["late"] += 1
             gaps.append(gap(
                 PRODUCTION, PRODUCTION, record, object_type, due_prop,
-                summary=f"{object_type} is {_plural(days, 'day')} past its due date "
+                summary=f"{type_title} is {_plural(days, 'day')} past its due date "
                         f"{due.isoformat()}" + (f" (status {status})" if status else "")
-                        + f"; {object_type} records are usually realized within "
+                        + f"; {type_words} records are usually realized within "
                           f"{_plural(allowed, 'day')} of it",
                 missing="When will it be finished, and which customer orders wait on it?",
                 why="The record is open by its own status (or no completion is recorded) and "

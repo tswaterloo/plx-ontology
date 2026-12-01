@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CircleAlert, Clock3 } from "lucide-react";
+import { AlertTriangle, CircleAlert, Clock3 } from "@/lib/icons";
 import { StoredAge } from "@/components/ui/stored-age";
 import Link from "next/link";
 import { useState } from "react";

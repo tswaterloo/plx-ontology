@@ -49,6 +49,28 @@ def feed_ddl() -> list[str]:
     ]
 
 
+def feed_key_ddl() -> list[str]:
+    """Migration 0092's statement (a test holds it in the file): the feed with the readings'
+    row key appended (``message_key``), so its readers open sealed findings."""
+    return [f"CREATE OR REPLACE VIEW {FEED} AS SELECT source, handles, said_at, from_side, "
+            f"findings, message_key FROM {READINGS} WHERE findings <> '[]'::jsonb"]
+
+
+def items_sql(feed: str, item: str = "i") -> tuple[str, str, str]:
+    """(the FROM item over the findings of feed row ``feed``, the summary, the who) as SQL: each
+    finding's words opened in the statement when the app switch reads sealed values (bound to
+    the reading's row key and the item's position, ``app_seal.item_sql``; its kind and topic
+    are codes, read as stored); exactly today's ``jsonb_array_elements(f.findings) i(item)``,
+    ``i.item->>'summary'`` and ``i.item->>'who'`` while off."""
+    from operating.crypto import app_seal
+    summary = app_seal.item_sql(READINGS, "findings", "summary", f"{item}.item", f"{item}.n", feed)
+    if summary is None:
+        return (f"jsonb_array_elements({feed}.findings) {item}(item)",
+                f"{item}.item->>'summary'", f"{item}.item->>'who'")
+    who = app_seal.item_sql(READINGS, "findings", "who", f"{item}.item", f"{item}.n", feed)
+    return (f"jsonb_array_elements({feed}.findings) WITH ORDINALITY {item}(item, n)", summary, who)
+
+
 def present(pg: Any, guarded: str) -> list[str]:
     """The communications views the guarded schema serves now (in ``SOURCES`` order)."""
     rows = pg.execute("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
@@ -64,8 +86,11 @@ def view_ddl(src: str, dst: str, sources: Sequence[str]) -> str:
     rule is theirs, read with the reader's settings). The row's sender, thread and parties
     are the visible copy's; ``handle`` is that copy's (cite it, open it with plx.open).
     ``src`` is the business schema the readings' messages come from (the readings table is
-    ``FEED`` whatever it is)."""
+    ``FEED`` whatever it is). The findings are opened in the view when the app switch reads
+    sealed values at the time the view is made (``findings_sql``): the business build that
+    makes it runs with the switch the API runs with, as every comms view is made."""
     del src
+    elements, summary, who = items_sql("f")
     parts = []
     for view in sources:
         if view == "emails":
@@ -81,12 +106,12 @@ def view_ddl(src: str, dst: str, sources: Sequence[str]) -> str:
     if not parts:
         raise ValueError("no communications view to guard the findings with")
     return (f"CREATE OR REPLACE VIEW {dst}.{VIEW} WITH (security_barrier) AS SELECT i.item->>'kind' AS "
-            "kind, i.item->>'topic' AS topic, i.item->>'summary' AS summary, "
-            "coalesce(i.item->>'who', '') AS who, f.from_side, f.said_at, (f.said_at AT TIME "
+            f"kind, i.item->>'topic' AS topic, {summary} AS summary, "
+            f"coalesce({who}, '') AS who, f.from_side, f.said_at, (f.said_at AT TIME "
             f"ZONE '{bv.BUSINESS_TZ}')::date AS said_date, CASE f.source WHEN 'emails' THEN "
             "'email' ELSE 'teams' END AS source, v.sender, v.subject, v.thread, v.customers, "
             f"v.suppliers, v.handle, '{{}}'::text[] AS withheld FROM {FEED} f CROSS JOIN "
-            "LATERAL jsonb_array_elements(f.findings) i(item) CROSS JOIN LATERAL (SELECT * "
+            f"LATERAL {elements} CROSS JOIN LATERAL (SELECT * "
             "FROM (" + " UNION ALL ".join(parts) + ") x(handle, sender, subject, thread, "
             "customers, suppliers) ORDER BY x.handle LIMIT 1) v")
 

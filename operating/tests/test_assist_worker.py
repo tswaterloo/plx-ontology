@@ -140,7 +140,7 @@ class Worker(unittest.TestCase):
         worker reads: same table, same ``what``."""
         from operator_api import assist_routes
         import inspect
-        self.assertIn("'requested'", requested_sql := aw._REQUESTED)
+        self.assertIn("'requested'", requested_sql := aw._requested_sql())
         self.assertIn('"requested"', inspect.getsource(assist_routes.install))
         self.assertTrue(requested_sql)
 

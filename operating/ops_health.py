@@ -78,6 +78,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import logging
@@ -114,6 +115,7 @@ DEFAULT_TARGETS: dict[str, float] = {
     "ingest_start_failures": 3,
     "pg_follow_behind_layers": 6,
     "pg_follow_stall_minutes": 30,
+    "link_marks_unkept_hours": 2,   # ontology.link_marks_state.phase != 'kept' past this
     "proactive_last_pass_minutes": 180,
     "truth_contradicted_share": 0.25,
     # operating.ops_alarms outcome checks (alarms-1115: truth, not run recency)
@@ -272,6 +274,20 @@ def delta_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[Che
     return [last, runtime]
 
 
+_RAW_EXC_CLASS_RE = re.compile(r"\b[A-Z][A-Za-z0-9]*(?:Error|Exception)\b")
+
+
+def _plain_error(raw: Any) -> str:
+    """Turn internal Python exception class names (e.g. ``MeetingsCaptureError``) into
+    calm plain English for Reliability / Ops summaries."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if _RAW_EXC_CLASS_RE.fullmatch(text):
+        return "sync stopped with an error"
+    return _RAW_EXC_CLASS_RE.sub("sync error", text)
+
+
 def capture_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[Check]:
     ledger = state / "host" / "host.sqlite"
     if not ledger.is_file():
@@ -302,11 +318,16 @@ def capture_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[C
                  and not isinstance(turn, bool) and turn > 0 else t["capture_minutes"])
         if source == "mail":
             bound = min(bound, t["capture_mail_minutes"])
-        # stale until a run the ingest recorded since (the ledger catches up at a refresh)
-        ran = _parse(run.get("last_success_at"))
-        stale = bool(stale_since) and not (ran is not None and _parse(stale_since) is not None
-                                           and ran > _parse(stale_since))
-        why = ("stale since " + _et(_parse(stale_since), now) if stale and _parse(stale_since)
+        # stale until a run recorded since stale_since (checking either host ledger
+        # captured_at or source-runs last_success_at so a healthy capture with age <= bound
+        # never falsely flags as breached).
+        stale_dt = _parse(stale_since)
+        stale = bool(stale_since) and not (
+            last is not None and stale_dt is not None and last >= stale_dt
+        )
+        if age is not None and age <= bound:
+            stale = False
+        why = ("stale since " + _et(stale_dt, now) if stale and stale_dt
                else f"stale since {stale_since}" if stale else
                "no success for twice its normal interval" if age is not None and age > bound
                else "")
@@ -314,7 +335,7 @@ def capture_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[C
         newest = newest_record(state, source)
         extra = [why] if why else []
         if why and isinstance(error, str) and error:
-            extra.append(f"last error {error}")
+            extra.append(f"last error: {_plain_error(error)}")
         if why and newest is not None:
             extra.append("newest record " + _et(newest, now))
         check = _check(f"capture:{source}", age, bound,
@@ -386,6 +407,19 @@ def mail_coverage_check(state: Path, now: datetime, t: Mapping[str, float]
                 "COALESCE(SUM(captured), 0), COALESCE(SUM(short), 0), MIN(short_since) "
                 "FROM folder_coverage WHERE captured IS NOT NULL OR status != 'whole' "
                 "GROUP BY status").fetchall()
+            # Only treat folders that have NOT already been explained (unexplained > 0 or no prior relist detail)
+            # as starved for re-list; periodic re-verification of already-explained excluded folders is healthy.
+            try:
+                unexplained_waiting = conn.execute(
+                    "SELECT short_since, detail FROM folder_coverage "
+                    "WHERE status IN ('short', 'relisting') AND short_since IS NOT NULL"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                unexplained_waiting = [
+                    (since, None)
+                    for status, _n, _t, _c, _s, since in rows
+                    if status in ("short", "relisting") and since
+                ]
         finally:
             conn.close()
     except sqlite3.OperationalError as exc:
@@ -403,7 +437,18 @@ def mail_coverage_check(state: Path, now: datetime, t: Mapping[str, float]
     captured = sum(v[2] for v in compared)
     short = sum(v[3] for v in compared)
     unexplained = by.get("unexplained", (0, 0, 0, 0, None))[3]
-    waiting = [_parse(v[4]) for k, v in by.items() if k in ("short", "relisting") and v[4]]
+    waiting: list[Optional[datetime]] = []
+    for since_raw, detail_raw in unexplained_waiting:
+        already_explained = False
+        if detail_raw:
+            try:
+                det = json.loads(detail_raw)
+                if isinstance(det, dict) and det.get("unexplained") == 0 and int(det.get("people_excluded", 0) or 0) > 0:
+                    already_explained = True
+            except Exception:  # noqa: BLE001 - malformed detail counts as unexplained
+                already_explained = False
+        if not already_explained:
+            waiting.append(_parse(since_raw))
     oldest = min((w for w in waiting if w is not None), default=None)
     starved = oldest is not None and (now - oldest).total_seconds() > hours * 3600
     breach = bool(total) and unexplained > share * total or starved
@@ -450,6 +495,15 @@ _RECORD_TABLES = ("messages", "items", "versions")   # capture stores' record ta
 def newest_record(state: Path, source: str) -> Optional[datetime]:
     """When the newest record of ``source``'s capture store was written (the row last
     inserted: one indexed read); None when unknown."""
+    if source == "portal":
+        mirror = state / MIRROR_PATH
+        if mirror.is_file():
+            stamp = _scalar(mirror, "SELECT coalesce(finished_at, started_at) FROM capture "
+                            "WHERE keys_new + keys_changed > 0 "
+                            "ORDER BY capture_id DESC LIMIT 1")
+            parsed = _parse(stamp)
+            if parsed is not None:
+                return parsed
     try:
         from .ingest_forever import SOURCES
         spec = SOURCES.get(source)
@@ -585,7 +639,7 @@ def capture_run_checks(state: Path, now: datetime, t: Mapping[str, float]) -> li
         reason = run.get("failing_reason") or run.get("last_error") or "failed"
         since = _parse(run.get("reason_since")) or _parse(run.get("failing_since"))
         newest = newest_record(state, source)
-        text = (f"{source}: {reason} since {_et(since, now)} ({failures} runs failed in a "
+        text = (f"{source}: {_plain_error(reason)} since {_et(since, now)} ({failures} runs failed in a "
                 f"row); last success {_et(_parse(run.get('last_success_at')), now)}; "
                 f"newest record {_et(newest, now)}")
         check = _check(f"capture_failing:{source}:{reason}", failures, bound, True, "runs",
@@ -710,8 +764,12 @@ def source_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[Ch
                            f"'{kind}'")
             if not seen:
                 continue
+            extra = " AND coalesce(reason, '') <> 'no_calendar'" if kind == "calendar_event" else ""
             last = _scalar(store, "SELECT max(finished_at) FROM runs WHERE kind LIKE "
-                           f"'{kind}' AND state = 'complete'")
+                           f"'{kind}' AND state = 'complete'{extra}")
+            if last is None and extra:
+                last = _scalar(store, "SELECT max(finished_at) FROM runs WHERE kind LIKE "
+                               f"'{kind}' AND state = 'complete'")
             out.append(_age_check(f"capture:{name}", now, last or "", bounds["meetings"],
                                   "no complete run"))
     return out
@@ -896,6 +954,73 @@ def pg_check(state: Path, now: datetime, t: Mapping[str, float],
     detail = (f"stalled: last apply {since} min ago" if stalled else
               f"behind: last write {since} min ago" if far else f"last write {since} min ago")
     return _check("pg_follow", len(behind), bound, stalled or far, "layers", detail)
+
+
+def link_marks_check(now: datetime, t: Mapping[str, float], dsn: Optional[str]) -> Check:
+    """``link_marks``: hours ``ontology.link_marks_state.phase`` has remained unkept
+    (``!= 'kept'``), a breach past ``link_marks_unkept_hours`` (default 2 h) so a stuck
+    or repeatedly dying build never silently leaves cold-start SQL queries scanning
+    ``ontology.link_rows`` in full. Read-only, O(1) against 1-row state/build tables;
+    unknown without a DSN or migration 0028."""
+    bound = t["link_marks_unkept_hours"]
+    if not dsn:
+        return _check("link_marks", None, bound, None, "h", "no DSN configured")
+    try:
+        import psycopg  # optional
+    except ImportError:
+        return _check("link_marks", None, bound, None, "h", "psycopg not installed")
+    try:
+        with psycopg.connect(dsn, connect_timeout=3,
+                             options="-c statement_timeout=3000") as conn:
+            has_state = conn.execute(
+                "SELECT to_regclass('ontology.link_marks_state') IS NOT NULL"
+            ).fetchone()[0]
+            if not has_state:
+                return _check("link_marks", None, bound, None, "h",
+                              "link_marks not migrated (0028)")
+            row = conn.execute(
+                "SELECT phase, why, built_at FROM ontology.link_marks_state"
+            ).fetchone()
+            if not row:
+                return _check("link_marks", None, bound, True, "h",
+                              "link_marks_state has no row")
+            phase, state_why, built_at = row
+            active = started_at = failed_at = build_why = None
+            has_build = conn.execute(
+                "SELECT to_regclass('ontology.link_marks_build') IS NOT NULL"
+            ).fetchone()[0]
+            if has_build:
+                brow = conn.execute(
+                    "SELECT active, started_at, failed_at, why FROM ontology.link_marks_build"
+                ).fetchone()
+                if brow:
+                    active, started_at, failed_at, build_why = brow
+    except Exception as exc:  # noqa: BLE001 - any database failure is "unknown"
+        return _check("link_marks", None, bound, None, "h",
+                      f"unreadable ({type(exc).__name__})")
+    if phase == "kept":
+        return _check("link_marks", 0.0, bound, False, "h", "kept")
+    stamps = [
+        dt for dt in (
+            started_at if isinstance(started_at, datetime) else _parse(started_at),
+            failed_at if isinstance(failed_at, datetime) else _parse(failed_at),
+        )
+        if dt is not None
+    ]
+    since = min(stamps) if stamps else (
+        built_at if isinstance(built_at, datetime) else _parse(built_at)
+    )
+    why = state_why or build_why or ""
+    if since is None:
+        detail = f"phase={phase}" + (f": {why}" if why else " (never built)")
+        return _check("link_marks", None, bound, True, "h", detail)
+    hours = round(max(0.0, (now - since).total_seconds()) / 3600, 1)
+    detail = f"phase={phase} for {hours:g} h"
+    if active is False and phase == "building":
+        detail += " (inactive)"
+    if why:
+        detail += f": {why}"
+    return _check("link_marks", hours, bound, hours > bound, "h", detail)
 
 
 def change_feed_check(now: datetime, t: Mapping[str, float], dsn: Optional[str]) -> Check:
@@ -1173,6 +1298,7 @@ def collect(state_dir: Any, *, now: Optional[datetime] = None,
         if extra is not None:
             checks.append(extra)
     checks.append(pg_check(state, now, t, pg_dsn))
+    checks.append(link_marks_check(now, t, pg_dsn))
     checks.append(change_feed_check(now, t, pg_dsn))
     checks.append(alerts_pass_check(state, now, t, environ, pg_dsn))
     checks.append(search_follow_check(state, now, t))

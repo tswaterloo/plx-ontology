@@ -1328,7 +1328,7 @@ class FastFeedApprovals(unittest.TestCase):
         from operating import autopilot_work as aw
         st = self.projected(name)
         st.autopilot_mc = aw.MCQuestions(self.state)
-        self.addCleanup(st.autopilot_mc.conn.close)
+        self.addCleanup(st.autopilot_mc.close)
         events, skipped = ap.discover(st, af.message_ids(st.path), ap.load_registry(),
                                       people or mc_people(), now=self.now)
         return ({e["fields"].get("gate_id") for e in events
@@ -1427,7 +1427,7 @@ class FastFeedApprovals(unittest.TestCase):
                     st = self.projected(f"follow{i}{reader}")
                     if reader:
                         st.autopilot_mc = aw.MCQuestions(self.state)
-                        self.addCleanup(st.autopilot_mc.conn.close)
+                        self.addCleanup(st.autopilot_mc.close)
                     queue = ap.Queue(st.path.parent / ap.QUEUE_FILE)
                     self.addCleanup(queue.close)
                     got = ap.run_cycle(st, queue, af.message_ids(st.path), people=mc_people(),

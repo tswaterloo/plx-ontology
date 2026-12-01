@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from typing import Any, Mapping, Optional
 
 LOG = logging.getLogger(__name__)
@@ -32,6 +34,32 @@ NAME = "plx.my_open_work"
 # one page's size in characters (the model's context is the only bound: the next page is
 # one call away)
 PAGE_CHARS = 30_000
+
+_OPEN_WORK_TTL_S = 15.0
+_OPEN_WORK_STALE_S = 300.0
+_OPEN_WORK_LOCK = threading.Lock()
+_OPEN_WORK_CACHE: dict[tuple[Any, ...], tuple[float, int, dict[str, Any]]] = {}
+_OPEN_WORK_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+
+
+def _is_transient_pg_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name in ("QueryCanceled", "OperationalError", "TimeoutError"):
+        return True
+    mod = type(exc).__module__ or ""
+    return mod.startswith("psycopg") and isinstance(exc, TimeoutError)
+
+
+def _door_mark_for(backend: Any, reader: Any) -> Optional[str]:
+    doors = getattr(backend, "doors", None)
+    fn = getattr(doors, "access_mark", None)
+    if not callable(fn):
+        return None
+    try:
+        mark = fn(reader)
+        return mark if isinstance(mark, str) and mark else None
+    except Exception:  # noqa: BLE001
+        return None
 
 SPEC = {
     "name": NAME,
@@ -111,7 +139,8 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
         return {"status": "not_connected", "items": [],
                 "reason": "the Assist store is not connected here: read mail and Teams "
                           "with plx.search"}
-    owner = bool(backend._apa_is_owner(reader))
+    view_as = bool(getattr(getattr(reader, "session", None), "view_as", False))
+    owner = False if view_as else bool(backend._apa_is_owner(reader))
     person = person.strip().lower()
     if person and not owner:
         return {"status": "refused", "items": [],
@@ -125,10 +154,68 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
         LOG.warning("open work: the opt-in journal could not be read", exc_info=True)
         rows = None
     shown = am.shown_to(ids, rows=rows, draft=ae.load_draft())
-    with pool.connection() as pg:
-        return am.as_items(pg, ids | pools, shown=shown, owner_view=owner, everyone=False,
-                           all_ages=True, door=routes._door(backend, reader),
-                           names_of=routes._names_of(backend))
+    dmark = None if person else _door_mark_for(backend, reader)
+    ver = int(getattr(backend, "_assist_drafts_ver", 0))
+    owner_key = tuple(sorted(ids | pools))
+    cache_key: Optional[tuple[Any, ...]] = (
+        (id(backend), id(pool), getattr(reader, "key", None), dmark, owner_key, owner, shown)
+        if not person and isinstance(dmark, str) and dmark
+        else None
+    )
+    if cache_key is not None:
+        while True:
+            now = time.monotonic()
+            with _OPEN_WORK_LOCK:
+                hit = _OPEN_WORK_CACHE.get(cache_key)
+                if hit is not None and hit[1] == ver and now - hit[0] < _OPEN_WORK_TTL_S:
+                    return dict(hit[2])
+                flight = _OPEN_WORK_INFLIGHT.get(cache_key)
+                if flight is None:
+                    flight = threading.Event()
+                    _OPEN_WORK_INFLIGHT[cache_key] = flight
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                flight.wait()
+                continue
+            break
+
+    result: Optional[dict[str, Any]] = None
+    try:
+        try:
+            with pool.connection() as pg:
+                effective_shown = shown
+                # Operators with open assist.matter_items in Postgres see their own door-checked
+                # matters on Home Needs-you and plx.my_open_work even if they have not opted into
+                # autopilot writes (keep rows=None -> shown=None strictly fail-closed as opt_in_unreadable).
+                if not owner and effective_shown is False and routes._has_open_matters(pg, ids | pools):
+                    effective_shown = True
+                result = am.as_items(pg, ids | pools, shown=effective_shown, owner_view=owner,
+                                     everyone=False, all_ages=True, door=routes._door(backend, reader),
+                                     names_of=routes._names_of(backend))
+        except Exception as exc:  # noqa: BLE001
+            if not _is_transient_pg_error(exc):
+                raise
+            LOG.warning("open work: matters read timed out or failed (%s)", type(exc).__name__)
+            if cache_key is not None:
+                with _OPEN_WORK_LOCK:
+                    stale = _OPEN_WORK_CACHE.get(cache_key)
+                if stale is not None and time.monotonic() - stale[0] < _OPEN_WORK_STALE_S:
+                    return {**stale[2], "status": "stale",
+                            "reason": "the Assist store was temporarily busy; showing recent items"}
+            return {"status": "unreadable", "items": [], "total": 0, "next": None, "older": 0,
+                    "reason": "the Assist store timed out; please try again shortly"}
+    finally:
+        if cache_key is not None:
+            with _OPEN_WORK_LOCK:
+                _OPEN_WORK_INFLIGHT.pop(cache_key, None)
+                if result is not None and isinstance(result, dict):
+                    _OPEN_WORK_CACHE[cache_key] = (time.monotonic(), ver, dict(result))
+                    if len(_OPEN_WORK_CACHE) > 256:
+                        _OPEN_WORK_CACHE.pop(next(iter(_OPEN_WORK_CACHE)))
+                flight.set()
+    return result
 
 
 def call(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, Any]:

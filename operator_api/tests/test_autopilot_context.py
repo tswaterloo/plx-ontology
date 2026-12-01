@@ -261,7 +261,8 @@ class AssistCommands(unittest.TestCase):
         order = []
         with mock.patch.object(ac, "register", lambda *a, **k: order.append("register")), \
                 mock.patch.object(assist_worker, "main", lambda argv: order.append(("worker", argv)) or 0), \
-                mock.patch.object(assist_prepared, "main", lambda argv: order.append(("prepared", argv)) or 0):
+                mock.patch.object(assist_prepared, "main",
+                                  lambda argv, notes_factory=None: order.append(("prepared", argv)) or 0):
             self.assertEqual(ac.main(["assist-worker", "run", "--store", "s"]), 0)
             self.assertEqual(ac.main(["assist-prepared", "run", "--store", "s"]), 0)
         self.assertEqual(order, ["register", ("worker", ["run", "--store", "s"]),

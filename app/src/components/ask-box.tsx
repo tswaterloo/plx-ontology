@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUp, Box, Brain, Building2, Clock, CornerDownRight, ExternalLink, Factory, FileBox, FileSpreadsheet, FileText, FlaskConical, Hash, Mail, MapPin, Package, Paperclip, Percent, Plus, ShieldAlert, Slash, Square, TrendingUp, Truck, User, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Box, Brain, Building2, Clock, CornerDownRight, ExternalLink, Factory, FileBox, FileSpreadsheet, FileText, FlaskConical, Hash, Mail, MapPin, Package, Paperclip, Percent, Plus, ShieldAlert, Slash, Square, TrendingUp, Truck, User, X, type LucideIcon } from "@/lib/icons";
 import { useRouter } from "next/navigation";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { suggest as fetchSuggest, warmAsk } from "@/lib/api";
@@ -8,7 +8,12 @@ import { ACCEPT, addFiles, dropFile, sizeWords, type Attachment } from "@/lib/at
 import { cn } from "@/lib/cn";
 import { forget, recall, remember } from "@/lib/tab-memory";
 import { plural, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { useShortcut } from "@/lib/platform";
 import type { Suggestion } from "@/lib/types";
+import { parseSlashInput, type AskSkillSpec } from "@/lib/ask-commands";
+import { GLASS_PRESETS, useGlass } from "@/app/(w)/glass";
+import { Switch } from "glisse";
+import { AskCommandBar, type AskOptionalityState, type AskScopeOption } from "./ask-command-bar";
 import { SystemCode } from "./ui/glyphs";
 
 export interface Pin {
@@ -209,18 +214,25 @@ export function AskBox({
   onSteer,
   onDraftChange,
   size = "lg",
-  placeholder = "Ask a question, @ for objects, / for skills...",
+  placeholder = "Ask a question, @ for customers, POs, or orders, / for skills...",
   autoFocus,
   disabled,
   busy,
   onStop,
   initial = "",
+  prefill = null,
   dropUp = false,
   draftKey,
   inputId,
   label = "Ask a question",
   attachable = false,
   deepable = false,
+  optionality,
+  onOptionalityChange,
+  optionalitySkills,
+  scopes,
+  scopeId,
+  onScopeChange,
 }: {
   onSubmit: (question: string, pins: Pin[], files: Attachment[], opts?: { deep?: boolean }) => void;
   /** Called on Enter / Queue while busy so the parent thread renders the follow-up in the stream. */
@@ -233,7 +245,15 @@ export function AskBox({
   deepable?: boolean;
   /** Files and images can be attached (a button, or pasted into the box). */
   attachable?: boolean;
-  /** Kept for backwards caller compatibility; space switching now lives in the header SpaceSwitcher. */
+  /** Optional Liquid Glass optionality state (modes, slash commands, playbooks, MCP sources, views). */
+  optionality?: AskOptionalityState;
+  onOptionalityChange?: (next: AskOptionalityState) => void;
+  optionalitySkills?: readonly AskSkillSpec[];
+  /** Optional department scopes rendered as a single compact `Scope ▾` dropdown inside the composer footer. */
+  scopes?: readonly AskScopeOption[];
+  scopeId?: string;
+  onScopeChange?: (id: string) => void;
+  /** Kept for backwards caller compatibility. */
   spaceLabel?: string;
   size?: "lg" | "md" | "sm";
   /** An id for the text field (the top bar's search is focused by Cmd+K / "/"). */
@@ -246,12 +266,15 @@ export function AskBox({
   busy?: boolean;
   onStop?: () => void;
   initial?: string;
+  /** Ported or external prompt prefill; updated whenever `key` changes without colliding with draft recall. */
+  prefill?: { key: string; text: string } | null;
   /** Open the suggestions above the box (a box at the bottom of the screen). */
   dropUp?: boolean;
   /** Keeps the unsent text in this tab (sessionStorage) under this key, so it is there when the person comes back. */
   draftKey?: string;
 }) {
   const router = useRouter();
+  const { shortcut } = useShortcut();
   const [queued, setQueued] = useState<{ q: string; pins: Pin[]; files: Attachment[]; deep: boolean } | null>(null);
   const [deep, setDeep] = useState(false);
   const [value, setValue] = useState(initial);
@@ -278,19 +301,29 @@ export function AskBox({
   const picker = useRef<HTMLInputElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const composerGlass = useGlass<HTMLFormElement>(GLASS_PRESETS.composer);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ctrl = useRef<AbortController | null>(null);
   const cache = useRef(new Map<string, Suggestion[]>());
   const listId = useId();
   const slashListId = useId();
 
+  const appliedPrefillKey = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!prefill || !prefill.text) return;
+    if (appliedPrefillKey.current === prefill.key) return;
+    appliedPrefillKey.current = prefill.key;
+    setValue(prefill.text);
+  }, [prefill]);
+
   // an unsent question is kept for the tab and comes back with it
   useEffect(() => {
-    if (draftKey && !initial) {
+    if (draftKey && !initial && !prefill?.text) {
       const d = recall(draftKey, (v): v is string => typeof v === "string");
       if (d) setValue((cur) => cur || d);
     }
-  }, [draftKey, initial]);
+  }, [draftKey, initial, prefill]);
   // written as it is typed; cleared where the text is emptied (an edit to nothing, a send)
   useEffect(() => {
     if (draftKey && value) remember(draftKey, value);
@@ -348,21 +381,26 @@ export function AskBox({
         setOpen(false);
         setActive(-1);
         setItems([]);
-        const sl = slashAt(text, caret);
-        if (sl) {
-          const matched = ASK_SKILLS.filter(
-            (s) =>
-              !sl.query ||
-              s.id.includes(sl.query) ||
-              s.command.toLowerCase().includes(sl.query) ||
-              s.label.toLowerCase().includes(sl.query) ||
-              s.description.toLowerCase().includes(sl.query),
-          );
-          place();
-          setSlashFrag(sl);
-          setSlashItems(matched);
-          setSlashOpen(matched.length > 0);
-          setSlashActive(0);
+        if (!(optionality && onOptionalityChange)) {
+          const sl = slashAt(text, caret);
+          if (sl) {
+            const matched = ASK_SKILLS.filter(
+              (s) =>
+                !sl.query ||
+                s.id.includes(sl.query) ||
+                s.command.toLowerCase().includes(sl.query) ||
+                s.label.toLowerCase().includes(sl.query) ||
+                s.description.toLowerCase().includes(sl.query),
+            );
+            place();
+            setSlashFrag(sl);
+            setSlashItems(matched);
+            setSlashOpen(matched.length > 0);
+            setSlashActive(0);
+          } else {
+            setSlashOpen(false);
+            setSlashItems([]);
+          }
         } else {
           setSlashOpen(false);
           setSlashItems([]);
@@ -410,7 +448,7 @@ export function AskBox({
         }
       }, SUGGEST_DEBOUNCE_MS);
     },
-    [close, place],
+    [close, place, optionality, onOptionalityChange],
   );
 
   /** Open the record (the suggestion's own page). */
@@ -509,12 +547,15 @@ export function AskBox({
     close();
   }
 
+  const hasCommandBar = Boolean(optionality && onOptionalityChange);
+  const effectiveDeep = hasCommandBar ? optionality!.mode === "deep" : deep;
+
   function submit(intent: "auto" | "queue" | "steer" = "auto") {
     // a question with only files asks what they show
     const q = value.trim() || (files.length ? "What does this show?" : "");
     if (!q || disabled || reading > 0) return;
     const live = pins.filter((p) => q.includes(p.label));
-    const useDeep = deepable && deep;
+    const useDeep = deepable && effectiveDeep;
 
     if (busy) {
       if (intent === "steer") {
@@ -630,7 +671,7 @@ export function AskBox({
             aria-label="Stop"
             title="Stop (Esc)"
             className={cn(
-              "inline-flex shrink-0 items-center justify-center rounded-full bg-fg text-bg transition-all duration-150 hover:opacity-90 active:scale-[0.97] cursor-pointer",
+              "inline-flex shrink-0 items-center justify-center rounded-xl bg-fg text-bg transition-all duration-150 hover:opacity-90 active:scale-[0.97] cursor-pointer",
               sm ? "m-0.5 size-[30px]" : "size-8",
             )}
           >
@@ -644,7 +685,7 @@ export function AskBox({
             disabled
             aria-disabled
             className={cn(
-              "inline-flex shrink-0 items-center justify-center rounded-full bg-surface-2 text-faint cursor-default",
+              "inline-flex shrink-0 items-center justify-center rounded-xl bg-surface-2 text-faint cursor-default",
               sm ? "m-0.5 size-[30px]" : "size-8",
             )}
           >
@@ -710,7 +751,7 @@ export function AskBox({
         disabled={!canSend}
         aria-disabled={!canSend}
         className={cn(
-          "inline-flex shrink-0 items-center justify-center rounded-full bg-fg text-bg shadow-sm transition-all duration-150 hover:opacity-90 active:scale-[0.97] disabled:bg-surface-2 disabled:text-faint disabled:shadow-none cursor-pointer disabled:cursor-default",
+          "inline-flex shrink-0 items-center justify-center rounded-xl bg-fg text-bg shadow-sm transition-all duration-150 hover:opacity-90 active:scale-[0.97] disabled:bg-surface-2 disabled:text-faint disabled:shadow-none cursor-pointer disabled:cursor-default",
           sm ? "m-0.5 size-[30px]" : "size-8",
         )}
       >
@@ -720,19 +761,20 @@ export function AskBox({
   })();
 
   return (
-    <div className="relative w-full" ref={boxRef}>
+    <div className="relative z-30 w-full" ref={boxRef}>
       <form
+        ref={!sm ? composerGlass : undefined}
         onSubmit={(e) => {
           e.preventDefault();
           submit(busy ? "queue" : "auto");
         }}
         data-testid="ask-composer-form"
         className={cn(
-          "group relative flex flex-col border border-border-strong transition-all duration-150 focus-within:border-fg/30 focus-within:ring-2 focus-within:ring-fg/10",
+          "group relative z-20 flex flex-col border border-border-strong transition-all duration-150 focus-within:border-fg/30 focus-within:ring-2 focus-within:ring-fg/10",
           sm
             ? "rounded-xl bg-surface px-2 py-1"
             : "liquid-glass-surface rounded-2xl",
-          big ? "px-4 pt-3.5 pb-3" : !sm && "px-3.5 pt-2.5 pb-2.5",
+          big ? "px-4 pt-3 pb-2.5" : !sm && "px-3.5 pt-2 pb-2",
         )}
       >
         {attachable && files.length > 0 && (
@@ -816,7 +858,7 @@ export function AskBox({
             onBlur={() => setTimeout(close, 120)}
             className={cn(
               "max-h-[220px] flex-1 resize-none bg-transparent px-1 text-fg placeholder:text-faint outline-none focus:outline-none focus-visible:outline-none",
-              sm ? "min-h-[36px] py-2 text-[14px] leading-5" : big ? "min-h-[92px] py-2 text-[15.5px] leading-6" : "min-h-[48px] py-1.5 text-[14.5px] leading-6",
+              sm ? "min-h-[34px] py-1.5 text-[14px] leading-5" : big ? "min-h-[68px] py-1.5 text-[15px] leading-6" : "min-h-[34px] py-1 text-[14px] leading-5",
             )}
           />
           {sm ? (
@@ -850,76 +892,109 @@ export function AskBox({
               {actionControls}
             </>
           ) : (
-            <div className="flex items-center gap-1.5 border-t border-border/50 pt-2">
+            <div className={cn("flex items-center gap-1.5 border-t border-border/40", big ? "pt-2" : "pt-1.5")}>
               {attachable && (
-                <>
-                  <input
-                    ref={picker}
-                    type="file"
-                    multiple
-                    accept={ACCEPT}
-                    hidden
-                    data-testid="attach-input"
-                    onChange={(e) => {
-                      void attach(Array.from(e.target.files ?? []));
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => picker.current?.click()}
-                    disabled={disabled}
-                    aria-label="Attach files or images"
-                    title="Attach a PDF, spreadsheet or image (or paste one)"
-                    className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg active:scale-[0.97] cursor-pointer disabled:opacity-50"
-                  >
-                    <Plus className="size-4" strokeWidth={2} aria-hidden />
-                  </button>
-                </>
+                <input
+                  ref={picker}
+                  type="file"
+                  multiple
+                  accept={ACCEPT}
+                  hidden
+                  data-testid="attach-input"
+                  onChange={(e) => {
+                    void attach(Array.from(e.target.files ?? []));
+                    e.target.value = "";
+                  }}
+                />
               )}
-              {deepable && (
+              {attachable && !hasCommandBar && (
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={deep}
-                  onClick={() => setDeep((d) => !d)}
+                  onClick={() => picker.current?.click()}
+                  disabled={disabled}
+                  aria-label="Attach files or images"
+                  title="Attach a PDF, spreadsheet or image (or paste one)"
+                  className={cn(
+                    "flex shrink-0 items-center justify-center rounded-lg border border-transparent text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg active:scale-[0.97] cursor-pointer disabled:opacity-50",
+                    big ? "size-8" : "size-7",
+                  )}
+                >
+                  <Plus className="size-4" strokeWidth={2} aria-hidden />
+                </button>
+              )}
+              {deepable && !hasCommandBar && (
+                <label
                   title="Takes longer and uses deeper analysis"
                   data-testid="deep-toggle"
-                  className={cn(
-                    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-all duration-150 active:scale-[0.98] cursor-pointer",
-                    deep
-                      ? "border-fg/25 bg-fg text-bg shadow-sm"
-                      : "border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg",
-                  )}
+                  className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 text-[12px] font-medium text-muted hover:text-fg"
                 >
                   <Brain className="size-3.5" strokeWidth={2} aria-hidden />
                   <span>Deep research</span>
+                  <Switch
+                    checked={effectiveDeep}
+                    onCheckedChange={(next) => setDeep(next)}
+                    aria-label="Deep research"
+                  />
+                </label>
+              )}
+              {!hasCommandBar && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    openSkillsPicker();
+                  }}
+                  disabled={disabled}
+                  aria-expanded={slashOpen}
+                  aria-label="Browse workflow skills"
+                  title="Workflow skills (/)"
+                  data-testid="skills-menu-btn"
+                  className={cn(
+                    "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[12px] font-medium transition-all duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-50",
+                    slashOpen
+                      ? "border-border-strong bg-surface-2 text-fg"
+                      : "border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg",
+                  )}
+                >
+                  <Slash className="size-3.5" strokeWidth={2} aria-hidden />
+                  <span>Skills</span>
                 </button>
               )}
-              <button
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  openSkillsPicker();
-                }}
-                disabled={disabled}
-                aria-expanded={slashOpen}
-                aria-label="Browse workflow skills"
-                title="Workflow skills (/)"
-                data-testid="skills-menu-btn"
-                className={cn(
-                  "inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-[12px] font-medium transition-all duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-50",
-                  slashOpen
-                    ? "border-border-strong bg-surface-2 text-fg"
-                    : "border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg",
-                )}
-              >
-                <Slash className="size-3.5" strokeWidth={2} aria-hidden />
-                <span>Skills</span>
-              </button>
-              <span className="flex-1" />
-              <span className="hidden select-none text-[11px] text-faint sm:inline" data-testid="composer-shortcut-hint">
-                {busy ? "Enter to queue · Cmd+Enter to steer" : "Enter to send"}
+              {hasCommandBar && (
+                <div className="min-w-0 flex-1" data-testid="ask-command-bar-slot">
+                  <AskCommandBar
+                    value={optionality}
+                    onChange={onOptionalityChange}
+                    inputText={value}
+                    skills={optionalitySkills}
+                    onAttachClick={attachable ? () => picker.current?.click() : undefined}
+                    scopes={scopes}
+                    scopeId={scopeId}
+                    onScopeChange={onScopeChange}
+                    dropUp={up}
+                    compact
+                    slot="compact"
+                    disabled={disabled}
+                    onSelectCommand={(cmd) => {
+                      const parsed = parseSlashInput(value);
+                      const nextText = parsed.hasSlash
+                        ? `${cmd.command}${parsed.args ? ` ${parsed.args}` : " "}`
+                        : `${cmd.command}${value.trim() ? ` ${value.trim()}` : " "}`;
+                      setValue(nextText);
+                      requestAnimationFrame(() => ref.current?.focus());
+                    }}
+                    onSelectSkill={(skill) => {
+                      if (!value.trim() || value.trimStart().startsWith("/")) {
+                        setValue(skill.prompt);
+                      }
+                      requestAnimationFrame(() => ref.current?.focus());
+                    }}
+                  />
+                </div>
+              )}
+              {!hasCommandBar && <span className="flex-1" />}
+              <span className="hidden select-none whitespace-nowrap text-[11px] text-faint sm:inline" data-testid="composer-shortcut-hint">
+                {busy ? `Enter to queue · ${shortcut("↵")} to steer` : "Enter to send"}
               </span>
               {actionControls}
             </div>

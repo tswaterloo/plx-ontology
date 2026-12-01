@@ -3,7 +3,7 @@
 // The record page's vocabulary, shared by every record type: the same section titles, figures,
 // properties, order line and list rows as Today's detail pane, drawn at page size.
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
@@ -84,7 +84,7 @@ export function Figure({
         {label}
       </span>
       <span className="mt-1 flex items-baseline gap-1.5 whitespace-nowrap">
-        <span className={cn(words ? "text-[13px] leading-7 text-muted" : "text-[24px] leading-7 font-semibold tracking-[-0.02em] tabular-nums", source && "group-hover:underline decoration-1 underline-offset-4")}>{value}</span>
+        <span className={cn(words ? "text-[13px] leading-7 text-muted" : "text-[24px] leading-7 font-semibold tracking-[-0.02em] tabular-nums", status === "late" && days != null && days > 0 && lateFigure(days), source && "group-hover:underline decoration-1 underline-offset-4")}>{value}</span>
         {unit && <span className="truncate text-[13px] font-medium text-muted">{unit}</span>}
       </span>
     </>
@@ -110,20 +110,37 @@ export function Figure({
 export function Progress({ pct }: { pct: number }) {
   return (
     <div className="mt-2 flex items-center gap-2">
-      <span className="relative h-1 w-24 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
-        <span className="absolute inset-y-0 left-0 rounded-full bg-fg/70" style={{ width: `${Math.max(3, Math.min(100, pct))}%` }} />
+      <span className="relative h-1 w-24 overflow-hidden rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
+        <span className="absolute inset-y-0 left-0 rounded-[999px] bg-fg/70" style={{ width: `${Math.max(3, Math.min(100, pct))}%` }} />
       </span>
       <span className="text-[12px] num text-muted">{pct}%</span>
     </div>
   );
 }
 
-/** A label and its value in the inspector. */
-export function Property({ label, children }: { label: string; children: React.ReactNode }) {
+const LONG_DETAIL_LABEL = /^(?:body(?: preview| text)?|description|notes?|summary|content|agenda|message)$/i;
+
+/** True when a Details row contains prose or long text better displayed stacked full-width. */
+export function isLongDetailValue(label: string, value: string | null | undefined): boolean {
+  if (!value) return false;
+  const t = value.trim();
+  return LONG_DETAIL_LABEL.test(label.trim()) || t.length > 100 || t.includes("\n");
+}
+
+/** A label and its value in the inspector, top-aligned with clean wrapping and optional stacked prose mode. */
+export function Property({ label, children, stacked = false }: { label: string; children: React.ReactNode; stacked?: boolean }) {
+  if (stacked) {
+    return (
+      <div className="py-2 first:pt-0">
+        <dt className="text-[12px] font-medium text-muted">{label}</dt>
+        <dd className="mt-1 min-w-0 text-[13px] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] text-fg/90">{children}</dd>
+      </div>
+    );
+  }
   return (
-    <div className="grid grid-cols-[96px_minmax(0,1fr)] items-baseline gap-3 py-1">
-      <dt className="text-[12px] text-muted">{label}</dt>
-      <dd className="min-w-0 text-[13px] leading-5 break-words">{children}</dd>
+    <div className="grid grid-cols-[minmax(84px,112px)_minmax(0,1fr)] items-start gap-x-3 gap-y-1 py-1.5">
+      <dt className="text-[12px] leading-5 text-muted">{label}</dt>
+      <dd className="min-w-0 text-[13px] leading-5 break-words [overflow-wrap:anywhere]">{children}</dd>
     </div>
   );
 }
@@ -131,7 +148,7 @@ export function Property({ label, children }: { label: string; children: React.R
 /** A link row in the inspector: the name, an arrow on hover. */
 export function LinkRow({ href, children, aside }: { href: string; children: React.ReactNode; aside?: React.ReactNode }) {
   return (
-    <Link href={href} className="group flex h-8 items-center justify-between gap-2 rounded-lg px-2 text-[13px] hover:bg-hover">
+    <Link href={href} className="group flex min-h-8 w-full max-w-full items-center justify-between gap-2 overflow-hidden rounded-lg px-2 py-1 text-[13px] leading-[18px] hover:bg-hover">
       <span className="min-w-0 truncate">{children}</span>
       <span className="flex shrink-0 items-center gap-2">
         {aside}
@@ -176,25 +193,25 @@ export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate
           </span>
         )}
       </div>
-      <div className="relative mt-1 h-[6px] rounded-full bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
+      <div className="relative mt-1 h-[6px] rounded-[999px] bg-[color-mix(in_srgb,var(--fg)_10%,transparent)]">
         {neededAt != null ? (
           <>
-            <span className="absolute inset-y-0 left-0 rounded-l-full bg-[color-mix(in_srgb,var(--fg)_22%,transparent)]" style={{ width: `${neededAt}%` }} />
+            <span className="absolute inset-y-0 left-0 rounded-l-[999px] bg-[color-mix(in_srgb,var(--fg)_22%,transparent)]" style={{ width: `${neededAt}%` }} />
             {late && (
               <span
-                className="absolute inset-y-0 right-0 rounded-r-full"
+                className="absolute inset-y-0 right-0 rounded-r-[999px]"
                 style={{ left: `${neededAt}%`, background: "repeating-linear-gradient(135deg, var(--dot-late) 0 2px, color-mix(in srgb, var(--dot-late) 28%, transparent) 2px 5px)" }}
               />
             )}
           </>
         ) : (
-          <span className="absolute inset-0 rounded-full" style={{ background: "repeating-linear-gradient(90deg, color-mix(in srgb, var(--fg) 22%, transparent) 0 4px, transparent 4px 8px)" }} />
+          <span className="absolute inset-0 rounded-[999px]" style={{ background: "repeating-linear-gradient(90deg, color-mix(in srgb, var(--fg) 22%, transparent) 0 4px, transparent 4px 8px)" }} />
         )}
         {[ordered != null ? at(ordered) : null, neededAt, 100].map((p, i) =>
           p == null ? null : (
             <span
               key={i}
-              className={cn("absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-bg", i === 2 ? (late ? "bg-late" : "bg-fg") : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]")}
+              className={cn("absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-[999px] border-2 border-bg", i === 2 ? (late ? "bg-late" : "bg-fg") : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]")}
               style={{ left: `${p}%` }}
             />
           ),

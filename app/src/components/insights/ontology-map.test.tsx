@@ -213,4 +213,48 @@ describe("OntologyAndMeasuresPanel", () => {
     fireEvent.click(screen.getByTestId("subtab-candidate-review"));
     await waitFor(() => expect(screen.getByTestId("candidates-empty")).toBeTruthy());
   });
+
+  it("keeps Row 1 aligned across columns with >= 20px top clearance under initial readable zoom (zero border nip)", () => {
+    const sources = ["sales_invoice_lines", "sales_invoices", "sales_orders", "customer_balances"];
+    const tenMeasures: NonNullable<InsightList["measures"]> = Array.from({ length: 10 }, (_, idx) => ({
+      id: `m_${idx + 1}`,
+      name: idx === 0 ? "Revenue invoiced" : `Measure ${idx + 1}`,
+      definition: `Definition ${idx + 1}.`,
+      owner: "Finance",
+      unit: "money",
+      source: sources[idx % sources.length],
+      dimensions: ["customer"],
+      period: "last 12 months",
+      ask: `Show measure ${idx + 1}`,
+    }));
+    const tenItems: InsightInfo[] = tenMeasures.map((m) => ({
+      id: `measure_${m.id}`,
+      title: m.name,
+      about: m.definition,
+      group: "Measures: Finance",
+      saved: false,
+      question: null,
+      schedule: "",
+      notify: "never",
+      chart: { kind: "line", x: "month", y: ["value"] },
+      measure: { id: m.id, name: m.name, definition: m.definition, owner: "Finance", version: "v1", defined_on: "2026-11-23" },
+    }));
+    const norm = buildNormalizedMeasures(tenMeasures, tenItems);
+    const graph = buildOntologyGraph(norm, tenItems, new Set(["measure_m_1"]), "All");
+    const firstAsset = graph.nodes.find((n) => n.id.startsWith("asset:"))!;
+    const firstMeasure = graph.nodes.find((n) => n.id.startsWith("measure:"))!;
+    const firstSurface = graph.nodes.find((n) => n.id.startsWith("surface:"))!;
+    expect(firstAsset.y).toBe(56);
+    expect(firstMeasure.y).toBe(56);
+    expect(firstSurface.y).toBe(56);
+    // Simulate DotGridCanvas opening viewport math at height=532, readableZoom=0.72
+    const assets = graph.nodes.filter((n) => n.id.startsWith("asset:"));
+    const f0 = Math.min(...assets.map((n) => n.y));
+    const f1 = Math.max(...assets.map((n) => n.y + (n.height ?? 136)));
+    const z = 0.72;
+    const h = 532;
+    const top = Math.round((h - 56) / 2 - ((f0 + f1) / 2) * z);
+    const row1ScreenY = top + firstMeasure.y * z;
+    expect(row1ScreenY).toBeGreaterThanOrEqual(20);
+  });
 });

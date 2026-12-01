@@ -21,17 +21,25 @@ _ISO = re.compile(r"(?<![\w/.:-])(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])"
                   r"(?:[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
                   r"(?![\w/-]|\.\d)")
 _ISO_MONTH = re.compile(r"(?<![\w/.:-])(\d{4})-(0[1-9]|1[0-2])(?![\w/:-]|\.\d)")
-_MONTH = (r"(January|February|March|April|May|June|July|August|September|October|"
-          r"November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)")
+_MONTH = (r"(January|February|March|April|June|July|August|September|October|"
+          r"November|December|May|(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.?)")
 _DAY = r"(3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?"
 # words that may follow a date; any other plural word after "May 5" makes it a count
-# ("May 5 orders arrived", "Jan 12 % of sales" stay as written)
+# ("May 5 orders arrived", "May 5 POs arrived", "Jan 12 % of sales" stay as written)
 _GLUE = r"(?:as|is|its|has|was|this|thus|ends|starts|runs)"
+_PLURAL_COUNT_VERB = frozenset({"were", "are", "have"})
+# a D Mon date right before a match ("21 Aug. 8 were", "27 Nov–2 Dec. 5 have", "22 Nov 5"):
+# the month already belongs to the preceding day and must never re-pair with the number after
+_PRECEDED_BY_DAY = re.compile(
+    r"(?:^|[^\w-])(?:3[01]|[12]?\d)(?:st|nd|rd|th)?"
+    r"(?:\s*[-–]\s*(?:3[01]|[12]?\d)(?:st|nd|rd|th)?)?\s+$",
+    re.I,
+)
 # "Nov 21", "Nov 21, 2026", "Nov 16-20", "Mon Nov 9" (the weekday kept before the day)
 _US = re.compile(
-    rf"(?<![\w-])(?:(Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun)\.?,?\s+)?{_MONTH}\.?\s+"
+    rf"(?<![\w-])(?:(Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun)\.?,?\s+)?{_MONTH}\s+"
     rf"{_DAY}(?:\s?([-–])\s?{_DAY})?(?:,?\s+((?:19|20)\d{{2}}))?"
-    r"(?![\d:%]|[.,]\d|\s?(?:am|pm|AM|PM)\b|\s?%|\s+(?!" + _GLUE + r"\b)[a-z]+s\b)")
+    r"(?![\d:%]|[.,]\d|\s?(?:am|pm|AM|PM)\b|\s?%|\s+(?!" + _GLUE + r"\b)(?:[a-z]+|[A-Z]{2,})s\b)")
 
 
 def _iso(found: re.Match) -> str:
@@ -59,8 +67,17 @@ def _iso(found: re.Match) -> str:
 
 
 def _us(found: re.Match) -> str:
+    if _PRECEDED_BY_DAY.search(found.string[:found.start()]):
+        return found.group(0)
     weekday, month, day, dash, last, year = found.groups()
-    word = month if month in _FULL else _SHORT[[m[:3] for m in _SHORT].index(month[:3])]
+    if not weekday and not year and not dash:
+        tail = found.string[found.end():].lstrip()
+        first_word = tail.split(None, 1)[0].rstrip(",.;:").lower() if tail else ""
+        if first_word in _PLURAL_COUNT_VERB:
+            return found.group(0)
+    month_clean = month.rstrip(".")
+    word = month_clean if month_clean in _FULL else _SHORT[
+        [m[:3] for m in _SHORT].index(month_clean[:3])]
     days = f"{int(day)}{dash}{int(last)}" if dash else f"{int(day)}"
     return " ".join(p for p in (weekday, days, word, year) if p)
 

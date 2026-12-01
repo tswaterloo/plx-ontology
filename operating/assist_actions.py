@@ -14,6 +14,7 @@ target handle, recipients, fields, an attachment flag (``has_attachment`` stays 
 comms views carry it: the provider reads the 255-character preview, not the message).
 Evidence: isolated-fixture (``operating/tests/test_assist_actions.py``); live-unverified."""
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import json
@@ -21,6 +22,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
+from operating.crypto import app_seal
 
 SCHEMA = "assist"
 LOAD_ROWS = 2000                    # rows per statement when a file is loaded
@@ -75,6 +77,25 @@ def write(out: Path, built: Mapping[str, Any]) -> int:
     return len(built["rows"])
 
 
+def _fields(expr: str, key: str, person: str) -> str:
+    """SQL writing an act's fields: sealed in the statement under the acting person's scope
+    when the switch is on (``app_seal.sealed_sql``); ``expr`` itself while off."""
+    return app_seal.sealed_sql(expr, "assist.actions", "fields",
+                               {"action_key": key, "person": person})
+
+
+def prepare_keys(pg: Any, persons: Any = ()) -> int:
+    """Before statements that seal acts: a key for every staff mailbox's scope this month (the
+    persons acts are written for) and ``persons``. Nothing while the switch is not on."""
+    if app_seal.mode() != "on":
+        return 0
+    have = [r[0] for r in pg.execute(       # as mail writes it, and as Teams writes it (lower)
+        "SELECT mailbox FROM biz.mailbox_owners UNION SELECT lower(mailbox) FROM "
+        "biz.mailbox_owners").fetchall()]
+    col = app_seal.column("assist.actions", "fields")
+    return app_seal.prepare("assist.actions", [col.source({"person": p}) for p in [*have, *persons] if p])
+
+
 def _load_sql() -> str:
     from operating import assist_readings as ar
     return f"""
@@ -83,14 +104,14 @@ WITH x AS (SELECT * FROM jsonb_to_recordset(%(v)s::jsonb) AS x(action_key text, 
     recipients text[], records jsonb, attributed_by text, not_human text)),
 m AS (
   SELECT x.*, e.handle AS e_handle, e.thread AS e_thread, t.handle AS t_handle, t.chat AS t_chat,
-         (SELECT true FROM biz.emails u WHERE x.system = 'mail' AND u.object_ids[1] = x.object_id
+         (SELECT true FROM {_comms_rel('emails')} u WHERE x.system = 'mail' AND u.object_ids[1] = x.object_id
           LIMIT 1) AS e_seen,
-         (SELECT true FROM biz.teams_messages u WHERE x.system = 'teams'
+         (SELECT true FROM {_comms_rel('teams_messages')} u WHERE x.system = 'teams'
           AND u.object_ids[1] = x.object_id LIMIT 1) AS t_seen
   FROM x
-  LEFT JOIN LATERAL (SELECT handle, thread FROM biz.emails e WHERE e.object_ids[1] = x.object_id
+  LEFT JOIN LATERAL (SELECT handle, thread FROM {_comms_rel('emails')} e WHERE e.object_ids[1] = x.object_id
                      AND x.system = 'mail' AND {ar._rule('e')} LIMIT 1) e ON true
-  LEFT JOIN LATERAL (SELECT handle, chat FROM biz.teams_messages t
+  LEFT JOIN LATERAL (SELECT handle, chat FROM {_comms_rel('teams_messages')} t
                      WHERE t.object_ids[1] = x.object_id AND x.system = 'teams'
                      AND {ar._rule('t')} LIMIT 1) t ON true),
 verdict AS (
@@ -108,7 +129,7 @@ ins AS (
          CASE WHEN e_handle IS NOT NULL THEN 'emails' WHEN t_handle IS NOT NULL
               THEN 'teams_messages' END, coalesce(e_handle, t_handle),
          coalesce(e_thread, t_chat, thread_key), coalesce(recipients, '{{}}'), NULL,
-         jsonb_build_object('records', coalesce(records, '[]'::jsonb)), attributed_by,
+         {_fields("jsonb_build_object('records', coalesce(records, '[]'::jsonb))", "action_key", "person")}, attributed_by,
          coalesce(not_human, '')
   FROM verdict WHERE dropped IS NULL ON CONFLICT (action_key) DO NOTHING RETURNING 1)
 SELECT (SELECT count(*) FROM ins), v.dropped, count(*) FROM verdict v WHERE v.dropped IS NOT NULL
@@ -129,6 +150,7 @@ def load(pg: Any, path: Path, *, covered: Optional[int] = None) -> dict[str, Any
             if line.strip()]
     added, dropped = 0, {}
     sql = _load_sql()
+    prepare_keys(pg, sorted({r.get("person") for r in rows if r.get("person")}))
     for i in range(0, len(rows), LOAD_ROWS):
         got = pg.execute(sql, {"v": json.dumps(rows[i:i + LOAD_ROWS]),
                                "covered": covered}).fetchall()
@@ -137,6 +159,108 @@ def load(pg: Any, path: Path, *, covered: Optional[int] = None) -> dict[str, Any
             if why:
                 dropped[why] = dropped.get(why, 0) + int(k)
     return {"status": "ok", "rows": len(rows), "added": added, "dropped": dropped}
+
+
+def _table_cols(pg: Any, schema: str, table: str) -> set[str]:
+    return {str(r[0]) for r in pg.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = %s AND table_name = %s", (schema, table)).fetchall()}
+
+
+def _sync_mail_sql(cols: set[str]) -> str:
+    from operating import assist_readings as ar
+    at_expr = "coalesce(e.sent_at, e.received_at)" if "sent_at" in cols else "e.received_at"
+    rec_expr = "coalesce(to_jsonb(e.records), '[]'::jsonb)" if "records" in cols else "'[]'::jsonb"
+    extra = []
+    if "mailbox_shared" in cols:
+        extra.append("AND NOT coalesce(e.mailbox_shared, false)")
+    if "is_bulk" in cols:
+        extra.append("AND NOT coalesce(e.is_bulk, false)")
+    extra_sql = "\n  ".join(extra)
+    return f"""
+WITH ins AS (
+  INSERT INTO {SCHEMA}.actions (action_key, person, at, system, kind, target_type, target_handle,
+      source, message_key, thread_key, recipients, has_attachment, fields, attributed_by,
+      not_human)
+  SELECT e.object_ids[1], e.mailbox, {at_expr}, 'mail', 'mail_sent',
+         CASE WHEN e.object_ids[1] <> '' THEN split_part(e.object_ids[1], ':', 1) ELSE '' END,
+         coalesce(e.handle, e.object_ids[1]), 'emails', e.handle, e.thread,
+         coalesce((SELECT array_agg(DISTINCT r ORDER BY r)
+                   FROM unnest(coalesce(e.to_addresses, '{{}}') || coalesce(e.cc_addresses, '{{}}')) r
+                   WHERE r IS NOT NULL AND r <> ''), '{{}}'),
+         NULL, {_fields(f"jsonb_build_object('records', {rec_expr})", "e.object_ids[1]", "e.mailbox")}, 'sender', ''
+  FROM {_comms_rel('emails')} e
+  JOIN biz.mailbox_owners o ON o.mailbox = e.mailbox
+  WHERE e.received_at >= %(since)s
+    AND e.object_ids IS NOT NULL AND cardinality(e.object_ids) >= 1
+    AND lower(trim(e.sender)) = ANY(SELECT lower(trim(x)) FROM unnest(o.addrs) x)
+    {extra_sql}
+    AND {ar._rule('e')}
+  ON CONFLICT (action_key) DO NOTHING
+  RETURNING 1)
+SELECT count(*) FROM ins"""
+
+
+def _sync_teams_sql(cols: set[str]) -> str:
+    from operating import assist_readings as ar
+    rec_expr = "coalesce(to_jsonb(t.records), '[]'::jsonb)" if "records" in cols else "'[]'::jsonb"
+    extra = []
+    if "author_kind" in cols:
+        extra.append("AND coalesce(t.author_kind, 'user') = 'user'")
+    if "message_type" in cols:
+        extra.append("AND coalesce(t.message_type, 'message') = 'message'")
+    extra_sql = "\n  ".join(extra)
+    return f"""
+WITH ins AS (
+  INSERT INTO {SCHEMA}.actions (action_key, person, at, system, kind, target_type, target_handle,
+      source, message_key, thread_key, recipients, has_attachment, fields, attributed_by,
+      not_human)
+  SELECT t.object_ids[1], lower((t.sender::jsonb)->>'id'), t.created_at, 'teams', 'teams_sent',
+         CASE WHEN t.object_ids[1] <> '' THEN split_part(t.object_ids[1], ':', 1) ELSE '' END,
+         coalesce(t.handle, t.object_ids[1]), 'teams_messages', t.handle, t.chat,
+         '{{}}'::text[], NULL, {_fields(f"jsonb_build_object('records', {rec_expr})", "t.object_ids[1]", "lower((t.sender::jsonb)->>'id')")}, 'sender', ''
+  FROM {_comms_rel('teams_messages')} t
+  JOIN biz.mailbox_owners o ON left(t.sender, 1) = '{{'
+       AND lower((t.sender::jsonb)->>'id') = lower(o.mailbox)
+  WHERE t.created_at >= %(since)s
+    AND t.object_ids IS NOT NULL AND cardinality(t.object_ids) >= 1
+    {extra_sql}
+    AND {ar._rule('t')}
+  ON CONFLICT (action_key) DO NOTHING
+  RETURNING 1)
+SELECT count(*) FROM ins"""
+
+
+def sync_comms(pg: Any, *, covered: Optional[int] = None,
+               since: Optional[datetime] = None,
+               overlap_hours: int = 24) -> dict[str, Any]:
+    """Incrementally ingest newly captured sent emails and Teams messages from ``biz.emails``
+    and ``biz.teams_messages`` into ``assist.actions`` in two set-based statements, through the
+    exact readings door (``assist_readings._rule``: ``ai_ok``, ``NOT excluded``, ``ver <= covered``,
+    not in ``ontology.people_excluded_objects``). Fail closed when ``covered`` is undecided.
+
+    ``since`` defaults to ``max(at) - overlap_hours`` over existing mail/teams actions (or 30 days
+    ago if empty); ``ON CONFLICT (action_key) DO NOTHING`` makes repeated runs idempotent."""
+    if covered is None:
+        return {"status": "blocked", "reason": "the people exclusion is not decided here",
+                "added_mail": 0, "added_teams": 0, "added": 0}
+    cutoff = since
+    if cutoff is None:
+        row = pg.execute(
+            f"SELECT max(at) FROM {SCHEMA}.actions WHERE system IN ('mail', 'teams')"
+        ).fetchone()
+        if row and row[0] is not None:
+            cutoff = row[0] - timedelta(hours=overlap_hours)
+        else:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    mail_cols = _table_cols(pg, "biz", "emails")
+    teams_cols = _table_cols(pg, "biz", "teams_messages")
+    params = {"since": cutoff, "covered": covered}
+    prepare_keys(pg)   # the acts are of staff mailboxes (biz.mailbox_owners)
+    added_mail = int((pg.execute(_sync_mail_sql(mail_cols), params).fetchone() or (0,))[0])
+    added_teams = int((pg.execute(_sync_teams_sql(teams_cols), params).fetchone() or (0,))[0])
+    return {"status": "ok", "since": cutoff.isoformat(), "added_mail": added_mail,
+            "added_teams": added_teams, "added": added_mail + added_teams}
 
 
 def fill(pg: Any, since: Optional[datetime] = None) -> list[dict[str, Any]]:
@@ -164,6 +288,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     b.add_argument("--out", required=True)
     lo = sub.add_parser("load")
     lo.add_argument("path")
+    sy = sub.add_parser("sync")
+    sy.add_argument("--since", default=None)
     sub.add_parser("fill")
     a = p.parse_args(argv)
     if a.cmd == "build":
@@ -193,6 +319,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if a.cmd == "load":
             from operating import assist_readings as ar
             print(json.dumps(load(pg, Path(a.path), covered=ar._covered(pg, None)), default=str))
+        elif a.cmd == "sync":
+            from operating import assist_readings as ar
+            since_dt = (datetime.fromisoformat(a.since).replace(tzinfo=timezone.utc)
+                        if a.since else None)
+            print(json.dumps(sync_comms(pg, covered=ar._covered(pg, None), since=since_dt),
+                             default=str, sort_keys=True))
         else:
             print(json.dumps(fill(pg), default=str))
     return 0

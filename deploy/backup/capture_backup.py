@@ -160,6 +160,118 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name) or default
 
 
+# Sealing (data class backup; operating/crypto/filestream.py, installed beside this file as
+# filestream.py): PLX_CAPTURE_BACKUP_ENCRYPT on|off (default off) and the recipient file in
+# PLX_CAPTURE_BACKUP_RECIPIENT. On, every piece written is sealed (the zstd stream inside the
+# sealed file, labelled with its key: a piece opens only as itself), a held plain piece counts
+# as changed and is written again sealed, and the manifest marks each sealed piece. Opening
+# (the restore test) uses the recipient's KMS key: the release on the path for the KMS client
+# (PLX_RELEASE_ROOT, default /data/plx-releases/current).
+SEAL_SWITCH, SEAL_RECIPIENT = "PLX_CAPTURE_BACKUP_ENCRYPT", "PLX_CAPTURE_BACKUP_RECIPIENT"
+SEAL: Any = None   # the recipient while sealing (set by backup() / restore_test())
+
+
+def _filestream():
+    here = Path(__file__).resolve().parent
+    if (here / "filestream.py").is_file():
+        if str(here) not in sys.path:
+            sys.path.insert(0, str(here))
+        import filestream  # type: ignore[import-not-found]
+    else:
+        root = str(here.parents[1])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from operating.crypto import filestream  # type: ignore[no-redef]
+    release = _env("PLX_RELEASE_ROOT", "/data/plx-releases/current")
+    if Path(release).is_dir() and release not in sys.path:
+        sys.path.append(release)
+    return filestream
+
+
+def configure_seal(required: bool = False) -> Any:
+    """Set ``SEAL`` from the switch (``filestream.switch_recipient``); ValueError on refusal."""
+    global SEAL
+    if (_env(SEAL_SWITCH, "") or "off").strip() == "off" and not required:
+        SEAL = None   # off: nothing is imported (this script runs alone, python3 -I, with sealing not installed)
+        return None
+    try:
+        fs = _filestream()
+    except ImportError as exc:   # on (or a sealed set) and the sealing code is not installed beside this file
+        raise ValueError(f"capture backup sealing: filestream not installed ({exc})") from exc
+    try:
+        SEAL = fs.switch_recipient(SEAL_SWITCH, SEAL_RECIPIENT, required=required)
+    except fs.SealedFileError as exc:
+        raise ValueError(f"capture backup sealing: {exc}") from exc
+    return SEAL
+
+
+@contextlib.contextmanager
+def plain_stream(path: Path, key: str, sealed: bool):
+    """The zstd bytes of a held piece as a readable pipe: the file itself, or opened from its
+    sealed form (each chunk authenticated; a piece that does not open whole raises after the
+    reader is done, ``SealedFileError``)."""
+    if not sealed:
+        with open(path, "rb") as handle:
+            yield handle
+        return
+    fs = _filestream()
+    if SEAL is None:
+        raise ValueError("a sealed piece and no recipient")
+    rfd, wfd = os.pipe()
+    failed: dict[str, BaseException] = {}
+
+    def pump() -> None:
+        try:
+            with open(path, "rb") as src, os.fdopen(wfd, "wb") as sink:
+                fs.open_stream(src, sink.write, SEAL, key)
+        except BrokenPipeError:
+            pass
+        except BaseException as exc:   # noqa: BLE001 - raised below, after the reader
+            failed["error"] = exc
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    reader = os.fdopen(rfd, "rb")
+    try:
+        yield reader
+    finally:
+        reader.close()
+        worker.join()
+    if failed:
+        raise failed["error"]
+
+
+def unzstd(path: Path, key: str, sealed: bool, sink: Any) -> int:
+    """Decompress a held piece into ``sink`` (a file object); zstd's exit code."""
+    with plain_stream(path, key, sealed) as src:
+        proc = subprocess.Popen([*ZSTD, "-dc"], stdin=subprocess.PIPE, stdout=sink)
+        try:
+            for block in iter(lambda: src.read(1 << 20), b""):
+                proc.stdin.write(block)
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        return proc.wait()
+
+
+def tar_members(path: Path, key: str, sealed: bool) -> int | None:
+    """The member count of a held archive piece (None: it does not read)."""
+    with tempfile.TemporaryFile() as listing:
+        tar = subprocess.Popen(["tar", "-tf", "-"], stdin=subprocess.PIPE, stdout=listing)
+        try:
+            code = unzstd(path, key, sealed, tar.stdin)
+        except Exception:   # noqa: BLE001 - not readable is the answer
+            code = 1
+        finally:
+            with contextlib.suppress(OSError):
+                tar.stdin.close()
+        if tar.wait() != 0 or code != 0:
+            return None
+        listing.seek(0)
+        return sum(1 for line in listing if line.strip())
+
+
 def _path(rel: str) -> Path:
     path = Path(rel)
     return path if path.is_absolute() else STATE / path
@@ -208,7 +320,7 @@ class SnapshotError(Exception):
     """The store could not be read as one consistent snapshot (the piece is skipped)."""
 
 
-def _compress_into(reader: Any, target: Path, room: int) -> tuple[int, str] | None:
+def _compress_into(reader: Any, target: Path, room: int, label: str = "") -> tuple[int, str] | None:
     """Stream ``reader``'s bytes through zstd into ``target`` (0600); None (and ``target``
     removed) once the compressed bytes would pass ``room``. Returns the plain size and sha256."""
     proc = subprocess.Popen([*ZSTD, "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -228,6 +340,7 @@ def _compress_into(reader: Any, target: Path, room: int) -> tuple[int, str] | No
     try:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with open(fd, "wb") as out:
+            sink = _filestream().SealWriter(out.write, SEAL, label) if SEAL is not None else out
             while True:
                 chunk = proc.stdout.read(1 << 20)
                 if not chunk:
@@ -237,7 +350,9 @@ def _compress_into(reader: Any, target: Path, room: int) -> tuple[int, str] | No
                     over = True
                     proc.kill()
                     break
-                out.write(chunk)
+                sink.write(chunk)
+            if SEAL is not None and not over:
+                sink.close()
     finally:
         proc.stdout.close()
         feeder.join()
@@ -513,9 +628,8 @@ class Run:
                     continue
                 members = None
                 if sub == "blobs":
-                    listed = subprocess.run(f"zstd -dc -- '{path}' | tar -tf - | wc -l",
-                                            shell=True, capture_output=True, text=True)
-                    members = int(listed.stdout.strip() or 0) if listed.returncode == 0 else None
+                    sealed = SEAL is not None and _filestream().is_sealed(path)   # off: no sealing code is loaded
+                    members = tar_members(path, key, sealed) if (SEAL is not None or not sealed) else None
                 self.pieces[key] = {"bytes": path.stat().st_size, "raw_bytes": None,
                                     "sha256": _sha256(path), "members": members,
                                     "listing": None, "adopted": True,
@@ -556,6 +670,8 @@ class Run:
                             "raw_bytes": raw_bytes, "sha256": _sha256(self.root / key),
                             "members": members, "listing": listing,
                             "written_at": _now().isoformat(timespec="seconds")}
+        if SEAL is not None:   # opened with its key as its label (filestream)
+            self.pieces[key]["sealed"] = True
         if raw_sha256:   # the plain image's digest: a restore check without the room to unpack
             self.pieces[key]["raw_sha256"] = raw_sha256
         # when this run last confirmed the copy matches its source (``current_at``): the
@@ -642,7 +758,7 @@ class Run:
             checker.start()
             streamed = None
             try:
-                streamed = _compress_into(reader, tmp, room)
+                streamed = _compress_into(reader, tmp, room, label=key)
             finally:
                 if streamed is None:   # no copy to vouch for: stop the check
                     conn.interrupt()
@@ -672,17 +788,17 @@ class Run:
         """Whether the snapshot's image is the held copy's, byte for byte (its recorded
         ``raw_sha256``, else the held copy unpacked once): then the copy is current as it is
         (``kept``, ``current_at`` now) and nothing is written."""
-        if raw != piece.get("raw_bytes"):
-            return False
+        if raw != piece.get("raw_bytes") or bool(piece.get("sealed")) != (SEAL is not None):
+            return False   # sealing switched on (or off): the piece is written again
         want = piece.get("raw_sha256")
         if not want:
             unpacked = hashlib.sha256()
-            proc = subprocess.Popen([*ZSTD, "-dc", str(self.root / key)],
-                                    stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
-            for block in iter(lambda: proc.stdout.read(1 << 22), b""):
-                unpacked.update(block)
-            proc.stdout.close()
-            if proc.wait() != 0 or _sha256(self.root / key) != piece.get("sha256"):
+            with tempfile.TemporaryFile() as image:
+                code = unzstd(self.root / key, key, bool(piece.get("sealed")), image)
+                image.seek(0)
+                for block in iter(lambda: image.read(1 << 22), b""):
+                    unpacked.update(block)
+            if code != 0 or _sha256(self.root / key) != piece.get("sha256"):
                 return False
             want = unpacked.hexdigest()
         _size, got = reader(lambda _block: None)
@@ -713,9 +829,20 @@ class Run:
                                         "--warning=no-failed-read", "-cf", "-",
                                         "-T", handle.name], stdout=subprocess.PIPE,
                                        stdin=subprocess.DEVNULL)
-                zstd = subprocess.run([*ZSTD, "-c"], stdin=tar.stdout, stdout=out, check=False)
+                if SEAL is None:
+                    zstd = subprocess.run([*ZSTD, "-c"], stdin=tar.stdout, stdout=out, check=False)
+                    zcode = zstd.returncode
+                else:   # the archive's zstd stream into the sealer: never a plain copy on disk
+                    zproc = subprocess.Popen([*ZSTD, "-c"], stdin=tar.stdout, stdout=subprocess.PIPE)
+                    sealer = _filestream().SealWriter(out.write, SEAL, key)
+                    for block in iter(lambda: zproc.stdout.read(1 << 20), b""):
+                        sealer.write(block)
+                    zproc.stdout.close()
+                    zcode = zproc.wait()
+                    if zcode == 0:
+                        sealer.close()
                 tar.stdout.close()
-                if tar.wait() not in (0, 1) or zstd.returncode != 0:
+                if tar.wait() not in (0, 1) or zcode != 0:
                     raise RuntimeError(f"archive_failed:{key}")
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -744,11 +871,20 @@ class Run:
             with gzip.open(self._names_path(key), "rt") as handle:
                 return {line.rstrip("\n") for line in handle if line.strip()}
         except OSError:   # a copy written before the lists: read the archive once
-            listed = subprocess.run(f"zstd -dc -- '{self.root / key}' | tar -tf -",
-                                    shell=True, capture_output=True, text=True)
-            if listed.returncode != 0:
-                return set()
-            return {line for line in listed.stdout.splitlines() if line}
+            with tempfile.TemporaryFile() as listing:
+                tar = subprocess.Popen(["tar", "-tf", "-"], stdin=subprocess.PIPE, stdout=listing)
+                try:
+                    code = unzstd(self.root / key, key, bool(self.pieces.get(key, {}).get("sealed")),
+                                  tar.stdin)
+                except Exception:   # noqa: BLE001 - an unreadable copy lists nothing
+                    code = 1
+                finally:
+                    with contextlib.suppress(OSError):
+                        tar.stdin.close()
+                if tar.wait() != 0 or code != 0:
+                    return set()
+                listing.seek(0)
+                return {line.decode().rstrip("\n") for line in listing if line.strip()}
 
     def lost(self, key: str, names: list[str], store: str | None = None) -> int:
         """How many names the copy held that ``names`` lacks (a ``RETIRED_FILES`` one is
@@ -848,7 +984,8 @@ class Run:
                                   if p.is_file() and not p.is_symlink())
             listing = hashlib.sha256(("\n".join(sorted(entries)) + "\n").encode()).hexdigest()
             before = self.pieces.get(key)
-            if before and before.get("listing") == listing and (self.root / key).exists():
+            if before and before.get("listing") == listing and (self.root / key).exists() \
+                    and bool(before.get("sealed")) == (SEAL is not None):
                 self.kept += 1
                 before["current_at"] = _now().isoformat(timespec="seconds")
                 continue
@@ -933,6 +1070,10 @@ def backup() -> tuple[int, dict[str, Any]]:
     refused = preflight()
     if refused:   # nothing written: the copy stays as it is (and ages into the alarm)
         return 4, {"refused": refused}
+    try:
+        configure_seal()
+    except ValueError as exc:   # a bad switch or recipient: nothing written
+        return 4, {"refused": f"seal_config:{str(exc)[:120]}"}
     for path in (root, root / "db", root / "blobs", root / "lists", stage):
         path.mkdir(parents=True, exist_ok=True)
         os.chmod(path, 0o700)
@@ -1008,6 +1149,11 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
         if age > dt.timedelta(hours=float(_env("PLX_CAPTURE_BACKUP_MAX_AGE_HOURS", "36"))):
             problems.append(f"set_too_old:{age_hours}h")
     problems += [f"skipped:{key}:{why}" for key, why in sorted(manifest.get("skipped", {}).items())]
+    pieces = manifest.get("pieces", {})
+    try:
+        configure_seal(required=any(p.get("sealed") for p in pieces.values()))
+    except ValueError:
+        return 1, {"problems": ["sealed_no_recipient"], "problem_count": 1}
     stage.mkdir(parents=True, exist_ok=True)
     checked = 0
     digest_only: list[str] = []
@@ -1021,38 +1167,49 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
             # no room to unpack it beside the live stores: the unpacked image must be the
             # very bytes whose snapshot passed integrity_check when the copy was taken
             unpacked = hashlib.sha256()
-            proc = subprocess.Popen([*ZSTD, "-dc", str(path)], stdout=subprocess.PIPE,
-                                    stdin=subprocess.DEVNULL)
             size = 0
-            for block in iter(lambda: proc.stdout.read(1 << 22), b""):
-                if size == 0 and not block.startswith(b"SQLite format 3\x00"):
-                    problems.append(f"corrupt:{key}")
-                unpacked.update(block)
-                size += len(block)
-            proc.stdout.close()
-            if proc.wait() != 0 or unpacked.hexdigest() != info["raw_sha256"] \
-                    or size != int(info["raw_bytes"]):
+            rfd, wfd = os.pipe()
+            result: dict[str, Any] = {}
+
+            def feed() -> None:
+                try:
+                    with os.fdopen(wfd, "wb") as sink:
+                        result["code"] = unzstd(path, key, bool(info.get("sealed")), sink)
+                except Exception as exc:   # noqa: BLE001 - a piece that does not open
+                    result["error"] = exc
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            with os.fdopen(rfd, "rb") as image:
+                for block in iter(lambda: image.read(1 << 22), b""):
+                    if size == 0 and not block.startswith(b"SQLite format 3\x00"):
+                        problems.append(f"corrupt:{key}")
+                    unpacked.update(block)
+                    size += len(block)
+            feeder.join()
+            if result.get("error") or result.get("code") != 0 \
+                    or unpacked.hexdigest() != info["raw_sha256"] or size != int(info["raw_bytes"]):
                 problems.append(f"unreadable:{key}")
             digest_only.append(key)
         elif key.startswith("db/"):
             restored = stage / "restore-test.sqlite"
             try:
-                subprocess.run([*ZSTD, "-d", "-f", str(path), "-o", str(restored)], check=True,
-                               stdin=subprocess.DEVNULL)
+                with open(restored, "wb") as image:
+                    if unzstd(path, key, bool(info.get("sealed")), image) != 0:
+                        raise subprocess.CalledProcessError(1, ["zstd"])
                 conn = sqlite3.connect(restored.as_uri() + "?mode=ro", uri=True)
                 try:
                     if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         problems.append(f"corrupt:{key}")
                 finally:
                     conn.close()
-            except (subprocess.CalledProcessError, sqlite3.Error):
+            except (subprocess.CalledProcessError, sqlite3.Error, ValueError, OSError) as exc:
+                problems.append(f"unreadable:{key}")
+            except Exception:   # noqa: BLE001 - a sealed piece that does not open whole
                 problems.append(f"unreadable:{key}")
             finally:
                 restored.unlink(missing_ok=True)
         else:
-            listed = subprocess.run(f"zstd -dc -- '{path}' | tar -tf - | wc -l", shell=True,
-                                    capture_output=True, text=True)
-            if listed.returncode != 0 or int(listed.stdout.strip() or -1) != info["members"]:
+            if tar_members(path, key, bool(info.get("sealed"))) != info["members"]:
                 problems.append(f"members:{key}")
         checked += 1
     return (1 if problems else 0), {"completed_at": done, "age_hours": age_hours,

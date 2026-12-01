@@ -44,13 +44,32 @@ _OMIT = {"purchase_orders": frozenset({"requested_date", "promised_date"}),
          # list columns (they do not exist in a table built before they were added)
          "sales_orders": frozenset({"open_state", "settle_days", "last_activity"})}
 KEEP = {"text": 4, "date": 2, "money": 2, "number": 2, "boolean": 1}
+# Curated default sorts where the first date column surfaces future placeholders or 2099
+# sentinel expiry dates instead of live operational records:
+# - batches: realized_date DESC NULLS LAST, scheduled_date DESC (real recent production first)
+# - lots: on_hold DESC NULLS LAST, received_date DESC NULLS LAST (quarantined holds & recent receipts first)
+_DEFAULT_SORT: dict[str, tuple[str, str]] = {
+    "batches": ("realized_date", "desc"),
+    "lots": ("on_hold", "desc"),
+}
+_SECONDARY_SORT: dict[tuple[str, str, str], str] = {
+    ("batches", "realized_date", "desc"): '"scheduled_date" DESC NULLS LAST',
+    ("lots", "on_hold", "desc"): '"received_date" DESC NULLS LAST',
+}
 MAX_FILTER_CHOICES = 30
 MAX_FILTER_VALUE = 80
 MAX_SEARCH = 80
 
 
+_LABEL_OVERRIDES: dict[str, str] = {
+    "of_record": "Source of record",
+}
+
+
 def label_of(name: str) -> str:
     """A column's name as its heading: ``po_number`` is "PO number"."""
+    if name in _LABEL_OVERRIDES:
+        return _LABEL_OVERRIDES[name]
     words = [("%" if w == "pct" else w.upper() if w in _CAPS else w) for w in name.split("_") if w]
     text = " ".join(words)
     return text[:1].upper() + text[1:]
@@ -119,13 +138,20 @@ def spec_of(view: Any) -> ListSpec | None:
     if not kept:
         return None
     dates = [c.name for c in kept if c.kind == "date"]
+    kept_names = {c.name for c in kept}
+    default_col, default_dir = _DEFAULT_SORT.get(
+        view.name, (dates[0] if dates else kept[0].name, "desc" if dates else "asc")
+    )
+    if default_col not in kept_names:
+        default_col = dates[0] if dates else kept[0].name
+        default_dir = "desc" if dates else "asc"
     filters = [Filter(c.name, label_of(c.name), "choice") for c in kept
                if c.kind == "text" and c.name in bv.STATUS_COLS]
     filters += [Filter(c.name, label_of(c.name), "boolean") for c in kept if c.kind == "boolean"]
     return ListSpec(
         view=view.name, title=label_of(view.name), columns=tuple(kept),
         search=tuple(c.name for c in kept if c.kind == "text"), filters=tuple(filters),
-        sort=dates[0] if dates else kept[0].name, direction="desc" if dates else "asc")
+        sort=default_col, direction=default_dir)
 
 
 @lru_cache(maxsize=1)
@@ -206,9 +232,15 @@ def queries() -> dict[str, Any]:
         where = _where(spec)
         for c in spec.columns:
             for direction in ("asc", "desc"):
+                secondary = _SECONDARY_SORT.get((spec.view, c.name, direction))
+                order_by = (
+                    f'"{c.name}" {direction.upper()} NULLS LAST, {secondary}, handle'
+                    if secondary
+                    else f'"{c.name}" {direction.upper()} NULLS LAST, handle'
+                )
                 out[list_name(spec.view, c.name, direction)] = Query(
                     f"SELECT {select}, handle, withheld FROM {spec.view} WHERE {where} ORDER BY "
-                    f'"{c.name}" {direction.upper()} NULLS LAST, handle LIMIT %(limit)s OFFSET '
+                    f"{order_by} LIMIT %(limit)s OFFSET "
                     "%(offset)s", params_of(spec, "limit", "offset"), MAX_ROWS)
         out[f"list__{spec.view}__count"] = Query(
             f"SELECT count(*) AS n FROM {spec.view} WHERE {where}", params_of(spec))

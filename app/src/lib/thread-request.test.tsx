@@ -67,4 +67,38 @@ describe("Ask requests (WEB-021, WEB-022, WEB-024)", () => {
     ];
     expect(new Set(keys).size).toBe(keys.length);
   });
+
+  it("forwards Ask optionality fields cleanly and preserves displayQuestion for clean user bubbles", async () => {
+    sent.length = 0;
+    fail = false;
+    const { result } = renderHook(() => useThread());
+    await act(async () =>
+      result.current.run(
+        "Executive brief: Q4 supplier exposure",
+        undefined,
+        undefined,
+        [],
+        { mode: "deep", display_format: "table", skill: "purchasing-late-pos", sources: ["erp", "mail"], deep: true },
+        { displayQuestion: "Q4 supplier exposure" },
+      ),
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      question: "Executive brief: Q4 supplier exposure",
+      mode: "deep",
+      display_format: "table",
+      skill: "purchasing-late-pos",
+      sources: ["erp", "mail"],
+      deep: true,
+    });
+    expect(result.current.turns[0].question).toBe("Q4 supplier exposure");
+
+    await act(async () => result.current.followUp("break it down by currency", result.current.turns[0]));
+    expect(sent[1]).toMatchObject({
+      mode: "deep",
+      display_format: "table",
+      skill: "purchasing-late-pos",
+      sources: ["erp", "mail"],
+    });
+  });
 });

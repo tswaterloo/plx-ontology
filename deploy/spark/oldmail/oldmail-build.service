@@ -15,7 +15,11 @@ ExecStart=%h/oldmail-run.sh %h/oldmail-code 12 $OLDMAIL_ARGS
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=2 3
+Nice=10
+CPUWeight=50
+MemoryHigh=32G
 MemoryMax=40G
+MemorySwapMax=512M
 StandardOutput=append:%h/oldmail-store/build.log
 StandardError=append:%h/oldmail-store/build.err
 

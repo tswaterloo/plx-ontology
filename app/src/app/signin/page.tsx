@@ -4,7 +4,6 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth";
 import { DevBanner, Logo } from "@/components/shell";
-import { ThemeToggle } from "@/components/theme";
 import { ErrorNotice } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { devLogin } from "@/lib/api";
@@ -35,7 +34,17 @@ function SignIn() {
   const autoTried = useRef(false);
 
   useEffect(() => {
-    if (state.status === "signed-in") router.replace(next);
+    if (state.status !== "signed-in") return;
+    router.replace(next);
+    // Hard-navigation fallback if crossing from /signin into the (w) route group stalls or leaves
+    // the sign-in screen mounted after Next.js updates the URL.
+    const t = setTimeout(() => {
+      if (typeof window === "undefined") return;
+      if (window.location.pathname === "/signin" || !document.querySelector('[data-dir="w"]')) {
+        window.location.replace(next);
+      }
+    }, 700);
+    return () => clearTimeout(t);
   }, [state.status, router, next]);
 
   const config = state.config;
@@ -86,22 +95,19 @@ function SignIn() {
   const note = plainServerNote(config?.message);
   const accessNote = state.status === "signed-out" ? state.message : undefined;
 
-  const field = "h-9 w-full rounded-md border border-border-strong bg-bg px-3 text-[13px] text-fg placeholder:text-faint transition-colors focus:border-accent focus:outline-none dark:bg-bg";
+  const field = "h-9 w-full rounded-md border border-border-strong bg-card px-3 text-[13px] text-foreground placeholder:text-muted-foreground transition-colors focus:border-primary focus:outline-none";
 
   return (
-    <div className="relative flex min-h-dvh flex-col bg-sidebar">
-      <div className="absolute top-3 right-3 sm:top-4 sm:right-4">
-        <ThemeToggle />
-      </div>
+    <div className="relative flex min-h-dvh flex-col bg-sidebar text-foreground">
       <main id="main" className="flex flex-1 flex-col items-center justify-center px-4 pt-16 pb-12">
         <div className="w-full max-w-[368px]">
           <div className="flex flex-col items-center text-center">
             <Logo className="text-[21px] leading-7" />
-            <h1 className="mt-3.5 text-[14px] leading-5 font-medium text-muted">Sign in to your workspace</h1>
+            <h1 className="mt-3.5 text-[14px] leading-5 font-medium text-muted-foreground">Sign in to your workspace</h1>
           </div>
-          <div className="mt-6 space-y-4 rounded-lg border border-border bg-bg p-5 shadow-sm dark:border-border-strong dark:bg-surface">
+          <div className="mt-6 space-y-4 rounded-lg border border-border bg-card p-5 shadow-sm">
             {state.status === "loading" || state.status === "signed-in" ? (
-              <Pending label="Checking your session" className="py-6 text-center" />
+              <Pending label={state.status === "signed-in" ? "Opening your workspace" : "Checking your session"} className="py-6 text-center" />
             ) : state.status === "error" ? (
               <ErrorNotice message={state.message} onRetry={refresh} />
             ) : accessNote ? (
@@ -111,7 +117,7 @@ function SignIn() {
                 <button
                   type="button"
                   onClick={() => void signOut()}
-                  className="h-9 w-full rounded-md border border-border-strong bg-surface text-[13px] font-medium text-fg hover:bg-surface-2 cursor-pointer"
+                  className="h-9 w-full rounded-md border border-border-strong bg-muted text-[13px] font-medium text-foreground hover:bg-secondary cursor-pointer"
                 >
                   Sign out and use another account
                 </button>
@@ -123,23 +129,23 @@ function SignIn() {
                     type="button"
                     onClick={microsoft}
                     disabled={!entra || busy}
-                    className="flex h-10 w-full items-center justify-center gap-2.5 rounded-md border border-border-strong bg-bg text-[13px] font-medium text-fg shadow-xs transition-[background-color,border-color,transform] duration-150 hover:border-control hover:bg-surface active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-surface-2 dark:hover:bg-raised cursor-pointer"
+                    className="flex h-10 w-full items-center justify-center gap-2.5 rounded-md border border-border-strong bg-card text-[13px] font-medium text-foreground shadow-xs transition-[background-color,border-color,transform] duration-150 hover:border-foreground/30 hover:bg-muted active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                   >
                     <MicrosoftMark />
                     {busy && entra ? "Signing in" : "Sign in with Microsoft"}
                   </button>
-                  <p className="text-center text-[12px] leading-4 text-muted">
+                  <p className="text-center text-[12px] leading-4 text-muted-foreground">
                     {entra ? "Your PLX work account. You see only what your role allows." : link ? "Microsoft sign-in is not on here yet." : "Microsoft sign-in is off on this demo server."}
                   </p>
                 </div>
                 {devAvailable && (
                   <div className="space-y-3">
-                    <div className="flex items-center gap-3 pt-1 text-[11px] leading-4 text-faint">
+                    <div className="flex items-center gap-3 pt-1 text-[11px] leading-4 text-muted-foreground">
                       <span className="h-px flex-1 bg-border" aria-hidden />
                       or
                       <span className="h-px flex-1 bg-border" aria-hidden />
                     </div>
-                    {note && <p className="text-center text-[12px] leading-[18px] text-muted">{note}</p>}
+                    {note && <p className="text-center text-[12px] leading-[18px] text-muted-foreground">{note}</p>}
                     <form
                       className="space-y-3"
                       onSubmit={(e) => {
@@ -149,7 +155,7 @@ function SignIn() {
                     >
                       {askTicket && (
                         <div>
-                          <label htmlFor="ticket" className="mb-1.5 block text-[12px] leading-4 font-medium text-muted">
+                          <label htmlFor="ticket" className="mb-1.5 block text-[12px] leading-4 font-medium text-muted-foreground">
                             Access link or code
                           </label>
                           <input
@@ -165,7 +171,7 @@ function SignIn() {
                       <button
                         type="submit"
                         disabled={busy || (askTicket && !ticket.trim())}
-                        className="h-10 w-full rounded-md bg-accent text-[13px] font-medium text-accent-fg shadow-xs transition-[filter,transform] duration-150 hover:brightness-110 active:scale-[0.99] disabled:opacity-50 cursor-pointer"
+                        className="h-10 w-full rounded-md bg-primary text-[13px] font-medium text-primary-foreground shadow-xs transition-[filter,transform] duration-150 hover:bg-primary-hover active:scale-[0.99] disabled:opacity-50 cursor-pointer"
                       >
                         {link ? "Continue with your access link" : "Continue with demo sign-in"}
                       </button>
@@ -173,7 +179,7 @@ function SignIn() {
                         <button
                           type="button"
                           onClick={() => setShowTicket(true)}
-                          className="mx-auto block h-7 rounded-md px-2 text-[12px] text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                          className="mx-auto block h-7 rounded-md px-2 text-[12px] text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
                         >
                           Use an access link
                         </button>
@@ -185,7 +191,7 @@ function SignIn() {
               </>
             )}
           </div>
-          <DevBanner className="mt-5 text-center text-[12px] text-faint [&>span:first-child]:font-normal [&>span:first-child]:text-faint" />
+          <DevBanner className="mt-5 text-center text-[12px] text-muted-foreground [&>span:first-child]:font-normal [&>span:first-child]:text-muted-foreground" />
         </div>
       </main>
     </div>

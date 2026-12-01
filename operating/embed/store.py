@@ -41,6 +41,17 @@ _STICKY_MARKINGS = (
     "AS m ORDER BY m) ELSE EXCLUDED.markings END")
 
 
+def _stored(keys: Sequence[str]) -> dict[str, str] | None:
+    """written -> stored for ``keys`` with ``PLX_AUDIENCE_TOKENS`` on (names registered in the
+    vault before any row carries them: ``audience.stored_many``); None while off (rows are
+    written exactly as before)."""
+    from operating.crypto import audience
+    if not keys or not audience.state():
+        return None
+    distinct = sorted(set(keys))
+    return dict(zip(distinct, audience.stored_many(distinct)))
+
+
 class SchemaMissing(RuntimeError):
     pass
 
@@ -108,8 +119,11 @@ class ChunkWriter:
         new = sorted(set(keys) - self.units_written)
         if not self._has_units or not new:
             return
+        stored = _stored(new)   # PLX_AUDIENCE_TOKENS on: each unit's token (off: itself)
         for key in new:
             row = self.unit_of(key)
+            if stored is not None:
+                row = {**row, "audience_key": stored[key]}
             self.units_recorded += self.conn.execute(
                 "INSERT INTO search.audience_units AS u (audience_key, sharing, label, people, "
                 "updated_at) VALUES (%s, %s, %s, %s, now()) ON CONFLICT (audience_key) DO "
@@ -123,6 +137,7 @@ class ChunkWriter:
         if not chunks:
             return
         self._units(c.audience_key for c in chunks)
+        stored = _stored([c.audience_key for c in chunks])
         cur = self.conn.cursor()
         cur.execute("CREATE TEMP TABLE IF NOT EXISTS stage_chunks "
                     "(LIKE search.chunks INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")
@@ -132,7 +147,9 @@ class ChunkWriter:
             for c in chunks:
                 copy.write_row((c.chunk_id, c.source_handle, c.object_id, c.kind, c.title,
                                 c.author_role, c.occurred_at, c.header, c.body, c.content_sha,
-                                list(c.linked_ids), c.audience_key, list(c.markings),
+                                list(c.linked_ids),
+                                c.audience_key if stored is None else stored[c.audience_key],
+                                list(c.markings),
                                 c.authority, "now"))
         cols = ", ".join(_CHUNK_COLUMNS)
         new = {col: f"EXCLUDED.{col}" for col in _CHUNK_COLUMNS}
@@ -179,13 +196,15 @@ class ChunkWriter:
         if not entities:
             return
         self._units(e.audience_key for e in entities)
+        stored = _stored([e.audience_key for e in entities])
         cur = self.conn.cursor()
         cur.execute("CREATE TEMP TABLE IF NOT EXISTS stage_entities "
                     "(LIKE search.entities INCLUDING DEFAULTS) ON COMMIT DELETE ROWS")
         with cur.copy(f"COPY stage_entities ({', '.join(_ENTITY_COLUMNS)}) FROM STDIN") as copy:
             for e in entities:
                 copy.write_row((e.entity_id, e.object_id, e.type, e.name, list(e.alias),
-                                e.normalized, e.audience_key, list(e.markings)))
+                                e.normalized, e.audience_key if stored is None
+                                else stored[e.audience_key], list(e.markings)))
         cols = ", ".join(_ENTITY_COLUMNS)
         changed = " OR ".join(f"t.{col} IS DISTINCT FROM EXCLUDED.{col}"
                               for col in _ENTITY_COLUMNS if col != "entity_id")
@@ -212,6 +231,9 @@ class ChunkWriter:
     def delete_units(self, audience_keys: Iterable[str]) -> int:
         """Delete every chunk and entity of audience units the exclusion withholds now."""
         keys = sorted(set(audience_keys))
+        stored = _stored(keys)
+        if stored is not None:
+            keys = sorted(stored[k] for k in keys)
         if not keys:
             return 0
         n = self.conn.execute("DELETE FROM search.chunks WHERE audience_key = ANY(%s)",

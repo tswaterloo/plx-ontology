@@ -65,7 +65,11 @@ export function RoleGuide({ guide }: { guide: Guide }) {
         </p>
         <ul className={list} data-testid="guide-asks">
           {guide.asks.map((a) => (
-            <li key={a}>{a}</li>
+            <li key={a}>
+              <Link href={`/ask?q=${encodeURIComponent(a)}`} className="text-fg hover:text-accent hover:underline">
+                {a}
+              </Link>
+            </li>
           ))}
         </ul>
       </Section>
@@ -88,7 +92,7 @@ export function RoleGuide({ guide }: { guide: Guide }) {
         )}
         <p className="text-[12px] text-muted">
           A workflow shows a Turn on switch only once it has passed its check for you. See{" "}
-          <Link href="/assist?show=switches" className="underline">
+          <Link href="/assist?tab=switches" className="underline">
             Autopilot
           </Link>
           .

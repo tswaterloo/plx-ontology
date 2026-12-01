@@ -64,9 +64,8 @@ def mail_subset(live_state: Path, out_state: Path, keys: Iterable[tuple[str, str
         blobs.symlink_to((live_state / "mail-capture" / "blobs").resolve())
     db = root / "capture.db"
     db.unlink(missing_ok=True)
-    src = _ro(live)
-    dst = sqlite3.connect(db, isolation_level=None)
-    try:
+    with contextlib.closing(_ro(live)) as src, \
+            contextlib.closing(sqlite3.connect(db, isolation_level=None)) as dst:
         _copy_schema(src, dst)
         src.close()
         _attach_copy(dst, live)
@@ -87,8 +86,6 @@ def mail_subset(live_state: Path, out_state: Path, keys: Iterable[tuple[str, str
                     "content_sha256 FROM main.attachments UNION SELECT text_sha256 FROM "
                     "main.attachments UNION SELECT text_sha256 FROM main.attachment_text_versions)")
         dst.execute("COMMIT")
-    finally:
-        dst.close()
 
 
 def sharepoint_subset(live_state: Path, out_state: Path, keys: Iterable[tuple[str, ...]]

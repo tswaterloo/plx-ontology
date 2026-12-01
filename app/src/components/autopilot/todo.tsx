@@ -5,9 +5,11 @@
 // here writes to any system.
 
 import { Fragment, useEffect, useState } from "react";
+import { Download, FileText } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { ItemActions, type OptimisticCallbacks } from "@/components/autopilot/item-actions";
 import { StatusIndicator } from "@/components/autopilot/jobs";
+import { PreparedChange } from "@/components/prepared-change";
 import { useProblemSlot } from "@/components/ui/notice";
 import { decideAutopilotItem, requestDraft, type PreparedItem, type TodoStep } from "@/lib/api";
 import { plainError } from "@/lib/errors";
@@ -45,6 +47,77 @@ export function TodoSteps({ todos }: { todos: TodoStep[] }) {
           );
         })}
       </ul>
+    </div>
+  );
+}
+
+/** Staged system changes and proactively prepared reports/files attached to an Assist item. */
+export function PreparedOutputs({ item }: { item: PreparedItem }) {
+  const writes = item.prepared_writes ?? [];
+  const docs = item.prepared_documents ?? [];
+  if (writes.length === 0 && docs.length === 0) return null;
+  return (
+    <div className="space-y-4" data-testid="prepared-outputs">
+      {docs.length > 0 && (
+        <section className="space-y-2" data-testid="prepared-documents">
+          <p className="text-[12px] font-medium uppercase tracking-[0.04em] text-faint">Prepared reports &amp; files</p>
+          <ul className="space-y-2">
+            {docs.map((d, idx) => {
+              const title = d.name || d.summary || `Prepared file ${idx + 1}`;
+              const href = d.download_url || (d.file_id ? `/api/files/${encodeURIComponent(d.file_id)}` : null);
+              return (
+                <li
+                  key={d.file_id || `${title}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/80 px-3.5 py-2.5"
+                >
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <FileText className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
+                    <div className="min-w-0">
+                      <p className="truncate text-[13.5px] font-medium text-fg">{title}</p>
+                      {d.summary && d.summary !== title && (
+                        <p className="mt-0.5 text-[12.5px] text-muted">{d.summary}</p>
+                      )}
+                    </div>
+                  </div>
+                  {href && (
+                    <a
+                      href={href}
+                      download={d.name || undefined}
+                      className="btn btn-sm shrink-0"
+                    >
+                      <Download className="size-3.5" aria-hidden />
+                      Download
+                    </a>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+      {writes.length > 0 && (
+        <section className="space-y-2.5" data-testid="prepared-writes">
+          <p className="text-[12px] font-medium uppercase tracking-[0.04em] text-faint">Staged system actions</p>
+          <div className="space-y-2">
+            {writes.map((w, idx) =>
+              w.prepared_id ? (
+                <PreparedChange key={w.prepared_id} id={w.prepared_id} />
+              ) : (
+                <div
+                  key={`${w.system ?? "sys"}-${w.operation ?? "op"}-${idx}`}
+                  className="rounded-xl border border-border bg-surface/80 px-3.5 py-2.5 text-[13px] text-fg"
+                >
+                  <span className="font-semibold">
+                    {SYSTEMS[(w.system ?? "").toLowerCase()] ?? w.system ?? "System"}
+                    {w.operation ? ` · ${w.operation}` : ""}
+                  </span>
+                  {w.summary ? <span className="text-muted">: {w.summary}</span> : null}
+                </div>
+              ),
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
@@ -281,6 +354,12 @@ export function TodoCard({
             {(item.todos ?? []).length > 0 && (
               <section className="border-t border-border pt-5">
                 <TodoSteps todos={item.todos ?? []} />
+              </section>
+            )}
+
+            {((item.prepared_writes ?? []).length > 0 || (item.prepared_documents ?? []).length > 0) && (
+              <section className="border-t border-border pt-5">
+                <PreparedOutputs item={item} />
               </section>
             )}
 

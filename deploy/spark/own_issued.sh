@@ -17,7 +17,7 @@ import json, sys
 print(json.load(open(sys.argv[1]))["sha"])
 PY
 )}
-host=${SPARK_HOST:-s7d3d}
+host=${SPARK_HOST:-sb4ec}
 bundle="$out/bundle"
 back="$out/back"
 mkdir -p -m 700 "$bundle" "$back"
@@ -46,13 +46,14 @@ if [ ! -s "$bundle/tasks.txt" ]; then
   exit $?
 fi
 # judge on the Spark: the rows and blobs of the bundle, never the box's capture stores
-SPARK_SKIP_LOGIN_CHECK=1 "$here/spark_run.sh" --cleanup-ship --host "$host" --sha "$sha" \
+SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-12} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-40} \
+  "$here/spark_run.sh" --cleanup-ship --host "$host" --sha "$sha" \
   --state none --pg standby --name plx-own-issued --ship "$bundle" --out "$back" -- \
   env PLX_OWN_ROWS="$bundle/rows.json" \
       PLX_OWN_MAIL_BLOBS="$bundle/blobs/mail" \
       PLX_OWN_SHAREPOINT_BLOBS="$bundle/blobs/sharepoint" \
   /data/venv/bin/python3 -m operating.pg.own_issued build --shas "$bundle/tasks.txt" \
-  --decisions "$back/decisions.jsonl" --workers "${OWN_WORKERS:-12}"
+  --decisions "$back/decisions.jsonl" --workers "${OWN_WORKERS:-8}"
 spark_rc=$?
 [ "$spark_rc" = 0 ] || exit "$spark_rc"
 # the write side, on the box: refresh's own transaction, never a replace (OWN_APPLY=0:

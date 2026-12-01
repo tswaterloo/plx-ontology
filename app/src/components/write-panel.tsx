@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { approveWrite, executeWrite, getWrites, previewWrite } from "@/lib/api";
+import { viewingAs } from "@/lib/view-as";
 import { newIdempotencyKey } from "@/lib/actions";
 import { ApiError, plainError } from "@/lib/errors";
 import type { WriteIntentView, WritePreview } from "@/lib/types";
@@ -129,6 +130,10 @@ export function WritePanel({ match }: { match: string[] }) {
   const key = match.join("|");
   const [reads, setReads] = useState(0);
   useEffect(() => {
+    if (viewingAs()) {
+      setItems([]);
+      return;
+    }
     const ctl = new AbortController();
     getWrites(ctl.signal)
       .then((list) => setItems(list.items.filter((v) => concerns(v, key.split("|")))))

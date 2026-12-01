@@ -162,6 +162,7 @@ class BusinessAlerts(Engine):
         invoice(w, status="Paid")
         invoice(w, due="2026-11-30")                     # not yet due
         invoice(w, left="0")                             # settled balance
+        invoice(w, left="0.57")                          # immaterial penny residue (< $5)
         invoice(w, due=None)                             # Sage: no due date served
         invoice(w, left=None)                            # no balance stated
         invoice(w, currency="CDN")                       # no ISO currency

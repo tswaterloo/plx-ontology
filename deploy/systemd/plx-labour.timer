@@ -3,6 +3,7 @@ Description=PLX labour hours build daily
 
 [Timer]
 OnCalendar=*-*-* 05:40:00 America/New_York
+RandomizedDelaySec=180
 Persistent=true
 AccuracySec=5min
 

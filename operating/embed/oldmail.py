@@ -27,6 +27,7 @@ nothing and fails the run. Prints JSON lines of counts only (never a text or an 
 Exit 0 done, 2 refused, 3 stopped at the disk floor, 1 failed.
 """
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import json
@@ -91,7 +92,7 @@ def plan(dsn: str, unit_size: int) -> dict[str, Any]:
             "INSERT INTO search.oldmail_plan (handle, unit, sent) "
             "SELECT handle, ((row_number() OVER (ORDER BY sent DESC NULLS LAST, handle)) - 1) "
             "/ %s, sent FROM (SELECT DISTINCT ON (e.handle) e.handle, "
-            "coalesce(e.sent_at, e.received_at) AS sent FROM biz.emails e "
+            f"coalesce(e.sent_at, e.received_at) AS sent FROM {_comms_rel('emails')} e "
             "WHERE e.handle IS NOT NULL AND NOT EXISTS (SELECT 1 FROM search.chunks c "
             "WHERE c.source_handle = e.handle AND c.kind = 'mail') "
             "ORDER BY e.handle, coalesce(e.sent_at, e.received_at) DESC NULLS LAST) m",

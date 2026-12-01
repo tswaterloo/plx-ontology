@@ -110,11 +110,11 @@ DEPARTMENT_RULES: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {
     ),
     "customer_service": (
         re.compile(r"\b(?:sales|customer\s+service|account\s+management|client\s+services?|order\s+entry)\b", re.I),
-        re.compile(r"\b(?:account\s+manager|sales|customer\s+service|client\s+service|csr|order\s+entry)\b", re.I),
+        re.compile(r"\b(?:account\s+(?:manager|executive)|sales|customer\s+service|client\s+service|csr|order\s+entry)\b", re.I),
     ),
     "production_planning": (
         re.compile(r"\b(?:production\s+planning|planning|scheduling|operations|manufacturing|production)\b", re.I),
-        re.compile(r"\b(?:production\s+(?:planner|manager|coordinator|supervisor|lead|scheduler)|planner|scheduler|operations\s+manager|manufacturing)\b", re.I),
+        re.compile(r"\b(?:production\s+(?:planner|manager|coordinator|supervisor|lead|scheduler)|planner|scheduler|operations\s+(?:manager|director)|manufacturing)\b", re.I),
     ),
     "rnd": (
         re.compile(r"\b(?:r\s*&\s*d|rnd|research|formulation|product\s+development|lab(?:oratory)?)\b", re.I),
@@ -130,15 +130,28 @@ CHUNK = 2000
 MAX_MEMBERS = 30
 
 
+def _has_operational_title(title: str) -> bool:
+    """True when an explicit job title clearly names an operational/business role
+    (e.g. 'Account Executive', 'CM Operations Director', 'Buyer', 'QA/QC Manager')
+    that should override a legacy AD 'IT' department bucket."""
+    job = str(title or "").strip()
+    if not job:
+        return False
+    return any(title_re.search(job) for _dept_re, title_re in DEPARTMENT_RULES.values())
+
+
 def is_non_operational_staff(department: str = "", title: str = "") -> bool:
     """True for IT, software engineering, or executive roles that should not be auto-routed
     operational department queues (such as QA/QC holds or production planning) unless
-    explicitly opted in."""
+    explicitly opted in. An explicit non-IT operational job title (such as 'Account Executive'
+    or 'Operations Director') overrides a legacy AD 'IT' department grouping."""
     dept = str(department or "").strip()
     job = str(title or "").strip()
     if job and _NON_OPERATIONAL_TITLE_RE.search(job):
         return True
     if dept and _NON_OPERATIONAL_DEPT_RE.match(dept):
+        if job and _has_operational_title(job):
+            return False
         return True
     return False
 

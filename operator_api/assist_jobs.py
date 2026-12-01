@@ -20,9 +20,10 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 
 from fastapi import Depends
+from pydantic import Field
 
 from . import models as m
 from .auth import Reader
@@ -31,6 +32,27 @@ from .errors import UserFacing
 LOG = logging.getLogger(__name__)
 _ERR = {401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}, 409: {"model": m.ErrorResponse},
         422: {"model": m.ErrorResponse}}
+ALLOWED_EDIT_FIELDS = frozenset({"body", "subject", "to", "cc"})
+_RECIPIENT_FIELDS = frozenset({"to", "cc"})
+_EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+_ANGLED_EMAIL_RE = re.compile(r"<\s*([^<>\s]+@[^<>\s]+\.[^<>\s]+)\s*>")
+_BRACKET_JOB_META_RE = re.compile(r"\s*\[Prepare all required[^\]]*\]", re.IGNORECASE)
+
+
+class AssistJobRequestBody(m.AssistJobRequest):
+    """A whole job handed to Assist, optionally carrying structured ``options``."""
+    options: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Optional structured job options (e.g. prepare_writes, tone, scope).",
+    )
+
+
+class AssistJobDecisionBody(m.AssistJobDecision):
+    """Decision on one piece; message edits allow ``to``, ``cc``, ``subject``, and ``body``."""
+    edits: dict[str, dict[str, str | list[str]]] = Field(
+        default_factory=dict,
+        description="Change index -> field -> the person's value (to, cc, subject, body).",
+    )
 
 _URI_LABELS: dict[str, str] = {
     "teams-chat": "Teams chat",
@@ -207,8 +229,113 @@ def _iso(v: Any) -> str:
     return v.isoformat() if isinstance(v, datetime) else str(v or "")
 
 
+_TEST_ARTIFACT_JOB_RE = re.compile(
+    r"(?:\bnew\s+assist\s+screen\s+test\b|\bworkbench\s+execution\s+test\b|\bgate\s+2\s+assist\s+prototype\b)",
+    re.IGNORECASE,
+)
+
+
+def is_test_artifact_job(job: Mapping[str, Any]) -> bool:
+    """True for internal smoke/prototype test jobs (e.g. 'New Assist screen test',
+    'Workbench execution test') that should not pollute the user's Assist inbox or badge."""
+    text = str(job.get("text") or "")
+    if _TEST_ARTIFACT_JOB_RE.search(text):
+        return True
+    for piece in job.get("pieces") or ():
+        if isinstance(piece, Mapping):
+            hay = f"{piece.get('title') or ''} {piece.get('summary') or ''} {piece.get('reply') or ''}"
+            if _TEST_ARTIFACT_JOB_RE.search(hay):
+                return True
+    return False
+
+
 def _is_missing_table(exc: BaseException) -> bool:
     return getattr(exc, "sqlstate", None) == "42P01" or "does not exist" in str(exc).lower()
+
+
+def strip_job_metadata(text: Any) -> str:
+    """``[Prepare all required...]``) when deriving
+    user-facing display titles or job summaries while leaving normal request wording intact."""
+    s = str(text or "")
+    if "[" in s:
+        s = _BRACKET_JOB_META_RE.sub("", s)
+    return " ".join(s.split())
+
+
+def _parse_recipients(raw: Any, *, allow_empty: bool) -> list[str]:
+    """Normalize ``to``/``cc`` recipient edits (comma/semicolon-separated string or list of strings)
+    into a deduplicated list of validated email addresses."""
+    if isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,;\n]+", raw) if p.strip()]
+    elif isinstance(raw, list):
+        parts = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise UserFacing("invalid_request", "Recipients must be email addresses.", 422)
+            for p in re.split(r"[,;\n]+", item):
+                if p.strip():
+                    parts.append(p.strip())
+    else:
+        raise UserFacing("invalid_request", "Recipients must be email addresses.", 422)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        angled = _ANGLED_EMAIL_RE.search(part)
+        addr = angled.group(1).strip() if angled else part
+        if not _EMAIL_RE.match(addr):
+            raise UserFacing("invalid_request", "Enter valid email addresses for recipients.", 422)
+        low = addr.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(addr)
+    if not out and not allow_empty:
+        raise UserFacing("invalid_request", "Enter at least one valid email address for To.", 422)
+    return out
+
+
+def _normalize_edit_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize one proposal's edited fields (``to``, ``cc``, ``subject``, ``body``)."""
+    if set(fields) - ALLOWED_EDIT_FIELDS:
+        raise UserFacing(
+            "invalid_request",
+            "Only a message's recipients (to, cc), subject, and body can be edited here.",
+            422,
+        )
+    normalized: dict[str, Any] = {}
+    for field, value in fields.items():
+        if field in _RECIPIENT_FIELDS:
+            normalized[field] = _parse_recipients(value, allow_empty=(field == "cc"))
+        else:
+            if not isinstance(value, str):
+                raise UserFacing("invalid_request", f"A message's {field} must be text.", 422)
+            normalized[field] = value
+    return normalized
+
+
+def _apply_edits_to_change(change: dict[str, Any], fields: Mapping[str, Any]) -> None:
+    """Apply stored piece edits to a proposal's ``arguments.change`` dict, normalizing ``to``/``cc``
+    to lists of addresses."""
+    for field, value in fields.items():
+        if field in _RECIPIENT_FIELDS and isinstance(value, str):
+            parts = [p.strip() for p in re.split(r"[,;\n]+", value) if p.strip()]
+            parsed = []
+            for p in parts:
+                angled = _ANGLED_EMAIL_RE.search(p)
+                parsed.append(angled.group(1).strip() if angled else p)
+            change[field] = parsed
+        else:
+            change[field] = value
+
+
+def _mask_options(value: Any, mask: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return mask(value)
+    if isinstance(value, Mapping):
+        return {str(k): _mask_options(v, mask) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_options(v, mask) for v in value]
+    return value
 
 
 def shown(job: Mapping[str, Any]) -> m.AssistJob:
@@ -221,15 +348,17 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
         for idx, fields in (p.get("edits") or {}).items():
             if idx.isdigit() and int(idx) < len(props):
                 change = props[int(idx)].setdefault("arguments", {}).setdefault("change", {})
-                if isinstance(change, dict):
-                    change.update(fields)
+                if isinstance(change, dict) and isinstance(fields, Mapping):
+                    _apply_edits_to_change(change, fields)
         over = max(0, len(props) - ajobs.MOST)
         pieces.append(m.AssistJobPiece(
-            n=p["n"], title=strip_internal_uris(p.get("title", "")), instruction=p.get("instruction", ""),
+            n=p["n"], title=strip_job_metadata(strip_internal_uris(p.get("title", ""))), instruction=p.get("instruction", ""),
             status=p.get("status", "failed"), why=p.get("why", ""),
             message=_clean_message(p.get("why", ""), p.get("message", ""), piece=True),
             summary=strip_internal_uris(p.get("summary", "")), reply=p.get("reply", ""),
-            ask=_clean_ask(p.get("ask")), proposals=props, todos=_clean_todos(p.get("todos")),
+            ask=_clean_ask(p.get("ask")), proposals=props,
+            documents=[dict(d) for d in p.get("documents") or [] if isinstance(d, Mapping)],
+            todos=_clean_todos(p.get("todos")),
             note=strip_internal_uris(p.get("note", "")), warning=strip_internal_uris(p.get("warning", "")),
             nothing=strip_internal_uris(p.get("nothing", "")), held_back=_clean_held_back(p.get("held_back")),
             reads=[str(x) for x in p.get("reads") or []], tool_reads=p.get("tool_reads") or [],
@@ -243,7 +372,7 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
     checklist = [m.AssistJobChecklistItem(text=strip_internal_uris(c.get("text", "")), piece=c.get("piece"))
                  for c in job["checklist"]]
     return m.AssistJob(
-        job_id=job["job_id"], text=job["text"], status=job["status"], reason=job["reason"],
+        job_id=job["job_id"], text=strip_job_metadata(job["text"]), status=job["status"], reason=job["reason"],
         message=_clean_message(job.get("reason", ""), job.get("message", ""), piece=False),
         progress=job["progress"], requested_at=_iso(job["requested_at"]),
         summary=strip_internal_uris(job["summary"]), checklist=checklist,
@@ -308,10 +437,10 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                 return m.AssistJobs(status="not_run",
                                     reason="Jobs are not ready on this server yet (migration 0082 pending).")
             raise
-        return m.AssistJobs(jobs=[shown(j) for j in folded])
+        return m.AssistJobs(jobs=[shown(j) for j in folded if not is_test_artifact_job(j)])
 
     @app.post("/api/assist/jobs", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
-    def job_request(body: m.AssistJobRequest, who: Reader = Depends(reader)) -> m.AssistJob:
+    def job_request(body: AssistJobRequestBody, who: Reader = Depends(reader)) -> m.AssistJob:
         """Hand Assist a whole job. It plans, reads and prepares every piece; nothing is sent or written."""
         from operating import assist_job as aj
         from operating.card_text import mask_served
@@ -323,7 +452,10 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         if not text:
             raise UserFacing("invalid_request", "Say what the job is.", 422)
         job_id = aj.new_job_id()
-        _append(backend, job_id, person, "requested", {"text": mask_served(text)})
+        detail: dict[str, Any] = {"text": mask_served(text)}
+        if body.options:
+            detail["options"] = _mask_options(body.options, mask_served)
+        _append(backend, job_id, person, "requested", detail)
         return shown(_job(backend, who, job_id))
 
     @app.post("/api/assist/jobs/{job_id}/stop", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
@@ -344,20 +476,20 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
 
     @app.post("/api/assist/jobs/{job_id}/pieces/{n}/decision", response_model=m.AssistJob, tags=["actions"],
               responses=_ERR)
-    def piece_decide(job_id: str, n: int, body: m.AssistJobDecision, who: Reader = Depends(reader)) -> m.AssistJob:
+    def piece_decide(job_id: str, n: int, body: AssistJobDecisionBody, who: Reader = Depends(reader)) -> m.AssistJob:
         """Approve, dismiss or edit one piece. Recorded only: nothing is sent or written."""
         job = _job(backend, who, job_id)
         piece = piece_of(job, n)
         if body.decision == "edited" and not (body.text.strip() or body.edits):
             raise UserFacing("invalid_request", "Say what to change.", 422)
+        normalized_edits: dict[str, dict[str, Any]] = {}
+        props = piece.get("proposals") or []
         for idx, fields in body.edits.items():
-            props = piece.get("proposals") or []
             if not idx.isdigit() or int(idx) >= len(props):
                 raise UserFacing("invalid_request", "That change is not on this piece.", 422)
-            if set(fields) - {"body", "subject"}:
-                raise UserFacing("invalid_request", "Only a message's subject and body can be edited here.", 422)
+            normalized_edits[idx] = _normalize_edit_fields(fields)
         _append(backend, job_id, job["person"], "decided",
-                {"piece": n, "decision": body.decision, "text": body.text, "edits": body.edits})
+                {"piece": n, "decision": body.decision, "text": body.text, "edits": normalized_edits})
         return shown(_job(backend, who, job_id))
 
     @app.post("/api/assist/jobs/{job_id}/pieces/{n}/changes/{index}/prepare", response_model=m.PreparedWrite,
@@ -389,8 +521,9 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
             if backend._apa_job_stage(card) != "again":
                 return backend._pw_card(card)
         proposal = copy.deepcopy(proposals[index])
-        for field, value in ((piece.get("edits") or {}).get(str(index)) or {}).items():
-            proposal["arguments"].setdefault("change", {})[field] = value
+        piece_edits = (piece.get("edits") or {}).get(str(index)) or {}
+        if isinstance(piece_edits, Mapping) and piece_edits:
+            _apply_edits_to_change(proposal["arguments"].setdefault("change", {}), piece_edits)
         pid = backend.prepare_proposal(who, proposal, origin="assist_job", citations=[
             r for r in (piece.get("reads") or []) if isinstance(r, str)])
         _append(backend, job_id, job["person"], "prepared", {"piece": n, "index": index, "prepared_id": pid})

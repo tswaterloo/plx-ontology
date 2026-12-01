@@ -1,6 +1,6 @@
 "use client";
 
-import { Mail } from "lucide-react";
+import { Mail } from "@/lib/icons";
 import { useState } from "react";
 import { ActionDialog } from "@/components/card-actions";
 import { useViewingAs } from "@/components/view-as";

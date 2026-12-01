@@ -15,8 +15,8 @@ from operating.pg.business_views import (
     fill, handle_col, money, pick, to_date, view)
 
 AR_HISTORY_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "datedue",
-                    "datepaid", "amtduetc", "amtinvctc", "codecurn", "swpaid", "idorder",
-                    "idcustpo")
+                    "datepaid", "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr",
+                    "idorder", "idcustpo")
 
 
 @view("receivable_documents", "Every Sage AR document ever booked, paid or open: invoice, "
@@ -42,7 +42,7 @@ AR_HISTORY_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "
        CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
       reads=(AR_OPEN, "Customer"), memos=("customers", "chains"),
-      covers=False)   # every AR document stays in records too
+      covers=False, version=2)   # every AR document stays in records too
 def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs = rd.records(AR_OPEN, AR_HISTORY_PROPS)
     customers, things = customer_things(rd)
@@ -72,7 +72,8 @@ def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if cell is None:
             cell, crec = rec.cell("amtduetc"), rec
         money(row, "amount_due", cell, crec, cur)
-        fill(row, thing, "order_number", "idorder")
+        if fill(row, thing, "order_number", "idordernbr") is None:
+            fill(row, thing, "order_number", "idorder")
         fill(row, thing, "customer_po", "idcustpo")
         add_chain(row, customer_link(row, thing, owner, things, ORDER_RECORD_SYSTEM), chains)
         yield row

@@ -25,10 +25,13 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_HOME@/.config/plx/plx.env
 Environment=PLX_AUTOPILOT_MEMORY_DSN=postgresql:///plx
 ExecStart=/data/venv/bin/python3 -m operating.assist_plan run --state-dir /data/plx-state
-Nice=5
-CPUWeight=100
-MemoryHigh=4G
-MemoryMax=6G
+Nice=10
+CPUWeight=30
+CPUQuota=200%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=3G
+MemoryMax=4G
 MemorySwapMax=512M
 TimeoutStartSec=4h
 UMask=0077

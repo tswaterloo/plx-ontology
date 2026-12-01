@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronRight, Copy } from "lucide-react";
+import { Check, ChevronRight, Copy } from "@/lib/icons";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { actionChip, isPutAway } from "@/lib/actions";

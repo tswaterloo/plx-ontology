@@ -1497,8 +1497,8 @@ class AttachmentFind(unittest.TestCase):
             citation = arguments["citation"]
             if citation == attached[1]:
                 return {"error": {"code": "withheld", "message": "not this reader's"}}
-            hits = [hit(citation, "INCI name : Orbignya Oleifera Seed Oil")] * 7 \
-                if citation == attached[0] else []
+            hits = [hit(citation, "INCI name : Orbignya Oleifera Seed Oil")] * (
+                cth.ATTACHMENT_FIND_HITS + 2) if citation == attached[0] else []
             return {"citation": citation, "status": "resolved", "digest": "d" * 64,
                     "matches": {"hits": hits, "total_hits": len(hits), "total_chars": 99,
                                 "sha256": "e" * 64}}

@@ -58,6 +58,7 @@ from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
     _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled)
 from operating.pg import business_views as bv
+from operating.pg import rls
 from operating.pg import sql_views
 from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
     FUNCTIONS, STATEMENT_WORDS, SYNTAX, _LOCKING, _WORD, _bad, _column_list,
@@ -99,7 +100,7 @@ HITS_MAX = 50
 # running. Where a heavy read runs (the standby, a Spark replica) is how the live app is
 # protected, never a limit.
 # A third waits for a slot (holding no connection), however long, and then runs
-FULL_COSTLY_SLOTS = 2
+FULL_COSTLY_SLOTS = 6
 FULL_COSTLY_LOCK = 0x706C7873
 FULL_COSTLY_POLL_SECONDS = 0.5
 MAX_COST = 5e7
@@ -581,6 +582,36 @@ class SqlTool:
         """A person's own open (never the model)."""
         return self._comms_open(args, actor, sql_views.person_schema())
 
+    @staticmethod
+    def _resolve_party(pg: Any, participant: str, biz: str) -> Any:
+        """Resolve ``participant`` via ``comms_search.party`` and, when it identifies a
+        customer or supplier record, expand its handle list to every sibling copy handle in
+        ``party_handles`` so mail tagged to another ERP/Portal copy of the same party is
+        never missed (e.g., ATLA02 vs V08880)."""
+        from operating.pg import comms_search as cs
+        who = cs.party(participant, pg, biz)
+        if who.kind != "record" or not who.value:
+            return who
+        handles = set(who.value)
+        for tbl in ("suppliers", "customers"):
+            try:
+                has_col = pg.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = %s AND column_name = 'party_handles'",
+                    (biz, tbl),
+                ).fetchone()
+                if not has_col:
+                    continue
+                rows = pg.execute(
+                    f"SELECT ph FROM {biz}.{tbl} t, LATERAL unnest(t.party_handles) AS ph "
+                    "WHERE t.handle = ANY(%(hs)s::text[]) OR t.party_handles && %(hs)s::text[]",
+                    {"hs": sorted(handles)},
+                ).fetchall()
+                handles.update(str(r[0]) for r in rows if r[0])
+            except Exception:  # noqa: BLE001 - fallback cleanly to resolved base handle(s)
+                continue
+        return cs.Party("record", sorted(handles))
+
     def _comms_search(self, args: dict[str, Any], actor: Any, guarded: str
                       ) -> dict[str, Any]:
         """One ranked top-k read of mail, Teams and (a full reader's) SharePoint files the
@@ -630,7 +661,7 @@ class SqlTool:
         def search_rows(pg: Any, q: Any, cur: Any) -> Any:
             views = [v for v in cs.present(pg, guarded) if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
-            who = cs.party(args["participant"], pg, biz) if args.get("participant") else None
+            who = self._resolve_party(pg, args["participant"], biz) if args.get("participant") else None
             side = cs.sidecar(pg) if q is not None else {}
             tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
             sql = cs.search_sql(views, guarded=guarded, biz=biz, query=q is not None,
@@ -639,7 +670,10 @@ class SqlTool:
                                 cursor=cur is not None and cur[2] is not None,
                                 cursor_tier=cur[0] if cur and cur[0] is not None else 0,
                                 side=frozenset(side),
-                                direct=cs.direct_reads(pg, q, views, side, biz=biz),
+                                direct=cs.direct_reads(pg, q, views, side, biz=biz,
+                                                       whole=rls.dates_views(pg, biz),
+                                                       words_rows=rls.words_rows(pg, biz)),
+                                floor_from=rls.dates_views(pg, biz),
                                 teams_members=tm)
             if not sql:
                 return views, who, []
@@ -872,7 +906,7 @@ class SqlTool:
         who = None
         if args.get("participant"):
             def bind(pg: Any, *_: Any) -> Any:
-                return cs.party(args["participant"], pg, bv.SCHEMA)
+                return self._resolve_party(pg, args["participant"], bv.SCHEMA)
             try:
                 who = self._comms_scoped(conn, settings, bind, actor)
             except cs.SearchInputError as exc:
@@ -910,7 +944,7 @@ class SqlTool:
         who = None
         if args.get("participant"):
             def bind(pg: Any, *_: Any) -> Any:
-                return cs.party(args["participant"], pg, bv.SCHEMA)
+                return self._resolve_party(pg, args["participant"], bv.SCHEMA)
             try:
                 who = self._comms_scoped(conn, settings, bind, actor)
             except cs.SearchInputError as exc:
@@ -988,10 +1022,15 @@ class SqlTool:
                         until=until is not None, common=False, after=cursor is not None),
                         {**one, "mails": mails}).fetchall()
                 # the reader's mails newest first, one batch at a time, until ``want`` mails
-                # hold the words or every mail in the dates was read (no cap: ``ATTACH_BATCH``
-                # is only how much one statement reads)
+                # hold the words or every mail in the dates was read, bounded by a wall-clock
+                # cap so an optional attachment pass on a common word never blocks a search
+                # for minutes
                 found: list[Any] = []
+                deadline = time.monotonic() + 10.0
                 while len(found) < want:
+                    if time.monotonic() > deadline:
+                        depth["unread"] = True
+                        break
                     end = pg.execute(cs.attachment_floor_sql(
                         guarded=guarded, party_kind=kind, since=since is not None,
                         until=until is not None, after=cursor is not None), one).fetchone()
@@ -1134,8 +1173,10 @@ class SqlTool:
                                 party_kind=who.kind if who else None,
                                 since=since is not None, until=until is not None,
                                 cursor=False, side=frozenset(side),
-                                direct=cs.direct_reads(pg, qq, views, side, biz=bv.SCHEMA),
-                                teams_members=tm)
+                                direct=cs.direct_reads(pg, qq, views, side, biz=bv.SCHEMA,
+                                                       whole=rls.dates_views(pg, bv.SCHEMA),
+                                                       words_rows=rls.words_rows(pg, bv.SCHEMA)),
+                                teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA))
             return pg.execute(sql, {
                 "q": qq, "party": who.value if who else None, "since": since,
                 "until": until, "c_at": None, "c_h": None, "k": k, "k_own": k,
@@ -1325,7 +1366,8 @@ class SqlTool:
                                        ).fetchone()[0]:
                     return []
             every = cs.present(pg, biz, opening=True) if moment is not None else ()
-            if every and pg.execute(cs.exists_sql(every, biz=biz), {"h": handle}
+            if every and pg.execute(cs.exists_sql(every, biz=biz,
+                                                  whole=rls.dates_views(pg, biz)), {"h": handle}
                                     ).fetchone()[0]:
                 return "comms"      # a mail or Teams item of any scope: below
             return None
@@ -1395,6 +1437,9 @@ class SqlTool:
                                teams_members=tm)
             if not sql:
                 return None
+            # Optional total count when more pages follow: cap to 5 s so a broad query
+            # never stalls a search for minutes (falls back to matched=None cleanly).
+            pg.execute("SELECT set_config('statement_timeout', '5000', true)")
             return pg.execute(sql, {"q": q, "party": who.value if who is not None else None,
                                     "since": since, "until": until,
                                     **{n: v for one in side.values() for n, v in one.items()}}
@@ -1930,25 +1975,52 @@ class SqlTool:
         extra = self._comms_settings(scope, actor) if v.fill else None
 
         def work(pg: Any) -> Any:
-            sample = pg.execute(f"SELECT * FROM {what} LIMIT 3")
-            cols = [d.name for d in sample.description]
-            rows = [dict(zip(cols, (_cell(x)[0] for x in r))) for r in sample.fetchall()]
-            if v.fill:
-                # a mail / Teams / files view holds millions of rows: its commonest values and
-                # count are never sampled live (``describe emails`` timed out at 10 s), they
-                # are read from what the refresh measured (``biz.column_health``)
-                return rows, None, None, self._health(pg, what)
-            common: dict[str, Any] = {}
-            ends = time.monotonic() + 4.0
-            for c in v.cols:
-                if c.kind not in ("text", "currency", "boolean") or time.monotonic() > ends:
-                    continue
-                got = pg.execute(
-                    f'SELECT "{c.name}", count(*) FROM {what} WHERE "{c.name}" IS NOT NULL '
-                    f"GROUP BY 1 ORDER BY 2 DESC LIMIT {SAMPLE_VALUES}").fetchall()
-                common[c.name] = [[_cell(val)[0], n] for val, n in got]
-            (total,) = pg.execute(f"SELECT count(*) FROM {what}").fetchone()
-            return rows, common, total, None
+            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            try:
+                rows: list[dict[str, Any]] = []
+                try:
+                    with pg.transaction():
+                        sample = pg.execute(f"SELECT * FROM {what} LIMIT 3")
+                        cols = [d.name for d in sample.description]
+                        rows = [dict(zip(cols, (_cell(x)[0] for x in r)))
+                                for r in sample.fetchall()]
+                except Exception:  # noqa: BLE001 - heavy view sample timed out; keep schema & health
+                    rows = []
+                health = self._health(pg, what)
+                if v.fill:
+                    # a mail / Teams / files view holds millions of rows: its commonest values and
+                    # count are never sampled live (``describe emails`` timed out at 10 s), they
+                    # are read from what the refresh measured (``biz.column_health``)
+                    return rows, None, None, health
+                distinct_by_col = {
+                    c["column"]: c.get("distinct")
+                    for c in health.get("columns") or ()
+                    if isinstance(c, Mapping) and c.get("column")
+                }
+                common: dict[str, Any] = {}
+                ends = time.monotonic() + 1.5
+                for c in v.cols:
+                    if c.kind not in ("text", "currency", "boolean") or time.monotonic() > ends:
+                        continue
+                    if _describe_skip_col(c.name, distinct_by_col.get(c.name)):
+                        continue
+                    try:
+                        with pg.transaction():
+                            got = pg.execute(
+                                f'SELECT "{c.name}", count(*) FROM {what} WHERE "{c.name}" IS NOT NULL '
+                                f"GROUP BY 1 ORDER BY 2 DESC LIMIT {SAMPLE_VALUES}").fetchall()
+                        common[c.name] = [[_cell(val)[0], n] for val, n in got]
+                    except Exception:  # noqa: BLE001 - heavy view sample timed out; keep schema & health
+                        break
+                total: Optional[int] = None
+                try:
+                    with pg.transaction():
+                        (total,) = pg.execute(f"SELECT count(*) FROM {what}").fetchone()
+                except Exception:  # noqa: BLE001 - heavy view count timed out; describe stays fast
+                    total = None
+            finally:
+                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+            return rows, common, total, health
 
         rows, common, total, health = self._scoped(conn, Door(reader_grant(
             scope, full=self._full(actor))), work,
@@ -1957,9 +2029,17 @@ class SqlTool:
             return {**doc, "views": {what: doc["views"][what]},
                     "sample": {"rows": rows, "column_health": health["columns"],
                                "column_health_note": health["note"]}}
-        return {**doc, "views": {what: doc["views"][what]},
-                "sample": {"rows_you_can_read": total, "rows": rows,
-                           "commonest_values": common}}
+        sample_out: dict[str, Any] = {"rows": rows, "commonest_values": common}
+        if total is not None:
+            sample_out["rows_you_can_read"] = total
+        if health.get("columns"):
+            sample_out["column_health"] = health["columns"]
+            sample_out["column_health_note"] = health["note"]
+            sparse = {c["column"]: c["fill"] for c in health["columns"]
+                      if c.get("fill") is not None and c["fill"] < 0.5}
+            if sparse:
+                sample_out["sparse_columns"] = sparse
+        return {**doc, "views": {what: doc["views"][what]}, "sample": sample_out}
 
     @staticmethod
     def _health(pg: Any, view: str) -> dict[str, Any]:
@@ -2014,17 +2094,40 @@ class SqlTool:
             if got is None:
                 return None
             entry = dict(zip(cols, got))
-            sample = pg.execute("SELECT handle, label, record_date, fields FROM records "
-                                "WHERE type = %s ORDER BY record_date DESC NULLS LAST "
-                                "LIMIT 3", (what,)).fetchall()
-            common = pg.execute(
-                "SELECT e.key, e.value, count(*) FROM (SELECT fields FROM records WHERE "
-                f"type = %s LIMIT {TYPE_SAMPLE}) r, jsonb_each_text(r.fields) e "
-                "GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2", (what,)).fetchall()
-            (total,) = pg.execute("SELECT count(*) FROM records WHERE type = %s",
-                                  (what,)).fetchone()
+            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            try:
+                sample: list[Any] = []
+                try:
+                    with pg.transaction():
+                        sample = pg.execute(
+                            "SELECT handle, label, record_date, fields FROM records "
+                            "WHERE type = %s ORDER BY record_date DESC NULLS LAST "
+                            "LIMIT 3", (what,)).fetchall()
+                except Exception:  # noqa: BLE001 - fall back to unsorted sample if date sort stalls
+                    with pg.transaction():
+                        sample = pg.execute(
+                            "SELECT handle, label, record_date, fields FROM records "
+                            "WHERE type = %s LIMIT 3", (what,)).fetchall()
+                common: list[Any] = []
+                try:
+                    with pg.transaction():
+                        common = pg.execute(
+                            "SELECT e.key, e.value, count(*) FROM (SELECT fields FROM records WHERE "
+                            f"type = %s LIMIT {TYPE_SAMPLE}) r, jsonb_each_text(r.fields) e "
+                            "GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2", (what,)).fetchall()
+                except Exception:  # noqa: BLE001 - heavy jsonb sample timed out; keep schema & sample
+                    common = []
+                total: Optional[int] = None
+                try:
+                    with pg.transaction():
+                        (total,) = pg.execute("SELECT count(*) FROM records WHERE type = %s",
+                                              (what,)).fetchone()
+                except Exception:  # noqa: BLE001 - heavy count timed out; keep describe fast
+                    total = None
+            finally:
+                pg.execute("SELECT set_config('statement_timeout', '0', true)")
             from operating import ontology_tools_dict
-            summary = ontology_tools_dict.for_type(pg, entry, total)
+            summary = ontology_tools_dict.for_type(pg, entry, total or 0)
             return entry, sample, common, total, summary
 
         got = self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
@@ -2071,7 +2174,28 @@ def _short(value: Any, most: int | None) -> Any:
     return cell
 
 
-def _fitted_type(head: dict[str, Any], total: int, sample: Sequence[Any],
+_DESCRIBE_SKIP_EXACT = frozenset({
+    "handle", "record_id", "description", "label", "subject", "said", "notes",
+    "reason", "message_id", "thread", "customer_po", "tracking_number",
+    "lot_number", "batch_code", "email", "address", "item_name", "name",
+    "receipt_note", "copy_statuses",
+})
+_DESCRIBE_SKIP_SUFFIX = ("_handle", "_number", "_url", "_id")
+_DESCRIBE_MAX_DISTINCT = 200
+
+
+def _describe_skip_col(name: str, distinct: Any = None) -> bool:
+    """Whether ``_describe`` should skip live ``GROUP BY`` value sampling for ``name``:
+    measured high-cardinality columns (``distinct > 200``) and obvious ID/handle/free-text
+    columns rarely carry useful top-N enum values and waste seconds scanning large views."""
+    if isinstance(distinct, (int, float)) and distinct > _DESCRIBE_MAX_DISTINCT:
+        return True
+    if name in _DESCRIBE_SKIP_EXACT or name.endswith(_DESCRIBE_SKIP_SUFFIX):
+        return True
+    return False
+
+
+def _fitted_type(head: dict[str, Any], total: Optional[int], sample: Sequence[Any],
                  values: Mapping[str, list[Any]]) -> dict[str, Any]:
     """``head`` with its sample (``sample``: (handle, label, record_date, fields) rows;
     ``values``: field -> [[value, count], ...] commonest first) cut to fit one response."""
@@ -2082,13 +2206,15 @@ def _fitted_type(head: dict[str, Any], total: int, sample: Sequence[Any],
     while True:
         kept = {k: [[_short(v, most), n] for v, n in vals[:per]] for k, vals in values.items()
                 if not (free and vals and all(n == 1 for _, n in vals))}
-        out = {**head, "sample": {
-            "records_you_can_read": total,
+        sample_block: dict[str, Any] = {
             "rows": [{"handle": h, "label": _cell(lb)[0], "record_date": d,
                       "fields": {k: _short(v, most) for k, v in (f or {}).items()}}
                      for h, lb, d, f in sample[:rows]],
             "commonest_values": kept,
-            "values_read_from": f"the first {TYPE_SAMPLE} records"}}
+            "values_read_from": f"the first {TYPE_SAMPLE} records"}
+        if total is not None:
+            sample_block["records_you_can_read"] = total
+        out = {**head, "sample": sample_block}
         if trimmed:
             out["sample"]["trimmed"] = trimmed
         if not trimmed:
@@ -2293,42 +2419,69 @@ def _decide(pg: Any, grant: Grant) -> dict[str, Any]:
                         "to who is excluded", "use plx.search")
     key = (grant.digest, src, stamp)
     now = time.monotonic()
-    with _DOOR_LOCK:
-        hit = _DOOR.get(key)
-    if hit is not None and now - hit[0] <= DOOR_MAX_AGE_SECONDS and (
-            hit[2] is None or grant.documents()[2] == hit[2]):
+    while True:
         with _DOOR_LOCK:
-            if key in _DOOR:
+            hit = _DOOR.get(key)
+            if hit is not None and now - hit[0] <= DOOR_MAX_AGE_SECONDS and (
+                    hit[2] is None or grant.documents()[2] == hit[2]):
                 _DOOR.move_to_end(key)
-        return hit[1]
-    used: list[str] = []
+                return hit[1]
+            # Single-flight coalescing: when N concurrent requests hit a fresh stamp or
+            # expired door at once, compute door.reader_scope ONCE (~60 ms) instead of N
+            # simultaneous 21 MB biz.access_classes scans locking up the Python GIL.
+            wait_ev = _DOOR_INFLIGHT.get(key)
+            if wait_ev is None:
+                mine_ev = threading.Event()
+                _DOOR_INFLIGHT[key] = mine_ev
+                break
+        wait_ev.wait(timeout=15.0)
+        now = time.monotonic()
+        with _DOOR_LOCK:
+            hit = _DOOR.get(key)
+            if hit is not None and now - hit[0] <= DOOR_MAX_AGE_SECONDS and (
+                    hit[2] is None or grant.documents()[2] == hit[2]):
+                _DOOR.move_to_end(key)
+                return hit[1]
+            if _DOOR_INFLIGHT.get(key) is wait_ev:
+                # Leader timed out without finishing: compute ourselves without blocking forever
+                mine_ev = None
+                break
 
-    def documents() -> tuple[tuple, bool]:
-        # read only for a door with a document-resolved class (its hidden handles)
-        hidden, known, digest = grant.documents()
-        used.append(digest)
-        return hidden, known
-    decided = door.reader_scope(
-        pg, src, audience_keys=grant.keys, marking_sets=grant.sets, held=grant.held,
-        holds_every_doc=grant.every_doc, hidden_docs=documents)
-    # The store's door value keys on what this reader may read, not on the schema-wide
-    # stamp: a rebuild moves that stamp even when this access decision is byte-for-byte
-    # the same. Compute it before _ranges_only drops one encoding of the same allow-lists.
-    access = door.access_mark(decided, used[0] if used else None, grant.digest)
-    if access is not None:
-        decided["access_mark"] = access
-    if _ranges_only(pg):
-        # every guarded view reads the ranges: the int4[] lists of the views made before
-        # them (``door.RANGE_SETTINGS``) are not sent (any view re-created moves the stamp)
-        decided = {**decided, "settings": {
-            k: v for k, v in decided["settings"].items()
-            if k not in door.RANGE_SETTINGS and not k.startswith("plx.u_")}}
-    with _DOOR_LOCK:
-        # (when, the door, the documents' digest it was decided with: None, none read)
-        _DOOR[key] = (now, decided, used[0] if used else None)
-        while len(_DOOR) > DOORS_KEPT:
-            _DOOR.popitem(last=False)
-    return decided
+    try:
+        used: list[str] = []
+
+        def documents() -> tuple[tuple, bool]:
+            # read only for a door with a document-resolved class (its hidden handles)
+            hidden, known, digest = grant.documents()
+            used.append(digest)
+            return hidden, known
+        decided = door.reader_scope(
+            pg, src, audience_keys=grant.keys, marking_sets=grant.sets, held=grant.held,
+            holds_every_doc=grant.every_doc, hidden_docs=documents)
+        # The store's door value keys on what this reader may read, not on the schema-wide
+        # stamp: a rebuild moves that stamp even when this access decision is byte-for-byte
+        # the same. Compute it before _ranges_only drops one encoding of the same allow-lists.
+        access = door.access_mark(decided, used[0] if used else None, grant.digest)
+        if access is not None:
+            decided["access_mark"] = access
+        if _ranges_only(pg):
+            # every guarded view reads the ranges: the int4[] lists of the views made before
+            # them (``door.RANGE_SETTINGS``) are not sent (any view re-created moves the stamp)
+            decided = {**decided, "settings": {
+                k: v for k, v in decided["settings"].items()
+                if k not in door.RANGE_SETTINGS and not k.startswith("plx.u_")}}
+        with _DOOR_LOCK:
+            # (when, the door, the documents' digest it was decided with: None, none read)
+            _DOOR[key] = (time.monotonic(), decided, used[0] if used else None)
+            while len(_DOOR) > DOORS_KEPT:
+                _DOOR.popitem(last=False)
+        return decided
+    finally:
+        if mine_ev is not None:
+            with _DOOR_LOCK:
+                if _DOOR_INFLIGHT.get(key) is mine_ev:
+                    _DOOR_INFLIGHT.pop(key, None)
+            mine_ev.set()
 
 
 def _ranges_only(pg: Any) -> bool:
@@ -2367,6 +2520,18 @@ def _costly_slot(pg: Any) -> None:
     raise _NoSlot()
 
 
+def _door_audience(door: "Door | None", extra: Mapping[str, str] | None) -> tuple[str, ...]:
+    """The reader's audience keys as the door holds them: its grant's, else the comms views'
+    reader setting (``_comms_settings``); none: the reader holds no comms key."""
+    if door is not None:
+        return tuple(k for k in door.grant.keys if k != FULL_KEY)
+    raw = (extra or {}).get("plx.reader_audience")
+    keys = json.loads(raw) if raw else []
+    if not isinstance(keys, list):
+        raise ToolError("integrity", "the reader's audience setting is not a list")
+    return tuple(k for k in keys if isinstance(k, str))
+
+
 def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 person: bool = False, as_role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
@@ -2388,10 +2553,20 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     ``as_role`` False (``SqlTool.comms_search``/``comms_open`` only: this module's fixed
     statements, never a caller's SQL) runs as the store's own role, which reads the text
     index beside the communications views; ``door`` None decides no door (the
-    communications views read no door class: ``extra`` holds their settings)."""
+    communications views read no door class: ``extra`` holds their settings). While
+    row-level security is on (``operating.pg.rls``: the session's switch), such a
+    transaction runs as the reader role instead, so the tables it reads themselves admit only
+    the rows the reader's settings hold; a statement that set the role back is refused."""
     import psycopg
+
+    from operating.crypto import comms
+    from operating.pg import rls
     role = sql_views.PAGE_ROLE if person else sql_views.ROLE
     where = sql_views.page_schema() if person else sql_views.guarded_schema()
+    # comms keys (switch not off, a column taking part): this reader's own pack on this
+    # connection, opened only by this transaction's settings (``comms.attach_door``); the
+    # audience keys are the door's (the comms views' own reader setting when no door)
+    keyed = comms.attach_door(pg, _door_audience(door, extra)) if comms.keys_needed() else {}
     kept = (pg.isolation_level, pg.read_only)
     try:
         # BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY (a read-only one never fails to
@@ -2403,27 +2578,46 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 door.decided = _decide(pg, door.grant)
                 settings.update(door.decided["settings"])
             settings.update(extra or {})
+            settings.update(keyed)
             names = list(settings)
+            # row-level security on: a reader's own-table read runs as the reader role (with
+            # the comms tables under RLS: over the comms units it holds, unless it holds every
+            # one: nothing to narrow)
+            reader_on = not as_role and rls.active(pg)
+            units_on = reader_on and rls.comms_enforced(bv.SCHEMA)
+            reader = rls.READER_ROLE if reader_on and not units_on else None
             local = [*names, "search_path", "statement_timeout", "lock_timeout",
-                     *(["role"] if as_role else [])]
+                     *(["role"] if as_role or reader else [])]
             # plx_ops: the text[] @> / && a guarded view's filter may run before its guard
             # (migration 0051; an absent schema is passed over, the filters then slower)
             values = [*(settings[n] for n in names), where + ", plx_ops, pg_catalog",
-                      str(int(seconds * 1000)), str(int(lock_ms)), *([role] if as_role else [])]
-            pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in local),
-                       [x for pair in zip(local, values) for x in pair])
+                      str(int(seconds * 1000)), str(int(lock_ms)),
+                      *([role] if as_role else [reader] if reader else [])]
+            got = pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in local)
+                             + (f", (SELECT max(unit) FROM {bv.SCHEMA}.comms_units)"
+                                if units_on else ""),
+                             [x for pair in zip(local, values) for x in pair]).fetchone()
+            if units_on:
+                units = rls.held_units(pg, bv.SCHEMA, settings.get(rls.AUDIENCE) or "[]",
+                                       settings.get(rls.MARKS) or "[]", got[-1])
+                if units is not None:
+                    reader = rls.READER_ROLE
+                    pg.execute("SELECT set_config(%s, %s, true), set_config('role', %s, true)",
+                               (rls.UNITS_SETTING, units, reader))
+                    settings[rls.UNITS_SETTING] = units
+                    names.append(rls.UNITS_SETTING)
             got = work(pg)
             row = pg.execute(
                 "SELECT current_user, current_setting('transaction_read_only'), "
                 + ", ".join("current_setting(%s, true)" for _ in names),
                 names).fetchone()
-            if (as_role and row[0] != role) or row[1] != "on" or \
-                    list(row[2:]) != [settings[n] for n in names]:
+            if (as_role and row[0] != role) or (reader and row[0] != reader) or \
+                    row[1] != "on" or list(row[2:]) != [settings[n] for n in names]:
                 raise ToolError("integrity", "the statement changed its own scope; "
                                 "nothing it read is returned")
             if after is None:
                 return got
-            if as_role:
+            if as_role or reader:
                 pg.execute("SET LOCAL ROLE NONE")
             return got, after(pg, got)
     except psycopg.errors.QueryCanceled:
@@ -2487,13 +2681,15 @@ def _first_line(exc: Exception) -> str:
 
 DOORS_KEPT = 256
 # a reader's door is decided again at least this often, whatever the stamp says
-DOOR_MAX_AGE_SECONDS = 120
+# (door.check() still verifies stamp on every query, so any rebuild/revocation invalidates at once)
+DOOR_MAX_AGE_SECONDS = 300
 
 # DOOR v2 reader doors: (grant digest, schema, stamp) -> (when decided, door.reader_scope's
 # answer, the digest of the documents it read: None when it read none)
 _DOOR: "OrderedDict[tuple[str, str, int], tuple[float, dict[str, Any], str | None]]" = \
     OrderedDict()
 _DOOR_LOCK = threading.Lock()
+_DOOR_INFLIGHT: dict[tuple[str, str, int], threading.Event] = {}
 
 
 # the communications views' settings (``SqlTool._comms_settings``): beside the door's, never

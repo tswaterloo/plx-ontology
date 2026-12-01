@@ -249,6 +249,46 @@ class CompactTests(tsp.CaptureCase):
             self.assertEqual(cs.main(["unknown"]), 2)
         self.store = cs.SharePointCaptureStore(self.state)
 
+    def test_duplicate_streamed_blobs_wait_for_all_queued_extractions_before_settle(self):
+        """Regression (2026-11-30): two files sharing a content_sha256 queued together on
+        the extraction pool must not have the first finish() unlink the blob before the
+        second worker calls read_bytes()."""
+        import threading
+        blob = self.state / "shared-blob.bin"
+        blob.write_bytes(b"duplicate-pdf-bytes")
+        gate = threading.Event()
+        settled: list[str] = []
+
+        def slow_read(path, record, *, defer_ocr=False):
+            if record["id"] == "dup-2":
+                gate.wait(timeout=2.0)
+            data = path.read_bytes()
+            return ("extracted", data.decode("utf-8"))
+
+        ex = cs._Extraction(2, slow_read)
+        try:
+            def make_finish(item_id, digest):
+                def finish(_extracted):
+                    if not ex.holds_digest(digest):
+                        blob.unlink()
+                        settled.append(item_id)
+                    if item_id == "dup-1":
+                        gate.set()
+                return finish
+
+            digest = "7e" * 32
+            ex.submit("dup-1", blob, {"id": "dup-1"}, make_finish("dup-1", digest),
+                      digest=digest)
+            ex.submit("dup-2", blob, {"id": "dup-2"}, make_finish("dup-2", digest),
+                      digest=digest)
+            ex.submit("dup-3", blob, {"id": "dup-3"}, make_finish("dup-3", digest),
+                      digest=digest)
+            ex.drain()
+        finally:
+            ex.close()
+        self.assertEqual(settled, ["dup-3"])
+        self.assertFalse(blob.exists())
+
 
 def _zip(members):
     import zipfile

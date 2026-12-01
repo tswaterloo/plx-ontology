@@ -134,6 +134,14 @@ def _ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
 
 
+# Huge line tables whose full wide JSON payloads blow past plx-truth-check's MemoryHigh=3G
+# and swap-thrash under IOSchedulingClass=idle; project only the join key truth_check reads.
+_MIRROR_FIELDS: Mapping[str, tuple[str, ...]] = {
+    SAGE_ORDER_LINE: ("orduniq",),
+    SALES_ORDER_LINE: ("sales_order_id",),
+}
+
+
 def mirror_rows(db: Path, relations: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
     """relation -> ``[{"row", "citation"}]``: the mirror's current rows, read-only (the
     citation form the app cites: ``api://<relation>/<key>@<generation>-<capture>``)."""
@@ -143,12 +151,22 @@ def mirror_rows(db: Path, relations: Sequence[str]) -> dict[str, list[dict[str, 
         generation = meta.get("generation", "")
         out: dict[str, list[dict[str, Any]]] = {}
         for relation in relations:
-            out[relation] = [
-                {"row": json.loads(row), "citation":
-                 f"api://{relation}/{quote(key, safe='')}@{generation}-{capture}"}
-                for key, row, capture in conn.execute(
-                    "SELECT key_json, row_json, capture_id FROM row_current WHERE relation = ?"
-                    " AND deleted_in_source IS NULL", (relation,))]
+            cols = _MIRROR_FIELDS.get(relation)
+            if cols:
+                expr = ", ".join(f"json_extract(row_json, '$.{c}')" for c in cols)
+                out[relation] = [
+                    {"row": dict(zip(cols, vals)),
+                     "citation": f"api://{relation}/{quote(key, safe='')}@{generation}-{capture}"}
+                    for key, capture, *vals in conn.execute(
+                        f"SELECT key_json, capture_id, {expr} FROM row_current WHERE relation = ?"
+                        " AND deleted_in_source IS NULL", (relation,))]
+            else:
+                out[relation] = [
+                    {"row": json.loads(row), "citation":
+                     f"api://{relation}/{quote(key, safe='')}@{generation}-{capture}"}
+                    for key, row, capture in conn.execute(
+                        "SELECT key_json, row_json, capture_id FROM row_current WHERE relation = ?"
+                        " AND deleted_in_source IS NULL", (relation,))]
         return out
     finally:
         conn.close()

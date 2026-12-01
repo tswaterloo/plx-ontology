@@ -3895,7 +3895,8 @@ def ask_prompt(question: str, route: str | None = None) -> str:
 # An evaluation run's own journal directory (``operator_api.workspace.session_journal.
 # isolate_journal``): passed to the host it starts, whose session environment drops it.
 JOURNAL_DIR_ENV = "PLX_WORKBENCH_JOURNAL_DIR"
-EXCLUSION_ENV = ("PLX_EXCLUDED_PEOPLE_OIDS", "PLX_EXCLUDED_PEOPLE_FILE")
+EXCLUSION_ENV = ("PLX_EXCLUDED_PEOPLE_OIDS", "PLX_EXCLUDED_PEOPLE_FILE",
+                 "PLX_EXCLUDED_PEOPLE_CLEAR")
 # The configured full readers (``employee_permissions.FULL_READERS_ENV``): the host decides
 # the session's reader as the API does, so it reads them too.
 FULL_READERS_ENV = ("PLX_FULL_READERS",)

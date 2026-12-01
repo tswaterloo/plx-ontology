@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { resetSessionCaches } from "./session-cache";
-import { readAhead, useRead } from "./use-read";
+import { forgetKeptReads, readAhead, registerFreshPeeker, useRead } from "./use-read";
 
 function Page({ load }: { load: (s: AbortSignal) => Promise<string> }) {
   const { data, error } = useRead<string>("page", load);
@@ -64,5 +64,20 @@ describe("useRead (stale while revalidate)", () => {
     await act(async () => next.resolve("first"));
     expect(screen.getByText("first")).toBeInTheDocument();
     expect(load).not.toHaveBeenCalled();
+  });
+
+  it("synchronously hydrates frame 0 from registered fresh peeker without flashing loading or double-fetching", async () => {
+    forgetKeptReads();
+    registerFreshPeeker((k) => (k === "page" ? { value: "instant-cached", at: Date.now(), fresh: true } : null));
+    try {
+      const load = vi.fn(() => Promise.resolve("from-network"));
+      render(<Page load={load} />);
+      expect(screen.getByText("instant-cached")).toBeInTheDocument();
+      await act(async () => undefined);
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      registerFreshPeeker(null);
+      forgetKeptReads();
+    }
   });
 });

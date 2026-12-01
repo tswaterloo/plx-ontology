@@ -593,8 +593,11 @@ class Routine(Base):
         item["body"]["prepared"]["draft"]["to"] = [{"address": "someone@elsewhere.example"}]
         self.assertEqual(self.status_of(item, env)[0], ("not_routine", ["unknown_domain"]))
         item["body"]["prepared"]["draft"]["to"] = [
-            {"address": f"p{n}@customer.example"} for n in range(4)]
-        self.assertEqual(self.status_of(item, env)[0], ("not_routine", ["recipients:4"]))
+            {"address": f"p{n}@customer.example"} for n in range(5)]
+        self.assertNotEqual(self.status_of(item, env)[0][0], "not_routine")
+        item["body"]["prepared"]["draft"]["to"] = [
+            {"address": f"p{n}@customer.example"} for n in range(11)]
+        self.assertEqual(self.status_of(item, env)[0], ("not_routine", ["recipients:11"]))
 
     def test_a_draft_with_a_blank_for_the_person_is_never_sent_by_itself(self):
         """A reply drafted with a [blank] only the person can fill (the Assist drafter's

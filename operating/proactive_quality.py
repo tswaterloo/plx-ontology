@@ -158,8 +158,11 @@ COMPARED = (
 STALE_HOURS = 48
 STALE_HIGH_HOURS = 24 * 7
 SOURCE_WORDS = {"portal_api": "Portal", "bc": "Business Central", "graph_mail": "mail",
-                "sharepoint": "SharePoint", "mission_control": "Mission Control",
-                "teams": "Teams", "meetings": "meetings", "original": "original files"}
+                "mail": "mail", "mail_priority": "mail", "mail_backlog": "mail",
+                "sharepoint": "SharePoint", "sharepoint_lists": "SharePoint",
+                "mission_control": "Mission Control", "mc": "Mission Control",
+                "teams": "Teams", "meetings": "meetings", "meetings_calendar": "meetings",
+                "original": "original files"}
 
 
 # The Portal serves the FileMaker and Sage books beside its own (``portal.fm_customer``,
@@ -205,17 +208,31 @@ def _bindings(st: Any, types: Sequence[str]) -> dict[str, tuple[str, str]]:
         "(SELECT value FROM json_each(?))", (json.dumps(list(types)),))})
 
 
+_BRANCH_CODE_RE = re.compile(r"^([a-z]{3,})[-_ ]?(\d+)$")
+
+
 def _sibling(props_a: Mapping[str, list], props_b: Mapping[str, list]) -> bool:
     """Two accounts of one system that are siblings, not copies: each states a different
-    currency (a per-currency vendor account), or one's code is the other's with a suffix
-    (``C100`` and ``C100-2``: a location or bill-to account)."""
+    currency (a per-currency vendor account), one's code is the other's with a suffix
+    (``C100`` and ``C100-2``: a location or bill-to account), or both share a 3+ letter
+    company code stem with different trailing location numbers (``UNIS06`` and ``UNIS12``,
+    ``MOTI03`` and ``MOTI07``; generic 1-letter sequences like ``C10442`` and ``C20917``
+    are never treated as siblings)."""
     cur = [{_text(r).casefold() for r in _said(p, ("currency",))} for p in (props_a, props_b)]
     if all(cur) and not cur[0] & cur[1]:
         return True
     codes = [{_text(r).casefold() for r in _said(p, ("code", "erp_code"))}
              for p in (props_a, props_b)]
-    return any(x != y and (y.startswith(x) or x.startswith(y))
-               for x in codes[0] for y in codes[1])
+    for x in codes[0]:
+        for y in codes[1]:
+            if x == y:
+                continue
+            if y.startswith(x) or x.startswith(y):
+                return True
+            mx, my = _BRANCH_CODE_RE.match(x), _BRANCH_CODE_RE.match(y)
+            if mx and my and mx.group(1) == my.group(1) and mx.group(2) != my.group(2):
+                return True
+    return False
 
 
 def _text(row: Mapping[str, Any] | None) -> str:
@@ -667,7 +684,8 @@ def twin_disagreement(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 label = next((_text(r) for m in members
                               for r in [pb._one(_said(found[m]["props"], (p,)))
                                         for p in LABEL_PROPS] if r), "")
-                field = prop.replace("_", " ")
+                clean_prop = prop[3:] if prop.startswith(("bc_", "fm_", "mc_")) else prop
+                field = clean_prop.replace("_", " ")
                 rows = [row for _v, row, _m in sides.values()]
                 finance = pb.FINANCE if prop in spec.amounts else None
                 made = gap(DISAGREE, DISAGREE_RULE, top, spec.type, prop,

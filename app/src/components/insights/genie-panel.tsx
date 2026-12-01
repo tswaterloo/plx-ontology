@@ -1,15 +1,12 @@
 "use client";
 
 import {
-  ArrowUpRight,
-  Bell,
-  Clock,
   ExternalLink,
   FileSpreadsheet,
   FileText,
   Mail,
   Trash2,
-} from "lucide-react";
+} from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getAllFeedback, getFeedback, setFeedbackStatus } from "@/lib/api";
@@ -19,21 +16,23 @@ import { formatDateTime } from "@/lib/format";
 import type { FeedbackEntry, FeedbackStatus, InsightInfo, InsightList } from "@/lib/types";
 
 export interface SavedAnswerPageSummary {
-  page_id: string;
+  id?: string;
+  page_id?: string;
   title: string;
   summary?: string | null;
   question?: string | null;
   created_at?: string | null;
   tile_count?: number;
+  items?: InsightInfo[];
 }
 
 /**
  * Proactive Monitors & Saved Executive Briefs section (legacy export retained for compatibility).
  */
 export function MonitorsAndBriefsPanel({
-  list,
-  monitorLine,
-  onJumpToTile,
+  list: _list,
+  monitorLine: _monitorLine,
+  onJumpToTile: _onJumpToTile,
 }: {
   list: InsightList;
   monitorLine: (item: InsightInfo) => string;
@@ -41,10 +40,6 @@ export function MonitorsAndBriefsPanel({
 }) {
   const [pages, setPages] = useState<SavedAnswerPageSummary[] | null>(null);
   const [pagesError, setPagesError] = useState<string | null>(null);
-  const [watchPrompt, setWatchPrompt] = useState("");
-
-  const activeMonitors = list.items.filter((i) => i.saved && i.schedule);
-  const pinnedCharts = list.items.filter((i) => i.saved);
 
   useEffect(() => {
     const ctl = new AbortController();
@@ -67,108 +62,16 @@ export function MonitorsAndBriefsPanel({
         credentials: "same-origin",
       });
       if (r.ok) {
-        setPages((prev) => (prev ?? []).filter((p) => p.page_id !== pageId));
+        setPages((prev) => (prev ?? []).filter((p) => (p.id ?? p.page_id) !== pageId));
       }
     } catch {
       // ignore transient error
     }
   };
 
-  const trimmedWatch = watchPrompt.trim();
-
   return (
-    <div className="space-y-8" data-testid="monitors-tab-panel">
-      <section className="space-y-4" aria-label="Proactive monitors">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">
-              Scheduled alerts &amp; watches
-            </h2>
-            <p className="text-[12.5px] text-muted">
-              Pinned charts that run on a schedule as you and surface threshold crossings on Home.
-            </p>
-          </div>
-          <span className="text-[12px] text-muted tabular-nums">
-            {activeMonitors.length} active · {pinnedCharts.length} saved
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-bg p-2 focus-within:border-border-strong">
-          <Bell className="ml-1 size-4 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
-          <input
-            type="text"
-            value={watchPrompt}
-            onChange={(e) => setWatchPrompt(e.target.value)}
-            placeholder="Tell me when USD monthly revenue drops under 400k, or late POs exceed 15"
-            aria-label="Create proactive monitor"
-            className="min-w-[220px] flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint"
-          />
-          {trimmedWatch.length > 2 ? (
-            <Link
-              prefetch={false}
-              href={`/ask?q=${encodeURIComponent(`Tell me when ${trimmedWatch}`)}`}
-              className="inline-flex h-7 items-center gap-1 rounded-md bg-fg px-3 text-[12px] font-medium text-bg hover:opacity-90"
-            >
-              Set up in Ask
-              <ArrowUpRight className="size-3" strokeWidth={2} aria-hidden />
-            </Link>
-          ) : (
-            <span className="inline-flex h-7 items-center rounded-md border border-border px-3 text-[12px] font-medium text-faint">
-              Set up in Ask
-            </span>
-          )}
-        </div>
-
-        {activeMonitors.length === 0 ? (
-          <p className="text-[13px] text-muted">
-            No scheduled monitors active yet. Pin any chart from Ask, then click Schedule on the tile to run it hourly, daily, or on a numeric threshold.
-          </p>
-        ) : (
-          <div className="overflow-x-auto border-t border-border/80">
-            <table className="w-full border-collapse text-left text-[12.5px]">
-              <thead className="border-b border-border text-[11.5px] text-muted">
-                <tr>
-                  <th className="py-2 pr-3 font-medium">Monitor</th>
-                  <th className="px-3 py-2 font-medium">Rule</th>
-                  <th className="px-3 py-2 font-medium">Last run</th>
-                  <th className="py-2 pl-3 text-right font-medium">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {activeMonitors.map((it) => (
-                  <tr key={it.id} className="hover:bg-hover/40">
-                    <td className="py-2.5 pr-3">
-                      <button
-                        type="button"
-                        onClick={() => onJumpToTile(it.id)}
-                        className="inline-flex items-center gap-2 font-medium text-fg hover:underline cursor-pointer"
-                      >
-                        <Clock className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
-                        <span>{it.title}</span>
-                      </button>
-                    </td>
-                    <td className="px-3 py-2.5 text-muted">{monitorLine(it)}</td>
-                    <td className="px-3 py-2.5 text-[12px] text-faint tabular-nums">
-                      {it.last_run ? formatDateTime(it.last_run) : "Pending next run"}
-                    </td>
-                    <td className="py-2.5 pl-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onJumpToTile(it.id)}
-                        className="inline-flex h-7 items-center rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg hover:border-border-strong hover:bg-hover cursor-pointer"
-                      >
-                        Open tile
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      <div className="grid grid-cols-1 gap-8 border-t border-border pt-6 lg:grid-cols-12">
+    <div className="space-y-6" data-testid="saved-briefs-panel">
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         <section className="space-y-3 lg:col-span-7" aria-label="Saved report pages">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -193,8 +96,11 @@ export function MonitorsAndBriefsPanel({
             </p>
           ) : (
             <ul className="divide-y divide-border/70 border-t border-border/70">
-              {(pages ?? []).map((p) => (
-                <li key={p.page_id} className="flex items-start justify-between gap-3 py-2.5">
+              {(pages ?? []).map((p) => {
+                const pid = p.id ?? p.page_id ?? p.title;
+                const count = p.tile_count ?? p.items?.length ?? 0;
+                return (
+                <li key={pid} className="flex items-start justify-between gap-3 py-2.5">
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-2">
                       <FileText className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} aria-hidden />
@@ -202,20 +108,21 @@ export function MonitorsAndBriefsPanel({
                     </div>
                     {p.summary && <p className="pl-5 text-[12px] leading-4 text-muted">{p.summary}</p>}
                     <p className="pl-5 text-[11.5px] text-faint tabular-nums">
-                      {p.tile_count ? `${p.tile_count} charts` : "Report"}
+                      {count ? `${count} ${count === 1 ? "chart" : "charts"}` : "Report"}
                       {p.created_at ? ` · ${formatDateTime(p.created_at)}` : ""}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => void deletePage(p.page_id)}
+                    onClick={() => void deletePage(pid)}
                     aria-label={`Delete report ${p.title}`}
                     className="inline-flex size-7 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-late cursor-pointer"
                   >
                     <Trash2 className="size-3.5" strokeWidth={2} aria-hidden />
                   </button>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </section>

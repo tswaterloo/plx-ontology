@@ -122,7 +122,7 @@ describe("Data health on Watching", () => {
     expect(screen.getByTestId("data-health-count-order_without_customer_po")).toHaveTextContent("Hidden from you");
     expect(screen.getByTestId("data-health-hidden-order_without_customer_po")).toHaveTextContent("166 on records your access doesn");
     expect(screen.getByTestId("data-health-order_without_customer_po")).not.toHaveTextContent("None");
-    expect(screen.getByTestId("data-health-off")).toHaveTextContent("source not updated lately");
+    expect(screen.getByTestId("data-health-off")).toHaveTextContent(/source not updated lately/i);
     // the Data health tab is its own view: no alert figures, no What fired
     expect(screen.queryByTestId("watching-figures")).toBeNull();
     expect(screen.queryByRole("heading", { name: "What fired" })).toBeNull();
@@ -138,6 +138,8 @@ describe("Data health on Watching", () => {
     // zero counters are not drawn
     expect(screen.queryByText("Firing now")).toBeNull();
     expect(screen.queryByText("Kinds firing")).toBeNull();
+    // single Home back link (no duplicate breadcrumb bar)
+    expect(screen.getAllByRole("link", { name: /^Home$/i })).toHaveLength(1);
     spy.mockRestore();
     api.health = null;
   });

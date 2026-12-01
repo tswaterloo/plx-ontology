@@ -373,11 +373,26 @@ def _when_free(open_: Callable[[], Any], seconds: float | None = None) -> Any:
             pause = min(pause * 2, 1.0)
 
 
-def connect(dsn: str | None = None, **kwargs: Any) -> psycopg.Connection:
+def connect(dsn: str | None = None, *, attach_keys: bool = True,
+            **kwargs: Any) -> psycopg.Connection:
     """A new connection (``application_name``: ``app_name``), waiting for a slot while
-    the server or the role is at its connection limit (``when_free``)."""
-    return when_free(lambda: psycopg.connect(
+    the server or the role is at its connection limit (``when_free``). In a writer process
+    (``operating.crypto.comms.key_role``: builds, delta, capture writers) with comms keys
+    needed, the session gets the database-open key that opens and seals message text in the
+    database (``attach``; ``attach_keys`` False: the key table's own connection). A reader
+    process's connections (the API's pools) get no key here: the permission door loads the
+    reader's own pack when it reads (``comms.attach_door``)."""
+    conn = when_free(lambda: psycopg.connect(
         dsn or config.dsn(), application_name=app_name("plx-workbench"), **kwargs))
+    if attach_keys:
+        from operating.crypto import comms
+        try:
+            if comms.keys_needed() and comms.key_role() == "writer":
+                comms.attach(conn)
+        except BaseException:
+            conn.close()
+            raise
+    return conn
 
 
 class PoolTimeout(RuntimeError):

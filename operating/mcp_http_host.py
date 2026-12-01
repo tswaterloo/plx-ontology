@@ -193,9 +193,22 @@ class McpHttpHost:
         origin = headers.get("origin")
         if origin is not None and origin not in self.allowed_origins:
             return _json(403, {"error": {"code": "origin_refused"}})
+        cors_headers = (
+            {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version",
+                "Access-Control-Expose-Headers": "Mcp-Session-Id, Mcp-Protocol-Version",
+                "Vary": "Origin",
+            }
+            if origin is not None
+            else {}
+        )
+        if method == "OPTIONS":
+            return 204, {"Allow": "GET, POST, DELETE, OPTIONS", **cors_headers}, b""
         if method not in ("POST", "DELETE"):
             return _json(405, {"error": {"code": "method_not_allowed"}},
-                         {"Allow": "POST, DELETE"})
+                         {"Allow": "POST, DELETE, OPTIONS", **cors_headers})
         try:
             session = self.authenticate(headers)
         except EntraTokenRefused as refusal:

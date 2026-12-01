@@ -1,18 +1,24 @@
 "use client";
 
-import { BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, CornerDownRight, Download, FileText, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2 } from "lucide-react";
+import { BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
+import { pinToHome } from "@/lib/home-pins";
+import { tableToMarkdown } from "@/lib/ask-port";
+import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton } from "./ask-answer-actions";
+import { AskDisplaySwitcher } from "./ask-display-switcher";
+import type { AskDisplayFormatId } from "@/lib/ask-commands";
+import { chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, plural } from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
 import { parseMarkdown } from "@/lib/markdown";
 import { savedUser, toggleSaved, useSaved } from "@/lib/saved";
-import type { Answer, StatementRead } from "@/lib/types";
-import { readStatement, saveInsight, saveMemory } from "@/lib/api";
+import type { ActionResult, Answer, CardActionOffer, EmailDraftPrepared, StatementRead } from "@/lib/types";
+import { getSharePointFolders, prepareEmailDraft, readStatement, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem, type SharePointFolderInfo } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { saveCsv } from "@/components/charts/export";
 import { ShowWork } from "./query-work";
-import { EmailDraftButton } from "./email-draft-button";
+import { ActionDialog } from "./card-actions";
 import { ExcelExportButton } from "./excel-export-button";
 import { DefinitionLines } from "./definition-lines";
 import { AnswerCharts, pinChartSpec, type AskChart, withoutChartBlocks } from "./answer-chart";
@@ -22,8 +28,13 @@ import { WorkItems } from "./work-items";
 import { Feedback } from "./feedback";
 import { PreparedChanges } from "./prepared-change";
 import { ProposalCards } from "./proposal-cards";
-import { inlines } from "@/lib/markdown";
-import { Inlines, RichText, checked } from "./rich-text";
+import { SharePointUploadPopover } from "./artifacts/sharepoint-upload-popover";
+import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts/artifacts-studio";
+import { ErrorNotice } from "./ui/notice";
+import { useViewingAs } from "./view-as";
+import { inlines, splitTables, type Segment } from "@/lib/markdown";
+export { splitTables, type Segment };
+import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
 
 export type Cited = NonNullable<Answer["cited"]>[number];
 
@@ -47,6 +58,47 @@ export interface CanvasArtifact {
   summary?: string;
 }
 
+const ARTIFACT_LEAD_FILLER = /^(?:please\s+|can\s+you\s+|could\s+you\s+|show\s+me\s+|tell\s+me\s+(?:about\s+)?|give\s+me\s+|list\s+(?:all\s+)?|find\s+(?:all\s+)?|check\s+(?:on\s+)?)/i;
+
+function cleanArtifactTitle(raw: string | null | undefined, fallback: string, fromQuestion = false): string {
+  const text = (raw || "").trim();
+  if (!text) return fallback;
+  let cleaned = text.replace(/^Focus\s+on\s+[^:]+:\s*/i, "").replace(/\s+/g, " ").trim();
+  if (fromQuestion) {
+    const firstBreak = cleaned.search(/[?!.]\s+/);
+    if (firstBreak >= 10) cleaned = cleaned.slice(0, firstBreak).trim();
+    cleaned = cleaned.replace(ARTIFACT_LEAD_FILLER, "").replace(/[?!.]+$/, "").trim();
+    // Collapse verbose multi-clause prompts (e.g. "Soapbox shipments and vendor discussions with ...") into the leading topic.
+    if (cleaned.length > 44) {
+      const clause = cleaned.split(/\s+(?:and|with|about|where|that|which)\s+/i)[0]?.trim();
+      if (clause && clause.length >= 10) cleaned = clause;
+    }
+  }
+  if (!cleaned) return fallback;
+  const maxLen = fromQuestion ? 44 : 56;
+  if (cleaned.length > maxLen) {
+    const cut = cleaned.slice(0, maxLen);
+    const space = cut.lastIndexOf(" ");
+    cleaned = (space >= 12 ? cut.slice(0, space) : cut).replace(/[,;:\-?!.]+$/, "").trim();
+  }
+  if (!cleaned) return fallback;
+  return cleaned[0].toUpperCase() + cleaned.slice(1);
+}
+
+function filterHiddenTableColumns(
+  head: string[],
+  rows: (string | null)[][],
+): { head: string[]; rows: (string | null)[][] } {
+  const keep = head
+    .map((h, i) => (isHiddenColumn(h, rows, i) ? -1 : i))
+    .filter((i) => i >= 0);
+  if (keep.length === 0 || keep.length === head.length) return { head, rows };
+  return {
+    head: keep.map((i) => head[i]),
+    rows: rows.map((r) => keep.map((i) => r[i] ?? null)),
+  };
+}
+
 /** Pure: extract side-panel deliverable artifacts (charts, structured tables, generated documents) from an answer. */
 export function artifactsFromAnswer(
   answer: Answer | undefined,
@@ -58,6 +110,7 @@ export function artifactsFromAnswer(
   const activeCharts = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
   const cited = answer?.cited ?? [];
   const q = (answer?.question || question || "Workbench result").trim();
+  const shortQ = cleanArtifactTitle(q, "Workbench result", true);
   const summary = answer?.direct_answer ?? "";
 
   if (activeCharts.length > 0) {
@@ -71,7 +124,7 @@ export function artifactsFromAnswer(
     out.push({
       id: `${turnId}:chart`,
       kind: "chart",
-      title: first.title || q,
+      title: cleanArtifactTitle(first.title, shortQ),
       subtitle: subtitleParts.join(" · "),
       question: q,
       charts: activeCharts,
@@ -82,34 +135,35 @@ export function artifactsFromAnswer(
     const dataSource = cited.find((t) => (t.columns ?? []).length > 0 && (t.rows ?? []).length > 0);
     const mdTable = !dataSource && summary ? splitTables(summary).find((s) => s.kind === "table") : undefined;
     if (dataSource) {
-      const dsRows = dataSource.rows ?? [];
+      const cleanDs = filterHiddenTableColumns(dataSource.columns ?? [], dataSource.rows ?? []);
       out.push({
         id: `${turnId}:table`,
         kind: "table",
-        title: dataSource.about || q,
-        subtitle: `Data table · ${plural(dataSource.records || dsRows.length, "row")}`,
+        title: cleanArtifactTitle(dataSource.about, shortQ),
+        subtitle: `Data table · ${plural(dataSource.records || cleanDs.rows.length, "row")}`,
         question: q,
         table: {
-          head: dataSource.columns ?? [],
-          rows: dsRows,
+          head: cleanDs.head,
+          rows: cleanDs.rows,
           sql: dataSource.query ?? null,
           asOf: dataSource.as_of ?? null,
           totalRows: dataSource.records,
-          truncated: dsRows.length < dataSource.records,
+          truncated: cleanDs.rows.length < dataSource.records,
         },
         cited,
         summary,
       });
     } else if (mdTable && mdTable.kind === "table" && mdTable.rows.length > 0) {
+      const cleanMd = filterHiddenTableColumns(mdTable.head, mdTable.rows);
       out.push({
         id: `${turnId}:table`,
         kind: "table",
-        title: q,
-        subtitle: `Data table · ${plural(mdTable.rows.length, "row")}`,
+        title: shortQ,
+        subtitle: `Data table · ${plural(cleanMd.rows.length, "row")}`,
         question: q,
         table: {
-          head: mdTable.head,
-          rows: mdTable.rows,
+          head: cleanMd.head,
+          rows: cleanMd.rows,
         },
         cited,
         summary,
@@ -136,40 +190,6 @@ export function artifactsFromAnswer(
   return out;
 }
 
-/** One piece of an answer: prose, or a Markdown table the answer wrote. */
-export type Segment = { kind: "text"; text: string } | { kind: "table"; head: string[]; rows: string[][] };
-
-const ROW = /^\s*\|.*\|\s*$/;
-const RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
-
-function cells(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
-}
-
-/** Pure: the answer's text with each Markdown table (a header row, a rule row, body rows) taken out as a table. */
-export function splitTables(text: string): Segment[] {
-  const lines = text.split("\n");
-  const out: Segment[] = [];
-  let prose: string[] = [];
-  const flush = () => {
-    if (prose.join("\n").trim()) out.push({ kind: "text", text: prose.join("\n").trim() });
-    prose = [];
-  };
-  for (let i = 0; i < lines.length; i++) {
-    if (ROW.test(lines[i]) && i + 1 < lines.length && RULE.test(lines[i + 1])) {
-      flush();
-      const head = cells(lines[i]);
-      const rows: string[][] = [];
-      i += 2;
-      while (i < lines.length && ROW.test(lines[i])) rows.push(cells(lines[i++]));
-      i--;
-      out.push({ kind: "table", head, rows });
-    } else prose.push(lines[i]);
-  }
-  flush();
-  return out;
-}
-
 /** Pure: how many records the Sources line opens to. */
 export function sourceCount(cited: Cited[] | null | undefined): number {
   return (cited ?? []).reduce((n, t) => n + t.records, 0);
@@ -191,54 +211,100 @@ const numericColumn = (rows: (string | null)[][], j: number) => {
   return nonMissing.length > 0 && nonMissing.every((c) => NUMBER_CELL.test(c));
 };
 
-function Table({ head, rows, caption, written = false, exportTitle, sql, asOf, totalRows, truncated }: {
+function Table({ head: rawHead, rows: rawRows, caption, written = false, exportTitle, sql, asOf, totalRows, truncated }: {
   head: string[]; rows: (string | null)[][]; caption?: ReactNode; written?: boolean;
   exportTitle?: string; sql?: string | null; asOf?: string | null;
   totalRows?: number | null; truncated?: boolean;
 }) {
-  const cell = (text: string) => (written ? <Inlines xs={inlines(text)} /> : checked(text));
+  const filtered = useMemo(
+    () => (written ? { head: rawHead, rows: rawRows } : filterHiddenTableColumns(rawHead, rawRows)),
+    [rawHead, rawRows, written],
+  );
+  const head = filtered.head;
+  const rows = filtered.rows;
+  const labels = head.map((h) => (written ? h : colLabel(h)));
+  const ids = labels.map((h) => isIdColumn(h));
+  const monthCols = useMemo(
+    () => (written ? head.map(() => false) : head.map((h, j) => isMonthStartColumn(h, rows, j))),
+    [head, rows, written],
+  );
+  const cell = (text: string, j: number) =>
+    ids[j] && isRecordNumber(text)
+      ? <RecordCell value={text.replace(/\*\*/g, "").trim()} kind={labels[j]} />
+      : written
+        ? <Inlines xs={inlines(text)} />
+        : checked(formatCellValue(text, head[j], { monthOnly: monthCols[j] }));
   // a long table shows its first rows and "Show all N rows" opens the rest
   const [all, setAll] = useState(false);
-  const right = head.map((_, j) => numericColumn(rows, j));
+  const [copiedTable, setCopiedTable] = useState(false);
+  // record numbers read left like names; amounts and counts line up on the right
+  const right = head.map((_, j) => !ids[j] && numericColumn(rows, j));
   const shown = all ? rows : rows.slice(0, FIRST_ROWS); // guard-ok: the first rows; the control below shows all
   const tabTitle = exportTitle || (typeof caption === "string" ? caption : "Table");
+  const copyTable = async () => {
+    const md = tableToMarkdown(labels, rows, typeof caption === "string" ? caption : null);
+    if (!md) return;
+    try {
+      await navigator.clipboard?.writeText(md);
+      setCopiedTable(true);
+      window.setTimeout(() => setCopiedTable(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
   return (
-    <div className="max-w-full overflow-x-auto lg:-mx-4 lg:px-4">
-      <table className="w-full border-collapse text-[13.5px]">
-        {caption && <caption className="border-b border-border py-1.5 text-left text-[12px] text-muted">{caption}</caption>}
-        <thead>
-          <tr className="border-b border-border-strong">
-            {head.map((h, i) => (
-              <th key={i} className={`px-2.5 py-2 first:pl-0 last:pr-0 text-[11px] font-medium uppercase tracking-[0.04em] text-faint whitespace-nowrap ${right[i] ? "text-right" : "text-left"}`}>
-                {written ? <Inlines xs={inlines(h)} /> : h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {shown.map((r, i) => (
-            <tr key={i} className="border-b border-border/70 last:border-0 hover:bg-hover/40">
-              {head.map((_, j) => {
-                const raw = (r[j] ?? "").replace(/\*\*/g, "").trim();
-                const nowrap = right[j] || NOWRAP_CELL.test(raw);
-                return (
-                  <td key={j} className={`px-2.5 py-2 first:pl-0 last:pr-0 align-top tabular-nums${right[j] ? " text-right" : ""}${nowrap ? " whitespace-nowrap" : ""}`}>
-                    {cell(r[j] ?? "")}
-                  </td>
-                );
-              })}
+    <div className="ask-table-card min-w-0 max-w-full overflow-hidden rounded-xl border border-border/60 bg-surface/25 px-3 py-1.5">
+      <div className="table-scroll max-w-full overflow-x-auto pb-0.5">
+        <table className="answer-table w-full border-collapse text-[14px] [overflow-wrap:normal]">
+          {caption && <caption className="pb-2 text-left text-[13px] text-muted">{caption}</caption>}
+          <thead>
+            <tr className="border-b border-border-strong">
+              {head.map((h, i) => (
+                <th key={i} className={`px-2.5 py-2 first:pl-0 last:pr-2 text-[13px] font-medium text-muted whitespace-nowrap ${right[i] ? "text-right" : "text-left"}`}>
+                  {written ? <Inlines xs={inlines(h)} /> : labels[i]}
+                </th>
+              ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
-      {(rows.length > FIRST_ROWS || (!written && rows.length > 0)) && (
-        <div className="flex flex-wrap items-center gap-x-3 border-t border-border py-2">
+          </thead>
+          <tbody>
+            {shown.map((r, i) => (
+              <tr key={i} className="border-b border-border/70 last:border-0 hover:bg-hover/40">
+                {head.map((_, j) => {
+                  const raw = (r[j] ?? "").replace(/\*\*/g, "").trim();
+                  const nowrap = right[j] || NOWRAP_CELL.test(raw);
+                  return (
+                    <td key={j} className={`px-2.5 py-2.5 first:pl-0 last:pr-2 align-top tabular-nums${right[j] ? " text-right" : ""}${nowrap ? " whitespace-nowrap" : " min-w-0"}`}>
+                      {cell(r[j] ?? "", j)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 py-1.5">
           {rows.length > FIRST_ROWS && (
-            <button type="button" className="cursor-pointer text-[12px] font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg" aria-expanded={all} onClick={() => setAll((a) => !a)}>
+            <button type="button" className="mr-1 cursor-pointer text-[12px] font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg" aria-expanded={all} onClick={() => setAll((a) => !a)}>
               {all ? "Show fewer rows" : `Show all ${rows.length.toLocaleString("en-US")} rows`}
             </button>
           )}
-          {!written && rows.length > 0 && (
+          <button
+            type="button"
+            onClick={() => void copyTable()}
+            className={UTIL_BTN}
+            data-testid="table-copy-md-btn"
+            title="Copy table as Markdown"
+          >
+            {copiedTable ? (
+              <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+            ) : (
+              <Copy className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+            )}
+            <span>{copiedTable ? "Copied" : "Copy"}</span>
+          </button>
+          {!written && (
             <>
               <button
                 type="button"
@@ -301,7 +367,7 @@ function SourceProfile({ t }: { t: Cited }) {
         {views.length > 0 && (
           <div className="flex items-baseline gap-1.5">
             <dt className="text-faint">Sources consulted</dt>
-            <dd className="text-fg">{views.join(", ")}</dd>
+            <dd className="text-fg">{views.map((v) => colLabel(v)).join(", ")}</dd>
           </div>
         )}
       </dl>
@@ -317,7 +383,7 @@ function SourcesCoverage({ coverage, notFound }: { coverage: NonNullable<Answer[
   if (coverage.length === 0 && notFound.length === 0) return null;
   return (
     <div className="space-y-1.5 rounded-lg border border-border/70 bg-surface/50 px-3 py-2 text-[12px]" data-testid="sources-coverage">
-      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">Coverage</p>
+      <p className="proof-label">Coverage</p>
       {coverage.length > 0 && (
         <ul className="space-y-1 text-fg">
           {coverage.map((p, i) => (
@@ -422,7 +488,7 @@ function renderProseWithInlineCharts(
   while ((match = CHART_TOKEN.exec(text)) !== null) {
     const before = text.slice(last, match.index).trim();
     if (before) {
-      parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(before)} className="space-y-2 text-[15px] leading-relaxed" />);
+      parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(before)} rawText={before} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
     }
     const idx = Number(match[1]);
     if (Number.isInteger(idx) && idx >= 0 && idx < charts.length && !placed.has(idx)) {
@@ -433,9 +499,34 @@ function renderProseWithInlineCharts(
   }
   const after = text.slice(last).trim();
   if (after) {
-    parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(after)} className="space-y-2 text-[15px] leading-relaxed" />);
+    parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(after)} rawText={after} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
   }
   return parts;
+}
+
+/** Pure: a written table that only repeats a chart's own rows (one row per point, one column per
+ *  series beside the label). The chart's card shows those rows under Table, so it is not shown twice. */
+export function sameAsChart(head: string[], rows: string[][], charts: AskChart[]): boolean {
+  return charts.some((c) => !c.panels?.length && c.kind !== "table" && c.labels.length >= 2 && rows.length === c.labels.length
+    && head.length === c.series.length + 1
+    && rows.every((r, i) => sameLabel(r[0], c.labels[i])));
+}
+const norm = (v: unknown) => String(v ?? "").trim().toLowerCase().replace(/[*_`]/g, "");
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+/** The month a label names (1 to 12), from "Mar", "March 2026", "2026-03" or a bare "3". */
+function monthOf(v: string): number | null {
+  const w = MONTHS.findIndex((m) => v.startsWith(m));
+  if (w >= 0) return w + 1;
+  const iso = /^\d{4}-(\d{2})/.exec(v);
+  if (iso) return Number(iso[1]);
+  return /^\d{1,2}$/.test(v) && Number(v) >= 1 && Number(v) <= 12 ? Number(v) : null;
+}
+function sameLabel(a: unknown, b: unknown): boolean {
+  const x = norm(a), y = norm(b);
+  if (!x || !y) return false;
+  if (x === y || x.startsWith(y) || y.startsWith(x)) return true;
+  const mx = monthOf(x), my = monthOf(y);
+  return mx != null && mx === my;
 }
 
 export function AnswerText({
@@ -454,9 +545,9 @@ export function AnswerText({
 
   if (allCharts.length === 0) {
     return (
-      <div className={muted ? "space-y-3 text-muted" : "space-y-3"} data-testid="simple-answer-text">
+      <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
         {segments.map((s, i) =>
-          s.kind === "table" ? <Table key={i} head={s.head} rows={s.rows} written /> : <RichText key={i} blocks={parseMarkdown(s.text)} className="space-y-2 text-[15px] leading-relaxed" />,
+          s.kind === "table" ? <Table key={i} head={s.head} rows={s.rows} written /> : <RichText key={i} blocks={parseMarkdown(s.text)} rawText={s.text} linkRecords className="space-y-2 text-[15px] leading-relaxed" />,
         )}
       </div>
     );
@@ -489,7 +580,8 @@ export function AnswerText({
         nodes.push(chartBlock);
         inserted = true;
       }
-      nodes.push(<Table key={`seg-${i}`} head={s.head} rows={s.rows} written />);
+      // the same rows the chart draws are already a click away in its card's Table view
+      if (!sameAsChart(s.head, s.rows, allCharts)) nodes.push(<Table key={`seg-${i}`} head={s.head} rows={s.rows} written />);
       return;
     }
 
@@ -514,18 +606,19 @@ export function AnswerText({
     const blocks = parseMarkdown(s.text);
     if (!inserted && chartBlock) {
       if (blocks.length > 0 && blocks[0].kind === "p") {
-        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} className="space-y-2 text-[15px] leading-relaxed" />);
+        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
         nodes.push(chartBlock);
         inserted = true;
         if (blocks.length > 1) {
-          nodes.push(<RichText key={`seg-${i}-rest`} blocks={blocks.slice(1)} className="space-y-2 text-[15px] leading-relaxed" />);
+          const restRaw = s.text.split(/\n\s*\n/).slice(1).join("\n\n");
+          nodes.push(<RichText key={`seg-${i}-rest`} blocks={blocks.slice(1)} rawText={restRaw || undefined} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
         }
         return;
       }
       nodes.push(chartBlock);
       inserted = true;
     }
-    nodes.push(<RichText key={`seg-${i}`} blocks={blocks} className="space-y-2 text-[15px] leading-relaxed" />);
+    nodes.push(<RichText key={`seg-${i}`} blocks={blocks} rawText={s.text} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
   });
 
   if (!inserted && chartBlock) {
@@ -533,7 +626,7 @@ export function AnswerText({
   }
 
   return (
-    <div className={muted ? "space-y-3 text-muted" : "space-y-3"} data-testid="simple-answer-text">
+    <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
       {nodes}
     </div>
   );
@@ -571,6 +664,130 @@ export function calculationSteps(answer: Answer): string[] {
 const UTIL_BTN =
   "inline-flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg active:scale-[0.98] disabled:opacity-50 cursor-pointer disabled:cursor-default";
 
+const MENU_ITEM_BTN =
+  "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50 cursor-pointer disabled:cursor-default";
+
+const SEND_OFFER: CardActionOffer = { kind: "send_email", label: "Send email", outbound: true };
+
+/** Pin this answer's chart or table to Home: kept as an Insight (it reads again as whoever opens
+ *  it), then placed on your Home as a module the next time Home opens. */
+function PinAnswerToHome({ answer, chart, className = UTIL_BTN }: { answer: Answer; chart?: AskChart; className?: string }) {
+  const [state, setState] = useState<"idle" | "saving" | "done" | "failed">("idle");
+  const table = (answer.cited ?? []).find((t) => !!t.query);
+  const sql = chart?.sql || table?.query;
+  if (!sql) return null;
+  const title = (chart?.title || table?.about || answer.question || "Pinned answer").slice(0, 160);
+  const pin = async () => {
+    if (state === "saving") return;
+    setState("saving");
+    try {
+      const created = await saveInsight({ title, question: (answer.question || "").slice(0, 2000), sql, chart: chart ? pinChartSpec(chart) : { kind: "table" } as Parameters<typeof saveInsight>[0]["chart"], schedule: "", notify: "never" });
+      pinToHome({ type: chart && ["kpi", "line", "area"].includes(String(chart.kind)) ? "kpi" : "insight", insight: created.id, title });
+      setState("done");
+    } catch {
+      setState("failed");
+    }
+  };
+  if (state === "done") return <Link href="/" className={className}><Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden /><span>On your Home</span></Link>;
+  return (
+    <button type="button" onClick={() => void pin()} className={className} title={state === "failed" ? "That could not be pinned just now" : "Pin this to your Home"} data-testid="answer-pin-home">
+      <Pin className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+      <span>{state === "saving" ? "Pinning..." : state === "failed" ? "Try again" : "Pin to Home"}</span>
+    </button>
+  );
+}
+
+/** Hand the follow-up on this answer to Assist: it prepares the work and waits for you. */
+function HandAnswerToAssist({ question, summary, className = UTIL_BTN }: { question: string; summary: string; className?: string }) {
+  const [state, setState] = useState<"idle" | "sending" | "done" | "failed">("idle");
+  const go = async () => {
+    if (state === "sending") return;
+    setState("sending");
+    try {
+      await requestAssistJob(`Follow up on this: ${question}\n\nWhat Ask found: ${summary.slice(0, 900)}`);
+      setState("done");
+    } catch {
+      setState("failed");
+    }
+  };
+  if (state === "done") return <Link href="/assist?tab=working" className={className}><Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden /><span>Assist is on it</span></Link>;
+  return (
+    <button type="button" onClick={() => void go()} className={className} title="Assist prepares the follow-up and waits for your OK" data-testid="answer-hand-assist">
+      <Workflow className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+      <span>{state === "sending" ? "Handing over..." : state === "failed" ? "Try again" : "Hand to Assist"}</span>
+    </button>
+  );
+}
+
+/** Save this whole Ask answer (summary, charts, and SQL queries) as one Insights page. */
+function SaveAsInsightsPageButton({ answer, charts, question, className = UTIL_BTN }: { answer: Answer; charts: AskChart[]; question: string; className?: string }) {
+  const [state, setState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  const [problem, setProblem] = useState("");
+  const items: InsightAnswerSaveItem[] = [];
+  const seenSql = new Set<string>();
+  for (const c of charts) {
+    if (c.sql && !seenSql.has(c.sql)) {
+      seenSql.add(c.sql);
+      items.push({
+        title: (c.title || question || "Chart").slice(0, 160),
+        sql: c.sql,
+        chart: pinChartSpec(c) as unknown as Record<string, unknown>,
+      });
+    }
+  }
+  for (const t of answer.cited ?? []) {
+    if (t.query && !seenSql.has(t.query)) {
+      seenSql.add(t.query);
+      items.push({
+        title: (t.about || question || "Table").slice(0, 160),
+        sql: t.query,
+        chart: { kind: "table" },
+      });
+    }
+  }
+  if (items.length === 0) return null;
+
+  const save = async () => {
+    if (state === "saving") return;
+    setState("saving");
+    setProblem("");
+    try {
+      await saveInsightAnswer({
+        title: (question || items[0]?.title || "Saved brief").slice(0, 160),
+        summary: (answer.direct_answer || "").slice(0, 4000),
+        question: question.slice(0, 2000),
+        items: items.slice(0, 12),
+      });
+      setState("saved");
+    } catch (err) {
+      setProblem(plainError(err));
+      setState("failed");
+    }
+  };
+
+  if (state === "saved") {
+    return (
+      <Link href="/insights" className={className} data-testid="save-insights-page-done">
+        <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+        <span>Saved brief</span>
+      </Link>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => void save()}
+      disabled={state === "saving"}
+      title={problem || "Save this whole answer and its live queries as a reusable brief"}
+      data-testid="save-insights-page-btn"
+      className={className}
+    >
+      <BarChart3 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+      <span>{state === "saving" ? "Saving brief..." : state === "failed" ? "Retry save brief" : "Save as brief"}</span>
+    </button>
+  );
+}
+
 function SaveAnswerButton({ question, conversationId }: { question: string; conversationId?: string | null }) {
   const saved = useSaved();
   const [localOn, setLocalOn] = useState(false);
@@ -603,7 +820,7 @@ function SaveAnswerButton({ question, conversationId }: { question: string; conv
   );
 }
 
-function PinToInsightsButton({ chart, question }: { chart: AskChart; question: string }) {
+function PinToInsightsButton({ chart, question, className = UTIL_BTN }: { chart: AskChart; question: string; className?: string }) {
   const [state, setState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [problem, setProblem] = useState("");
   if (!chart.sql) return null;
@@ -633,43 +850,57 @@ function PinToInsightsButton({ chart, question }: { chart: AskChart; question: s
       <Link
         href="/insights"
         data-testid="answer-pin-insights-done"
-        className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-ok-line bg-ok-soft px-2 py-1 text-[12px] font-medium text-ok transition-opacity hover:opacity-85"
+        className={className}
       >
-        <Check className="size-3.5 shrink-0" strokeWidth={2.2} aria-hidden />
+        <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
         <span>Pinned to charts</span>
       </Link>
     );
   }
 
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <div className="flex flex-col">
       <button
         type="button"
         onClick={() => void pin()}
         disabled={state === "saving"}
         data-testid="answer-pin-insights"
-        className={UTIL_BTN}
+        className={className}
       >
         <Pin className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
         <span>{state === "saving" ? "Pinning" : "Pin to charts"}</span>
       </button>
       {state === "failed" && problem && (
-        <span className="text-[12px] text-late" role="alert">
+        <span className="px-2.5 pb-1 text-[11.5px] text-late" role="alert">
           {problem}
         </span>
       )}
-    </span>
+    </div>
   );
 }
 
-function SaveInstructionAction({ record }: { record?: string }) {
-  const [open, setOpen] = useState(false);
+function SaveInstructionPanel({
+  record,
+  onClose,
+  onSaved,
+}: {
+  record?: string;
+  onClose: () => void;
+  onSaved: (kind: "fact" | "instruction") => void;
+}) {
   const [kind, setKind] = useState<"fact" | "instruction">("instruction");
   const [text, setText] = useState("");
-  const [savedKind, setSavedKind] = useState<"fact" | "instruction" | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const fieldId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      panelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
 
   async function save() {
     if (!text.trim() || busy) return;
@@ -677,9 +908,9 @@ function SaveInstructionAction({ record }: { record?: string }) {
     setProblem(null);
     try {
       await saveMemory({ kind, text: text.trim(), ...(record && kind === "fact" ? { records: [record] } : {}) });
-      setSavedKind(kind);
+      onSaved(kind);
       setText("");
-      setOpen(false);
+      onClose();
     } catch (e) {
       setProblem(plainError(e));
     } finally {
@@ -688,127 +919,96 @@ function SaveInstructionAction({ record }: { record?: string }) {
   }
 
   return (
-    <>
-      <span className="inline-flex items-center gap-2" data-testid="save-instruction">
+    <div
+      ref={panelRef}
+      className="order-last mt-2 w-full space-y-2.5 rounded-xl border border-border bg-surface/80 p-3"
+      data-testid="save-instruction-panel"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="block text-[12px] font-medium text-muted" htmlFor={fieldId}>
+          {kind === "instruction" ? "Standing instruction (private to you)" : "Context note (private to you)"}
+        </label>
+        <div className="inline-flex items-center rounded-lg border border-border bg-bg p-0.5 text-[11.5px]" role="radiogroup" aria-label="Memory type">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={kind === "fact"}
+            onClick={() => setKind("fact")}
+            className={`rounded-md px-2 py-0.5 font-medium transition-colors duration-150 cursor-pointer ${kind === "fact" ? "bg-fg text-bg" : "text-muted hover:text-fg"}`}
+            data-testid="save-instruction-kind-fact"
+          >
+            Context note
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={kind === "instruction"}
+            onClick={() => setKind("instruction")}
+            className={`rounded-md px-2 py-0.5 font-medium transition-colors duration-150 cursor-pointer ${kind === "instruction" ? "bg-fg text-bg" : "text-muted hover:text-fg"}`}
+            data-testid="save-instruction-kind-instruction"
+          >
+            Instruction
+          </button>
+        </div>
+      </div>
+      <textarea
+        id={fieldId}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        rows={2}
+        maxLength={1000}
+        className="w-full rounded-lg border border-border bg-bg p-2.5 text-[13px] text-fg placeholder:text-faint transition-all duration-150 focus:border-fg/30 focus:ring-2 focus:ring-fg/10 focus:outline-none focus-visible:outline-none"
+        placeholder={kind === "instruction" ? "e.g. Always show amounts in CAD first, or group by supplier" : "What you know that the records do not"}
+      />
+      <div className="flex items-center gap-2 text-[12.5px]">
         <button
           type="button"
-          onClick={() => {
-            setOpen((v) => !v);
-            setSavedKind(null);
-            setProblem(null);
-          }}
-          aria-expanded={open}
-          data-testid="save-instruction-open"
-          className={`${UTIL_BTN}${open ? " border-border bg-surface-2 text-fg" : ""}`}
+          onClick={() => void save()}
+          disabled={busy || !text.trim()}
+          className="inline-flex h-8 items-center rounded-lg bg-fg px-3 font-medium text-bg transition-all duration-150 hover:opacity-90 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+          data-testid="save-instruction-submit"
         >
-          <StickyNote className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-          <span>Note</span>
+          {busy ? "Saving" : "Save"}
         </button>
-        {savedKind && !open && (
-          <span role="status" className="text-[12px] text-ok" data-testid="save-instruction-status">
-            {savedKind === "instruction"
-              ? "Instruction saved for Ask, briefs and Assist."
-              : "Context note saved for Ask, briefs and Assist."}
-          </span>
-        )}
-      </span>
-      {open && (
-        <div
-          className="order-last mt-2 w-full space-y-2.5 rounded-xl border border-border bg-surface/80 p-3"
-          data-testid="save-instruction-panel"
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex h-8 items-center rounded-lg px-2.5 text-muted transition-all duration-150 hover:bg-surface-2 hover:text-fg active:scale-[0.98] cursor-pointer"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="block text-[12px] font-medium text-muted" htmlFor={fieldId}>
-              {kind === "instruction" ? "Standing instruction (private to you)" : "Context note (private to you)"}
-            </label>
-            <div className="inline-flex items-center rounded-lg border border-border bg-bg p-0.5 text-[11.5px]" role="radiogroup" aria-label="Memory type">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={kind === "fact"}
-                onClick={() => setKind("fact")}
-                className={`rounded-md px-2 py-0.5 font-medium transition-colors duration-150 cursor-pointer ${kind === "fact" ? "bg-fg text-bg" : "text-muted hover:text-fg"}`}
-                data-testid="save-instruction-kind-fact"
-              >
-                Context note
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={kind === "instruction"}
-                onClick={() => setKind("instruction")}
-                className={`rounded-md px-2 py-0.5 font-medium transition-colors duration-150 cursor-pointer ${kind === "instruction" ? "bg-fg text-bg" : "text-muted hover:text-fg"}`}
-                data-testid="save-instruction-kind-instruction"
-              >
-                Instruction
-              </button>
-            </div>
-          </div>
-          <textarea
-            id={fieldId}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            rows={2}
-            maxLength={1000}
-            className="w-full rounded-lg border border-border bg-bg p-2.5 text-[13px] text-fg placeholder:text-faint transition-all duration-150 focus:border-fg/30 focus:ring-2 focus:ring-fg/10 focus:outline-none focus-visible:outline-none"
-            placeholder={kind === "instruction" ? "e.g. Always show amounts in CAD first, or group by supplier" : "What you know that the records do not"}
-          />
-          <div className="flex items-center gap-2 text-[12.5px]">
-            <button
-              type="button"
-              onClick={() => void save()}
-              disabled={busy || !text.trim()}
-              className="inline-flex h-8 items-center rounded-lg bg-fg px-3 font-medium text-bg transition-all duration-150 hover:opacity-90 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-              data-testid="save-instruction-submit"
-            >
-              {busy ? "Saving" : "Save"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="inline-flex h-8 items-center rounded-lg px-2.5 text-muted transition-all duration-150 hover:bg-surface-2 hover:text-fg active:scale-[0.98] cursor-pointer"
-            >
-              Cancel
-            </button>
-          </div>
-          {problem && <p role="alert" className="text-[12px] text-late">{problem}</p>}
-        </div>
-      )}
-    </>
+          Cancel
+        </button>
+      </div>
+      {problem && <p role="alert" className="text-[12px] text-late">{problem}</p>}
+    </div>
   );
 }
 
-function InspectSqlAction({ sources }: { sources: Cited[] }) {
-  const [open, setOpen] = useState(false);
+function SqlInspectPanel({ sources }: { sources: Cited[] }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      panelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+
   if (sources.length === 0) return null;
   return (
-    <>
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        data-testid="footer-inspect-sql"
-        className={`${UTIL_BTN}${open ? " border-border bg-surface-2 text-fg" : ""}`}
-      >
-        <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-        <span>SQL</span>
-      </button>
-      {open && (
-        <div
-          className="order-last mt-2 w-full space-y-2.5 rounded-xl border border-border bg-surface/80 p-3"
-          data-testid="footer-sql-panel"
-        >
-          {sources.map((s, i) => (
-            <div key={i} className="space-y-1">
-              <p className="text-[11.5px] font-medium text-muted">{s.about}</p>
-              <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
-                {s.query}
-              </pre>
-            </div>
-          ))}
+    <div
+      ref={panelRef}
+      className="order-last mt-2 w-full space-y-2.5 rounded-xl border border-border bg-surface/80 p-3"
+      data-testid="footer-sql-panel"
+    >
+      {sources.map((s, i) => (
+        <div key={i} className="space-y-1">
+          <p className="text-[11.5px] font-medium text-muted">{s.about}</p>
+          <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
+            {s.query}
+          </pre>
         </div>
-      )}
-    </>
+      ))}
+    </div>
   );
 }
 
@@ -832,30 +1032,24 @@ function ArtifactStreamCard({
     <div
       data-testid="artifact-card"
       data-artifact-kind={artifact.kind}
-      className={`group flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-all duration-150 ${
-        active
-          ? "border-accent/60 bg-row-on"
-          : "border-border-strong bg-surface/90 hover:border-accent/50 hover:bg-surface"
-      }`}
+      data-active={active ? "" : undefined}
+      className="artifact-card group flex items-center gap-3.5 rounded-[14px] border px-4 py-3"
     >
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-2 text-accent" aria-hidden>
-        <Icon className="size-4" strokeWidth={2} />
+      <span className="artifact-glyph" aria-hidden>
+        <Icon className="size-[18px]" strokeWidth={2.2} />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13.5px] leading-5 font-semibold text-fg">{artifact.title}</p>
-        <p className="truncate text-[12px] leading-4 text-muted">{artifact.subtitle}</p>
+        <p className="truncate text-[15px] leading-5 font-semibold text-fg">{artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}</p>
+        <p className="truncate text-[13px] leading-5 text-muted">{artifact.subtitle}</p>
       </div>
       <button
         type="button"
         onClick={() => onOpen(artifact)}
         data-testid="open-side-panel"
-        className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-all duration-150 active:scale-[0.98] cursor-pointer ${
-          active
-            ? "border-accent/40 bg-accent-soft text-accent"
-            : "border-border bg-bg text-fg hover:border-border-strong hover:bg-surface-2"
-        }`}
+        aria-pressed={active}
+        className="btn shrink-0"
       >
-        <PanelRightOpen className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+        <PanelRightOpen className="size-4 shrink-0" strokeWidth={2} aria-hidden />
         <span>{active ? "Viewing in side panel" : "Open in side panel"}</span>
       </button>
     </div>
@@ -871,14 +1065,17 @@ export function SimpleAnswer({
   question,
   spaceLabel,
   busy,
+  thinking = false,
   status,
   progress,
   onAsk,
   onDeeper,
+  onRetry,
   onOpenArtifact,
   activeArtifactId,
   noteRecord,
   showNote = false,
+  displayFormat,
 }: {
   turnId?: string;
   answer?: Answer;
@@ -887,20 +1084,63 @@ export function SimpleAnswer({
   question?: string;
   spaceLabel?: string;
   busy: boolean;
+  thinking?: boolean;
   status?: string;
   progress?: ReactNode;
   onAsk?: (q: string) => void;
   onDeeper?: () => void;
+  onRetry?: () => void;
   onOpenArtifact?: (artifact: CanvasArtifact) => void;
   activeArtifactId?: string | null;
   noteRecord?: string;
   showNote?: boolean;
+  displayFormat?: AskDisplayFormatId;
 }) {
-  // written out from the top as it comes (``useReveal``: the reply reaches the browser whole)
-  const text = useReveal(answer ? answer.direct_answer : withoutChartBlocks(streamed), busy);
+  const viewing = useViewingAs();
+  // written out from the top as it comes (``useReveal``: the reply reaches the browser whole).
+  // While still in "thinking" phase without a final answer, keep any narration inside Progress rather than leaking CoT outside.
+  const visibleSourceText = answer
+    ? answer.direct_answer
+    : thinking
+      ? ""
+      : withoutChartBlocks(streamed);
+  const text = useReveal(visibleSourceText, busy);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteSavedKind, setNoteSavedKind] = useState<"fact" | "instruction" | null>(null);
+  const [sqlOpen, setSqlOpen] = useState(false);
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [emailDraft, setEmailDraft] = useState<EmailDraftPrepared | null>(null);
+  const [emailNote, setEmailNote] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
+
   const cited = answer?.cited ?? [];
   const n = sourceCount(cited);
-  const activeCharts = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
+  const served = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
+  // no chart from the server, but rows that make one (a series over time, or a comparison): drawn here
+  const derived = useMemo(() => {
+    if (served.length || busy || !answer || answer.clarify || answer.assistant_unavailable) return null;
+    const t = (answer.cited ?? []).find((c) => (c.rows ?? []).length >= 2 && (c.columns ?? []).length >= 2);
+    return t ? chartFromRows(t.columns, t.rows, { sql: t.query, asOf: t.as_of, title: undefined }) : null;
+  }, [served.length, busy, answer]);
+  const activeCharts = served.length ? served : derived ? [derived] : [];
   const chartQuestion = answer?.question ?? question;
   const pinnableChart = activeCharts.find((c) => !!c.sql);
   const followUps = (answer?.follow_ups ?? []).filter((q) => typeof q === "string" && q.trim().length > 0);
@@ -910,9 +1150,73 @@ export function SimpleAnswer({
   const artifacts = (!busy || activeCharts.length > 0) && !answer?.clarify && !answer?.assistant_unavailable
     ? artifactsFromAnswer(answer, activeCharts, answerQuestion, turnId ?? answer?.answer_id ?? "turn")
     : [];
-  return (
-    <article className="min-w-0 space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
-      {progress}
+  const hasMdTable = useMemo(
+    () =>
+      !busy &&
+      !!answer?.direct_answer &&
+      splitTables(answer.direct_answer).some(
+        (b) => b.kind === "table" && b.head.length > 0 && b.rows.length > 0,
+      ),
+    [busy, answer?.direct_answer],
+  );
+  const hasStructured =
+    !busy &&
+    !!answer &&
+    !answer.clarify &&
+    !answer.assistant_unavailable &&
+    (cited.some((c) => c.columns.length > 0 && c.rows.length > 0) ||
+      activeCharts.length > 0 ||
+      (answer.subjects?.length ?? 0) > 0 ||
+      (answer.facts?.length ?? 0) > 0 ||
+      sqlSources.length > 0 ||
+      hasMdTable);
+
+  const openEmailDraft = async () => {
+    if (!answer || emailBusy) return;
+    setMoreOpen(false);
+    setEmailBusy(true);
+    setEmailError(null);
+    setEmailNote(null);
+    try {
+      const got = await prepareEmailDraft({
+        title: (answer.question || "Workbench answer").trim(),
+        summary: normalizeCurrencyTrailingZeros(answer.direct_answer || ""),
+        charts: (answer.charts ?? []).length > 0 ? ((answer.charts ?? []) as unknown as Record<string, unknown>[]) : undefined,
+        citations: cited
+          .filter((t) => t.query)
+          .map((t) => ({ label: t.about, sql: t.query, count: t.records ?? t.rows?.length ?? 0 })),
+        format: (answer.charts ?? []).length > 0 ? "xlsx" : "docx",
+        attach_file: false,
+      });
+      setEmailDraft(got);
+    } catch (err) {
+      setEmailError(plainError(err));
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const onEmailDone = (r: ActionResult) => {
+    setEmailDraft(null);
+    setEmailNote(
+      r.status === "sent"
+        ? "Email sent."
+        : r.status === "dry_run"
+          ? "Draft checked (dry run, not sent)."
+          : `Email status: ${r.status}.`,
+    );
+  };
+
+  const canExport = !!answer && !answer.clarify && Boolean(answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0);
+
+  const briefBody = answer?.assistant_unavailable ? (
+    <ErrorNotice
+      message={(answer.direct_answer || "The assistant could not finish this answer.").trim()}
+      tone="notice"
+      onRetry={onRetry}
+    />
+  ) : (
+    <>
       {text ? (
         <AnswerText text={text} charts={activeCharts} chartQuestion={chartQuestion} />
       ) : (
@@ -977,20 +1281,26 @@ export function SimpleAnswer({
                   <span className="tabular-nums">{parts.join(" · ")}</span>
                   <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
                 </summary>
-                <div className="space-y-2.5 border-t border-border/60 px-3.5 py-2.5 text-[12.5px]">
+                <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13.5px] leading-5">
                   {chk && (
                     <p className="text-fg" data-testid="simple-check">{checkLine(chk)}</p>
                   )}
-                  {steps.length > 0 && (
+                  {steps.some((st) => !working.includes(st)) && (
                     <div className="space-y-1" data-testid="how-calculated-steps">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">How this was calculated</p>
-                      <ol className="list-decimal space-y-0.5 pl-4 text-[12px] text-fg">
-                        {steps.map((step, i) => <li key={i}>{step}</li>)}
+                      <p className="proof-label">How this was calculated</p>
+                      <ol className="list-decimal space-y-1 pl-5 text-fg">
+                        {steps.filter((st) => !working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
                       </ol>
                     </div>
                   )}
-                  {sqlSources.length > 0 && (
-                    <details className="text-[12px]" data-testid="how-calculated-sql">
+                  {working.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="proof-label">Figures checked against the rows read</p>
+                      <Proof lines={working} testId="simple-working" />
+                    </div>
+                  )}
+                  {sqlSources.some((src) => !groupWorking(working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
+                    <details className="text-[13.5px]" data-testid="how-calculated-sql">
                       <summary className="cursor-pointer font-medium text-muted hover:text-fg">
                         Inspect SQL ({sqlSources.length})
                       </summary>
@@ -998,7 +1308,7 @@ export function SimpleAnswer({
                         {sqlSources.map((s, i) => (
                           <div key={i} className="space-y-0.5">
                             <p className="text-[11px] text-muted">{s.about}</p>
-                            <pre className="overflow-x-auto whitespace-pre-wrap rounded border border-border bg-bg p-2 font-mono text-[11.5px]">{s.query}</pre>
+                            <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12.5px] leading-5">{s.query}</pre>
                           </div>
                         ))}
                       </div>
@@ -1006,7 +1316,7 @@ export function SimpleAnswer({
                   )}
                   {cov.length > 0 && (
                     <div className="space-y-1" data-testid="simple-coverage">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">What was read</p>
+                      <p className="proof-label">What was read</p>
                       <ul className="space-y-1 text-fg">
                         {cov.map((p, i) => (
                           <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
@@ -1022,14 +1332,6 @@ export function SimpleAnswer({
                   )}
                   {untraced.length > 0 && (
                     <p className="text-[12px] text-risk" data-testid="simple-untraced">Not traced to a record: {untraced.join(", ")}.</p>
-                  )}
-                  {working.length > 0 && (
-                    <div className="space-y-1" data-testid="simple-working">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">Working ({working.length})</p>
-                      <ul className="space-y-0.5 text-[12px] text-muted">
-                        {working.map((w) => <li key={w}>{w}</li>)}
-                      </ul>
-                    </div>
                   )}
                 </div>
               </details>
@@ -1058,10 +1360,13 @@ export function SimpleAnswer({
         <ul className="space-y-1 text-[13px]" data-testid="simple-documents">
           {(answer.documents ?? []).map((d) => (
             <li key={d.download_url}>
-              <a className="font-medium text-fg underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-fg" href={d.download_url} download={d.name}>
-                {d.name}
-              </a>
-              <span className="text-muted"> {Math.max(1, Math.round(d.size / 1024))} KB</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <a className="font-medium text-fg underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-fg" href={d.download_url} download={d.name}>
+                  {d.name}
+                </a>
+                <span className="text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</span>
+                <AskDocumentSharePointButton name={d.name} downloadUrl={d.download_url} />
+              </div>
               {(d.changes ?? []).length > 0 && (
                 <div className="mt-1 border-l border-border pl-3" data-testid="document-changes">
                   <p className="text-muted">
@@ -1086,7 +1391,7 @@ export function SimpleAnswer({
       {answer && (answer.prepared ?? []).length > 0 && <PreparedChanges ids={answer.prepared ?? []} />}
       {answer && !answer.clarify && !answer.assistant_unavailable && followUps.length > 0 && (
         <section className="space-y-2" aria-label="Ask next" data-testid="simple-follow-ups">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">Ask next</p>
+          <p className="proof-label">Ask next</p>
           <div className="flex flex-wrap gap-1.5">
             {followUps.map((q) => (
               <button
@@ -1103,10 +1408,27 @@ export function SimpleAnswer({
           </div>
         </section>
       )}
+    </>
+  );
+
+  return (
+    <article className="min-w-0 space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
+      {progress}
+      {hasStructured && answer ? (
+        <AskDisplaySwitcher
+          answer={answer}
+          title={answerQuestion || undefined}
+          defaultView={displayFormat ?? "brief"}
+          briefContent={briefBody}
+          hideBriefExportActions
+        />
+      ) : (
+        briefBody
+      )}
       {answer && !answer.assistant_unavailable && (
-        <footer className="flex flex-wrap items-center gap-0.5 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
-          {!answer.clarify && pinnableChart && (
-            <PinToInsightsButton chart={pinnableChart} question={answerQuestion || "Pinned chart"} />
+        <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
+          {!answer.clarify && (
+            <CopyMarkdownButton answer={answer} question={answerQuestion} className={UTIL_BTN} />
           )}
           {!answer.clarify && (
             <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />
@@ -1114,55 +1436,204 @@ export function SimpleAnswer({
           {!answer.clarify && answerQuestion && (
             <AskSchedulePopover question={answerQuestion} spaceLabel={spaceLabel} />
           )}
-          {!answer.clarify && showNote && <SaveInstructionAction record={noteRecord} />}
-          {!answer.clarify && sqlSources.length > 0 && <InspectSqlAction sources={sqlSources} />}
-          {!answer.clarify && (answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0) && (
-            <>
-              <ExcelExportButton
-                title={answer.question || "Workbench answer"}
-                label="Excel"
-                className={UTIL_BTN}
-                req={() => ({
-                  title: answer.question || "Workbench answer",
-                  summary: answer.direct_answer || "",
-                  tables: cited.map((t) => ({
-                    title: t.about,
-                    columns: t.columns,
-                    rows: t.rows,
-                    sql: t.query ?? null,
-                    as_of: t.as_of ?? null,
-                    total_rows: t.records,
-                    records: t.records,
-                    truncated: t.rows.length < t.records,
-                  })),
-                  charts: answer.charts ?? [],
-                })}
-              />
-              <EmailDraftButton
-                title={answer.question || "Workbench answer"}
-                summary={answer.direct_answer || ""}
-                charts={(answer.charts ?? []) as unknown as Record<string, unknown>[]}
-                citations={cited.filter((t) => t.query).map((t) => ({ label: t.about, sql: t.query, count: t.records ?? t.rows?.length ?? 0 }))}
-                format={(answer.charts ?? []).length > 0 ? "xlsx" : "docx"}
-                label="Email"
-                className={UTIL_BTN}
-              />
-            </>
+          {!answer.clarify && (
+            <div ref={moreRef} className="relative inline-flex items-center">
+              <button
+                type="button"
+                onClick={() => setMoreOpen((v) => !v)}
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                data-testid="answer-more-actions"
+                className={`${UTIL_BTN}${moreOpen ? " border-border bg-surface-2 text-fg" : ""}`}
+              >
+                <Ellipsis className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>More</span>
+              </button>
+              {moreOpen && (
+                <div
+                  role="menu"
+                  data-testid="answer-more-menu"
+                  className="absolute bottom-full left-0 z-30 mb-1.5 flex w-52 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
+                >
+                  {pinnableChart && (
+                    <PinToInsightsButton chart={pinnableChart} question={answerQuestion || "Pinned chart"} className={MENU_ITEM_BTN} />
+                  )}
+                  <PortToChartsButton answer={answer} chart={pinnableChart} question={answerQuestion} className={MENU_ITEM_BTN} />
+                  <SaveAsInsightsPageButton answer={answer} charts={activeCharts} question={answerQuestion} className={MENU_ITEM_BTN} />
+                  <PinAnswerToHome answer={answer} chart={pinnableChart} className={MENU_ITEM_BTN} />
+                  {canExport && (
+                    <ExcelExportButton
+                      title={answer.question || "Workbench answer"}
+                      label="Export Excel"
+                      className={MENU_ITEM_BTN}
+                      req={() => ({
+                        title: answer.question || "Workbench answer",
+                        summary: answer.direct_answer || "",
+                        tables: cited.map((t) => ({
+                          title: t.about,
+                          columns: t.columns,
+                          rows: t.rows,
+                          sql: t.query ?? null,
+                          as_of: t.as_of ?? null,
+                          total_rows: t.records,
+                          records: t.records,
+                          truncated: t.rows.length < t.records,
+                        })),
+                        charts: answer.charts ?? [],
+                      })}
+                    />
+                  )}
+                  {canExport && !viewing && (
+                    <button
+                      type="button"
+                      onClick={() => void openEmailDraft()}
+                      disabled={emailBusy}
+                      data-testid="email-draft-btn"
+                      className={MENU_ITEM_BTN}
+                    >
+                      <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>{emailBusy ? "Drafting" : "Draft email"}</span>
+                    </button>
+                  )}
+                  {answerQuestion && (
+                    <HandAnswerToAssist question={answerQuestion} summary={answer.direct_answer || ""} className={MENU_ITEM_BTN} />
+                  )}
+                  <PortToSwitchButton answer={answer} question={answerQuestion} className={MENU_ITEM_BTN} />
+                  {(showNote || sqlSources.length > 0 || onDeeper) && (
+                    <div className="my-1 border-t border-border/70" />
+                  )}
+                  {showNote && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNoteOpen((v) => !v);
+                        setNoteSavedKind(null);
+                        setMoreOpen(false);
+                      }}
+                      data-testid="save-instruction-open"
+                      className={MENU_ITEM_BTN}
+                    >
+                      <StickyNote className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>{noteOpen ? "Hide note" : "Add note"}</span>
+                    </button>
+                  )}
+                  {sqlSources.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSqlOpen((v) => !v);
+                        setMoreOpen(false);
+                      }}
+                      data-testid="footer-inspect-sql"
+                      className={MENU_ITEM_BTN}
+                    >
+                      <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>{sqlOpen ? "Hide SQL" : "Inspect SQL"}</span>
+                    </button>
+                  )}
+                  {onDeeper && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onDeeper();
+                      }}
+                      className={MENU_ITEM_BTN}
+                      title="Takes longer and uses deeper analysis"
+                    >
+                      <Brain className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>Deep research</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           )}
-          <Feedback answerId={answer.answer_id} />
-          {onDeeper && (
-            <button
-              type="button"
-              onClick={onDeeper}
-              className={UTIL_BTN}
-              title="Takes longer and uses deeper analysis"
-            >
-              <Brain className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              Deep research
-            </button>
+          {noteSavedKind && !noteOpen && (
+            <span role="status" className="px-1.5 text-[12px] text-ok" data-testid="save-instruction-status">
+              {noteSavedKind === "instruction"
+                ? "Instruction saved for Ask, briefs and Assist."
+                : "Context note saved for Ask, briefs and Assist."}
+            </span>
+          )}
+          {emailNote && <span className="px-1.5 text-[12px] text-muted" data-testid="email-draft-done">{emailNote}</span>}
+          {emailError && <span className="px-1.5 text-[12px] text-late" role="alert">{emailError}</span>}
+          <div className="ml-auto flex items-center gap-1">
+            <Feedback answerId={answer.answer_id} />
+          </div>
+          {noteOpen && showNote && (
+            <SaveInstructionPanel
+              record={noteRecord}
+              onClose={() => setNoteOpen(false)}
+              onSaved={(k) => setNoteSavedKind(k)}
+            />
+          )}
+          {sqlOpen && sqlSources.length > 0 && <SqlInspectPanel sources={sqlSources} />}
+          {emailDraft && (
+            <ActionDialog
+              card={{ id: emailDraft.card_id, subject: { label: emailDraft.subject } }}
+              offer={SEND_OFFER}
+              onClose={() => setEmailDraft(null)}
+              onDone={onEmailDone}
+            />
           )}
         </footer>
       )}
     </article>
+  );
+}
+
+function artifactTypeFromFilename(name: string): ArtifactBadgeType {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".xlsx") || lower.endsWith(".csv")) return "Sheet";
+  if (lower.endsWith(".pptx")) return "Slides";
+  return "Doc";
+}
+
+function AskDocumentSharePointButton({ name, downloadUrl }: { name: string; downloadUrl: string }) {
+  const [open, setOpen] = useState(false);
+  const [folders, setFolders] = useState<SharePointFolderInfo[]>([]);
+
+  const handleOpen = () => {
+    setOpen(true);
+    if (folders.length === 0) {
+      getSharePointFolders()
+        .then((res) => setFolders(res.folders ?? []))
+        .catch(() => setFolders([]));
+    }
+  };
+
+  const fileIdMatch = downloadUrl.match(/\/api\/instruct\/files\/(f_[0-9a-f]{24})/);
+  const artifact: GalleryArtifact = {
+    id: fileIdMatch?.[1] ?? downloadUrl,
+    title: name.replace(/\.(docx|xlsx|pptx|pdf|csv)$/i, ""),
+    type: artifactTypeFromFilename(name),
+    subtitle: "Generated in Ask",
+    subtitleParts: ["Generated in Ask"],
+    date: new Date().toISOString(),
+    href: downloadUrl,
+    openLabel: "Download",
+    sourceKind: "chat",
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={handleOpen}
+        data-testid="ask-doc-save-sharepoint"
+        className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
+      >
+        <FolderUp className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+        Save to SharePoint
+      </button>
+      {open && (
+        <SharePointUploadPopover
+          artifact={artifact}
+          folders={folders}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
   );
 }

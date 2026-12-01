@@ -673,15 +673,19 @@ def to_date(raw: Any) -> dt.date | None:
         return None
     m = _YMD.match(text) or None
     try:
+        got: dt.date | None = None
         if m:
-            return dt.date(int(m[1]), int(m[2]), int(m[3]))
-        if _ISO.match(text):
+            got = dt.date(int(m[1]), int(m[2]), int(m[3]))
+        elif _ISO.match(text):
             if len(text) > 10 and (text.endswith("Z") or re.search(r"[+-]\d{2}:?\d{2}$", text)):
                 from zoneinfo import ZoneInfo
                 stamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-                return stamp.astimezone(ZoneInfo(BUSINESS_TZ)).date()
-            m2 = _ISO.match(text)
-            return dt.date(int(m2[1]), int(m2[2]), int(m2[3]))
+                got = stamp.astimezone(ZoneInfo(BUSINESS_TZ)).date()
+            else:
+                m2 = _ISO.match(text)
+                got = dt.date(int(m2[1]), int(m2[2]), int(m2[3]))
+        if got is not None and 1900 <= got.year <= 2100:
+            return got
     except ValueError:
         return None
     return None
@@ -704,7 +708,7 @@ def money(row: Row, column: str, cell: Cell | None, rec: Rec | None,
     code = to_currency(cell.currency) if cell is not None else None
     cur_cell, cur_rec = currency if currency is not None else (None, None)
     if code is None and cur_cell is not None:
-        code = to_currency(cur_cell.value)
+        code = to_currency(cur_cell.value) or to_currency(cur_cell.currency)
     if amount is None or code is None:
         row.read(None, column)
         row.read(None, column + "_currency")
@@ -898,7 +902,7 @@ def customer_row(thing: Thing) -> Row:
 
 AR_OPEN = "RelSageArOpenDocument"
 AR_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "datedue",
-            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idorder", "idcustpo")
+            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr", "idorder", "idcustpo")
 # Sage AR document types (trxtypetxt): 1 invoice, 2 debit note, 3 credit note, 4 interest,
 # 5 unapplied cash, 10 prepayment, 11 receipt
 SAGE_AR_DOC = {"1": "invoice", "2": "debit note", "3": "credit note", "4": "interest",
@@ -937,7 +941,7 @@ def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
        ("as_of", "date", "the day the aging was computed"), CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
       reads=(AR_OPEN, "Customer"), memos=("customers", "chains"),
-      covers=False)   # the open documents only: every AR document stays in records
+      covers=False, version=2)   # the open documents only: every AR document stays in records
 def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs = rd.records(AR_OPEN, AR_PROPS)
     customers, things = customer_things(rd)
@@ -969,7 +973,8 @@ def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for col in ("days_overdue", "aging_bucket"):
             row.derive(col, row, "due_date")
         row.values["as_of"] = as_of
-        fill(row, thing, "order_number", "idorder")
+        if fill(row, thing, "order_number", "idordernbr") is None:
+            fill(row, thing, "order_number", "idorder")
         fill(row, thing, "customer_po", "idcustpo")
         add_chain(row, customer_link(row, thing, owner, things, ORDER_RECORD_SYSTEM), chains)
         yield row
@@ -1253,9 +1258,26 @@ def _invoice_heads(rd: Reader) -> dict[str, Row]:
         row.fx = invoice_rate(row, thing)
         row.discount = header_money(thing, "invoice_discount")
         row.subtotal_stated = header_money(thing, "subtotal")
+        row.currency_stated = header_currency(thing, ("currency", "subtotal", "total_amount"))
+        row.home_currency_stated = header_currency(thing, ("home_currency",))
         for r in thing.members:
             out[r.object_id] = row
     return out
+
+
+def header_currency(thing: Thing, props: Sequence[str] = ("currency",)
+                    ) -> tuple[str, tuple[Cell, Rec]] | None:
+    """An invoice header's stated currency (from ``currency`` value or a money cell's
+    currency) with the cell and record it came from; None when no copy states one."""
+    for prop in props:
+        for rec in thing.members:
+            cell = rec.cell(prop)
+            if cell is None:
+                continue
+            code = to_currency(cell.value) if prop in ("currency", "home_currency") else to_currency(cell.currency)
+            if code is not None:
+                return code, (cell, rec)
+    return None
 
 
 def header_money(thing: Thing, prop: str) -> tuple[Decimal, str, tuple[Cell, Rec]] | None:
@@ -1400,48 +1422,71 @@ def _money_cell(row: Row, column: str, amount: Decimal | None, currency: str | N
         row.used(r, c)
 
 
-def line_economics(rec: Rec, fx: Rate | None = None) -> dict[str, Any]:
+def line_economics(rec: Rec, fx: Rate | None = None,
+                   header_currency: tuple[str, tuple[Cell, Rec]] | None = None,
+                   home_currency: tuple[str, tuple[Cell, Rec]] | None = None) -> dict[str, Any]:
     """One invoice line's revenue, cost and margin as its source states them, never mixing
     currencies: revenue = the amount before tax (BC amount_excluding_tax; Sage the
     extended amount less its share of the invoice discount); cost = quantity x unit cost
     converted from the selling unit to the costing unit (Sage: quantity x unit_conversion
     / cost_unit_conversion x unit cost; a stated unit cost of 0 costs 0); margin =
-    revenue - cost in the revenue's currency. Sage states cost in the home currency: a line
-    sold in another currency has its cost converted at its OWN invoice's stated rate
-    (``fx``: cost / rate, only when the revenue is in the invoice's currency and the cost in
-    its home currency; basis cost_converted_at_invoice_rate), else the margin is unstated."""
+    revenue - cost in the revenue's currency. When a line's own amount cell carries no
+    currency code (e.g. a Sage detail capture whose currency sits on the invoice header),
+    revenue falls back to ``header_currency`` and cost falls back to ``home_currency``
+    (or ``fx.home``), carrying the header currency cell's citation and marks. Sage states
+    cost in the home currency: a line sold in another currency has its cost converted at
+    its OWN invoice's stated rate (``fx``: cost / rate, only when the revenue is in the
+    invoice's currency and the cost in its home currency; basis
+    cost_converted_at_invoice_rate), else the margin is unstated."""
     out: dict[str, Any] = {"revenue": None, "cost": None, "margin": None,
                            "basis": "cost_unknown", "cells": {}}
     qty = rec.cell("invoiced_quantity")
     excl = rec.cell("amount_excluding_tax")
     ext = rec.cell("extended_amount")
     disc = rec.cell("invoice_discount_share")
-    if _amount(excl) is not None and to_currency(excl.currency):
-        out["revenue"] = (_amount(excl), to_currency(excl.currency), [(excl, rec)])
-    elif _amount(ext) is not None and to_currency(ext.currency):
-        amount, cur, used = _amount(ext), to_currency(ext.currency), [(ext, rec)]
+    excl_cur = to_currency(excl.currency) if excl is not None else None
+    ext_cur = to_currency(ext.currency) if ext is not None else None
+    if _amount(excl) is not None and (excl_cur or header_currency is not None):
+        cur = excl_cur or header_currency[0]
+        used = [(excl, rec)] + ([] if excl_cur else [header_currency[1]])
+        out["revenue"] = (_amount(excl), cur, used)
+    elif _amount(ext) is not None and (ext_cur or header_currency is not None):
+        cur = ext_cur or header_currency[0]
+        used = [(ext, rec)] + ([] if ext_cur else [header_currency[1]])
+        amount = _amount(ext)
         if _amount(disc) is not None and _amount(disc) != 0:
-            if to_currency(disc.currency) != cur:
+            disc_cur = to_currency(disc.currency) or (header_currency[0] if header_currency is not None else None)
+            if disc_cur != cur:
                 amount = None   # a discount in another currency: revenue unknown
             else:
                 amount -= _amount(disc)
                 used.append((disc, rec))
+                if to_currency(disc.currency) is None and header_currency is not None and header_currency[1] not in used:
+                    used.append(header_currency[1])
         if amount is not None:
             out["revenue"] = (amount, cur, used)
     ucost = rec.cell("unit_cost")
     cost_amount, q = _amount(ucost), _amount(qty)
     cost_cur = to_currency(ucost.currency) if ucost is not None else None
+    cost_extra: list[tuple[Cell, Rec]] = []
+    if cost_amount is not None and cost_cur is None:
+        if home_currency is not None:
+            cost_cur = home_currency[0]
+            cost_extra = [home_currency[1]]
+        elif fx is not None:
+            cost_cur = fx.home
+            cost_extra = list(fx.cells)
     if cost_amount is not None and cost_cur is not None:
         if cost_amount == 0:
-            out["cost"] = (Decimal(0), cost_cur, [(ucost, rec)])
+            out["cost"] = (Decimal(0), cost_cur, [(ucost, rec), *cost_extra])
         elif q is not None:
             conv, cconv = rec.cell("unit_conversion"), rec.cell("cost_unit_conversion")
             c1, c2 = _amount(conv), _amount(cconv)
             if conv is None and cconv is None:
-                out["cost"] = (q * cost_amount, cost_cur, [(ucost, rec), (qty, rec)])
+                out["cost"] = (q * cost_amount, cost_cur, [(ucost, rec), (qty, rec), *cost_extra])
             elif c1 is not None and c2 is not None and c1 > 0 and c2 > 0:
                 out["cost"] = (q * c1 / c2 * cost_amount, cost_cur,
-                               [(ucost, rec), (qty, rec), (conv, rec), (cconv, rec)])
+                               [(ucost, rec), (qty, rec), (conv, rec), (cconv, rec), *cost_extra])
     rev, cost = out["revenue"], out["cost"]
     if rev is not None and cost is not None:
         if rev[1] == cost[1]:
@@ -1494,7 +1539,7 @@ def line_economics(rec: Rec, fx: Rate | None = None) -> dict[str, Any]:
        handle_col("product", "its line's item link: the key to join products on (item_code "
                   "is the code the line states, which the product row may carry differently)")],
       reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product"),
-      memos=("customers", "chains", "invoices", "products"))
+      memos=("customers", "chains", "invoices", "products"), version=2)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -1516,7 +1561,11 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         head, _ends = head_of(thing)
         if head is not None:
             revenues.setdefault(id(head), (head, []))[1].append(
-                line_economics(thing.rep, getattr(head, "fx", None))["revenue"])
+                line_economics(
+                    thing.rep, getattr(head, "fx", None),
+                    header_currency=getattr(head, "currency_stated", None),
+                    home_currency=getattr(head, "home_currency_stated", None),
+                )["revenue"])
     over = {key for key, (head, revs) in revenues.items() if over_subtotal(head, revs)}
     del revenues
     held: dict[int, tuple[Row, list[dict[str, Any]]]] = {}
@@ -1550,10 +1599,16 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         row.read(qty if q is not None else None, "quantity", q, rec=rec)
         unit = _text(qty.unit) if q is not None else None
         row.read(qty if unit else None, "quantity_unit", unit.upper() if unit else None, rec=rec)
-        for column, prop in (("unit_price", "unit_price"), ("unit_cost", "unit_cost")):
+        hcur = getattr(head, "currency_stated", None)
+        hhome = getattr(head, "home_currency_stated", None)
+        for column, prop, cur_fb in (
+            ("unit_price", "unit_price", hcur[1] if hcur is not None else None),
+            ("unit_cost", "unit_cost", hhome[1] if hhome is not None else None),
+        ):
             cell = rec.cell(prop)
-            money(row, column, cell, rec if cell is not None else None)
-        got = line_economics(rec, getattr(head, "fx", None))
+            money(row, column, cell, rec if cell is not None else None, currency=cur_fb)
+        got = line_economics(rec, getattr(head, "fx", None),
+                             header_currency=hcur, home_currency=hhome)
         if id(head) in over:
             held.setdefault(id(head), (head, []))[1].append({"row": row, "rec": rec,
                                                              "got": got})
@@ -2164,7 +2219,7 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
                   "product row carries (Sage 'BR900', the product's own 'PT-BR900'): 64,485 "
                   "of 219,175 lines (29%) on 11-23 named no product row by code; join on this")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"))
+      memos=("customers", "sales_orders", "products", "chains"), version=2)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
     model = sales_orders_model(rd)
@@ -2224,7 +2279,11 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             fill(row, lthing, "description", "description")
             for column in ("ordered_quantity", "shipped_quantity", "outstanding_quantity"):
                 fill(row, lthing, column, column, to_decimal)
-            fill(row, lthing, "uom", "uom")
+            if fill(row, lthing, "uom", "uom") is None:
+                qcell, qrec = pick(lthing, "ordered_quantity")
+                unit_val = _text(qcell.unit) if qcell is not None and qcell.unit else None
+                if unit_val is not None and qcell is not None:
+                    row.read(qcell, "uom", unit_val.upper(), rec=qrec)
             cell, crec = pick(lthing, "unit_price")
             if stated:
                 money(row, "unit_price", cell, crec, ocur)
@@ -2528,6 +2587,25 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     if hard and not tracked:   # nowhere to record them: the run fails, after every view
         from operating.pg.view_state import ViewsFailed
         raise ViewsFailed(hard)
+    # Refresh pre-summed measures and daily AR snapshots immediately after views complete
+    # (before slower generic/record_pages/column_health followers) and also catch up any
+    # views whose biz.measure_values rows lag behind biz.state.built_at or are missing.
+    measure_views = sorted(set(remade) | _stale_measure_views(meta))
+    if measure_views:
+        _measure_values(dsn, meta, measure_views, out)
+    # daily AR snapshot (PLAN-P2-A5, migration 0087): lightweight upsert after customer_balances
+    # refreshes or when today's snapshot has not been recorded yet
+    if meta.execute(f"SELECT to_regclass('{SCHEMA}.ar_daily_snapshots')").fetchone()[0] is not None:
+        if "customer_balances" in remade or not meta.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {SCHEMA}.ar_daily_snapshots "
+                "WHERE snapshot_date = %s)", (when,)).fetchone()[0]:
+            try:
+                from operating.pg import ar_daily_snapshots
+                out["ar_daily_snapshots"] = ar_daily_snapshots.run(meta, schema=SCHEMA)
+            except Exception as exc:  # noqa: BLE001 - reported; never fails the refresh
+                out["ar_daily_snapshots_failed"] = f"{type(exc).__name__}: {exc}"
+                print(json.dumps({"ar_daily_snapshots_failed": out["ar_daily_snapshots_failed"]}),
+                      file=sys.stderr, flush=True)
     # the number columns' indexes, on every refresh (also when nothing was stale:
     # a table in place before them gets them so; never in ``build``/``build_view``,
     # whose code the views' fingerprints hash: a change there rebuilds every table)
@@ -2544,7 +2622,7 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         out["number_indexes"] = made
     from operating.pg import generic_records   # records/record_links, once built
     generic = _follow(meta, vs, tracked, failures, "records", step,
-                      lambda: generic_records.follow(dsn, when))
+                      lambda: generic_records.follow(dsn, when, on_progress=lambda: step("records", ["records"])))
     if generic:
         out["generic"] = generic
     if "record_pages" not in out and "record_pages_early" not in out:
@@ -2590,21 +2668,6 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         out["views_named_check_failed"] = f"{type(exc).__name__}: {exc}"
         print(json.dumps({"views_named_check_failed": out["views_named_check_failed"]}),
               file=sys.stderr, flush=True)
-    if remade:   # the measures over the views just made again (contract C3)
-        _measure_values(dsn, meta, sorted(set(remade)), out)
-    # daily AR snapshot (PLAN-P2-A5, migration 0087): lightweight upsert after customer_balances
-    # refreshes or when today's snapshot has not been recorded yet
-    if meta.execute(f"SELECT to_regclass('{SCHEMA}.ar_daily_snapshots')").fetchone()[0] is not None:
-        if "customer_balances" in remade or not meta.execute(
-                f"SELECT EXISTS (SELECT 1 FROM {SCHEMA}.ar_daily_snapshots "
-                "WHERE snapshot_date = %s)", (when,)).fetchone()[0]:
-            try:
-                from operating.pg import ar_daily_snapshots
-                out["ar_daily_snapshots"] = ar_daily_snapshots.run(meta, schema=SCHEMA)
-            except Exception as exc:  # noqa: BLE001 - reported; never fails the refresh
-                out["ar_daily_snapshots_failed"] = f"{type(exc).__name__}: {exc}"
-                print(json.dumps({"ar_daily_snapshots_failed": out["ar_daily_snapshots_failed"]}),
-                      file=sys.stderr, flush=True)
     if failures and tracked:
         out["failed"] = {n: {"reason": r, **vs.failed(meta, SCHEMA, n, r, version=prints.get(n))}
                          for n, r in failures.items() if not r.startswith("BuildPaused: ")}
@@ -2613,6 +2676,48 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         print(json.dumps({"views_failed": out["failed"]}, default=str), file=sys.stderr,
               flush=True)
     return out or {"fresh": now}
+
+
+def _stale_measure_views(meta: Any) -> set[str]:
+    """Views whose servable catalogue measures are missing from ``biz.measure_values`` or
+    have a stored ``as_of`` older than the view's ``biz.state.built_at``."""
+    try:
+        if meta.execute(f"SELECT to_regclass('{SCHEMA}.measure_values')").fetchone()[0] is None:
+            return set()
+        if meta.execute(f"SELECT to_regclass('{SCHEMA}.state')").fetchone()[0] is None:
+            return set()
+        from operating import measures
+        from operating.pg import measure_values as mv
+        built: dict[str, dt.datetime] = {}
+        for view_name, built_at in meta.execute(
+            f"SELECT view, built_at FROM {SCHEMA}.state WHERE built_at IS NOT NULL"
+        ).fetchall():
+            try:
+                parsed = dt.datetime.fromisoformat(str(built_at).replace("Z", "+00:00"))
+                built[str(view_name)] = parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                continue
+        if not built:
+            return set()
+        stored: dict[tuple[str, str], dt.datetime] = {}
+        for mname, ver, as_of in meta.execute(
+            f"SELECT measure, version, max(as_of) FROM {SCHEMA}.measure_values GROUP BY 1, 2"
+        ).fetchall():
+            if isinstance(as_of, dt.datetime):
+                stored[(str(mname), str(ver))] = as_of if as_of.tzinfo else as_of.replace(tzinfo=dt.timezone.utc)
+        stale: set[str] = set()
+        for mname, entry in measures.measures().items():
+            view_name = str(entry.get("view") or "")
+            if not view_name or view_name not in built or entry.get("source"):
+                continue
+            if mv.servable(entry, "class") is not None:
+                continue
+            as_of = stored.get((mname, measures.version(entry)))
+            if as_of is None or (built[view_name] - as_of).total_seconds() > 60.0:
+                stale.add(view_name)
+        return stale
+    except Exception:  # noqa: BLE001 - best-effort catch-up; never blocks refresh
+        return set()
 
 
 def _parties_unbuilt(meta: Any) -> bool:

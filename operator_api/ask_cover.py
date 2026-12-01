@@ -33,34 +33,44 @@ from .ask_check import _args, _evidence, _name
 LOG = logging.getLogger("operator_api.ask")
 FEATURE = "ask_cover"
 MODEL_ENV = "PLX_ASK_COVER_MODEL"
-MODEL = "haiku"
+MODEL = "claude-sonnet-5-5"
 KINDS = ("A", "B", "C")
 EFFORT_ENV = "PLX_ASK_COVER_EFFORT"
 EFFORT = "low"
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 SECONDS_ENV = "PLX_ASK_COVER_SECONDS"
-SECONDS = 12.0
+SECONDS = 30.0
 MODE_ENV = "PLX_ASK_COVER_MODE"
 MODE = "smart"
 MODES = frozenset({"smart", "always", "background"})
 _SQL_MAX_CHARS = 1200
 _VALUES_MAX_CHARS = 800
 
-# High-risk universal, absence, ranking, or aggregate phrasing that warrants a synchronous
-# covering-read check when paired with filtered, grouped, or truncated reads.
+# High-risk universal, absence, or exclusivity phrasing that warrants a synchronous
+# covering-read check when paired with filtered, grouped, or truncated reads. Everyday
+# descriptive/ranking words ("total", "both", "largest", "top 5") or bare table-cell
+# placeholders ("| none |") over complete, untruncated, zero-error, zero-untraced reads
+# defer to the background cover pass.
+_TABLE_LINE = re.compile(r"(?m)^\s*\|.*\|\s*$")
 _RISK_CLAIMS = re.compile(
-    r"\b(?:none|nothing|never|zero|both|every|all\s+(?:\d|of|the|our|open|pending|late|items|orders|months|rows|records|messages|mail)|"
-    r"only\s+(?:\d|one|two|three|four|five|the|a\b)|"
+    r"\b(?:none\s+(?:of|were|was|are|is|have|has|found|exist|exists|remain|remains|show|shows)|"
+    r"nothing\s+(?:owed|due|open|late|found|recorded|pending|received|shipped|scheduled|matched|matches|on\s+record|in\s+the\s+system)|"
+    r"zero\s+(?:open|late|pending|overdue|unpaid|matching|records|orders|invoices|items|meetings|messages|emails|stock|on\s+hand)|"
+    r"all\s+\d+\b|"
+    r"only\s+(?:\d+|one|two|three|four|five)\b|"
     r"no\s+(?:matching|open|late|other|further|later|record|records|order|orders|invoice|invoices|mail|email|emails|message|messages|meeting|meetings|transcript|transcripts|price|prices|item|items|result|results|data|mention|mentions|reply|replies)|"
     r"not\s+(?:in\s+the\s+system|in\s+our\s+system|found|recorded|billed|paid|shipped|received|mentioned)|"
-    r"most\s+(?:overloaded|expensive|active|urgent|recent|late)|"
-    r"highest|lowest|largest|smallest|biggest|top\s+\d|total(?:s|ed|ing)?)\b",
+    r"most\s+overloaded)\b",
     re.I,
 )
 _SQL_FILTER_OR_AGG = re.compile(
     r"\b(?:where|group\s+by|limit|sum\s*\(|count\s*\(|avg\s*\(|min\s*\(|max\s*\(|having|filter\s*\()\b",
     re.I,
 )
+_DIRECT_COMPLETE_TOOLS = frozenset({
+    "plx.object", "plx.open", "plx.find", "plx.timeline", "plx.around",
+    "plx.process", "plx.my_open_work", "plx.my_work", "plx.read_document", "plx.read_web_link",
+})
 
 
 def cover_mode(environ: Mapping[str, str] = os.environ) -> str:
@@ -112,9 +122,15 @@ def needs_sync_check(printed: str, events: Sequence[Mapping[str, Any]],
                 return True, "search_truncated"
             if args.get("since") or args.get("until") or args.get("participant") or args.get("sources"):
                 has_scoped_or_agg = True
+        elif name in _DIRECT_COMPLETE_TOOLS:
+            if got.get("truncated") or got.get("partial") or got.get("next_cursor"):
+                return True, "direct_read_truncated"
+            if len(ev_list) > 1:
+                has_scoped_or_agg = True
         else:
             has_scoped_or_agg = True
-    if has_scoped_or_agg and _RISK_CLAIMS.search(str(printed or "")):
+    prose = _TABLE_LINE.sub(" ", str(printed or ""))
+    if has_scoped_or_agg and _RISK_CLAIMS.search(prose):
         return True, "scoped_universal_or_aggregate"
     return False, "low_risk_reads_complete"
 
@@ -141,7 +157,7 @@ def as_claims(flags: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def model(environ: Mapping[str, str] = os.environ) -> str:
-    """Model for the covering-read check (default ``haiku`` via ``PLX_ASK_COVER_MODEL``)."""
+    """Model for the covering-read check (default ``claude-sonnet-5-5`` via ``PLX_ASK_COVER_MODEL``)."""
     return str(environ.get(MODEL_ENV) or "").strip() or MODEL
 
 
@@ -169,6 +185,7 @@ Find only these three kinds of statement in the answer:
 A. NONE / ALL / ONLY: the answer says something does not exist, was not found, or that all, every, only, none or both of some set are one way. It is BACKED only if a read's statement covers that whole set (its WHERE is no narrower than the claim, it did not stop at its own LIMIT) and its row count or value counts show it. Otherwise it is unbacked.
 B. PARTY: the answer says rows (orders, invoices, items, messages) belong to a named customer or supplier. It is BACKED only if the read those rows came from filters on that party or shows the party per row. A read that selects by item, description or number alone, with no party filter and no party column, does not back it.
 C. COUNT WITH A HIDDEN FILTER: the answer states a count or total as if of a whole set, and the read it comes from has an extra condition the sentence does not mention (an exclusion like <> or NOT, a date bound, a status), or another read in the list over the same set without that condition holds a different number.
+Do NOT flag a sentence if it already states the filter, subset, date range, mailbox/source coverage, or data-gap caveat (for example, "for the 23 orders with a required date", "111 of 112 open POs have no purchaser", or "in the captured mailboxes"), or if it accurately summarizes a complete, untruncated query result with no hidden exclusion. Treat exact_matches_complete (only meaning_continue or attachments_continue remaining) as a complete exact word match for that search.
 Ignore everything else (wording, other figures, message content). Reply with ONLY a JSON object: {"flags": [{"kind": "A|B|C", "sentence": "<the answer's sentence, exact>", "why": "<what the read does not show, in plain words, short; no read numbers and no tool names>", "would_settle": "<the one read that would settle it>"}]}. An empty list is a good result."""
 
 
@@ -365,8 +382,25 @@ def patches(written: str, printed: str, cover: Cover,
                     break
             if at is None:
                 for a, b, s in rendered_spans:
-                    if quoted in s or (s in quoted and len(s) > 12):
+                    if quoted in s:
                         at = (a, b)
+                        break
+            if at is None:
+                for i, (a, b, s) in enumerate(rendered_spans):
+                    if len(s) > 12 and s in quoted:
+                        end_b = b
+                        j = i
+                        while j + 1 < len(rendered_spans):
+                            na, nb, ns = rendered_spans[j + 1]
+                            gap = written[end_b:na]
+                            if "\n\n" in gap or "\r\n\r\n" in gap:
+                                break
+                            if ns and ns in quoted:
+                                end_b = nb
+                                j += 1
+                            else:
+                                break
+                        at = (a, end_b)
                         break
         if at is None:
             unplaced.append(dict(f))
@@ -395,8 +429,11 @@ def patch_message(patched: Sequence[ask_patch.Patch]) -> str:
         "For each numbered sentence, narrow it to state only what your existing reads cover, "
         "or run at most one quick read if needed to settle it. Give every figure as a "
         "reference to the result it comes from ({{...}}). Write only the replacement "
-        "sentence itself: never frame it as a revision or update, and never mention checks, "
-        "reads, tools, or handles. Do not rewrite the rest of your answer or any charts.",
+        "sentence itself (preserve any leading bullet/indent, never repeat a sentence that "
+        "already appears before or after it, and obey any user-requested bullet/length cap "
+        "without adding sub-bullets): never frame it as a revision or update, and never mention "
+        "checks, reads, tools, or handles. Do not drop requested line-item details or "
+        "recommendations. Do not rewrite the rest of your answer or any charts.",
     )
 
 
@@ -411,7 +448,17 @@ _META_OPENINGS: tuple[str, ...] = (
     "i have updated",
     "i've revised",
     "i have revised",
+    "i've rechecked",
+    "i have rechecked",
     "short update:",
+    "update:",
+    "correction:",
+    "second pass",
+    "on a second pass",
+    "after reading the rest",
+    "after checking again",
+    "having re-read",
+    "having reread",
     "updated answer",
     "revised answer",
     "corrected answer",
@@ -422,6 +469,8 @@ _META_OPENINGS: tuple[str, ...] = (
     "here's the revised",
     "here's the corrected",
     "what changed:",
+    "the step that records a question's parts",
+    "nothing was left unread",
 )
 
 STANDALONE_RETRY = (
@@ -434,13 +483,17 @@ STANDALONE_RETRY = (
 
 def meta_framing(text: str) -> bool:
     """True when ``text`` opens with blatant meta-revision or update framing."""
-    first = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
-    norm = first.lstrip("#*_>`- ").casefold()
-    if not norm:
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
         return False
+    norm = lines[0].lstrip("#*_>`- ").casefold()
     if any(norm.startswith(prefix) for prefix in _META_OPENINGS):
         return True
-    return "things changed:" in norm or "changes made:" in norm
+    if "things changed:" in norm or "changes made:" in norm:
+        return True
+    head = " ".join(lines[:6]).casefold()
+    return ("nothing was left unread, so the answer is the same" in head
+            or "records a question's parts isn't available" in head)
 
 
 def message(flags: Sequence[Mapping[str, Any]]) -> str:

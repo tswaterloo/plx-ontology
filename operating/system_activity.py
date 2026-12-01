@@ -75,6 +75,7 @@ WORKFLOWS: tuple[tuple[str, str], ...] = (
 REF_FIELDS = ("po_number", "ponumber", "orderNumber", "order_number", "ordnumber", "number")
 
 _OID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_NIL_OID = "00000000-0000-0000-0000-000000000000"
 _VERB_COL = re.compile(r"^(?:(\w+?)_by(?:_id)?|entered_by|enteredby)$")
 
 
@@ -191,9 +192,100 @@ def load_aliases(path: Optional[Path]) -> dict[str, dict[str, str]]:
     return {k: dict(v) for k, v in data["aliases"].items() if isinstance(v, Mapping)}
 
 
+def _portal_user_aliases(state_dir: Path, addresses: Mapping[str, str]) -> dict[str, str]:
+    """Portal ``public.app_user`` id -> Entra object id via exact email match in ``addresses``.
+    Read-only; empty when the mirror is absent or holds no ``public.app_user`` rows."""
+    path = state_dir / "case-runtime" / "source-mirror.sqlite"
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        conn = _ro(path)
+        try:
+            for (row_json,) in conn.execute(
+                "SELECT row_json FROM row_current WHERE relation = 'public.app_user'"
+            ):
+                try:
+                    row = json.loads(row_json)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(row, Mapping):
+                    continue
+                uid = str(row.get("id") or "").strip()
+                email = str(row.get("email") or "").strip().lower()
+                if uid and email and email in addresses:
+                    out[uid] = addresses[email]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def _derived_staff_aliases(addresses: Mapping[str, str],
+                           org_rows: Mapping[str, Mapping[str, Any]]
+                           ) -> dict[str, dict[str, str]]:
+    """Deterministic, strictly unambiguous (1-to-1) staff aliases for ``bc``, ``portal``
+    and ``sage`` derived from the directory addresses and org chart capture (``biz.staff``):
+    normalized display name, email local part, ``first+last_initial`` / ``first_initial+last``,
+    unique first name (>= 4 chars), and 8-character truncated Sage usernames (>= 5 chars).
+    Any key shared by two or more people is dropped so nothing is guessed."""
+    oids = frozenset(o.lower() for o in addresses.values() if _OID.match(o.lower()))
+    if not oids:
+        return {}
+    common: dict[str, set[str]] = defaultdict(set)
+    sage_only: dict[str, set[str]] = defaultdict(set)
+
+    def add(table: dict[str, set[str]], key: str, oid: str, min_len: int) -> None:
+        if len(key) >= min_len:
+            table[key].add(oid)
+
+    for address, raw_oid in addresses.items():
+        oid = raw_oid.lower()
+        if oid not in oids or "@" not in address:
+            continue
+        local = _norm(address.split("@", 1)[0])
+        add(common, local, oid, 3)
+        add(sage_only, local[:8], oid, 5)
+
+    for raw_oid, row in (org_rows or {}).items():
+        oid = str(raw_oid).lower()
+        if oid not in oids or not isinstance(row, Mapping):
+            continue
+        display = str(row.get("display_name") or "").strip()
+        if display:
+            add(common, _norm(display), oid, 3)
+            parts = [_norm(p) for p in display.split() if _norm(p)]
+            if parts:
+                add(common, parts[0], oid, 4)
+                add(sage_only, parts[0][:8], oid, 5)
+            if len(parts) >= 2:
+                first, last = parts[0], parts[-1]
+                add(common, first + last[0], oid, 3)
+                add(common, first[0] + last, oid, 3)
+                add(sage_only, (first + last[0])[:8], oid, 5)
+                add(sage_only, (first[0] + last)[:8], oid, 5)
+                add(sage_only, (first + last)[:8], oid, 5)
+
+    unique_common = {k: next(iter(v)) for k, v in common.items() if len(v) == 1}
+    unique_sage = {
+        **{k: next(iter(v)) for k, v in sage_only.items() if len(v) == 1},
+        **unique_common,
+    }
+    return {
+        "bc": dict(unique_common),
+        "portal": dict(unique_common),
+        "sage": unique_sage,
+    }
+
+
 def directory_from_state(state_dir: Path, aliases: Optional[Path] = None) -> Directory:
     """The directory the mail capture recorded (its mailboxes and its last tenant listing,
-    read-only, within the people exclusion's age bound)."""
+    read-only, within the people exclusion's age bound), enriched with ``org-capture``
+    (``biz.staff``) display-name/username aliases and Portal ``public.app_user`` id mappings
+    so BC, Portal, and Sage actions attribute cleanly to staff while explicit ``aliases``
+    always win."""
+    from integrations.capture_org import current_rows as org_current_rows
     from integrations.people_exclusion import mail_capture_directory, mail_capture_listing
     addresses: dict[str, str] = {}
     for oid, upn, identities in mail_capture_directory(state_dir) or ():
@@ -203,7 +295,22 @@ def directory_from_state(state_dir: Path, aliases: Optional[Path] = None) -> Dir
     for address, oid, kind in mail_capture_listing(state_dir) or ():
         if kind == "user" and oid:
             addresses.setdefault(address.lower(), oid)
-    return Directory(addresses, load_aliases(aliases))
+    org_rows = org_current_rows(state_dir / "org-capture" / "capture.db")
+    known_oids = {o.lower() for o in addresses.values()}
+    for raw_oid, row in org_rows.items():
+        oid = str(raw_oid).lower()
+        upn = str(row.get("upn") or "").strip().lower()
+        if not (_OID.match(oid) and "@" in upn and "#ext#" not in upn):
+            continue
+        if not known_oids or oid in known_oids:
+            addresses.setdefault(upn, oid)
+    merged: dict[str, dict[str, str]] = _derived_staff_aliases(addresses, org_rows)
+    portal_ids = _portal_user_aliases(state_dir, addresses)
+    if portal_ids:
+        merged.setdefault("portal", {}).update(portal_ids)
+    for system, table in load_aliases(aliases).items():
+        merged.setdefault(system, {}).update(table)
+    return Directory(addresses, merged)
 
 
 # --------------------------------------------------------------------------- folding
@@ -354,9 +461,25 @@ def _ref(row: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _bc_actor(row: Mapping[str, Any], primary: str) -> Optional[str]:
+    """The actor recorded on a BC row: ``systemCreatedBy`` / ``systemModifiedBy`` when
+    present and non-nil, else ``assignedUserId``, ``purchaser`` / ``purchaserCode``, or
+    ``salesperson`` / ``salespersonCode`` (BC API v2.0 omits systemCreatedBy/ModifiedBy
+    on standard document endpoints)."""
+    for field in (primary, "assignedUserId", "purchaser", "purchaserCode",
+                  "salesperson", "salespersonCode"):
+        val = row.get(field)
+        if isinstance(val, str):
+            text = val.strip()
+            if text and text.lower() != _NIL_OID:
+                return text
+    return None
+
+
 def bc_actions(state: Path) -> Iterator[Action]:
     """Each captured BC record version: created / changed with the user the row names
-    (``systemCreatedBy`` / ``systemModifiedBy``), else nobody."""
+    (``systemCreatedBy`` / ``systemModifiedBy``, or ``assignedUserId`` / ``purchaser`` /
+    ``salesperson`` when API v2.0 omits audit user ids), else nobody."""
     path = state / "bc-capture" / "capture.sqlite"
     if not path.is_file():
         return
@@ -371,12 +494,12 @@ def bc_actions(state: Path) -> Iterator[Action]:
             made = day_of(row.get("systemCreatedAt"))
             if made and (path_, "") not in seen:
                 seen.add((path_, ""))
-                yield Action("bc", kind, "created", made, row.get("systemCreatedBy"), ref)
+                yield Action("bc", kind, "created", made, _bc_actor(row, "systemCreatedBy"), ref)
             stamp = str(row.get("systemModifiedAt") or row.get("lastModifiedDateTime") or "")
             changed = day_of(stamp)
             if changed and changed != made and (path_, stamp) not in seen:
                 seen.add((path_, stamp))
-                yield Action("bc", kind, "changed", changed, row.get("systemModifiedBy"), ref)
+                yield Action("bc", kind, "changed", changed, _bc_actor(row, "systemModifiedBy"), ref)
     finally:
         conn.close()
 

@@ -33,6 +33,7 @@ handle), as it does to queue items. Nothing here sends or writes anywhere but th
     python3 -m operating.assist_matters adopt --queue /data/plx-state/autopilot/autopilot.sqlite
 """
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import datetime as dt
@@ -44,9 +45,53 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
+import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating.crypto import app_seal
+
 LOG = logging.getLogger(__name__)
+
+_PG_STAFF_TTL_S = 120.0
+_PG_STAFF_LOCK = threading.Lock()
+_PG_STAFF_INFLIGHT: dict[Any, threading.Event] = {}
+_PG_STAFF_CACHE: dict[Any, tuple[float, Any]] = {}
+
+
+def _pg_staff_cached(pg: Any, kind: str, loader: Callable[[], Any], copy_fn: Callable[[Any], Any]) -> Any:
+    dsn = getattr(getattr(pg, "info", None), "dsn", None)
+    if not isinstance(dsn, str) or not dsn:
+        return loader()
+    key = (kind, dsn)
+    while True:
+        now = time.monotonic()
+        with _PG_STAFF_LOCK:
+            hit = _PG_STAFF_CACHE.get(key)
+            if hit is not None and now - hit[0] < _PG_STAFF_TTL_S:
+                return copy_fn(hit[1])
+            flight = _PG_STAFF_INFLIGHT.get(key)
+            if flight is None:
+                flight = threading.Event()
+                _PG_STAFF_INFLIGHT[key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            flight.wait()
+            continue
+        try:
+            val = loader()
+        except BaseException:
+            with _PG_STAFF_LOCK:
+                _PG_STAFF_INFLIGHT.pop(key, None)
+                flight.set()
+            raise
+        with _PG_STAFF_LOCK:
+            _PG_STAFF_INFLIGHT.pop(key, None)
+            _PG_STAFF_CACHE[key] = (time.monotonic(), val)
+            flight.set()
+        return copy_fn(val)
 
 SCHEMA = "assist"
 
@@ -113,35 +158,75 @@ def _tz() -> str:
 
 # --------------------------------------------------------------------------- open
 
-_NOISE_READINGS_SQL = f"""
-SELECT r.source, r.message_key, r.summary, r.act, r.quote,
+def _rd(alias: str, col: str) -> str:
+    """A reading's sealed column read in SQL, opened in the database when sealed (app_seal;
+    exactly ``alias.col`` while off)."""
+    return app_seal.opened_sql(f"{alias}.{col}", "assist.readings", col, alias)
+
+
+_MT = "assist.matters"
+
+
+def _mrel() -> str:
+    """FROM item: ``assist.matters`` with its sealed columns opened in the statement
+    (``app_seal.relation``; exactly the table while off)."""
+    return app_seal.relation(_MT)
+
+
+def _mo(row: str, col: str) -> str:
+    """A matter's sealed column of the row ``row`` read in SQL, opened when sealed."""
+    return app_seal.opened_sql(f"{row}.{col}", _MT, col, row)
+
+
+def _mseal(expr: str, col: str, row: Any) -> str:
+    """SQL writing plaintext ``expr`` into a matter's sealed column (sealed under the owner's
+    scope in the statement when the switch is on; ``expr`` itself while off). ``row``: the
+    target row's alias or ``{"matter_id": sql, "owner_person": sql}``."""
+    return app_seal.sealed_sql(expr, _MT, col, row)
+
+
+def prepare_keys(pg: Any, owners: Iterable[str] = ()) -> int:
+    """Before statements that seal matters: a key for every owner's scope this month (the
+    owners already in the table and ``owners``). Nothing while the switch is not on."""
+    if app_seal.mode() != "on":
+        return 0
+    have = [r[0] for r in pg.execute(
+        f"SELECT DISTINCT {app_seal.source_sql(_MT, 'm')} FROM {SCHEMA}.matters m").fetchall()]
+    more = [app_seal.column(_MT, "title").source({"owner_person": o}) for o in owners if o]
+    return app_seal.prepare(_MT, [*have, *more])
+
+
+def _noise_readings_sql() -> str:
+    return f"""
+SELECT r.source, r.message_key, {_rd('r', 'summary')}, {_rd('r', 'act')}, {_rd('r', 'quote')},
        e_info.sender, e_info.subject, t_info.sender, t_info.subject
 FROM {SCHEMA}.readings r
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject FROM biz.emails e
+    SELECT e.sender, e.subject FROM {_comms_rel('emails')} e
     WHERE r.source = 'emails' AND e.handle = ANY(r.handles) LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM biz.teams_messages t
+    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
     WHERE r.source = 'teams_messages' AND t.handle = ANY(r.handles) LIMIT 1
 ) t_info ON true
 WHERE r.status = 'ok' AND r.needs_act AND r.actor_person IS NOT NULL"""
 
-_OPEN_FOR_NOISE_SQL = f"""
+def _open_for_noise_sql() -> str:
+    return f"""
 SELECT m.matter_id, m.title, m.detail, m.counterpart,
-       b.source, b.summary, b.act, b.quote,
+       b.source, {_rd('b', 'summary')}, {_rd('b', 'act')}, {_rd('b', 'quote')},
        e_info.sender, e_info.subject, t_info.sender, t_info.subject
-FROM {SCHEMA}.matters m
+FROM {_mrel()} m
 LEFT JOIN {SCHEMA}.readings b
   ON jsonb_typeof(m.sources->'readings') = 'array'
  AND b.source = m.sources->'readings'->-1->>0
  AND b.message_key = m.sources->'readings'->-1->>1
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject FROM biz.emails e
+    SELECT e.sender, e.subject FROM {_comms_rel('emails')} e
     WHERE b.source = 'emails' AND e.handle = ANY(b.handles) LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM biz.teams_messages t
+    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
     WHERE b.source = 'teams_messages' AND t.handle = ANY(b.handles) LIMIT 1
 ) t_info ON true
 WHERE m.state IN ('open', 'unverified')"""
@@ -152,7 +237,7 @@ def _system_noise_reading_keys(pg: Any) -> list[str]:
     or system monitoring alerts, so ``open_from_readings`` never opens employee matters for
     them."""
     from operating.assist_readings import is_automated_system_alert
-    rows = pg.execute(_NOISE_READINGS_SQL).fetchall()
+    rows = pg.execute(_noise_readings_sql()).fetchall()
     noise: list[str] = []
     for source, message_key, summary, act, quote, e_sender, e_subject, t_sender, t_subject in rows:
         sender = e_sender if source == "emails" else t_sender
@@ -173,7 +258,7 @@ def retire_system_noise_matters(pg: Any) -> dict[str, int]:
     automated IT monitoring alerts, staging/UAT sync bot notifications, quarantine digests,
     or system health checks (``done_reason = 'system_noise'``)."""
     from operating.assist_readings import is_automated_system_alert
-    rows = pg.execute(_OPEN_FOR_NOISE_SQL).fetchall()
+    rows = pg.execute(_open_for_noise_sql()).fetchall()
     verdicts: list[dict[str, str]] = []
     for (matter_id, title, detail, counterpart, source, summary, act, quote,
          e_sender, e_subject, t_sender, t_subject) in rows:
@@ -196,10 +281,13 @@ def retire_system_noise_matters(pg: Any) -> dict[str, int]:
 def _readings_sql() -> str:
     acts = " ".join(f"WHEN '{k}' THEN '{v}'" for k, v in NEXT_ACT.items())
     mid = _ID_SQL.format(o="b.owner", k="'conversation'", s="b.tk")
+    row = {"matter_id": mid, "owner_person": "b.owner"}   # the conversation matter being made
+    summary = app_seal.opened_sql("r.summary", "assist.readings", "summary", "r", alias="summary")
+    act = app_seal.opened_sql("r.act", "assist.readings", "act", "r", alias="act")
     return f"""
 WITH r AS MATERIALIZED (
   SELECT r.source, r.message_key, r.handles, r.said_at, r.actor_person AS owner,
-         coalesce(r.thread_key, r.message_key) AS tk, r.summary, r.act, r.act_class, r.due,
+         coalesce(r.thread_key, r.message_key) AS tk, {summary}, {act}, r.act_class, r.due,
          r.counterpart, r.counterpart_party, r.records
   FROM {SCHEMA}.readings r
   WHERE r.status = 'ok' AND r.needs_act AND r.actor_person IS NOT NULL
@@ -214,8 +302,8 @@ hr AS MATERIALIZED (
   SELECT r.owner, r.tk, coalesce(e.audience_keys, t.audience_keys) AS aud,
          coalesce(e.rec_marks, t.rec_marks) AS marks
   FROM r CROSS JOIN LATERAL unnest(r.handles) h
-  LEFT JOIN biz.emails e ON r.source = 'emails' AND e.handle = h
-  LEFT JOIN biz.teams_messages t ON r.source = 'teams_messages' AND t.handle = h),
+  LEFT JOIN {_comms_rel('emails')} e ON r.source = 'emails' AND e.handle = h
+  LEFT JOIN {_comms_rel('teams_messages')} t ON r.source = 'teams_messages' AND t.handle = h),
 d1 AS (SELECT owner, tk, jsonb_agg(DISTINCT k) AS aud FROM hr, unnest(hr.aud) k GROUP BY 1, 2),
 d2 AS (SELECT owner, tk, jsonb_agg(DISTINCT m) AS marks
        FROM hr, unnest(hr.marks) rm, jsonb_array_elements_text(rm::jsonb) m GROUP BY 1, 2),
@@ -226,7 +314,7 @@ up AS (
       markings)
   SELECT {mid}, b.owner, 'conversation', b.tk,
       jsonb_build_object('readings', s.readings, 'records', coalesce(rec.records, '[]')),
-      b.said_at, b.summary, b.act,
+      b.said_at, {_mseal('b.summary', 'title', row)}, {_mseal('b.act', 'detail', row)},
       CASE WHEN b.act_class = 'do' THEN CASE WHEN cardinality(b.records) > 0
            THEN 'system_write' ELSE 'ask_person' END ELSE CASE b.act_class {acts} END END,
       -- a stated due date is due by the end of that business day
@@ -269,10 +357,11 @@ SELECT (SELECT count(*) FROM up), (SELECT count(*) FROM logged WHERE what = 'ope
           AND x.actor_basis LIKE 'unresolved%%')"""
 
 
-_BACKFILL_TEAMS_SQL = f"""
+def _backfill_teams_sql() -> str:
+    return f"""
 SELECT r.message_key, r.thread_key, r.handles, r.sender_person, r.actor_person, r.act_class,
        t.chat, t.sender, t.chat_type, t.member_ids, t.addresses,
-       r.summary, r.act, r.quote, t.said
+       {_rd('r', 'summary')}, {_rd('r', 'act')}, {_rd('r', 'quote')}, t.said
 FROM {SCHEMA}.readings r
 LEFT JOIN LATERAL (
     SELECT tm.chat, tm.sender,
@@ -280,7 +369,7 @@ LEFT JOIN LATERAL (
            coalesce(to_jsonb(tm)->'member_ids', '[]'::jsonb) AS member_ids,
            coalesce(to_jsonb(tm)->'addresses', '[]'::jsonb) AS addresses,
            to_jsonb(tm)->>'said' AS said
-    FROM biz.teams_messages tm
+    FROM {_comms_rel('teams_messages')} tm
     WHERE tm.handle = ANY(r.handles)
     LIMIT 1
 ) t ON true
@@ -299,7 +388,7 @@ def _backfill_one_on_one_teams_actors(pg: Any) -> int:
     self-notifications as action items for the other chat participant."""
     from operating import assist_readings as ar
     from operating.assist_waits import is_agent_notification
-    rows = pg.execute(_BACKFILL_TEAMS_SQL).fetchall()
+    rows = pg.execute(_backfill_teams_sql()).fetchall()
     if not rows:
         return 0
     staff = ar.staff_of(pg, "biz")
@@ -380,6 +469,10 @@ def open_from_readings(pg: Any, *, now: dt.datetime) -> dict[str, int]:
     ``actor_unresolved``, ``teams_1on1_resolved``, and ``system_noise_skipped``."""
     resolved_teams = _backfill_one_on_one_teams_actors(pg)
     noise_keys = _system_noise_reading_keys(pg)
+    if app_seal.mode() == "on":   # the owners' keys before the statement that seals
+        prepare_keys(pg, [r[0] for r in pg.execute(
+            f"SELECT DISTINCT actor_person FROM {SCHEMA}.readings WHERE status = 'ok' AND "
+            "needs_act AND actor_person IS NOT NULL").fetchall()])
     row = pg.execute(_readings_sql(), {"tz": _tz(), "noise_keys": noise_keys}).fetchone()
     out = dict(zip(("changed", "opened", "basis_moved", "actor_unresolved"),
                    (int(v or 0) for v in row)))
@@ -388,7 +481,12 @@ def open_from_readings(pg: Any, *, now: dt.datetime) -> dict[str, int]:
     return out
 
 
-_UPSERT = f"""
+def _upsert_sql() -> str:
+    row = {"matter_id": _ID_SQL.format(o="x.owner", k="x.kind", s="x.subject"),
+           "owner_person": "x.owner"}
+    title = app_seal.opened_sql("m.title", _MT, "title", "m")
+    excluded = app_seal.opened_sql("EXCLUDED.title", _MT, "title", "EXCLUDED")
+    return f"""
 WITH x AS (SELECT * FROM jsonb_to_recordset(%(rows)s::jsonb) AS x(owner text, kind text,
     subject text, sources jsonb, basis_at timestamptz, title text, detail text,
     next_act text, due_at timestamptz, audiences jsonb, markings jsonb, legacy text)),
@@ -396,7 +494,7 @@ up AS (
   INSERT INTO {SCHEMA}.matters AS m (matter_id, owner_person, kind, subject_key, sources,
       basis_at, title, detail, next_act, due_at, audiences, markings, legacy_item_id)
   SELECT {_ID_SQL.format(o="x.owner", k="x.kind", s="x.subject")}, x.owner, x.kind,
-      x.subject, x.sources, x.basis_at, x.title, coalesce(x.detail, ''), x.next_act,
+      x.subject, {_mseal('x.sources', 'sources', row)}, x.basis_at, {_mseal('x.title', 'title', row)}, {_mseal("coalesce(x.detail, '')", 'detail', row)}, x.next_act,
       coalesce(x.due_at, x.basis_at + interval '1 day'), coalesce(x.audiences, '[]'),
       coalesce(x.markings, '[]'), x.legacy
   FROM x
@@ -404,7 +502,7 @@ up AS (
       sources = EXCLUDED.sources, title = EXCLUDED.title, detail = EXCLUDED.detail,
       audiences = EXCLUDED.audiences, markings = EXCLUDED.markings,
       legacy_item_id = coalesce(m.legacy_item_id, EXCLUDED.legacy_item_id)
-  WHERE m.sources IS DISTINCT FROM EXCLUDED.sources OR m.title IS DISTINCT FROM EXCLUDED.title
+  WHERE {_mo('m', 'sources')} IS DISTINCT FROM {_mo('EXCLUDED', 'sources')} OR {title} IS DISTINCT FROM {excluded}
      OR m.audiences IS DISTINCT FROM EXCLUDED.audiences
      OR m.markings IS DISTINCT FROM EXCLUDED.markings
   RETURNING m.matter_id, (xmax = 0) AS fresh),
@@ -419,7 +517,8 @@ def upsert(pg: Any, rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     statement: ``changed`` and ``opened``."""
     if not rows:
         return {"changed": 0, "opened": 0}
-    got = pg.execute(_UPSERT, {"rows": json.dumps(list(rows), default=str)}).fetchone()
+    prepare_keys(pg, [r.get("owner") for r in rows])
+    got = pg.execute(_upsert_sql(), {"rows": json.dumps(list(rows), default=str)}).fetchone()
     return {"changed": int(got[0]), "opened": int(got[1])}
 
 
@@ -689,15 +788,13 @@ def mc_questions(state: Path) -> Callable[[], list[dict]]:
     def read() -> list[dict]:
         from operating.autopilot_work import MCQuestions
         mc = MCQuestions(state)
-        try:
-            domains = mc.home_domains()
-            rows = mc.conn.execute(
+        domains = mc.home_domains()
+        with mc.connect() as conn:
+            rows = conn.execute(
                 "SELECT json_extract(v.payload, '$.row.task_id'), q.value FROM versions v, "
                 "json_each(json_extract(v.payload, '$.row.questions')) q WHERE v.kind = ? AND "
                 "v.superseded_at IS NULL AND v.path LIKE '%/tasks/%' AND v.path NOT LIKE "
                 "'%/task_events/%'", (mc.KIND,)).fetchall()
-        finally:
-            mc.conn.close()
         out = []
         for task, raw in rows:
             q = json.loads(raw) if isinstance(raw, str) else {}
@@ -771,29 +868,37 @@ QC_HOLD_AUTOPILOTS = frozenset({"qc_hold", "lot_on_hold", "quality_hold"})
 def _staff_role_sets(pg: Any) -> tuple[set[str], set[str], dict[str, set[str]]]:
     """Read ``biz.staff`` department and title metadata (when columns exist) to identify
     ``(quality_ids_lower, non_operational_ids_lower, role_pools_by_person_lower)``."""
-    if pg.execute("SELECT to_regclass('biz.staff')").fetchone()[0] is None:
-        return set(), set(), {}
-    from operating import autopilot_roster as ar_roster
-    rows = pg.execute(
-        "SELECT person_id, to_jsonb(s)->>'department', to_jsonb(s)->>'title' "
-        "FROM biz.staff s WHERE person_id IS NOT NULL"
-    ).fetchall()
-    quality_ids: set[str] = set()
-    non_op_ids: set[str] = set()
-    pools_by_person: dict[str, set[str]] = {}
-    for pid, dept, title in rows:
-        pl = str(pid or "").strip().lower()
-        if not pl:
-            continue
-        if ar_roster.is_non_operational_staff(dept, title):
-            non_op_ids.add(pl)
-            continue
-        for role in ar_roster.DEPARTMENT_RULES:
-            if ar_roster.staff_matches_role(role, dept, title):
-                pools_by_person.setdefault(pl, set()).add(f"pool:{role}")
-                if role == "quality":
-                    quality_ids.add(pl)
-    return quality_ids, non_op_ids, pools_by_person
+    def _load() -> tuple[set[str], set[str], dict[str, set[str]]]:
+        if pg.execute("SELECT to_regclass('biz.staff')").fetchone()[0] is None:
+            return set(), set(), {}
+        from operating import autopilot_roster as ar_roster
+        rows = pg.execute(
+            "SELECT person_id, to_jsonb(s)->>'department', to_jsonb(s)->>'title' "
+            "FROM biz.staff s WHERE person_id IS NOT NULL"
+        ).fetchall()
+        quality_ids: set[str] = set()
+        non_op_ids: set[str] = set()
+        pools_by_person: dict[str, set[str]] = {}
+        for pid, dept, title in rows:
+            pl = str(pid or "").strip().lower()
+            if not pl:
+                continue
+            if ar_roster.is_non_operational_staff(dept, title):
+                non_op_ids.add(pl)
+                continue
+            for role in ar_roster.DEPARTMENT_RULES:
+                if ar_roster.staff_matches_role(role, dept, title):
+                    pools_by_person.setdefault(pl, set()).add(f"pool:{role}")
+                    if role == "quality":
+                        quality_ids.add(pl)
+        return quality_ids, non_op_ids, pools_by_person
+
+    return _pg_staff_cached(
+        pg,
+        "role_sets",
+        _load,
+        lambda v: (set(v[0]), set(v[1]), {k: set(s) for k, s in v[2].items()}),
+    )
 
 
 def _expand_owner_role_pools(pg: Any, owners: Sequence[str]) -> list[str]:
@@ -820,7 +925,7 @@ def reroute_qc_hold_matters(pg: Any) -> dict[str, int]:
     rows = pg.execute(
         f"SELECT matter_id, owner_person, kind, subject_key, sources, basis_at, title, detail, "
         f"next_act, due_at, audiences, markings, legacy_item_id "
-        f"FROM {SCHEMA}.matters "
+        f"FROM {_mrel()} m "
         "WHERE state IN ('open', 'unverified') AND owner_person <> 'pool:quality' "
         "AND (sources->>'autopilot' = ANY(%s) "
         "OR split_part(coalesce(sources->>'alert', ''), '|', 1) = ANY(%s))",
@@ -876,7 +981,7 @@ def from_queue(pg: Any, items: Sequence[Mapping[str, Any]]) -> list[dict]:
     threads: dict[str, str] = {}
     if objs:
         for oid, thread in pg.execute(
-                "SELECT e.object_ids[1], min(e.thread) FROM biz.emails e WHERE e.object_ids[1] "
+                f"SELECT e.object_ids[1], min(e.thread) FROM {_comms_rel('emails')} e WHERE e.object_ids[1] "
                 "= ANY(%(o)s) GROUP BY 1 UNION ALL SELECT t.object_ids[1], min(t.chat) FROM "
                 "biz.teams_messages t WHERE t.object_ids[1] = ANY(%(o)s) GROUP BY 1",
                 {"o": objs}).fetchall():
@@ -933,7 +1038,8 @@ def from_queue(pg: Any, items: Sequence[Mapping[str, Any]]) -> list[dict]:
 
 # --------------------------------------------------------------------------- reverify
 
-_APPLY = f"""
+def _apply_sql() -> str:
+    return f"""
 WITH v AS (SELECT * FROM jsonb_to_recordset(%(v)s::jsonb) AS x(subject text, owner text,
     state text, reason text)),
 cur AS (
@@ -949,7 +1055,7 @@ upd AS (
       done_reason = CASE WHEN c.st = 'done' THEN c.why END,
       done_at = CASE WHEN c.st = 'done' THEN now() END,
       verified_at = CASE WHEN c.st = 'open' THEN now() ELSE m.verified_at END,
-      verify_note = CASE WHEN c.st = 'unverified' THEN c.why ELSE '' END
+      verify_note = CASE WHEN c.st = 'unverified' THEN {_mseal('c.why', 'verify_note', 'm')} ELSE '' END
   FROM cur c WHERE m.matter_id = c.matter_id
   RETURNING m.matter_id, c.was, c.st, c.why),
 lg AS (
@@ -967,12 +1073,14 @@ def apply(pg: Any, kind: str, verdicts: Sequence[Mapping[str, Any]], *,
     a matter its source no longer lists is ``unverified`` ("source not found"), never
     closed. Transitions are logged. ``only``: a SQL condition on ``m`` limiting the matters
     (the queue's: those with a ``legacy_item_id``)."""
-    rows = pg.execute(_APPLY.format(only=only),
+    prepare_keys(pg)
+    rows = pg.execute(_apply_sql().format(only=only),
                       {"v": json.dumps(list(verdicts)), "kind": kind}).fetchall()
     return {f"{st}:{why}" if st != "open" else "verified": int(n) for st, why, n in rows}
 
 
-_CONVERSATIONS = f"""
+def _conversations_sql() -> str:
+    return f"""
 WITH m AS MATERIALIZED (
   SELECT m.matter_id, m.owner_person, m.subject_key, m.basis_at, m.state,
          m.sources->'readings'->-1->>0 AS src, m.sources->'readings'->-1->>1 AS mkey
@@ -982,12 +1090,12 @@ j AS (
   SELECT m.*, br.handles,
     CASE WHEN m.mkey IS NULL THEN 'its message has not been read yet'
          WHEN br.message_key IS NULL THEN 'the reading of its message is gone'
-         WHEN m.src = 'emails' AND NOT EXISTS (SELECT 1 FROM biz.emails e
+         WHEN m.src = 'emails' AND NOT EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
               WHERE e.handle = ANY(br.handles)) THEN 'its message is no longer in the mail store'
-         WHEN m.src = 'teams_messages' AND NOT EXISTS (SELECT 1 FROM biz.teams_messages t
+         WHEN m.src = 'teams_messages' AND NOT EXISTS (SELECT 1 FROM {_comms_rel('teams_messages')} t
               WHERE t.handle = br.handles[1]) THEN 'its message is no longer in the Teams store'
     END AS missing,
-    (SELECT lower(e.sender) FROM biz.emails e WHERE m.src = 'emails'
+    (SELECT lower(e.sender) FROM {_comms_rel('emails')} e WHERE m.src = 'emails'
        AND e.handle = ANY(br.handles) LIMIT 1) AS asker,
     coalesce((SELECT o.addrs FROM biz.mailbox_owners o WHERE o.mailbox = m.owner_person),
              '{{}}') AS mine
@@ -995,11 +1103,11 @@ j AS (
 v AS (
   SELECT j.matter_id, j.state AS was,
     CASE WHEN j.missing IS NOT NULL THEN 'unverified'
-         WHEN j.src = 'emails' AND EXISTS (SELECT 1 FROM biz.emails e
+         WHEN j.src = 'emails' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
               WHERE e.thread = j.subject_key AND e.mailbox = j.owner_person
                 AND e.received_at > j.basis_at AND lower(e.sender) = ANY(j.mine))
            THEN 'done:owner_acted'
-         WHEN j.src = 'teams_messages' AND EXISTS (SELECT 1 FROM biz.teams_messages t
+         WHEN j.src = 'teams_messages' AND EXISTS (SELECT 1 FROM {_comms_rel('teams_messages')} t
               WHERE t.chat = j.subject_key AND t.created_at > j.basis_at
                 AND ((t.sender LIKE '{{%%' AND lower(coalesce(t.sender::jsonb->>'id', '')) = lower(j.owner_person))
                      OR lower(coalesce(t.sender, '')) = lower(j.owner_person)))
@@ -1015,7 +1123,7 @@ v AS (
          -- a colleague (one of our mailboxes' or staff addresses, not the owner's) wrote in
          -- the thread after the basis, to the person who asked: answered for the owner.
          -- Teams messages carry no recipients, so a chat is never closed this way.
-         WHEN j.src = 'emails' AND j.asker IS NOT NULL AND EXISTS (SELECT 1 FROM biz.emails e
+         WHEN j.src = 'emails' AND j.asker IS NOT NULL AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
               WHERE e.thread = j.subject_key AND e.received_at > j.basis_at
                 AND NOT (lower(e.sender) = ANY(j.mine))
                 AND (EXISTS (SELECT 1 FROM biz.mailbox_owners o2 WHERE lower(e.sender) = ANY(o2.addrs))
@@ -1031,7 +1139,7 @@ upd AS (
       done_reason = CASE WHEN v.verdict LIKE 'done:%%' THEN split_part(v.verdict, ':', 2) END,
       done_at = CASE WHEN v.verdict LIKE 'done:%%' THEN now() END,
       verified_at = CASE WHEN v.verdict = 'open' THEN now() ELSE mm.verified_at END,
-      verify_note = coalesce(v.missing, '')
+      verify_note = {_mseal("coalesce(v.missing, '')", 'verify_note', 'mm')}
   FROM v WHERE mm.matter_id = v.matter_id
   RETURNING mm.matter_id, v.was, v.verdict, v.missing),
 lg AS (
@@ -1046,8 +1154,9 @@ SELECT verdict, count(*) FROM upd GROUP BY 1"""
 def reverify_conversations(pg: Any) -> dict[str, int]:
     """Every open or unverified conversation matter re-checked in one statement (module
     text), queue-made ones too (their message's reading, once read, is their source)."""
+    prepare_keys(pg)
     return {("verified" if v == "open" else v): int(n)
-            for v, n in pg.execute(_CONVERSATIONS).fetchall()}
+            for v, n in pg.execute(_conversations_sql()).fetchall()}
 
 
 _TOPIC_STOPWORDS = frozenset({
@@ -1064,22 +1173,23 @@ _TOPIC_STOPWORDS = frozenset({
 })
 _TOPIC_WORD_RE = re.compile(r"[a-z]{3,}", re.IGNORECASE)
 _CODE_TOKEN_RE = re.compile(r"\b[a-z]{2,8}[-_#\s]?\d{3,}\b", re.IGNORECASE)
-_CROSS_CHANNEL_OPEN_SQL = f"""
+def _cross_channel_open_sql() -> str:
+    return f"""
 SELECT m.matter_id, m.owner_person, m.subject_key, m.basis_at,
        m.title, m.detail, m.counterpart,
-       b.source, b.handles, b.sender_person, b.summary, b.quote, b.records,
+       b.source, b.handles, b.sender_person, {_rd('b', 'summary')}, {_rd('b', 'quote')}, b.records,
        e.sender AS e_sender, e.subject AS e_subject,
        t.sender AS t_sender, t.subject AS t_subject,
        t.chat AS t_chat, t.chat_type AS t_chat_type,
        t.member_ids AS t_member_ids, t.addresses AS t_addresses,
        t.said AS t_said
-FROM {SCHEMA}.matters m
+FROM {_mrel()} m
 JOIN {SCHEMA}.readings b
   ON jsonb_typeof(m.sources->'readings') = 'array'
  AND b.source = m.sources->'readings'->-1->>0
  AND b.message_key = m.sources->'readings'->-1->>1
 LEFT JOIN LATERAL (
-    SELECT x.sender, x.subject FROM biz.emails x
+    SELECT x.sender, x.subject FROM {_comms_rel('emails')} x
     WHERE b.source = 'emails' AND x.handle = ANY(b.handles)
     LIMIT 1
 ) e ON true
@@ -1089,7 +1199,7 @@ LEFT JOIN LATERAL (
            coalesce(to_jsonb(y)->'member_ids', '[]'::jsonb) AS member_ids,
            coalesce(to_jsonb(y)->'addresses', '[]'::jsonb) AS addresses,
            to_jsonb(y)->>'said' AS said
-    FROM biz.teams_messages y
+    FROM {_comms_rel('teams_messages')} y
     WHERE b.source = 'teams_messages' AND y.handle = ANY(b.handles)
     LIMIT 1
 ) t ON true
@@ -1153,7 +1263,7 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
     ``basis_at`` on the other direct channel (email -> 1:1 Teams chat, or 1:1 Teams chat ->
     direct email) with overlapping topic tokens (``done_reason = 'replied_cross_channel'``)."""
     from operating import assist_readings as ar
-    rows = pg.execute(_CROSS_CHANNEL_OPEN_SQL).fetchall()
+    rows = pg.execute(_cross_channel_open_sql()).fetchall()
     if not rows:
         return {}
     staff = ar.staff_of(pg, "biz")
@@ -1243,8 +1353,8 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
             "to_jsonb(t)->>'chat_type' AS chat_type, "
             "coalesce(to_jsonb(t)->'member_ids', '[]'::jsonb) AS member_ids, "
             "coalesce(to_jsonb(t)->'addresses', '[]'::jsonb) AS addresses, "
-            "to_jsonb(t)->>'said' AS said, r.summary, r.quote "
-            "FROM biz.teams_messages t "
+            f"to_jsonb(t)->>'said' AS said, {_rd('r', 'summary')}, {_rd('r', 'quote')} "
+            f"FROM {_comms_rel('teams_messages')} t "
             f"LEFT JOIN {SCHEMA}.readings r "
             "  ON r.source = 'teams_messages' AND r.message_key = t.handle "
             "WHERE t.created_at > %(since)s AND ("
@@ -1300,8 +1410,9 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
         if owner_addrs:
             since = min(m["basis_at"] for m in teams_matters)
             e_rows = pg.execute(
-                "SELECT e.sender, e.to_addresses, e.subject, e.received_at, r.summary, r.quote "
-                "FROM biz.emails e "
+                f"SELECT e.sender, e.to_addresses, e.subject, e.received_at, {_rd('r', 'summary')}, "
+                f"{_rd('r', 'quote')} "
+                f"FROM {_comms_rel('emails')} e "
                 f"LEFT JOIN {SCHEMA}.readings r "
                 "  ON r.source = 'emails' AND r.message_key = coalesce(e.message_id, e.handle) "
                 "WHERE e.received_at > %(since)s AND lower(e.sender) = ANY(%(addrs)s::text[])",
@@ -1400,7 +1511,8 @@ def reverify_still_true(pg: Any) -> dict[str, int]:
     return {f"still_true_{k}": n for k, n in set_states(pg, verdicts).items()}
 
 
-_SET = f"""
+def _set_sql() -> str:
+    return f"""
 WITH v AS (SELECT * FROM jsonb_to_recordset(%(v)s::jsonb) AS x(matter text, state text,
     reason text)),
 old AS (SELECT m.matter_id, m.state FROM {SCHEMA}.matters m JOIN v ON v.matter = m.matter_id),
@@ -1409,7 +1521,7 @@ upd AS (
       done_reason = CASE WHEN v.state = 'done' THEN v.reason END,
       done_at = CASE WHEN v.state = 'done' THEN now() END,
       verified_at = CASE WHEN v.state = 'open' THEN now() ELSE m.verified_at END,
-      verify_note = CASE WHEN v.state = 'unverified' THEN v.reason ELSE '' END
+      verify_note = CASE WHEN v.state = 'unverified' THEN {_mseal('v.reason', 'verify_note', 'm')} ELSE '' END
   FROM v WHERE m.matter_id = v.matter AND m.state IN ('open', 'unverified')
   RETURNING m.matter_id, v.state, v.reason),
 lg AS (
@@ -1426,7 +1538,8 @@ def set_states(pg: Any, verdicts: Sequence[Mapping[str, Any]]) -> dict[str, int]
     with why); a change of state is logged."""
     if not verdicts:
         return {}
-    return {s: int(n) for s, n in pg.execute(_SET, {"v": json.dumps(list(verdicts))}).fetchall()}
+    prepare_keys(pg)
+    return {s: int(n) for s, n in pg.execute(_set_sql(), {"v": json.dumps(list(verdicts))}).fetchall()}
 
 
 _PERSONS = f"""
@@ -1496,9 +1609,9 @@ def _items_view_sql(biz: bool, extra: int = 0) -> str:
         more += ", m.touched_at"
     senders = ("e.sender, e.subject, t.sender AS tsender" if biz else
                "NULL::text AS sender, NULL::text AS subject, NULL::text AS tsender")
-    joins = ("LEFT JOIN LATERAL (SELECT x.sender, x.subject FROM biz.emails x WHERE b.source = "
+    joins = (f"LEFT JOIN LATERAL (SELECT x.sender, x.subject FROM {_comms_rel('emails')} x WHERE b.source = "
              "'emails' AND x.handle = b.handles[1] LIMIT 1) e ON true LEFT JOIN LATERAL "
-             "(SELECT y.sender FROM biz.teams_messages y WHERE b.source = 'teams_messages' AND "
+             f"(SELECT y.sender FROM {_comms_rel('teams_messages')} y WHERE b.source = 'teams_messages' AND "
              "y.handle = b.handles[1] LIMIT 1) t ON true " if biz else "")
     return (f"CREATE OR REPLACE VIEW {ITEMS_VIEW} AS SELECT m.matter_id, m.owner_person, m.kind, "
             "m.subject_key, m.sources, m.basis_at, m.title, m.detail, m.next_act, m.due_at, "
@@ -1556,6 +1669,29 @@ def ensure_items_view(pg: Any) -> str:
 _ITEMS = (f"SELECT * FROM {ITEMS_VIEW} WHERE (%(everyone)s OR owner_person = ANY(%(owners)s)) "
           "AND (kind <> 'wait' OR due_at IS NULL OR due_at <= now() OR state = 'unverified') "
           "ORDER BY basis_at DESC, matter_id")
+_SUFFIX = "__opened"
+_OPENED = "quote" + _SUFFIX
+
+
+# the matter's own sealed columns the list shows, opened in the list's statement
+_ITEM_SEALED = ("title", "detail", "verify_note", "plan", "sources")
+
+
+def _items_sql(sql: str) -> str:
+    """``sql`` (``_ITEMS`` / ``_ITEM_ONE``) with the basis reading's quote (its row: the
+    matter's last basis reading) and the matter's own sealed columns (its row: the matter)
+    opened in the database when sealed, each as ``<column>__opened``; exactly ``sql`` while
+    off."""
+    rk = ("v.source || '|' || (v.sources->'readings'->-1->>1)")
+    got = app_seal.opened_sql("v.quote", "assist.readings", "quote", "v", row_key_sql=rk)
+    if got == "v.quote":
+        return sql
+    more = "".join(f", {app_seal.opened_sql(f'v.{c}', _MT, c, 'v')} AS {c}{_SUFFIX}"
+                   for c in _ITEM_SEALED)
+    return sql.replace(f"SELECT * FROM {ITEMS_VIEW} WHERE",
+                       f"SELECT v.*, {got} AS {_OPENED}{more} FROM {ITEMS_VIEW} v WHERE", 1)
+
+
 _ITEM_ONE = (f"SELECT * FROM {ITEMS_VIEW} WHERE matter_id = %(matter_id)s "
              "AND (%(everyone)s OR owner_person = ANY(%(owners)s)) "
              "AND (kind <> 'wait' OR due_at IS NULL OR due_at <= now() OR state = 'unverified')")
@@ -1604,23 +1740,40 @@ _PLAN_SYSTEM_NAMES: dict[str, str] = {
 UNKNOWN_OWNER = "another team member"  # guard-ok: display fallback for an unresolved owner id, decides nothing
 
 
+_XML_SPACE_RE = re.compile(r"_x0020_", re.IGNORECASE)
+_INTERNAL_URI_RE = re.compile(
+    r"\b(?:graph-mail|teams-chat|teams-channel|sharepoint-list|meeting-transcript|"
+    r"calendar-event|planner-task)://\S+",
+    re.IGNORECASE,
+)
+_INTERNAL_OID_RE = re.compile(
+    r"\b(?:PurchaseOrder|SalesOrder|SalesInvoice|PurchaseInvoice|Customer|Supplier|"
+    r"Vendor|AssemblyOrder|ProductionBatch):[A-Za-z0-9._-]+:[A-Za-z0-9._-]{6,}\b"
+)
+
+
 def clean_user_text(text: Any, *, strip_opener: bool = False) -> str:
     """Clean user-facing Assist text: replace em dashes with plain hyphens, remove leaked
-    internal prompt labels like ``(P2)`` or ``from P2``, fix trailing empty MC labels, and
-    optionally strip robotic AI boilerplate openers."""
+    internal prompt labels like ``(P2)`` or ``from P2``, SharePoint ``_x0020_`` escapes,
+    internal object handles/URIs, fix trailing empty MC labels, and optionally strip robotic
+    AI boilerplate openers."""
     raw = str(text or "")
     if not raw:
         return ""
     s = _EM_DASH_SPACED.sub(" - ", raw)
+    s = _XML_SPACE_RE.sub(" ", s)
     s = _PROMPT_LABEL_PAREN.sub("", s)
     s = _PROMPT_LABEL_FROM.sub("from them", s)
     s = _MC_TRAILING_ON.sub("Mission Control question", s)
+    s = _INTERNAL_URI_RE.sub("", s)
+    s = _INTERNAL_OID_RE.sub("", s)
     if strip_opener:
         trimmed = s.lstrip()
         replaced = _ROBOTIC_OPENERS.sub("", trimmed, count=1).lstrip()
         if replaced:
             s = replaced[0].upper() + replaced[1:] if replaced[0].islower() else replaced
     s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\s+([,.;:])", r"\1", s)
     return s.strip()
 
 
@@ -1635,6 +1788,129 @@ def _infer_wait_person(detail: str) -> str:
     if not name or name.lower() in ("them", "the", "a", "an", "someone", "whoever", "source"):
         return ""
     return name
+
+
+def _prepared_write_todos(prepared: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Surface validated dry-run ``write_intents`` and explicit ``todos`` from a prepared
+    session so Assist UI cards always show suggested system writes (with Class-B confirm-only
+    visibility), even when no email reply body was drafted."""
+    todos: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for intent in (prepared.get("write_intents") or ()):
+        if not isinstance(intent, Mapping):
+            continue
+        sys_raw = str(intent.get("system") or "").strip().lower()
+        action = str(intent.get("action") or intent.get("operation") or "").replace("_", " ").strip()
+        target = intent.get("target") if isinstance(intent.get("target"), Mapping) else {}
+        rec = clean_user_text(
+            intent.get("record_name")
+            or target.get("document_number")
+            or target.get("record_id")
+            or target.get("document_id")
+            or target.get("task_id")
+            or intent.get("target_handle")
+            or ""
+        )
+        base_what = clean_user_text(intent.get("reason") or intent.get("summary") or action or "Update record")
+        needs_confirm = intent.get("safety_class") == "class_b" or bool(intent.get("confirm_only"))
+        what = f"{base_what} (confirm required)" if (needs_confirm and "confirm" not in base_what.lower()) else base_what
+        key = (sys_raw, rec, what)
+        if what and key not in seen:
+            seen.add(key)
+            todos.append({"system": sys_raw, "record": rec, "what": what})
+    for t in (prepared.get("todos") or ()):
+        if not isinstance(t, Mapping):
+            continue
+        sys_raw = str(t.get("system") or "").strip().lower()
+        rec = clean_user_text(t.get("record") or "")
+        what = clean_user_text(t.get("what") or "")
+        key = (sys_raw, rec, what)
+        if what and key not in seen:
+            seen.add(key)
+            todos.append({"system": sys_raw, "record": rec, "what": what})
+    return todos
+
+
+def _prepared_writes_list(plan: Any, prepared: Any) -> list[dict[str, Any]]:
+    """Extract normalized staged system write actions from ``plan.prepared.write_intents``
+    and ``plan.actions`` for API exposure on ``AutopilotPrepared.prepared_writes``."""
+    raw_items: list[Mapping[str, Any]] = []
+    if isinstance(prepared, Mapping):
+        for key in ("write_intents", "prepared_writes"):
+            vals = prepared.get(key)
+            if isinstance(vals, (list, tuple)):
+                raw_items.extend(v for v in vals if isinstance(v, Mapping))
+    if isinstance(plan, Mapping):
+        for key in ("write_intents", "prepared_writes", "actions"):
+            vals = plan.get(key)
+            if isinstance(vals, (list, tuple)):
+                raw_items.extend(v for v in vals if isinstance(v, Mapping))
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for w in raw_items:
+        prepared_id = str(w.get("prepared_id") or w.get("intent_id") or w.get("id") or "").strip()
+        system = str(w.get("system") or "").strip().lower()
+        operation = str(w.get("operation") or w.get("action") or "").strip()
+        summary = clean_user_text(
+            w.get("summary") or w.get("reason") or w.get("what") or operation or ""
+        )
+        if not (prepared_id or system or operation or summary):
+            continue
+        dry_run = bool(w.get("dry_run", True))
+        status = str(w.get("status") or ("dry_run" if dry_run else "staged")).strip()
+        sig = (prepared_id, system, operation, summary)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append({
+            "prepared_id": prepared_id,
+            "system": system,
+            "operation": operation,
+            "summary": summary,
+            "status": status,
+            "dry_run": dry_run,
+        })
+    return out
+
+
+def _prepared_documents_list(plan: Any, prepared: Any) -> list[dict[str, Any]]:
+    """Extract normalized prepared reports/documents from ``plan.prepared.documents`` /
+    ``plan.prepared.prepared_documents`` / ``plan.prepared_documents``."""
+    raw_items: list[Mapping[str, Any]] = []
+    if isinstance(prepared, Mapping):
+        for key in ("documents", "prepared_documents"):
+            vals = prepared.get(key)
+            if isinstance(vals, (list, tuple)):
+                raw_items.extend(v for v in vals if isinstance(v, Mapping))
+    if isinstance(plan, Mapping):
+        for key in ("prepared_documents", "documents"):
+            vals = plan.get(key)
+            if isinstance(vals, (list, tuple)):
+                raw_items.extend(v for v in vals if isinstance(v, Mapping))
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for d in raw_items:
+        file_id = str(d.get("file_id") or d.get("artifact_id") or d.get("id") or "").strip()
+        name = clean_user_text(d.get("name") or d.get("filename") or d.get("title") or "")
+        kind = str(d.get("kind") or d.get("doc_type") or "").strip().lower()
+        download_url = str(d.get("download_url") or "").strip()
+        if not download_url and file_id:
+            download_url = f"/api/instruct/files/{file_id}"
+        summary = clean_user_text(d.get("summary") or d.get("title") or "")
+        if not (file_id or name or download_url):
+            continue
+        sig = (file_id, name, download_url)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append({
+            "file_id": file_id,
+            "name": name,
+            "kind": kind,
+            "download_url": download_url,
+            "summary": summary,
+        })
+    return out
 
 
 def _planned_details(plan: Mapping[str, Any], names: Optional[Mapping[str, str]] = None
@@ -1662,10 +1938,12 @@ def _planned_details(plan: Mapping[str, Any], names: Optional[Mapping[str, str]]
         attach = clean_user_text(a.get("attach") or "")
         question = clean_user_text(a.get("question") or "")
         if act_kind == "system_write":
+            from operating import assist_writes as asw
             sys_info = a.get("system") if isinstance(a.get("system"), Mapping) else {}
-            sys_raw = str(sys_info.get("system") or "").strip().lower()
-            op = str(sys_info.get("operation") or "").replace("_", " ").strip()
-            rec = clean_user_text(sys_info.get("record") or "")
+            canon = asw.canonicalize_system_write(sys_info, about=about)
+            sys_raw = str(canon.get("system") or sys_info.get("system") or "").strip().lower()
+            op = str(canon.get("operation") or sys_info.get("operation") or "").replace("_", " ").strip()
+            rec = clean_user_text(canon.get("record") or canon.get("plan_name") or sys_info.get("record") or "")
             what = about or op or "Update record"
             todos.append({
                 "system": sys_raw,
@@ -1735,20 +2013,23 @@ def _name_from_address(addr: str) -> str:
 def _staff_names(pg: Any) -> dict[str, str]:
     """Lower-case staff id and unambiguous staff address -> human display name, read once
     from ``biz.staff`` (``assist_readings.staff_of``: one directory definition)."""
-    from operating import assist_readings as ar
-    from operating.autopilot_engine import person_name
-    staff = ar.staff_of(pg, "biz")
-    out: dict[str, str] = {}
-    for pid, (name, addr) in staff.by_id.items():
-        shown = person_name(name) or _name_from_address(addr)
-        if shown:
-            out[pid.strip().lower()] = shown
-    for addr, pids in staff.by_address.items():
-        if len(pids) == 1:
-            shown = out.get(pids[0].strip().lower())
+    def _load() -> dict[str, str]:
+        from operating import assist_readings as ar
+        from operating.autopilot_engine import person_name
+        staff = ar.staff_of(pg, "biz")
+        out: dict[str, str] = {}
+        for pid, (name, addr) in staff.by_id.items():
+            shown = person_name(name) or _name_from_address(addr)
             if shown:
-                out[addr.strip().lower()] = shown
-    return out
+                out[pid.strip().lower()] = shown
+        for addr, pids in staff.by_address.items():
+            if len(pids) == 1:
+                shown = out.get(pids[0].strip().lower())
+                if shown:
+                    out[addr.strip().lower()] = shown
+        return out
+
+    return _pg_staff_cached(pg, "staff_names", _load, dict)
 
 
 def _unresolved_ids(rows: Sequence[Mapping[str, Any]], *, mine: set[str], owner_view: bool,
@@ -1909,8 +2190,13 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
     planned_facts: list[str] = []
     planned_todos: list[dict[str, str]] = []
     planned_to: list[str] = []
-    if not body and not ask and isinstance(plan, Mapping) and row["plan_status"] == "planned":
-        planned_facts, planned_todos, planned_to = _planned_details(plan, names)
+    prepared_todos = _prepared_write_todos(prepared) if isinstance(prepared, Mapping) else []
+    if isinstance(plan, Mapping):
+        if not body and not ask and row["plan_status"] == "planned":
+            planned_facts, planned_todos, planned_to = _planned_details(plan, names)
+        elif not prepared_todos and row["plan_status"] in ("planned", "drafted", "needs_you"):
+            _, planned_todos, _ = _planned_details(plan, names)
+    todos = prepared_todos or planned_todos
     sender = _sender(row, names)
     if row["kind"] in ("wait", "promise"):
         cp = clean_user_text(row.get("counterpart") or "")
@@ -1935,7 +2221,9 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         "note": note, "body": body, "still_open": silent,
         "to": to_list,
         "facts": planned_facts,
-        "todos": planned_todos,
+        "todos": todos,
+        "prepared_writes": _prepared_writes_list(plan, prepared),
+        "prepared_documents": _prepared_documents_list(plan, prepared),
         "options": options,
         "redo": bool(body),
         # a matter made from a queue item is listed as that item's own card
@@ -1972,12 +2260,15 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
                 "status": "off", "reason": OPT_IN_UNREADABLE if shown is None else "not_opted_in"}
     owner_list = sorted(set(owners)) if everyone else _expand_owner_role_pools(pg, list(owners))
     if matter_id is not None:
-        cur = pg.execute(_ITEM_ONE, {"matter_id": matter_id, "everyone": everyone,
-                                     "owners": owner_list})
+        cur = pg.execute(_items_sql(_ITEM_ONE), {"matter_id": matter_id, "everyone": everyone,
+                                                 "owners": owner_list})
     else:
-        cur = pg.execute(_ITEMS, {"everyone": everyone, "owners": owner_list})
+        cur = pg.execute(_items_sql(_ITEMS), {"everyone": everyone, "owners": owner_list})
     cols = [d.name for d in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    for r in rows:   # the sealed columns opened in the statement, back under their names
+        for k in [k for k in r if k.endswith(_SUFFIX)]:
+            r[k[:-len(_SUFFIX)]] = r.pop(k)
     mine = {str(o).strip().lower() for o in owner_list}
     names = _staff_names(pg) if rows else {}
     if names_of is not None and rows:

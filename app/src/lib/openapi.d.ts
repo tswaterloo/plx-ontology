@@ -325,6 +325,46 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/ask/optionality": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Ask Optionality
+         * @description Return dynamic Ask modes, slash commands, playbooks, MCP sources, and display formats.
+         */
+        get: operations["get_ask_optionality_api_ask_optionality_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask/optionality/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ask Optionality Resolve
+         * @description Resolve a slash command, skill, mode, display format, and source scope for Ask.
+         */
+        post: operations["post_ask_optionality_resolve_api_ask_optionality_resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ask/runs/{conversation_id}/stop": {
         parameters: {
             query?: never;
@@ -495,6 +535,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/assist/workflows/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Workflow Dry Run Preview
+         * @description Read-only test of an unsaved workflow switch blueprint.
+         */
+        post: operations["workflow_dry_run_preview_api_assist_workflows_dry_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/assist/workflows/parse": {
         parameters: {
             query?: never;
@@ -534,9 +594,29 @@ export type paths = {
         head?: never;
         /**
          * Workflow Update
-         * @description Edit a workflow's name, instruction or trigger.
+         * @description Edit a workflow's name, instruction, trigger, or autonomy mode.
          */
         patch: operations["workflow_update_api_assist_workflows__workflow_id__patch"];
+        trace?: never;
+    };
+    "/api/assist/workflows/{workflow_id}/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Workflow Dry Run Existing
+         * @description Read-only test of an existing saved workflow switch.
+         */
+        post: operations["workflow_dry_run_existing_api_assist_workflows__workflow_id__dry_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/assist/workflows/{workflow_id}/pause": {
@@ -815,7 +895,7 @@ export type paths = {
          * @description Your open work, newest first: each item kept true against its source; the last
          *     14 days unless ``all_ages`` (``older`` says how many more). Pass
          *     ``include_approvals=true`` or ``kind=approvals`` to inspect Mission Control
-         *     approvals.
+         *     approvals, or ``scope=all`` (owner only) for team-wide matters.
          */
         get: operations["assist_list_api_autopilot_drafts_get"];
         put?: never;
@@ -1988,6 +2068,8 @@ export type paths = {
          * Insights Stream
          * @description The whole dashboard in one response (one JSON object per line): your list, then
          *     each chart as it is read (its own result or its own error, each read as you).
+         *     Pass ``ids`` (comma-separated tile ids) to stream those exact visible canvas tiles
+         *     first in parallel instead of streaming the first ``eager`` catalog entries.
          */
         get: operations["insights_stream_api_insights_all_stream_get"];
         put?: never;
@@ -2084,6 +2166,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/insights/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Insight Watch
+         * @description Create a deterministic SQL threshold or percent-move monitor over a governed measure.
+         */
+        post: operations["insight_watch_api_insights_watch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/insights/{insight_id}": {
         parameters: {
             query?: never;
@@ -2093,8 +2195,10 @@ export type paths = {
         };
         /**
          * Insight Result
-         * @description One insight as you read it (its stored value with its read time; never read in this
-         *     request: a Refresh starts the read behind it, a tile with nothing stored says 202): its definition (the statement), rows, chart and the people they name.
+         * @description One insight as you read it (its stored value with its read time; a Refresh starts
+         *     the read behind it, a tile with nothing stored says 202; ``live=true`` executes the
+         *     query now through the reader's door and returns the fresh result): its definition
+         *     (the statement), rows, chart and the people they name.
          */
         get: operations["insight_result_api_insights__insight_id__get"];
         put?: never;
@@ -5084,6 +5188,86 @@ export type components = {
             /** Failures */
             failures: components["schemas"]["AskFailure"][];
         };
+        /** AskOptionalityCatalog */
+        AskOptionalityCatalog: {
+            /** Commands */
+            commands: {
+                [key: string]: unknown;
+            }[];
+            /** Departments */
+            departments: {
+                [key: string]: unknown;
+            }[];
+            /** Display Formats */
+            display_formats: {
+                [key: string]: unknown;
+            }[];
+            /** Mcp Sources */
+            mcp_sources: {
+                [key: string]: unknown;
+            }[];
+            /** Measures Count */
+            measures_count: number;
+            /** Modes */
+            modes: {
+                [key: string]: unknown;
+            }[];
+            /** Skills */
+            skills: {
+                [key: string]: unknown;
+            }[];
+            /** Template Kinds */
+            template_kinds: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** AskOptionalityResolution */
+        AskOptionalityResolution: {
+            /** Args */
+            args: string;
+            /** Command */
+            command?: string | null;
+            /** Command Id */
+            command_id?: string | null;
+            /** Deep */
+            deep: boolean;
+            /**
+             * Display Format
+             * @enum {string}
+             */
+            display_format: "brief" | "table" | "chart" | "cards" | "timeline" | "evidence";
+            /** Expanded Prompt */
+            expanded_prompt: string;
+            /** Input */
+            input: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "auto" | "fast" | "deep" | "builder" | "action";
+            /** Reader Authenticated */
+            reader_authenticated?: boolean | null;
+            /** Skill Id */
+            skill_id?: string | null;
+            /** Sources */
+            sources: string[];
+        };
+        /** AskOptionalityResolveRequest */
+        AskOptionalityResolveRequest: {
+            /** Display Format */
+            display_format?: ("brief" | "table" | "chart" | "cards" | "timeline" | "evidence") | null;
+            /** Mode */
+            mode?: ("auto" | "fast" | "deep" | "builder" | "action") | null;
+            /** Skill Id */
+            skill_id?: string | null;
+            /** Sources */
+            sources?: string[] | null;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
         /** AskRequest */
         AskRequest: {
             /**
@@ -5102,15 +5286,20 @@ export type components = {
              * @description Think it through: plan the reads, cross-check the key figures a second way and answer with the evidence per part (slower).
              */
             deep?: boolean;
+            /**
+             * Display Format
+             * @description Preferred answer layout (brief, table, chart, cards, timeline, evidence).
+             */
+            display_format?: ("brief" | "table" | "chart" | "cards" | "timeline" | "evidence") | null;
             /** History */
             history?: components["schemas"]["HistoryTurn"][];
             /** @description An answer to the question an instruction asked, or the meetings to use: continues that instruction. */
             instruction?: components["schemas"]["InstructFollowUp"] | null;
             /**
              * Mode
-             * @description The person's pick when the box asked whether to do it or answer it.
+             * @description Ask execution mode (auto, fast, deep, builder, action) or pick when the box asked whether to do it or answer it (do, ask).
              */
-            mode?: ("do" | "ask") | null;
+            mode?: ("do" | "ask" | "auto" | "fast" | "deep" | "builder" | "action") | null;
             /**
              * Object Id
              * @description Ask about this record (object page).
@@ -5119,10 +5308,20 @@ export type components = {
             /** Question */
             question: string;
             /**
+             * Skill
+             * @description Optional playbook or skill id shaping how the question is researched.
+             */
+            skill?: string | null;
+            /**
              * Source
              * @description Ask about this document: the citation of a mail, attachment or file the person has open or picked; read for them as they may read it.
              */
             source?: string | null;
+            /**
+             * Sources
+             * @description Optional list of MCP source scopes selected for this Ask.
+             */
+            sources?: string[] | null;
         };
         /**
          * AskRunStop
@@ -5245,8 +5444,11 @@ export type components = {
             /** Text */
             text: string;
         };
-        /** AssistJobDecision */
-        AssistJobDecision: {
+        /**
+         * AssistJobDecisionBody
+         * @description Decision on one piece; message edits allow ``to``, ``cc``, ``subject``, and ``body``.
+         */
+        AssistJobDecisionBody: {
             /**
              * Decision
              * @enum {string}
@@ -5254,11 +5456,11 @@ export type components = {
             decision: "approved" | "dismissed" | "edited";
             /**
              * Edits
-             * @description Change index -> field -> the person's value (a message's body).
+             * @description Change index -> field -> the person's value (to, cc, subject, body).
              */
             edits?: {
                 [key: string]: {
-                    [key: string]: string;
+                    [key: string]: string | string[];
                 };
             };
             /**
@@ -5282,7 +5484,7 @@ export type components = {
             } | null;
             /**
              * Changes Over Limit
-             * @description How many proposed changes on this piece exceed the desk's per-piece limit (4); all changes stay shown.
+             * @description How many proposed changes on this piece exceed the desk's per-piece limit; all changes stay shown.
              * @default 0
              */
             changes_over_limit: number;
@@ -5292,6 +5494,10 @@ export type components = {
              * @enum {string}
              */
             decision: "" | "approved" | "dismissed" | "edited";
+            /** Documents */
+            documents?: {
+                [key: string]: unknown;
+            }[];
             /**
              * Edited Text
              * @default
@@ -5388,10 +5594,17 @@ export type components = {
             why: string;
         };
         /**
-         * AssistJobRequest
-         * @description A whole job handed to Assist, in the person's own words.
+         * AssistJobRequestBody
+         * @description A whole job handed to Assist, optionally carrying structured ``options``.
          */
-        AssistJobRequest: {
+        AssistJobRequestBody: {
+            /**
+             * Options
+             * @description Optional structured job options (e.g. prepare_writes, tone, scope).
+             */
+            options?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Text
              * @description The job, as typed.
@@ -5442,6 +5655,16 @@ export type components = {
              * @default
              */
             suggested_name: string;
+            /** Suggested Trigger */
+            suggested_trigger?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Suggested Trigger Kind
+             * @default manual
+             * @enum {string}
+             */
+            suggested_trigger_kind: "schedule" | "event" | "manual";
             /**
              * Suggested Trigger Summary
              * @default
@@ -5461,6 +5684,12 @@ export type components = {
          * @description One workflow owned by the signed-in person, folded from ``assist.workflow_log``.
          */
         AssistWorkflow: {
+            /**
+             * Autonomy Mode
+             * @default confirm
+             * @enum {string}
+             */
+            autonomy_mode: "off" | "confirm" | "auto";
             /** Backoff Until */
             backoff_until?: string | null;
             /**
@@ -5526,6 +5755,8 @@ export type components = {
          * @description Create a workflow from plain language, a mined routine, a template, or explicit fields.
          */
         AssistWorkflowCreate: {
+            /** Autonomy Mode */
+            autonomy_mode?: ("off" | "confirm" | "auto") | null;
             /** Instruction */
             instruction?: string | null;
             /** Name */
@@ -5543,6 +5774,86 @@ export type components = {
             /** Trigger Kind */
             trigger_kind?: ("schedule" | "event" | "manual") | null;
         };
+        /** AssistWorkflowDryRunMatch */
+        AssistWorkflowDryRunMatch: {
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Note */
+            note: string;
+        };
+        /**
+         * AssistWorkflowDryRunRequest
+         * @description Dry-run a workflow blueprint before saving (read-only preview).
+         */
+        AssistWorkflowDryRunRequest: {
+            /**
+             * Autonomy Mode
+             * @default confirm
+             * @enum {string}
+             */
+            autonomy_mode: "off" | "confirm" | "auto";
+            /** Instruction */
+            instruction: string;
+            /** Name */
+            name?: string | null;
+            /** Trigger */
+            trigger?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Trigger Kind
+             * @default manual
+             * @enum {string}
+             */
+            trigger_kind: "schedule" | "event" | "manual";
+        };
+        /** AssistWorkflowDryRunResult */
+        AssistWorkflowDryRunResult: {
+            /**
+             * Autonomy Mode
+             * @default confirm
+             * @enum {string}
+             */
+            autonomy_mode: "off" | "confirm" | "auto";
+            /**
+             * In Active Window
+             * @default true
+             */
+            in_active_window: boolean;
+            /**
+             * Matched Count
+             * @default 0
+             */
+            matched_count: number;
+            /** Matches */
+            matches?: components["schemas"]["AssistWorkflowDryRunMatch"][];
+            /** Next Run At */
+            next_run_at?: string | null;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Trigger */
+            trigger?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Trigger Kind
+             * @enum {string}
+             */
+            trigger_kind: "schedule" | "event" | "manual";
+            /** Trigger Summary */
+            trigger_summary: string;
+        };
         /**
          * AssistWorkflowParseRequest
          * @description Plain-language workflow text to preview its parsed trigger and instruction.
@@ -5553,6 +5864,12 @@ export type components = {
         };
         /** AssistWorkflowParsed */
         AssistWorkflowParsed: {
+            /**
+             * Autonomy Mode
+             * @default confirm
+             * @enum {string}
+             */
+            autonomy_mode: "off" | "confirm" | "auto";
             /** Instruction */
             instruction: string;
             /** Name */
@@ -5619,9 +5936,11 @@ export type components = {
         };
         /**
          * AssistWorkflowUpdate
-         * @description Edit a workflow's name, instruction or trigger.
+         * @description Edit a workflow's name, instruction, trigger, or autonomy mode.
          */
         AssistWorkflowUpdate: {
+            /** Autonomy Mode */
+            autonomy_mode?: ("off" | "confirm" | "auto") | null;
             /** Instruction */
             instruction?: string | null;
             /** Name */
@@ -6729,6 +7048,11 @@ export type components = {
              */
             message: string;
             /**
+             * Next Act
+             * @description Planned next operational act (reply, forward, new_message, attach, prepare_document, system_write, ask_person, nothing).
+             */
+            next_act?: string | null;
+            /**
              * Note
              * @description On an alert: where it is decided or answered (never from this card).
              * @default
@@ -6757,6 +7081,20 @@ export type components = {
              * @default
              */
             pooled: string;
+            /**
+             * Prepared Documents
+             * @description Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary).
+             */
+            prepared_documents?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Prepared Writes
+             * @description Staged dry-run system actions prepared for this item (prepared_id, system, operation, summary, status, dry_run).
+             */
+            prepared_writes?: {
+                [key: string]: unknown;
+            }[];
             /**
              * Redo
              * @description On a reply the model wrote: it can be written again from one line of what you want to say (reply-from-line).
@@ -9666,6 +10004,12 @@ export type components = {
          * @description The gap list (``operating.gap_list``), most asked first; the owner and the admins.
          */
         GapList: {
+            /**
+             * Available
+             * @description False when the gap list file is unavailable or unreadable.
+             * @default true
+             */
+            available: boolean;
             /** Gaps */
             gaps: components["schemas"]["GapRow"][];
             /**
@@ -9673,6 +10017,12 @@ export type components = {
              * @description False when this server does not keep the list.
              */
             on: boolean;
+            /**
+             * Open
+             * @description Number of gaps not yet covered by a defined view or measure.
+             * @default 0
+             */
+            open: number;
         };
         /**
          * GapRow
@@ -10664,7 +11014,7 @@ export type components = {
              * @default never
              * @enum {string}
              */
-            notify: "never" | "rows" | "new_rows" | "every_run";
+            notify: "never" | "rows" | "new_rows" | "every_run" | "crosses";
             /**
              * Question
              * @default
@@ -10680,6 +11030,10 @@ export type components = {
             sql: string;
             /** Title */
             title: string;
+            /** Watch */
+            watch?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * InsightSchedule
@@ -10746,6 +11100,28 @@ export type components = {
             value: number;
             /** @description Only the rows whose column holds this value (a currency). */
             where?: components["schemas"]["InsightWatchWhere"] | null;
+        };
+        /**
+         * InsightWatchCreate
+         * @description Deterministic SQL monitor over a catalogue measure (reuses ``insights.measure_watch``).
+         */
+        InsightWatchCreate: {
+            /** Above */
+            above?: number | null;
+            /** Below */
+            below?: number | null;
+            /** Days */
+            days?: number | null;
+            /** Measure */
+            measure: string;
+            /** Move Pct */
+            move_pct?: number | null;
+            /**
+             * Schedule
+             * @default daily
+             * @enum {string}
+             */
+            schedule: "hourly" | "daily" | "weekly";
         };
         /** InsightWatchWhere */
         InsightWatchWhere: {
@@ -11924,6 +12300,11 @@ export type components = {
              * @description The business view it is read from.
              */
             source: string;
+            /**
+             * Sql
+             * @description The governed SQL statement that computes this measure.
+             */
+            sql?: string | null;
             /**
              * Unit
              * @description money, count, quantity or percent.
@@ -13983,7 +14364,17 @@ export type components = {
          *     how many late purchase orders this reader may see and the suppliers with the most.
          */
         Sidebar: {
+            /**
+             * Assist Ready
+             * @description Count of Assist prepared items/replies when already warm in memory (null if unread).
+             */
+            assist_ready?: number | null;
             freshness?: components["schemas"]["Freshness"];
+            /**
+             * Home Decisions
+             * @description Count of Home Needs-you decisions when already warm in memory (null if unread).
+             */
+            home_decisions?: number | null;
             /**
              * Late Suppliers
              * @description The suppliers with the most late purchase orders, most first (the first few only).
@@ -15483,6 +15874,10 @@ export type components = {
         };
         /** UpcomingMeetings */
         UpcomingMeetings: {
+            /** Calendar Note */
+            calendar_note?: string | null;
+            /** Calendar Status */
+            calendar_status?: ("connected" | "blocked" | "no_calendar" | "not_synced") | null;
             /** Meetings */
             meetings: components["schemas"]["UpcomingMeeting"][];
             /**
@@ -15659,12 +16054,27 @@ export type components = {
         /** ViewAsPerson */
         ViewAsPerson: {
             /**
+             * Department
+             * @description Org-chart department when known.
+             */
+            department?: string | null;
+            /**
+             * Email
+             * @description Work email address for disambiguation and search.
+             */
+            email?: string | null;
+            /**
              * Key
              * @description An opaque handle for X-PLX-View-As; never an id.
              */
             key: string;
             /** Name */
             name: string;
+            /**
+             * Role
+             * @description Org-chart job title or work role when known.
+             */
+            role?: string | null;
         };
         /** WatchAlert */
         WatchAlert: {
@@ -17120,6 +17530,88 @@ export interface operations {
             };
         };
     };
+    get_ask_optionality_api_ask_optionality_get: {
+        parameters: {
+            query?: {
+                department?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskOptionalityCatalog"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_ask_optionality_resolve_api_ask_optionality_resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskOptionalityResolveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskOptionalityResolution"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     ask_run_stop_api_ask_runs__conversation_id__stop_post: {
         parameters: {
             query?: never;
@@ -17276,7 +17768,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AssistJobRequest"];
+                "application/json": components["schemas"]["AssistJobRequestBody"];
             };
         };
         responses: {
@@ -17399,7 +17891,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AssistJobDecision"];
+                "application/json": components["schemas"]["AssistJobDecisionBody"];
             };
         };
         responses: {
@@ -17597,6 +18089,66 @@ export interface operations {
             };
         };
     };
+    workflow_dry_run_preview_api_assist_workflows_dry_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssistWorkflowDryRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistWorkflowDryRunResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     workflow_parse_api_assist_workflows_parse_post: {
         parameters: {
             query?: never;
@@ -17737,6 +18289,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AssistWorkflow"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    workflow_dry_run_existing_api_assist_workflows__workflow_id__dry_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workflow_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistWorkflowDryRunResult"];
                 };
             };
             /** @description Unauthorized */
@@ -18367,6 +18977,7 @@ export interface operations {
                 all_ages?: boolean;
                 include_approvals?: boolean;
                 kind?: string | null;
+                scope?: string | null;
             };
             header?: never;
             path?: never;
@@ -21390,6 +22001,7 @@ export interface operations {
         parameters: {
             query?: {
                 eager?: number | null;
+                ids?: string | null;
             };
             header?: never;
             path?: never;
@@ -21761,10 +22373,89 @@ export interface operations {
             };
         };
     };
+    insight_watch_api_insights_watch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InsightWatchCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InsightInfo"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     insight_result_api_insights__insight_id__get: {
         parameters: {
             query?: {
                 again?: boolean;
+                live?: boolean;
             };
             header?: never;
             path: {

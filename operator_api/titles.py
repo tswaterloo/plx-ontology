@@ -93,7 +93,13 @@ def schema_display() -> dict[str, tuple[str, ...]]:
 
 
 def type_words(object_type: str) -> str:
-    """``PurchaseOrderLine`` -> ``Purchase order line``."""
+    """``PurchaseOrderLine`` -> ``Purchase order line``; raw ERP types (``RelSageGlJeHeader``)
+    use their declared business label (``GL journal entry``) rather than raw table codes."""
+    if object_type and object_type.startswith("Rel"):
+        from .page_parts import raw_type_label
+        declared = raw_type_label(object_type)
+        if declared:
+            return declared
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", object_type or "").strip().lower()
     text = re.sub(r"\bao\b", "assembly order", text)
     return (text[:1].upper() + text[1:]) if text else "Record"
@@ -170,11 +176,15 @@ def linked_records(page: Mapping[str, Any], kind: str, plain) -> list[tuple[str,
 
 
 def _parent_phrase(kind: str, display: str) -> str:
-    """'sales order 77120' ('PO 90388' already says its kind)."""
-    words = type_words(kind).lower()
-    short = {"purchase order": "po"}.get(words, words)
+    """'sales order 77120' ('PO 90388' already says its kind); preserves leading acronyms
+    such as 'AP posted transaction PY00024050'."""
+    label = type_words(kind)
+    first_word = label.split(" ", 1)[0]
+    words = label if (len(first_word) >= 2 and first_word.isupper()) else label.lower()
+    low_words = words.lower()
+    short = {"purchase order": "po"}.get(low_words, low_words)
     low = display.lower()
-    return display if low.startswith((words, short)) else f"{words} {display}"
+    return display if low.startswith((low_words, short)) else f"{words} {display}"
 
 
 LINE_ITEM_KEYS = ("line_number", "line_no", "description", "sage_item_code", "item_code",

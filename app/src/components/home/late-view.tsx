@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, ArrowUpRight, Check, ChevronDown, ChevronRight, RefreshCw, X } from "lucide-react";
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, ArrowUpRight, Check, ChevronDown, ChevronRight, RefreshCw, X } from "@/lib/icons";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LateOverview, nextStep } from "@/components/late/overview";
@@ -8,16 +8,18 @@ import { CloseControl } from "@/components/late/close-control";
 import { stepWords, TodayDetail, type QueueRow } from "@/components/today-detail";
 import { Button } from "@/components/ui/button";
 import { DoneRing, lateEdge, lateFigure, OpenRing, StatusGlyph } from "@/components/ui/glyphs";
-import { FeedNote } from "@/components/feed-note";
+import { feedLine, useFeed } from "@/lib/feeds";
 import { LoadProblem, StaleNote } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
+import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
-import { getActionStates, getLateList, getSuggestions } from "@/lib/api";
+import { getActionStates, getLateList, getSuggestions, prefetchBizPage, prefetchRecord } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { noticeKind, plainError } from "@/lib/errors";
 import { listShown } from "@/lib/eta";
-import { formatDate, formatMoney, objectHref, plural, recordLabel, safeHref, SYSTEM_LABEL } from "@/lib/format";
+import { doorKey, formatDate, formatMoney, objectHref, plural, recordLabel, safeHref, SYSTEM_LABEL } from "@/lib/format";
+import { hoverPrefetchProps } from "@/lib/prefetch";
 import { chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateFilter, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
 import { useListKeys } from "@/lib/list-keys";
 import type { ActionResult, LatePo, ProactiveSuggestion } from "@/lib/types";
@@ -112,10 +114,15 @@ function Value({ po }: { po: LatePo }) {
   );
 }
 
+/** Replace any bare YYYY-MM-DD dates in prose with the unified short date style ("24 Jun"). */
+function humanizeIsoDates(text: string): string {
+  return text.replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (iso) => formatDate(iso, { short: true }) || iso);
+}
+
 /** The chase line's words for the supplier date: the date given, why there is none, or the list's state. */
 function promiseText(po: LatePo, c: Chase): string | null {
   if (c.promised) return `${c.promiseWords ? "maybe " : "promised "}${formatDate(c.promised, { short: true })}`;
-  if (c.promiseWords) return c.promiseWords;
+  if (c.promiseWords) return humanizeIsoDates(c.promiseWords);
   if (po.confirmation === "none_found") return "no supplier date";
   if (po.confirmation === "found_unverified") return "date unverified";
   if (po.confirmation === "needs_check") return "confirmation to check";
@@ -146,7 +153,8 @@ function Row({
     chase.holds.length ? `holds ${recordLabel(chase.holds[0].type, chase.holds[0].label)}${chase.holds.length > 1 ? ` +${chase.holds.length - 1}` : ""}` : null,
     typeof po.open_lines === "number" && po.open_lines > 0 ? plural(po.open_lines, "open line") : null,
   ].filter(Boolean);
-  const next = chase.next ? stepWords(chase.rule, chase.next, po.supplier ?? null) : nextStep(po);
+  const rawNext = chase.next ? stepWords(chase.rule, chase.next, po.supplier ?? null) : nextStep(po);
+  const next = rawNext ? humanizeIsoDates(rawNext) : rawNext;
   const needed = po.due_date ? `Needed ${formatDate(po.due_date, { short: true })}` : "No due date";
   const href = hrefOf(po);
   return (
@@ -160,6 +168,11 @@ function Row({
       >
         <a
           href={href}
+          {...hoverPrefetchProps(`late-po:${po.object_id}`, () => {
+            const dk = doorKey(href, "PurchaseOrder", po.object_id);
+            if (dk) prefetchBizPage?.(dk.kind, dk);
+            prefetchRecord?.("PurchaseOrder", po.object_id);
+          })}
           onClick={(e) => {
             if (!onPick || e.metaKey || e.ctrlKey || e.shiftKey) return;
             e.preventDefault();
@@ -317,11 +330,22 @@ export function LateView() {
     const t = window.setTimeout(() => setStatusNote(null), 5000);
     return () => window.clearTimeout(t);
   }, [statusNote]);
-  // "Late by supplier" links here with ?supplier=; ?sel= reopens a PO
+  // "Late by supplier" and pinned filtered Late POs views hydrate query filters cleanly
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     const want = q.get("supplier");
-    if (want) setFilter((f) => ({ ...f, supplier: want }));
+    const days = q.get("days") as DayBand | null;
+    const value = q.get("value") as ValueBand | null;
+    const state = q.get("state") as StateBand | null;
+    if (want || days || value || state) {
+      setFilter((f) => ({
+        ...f,
+        ...(want ? { supplier: want } : {}),
+        ...(days && DAY_BANDS.some((b) => b.id === days) ? { days } : {}),
+        ...(value && VALUE_BANDS.some((b) => b.id === value) ? { value } : {}),
+        ...(state && STATE_BANDS.some((b) => b.id === state) ? { state } : {}),
+      }));
+    }
     if (q.get("sel")) setPicked(q.get("sel"));
   }, []);
   // the drafted follow-ups and their states, for the PO opened beside the list
@@ -525,32 +549,64 @@ export function LateView() {
     </div>
   );
 
+  const lateFeedRaw = feedLine(useFeed("late_pos"));
+  const lateFeedNote = lateFeedRaw
+    ? items.length > 0
+      ? lateFeedRaw.replace(/\s*An empty list here is not "nothing to do"\.?$/i, "").trim()
+      : lateFeedRaw
+    : null;
+
+  const latePinHref = useMemo(() => {
+    const sp = new URLSearchParams({ show: "late" });
+    if (filter.supplier) sp.set("supplier", filter.supplier);
+    if (filter.days !== "all") sp.set("days", filter.days);
+    if (filter.value !== "all") sp.set("value", filter.value);
+    if (filter.state && filter.state !== "all") sp.set("state", filter.state);
+    return `/?${sp.toString()}`;
+  }, [filter.supplier, filter.days, filter.value, filter.state]);
+  const latePinLabel = useMemo(() => {
+    const parts: string[] = ["Late POs"];
+    if (filter.supplier) parts.push(filter.supplier);
+    if (filter.days !== "all") parts.push(BAND_SHORT[filter.days]);
+    if (filter.value !== "all") {
+      const vb = VALUE_BANDS.find((b) => b.id === filter.value)?.label;
+      if (vb) parts.push(vb);
+    }
+    if (filter.state && filter.state !== "all") {
+      const sb = STATE_BANDS.find((b) => b.id === filter.state)?.label;
+      if (sb) parts.push(sb);
+    }
+    return parts.join(" · ");
+  }, [filter.supplier, filter.days, filter.value, filter.state]);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg">
+    <div className="flex min-h-[calc(100vh-112px)] flex-1 flex-col overflow-hidden rounded-[16px] border border-border/70 bg-bg/95 shadow-xs">
       <Toolbar
         heading
+        pin={false}
         parent={{ label: "Home", href: "/" }}
         title="Late POs"
         testId="late-header"
         actions={
-          <ToolbarButton disabled={total === null || refreshing} onClick={() => load(true)} title="Refresh late POs" aria-label="Refresh late POs">
-            <RefreshCw className={cn(refreshing && "animate-spin")} aria-hidden />
-            <span className="max-sm:sr-only">{refreshing ? "Refreshing" : "Refresh"}</span>
-          </ToolbarButton>
+          <>
+            <SidebarPinButton
+              id={`view:${latePinHref}`}
+              label={latePinLabel}
+              href={latePinHref}
+              kind="view"
+              compact
+              testId="pin-late-view"
+            />
+            <ToolbarButton disabled={total === null || refreshing} onClick={() => load(true)} title="Refresh late POs" aria-label="Refresh late POs">
+              <RefreshCw className={cn(refreshing && "animate-spin")} aria-hidden />
+              <span className="max-sm:sr-only">{refreshing ? "Refreshing" : "Refresh"}</span>
+            </ToolbarButton>
+          </>
         }
       />
-      <nav aria-label="Breadcrumb" className="border-b border-border/60 px-4 py-2 sm:px-6">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-muted transition-colors hover:text-fg"
-        >
-          <ArrowLeft className="size-3.5" aria-hidden />
-          <span>Home</span>
-        </Link>
-      </nav>
       <PageIntro path="/?show=late" />
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" data-testid="late-all">
-        <div ref={desktop ? undefined : phoneRef} className="mx-auto w-full max-w-[980px] space-y-5 px-4 py-5 pb-12 sm:px-6">
+        <div ref={desktop ? undefined : phoneRef} className="mx-auto w-full max-w-[1080px] space-y-5 px-5 py-5 pb-12 sm:px-6">
           <StaleNote since={staleSince} />
           {statusNote && (
             <div role="status" className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface/60 px-3 py-2 text-[12.5px] text-fg">
@@ -563,7 +619,11 @@ export function LateView() {
               </button>
             </div>
           )}
-          <FeedNote feed="late_pos" className="text-[12px] text-muted" />
+          {lateFeedNote && (
+            <p role="status" data-testid="feed-note-late_pos" className="text-[12px] text-muted">
+              {lateFeedNote}
+            </p>
+          )}
           {ready && items.length > 0 && <div className="@container">{overview("figures")}</div>}
           {controls}
           {error ? (
@@ -571,7 +631,12 @@ export function LateView() {
           ) : total === null ? (
             <ListSkeleton />
           ) : items.length === 0 ? (
-            <p className="py-8 text-[13px] text-muted">{staleTotal ? "No late POs that show signs of life." : "No late POs."}</p>
+            <div className="rounded-[12px] border border-border/60 bg-surface/50 px-6 py-12 text-center">
+              <p className="text-[14px] font-medium text-fg">{staleTotal ? "No late POs that show signs of life." : "No late POs."}</p>
+              <p className="mt-1 text-[12.5px] text-muted">
+                Open purchase orders past their needed-by date appear here with supplier ETAs.
+              </p>
+            </div>
           ) : (
             <section className="space-y-2" aria-label="Late POs">
               <div className="flex items-baseline justify-between gap-3 text-[12px] text-muted">

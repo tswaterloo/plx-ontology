@@ -66,6 +66,7 @@ import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from ontology import private_tmp
+from . import audience_names as _audience_names
 from .kept_policy import KeptPolicies
 from .ontology_tools import OntologyTools, StoreReader, default_schema
 from .ontology_tools_identity import _error
@@ -460,7 +461,15 @@ def case_host_policy(runtime: Any, actor: Any, schema: Any, *,
     or malformed). Exact keys only; the BC units are also listed (``ReadPolicy.units``), so
     a reader granted every BC unit the store holds covers BC. A marking is
     held only by the principals the host config grants it (``marking_grants``, checked by
-    ``check_marking_grants``); none granted: held by nobody."""
+    ``check_marking_grants``); none granted: held by nobody.
+
+    Audience tokens (``PLX_AUDIENCE_TOKENS``, ``operating.crypto.audience``): the store's
+    keys are decided as written and the policy is keyed as stored."""
+    if _audience_names.ACTIVE:
+        from operating.crypto import audience as _audience
+        audience_keys = _audience.written_keys(audience_keys)
+        bc_units = _audience.written_mapping(bc_units)
+        staff_units = _audience.written_mapping(staff_units)
     principals = frozenset(actor.principals)
     full = _full_reader_policy(runtime, actor, principals, audience_keys, bc_units,
                                marking_grants)
@@ -621,9 +630,13 @@ def case_host_policy(runtime: Any, actor: Any, schema: Any, *,
     units: dict[str, tuple[str, ...]] = {}
     if bc_units:
         units["bc"] = tuple(sorted(set(bc_units) | {k for k in grants if k.startswith("bc:")}))
-    return ReadPolicy(actor.tenant, grants,
-                      full_read_marking_grants(marking_grants, entitlement), units,
-                      unrestricted=entitlement is not None and entitlement.unrestricted())
+    if _audience_names.ACTIVE:   # keyed as stored (``case_host_policy``)
+        from operating.crypto import audience as _audience
+        grants, units = _audience.stored_grants(grants, units)
+    return _made(ReadPolicy(actor.tenant, grants,
+                            full_read_marking_grants(marking_grants, entitlement), units,
+                            unrestricted=entitlement is not None
+                            and entitlement.unrestricted()))
 
 
 def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
@@ -684,8 +697,11 @@ def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
     units: dict[str, tuple[str, ...]] = {}
     if bc_units:
         units["bc"] = tuple(sorted(bc_units))
-    return ReadPolicy(actor.tenant, grants, full_read_marking_grants(
-        marking_grants, entitlement), units, unrestricted=True, owner=is_owner)
+    if _audience_names.ACTIVE:   # keyed as stored (``case_host_policy``)
+        from operating.crypto import audience as _audience
+        grants, units = _audience.stored_grants(grants, units)
+    return _made(ReadPolicy(actor.tenant, grants, full_read_marking_grants(
+        marking_grants, entitlement), units, unrestricted=True, owner=is_owner))
 
 
 def _brain_grants(runtime: Any, actor: Any, principals: frozenset[str],
@@ -706,6 +722,15 @@ def _brain_grants(runtime: Any, actor: Any, principals: frozenset[str],
             for unit in brain_units:
                 grants[unit] = principals if authority.allows(gated, unit) else frozenset()
     return grants
+
+
+def _made(policy: ReadPolicy) -> ReadPolicy:
+    """With audience tokens on, a policy built in stored form is registered as one
+    (``audience.made``: never converted again); off: ``policy`` itself."""
+    if not _audience_names.ACTIVE:
+        return policy
+    from operating.crypto import audience as _audience
+    return _audience.made(policy)
 
 
 def _staff_policy(runtime: Any, actor: Any, principals: frozenset[str],
@@ -756,7 +781,10 @@ def _staff_policy(runtime: Any, actor: Any, principals: frozenset[str],
     for marking in STAFF_MARKINGS:   # held by every staff reader (decision 2026-11-17)
         markings[marking] = markings.get(marking, frozenset()) | {
             entitlement.principal.principal}
-    return ReadPolicy(actor.tenant, grants, markings, held, staff=True)
+    if _audience_names.ACTIVE:   # keyed as stored (``case_host_policy``)
+        from operating.crypto import audience as _audience
+        grants, held = _audience.stored_grants(grants, held)
+    return _made(ReadPolicy(actor.tenant, grants, markings, held, staff=True))
 
 
 # The markings every staff reader holds (with the purchase-order prices and l5 finance carries, stay with the

@@ -3,12 +3,15 @@ projected record (``operating.autopilot``, which re-exports them)."""
 
 from __future__ import annotations
 
+from operating.crypto.comms import body_col as _body
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
 from typing import Any, Iterable, Mapping, Sequence
+
+from operating import audience_names as _audience_names
 
 
 # ----------------------------------------------------------------------------- links
@@ -74,7 +77,8 @@ def body_texts(st: Any, handles: Sequence[str], *, field_path: str = "row.body_t
     try:
         for start in range(0, len(unique), 500):
             for handle, at, body in st.conn.execute(
-                    "SELECT f.citation, k.start, k.body FROM text_fields f JOIN text_chunks k "
+                    f"SELECT f.citation, k.start, {_body('k.body', 'k.chunk_id')} FROM "
+                    "text_fields f JOIN text_chunks k "
                     "ON k.field_id = f.field_id WHERE f.citation IN (SELECT value FROM "
                     "json_each(?)) AND f.field_path = ? ORDER BY f.citation, k.start",
                     (json.dumps(unique[start:start + 500]), field_path)):
@@ -188,8 +192,9 @@ def own_sent(st: Any, boxes: Mapping[str, Iterable[str]], since: str, until: str
     the store (the copy in their own mailbox: audience ``mail:<mailbox>``, sent from one of
     their addresses), as ``Queue.note_sent`` notes (owner, conversation, message id,
     recipients, time). ``boxes``: mailbox -> its owner's addresses."""
-    own = {f"mail:{str(b).lower()}": (str(b), {str(a).lower() for a in addrs})
-           for b, addrs in boxes.items()}
+    # keyed as the store holds the audience (a token while audience tokens are on)
+    own = {_audience_names.stored_key(f"mail:{str(b).lower()}"):
+           (str(b), {str(a).lower() for a in addrs}) for b, addrs in boxes.items()}
     if not own:
         return []
     ids = sorted({r[0] for r in st.conn.execute(

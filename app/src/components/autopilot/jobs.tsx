@@ -4,7 +4,7 @@
 // approved, edited or set aside by the person. A change in a system is reviewed on its own card
 // and confirmed in two clicks there; approving a piece records the person's OK and sends or writes nothing.
 
-import { AlertTriangle, ArrowUp, Ban, Check, CheckCircle2, ChevronDown, ChevronRight, CircleAlert, Clock3, Copy, FileText, Loader2, Mail, MessageSquare, Pencil, Sparkles, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowUp, Ban, Check, CheckCircle2, ChevronDown, ChevronRight, CircleAlert, Clock3, Copy, FileText, Loader2, Mail, MessageSquare, Pencil, Sparkles, Wrench } from "@/lib/icons";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useProblem } from "@/components/ui/notice";

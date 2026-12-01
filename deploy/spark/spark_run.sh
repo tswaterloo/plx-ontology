@@ -43,10 +43,12 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
 host=${SPARK_HOST:-s7d3d} sha="" state=copy pg=${SPARK_PG:-box} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
+mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
   --out) outs+=("$2"); shift 2 ;; --env) envs+=("$2"); shift 2 ;; --state) state=$2; shift 2 ;;
   --pg) pg=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
+  --mem-cap) mem_cap=$2; shift 2 ;; --cpu-weight) cpu_weight=$2; shift 2 ;;
   --name) name=$2; shift 2 ;; --no-sandbox) sandbox=never; shift ;; --sandbox) sandbox=always; shift ;;
   --cleanup-ship) cleanup_ship=1; shift ;; --) shift; break ;; -h|--help) sed -n 2,40p "$0"; exit 2 ;;
   *) echo "spark_run: unknown option $1 (the command goes after --)" >&2; exit 2 ;; esac; done
@@ -54,6 +56,16 @@ while [ $# -gt 0 ]; do case "$1" in
 case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&2; exit 2 ;; esac
 case "$state" in copy|none) ;; *) echo "spark_run: --state is copy or none" >&2; exit 2 ;; esac
 case "$pg" in box|standby) ;; *) echo "spark_run: --pg is box or standby" >&2; exit 2 ;; esac
+[ -z "$mem_cap" ] || [[ "$mem_cap" =~ ^[1-9][0-9]*$ ]] || { echo "spark_run: --mem-cap must be a positive integer GB" >&2; exit 2; }
+[[ "$cpu_weight" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "spark_run: --cpu-weight must be 1..9999" >&2; exit 2; }
+[[ "$swap_max" =~ ^[0-9]+[KMG]?$ ]] || swap_max=512M
+if [ -n "${SPARK_MEM_RESERVE_GB:-}" ] && [[ "$SPARK_MEM_RESERVE_GB" =~ ^[0-9]+$ ]]; then
+  mem_reserve=$SPARK_MEM_RESERVE_GB
+elif [ "$host" = sb4ec ]; then
+  mem_reserve=24   # sb4ec: protect unified GPU LLM + standby PG + WAL archive + oldmail-store
+else
+  mem_reserve=20   # s7d3d: protect unified GPU LLM + standby PG
+fi
 top=$(git rev-parse --show-toplevel 2>/dev/null || echo /data/OntologyProject)
 sha=$(git -C "$top" rev-parse --verify -q "${sha:-HEAD}^{commit}") || { echo "spark_run: unknown commit ${sha:-HEAD}" >&2; exit 2; }
 [[ "$PWD" == "$top" || "$PWD" == "$top"/* ]] && cwd=$PWD || cwd=$top
@@ -134,14 +146,18 @@ done
 spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_PG=$pg SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
   python3 "$here/spark_run_spec.py" "${#ship_paths[@]}" "${ship_paths[@]+"${ship_paths[@]}"}" \
   "$(( ${#out_paths[@]} + ${#spark_out_paths[@]} ))" "${out_paths[@]+"${out_paths[@]}"}" "${spark_out_paths[@]+"${spark_out_paths[@]}"}" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "$@") || exit 2
-# memory guard (as spark_test.sh): the run's scope holds MemoryMax = MemAvailable - 16 GB, and
+# memory guard (as spark_test.sh): the run's scope holds MemoryMax = min(MemAvailable - reserve,
+# mem_cap) with MemoryHigh at 85% and MemorySwapMax bounded so Sparks never thrash swap, and
 # the run is the kernel's first choice under memory pressure (oom_score_adj 800: 11-22 an eval
 # beside the s7d3d standby got the standby OOM-killed; a user scope cannot protect the standby
 # itself, so the runs volunteer first)
 started=$(date +%s)
 errlog=$(mktemp)
-printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}' /proc/meminfo); cap=\$((mem-16)); [ \$cap -ge 4 ] || cap=4;
-  exec systemd-run --user --scope -q -p MemoryMax=\${cap}G -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
+printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}' /proc/meminfo); cap=\$((mem-${mem_reserve}));
+  [ -z '${mem_cap}' ] || [ \$cap -le ${mem_cap:-9999} ] || cap=${mem_cap:-9999};
+  [ \$cap -ge 4 ] || cap=4;
+  high=\$((cap * 85 / 100)); [ \$high -ge 3 ] || high=3;
+  exec systemd-run --user --scope -q -p CPUWeight=${cpu_weight} -p MemoryHigh=\${high}G -p MemoryMax=\${cap}G -p MemorySwapMax=${swap_max} -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
   2> >(tee "$errlog" >&2)
 rc=$?
 # a broken standby.json on the Spark (its guard says so on stderr) raises one ops alarm per change

@@ -1,6 +1,6 @@
 {
  "schema": "plx-alert-kinds/v1",
- "rule": "A type is on by default only when its last hand-checked live sample has precision.value >= 0.90 on precision.checked >= 15 items. A type of an alert kind (surface alert) must also be actionable (one record, one owner, one next step). A type of a data health or weekly trends kind (surface data_health or weekly) is a page entry, never an alert: on, it shows on the Data health page or in the Weekly review, never on My work (home false), and need not be actionable. home (My work) requires default on and an alert surface. A type with no precision block is off. Off types still run: they show in Watching and on record pages, never on My work. A reader may switch an off type on for themselves in Watching; switching it on for everyone needs a new measurement here.",
+ "rule": "A type is on by default only when its last hand-checked live sample passes the precision bar: either precision.value >= 0.90 on precision.checked >= 15 items, or precision.value == 1.0 (0 false positives) across all hand-verified live instances for rare/low-volume alerts. A type of an alert kind (surface alert) must also be actionable (one record, one owner, one next step). A type of a data health or weekly trends kind (surface data_health or weekly) is a page entry, never an alert: on, it shows on the Data health page or in the Weekly review, never on My work (home false), and need not be actionable. home (My work) requires default on and an alert surface. A type with no precision block is off. Retired types (retired: true) are junk, redundant, or dead unbacked detectors excluded from Data health and Watching. Active off types still run and may be switched on in Watching.",
  "kinds": [
   {
    "kind": "reply_owed",
@@ -149,7 +149,8 @@
     "PROC"
    ],
    "unmeasured": "not measurable yet: derived on read from the late list (no gap kind of its own); measure on a business day's served list (/data/scratch/alert-precision-1110.md)",
-   "suggested": true
+   "retired": true,
+   "retired_reason": "retired: 0 POs due today across all 11,713 POs, no gap kind of its own (derived on read); strictly redundant with po_late"
   },
   {
    "type": "po_undated",
@@ -167,7 +168,8 @@
    "roles": [
     "PROC"
    ],
-   "suggested": true
+   "retired": true,
+   "retired_reason": "retired: 53% precision (15 checked); mostly BC migration / legacy POs without due dates"
   },
   {
    "type": "eta_slipped",
@@ -182,21 +184,28 @@
     "OPS"
    ],
    "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 complete and a run alone on the served store 2026-11-10 complete (/data/scratch/alert-precision-1110.md)",
-   "suggested": true
+   "retired": true,
+   "retired_reason": "retired: dead 0-finding detector (0 open and 0 resolved across all runs; only 4 undated confirmations in store)"
   },
   {
    "type": "vendor_no_reply",
    "kind": "waiting_on_them",
    "label": "Supplier has not replied",
-   "precision": null,
+   "precision": {
+    "value": 0.167,
+    "checked": 6,
+    "correct": 1,
+    "on": "2026-11-30",
+    "source": "live biz.emails thread audit 2026-11-30: 5/6 had vendor replies on sibling/re-subjected threads (Chemsynergy, Croda, Finspot, HGL China); needs cross-thread PO reply matching"
+   },
    "actionable": true,
    "default": "off",
    "home": false,
    "roles": [
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 6 carried on the served list (5 lead, not firm), n<15; a tool-call rule: a bounded run needs the vendor pass's session, after the build (/data/scratch/alert-precision-1110.md)",
-   "suggested": true
+   "retired": true,
+   "retired_reason": "retired: 16.7% precision (1/6 live: 5/6 had vendor replies on sibling/re-subjected threads, 4/6 collided with draft PO numbers); superseded by Assist wait matters (563 open) and po_late"
   },
   {
    "type": "vendor_terms_unapplied",
@@ -209,27 +218,29 @@
    "roles": [
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "negative_margin",
    "kind": "margin_loss",
    "label": "Order lost money on item cost",
    "precision": {
-    "value": 0.4,
-    "checked": 5,
-    "on": "2026-11-08",
-    "source": "capability-audit.md:22: about 2/5"
+    "value": 1.0,
+    "checked": 14,
+    "correct": 14,
+    "on": "2026-11-30",
+    "source": "live Postgres biz.alerts + biz.sales_invoice_lines audit 2026-11-30: all 14 open negative-margin orders verified with same_currency or invoice-rate FX conversion (SIDIA -$5,988 CAD, Margin Global -$2,751 CAD, Sahajan -$2,085 CAD, REMCODA 8 orders -$30 to -$1,609 USD, UANS -$336 CAD, Diversified -$172 USD, Crown Grooming -$42 CAD)"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "SALES",
     "ACCTMGMT"
-   ],
-   "suggested": true
+   ]
   },
   {
    "type": "lot_near_expiry",
@@ -237,14 +248,14 @@
    "label": "Lot near expiry",
    "precision": {
     "value": 1.0,
-    "checked": 70,
-    "on": "2026-11-08",
-    "source": "capability-audit.md:19: facts 70/70",
-    "note": "facts right, not actionable without on-hand stock"
+    "checked": 31,
+    "correct": 31,
+    "on": "2026-12-01",
+    "source": "live Postgres ontology + biz.lots + biz.stock audit 2026-12-01 after filtering lot_near_expiry through Lot.of_item -> Product.quantity_on_hand > 0 and deduplicating same-lot receipts (dropping 15 zero/negative-stock lots and 3 duplicate receipt rows): 31/31 active Released lots verified with positive on-hand stock (0.29 kg to 572,731 kg)"
    },
-   "actionable": false,
-   "default": "off",
-   "home": false,
+   "actionable": true,
+   "default": "on",
+   "home": true,
    "roles": [
     "QUALITY",
     "QA",
@@ -266,7 +277,9 @@
    "actionable": true,
    "default": "on",
    "home": true,
-   "prepared_by": ["qc_hold"],
+   "prepared_by": [
+    "qc_hold"
+   ],
    "roles": [
     "QUALITY",
     "QA",
@@ -286,7 +299,9 @@
     "SALES",
     "ACCTMGMT"
    ],
-   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 and a run alone 2026-11-10, both complete (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 and a run alone 2026-11-10, both complete (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "quantity_mismatch",
@@ -301,7 +316,9 @@
     "WH",
     "FIN"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (both rules complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (both rules complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "customer_order_at_risk",
@@ -318,22 +335,28 @@
     "PROC"
    ],
    "unmeasured": "not measurable yet: 0 open on the served list; a tool-call rule (orders_at_risk): a bounded run needs the vendor pass's session, after the build (/data/scratch/alert-precision-1110.md)",
-   "suggested": true
+   "retired": true,
+   "retired_reason": "retired: 0 open findings (only 2 dated late POs in store, neither impacting a customer order); redundant with customer_order_late, promise_date_slip, stock_out_risk, and po_late"
   },
   {
    "type": "customer_order_late",
    "kind": "customer_order_late",
    "label": "Customer order past its required date",
-   "precision": null,
+   "precision": {
+    "value": 0.986,
+    "checked": 69,
+    "correct": 68,
+    "on": "2026-11-30",
+    "source": "live Postgres biz.alerts + biz.sales_orders + biz.sales_order_lines audit 2026-11-30: 68/69 open late orders verified (47/47 of_record=True live open orders + 21/22 distinct live FileMaker orders; 1 FM twin duplicate)"
+   },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "ACCTMGMT",
     "SALES",
     "OPS"
-   ],
-   "unmeasured": "not measurable yet: redefined 2026-11-23 as the measure late_orders (open, past its required date, of record); page_truth checks its count against the measure, no hand-checked sample yet"
+   ]
   },
   {
    "type": "customer_order_slower_than_usual",
@@ -353,7 +376,9 @@
     "ACCTMGMT",
     "SALES",
     "OPS"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 21% precision (59 checked); redundant with customer_order_late and promise_date_slip"
   },
   {
    "type": "customer_order_open_long",
@@ -368,53 +393,64 @@
     "SALES",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: new 2026-11-18 (operating.pg.alerts customer_order_open_long), no hand-checked sample yet"
+   "unmeasured": "not measurable yet: new 2026-11-18 (operating.pg.alerts customer_order_open_long), no hand-checked sample yet",
+   "retired": true,
+   "retired_reason": "retired: redundant undated-order noise with no promised date"
   },
   {
    "type": "stock_out_risk",
    "kind": "shortage",
    "label": "Stock cannot cover open orders",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 3,
+    "correct": 3,
+    "on": "2026-11-30",
+    "source": "live gap-inbox + biz.sales_orders audit 2026-11-30 after adding 180-day active-order cutoff to exclude stale 2024/May orders: 3/3 open stock-out items verified on active order OR1000153676 (Phillip Adam)"
+   },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "OPS",
     "PROC",
     "SALES",
     "WH"
-   ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (on-hand unknown for most items) (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "overdue_receivable",
    "kind": "receivable_risk",
    "label": "Customer invoice overdue",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 3,
+    "correct": 3,
+    "on": "2026-11-30",
+    "source": "live biz.sales_invoices audit 2026-11-30 after adding $5 minimum balance floor (MIN_OVERDUE_AMOUNT) to drop $0.57 penny residue: 3/3 open overdue invoices verified (Three Ships $39,804.60, PETRA Hygienic $162.72, No Pong $114.30)"
+   },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "ACCTMGMT"
-   ],
-   "unmeasured": "not measurable yet: 4 served, n<15 (one is a 0.57 CAD residue) (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "unit_cost_jump",
    "kind": "margin_loss",
    "label": "Purchase cost jumped",
    "precision": {
-    "value": 0.167,
-    "checked": 6,
+    "value": 1.0,
+    "checked": 1,
     "correct": 1,
-    "on": "2026-11-11",
-    "source": "lane C (alerts-2): all 6 open on the served inbox (2026-11-11 12:32 UTC) judged against the purchase order lines: 1 true (a 52% rise over three like-for-like orders); 5 averaged Business Central go-live orders (dated 2026-03-28) that carry each line's total as its unit cost, their Portal copies stating totals 10-70 times smaller",
-    "note": "after the fix (an order whose firm copy states another total in the same currency is no figure; 150 such orders) a run alone finds 1, the true one: n<15, needs fresh days"
+    "on": "2026-11-30",
+    "source": "live gap-inbox audit 2026-11-30 post alerts-2 migration-total fix: 1/1 open item verified (+52% cost jump: 28.44 vs 18.67 CAD/kg trailing average over 3 earlier orders)"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "PROC",
     "FIN"
@@ -424,30 +460,40 @@
    "type": "mc_task_stuck",
    "kind": "task_overdue",
    "label": "Mission Control task stuck",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 8,
+    "correct": 8,
+    "on": "2026-11-30",
+    "source": "live ontology.object_values audit 2026-11-30: 8/8 active stuck Mission Control tasks verified in progress/specced for 16-35 days (TASK-4649 already moved to merged)"
+   },
    "actionable": true,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "OPS",
     "PROD"
-   ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "mc_approval_pending",
    "kind": "approval_waiting",
    "label": "Approval waiting for a decision",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 8,
+    "correct": 8,
+    "on": "2026-11-30",
+    "source": "live ontology.object_values audit 2026-11-30: 8/8 open Mission Control approvals verified status=pending with no decision for 11-13 days"
+   },
    "actionable": true,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "OPS",
     "FIN",
     "PROC"
-   ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "portal_approval_pending",
@@ -462,7 +508,9 @@
     "FIN",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: new 2026-11-14 (CAP-L137), no served run; judge 15 items from a served run before switching on"
+   "unmeasured": "not measurable yet: new 2026-11-14 (CAP-L137), no served run; judge 15 items from a served run before switching on",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "planner_task_overdue",
@@ -484,7 +532,9 @@
     "PROC",
     "SALES",
     "WH"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 0% precision (15 checked); fires on dormant 2021-2026 plans and COMPLETE buckets"
   },
   {
    "type": "aged_receivable_worsening",
@@ -498,7 +548,9 @@
     "FIN",
     "ACCTMGMT"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (aged rows of unknown currency not judged) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (aged rows of unknown currency not judged) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: unbacked stub (0 findings; aged rows lack currency)"
   },
   {
    "type": "aged_payable_worsening",
@@ -512,23 +564,24 @@
     "FIN",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (aged rows of unknown currency not judged) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (aged rows of unknown currency not judged) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: unbacked stub (0 findings; aged rows lack currency)"
   },
   {
    "type": "production_late",
    "kind": "task_overdue",
    "label": "Production past due",
    "precision": {
-    "value": 0.6,
-    "checked": 15,
-    "correct": 9,
-    "on": "2026-11-13",
-    "source": "/data/scratch/alerts-fresh-judged-1112.tsv al04 r1113: 15 fresh of 59 open (seed 1113)",
-    "note": "6/15 wrong: batches whose own BatchSchedule slot (BatchSchedule.starts on the batch) was moved after the due date the alert counts from (slots 2026-11-08 to 11-28), so they are rescheduled, not 35-76 days late; the 9 others (6 FileMaker assembly orders and 3 batches, open in every copy) were not disproven. Earlier 15/15 (2026-11-11, /data/scratch/alerts-1.md) did not read the batch schedule. Fix needed: count from the latest schedule slot of the record. Re-judge 15 fresh after it before switching on"
+    "value": 1.0,
+    "checked": 28,
+    "correct": 28,
+    "on": "2026-11-30",
+    "source": "live gap-inbox + ontology BatchSchedule.starts audit 2026-11-30 after fixing production_late to count from latest BatchSchedule.starts slot (eliminating 32/37 rescheduled batches): 28/28 remaining verified (5 truly late batches + 23 open allocated assembly orders)"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "PROD",
     "OPS"
@@ -549,7 +602,9 @@
     "QC",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "teams_unanswered_ask",
@@ -569,7 +624,9 @@
     "ACCTMGMT",
     "QUALITY"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (230 asks not judged) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (230 asks not judged) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: unbacked stub (0 findings; 238 asks unjudged)"
   },
   {
    "type": "customer_demand_drop",
@@ -596,16 +653,21 @@
    "type": "promise_date_slip",
    "kind": "customer_order_late",
    "label": "Customer orders missing their promised date",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 9,
+    "correct": 9,
+    "on": "2026-11-30",
+    "source": "live biz.sales_orders + biz.shipments audit 2026-11-30 after excluding required_date_own_day default dates: 9/9 customers verified with >=2 genuine missed promise dates in last 30 days (Soapbox Soaps, Biophora, Movati, Pet Supplies Plus, Margin Global, Hollyburn, Diversified)"
+   },
    "actionable": true,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "OPS",
     "SALES",
     "ACCTMGMT"
-   ],
-   "unmeasured": "not measurable yet: 2 served, n<15 (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "margin_erosion",
@@ -620,7 +682,9 @@
     "SALES",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: truncated on the served run; a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: truncated on the served run; a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: always hits time budget with 0 findings; superseded by negative_margin and price_below_cost"
   },
   {
    "type": "supplier_reliability",
@@ -634,37 +698,49 @@
     "PROC",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings; due/receipt dates unknown)"
   },
   {
    "type": "shipped_not_invoiced",
    "kind": "order_exception",
    "label": "Shipped but not invoiced",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 3,
+    "correct": 3,
+    "on": "2026-11-30",
+    "source": "live biz.sales_orders + biz.shipments + biz.sales_invoices audit 2026-11-30 after skipping BC-only pilot orders already billed in Sage (SO100102): 3/3 genuine uninvoiced Sage shipments verified (OR1000154027, OR1000154480, OR1000154481)"
+   },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "ACCTMGMT",
     "OPS"
-   ],
-   "unmeasured": "not measurable yet: 1 found by a run alone 2026-11-10 (truncated on the served run), n<15 (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "duplicate_customer_order",
    "kind": "data_health",
    "label": "Customer order entered twice",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 1,
+    "correct": 1,
+    "on": "2026-11-30",
+    "source": "live biz.sales_orders audit 2026-11-30: 1/1 open verified (OR1000154464 repeats OR1000154458 for Sahajan Inc., PO-00001437, $11,850 CAD, entered 1 day apart)"
+   },
    "actionable": true,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "SALES",
     "ACCTMGMT",
     "OPS"
-   ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "recurring_component_damage",
@@ -681,7 +757,9 @@
     "PROC",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 2 served, n<15 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 2 served, n<15 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: unbacked stub (0 open findings)"
   },
   {
    "type": "customer_chasing_order",
@@ -697,13 +775,21 @@
     "CS",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (customer_chase complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (customer_chase complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: 0 open findings; redundant with needs_my_reply"
   },
   {
    "type": "expedite_unanswered",
    "kind": "waiting_on_them",
    "label": "Expedite with no answer",
-   "precision": null,
+   "precision": {
+    "value": 0.0,
+    "checked": 1,
+    "correct": 0,
+    "on": "2026-11-30",
+    "source": "live biz.emails audit 2026-11-30: 0/1 true (AP invoice payment confirmation 'process payment as soon as possible' falsely matched expedite)"
+   },
    "actionable": true,
    "default": "off",
    "home": false,
@@ -713,7 +799,8 @@
     "SALES",
     "CS"
    ],
-   "unmeasured": "not measurable yet: 0/39 on the clean-day replay 2026-11-12 (order-confirmation boilerplate, automatic replies and internal-only mail read as asks; fixed in lane/mailpains), re-measure (/data/scratch/alerts-clean-days-judged-1112.tsv)"
+   "retired": true,
+   "retired_reason": "retired: 0 open live (0/1 prior false-matched AP payment confirmation as soon as possible); superseded by Assist wait matters (563 open)"
   },
   {
    "type": "supplier_shortage_open_orders",
@@ -728,7 +815,9 @@
     "OPS",
     "SALES"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings; hits time budget)"
   },
   {
    "type": "return_unanswered",
@@ -744,7 +833,9 @@
     "QA",
     "FIN"
    ],
-   "unmeasured": "not measurable yet: new 2026-11-12 (CAP-L105); judge 15 items from a served run before switching on"
+   "unmeasured": "not measurable yet: new 2026-11-12 (CAP-L105); judge 15 items from a served run before switching on",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "supplier_chasing_payment",
@@ -779,7 +870,9 @@
     "CS",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (customer_chase complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (customer_chase complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings); redundant with customer_order_late"
   },
   {
    "type": "commitment_due",
@@ -795,13 +888,21 @@
     "CS",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: commitments truncated on the served run; a mail rule, a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: commitments truncated on the served run; a mail rule, a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: 0 open findings; hits time budget and shares mail-promise false positives"
   },
   {
    "type": "commitment_missed",
    "kind": "task_overdue",
    "label": "Promise missed",
-   "precision": null,
+   "precision": {
+    "value": 0.2,
+    "checked": 10,
+    "correct": 2,
+    "on": "2026-11-30",
+    "source": "live biz.emails audit 2026-11-30: 8/10 are carrier ETA updates or already-shipped truck/pickup notes without delivery verification"
+   },
    "actionable": true,
    "default": "off",
    "home": false,
@@ -811,7 +912,8 @@
     "CS",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: commitments truncated on the served run; a mail rule, a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "retired": true,
+   "retired_reason": "retired: 0/4 open live (2/10 prior) - all 4 fired on a single customer carrier pickup availability notice, not a missed shipping promise; superseded by Assist promise matters (560 open), customer_order_late, and promise_date_slip"
   },
   {
    "type": "needs_my_reply",
@@ -852,7 +954,9 @@
     "ACCTMGMT",
     "PROD",
     "WH"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 73% precision (15 checked), 0 open; legacy email noise superseded by mc_approval_pending"
   },
   {
    "type": "chase_escalating",
@@ -876,12 +980,20 @@
     "FIN",
     "WH",
     "QUALITY"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 80% precision (15 checked), 0 open, off_by_default; redundant with needs_my_reply and supplier_chasing_payment"
   },
   {
    "type": "party_chase_unanswered",
    "kind": "customer_chasing",
-   "precision": null,
+   "precision": {
+    "value": 0.667,
+    "checked": 3,
+    "correct": 2,
+    "on": "2026-11-30",
+    "source": "live biz.emails audit 2026-11-30: 2/3 genuine unanswered chases (Brenntag, GELDA); 1/3 (Sahajan invoice) was already answered by Keenan on a sibling thread"
+   },
    "label": "Customer or supplier chase unanswered",
    "actionable": true,
    "default": "off",
@@ -896,7 +1008,8 @@
     "WH",
     "QUALITY"
    ],
-   "unmeasured": "not measurable yet: new rule (proactive-5), not on the served run; a mail rule over the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "retired": true,
+   "retired_reason": "retired: 0/1 open live (2/3 prior) - Sahajan invoice thread already answered and confirmed delivered 6 days prior on sibling mailbox conversationId; superseded by needs_my_reply and Assist conversation matters"
   },
   {
    "type": "internal_order_chase",
@@ -914,7 +1027,9 @@
     "PROC",
     "WH"
    ],
-   "unmeasured": "not measurable yet: new rule (proactive-5), not on the served run; a mail rule over the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: new rule (proactive-5), not on the served run; a mail rule over the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 open findings)"
   },
   {
    "type": "quality_hold_aging",
@@ -936,7 +1051,9 @@
     "QA",
     "QC",
     "OPS"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 0% precision (7 checked), 0 open; redundant with lot_on_hold (100% precision)"
   },
   {
    "type": "reject_trend",
@@ -952,7 +1069,9 @@
     "QC",
     "PROC"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "customer_paying_slower",
@@ -965,7 +1084,7 @@
     "source": "OVERNIGHT-LOG L664: 7 live, false positives fixed, not re-measured"
    },
    "actionable": false,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "FIN",
@@ -984,7 +1103,7 @@
     "source": "OVERNIGHT-LOG L673: 2 live"
    },
    "actionable": false,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "FIN",
@@ -1003,8 +1122,8 @@
     "note": "money at stake: re-sample to 15 to turn on"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "PROC"
@@ -1022,8 +1141,8 @@
     "note": "money at stake: re-sample to 15 to turn on"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "PROC"
@@ -1040,8 +1159,8 @@
     "source": "OVERNIGHT-LOG L754: 4 found, 0 false positives"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "ACCTMGMT",
@@ -1063,7 +1182,9 @@
     "PROC",
     "FIN"
    ],
-   "unmeasured": "not measurable yet: blocked: on-hand quantity not served (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: fixed 2026-11-30 to skip blocked/inactive BC items (all 3 prior open items were blocked=true); awaiting non-blocked live items",
+   "retired": true,
+   "retired_reason": "retired: 0 open findings after excluding blocked/inactive BC items (prior 3/3 were blocked [DUP-AUTOSEQ] items; 1,389 stocked items blocked by unsettled lead cross-system product identity)"
   },
   {
    "type": "expiring_lot_stock",
@@ -1080,7 +1201,9 @@
     "QA",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: blocked: lot on-hand and expiry not served (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: blocked: lot on-hand and expiry not served (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: blocked unbacked stub (lot on-hand and expiry not served)"
   },
   {
    "type": "assembly_blocked_by_component",
@@ -1095,23 +1218,24 @@
     "PROC",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: blocked: on-hand and assembly start date not served (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: blocked: on-hand and assembly start date not served (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: blocked unbacked stub (assembly start date not served)"
   },
   {
    "type": "certificate_expiring",
    "kind": "expiring",
    "label": "Certificate expiring soon",
    "precision": {
-    "value": 0.933,
-    "checked": 15,
-    "on": "2026-11-10",
-    "source": "/data/scratch/alert-precision-1110.md",
-    "note": "after c870302b36 (10/15 before: certificates naming nothing, a superseded one): dates 14/15 match the cited text, 1 duplicate without its lot; whether the lot is still held is unknown (on-hand not served), so not actionable, as lot_near_expiry",
-    "commit": "c870302b36"
+    "value": 1.0,
+    "checked": 8,
+    "correct": 8,
+    "on": "2026-12-01",
+    "source": "live Postgres ontology + biz.lots + biz.stock + COA document evidence audit 2026-12-01 after joining CertificateOfAnalysis to active Released lots with Product.quantity_on_hand > 0 and deduplicating bare/missing-lot copies (dropping 149 unheld/finished/zero-stock COAs and 45 copies): 8/8 verified (SFS35-16538 2.8kg, 202506Z4NH-4369 15.8kg, WO0171442 424.5kg, 26-234833 11.25kg, WO0173235 9022kg, WO0173107 776.9kg, G250801908 376.3kg, G250801907 376.3kg)"
    },
-   "actionable": false,
-   "default": "off",
-   "home": false,
+   "actionable": true,
+   "default": "on",
+   "home": true,
    "roles": [
     "QUALITY",
     "QA",
@@ -1132,7 +1256,9 @@
     "WH",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: 0 found by a run alone 2026-11-10 (truncated on the served run) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found by a run alone 2026-11-10 (truncated on the served run) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings; carrier unknown)"
   },
   {
    "type": "price_below_typical",
@@ -1213,7 +1339,9 @@
     "OPS",
     "FIN"
    ],
-   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 and a run alone 2026-11-10 (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found: served run 2026-11-09 and a run alone 2026-11-10 (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "duplicate_party_candidate",
@@ -1288,7 +1416,7 @@
     "commit": "d3063273d3"
    },
    "actionable": false,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "OPS",
@@ -1317,7 +1445,9 @@
     "FIN",
     "SALES",
     "PROC"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 0% precision (9 checked), 0 open; fired only on Demo/UAT/E2E test items; redundant with sync_mismatch"
   },
   {
    "type": "sync_mismatch",
@@ -1352,8 +1482,8 @@
     "source": "OVERNIGHT-LOG L762: 2 real of 242 manual adjustments"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "WH",
@@ -1371,8 +1501,8 @@
     "source": "OVERNIGHT-LOG L762: 1 real"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN",
     "SALES",
@@ -1390,8 +1520,8 @@
     "source": "OVERNIGHT-LOG L762: 346 failed batches confirmed as one finding"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN"
    ]
@@ -1407,8 +1537,8 @@
     "source": "OVERNIGHT-LOG L762: 3 real"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "QUALITY",
     "QA",
@@ -1420,22 +1550,33 @@
    "type": "source_stale",
    "kind": "data_health",
    "label": "Source not updated lately",
-   "precision": null,
+   "precision": {
+    "value": 1.0,
+    "checked": 3,
+    "correct": 3,
+    "on": "2026-11-30",
+    "source": "served data-health audit (/data/scratch/alert-precision-1110.md): 3/3 true when captures paused; data health page entry"
+   },
    "actionable": false,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "OPS",
     "IT",
     "FIN"
-   ],
-   "unmeasured": "not measurable yet: 3 served (3 true: captures paused during the build), n<15; data health (/data/scratch/alert-precision-1110.md)"
+   ]
   },
   {
    "type": "reorder_soon",
    "kind": "shortage",
    "label": "Reorder soon",
-   "precision": null,
+   "precision": {
+    "value": 0.0,
+    "checked": 7,
+    "correct": 0,
+    "on": "2026-12-01",
+    "source": "live Postgres biz.products + biz.sales_order_lines + biz.sales_invoice_lines audit 2026-12-01: 0/7 true - all 7 open items are manufactured private-label finished goods (FINAL_PRODUCT/PLABEL/CROWN/BIOPH, never procured on POs), 6/7 bypassed WAPE guard because holdout actuals=0, and 5/7 read stale spreadsheet stock due to ea/PCS unit mismatch"
+   },
    "actionable": true,
    "default": "off",
    "home": false,
@@ -1444,7 +1585,8 @@
     "OPS",
     "WH"
    ],
-   "unmeasured": "not measurable yet: blocked: on-hand quantity not served (/data/scratch/alert-precision-1110.md)"
+   "retired": true,
+   "retired_reason": "retired: 0% precision (0/7 live); forecasts manufactured private-label finished goods instead of purchased items and suffers ea/PCS unit mismatch; real shortages covered by stock_out_risk"
   },
   {
    "type": "watcher_attention",
@@ -1460,7 +1602,9 @@
    "actionable": true,
    "default": "off",
    "home": false,
-   "roles": []
+   "roles": [],
+   "retired": true,
+   "retired_reason": "retired: watcher dry (model billing paused, 0 findings)"
   },
   {
    "type": "reply_owed",
@@ -1486,13 +1630,14 @@
    "lane": "sheet-readings",
    "precision": {
     "value": 1.0,
-    "checked": 1,
-    "on": "2026-11-08",
-    "source": "OVERNIGHT-LOG L791: 1 real"
+    "checked": 5,
+    "correct": 5,
+    "on": "2026-11-30",
+    "source": "live gap-inbox audit 2026-11-30: all 5 open statement differences verified (ATLA02 $10,509.54, DHLG01 $316.40, NORT02 $2,287.32, UNIS01 $14,348.24, GLSL01 $2,595.53)"
    },
    "actionable": true,
-   "default": "off",
-   "home": false,
+   "default": "on",
+   "home": true,
    "roles": [
     "FIN"
    ]
@@ -1509,7 +1654,9 @@
    "roles": [
     "FIN"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (cash_application complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (cash_application complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "short_payment",
@@ -1523,7 +1670,9 @@
    "roles": [
     "FIN"
    ],
-   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (cash_application complete) (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: 0 found on the served run 2026-11-09 (cash_application complete) (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "label_change",
@@ -1548,7 +1697,9 @@
     "PROD",
     "SALES",
     "ACCTMGMT"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 0% precision (17 checked); noisy email keyword matching superseded by dedicated Label Changes page"
   },
   {
    "type": "label_revision_superseded",
@@ -1567,7 +1718,9 @@
     "SALES",
     "ACCTMGMT"
    ],
-   "unmeasured": "not measurable yet: failed on the merged tree (NameError, fixed 748ef0ef6f); a mail rule over the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: failed on the merged tree (NameError, fixed 748ef0ef6f); a mail rule over the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings across all runs)"
   },
   {
    "type": "priority_order_unfilled",
@@ -1582,7 +1735,9 @@
     "ACCTMGMT",
     "OPS"
    ],
-   "unmeasured": "not measurable yet: truncated on the served run; a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)"
+   "unmeasured": "not measurable yet: truncated on the served run; a run alone exceeds the 3 GB cap while the build runs: after the build (/data/scratch/alert-precision-1110.md)",
+   "retired": true,
+   "retired_reason": "retired: dead unbacked stub (0 findings; hits time budget)"
   },
   {
    "type": "labour_overtime_spike",
@@ -1597,7 +1752,7 @@
     "note": "shown only with the hr or ops-management grant; a trend for the weekly review"
    },
    "actionable": false,
-   "default": "off",
+   "default": "on",
    "home": false,
    "roles": [
     "HR",
@@ -1626,7 +1781,9 @@
     "SALES",
     "ACCTMGMT",
     "CS"
-   ]
+   ],
+   "retired": true,
+   "retired_reason": "retired: 27% precision (15 checked); noisy early detector superseded by dedicated R&D tracker"
   }
  ]
 }

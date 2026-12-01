@@ -291,7 +291,7 @@ def _compute_all(artifacts: Sequence[Artifact], root: Path) -> dict[str, str | N
     if len(artifacts) < 2 or mp.current_process().daemon:
         return {a.name: compute(a, root) for a in artifacts}
     from concurrent.futures import ProcessPoolExecutor
-    workers = min(len(artifacts), os.cpu_count() or 1)
+    workers = min(len(artifacts), 4, os.cpu_count() or 1)
     with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"),
                              **parent_watch.pool_init()) as pool:
         return dict(pool.map(_compute_one, [(a.name, str(root)) for a in artifacts]))

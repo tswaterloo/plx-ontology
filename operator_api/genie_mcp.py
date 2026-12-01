@@ -16,6 +16,10 @@ from fastapi.responses import JSONResponse
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "genie-mcp", "version": "1.0.0"}
 MEASURES_RESOURCE_URI = "genie://measures"
+SPACE_RESOURCE_URI = "genie://space"
+VIEWS_RESOURCE_URI = "genie://views"
+PLAYBOOKS_RESOURCE_URI = "genie://playbooks"
+OPTIONALITY_RESOURCE_URI = "genie://optionality"
 
 # JSON-RPC 2.0 error codes
 PARSE_ERROR = -32700
@@ -33,7 +37,16 @@ _TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Optional owner or functional domain filter (e.g., Finance, Purchasing).",
+                },
+                "search": {
+                    "type": "string",
+                    "description": "Optional case-insensitive filter across measure id, name, and definition.",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -62,6 +75,18 @@ _TOOLS: list[dict[str, Any]] = [
                 },
                 "compare": {"type": "boolean", "description": "Compare against prior period."},
                 "against": {"type": "string", "description": "Comparison period."},
+                "why": {
+                    "type": "boolean",
+                    "description": "Explain top dimension drivers of period-over-period change.",
+                },
+                "forecast": {
+                    "type": "integer",
+                    "description": "Project N future periods from historical series.",
+                },
+                "unusual": {
+                    "type": "boolean",
+                    "description": "Flag statistically unusual periods or anomalies.",
+                },
                 "parameters": {
                     "type": "object",
                     "description": "Optional measure parameter overrides.",
@@ -73,10 +98,47 @@ _TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "genie_list_views",
-        "description": "List the business views / data catalog visible to the reader.",
+        "description": (
+            "List the business views / data catalog visible to the reader through their "
+            "guarded Postgres door, or describe one named view."
+        ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "view": {
+                    "type": "string",
+                    "description": "Optional single view name to describe with columns and reader-scoped sample.",
+                },
+                "search": {
+                    "type": "string",
+                    "description": "Optional case-insensitive filter on view names and descriptions when listing all views.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "genie_space_context",
+        "description": (
+            "Read the Genie space context for the reader: standing domain instructions, "
+            "governed measure count, visible views count, and curated sample questions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "department": {
+                    "type": "string",
+                    "description": "Optional department filter for Ask skills & playbooks (purchasing, sales, quality, operations, finance, executive).",
+                },
+                "include_optionality": {
+                    "type": "boolean",
+                    "description": "Include Ask modes, slash commands, display formats, and skill counts (default true).",
+                },
+                "sample_limit": {
+                    "type": "integer",
+                    "description": "Optional maximum number of curated sample questions to return (omit for full catalog).",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -88,7 +150,31 @@ _RESOURCES: list[dict[str, Any]] = [
         "name": "Governed Measures Catalog",
         "description": "Governed measures catalog JSON (including live overlay).",
         "mimeType": "application/json",
-    }
+    },
+    {
+        "uri": SPACE_RESOURCE_URI,
+        "name": "Genie Space Context",
+        "description": "Standing domain instructions, certified asset counts, and curated sample questions.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": VIEWS_RESOURCE_URI,
+        "name": "Business Views Catalog",
+        "description": "Reader-scoped curated SQL business views accessible through Genie and Ask.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": PLAYBOOKS_RESOURCE_URI,
+        "name": "Operational Playbooks & Skills",
+        "description": "Departmental playbooks and case investigation workflows (read-only metadata).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": OPTIONALITY_RESOURCE_URI,
+        "name": "Ask Optionality Capabilities",
+        "description": "Ask execution modes, slash commands, MCP data sources, and display formats.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -113,39 +199,103 @@ def _is_full_reader(who: Any) -> bool:
     return bool(owner_open(getattr(who, "session", None)))
 
 
-def _list_measures(who: Any) -> dict[str, Any]:
+def _list_measures(who: Any, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
     from operating import measures as ms
 
     listed = ms.listing(full=_is_full_reader(who))
     entries = ms.measures()
+    domain_q = str((args or {}).get("domain") or "").strip().lower()
+    search_q = str((args or {}).get("search") or "").strip().lower()
     out: list[dict[str, Any]] = []
     for item in listed.get("measures", []):
         mid = item.get("id")
         entry = entries.get(mid, {})
+        owner = str(item.get("owner") or entry.get("owner") or "")
+        ask_q = item.get("ask") or entry.get("ask")
+        hay = " ".join(
+            str(x or "") for x in (mid, item.get("name"), item.get("definition"), owner, ask_q)
+        ).lower()
+        if domain_q and domain_q not in owner.lower():
+            continue
+        if search_q and search_q not in hay:
+            continue
         params = ms.parameters_of(entry) if entry else []
         record: dict[str, Any] = {
             "id": mid,
             "name": item.get("name"),
+            "owner": owner or None,
             "definition": item.get("definition"),
             "unit": item.get("unit"),
             "view": item.get("source"),
             "dimensions": item.get("dimensions", []),
             "period": item.get("period"),
+            "days": entry.get("days") if entry else None,
+            "ask": ask_q,
+            "grain": entry.get("grain") if entry else None,
+            "version": entry.get("version") if entry else None,
         }
         if params:
             record["parameters"] = [
                 {"id": p.get("id"), "default": p.get("default", False), "says": p.get("says", "")}
                 for p in params
             ]
-        out.append(record)
-    return {"measures": out}
+        out.append({k: v for k, v in record.items() if v is not None or k in ("id", "name", "definition", "unit", "view", "dimensions", "period")})
+    return {"measures": out, "count": len(out)}
 
 
-def _list_views(backend: Any, who: Any) -> dict[str, Any]:
+def _list_views(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+    from . import insights as ins
     from operating.pg import business_views as bv
 
-    views_out: list[dict[str, Any]] = []
+    view_name = (args or {}).get("view")
+    if view_name is not None and (not isinstance(view_name, str) or not view_name.strip()):
+        raise ValueError("view must be a non-empty string")
+    describe_arg: Any = view_name.strip() if isinstance(view_name, str) else True
+
+    worker = getattr(backend, "reads", None) or getattr(backend, "access_worker", None)
+    if worker is not None:
+        result = worker.run(
+            who,
+            lambda view: view._call("plx.sql", {"describe": describe_arg}),
+            timeout=ins.RUN_SECONDS,
+        )
+        if isinstance(result, Mapping):
+            if "error" in result:
+                return dict(result), True
+            raw_views = result.get("views")
+            if isinstance(raw_views, Mapping):
+                views_out: list[dict[str, Any]] = []
+                for name, meta in sorted(raw_views.items()):
+                    if isinstance(meta, Mapping):
+                        doc = str(meta.get("about") or "").strip()
+                        entry: dict[str, Any] = {
+                            "name": name,
+                            "description": doc.splitlines()[0] if doc else "",
+                        }
+                        if isinstance(meta.get("columns"), Mapping):
+                            entry["columns"] = dict(meta["columns"])
+                        views_out.append(entry)
+                    else:
+                        text = str(meta or "").strip()
+                        views_out.append(
+                            {
+                                "name": name,
+                                "description": text.splitlines()[0] if text else "",
+                            }
+                        )
+                payload: dict[str, Any] = {"views": views_out}
+                if "sample" in result:
+                    payload["sample"] = result["sample"]
+                return payload, False
+            return dict(result), False
+
+    full = _is_full_reader(who)
+    views_out = []
     for name, view in sorted(bv.listed().items()):
+        if isinstance(view_name, str) and name != view_name.strip():
+            continue
+        if not full and (getattr(view, "scope", None) == "full" or getattr(view, "full_only", False)):
+            continue
         doc = getattr(view, "doc", "") or ""
         views_out.append(
             {
@@ -153,7 +303,89 @@ def _list_views(backend: Any, who: Any) -> dict[str, Any]:
                 "description": doc.strip().splitlines()[0] if doc.strip() else "",
             }
         )
-    return {"views": views_out}
+    return {"views": views_out}, False
+
+
+def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Genie space context for ``who``: domain instructions, trusted asset counts,
+    curated sample questions derived dynamically from the governed measures catalog,
+    and Ask optionality capabilities."""
+    from operating import measures as ms
+    from operating.pg import business_views as bv
+
+    opts = args or {}
+    raw_limit = opts.get("sample_limit")
+    sample_limit = int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0 else None
+    include_opt = opts.get("include_optionality", True)
+    department = str(opts.get("department") or "").strip().lower() or None
+
+    full = _is_full_reader(who)
+    listed = ms.listing(full=full)
+    measures_items = listed.get("measures", [])
+    sample_questions: list[dict[str, Any]] = []
+    seen_q: set[str] = set()
+    for item in measures_items:
+        ask = str(item.get("ask") or "").strip()
+        if not ask or ask.lower() in seen_q:
+            continue
+        seen_q.add(ask.lower())
+        sample_questions.append(
+            {
+                "question": ask,
+                "measure_id": item.get("id"),
+                "measure_name": item.get("name"),
+                "domain": item.get("owner") or "Company",
+            }
+        )
+
+    views_count = 0
+    for _name, view in bv.listed().items():
+        if not full and (getattr(view, "scope", None) == "full" or getattr(view, "full_only", False)):
+            continue
+        views_count += 1
+
+    instructions: list[dict[str, Any]] = []
+    store = getattr(backend, "memory", None)
+    if store is not None and not getattr(getattr(who, "session", None), "view_as", False):
+        try:
+            decide = getattr(backend, "_memory_decide", None)
+            rows = store.list(who, decide=decide) if callable(getattr(store, "list", None)) else []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                if row.get("kind") in ("instruction", "preference") and str(row.get("text") or "").strip():
+                    instructions.append(
+                        {
+                            "id": row.get("id"),
+                            "kind": row.get("kind"),
+                            "text": str(row.get("text")).strip(),
+                        }
+                    )
+        except Exception:  # noqa: BLE001 - unreadable memory never blocks Genie context
+            instructions = []
+
+    out: dict[str, Any] = {
+        "measures_count": len(measures_items),
+        "views_count": views_count,
+        "instructions": instructions,
+        "sample_questions": sample_questions[:sample_limit] if sample_limit and sample_limit > 0 else sample_questions,
+    }
+    if include_opt:
+        try:
+            from . import ask_optionality as ao
+
+            cat = ao.catalog(who, department=department)
+            out["ask_optionality"] = {
+                "modes": [m["id"] for m in cat["modes"]],
+                "commands": [c["command"] for c in cat["commands"]],
+                "display_formats": [f["id"] for f in cat["display_formats"]],
+                "mcp_sources": [s["id"] for s in cat["mcp_sources"]],
+                "skills_count": len(cat["skills"]),
+                "template_kinds_count": len(cat["template_kinds"]),
+            }
+        except Exception:  # noqa: BLE001 - optionality enrichment is best-effort
+            pass
+    return out
 
 
 def _run_measure(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -168,7 +400,7 @@ def _run_measure(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[
         raise RuntimeError("measure execution is not available on this backend")
 
     call_args: dict[str, Any] = {"measure": measure_id.strip()}
-    for key in ("period", "days", "by", "compare", "against", "parameters"):
+    for key in ("period", "days", "by", "compare", "against", "parameters", "why", "forecast", "unusual"):
         if args.get(key) is not None:
             call_args[key] = args[key]
     if args.get("where") is not None:
@@ -235,15 +467,28 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any) -> JSONRe
         return _rpc_result(req_id, {"resources": _RESOURCES})
     if method == "resources/read":
         uri = params.get("uri")
-        if uri != MEASURES_RESOURCE_URI:
+        if uri == MEASURES_RESOURCE_URI:
+            data = _list_measures(who)
+        elif uri == SPACE_RESOURCE_URI:
+            data = _space_context(backend, who)
+        elif uri == VIEWS_RESOURCE_URI:
+            data, _err = await asyncio.to_thread(_list_views, backend, who, {})
+        elif uri == PLAYBOOKS_RESOURCE_URI:
+            from . import ask_optionality as ao
+
+            data = {"playbooks": ao.list_skills(who)}
+        elif uri == OPTIONALITY_RESOURCE_URI:
+            from . import ask_optionality as ao
+
+            data = ao.catalog(who)
+        else:
             return _rpc_error(req_id, INVALID_PARAMS, f"Unknown resource: {uri!r}")
-        data = _list_measures(who)
         return _rpc_result(
             req_id,
             {
                 "contents": [
                     {
-                        "uri": MEASURES_RESOURCE_URI,
+                        "uri": uri,
                         "mimeType": "application/json",
                         "text": json.dumps(data, ensure_ascii=False, default=str),
                     }
@@ -256,9 +501,23 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any) -> JSONRe
         if not isinstance(name, str) or not isinstance(args, Mapping):
             return _rpc_error(req_id, INVALID_PARAMS, "Invalid tools/call parameters")
         if name == "genie_list_measures":
-            return _rpc_result(req_id, _tool_result(_list_measures(who)))
+            return _rpc_result(req_id, _tool_result(_list_measures(who, args)))
+        if name == "genie_space_context":
+            return _rpc_result(req_id, _tool_result(_space_context(backend, who, args)))
         if name == "genie_list_views":
-            return _rpc_result(req_id, _tool_result(_list_views(backend, who)))
+            try:
+                res, is_error = await asyncio.to_thread(_list_views, backend, who, args)
+                search_q = str(args.get("search") or "").strip().lower()
+                if not is_error and search_q and not args.get("view"):
+                    views_list = [
+                        v
+                        for v in res.get("views", [])
+                        if search_q in f"{v.get('name', '')} {v.get('description', '')}".lower()
+                    ]
+                    res = {**res, "views": views_list}
+                return _rpc_result(req_id, _tool_result(res, is_error=is_error))
+            except Exception as exc:
+                return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))
         if name == "genie_run_measure":
             try:
                 res, is_error = await asyncio.to_thread(_run_measure, backend, who, args)

@@ -51,6 +51,40 @@ def value_text(value: Mapping[str, Any]) -> str:
     return presentation.date_words(text)
 
 
+_HISTORY_BASIS_LABELS = {
+    "by_fk": "Linked record",
+    "by_key": "Matched record key",
+    "same_record": "Same record across systems",
+    "bc_entity_mapping": "Business Central sync",
+    "bc_posted_as": "Business Central sync",
+    "fk": "Linked record",
+    "mention": "Mentioned in message or file",
+}
+
+
+def _human_basis(raw: str) -> Optional[str]:
+    key = str(raw or "").strip().lower()
+    if not key:
+        return None
+    if key in _HISTORY_BASIS_LABELS:
+        return _HISTORY_BASIS_LABELS[key]
+    words = presentation.words(key)
+    return (words[:1].upper() + words[1:]) if words else None
+
+
+def _is_noisy_link_churn(event: Mapping[str, Any]) -> bool:
+    """Filter internal ontology link/unlink churn from user-facing History (e.g. suggested
+    mention links churned in bulk on Batch pages) while keeping real record/value changes."""
+    kind = event.get("kind")
+    if kind not in ("link_added", "link_removed"):
+        return False
+    link = event.get("link") or {}
+    tier = str(link.get("tier") or "")
+    ltype = str(link.get("link_type") or "").lower()
+    basis = str(link.get("basis") or "").lower()
+    if tier not in FIRM and (basis == "mention" or "mention" in ltype):
+        return True
+    return False
 def _source_words(source: Optional[Mapping[str, Any]]) -> Optional[str]:
     from .backend import record_words
     handle = (source or {}).get("l1_handle")
@@ -71,8 +105,6 @@ def history(view: Any, oid: str, cursor: Optional[str], *, open_url) -> m.Record
         args["cursor"] = cursor
     card = view._call("plx.object", args) or {}
     code = (card.get("error") or {}).get("code")
-    if code == "invalid_input" and cursor:
-        raise ValueError("invalid_cursor")
     if code in ("invalid_input", "invalid_cursor") and cursor:
         raise ValueError("invalid_cursor")
     if code in NOT_FOUND_CODES or code == "invalid_input":
@@ -80,7 +112,11 @@ def history(view: Any, oid: str, cursor: Optional[str], *, open_url) -> m.Record
     if code or "history" not in card:
         raise RecordReadFailed(str(code or "history_missing"))   # the server's failure
     kind, label = _label(card, oid)
-    entries = [entry for entry in (_entry(e, open_url) for e in card.get("history") or ())
+    raw_events = card.get("history") or ()
+    filtered_events = [e for e in raw_events if not _is_noisy_link_churn(e)]
+    # Fall back to raw events only if filtering dropped everything and there are no real changes
+    chosen_events = filtered_events if filtered_events else raw_events
+    entries = [entry for entry in (_entry(e, open_url) for e in chosen_events)
                if entry is not None]
     partial = bool(card.get("withheld"))
     nxt = (card.get("completeness") or {}).get("next_cursor")
@@ -136,7 +172,7 @@ def _entry(event: Mapping[str, Any], open_url) -> Optional[m.HistoryEntry]:
         out.link_label = kind_label(str(link.get("link_type") or ""),
                                     str(link.get("direction") or ""), otype)
         out.title = f"{'Linked to' if kind == 'link_added' else 'Unlinked from'} {olabel}"
-        out.source = presentation.words(str(link.get("basis") or "")) or None
+        out.source = _human_basis(str(link.get("basis") or ""))
     return out
 
 

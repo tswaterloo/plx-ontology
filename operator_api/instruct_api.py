@@ -31,6 +31,7 @@ Nothing here sends, writes or uploads. Evidence: ``isolated-fixture`` / injected
 """
 
 from __future__ import annotations
+from operating.crypto.comms import relation as _comms_rel
 
 import functools
 import json
@@ -53,6 +54,7 @@ from . import models as m
 from .ask_drafts import CARD_PREFIX, draft_card
 from .auth import Reader
 from .errors import UserFacing
+from operating.crypto import app_seal
 
 REFUSED = {
     "empty": ("Type what you want done.", 422),
@@ -66,7 +68,7 @@ REFUSED = {
     "not_kept": ("The draft could not be kept, so it cannot go to the approvals desk.", 503),
     "context_incomplete": ("The page's context is incomplete.", 422),
 }
-MAX_LOOKUPS = 3
+MAX_LOOKUPS = 8
 MAX_LOG = 8
 _ADDRESS = re.compile(r"\b[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+")
 _RECORDISH = re.compile(r"\b[A-Za-z]{0,6}[-#]?\d{3,}[A-Za-z0-9-]*\b")
@@ -1133,13 +1135,27 @@ class InstructMixin(ia.InstructAssistMixin):
                                            list(last.get("reasons") or ()))
         return self.upload_preview(reader, upload_id)
 
+    def _upload_reader_keys(self, reader: Reader) -> tuple[str, ...]:
+        """Reader keys that belong strictly to this authenticated reader: their session
+        ``reader.key`` plus their own verified identity ids (Entra OID / email) used by
+        background Assist jobs when saving generated documents."""
+        keys: list[str] = [reader.key]
+        me_fn = getattr(self, "_apa_me", None)
+        if callable(me_fn):
+            for ident in sorted(me_fn(reader)):
+                if isinstance(ident, str) and ident and ident != "unknown" and ident not in keys:
+                    keys.append(ident)
+        return tuple(keys)
+
     def instruct_file(self, reader: Reader, file_id: str) -> tuple[bytes, str, str]:
         """(bytes, kind, file name) of a file made for the reader; 404 for any other."""
-        data = self._uploads().file(reader.key, file_id)
+        keys = self._upload_reader_keys(reader)
+        data = self._uploads().file_for(keys, file_id)
         if data is None:
             raise UserFacing("not_found", "That file is not one of yours.", 404)
+        allowed = set(keys)
         rows = [r for r in self._uploads()._rows() if r.get("file_id") == file_id
-                and r["reader"] == reader.key]
+                and r.get("reader") in allowed]
         # a person the document named, excluded since it was drafted (or no list to
         # decide with): the file is not served
         from .feedback import _excluded_address
@@ -1206,12 +1222,14 @@ class InstructMixin(ia.InstructAssistMixin):
             pass
         return out
 
-    def sharepoint_folders(self, reader: Reader, *, limit: int = 80) -> list[dict[str, Any]]:
-        """Known SharePoint document folders from Postgres (``biz.sharepoint_files``) and the
-        SharePoint capture store, merged with curated default library paths."""
+    _SP_FOLDERS_TTL_SECONDS = 600.0
+    _SP_FOLDERS_STALE_SECONDS = 3600.0
+
+    def _compute_sharepoint_folders(self) -> list[dict[str, Any]]:
+        """Run the SharePoint folder discovery query across Postgres and local capture store."""
         from urllib.parse import unquote
+        fetch_cap = 200
         seen: dict[str, dict[str, Any]] = {}
-        cap = max(1, min(int(limit), 200))
 
         def _record(path_raw: str, *, drive_id: str = "", parent_id: str = "",
                     site: str = "", file_count: int = 0, source: str = "default") -> None:
@@ -1242,22 +1260,26 @@ class InstructMixin(ia.InstructAssistMixin):
                 if source == "postgres" and existing["source"] != "postgres":
                     existing["source"] = "postgres"
 
-        # 1. Postgres biz.sharepoint_files distinct parent folders (fast indexed aggregation)
         pool = getattr(getattr(self, "memory", None), "pool", None) or getattr(self, "pool", None)
         if pool is not None:
+            from contextlib import nullcontext
             try:
                 with pool.connection() as pg:
-                    rows = pg.execute(
-                        "SELECT regexp_replace(btrim(path), '/[^/]+$', '') AS folder_path, "
-                        "COUNT(*)::int AS file_count, "
-                        "MAX(handle) AS sample_handle "
-                        "FROM biz.sharepoint_files "
-                        "WHERE path IS NOT NULL AND position('/' IN btrim(path)) > 0 "
-                        "GROUP BY 1 "
-                        "ORDER BY file_count DESC, folder_path ASC "
-                        "LIMIT %s",
-                        (cap,),
-                    ).fetchall()
+                    tx_fn = getattr(pg, "transaction", None)
+                    with (tx_fn() if callable(tx_fn) else nullcontext()):
+                        if callable(tx_fn):
+                            pg.execute("SET LOCAL statement_timeout = 3000")
+                        rows = pg.execute(
+                            "SELECT regexp_replace(btrim(path), '/[^/]+$', '') AS folder_path, "
+                            "COUNT(*)::int AS file_count, "
+                            "MAX(handle) AS sample_handle "
+                            f"FROM {_comms_rel('sharepoint_files', named=True)} "
+                            "WHERE path IS NOT NULL AND position('/' IN btrim(path)) > 0 "
+                            "GROUP BY 1 "
+                            "ORDER BY file_count DESC, folder_path ASC "
+                            "LIMIT %s",
+                            (fetch_cap,),
+                        ).fetchall()
                 for row in rows:
                     folder_val = str(row[0] or "").strip("/")
                     cnt = int(row[1] or 0)
@@ -1271,7 +1293,6 @@ class InstructMixin(ia.InstructAssistMixin):
             except Exception:  # noqa: BLE001 - fall back to capture store + defaults
                 pass
 
-        # 2. Local SharePoint capture sqlite walked_folders (enriches drive_id & folder_id)
         cap_dir = getattr(self, "sharepoint_capture_dir", None)
         if cap_dir:
             try:
@@ -1282,7 +1303,7 @@ class InstructMixin(ia.InstructAssistMixin):
                         wrows = store.db.execute(
                             "SELECT drive_id, folder_id, path FROM walked_folders "
                             "WHERE path IS NOT NULL AND path <> '' LIMIT ?",
-                            (cap,),
+                            (fetch_cap,),
                         ).fetchall()
                     finally:
                         close = getattr(store, "close", None)
@@ -1298,7 +1319,6 @@ class InstructMixin(ia.InstructAssistMixin):
             except Exception:  # noqa: BLE001 - optional enrichment only
                 pass
 
-        # 3. Ensure curated default library paths are always selectable
         default_drives = self._sharepoint_scope_drives()
         fallback_drive = default_drives[0]["drive_id"] if default_drives else ""
         for default_path in self.DEFAULT_SHAREPOINT_FOLDERS:
@@ -1312,24 +1332,125 @@ class InstructMixin(ia.InstructAssistMixin):
                 item["path"].lower(),
             ),
         )
-        return ordered[:cap]
+        return ordered[:fetch_cap]
+
+    def sharepoint_folders(self, reader: Reader, *, limit: int = 80) -> list[dict[str, Any]]:
+        """Known SharePoint document folders from Postgres (``biz.sharepoint_files``) and the
+        SharePoint capture store, merged with curated default library paths.
+
+        Uses single-flight locking + stale-while-revalidate so concurrent cold misses coalesce
+        to one scan and stale hits serve in <1ms while refreshing in the background."""
+        import threading
+        cap = max(1, min(int(limit), 200))
+        lock = getattr(self, "_sp_folders_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._sp_folders_lock = lock
+        while True:
+            now = time.monotonic()
+            refresh_bg = False
+            with lock:
+                cached = getattr(self, "_sp_folders_cache", None)
+                if cached is not None:
+                    cached_at, cached_rows = cached
+                    age = now - cached_at
+                    if age < self._SP_FOLDERS_TTL_SECONDS:
+                        return [dict(r) for r in cached_rows[:cap]]
+                    if age < self._SP_FOLDERS_STALE_SECONDS:
+                        if not getattr(self, "_sp_folders_bg_running", False):
+                            self._sp_folders_bg_running = True
+                            refresh_bg = True
+                        stale_rows = [dict(r) for r in cached_rows[:cap]]
+                    else:
+                        stale_rows = None
+                else:
+                    stale_rows = None
+                if refresh_bg:
+                    def _bg() -> None:
+                        try:
+                            full_bg = self._compute_sharepoint_folders()
+                            with lock:
+                                self._sp_folders_cache = (time.monotonic(), [dict(r) for r in full_bg])
+                        finally:
+                            with lock:
+                                self._sp_folders_bg_running = False
+                    threading.Thread(target=_bg, name="sp-folders-refresh", daemon=True).start()
+                    return stale_rows
+                if stale_rows is not None:
+                    return stale_rows
+                flight = getattr(self, "_sp_folders_flight", None)
+                if flight is None:
+                    flight = threading.Event()
+                    self._sp_folders_flight = flight
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                flight.wait()
+                continue
+            try:
+                full = self._compute_sharepoint_folders()
+                with lock:
+                    self._sp_folders_cache = (time.monotonic(), [dict(r) for r in full])
+                return [dict(r) for r in full[:cap]]
+            finally:
+                with lock:
+                    self._sp_folders_flight = None
+                    flight.set()
+
+    def _artifact_chat_details(self, reader: Reader, artifact_id: Optional[str]) -> list[Mapping[str, Any]]:
+        """Read parsed work-log event detail dicts for a ``chat:<conv_id>`` artifact (newest first)."""
+        if not artifact_id or not artifact_id.startswith("chat:") or getattr(self, "work_log", None) is None:
+            return []
+        conv_id = artifact_id[len("chat:"):]
+        out: list[Mapping[str, Any]] = []
+        try:
+            rows, _total = self.work_log.events(reader=reader.key, thread=f"ask:{conv_id}", limit=20)
+            for ev in rows:
+                raw = ev.get("detail")
+                if isinstance(raw, str):
+                    try:
+                        raw = json.loads(raw)
+                    except ValueError:
+                        raw = None
+                if isinstance(raw, Mapping):
+                    out.append(raw)
+        except Exception:  # noqa: BLE001 - fall back to clean structured deliverable
+            pass
+        return out
+
+    def _artifact_chat_file_id(self, reader: Reader, artifact_id: Optional[str]) -> Optional[str]:
+        """Return the newest generated ``f_<24hex>`` file_id from a ``chat:`` thread, if any."""
+        for detail in self._artifact_chat_details(reader, artifact_id):
+            docs = detail.get("documents")
+            if not isinstance(docs, list):
+                continue
+            for doc in docs:
+                if not isinstance(doc, Mapping):
+                    continue
+                for raw in (doc.get("file_id"), doc.get("download_url")):
+                    if not isinstance(raw, str):
+                        continue
+                    candidate = raw.rsplit("/api/instruct/files/", 1)[-1].split("?", 1)[0].strip()
+                    if re.fullmatch(r"f_[0-9a-f]{24}", candidate):
+                        return candidate
+        return None
 
     def _artifact_markdown_fallback(self, reader: Reader, *, title: str, kind: str,
                                     folder_path: str, artifact_id: Optional[str]) -> str:
         """Build clean structured markdown when uploading an artifact without explicit body text."""
-        if artifact_id and artifact_id.startswith("chat:") and getattr(self, "work_log", None) is not None:
-            conv_id = artifact_id[len("chat:"):]
-            try:
-                rows, _total = self.work_log.events(reader=reader.key, thread=f"ask:{conv_id}", limit=20)
-                for ev in rows:
-                    detail = ev.get("detail") or {}
-                    answer = detail.get("answer") if isinstance(detail, Mapping) else None
-                    if isinstance(answer, Mapping):
-                        text = str(answer.get("answer") or answer.get("summary") or "").strip()
-                        if text:
-                            return f"# {title}\n\n{text}\n"
-            except Exception:  # noqa: BLE001 - fall back to clean structured deliverable
-                pass
+        for detail in self._artifact_chat_details(reader, artifact_id):
+            for key in ("direct_answer", "markdown", "summary"):
+                text = str(detail.get(key) or "").strip()
+                if text:
+                    return f"# {title}\n\n{text}\n"
+            answer = detail.get("answer")
+            if isinstance(answer, str) and answer.strip():
+                return f"# {title}\n\n{answer.strip()}\n"
+            if isinstance(answer, Mapping):
+                text = str(answer.get("direct_answer") or answer.get("answer") or answer.get("summary") or "").strip()
+                if text:
+                    return f"# {title}\n\n{text}\n"
         if kind in ("xlsx", "csv"):
             return (
                 f"{title}\n"
@@ -1391,6 +1512,12 @@ class InstructMixin(ia.InstructAssistMixin):
         # 1. Try assist.matters + assist.matter_log when the DB role permits it
         subject_key = f"sharepoint_upload:{upload_id}"
         matter_id = hashlib.sha256(f"{owner}|routine|{subject_key}".encode()).hexdigest()[:24]
+        # on: the title, detail and plan sealed under the owner's scope, bound to the matter
+        # (a key failure raises here, never falls back to a plain copy below)
+        row = app_seal.seal_row("assist.matters", {
+            "matter_id": matter_id, "owner_person": owner,
+            "title": f"Upload {filename} to SharePoint", "detail": detail_text,
+            "plan": plan_payload})
         try:
             with pool.connection() as pg:
                 pg.execute(
@@ -1406,9 +1533,9 @@ class InstructMixin(ia.InstructAssistMixin):
                         subject_key,
                         json.dumps({"records": [], "upload_id": upload_id, "file_id": file_id}),
                         now,
-                        f"Upload {filename} to SharePoint",
-                        detail_text,
-                        json.dumps(plan_payload),
+                        row["title"],
+                        row["detail"],
+                        json.dumps(row["plan"]),
                         now,
                     ),
                 )
@@ -1485,6 +1612,8 @@ class InstructMixin(ia.InstructAssistMixin):
                 existing_fid = candidate
         elif artifact_id and re.fullmatch(r"f_[0-9a-f]{24}", str(artifact_id).strip()):
             existing_fid = str(artifact_id).strip()
+        elif artifact_id and str(artifact_id).startswith("chat:"):
+            existing_fid = self._artifact_chat_file_id(reader, str(artifact_id))
 
         data: Optional[bytes] = None
         filename = files.file_name(clean_title, kind)

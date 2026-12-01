@@ -435,6 +435,8 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         return Path(state) / "autopilot-write" if state else None
 
     def _apa_is_owner(self, reader: Reader) -> bool:
+        if getattr(getattr(reader, "session", None), "view_as", False):
+            return False
         if self.autopilot_owner is not None:
             return bool(self.autopilot_owner(reader))
         check = getattr(self, "_is_owner", None)
@@ -443,6 +445,8 @@ class AutopilotAreaMixin(AssistSwitchMixin):
     def _apa_sees_opt_ins(self, reader: Reader) -> bool:
         """The owner or an admin (``autopilot_admin`` hook, else the configured admins of
         ``feedback.is_admin``): sees who switched what on, never switches it for them."""
+        if getattr(getattr(reader, "session", None), "view_as", False):
+            return False
         if self._apa_is_owner(reader):
             return True
         if self.autopilot_admin is not None:
@@ -753,6 +757,8 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         signed-in session holds) as their id; for the owner and admins (``everyone``) every
         entry, an address through the people exclusion's directory. Each person must be
         cleared by the people exclusion; with it unavailable, nobody (fail closed)."""
+        if getattr(getattr(reader, "session", None), "view_as", False):
+            everyone = False
         draft = ap.load_draft(env)
         mine = sorted(me)
         held = _identities(reader) | set(mine)
@@ -2199,7 +2205,7 @@ NO_DRAFTS_ON = ("Nothing is prepared for you until you switch it on yourself und
 
 
 # Why no reply came from the person's line, in their words.
-LINE_REPLIES_PER_HOUR = 20     # replies written from a line, per person
+LINE_REPLIES_PER_HOUR = 60     # replies written from a line, per person
 
 LINE_REFUSED = {
     "figure_not_in_material": "The reply needed a figure that is neither in your line nor in "

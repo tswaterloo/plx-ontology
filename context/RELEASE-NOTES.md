@@ -236,6 +236,18 @@ Changed:
 - Redesign Home, Ask, Assist, Insights, Artifacts, Data, and Team workspaces
 - add insight and trigger builders, SharePoint artifact upload, scoped feeds, and fast calendar and team views
 
+## Update 2026-12-01
+Changed:
+- Complete (w) Workbench redesign, Portal-boundary cleanup, and E2E visual fixes
+- Wave 1 audit fixes: Assist Memory, mined routines, Insights Canvas/SQL, SharePoint uploads, Deep Research, Planner & Job docs
+- Wave 2 audit upgrades: DAG step chaining, expanded workflow events, automation timers, stored_series, and SQL monitors
+- Fix calendar capture 400 chunking, ops health checks, and biz view field/join gaps
+- Regenerate OpenAPI schema and TypeScript types for integrated swarm
+- Fix copy, style, and Feedback detail selection in unified integration
+- Polish Add to Home AI builder, Assist activity log, Insights tile chart switcher, PO detail, Meetings, and Admin cards
+- Ui(polish): wrap Assist Switches, Templates, and Help in crisp studio cards
+- Add AI-prompted custom switches with timing, trigger, and autonomy controls
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

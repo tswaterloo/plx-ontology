@@ -73,8 +73,8 @@ MIN_MEMBERS = 2
 MAX_MEMBERS = 12
 SIMILAR = 0.35
 FIXED_SHARE = 0.6
-MAX_UNITS = 3000
-MAX_UNIT_TEXT = 400
+MAX_UNITS = 10_000
+MAX_UNIT_TEXT = 2000
 MAX_SIGNOFF = 8
 BLANK = "____"
 # a pack size, not an order quantity: never a tier break
@@ -530,7 +530,7 @@ def _read_pdf(data: bytes) -> Reading:
     try:
         if pdf.is_encrypted:
             raise StyleRefused("encrypted")
-        for p, page in enumerate(pdf.pages[:20]):
+        for p, page in enumerate(pdf.pages):
             text = du.pdf_page_text(page, layout=True)
             for n, line in enumerate(text.splitlines()):
                 cells = [c for c in re.split(r"\s{3,}", line.strip()) if c]

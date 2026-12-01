@@ -201,14 +201,24 @@ class _GatesMixin:
         key = _set_key(fast)
         memo = self._call_bound.memo
         kept = memo.get(key)
-        if kept is not None:
-            names |= kept[0]
-        versions = people_excluded.latest_versions(names)
-        held = None if versions is None else fast.withheld(names)
-        if versions is None or held is None:
-            memo.pop(key, None)
-            return False
-        memo[key] = (frozenset(names), versions, held)
+        # Only the names this call has not read yet are read; they join the call's kept ones
+        # in place. Re-reading every kept name with each batch made a record's links quadratic:
+        # a person with ~550,000 links (11-29) is 1,100 batches of 500, each re-sending all the
+        # names so far, and the warm-up held the API at its 20 GB cap.
+        if kept is None:
+            kept = (set(), {}, set())
+        known, versions, held = kept
+        new = names - known
+        if new:
+            got = people_excluded.latest_versions(new)
+            withheld = None if got is None else fast.withheld(new)
+            if got is None or withheld is None:
+                memo.pop(key, None)
+                return False
+            known |= new
+            versions.update(got)
+            held |= withheld
+        memo[key] = (known, versions, held)
         return len(mine) == len(handles) and all(
             fast.covered(h, _member_container(h), versions) for h in mine)
 
