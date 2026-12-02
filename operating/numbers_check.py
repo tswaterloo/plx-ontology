@@ -25,8 +25,9 @@ A figure that cannot be read on either side is ``unreadable`` with its reason (n
 never silently dropped); a figure that differs is ``mismatch``. ``<state>/numbers-check/status.json``
 (0600) holds every result and the counts; the reliability alarms read it
 (``operating.ops_alarms_numbers``, check ``numbers_check``) and the daily ops mail carries a
-summary line. Exit 0 when every number matches, 1 when any differs or cannot be read, 2 on an
-unreadable state dir.
+summary line, with the nightly record-quality score beside it (``operating.record_quality``:
+the share of sampled records whose page passes every rule). Exit 0 when every number matches,
+1 when any differs or cannot be read, 2 on an unreadable state dir.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ import sys
 import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from . import record_quality
 from .limits import cut, cut_list
 from .measure_sender import API_BASE, measure_request
 
@@ -380,6 +382,11 @@ def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
               "measure_versions": measure_versions(),
               "results": [r.public() for r in results]}
     if state is not None:
+        # the nightly record-quality score beside the numbers (operating.record_quality,
+        # scored by the quality watch on the standby): what share of records' pages hold
+        quality = record_quality.read_status(Path(state))
+        if quality is not None:
+            status["record_quality"] = {k: quality.get(k) for k in ("checked_at", "line", "all")}
         home = Path(state) / HOME
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         history: list[Any] = []
@@ -403,6 +410,8 @@ def lines(status: Mapping[str, Any]) -> list[str]:
         out.append(excerpt(f"{word[r['status']]} {r['id']}: {r['label']}: {tail}", 300))
     out.append(f"{status['match']} of {status['total']} numbers match the database; "
                f"{status['mismatch']} differ, {status['unreadable']} could not be read")
+    if status.get("record_quality"):
+        out.append(f"Record pages: {status['record_quality'].get('line')}")
     return out
 
 

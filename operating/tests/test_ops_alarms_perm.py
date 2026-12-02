@@ -111,6 +111,43 @@ class PassTest(unittest.TestCase):
         self.assertEqual(status["open"][0]["level"], "critical")
         self.assertTrue(status["notify"]["sending"])
 
+    def test_the_forecasts_name_their_growers_through_whole_passes(self):
+        """12-02: the Postgres forecast never named a table because ``table_sizes`` was not
+        among the keys a pass carries to the next; /data's named no directory. Run real passes
+        (state file written and read back each time), not one call with a hand-built dict."""
+        gb = 1024 ** 3
+        fake = Fake(system=healthy_units())
+        step = {"n": 0}
+
+        def probes():
+            n = step["n"]
+            p = fake.probes()
+            p.notify = self.box.append
+            p.slow = True
+            # used space swings (a copy comes and goes) but the usage directory grows 2 GB/day
+            p.disk_usage = lambda path: ((780 + (30 if n % 3 == 0 else 0)) * gb
+                                         + n / 4 * 2 * gb, (100 - n / 4 * 2) * gb)
+            p.pg_size = lambda dsn: int((500 + n / 4 * 6) * gb)
+            p.pg_tables = lambda dsn: {"biz.records": int((25 + n / 4 * 4) * gb),
+                                       "biz.small": gb}
+            p.dir_sizes = lambda: {"/data/plx-state/usage": int((5 + n / 4 * 2) * gb),
+                                   "/data/plx-state/case-runtime": 90 * gb}
+            p.drift = lambda: []
+            p.pg_health = lambda dsn: {"xid_age": 1, "long_vacuum": 0, "dead": []}
+            return p
+        status = {}
+        for n in range(0, 36):                       # 9 days, a pass every 6 h
+            step["n"] = n
+            status = ops_alarms.run_pass(self.root, now=NOW + timedelta(hours=6 * n),
+                                         environ={}, probes=probes(), dsn="dbname=x",
+                                         notify_config=self.cfg)
+        checks = {c["name"]: c for c in status["checks"]}
+        self.assertIn("growing most: biz.records +4.0 GB/day", checks["disk_forecast:postgres"]["detail"])
+        data = checks["disk_forecast:/data"]["detail"]
+        self.assertIn("growing most: /data/plx-state/usage +2.0 GB/day", data)
+        self.assertIn("daily lows", data)
+        self.assertNotIn("case-runtime", data)       # not growing: not named
+
     def test_a_pass_without_a_notify_config_sends_nothing(self):
         fake = Fake(system=healthy_units() + [unit("plx-api.service", "failed")])
         probes = fake.probes()
@@ -314,6 +351,29 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(grown["postgres"], [[NOW.timestamp(), 5.0, 90.0]])
 
 
+class DirSizesTest(unittest.TestCase):
+    def test_bytes_are_summed_per_directory_at_the_depth_and_a_slow_walk_fails_loudly(self):
+        from operating import ops_alarms_slow
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "state" / "usage" / "deep").mkdir(parents=True)
+            (root / "state" / "usage" / "a.bin").write_bytes(b"x" * 50000)
+            (root / "state" / "usage" / "deep" / "b.bin").write_bytes(b"x" * 50000)
+            (root / "other").mkdir()
+            (root / "other" / "c.bin").write_bytes(b"x" * 8000)
+            (root / "loose.bin").write_bytes(b"x" * 8000)
+            got = ops_alarms_slow.dir_sizes(str(root), 2)
+            self.assertEqual(set(got), {str(root / "state" / "usage"), str(root / "other"),
+                                        str(root)})
+            self.assertGreaterEqual(got[str(root / "state" / "usage")], 100000)
+            with self.assertRaises(TimeoutError):
+                ops_alarms_slow.dir_sizes(str(root), 2, seconds=-1)
+            held: dict = {}
+            kept, err = ops_alarms_slow.dir_sample(
+                held, NOW, lambda: (_ for _ in ()).throw(TimeoutError("slow")))
+            self.assertEqual((kept, err), ([], "directory sizes unreadable (TimeoutError)"))
+
+
 class MountTest(unittest.TestCase):
     FSTAB = """LABEL=cloudimg-rootfs / ext4 discard 0 1
 UUID=1 /data ext4 defaults,nofail 0 2
@@ -395,6 +455,7 @@ class DriftTest(unittest.TestCase):
                 calls.append(1)
                 return []
             disk_usage = staticmethod(lambda p: (1, 1))
+            dir_sizes = staticmethod(lambda: {})
         held = {}
         for days in (0, 3, 8):
             ops_alarms.slow_checks(held, NOW + timedelta(days=days), T, P(), {}, None)

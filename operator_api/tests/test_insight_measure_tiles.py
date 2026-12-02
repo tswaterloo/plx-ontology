@@ -4,7 +4,9 @@ catalogue's own statement, each passes the SQL checker, and each is read ahead a
 declared tiles, for a signed-in reader (never a directory employee's round)."""
 from __future__ import annotations
 
+import json
 import unittest
+from types import SimpleNamespace
 
 from operating import measures as ms
 from operating.ontology_tools_sql import ToolError, check
@@ -247,3 +249,60 @@ class BuilderFieldsHidden(unittest.TestCase):
         self.assertEqual(got["items"], listed["items"])
         self.assertEqual(listed["measures"][0]["source"], "sales_invoice_lines")   # input untouched
         self.assertEqual(ins.hide_builder_fields({"items": []})["measures"], [])
+
+
+class ChartStatementSentOnlyToBuilders(unittest.TestCase):
+    """12-02 (owner): SQL and table names stay Advanced-only on the server as well. A chart's
+    read (the dashboard stream, one chart, one chart re-read with filters) carries its statement
+    and the views parsed from it only to the owner or a Team reader; everyone else gets the
+    rows, the chart and the words."""
+
+    def client(self, owner: bool):
+        from fastapi.testclient import TestClient
+        from operator_api.app import create_app
+        from operator_api.auth import DevAuth, fixture_identity
+        from operator_api.mock import MockBackend
+        read = {"id": "t1", "title": "Revenue", "sql": "SELECT month FROM biz.sales_invoice_lines",
+                "work": {"views": ["sales_invoice_lines"], "filters": [], "more_filters": 0},
+                "columns": ["month"], "rows": [["2026-11"]], "people": [None], "row_count": 1,
+                "truncated": False, "read_at": "2026-12-02T00:00:00Z"}
+
+        class Dashboard(MockBackend):
+            def _is_owner(self, who):
+                return owner
+
+            def insights_list(self, who):   # pragma: no cover - only its presence is checked
+                raise AssertionError("not read")
+
+            def insights_stream(self, who, eager=None, ids=None):
+                yield {"list": {"items": [{"id": "t1"}], "measures": []}}
+                yield {"id": "t1", "result": dict(read)}
+
+            def insight_result(self, who, iid, again, stored_only=True):
+                return SimpleNamespace(model_dump=lambda mode="json": dict(read))
+
+            def insight_filtered(self, who, iid, edits):
+                return SimpleNamespace(model_dump=lambda mode="json": dict(read))
+
+        app = create_app(Dashboard(), DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+                         secure_cookie=False)
+        c = TestClient(app, base_url="http://testserver")
+        self.assertEqual(c.post("/api/auth/dev-login", json={}).status_code, 200)
+        return c
+
+    def reads(self, c) -> list:
+        import json as _json
+        streamed = [_json.loads(x) for x in c.get("/api/insights/all/stream").text.splitlines()]
+        return [streamed[1]["result"], c.get("/api/insights/t1").json(),
+                c.get("/api/insights/t1?live=true").json(),
+                c.post("/api/insights/t1/filtered", json={"edits": [{"index": 0, "text": None}]}).json()]
+
+    def test_staff_get_rows_without_the_statement_and_builders_get_both(self):
+        for got in self.reads(self.client(owner=False)):
+            self.assertEqual(got["sql"], "")
+            self.assertIsNone(got["work"])
+            self.assertNotIn("sales_invoice_lines", json.dumps(got))
+            self.assertEqual(got["rows"], [["2026-11"]])
+        for got in self.reads(self.client(owner=True)):
+            self.assertIn("biz.sales_invoice_lines", got["sql"])
+            self.assertEqual(got["work"]["views"], ["sales_invoice_lines"])

@@ -26,7 +26,7 @@ import {
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { pinChartSpec, type AskChart } from "@/components/answer-chart";
+import { pinChartSpec, type AskChart } from "@/components/ask-answer-helpers";
 import type { BentoSize, TileChartKind } from "@/components/insights/bento-layout";
 import { ask, saveInsight } from "@/lib/api";
 import { cn } from "@/lib/cn";

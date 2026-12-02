@@ -424,6 +424,27 @@ READ_BUDGET: contextvars.ContextVar[int] = contextvars.ContextVar("plx_read_budg
 def read_budget(seconds: float) -> float:
     """``seconds`` scaled by the budget of the read asking (1 on a request)."""
     return seconds * READ_BUDGET.get()
+
+
+# An access decision (a reader's policy, the markings they hold, a door over cited handles)
+# goes ahead of every queued page read: a decision is milliseconds of work, and behind the
+# reads it waited for them (12-02 11:11 AM ET: the Assist jobs list held its Assist
+# connection 60.3 s waiting on the read workers for the reader's markings, then showed the
+# pieces unchecked).
+ACCESS_PRIORITY = -1
+
+
+def access_run(backend: Any, reader: Reader, job: Callable[[Any], Any], *,
+               timeout: Optional[float]) -> Any:
+    """``job`` (an access decision over the reader's workspace) on the access worker, where
+    the readers' policies are decided first, else on the read workers; either way ahead of
+    the queued page reads (``ACCESS_PRIORITY``). The worker's ``workbench_busy`` past
+    ``timeout`` is raised to the caller, which says the decision was not made."""
+    worker = getattr(backend, "access_worker", None)
+    stopped = getattr(worker, "stopped", None)
+    if worker is None or (stopped is not None and stopped.is_set()):
+        worker = backend.reads
+    return worker.run(reader, job, timeout=timeout, priority=ACCESS_PRIORITY)
 # A page section (``object_section``) waits behind any page's first read on the read
 # worker (jobs run lowest number first): opening another record never waits on the
 # sections of the one before.

@@ -34,6 +34,9 @@ from operating import proactive_engine as pe
 from operating.chunking.permissions import Exclusion
 
 EXCLUDED = "0e0e0e0e-0000-4000-8000-00000000e0e1"
+# these tests are of the feed's mechanics with the preparers on, as the live feed ran them before
+# preparation moved to open-time (``operating.prepare_when``)
+AHEAD = {"PLX_ASSIST_PREPARE_AHEAD": "1"}
 
 
 def people(chat_members=None, *, unavailable: bool = False) -> Exclusion:
@@ -112,21 +115,21 @@ class FastFeed(tct.CaptureCase):
         whole = self.projected("whole")
         gate = lambda *a, **k: True   # noqa: E731 - every workflow passed (gate tested apart)
         blocked = af.cycle(self.state, whole, self.queue, people(unavailable=True),
-                           ap.load_registry(), gate=gate, now=self.now, environ={})
+                           ap.load_registry(), gate=gate, now=self.now, environ=AHEAD)
         self.assertEqual(blocked["status"], "blocked")       # fails closed, marks kept
         self.assertTrue(any(m < n for _g, m, n in af.waiting(
             self.state, self.queue.meta(af.MARKS)).values()))
         out = af.cycle(self.state, whole, self.queue, people(), ap.load_registry(), gate=gate,
-                       now=self.now, environ={})
+                       now=self.now, environ=AHEAD)
         self.assertEqual((out["status"], out["events_new"]), ("complete", 1), out)
         self.assertFalse((self.queue.path.parent / af.WORK_DIR).exists())
         (row,) = self.queue.conn.execute("SELECT object_id, state FROM events").fetchall()
         self.assertNotEqual(row["state"], "new")
         again = ap.run_cycle(whole, self.queue, [row["object_id"]], people=people(),
-                             gate=gate, now=self.now, environ={}, due=False)
+                             gate=gate, now=self.now, environ=AHEAD, due=False)
         self.assertEqual(again["events_new"], 0)
         self.assertEqual(af.cycle(self.state, whole, self.queue, people(), ap.load_registry(),
-                                  gate=gate, now=self.now, environ={})["taken"]["teams"], 0)
+                                  gate=gate, now=self.now, environ=AHEAD)["taken"]["teams"], 0)
 
     def test_n_messages_are_each_handled_once_and_timed_from_capture_to_ready(self) -> None:
         """AUDIT3-04 on fixtures: 1, 10 and 60 messages, each one event, one latency sample,
@@ -140,7 +143,7 @@ class FastFeed(tct.CaptureCase):
             whole = self.projected(f"whole-{n}")
             started = datetime.now(timezone.utc)
             out = af.run(self.state, whole, self.queue, people(), ap.load_registry(),
-                         gate=gate, environ={}, clock=lambda: datetime.now(timezone.utc))
+                         gate=gate, environ=AHEAD, clock=lambda: datetime.now(timezone.utc))
             took = (datetime.now(timezone.utc) - started).total_seconds()
             self.assertEqual((out["status"], out["events_new"]), ("complete", n), out)
             handled += n
@@ -181,7 +184,7 @@ class FastFeed(tct.CaptureCase):
         gate = lambda *a, **k: True   # noqa: E731
         with mock.patch.object(af, "project", side_effect=sqlite3.OperationalError("x")):
             outs = [af.cycle(self.state, None, self.queue, people(), ap.load_registry(),
-                             gate=gate, now=self.now, environ={}) for _ in range(af.TRIES)]
+                             gate=gate, now=self.now, environ=AHEAD) for _ in range(af.TRIES)]
         self.assertEqual([o["status"] for o in outs], ["failed"] * af.TRIES)
         self.assertEqual([o["left_to_follow"] for o in outs], [False] * (af.TRIES - 1) + [True])
         self.assertFalse((self.queue.path.parent / af.WORK_DIR).exists())
@@ -420,7 +423,7 @@ class FastFeedEdges(unittest.TestCase):
         with mock.patch.object(af, "take") as take:   # no exclusion object at all
             out = af.cycle(self.state, None, self.queue, None, {"limits": {}},
                            gate=lambda *a, **k: True, now=datetime.now(timezone.utc),
-                           environ={})
+                           environ=AHEAD)
         self.assertEqual(out["status"], "blocked")
         take.assert_not_called()
 
@@ -500,7 +503,7 @@ class FastFeedEdges(unittest.TestCase):
         cycle = mock.Mock(side_effect=outs)
         with mock.patch.object(af, "cycle", cycle), \
                 mock.patch.object(af, "waiting", side_effect=left):
-            out = af.run(self.state, None, self.queue, _Clears(), {}, gate=None, environ={},
+            out = af.run(self.state, None, self.queue, _Clears(), {}, gate=None, environ=AHEAD,
                          clock=lambda: datetime.now(timezone.utc))
         return out, cycle
 
@@ -646,7 +649,7 @@ class Serve(unittest.TestCase):
             return ctx
 
         with mock.patch.object(af, "idle", return_value=idle):
-            ran = af.serve(self.state, self.queue, load, environ={},
+            ran = af.serve(self.state, self.queue, load, environ=AHEAD,
                            clock=lambda: datetime.fromtimestamp(self.T + 0.7, timezone.utc),
                            out=out.append, stop=lambda: mono[0] > until, sleep=sleep,
                            monotonic=lambda: mono[0], **kw)
@@ -737,7 +740,7 @@ class Serve(unittest.TestCase):
             return mono[0] > 300
 
         with mock.patch.object(af, "idle", return_value=None):
-            ran = af.serve(self.state, self.queue, lambda: _Ctx(log), environ={},
+            ran = af.serve(self.state, self.queue, lambda: _Ctx(log), environ=AHEAD,
                            clock=lambda: datetime.fromtimestamp(self.T, timezone.utc),
                            out=lambda _s: None, stop=stop, sleep=sleep,
                            monotonic=lambda: mono[0])
@@ -888,7 +891,7 @@ class FastFeedApprovals(unittest.TestCase):
         self.assertEqual(af.idle(self.state, self.queue, {}), "idle")
         self.gate("apg_new")
         out = af.cycle(self.state, served, self.queue, mc_people(), reg,
-                       gate=lambda *a, **k: True, now=self.now, environ={})
+                       gate=lambda *a, **k: True, now=self.now, environ=AHEAD)
         self.assertEqual(out["status"], "complete", out)
         rows = self.queue.conn.execute("SELECT autopilot FROM items").fetchall()
         self.assertEqual([r[0] for r in rows], ["job_approval"])
@@ -1027,7 +1030,7 @@ class FastFeedApprovals(unittest.TestCase):
                          [])
         out = af.cycle(self.state, None, self.queue, mc_people(unavailable=True),
                        ap.load_registry(), gate=lambda *a, **k: True, now=self.now,
-                       environ={})
+                       environ=AHEAD)
         self.assertEqual(out["status"], "blocked")
 
     def test_the_recommendation_stands_whatever_the_model_proposes(self) -> None:
@@ -1068,7 +1071,7 @@ class FastFeedApprovals(unittest.TestCase):
                 self.assertEqual(af.idle(self.state, queue, {}), "idle")
                 self.gate(f"apg_s{n}")
                 af.cycle(self.state, served, queue, mc_people(), ap.load_registry(),
-                         gate=lambda *a, **k: True, now=self.now, environ={})
+                         gate=lambda *a, **k: True, now=self.now, environ=AHEAD)
                 rows = [json.loads(r[1]) for r in queue.conn.execute(
                     "SELECT autopilot, body FROM items WHERE autopilot = 'job_approval'")]
                 if kind == "none":
@@ -1110,7 +1113,7 @@ class FastFeedApprovals(unittest.TestCase):
         counts = []
         for _ in range(ap.HANDLER_TRIES + 2):
             ap.run_cycle(whole, queue, ids, people=mc_people(), gate=lambda *a, **k: True,
-                         now=self.now, environ={}, due=False)
+                         now=self.now, environ=AHEAD, due=False)
             counts.append(queue.conn.execute(
                 "SELECT count(*) FROM items WHERE autopilot = 'job_approval'").fetchone()[0])
         self.assertEqual(counts[:ap.HANDLER_TRIES - 1], [0] * (ap.HANDLER_TRIES - 1))
@@ -1128,7 +1131,7 @@ class FastFeedApprovals(unittest.TestCase):
         self.assertIsNone(af.idle(self.state, self.queue, {}))       # waits for a cycle
         gate = lambda *a, **k: True   # noqa: E731 - every workflow passed (gate tested apart)
         out = af.cycle(self.state, served, self.queue, mc_people(), ap.load_registry(),
-                       gate=gate, now=self.now, environ={})
+                       gate=gate, now=self.now, environ=AHEAD)
         self.assertEqual((out["status"], out["events_new"]), ("complete", 1), out)
         (row,) = self.queue.conn.execute("SELECT object_id, event_type, state FROM events"
                                          ).fetchall()
@@ -1142,11 +1145,11 @@ class FastFeedApprovals(unittest.TestCase):
         self.assertEqual(out["latency"]["messages"], 0)
         whole = self.projected("whole")
         again = ap.run_cycle(whole, self.queue, [row["object_id"]], people=mc_people(),
-                             gate=gate, now=self.now, environ={}, due=False)
+                             gate=gate, now=self.now, environ=AHEAD, due=False)
         self.assertEqual(again["events_new"], 0)
         self.assertEqual(af.cycle(self.state, served, self.queue, mc_people(),
                                   ap.load_registry(), gate=gate, now=self.now,
-                                  environ={})["taken"].get("mission_control"), 0)
+                                  environ=AHEAD)["taken"].get("mission_control"), 0)
 
     def items(self, queue) -> list[dict]:
         return [dict(r) for r in queue.conn.execute(
@@ -1164,7 +1167,7 @@ class FastFeedApprovals(unittest.TestCase):
         self.gate("apg_new")
         gate = lambda *a, **k: True   # noqa: E731 - every workflow passed (gate tested apart)
         out = af.cycle(self.state, served, self.queue, mc_people(), ap.load_registry(),
-                       gate=gate, now=self.now, environ={})
+                       gate=gate, now=self.now, environ=AHEAD)
         self.assertEqual((out["status"], out["events_new"]), ("complete", 1), out)
         fast = self.items(self.queue)
         whole = self.projected("whole")
@@ -1172,7 +1175,7 @@ class FastFeedApprovals(unittest.TestCase):
         follow = ap.Queue(self.state / "follow" / ap.QUEUE_FILE)
         self.addCleanup(follow.close)
         ap.run_cycle(whole, follow, [oid], people=mc_people(), gate=gate, now=self.now,
-                     environ={}, due=False)
+                     environ=AHEAD, due=False)
         want = self.items(follow)
         self.assertEqual([json.loads(i["body"])["prepared"]["recommendation"] for i in want],
                          ["approve"])
@@ -1235,7 +1238,7 @@ class FastFeedApprovals(unittest.TestCase):
             self.queue.set_meta(af.MARKS, marks)           # the marks before it was asked
         gate = lambda *a, **k: True   # noqa: E731 - every workflow passed (gate tested apart)
         out = af.cycle(self.state, served, self.queue, mc_people(), registry, gate=gate,
-                       now=self.now, environ={})
+                       now=self.now, environ=AHEAD)
         self.assertEqual((out["status"], out["events_new"]), ("complete", 1), out)
         items = self.queue.conn.execute("SELECT autopilot, owner FROM items").fetchall()
         self.assertEqual([(i["autopilot"], i["owner"]) for i in items],
@@ -1286,7 +1289,7 @@ class FastFeedApprovals(unittest.TestCase):
             self.queue.set_meta(af.MARKS, marks)
         self.question("q1", addressee="cos", n=7)
         out = af.cycle(self.state, served, self.queue, mc_people(), ap.load_registry(),
-                       gate=lambda *a, **k: True, now=self.now, environ={})
+                       gate=lambda *a, **k: True, now=self.now, environ=AHEAD)
         self.assertEqual(out["events_new"], 1, out)
         items = self.queue.conn.execute("SELECT autopilot, owner FROM items").fetchall()
         self.assertEqual(sorted(i["owner"] for i in items), sorted([tct.U_COS, tct.U_VINCE]))
@@ -1421,7 +1424,7 @@ class FastFeedApprovals(unittest.TestCase):
                 self.gate(f"apg_new{i}", also={f"apg_other{i}": dict(ago=timedelta(hours=1),
                                                                     **case)})
                 out = af.cycle(self.state, served, self.queue, mc_people(),
-                               ap.load_registry(), gate=gate, now=self.now, environ={})
+                               ap.load_registry(), gate=gate, now=self.now, environ=AHEAD)
                 self.assertEqual(out["events_new"], 0, out)
                 for reader in (True, False):
                     st = self.projected(f"follow{i}{reader}")
@@ -1431,7 +1434,7 @@ class FastFeedApprovals(unittest.TestCase):
                     queue = ap.Queue(st.path.parent / ap.QUEUE_FILE)
                     self.addCleanup(queue.close)
                     got = ap.run_cycle(st, queue, af.message_ids(st.path), people=mc_people(),
-                                       gate=gate, now=self.now, environ={}, due=False)
+                                       gate=gate, now=self.now, environ=AHEAD, due=False)
                     self.assertEqual(got["events_new"], 0, (reader, got))
                     self.assertEqual(queue.conn.execute("SELECT COUNT(*) FROM items"
                                                         ).fetchone()[0], 0)
@@ -1462,7 +1465,7 @@ class FastFeedApprovals(unittest.TestCase):
             got, skipped = self.follow("raises")              # never raised past discover
         self.assertEqual(got, set())
         self.assertEqual(skipped["approval_not_cleared"], 1, skipped)
-        out = ap.run_cycle(self.projected("blocked"), self.queue, [], environ={},
+        out = ap.run_cycle(self.projected("blocked"), self.queue, [], environ=AHEAD,
                            people=mc_people(unavailable=True), now=self.now, due=False)
         self.assertEqual(out["status"], "blocked")
 
@@ -1471,7 +1474,7 @@ class FastFeedApprovals(unittest.TestCase):
         self.gate("apg_new")
         st = self.projected("whole")
         out = ap.run_cycle(st, self.queue, af.message_ids(st.path), people=mc_people(),
-                           gate=lambda *a, **k: True, now=self.now, environ={}, due=False)
+                           gate=lambda *a, **k: True, now=self.now, environ=AHEAD, due=False)
         self.assertEqual(out["events_new"], 0, out)
         self.assertEqual(self.queue.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
         self.assertEqual(self.queue.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)

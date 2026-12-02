@@ -929,6 +929,81 @@ def _one(find: Any, views: Sequence[str], columns: Sequence[str], number: str) -
     return next(iter(found)) if len(found) == 1 else None
 
 
+# A record Business Central holds a copy of: the system it is the business's record in. BC is a
+# test company (12-02: "Sage 300 is LIVE", every receivable is Sage), so a record whose own
+# ``source_systems`` names Sage is Sage's, and its source opens the app's page for it, never the
+# BC copy (an Ask on receivables cited 19 "Business Central" customers). The merged views name
+# their systems themselves (``source_systems``), so the choice is read from the data, never
+# from the handle's scheme. ``RECORD_PAGES``: the record types whose page the app has, with the
+# merged view that holds them, its code column and the page's path.
+LIVE_ERP = "sage"
+RECORD_PAGES: dict[str, tuple[str, str, str]] = {
+    "Customer": ("customers", "customer_code", "/customer/"),
+}
+LIVE_COPY_NO_LINK = ("Sage 300 has no web page to link to; this is the record as the Sage "
+                     "ledger has it, opened here.")
+
+
+def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str, Any]]:
+    """Items citing a Business Central copy of a record that Sage also holds are named Sage and
+    open the app's page for the record (``systems(type, handles)``: ``{handle: (source_systems,
+    code)}`` of the merged view). Two copies of one record (BC has one per company) are one item.
+    A lookup that fails is logged and the items stand as read (BC, said by their handle)."""
+    by_type: dict[str, list[str]] = {}
+    for it in items:
+        t = str(it.get("_record_type") or "")
+        if str(it.get("handle") or "").startswith("bc://") and t in RECORD_PAGES:
+            by_type.setdefault(t, []).append(str(it["handle"]))
+    found: dict[str, tuple[str, str]] = {}
+    for t, handles in by_type.items():
+        try:
+            found.update(systems(t, list(dict.fromkeys(handles))) or {})
+        except Exception as error:  # noqa: BLE001 - said in the log; the item keeps its own system
+            LOG.warning("ask evidence: systems of %s records not read (%s: %s)", t,
+                        type(error).__name__, error)
+    out: list[dict[str, Any]] = []
+    seen: dict[str, dict[str, Any]] = {}
+    for it in items:
+        got = found.get(str(it.get("handle") or ""))
+        if got and LIVE_ERP in _TOKEN.findall(got[0].lower()) and got[1]:
+            it["system"] = "Sage"
+            it["open_url"] = RECORD_PAGES[str(it["_record_type"])][2] + quote(got[1], safe="")
+            it["_live_copy"] = True
+            twin = seen.get(it["open_url"])
+            if twin is not None:
+                _merge_item(twin, it)
+                continue
+            seen[it["open_url"]] = it
+        out.append(it)
+    return out
+
+
+def record_systems_finder(backend: Any) -> Optional[Any]:
+    """``systems(type, handles)``: for the records of ``type`` that ``handles`` name (as the
+    merged view holds them, with or without the version after "@"), ``{handle: (source_systems,
+    code)}``. None without a database."""
+    from . import assist_routes
+    pool = assist_routes._pool(backend)
+    if pool is None:
+        return None
+
+    def systems(record_type: str, handles: Sequence[str]) -> dict[str, tuple[str, str]]:
+        from psycopg import sql
+        view, code, _ = RECORD_PAGES[record_type]
+        bare = {h.split("@", 1)[0]: h for h in handles}
+        with pool.connection() as pg:
+            pg.execute("SET LOCAL statement_timeout = '5s'")
+            rows = pg.execute(sql.SQL(
+                "SELECT handle, source_systems, {c} FROM {t} WHERE split_part(handle, '@', 1) = ANY(%s)"
+            ).format(c=sql.Identifier(code), t=sql.Identifier("biz", view)),
+                (list(bare),)).fetchall()
+            pg.rollback()
+        return {bare[str(h).split("@", 1)[0]]: (str(s or ""), str(c or "")) for h, s, c in rows
+                if str(h).split("@", 1)[0] in bare}
+
+    return systems
+
+
 def resolve_rows(items: list[dict[str, Any]], find: Any) -> int:
     """Give each row read without its handle (``record://<view>/<number>``) the handle of the
     record its number names (``find(view, column, number)``: the row's own record when one
@@ -1034,6 +1109,7 @@ def evidence_items(
     answer: Optional["Answered"] = None,
     reader: Optional[LinkReader] = None,
     find_rows: Any = None,
+    record_systems: Any = None,
 ) -> list[dict[str, Any]]:
     """Extract exact original items read during an Ask run, expand short refs, rank what
     the answer names first (then what was opened), and attach direct external source URLs
@@ -1362,6 +1438,8 @@ def evidence_items(
 
     if find_rows is not None:
         resolve_rows(items, find_rows)
+    if record_systems is not None:
+        items = name_live_system(items, record_systems)
 
     # an attachment named only by its kind ("Email attachment") gets its own file name, before
     # the answer is checked for it: the answer names a file by that name
@@ -1443,6 +1521,8 @@ def evidence_items(
     out: list[dict[str, Any]] = []
     for it in items:
         ext_url, ext_label = links.get(it["handle"], (None, None))
+        if it.get("_live_copy"):
+            ext_url, ext_label = None, None     # the BC copy's page is not this record's
         sys_val = it["system"] if it["system"] in _VALID_SYSTEMS else "File"
         if it.get("_cited"):
             why = "Named in the answer" if it.get("opened") else "Named in the answer (not opened)"
@@ -1466,9 +1546,10 @@ def evidence_items(
             "external_url": ext_url,
             "external_label": ext_label,
             "why": why,
-            "no_link": None if ext_url else no_link_reason(it["handle"], sys_val, reader=reader,
-                                                           fields=it.get("_fields"),
-                                                           copy=copies.get(it["handle"])),
+            "no_link": LIVE_COPY_NO_LINK if it.get("_live_copy") else (
+                None if ext_url else no_link_reason(it["handle"], sys_val, reader=reader,
+                                                    fields=it.get("_fields"),
+                                                    copy=copies.get(it["handle"]))),
         })
     return out
 

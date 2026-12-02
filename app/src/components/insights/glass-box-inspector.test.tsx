@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InsightInfo, InsightList, InsightResult } from "@/lib/types";
 
@@ -33,7 +33,6 @@ vi.mock("@/lib/api", () => ({
 }));
 
 import {
-  DEFAULT_REFERENCE_USD_TO_CAD,
   DualCurrencyBadge,
   EmptyChartNotice,
   GlassBoxInspector,
@@ -44,7 +43,6 @@ import {
   computeDualCurrencyDisplay,
   csvDownloadFileName,
   deriveGlassBoxScope,
-  deriveInspectChecks,
   deriveTrustTier,
   MeasureChecksContext,
   detectTileCurrency,
@@ -73,6 +71,13 @@ const revenueTile: InsightInfo = {
     defined_on: "2026-11-20",
   },
 };
+
+// the same read with the rate its own invoices state per row (Sage's 1.25: never a constant)
+const withInvoiceRate = (r: InsightResult): InsightResult => ({
+  ...r,
+  columns: [...(r.columns ?? []), "fx_rate"],
+  rows: (r.rows ?? []).map((row) => [...row, "1.2500"]),
+});
 
 const revenueResult: InsightResult = {
   ...revenueTile,
@@ -106,6 +111,8 @@ const revenueResult: InsightResult = {
     as_of: "2026-11-28",
   },
 };
+const revenueResultFx = withInvoiceRate(revenueResult);
+
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -119,20 +126,22 @@ afterEach(() => {
 
 describe("Insights Glass-Box Inspector pure helpers", () => {
   it("detects currency basis, ERP source, and computes Dual CAD/USD display with explicit FX attribution", () => {
-    const basis = detectTileCurrency(revenueTile, revenueResult);
+    const basis = detectTileCurrency(revenueTile, revenueResultFx);
     expect(basis.primary).toBe("USD");
     expect(basis.isMonetary).toBe(true);
     expect(basis.erpBasis).toBe("BC functional");
-    expect(basis.fxRateUsdToCad).toBe(DEFAULT_REFERENCE_USD_TO_CAD);
+    expect(basis.fxRateUsdToCad).toBe(1.25);   // the rate the rows state, never a constant
+    expect(detectTileCurrency(revenueTile, revenueResult).fxRateUsdToCad).toBeNull();   // none stated: none invented
 
-    const dualUsd = computeDualCurrencyDisplay(100000, "USD", { compact: false });
+    expect(computeDualCurrencyDisplay(100000, "USD", { compact: false })).toBeNull();
+    const dualUsd = computeDualCurrencyDisplay(100000, "USD", { compact: false, fxRateUsdToCad: 1.38 });
     expect(dualUsd).not.toBeNull();
     expect(dualUsd?.primaryCurrency).toBe("USD");
     expect(dualUsd?.counterpartCurrency).toBe("CAD");
     expect(dualUsd?.counterpartAmount).toBeCloseTo(138000, 2);
-    expect(dualUsd?.rateLabel).toContain("1 USD = 1.38 CAD");
+    expect(dualUsd?.rateLabel).toContain("1 USD = 1.3800 CAD");
 
-    const dualCad = computeDualCurrencyDisplay(138000, "CAD", { compact: true });
+    const dualCad = computeDualCurrencyDisplay(138000, "CAD", { compact: true, fxRateUsdToCad: 1.38 });
     expect(dualCad?.counterpartCurrency).toBe("USD");
     expect(dualCad?.counterpartAmount).toBeCloseTo(100000, 1);
 
@@ -190,11 +199,11 @@ describe("Insights Glass-Box Inspector pure helpers", () => {
 });
 
 describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", () => {
-  it("renders formula, dual currency badge, source tables, copyable SQL, underlying rows, and 1-click Ask drill-down", async () => {
+  it("renders formula, dual currency badge, source tables, copyable SQL and underlying rows; no Refresh or second ask inside it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 
-    render(<GlassBoxInspector advanced item={revenueTile} data={revenueResult} headlineValue={180000} />);
+    render(<GlassBoxInspector advanced item={revenueTile} data={revenueResultFx} headlineValue={180000} />);
 
     expect(screen.getByTestId("glass-box-formula-measure_rev_gb")).toHaveTextContent(
       "Sum of posted BC sales invoice net lines",
@@ -206,11 +215,12 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
     expect(screen.getByTestId("glass-box-sql-measure_rev_gb")).toHaveTextContent("SELECT month, customer, revenue");
     expect(screen.getByTestId("glass-box-records-measure_rev_gb")).toHaveTextContent("Northstar Retail");
 
-    const drillLink = screen.getByTestId("glass-box-drill-ask-measure_rev_gb");
-    expect(drillLink.getAttribute("href")).toContain("/ask?q=");
+    // the card's Ask about this and the menu's Refresh are the only ones (owner 12-02: no duplicates)
+    expect(screen.queryByTestId("glass-box-drill-ask-measure_rev_gb")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
 
     fireEvent.click(screen.getByTestId("glass-box-copy-sql-measure_rev_gb"));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(revenueResult.sql));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(revenueResultFx.sql));
     expect(screen.getByTestId("glass-box-copy-sql-measure_rev_gb")).toHaveTextContent("Copied");
   });
 
@@ -225,11 +235,14 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
   });
 
   it("renders DualCurrencyBadge with functional currency and reference FX conversion", () => {
-    render(<DualCurrencyBadge amount={50000} currency="USD" />);
+    const none = render(<DualCurrencyBadge amount={50000} currency="USD" />);
+    expect(screen.queryByTestId("dual-currency-badge")).toBeNull();   // no stated rate: no converted figure
+    none.unmount();
+    render(<DualCurrencyBadge amount={50000} currency="USD" fxRateUsdToCad={1.25} fxSourceLabel="Invoice FX 1 USD = 1.2500 CAD" />);
     const badge = screen.getByTestId("dual-currency-badge");
     expect(badge).toHaveTextContent("USD");
     expect(badge).toHaveTextContent("CAD");
-    expect(badge).toHaveTextContent("1 USD = 1.38 CAD");
+    expect(badge).toHaveTextContent("1 USD = 1.2500 CAD");
   });
 
   it("explains empty filtered charts clearly and invokes Reset filters / Inspect query", () => {
@@ -259,7 +272,7 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
     expect(onInspect).toHaveBeenCalledTimes(1);
   });
 
-  it("integrates Glass-Box inspector, Compare CAD vs USD, Benchmark, and Dual KPI currency into InsightsDashboard", async () => {
+  it("a card has four plainly named actions, each explained; the comparisons are under its menu; no Decision Bot or mode switch on the page", async () => {
     const list: InsightList = {
       scope: "everyone",
       saving: true,
@@ -270,7 +283,7 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
       <InsightsDashboard
         list={list}
         onChanged={vi.fn()}
-        feed={{ measure_rev_gb: { result: revenueResult } }}
+        feed={{ measure_rev_gb: { result: revenueResultFx } }}
         streaming={false}
       />,
     );
@@ -279,24 +292,42 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
     expect(screen.getByTestId("kpi-dual-currency")).toHaveTextContent("USD");
     expect(screen.getByTestId("kpi-dual-currency")).toHaveTextContent("CAD");
 
-    // 1-click "How it's calculated" opens Glass-Box Inspector inline
+    const actions = within(screen.getByTestId("tile-genie-chips-measure_rev_gb")).getAllByRole("button");
+    expect(actions.map((b) => b.textContent)).toEqual(["Show the rows", "How it's calculated", "Why did it change?", "Ask about this"]);
+    for (const b of actions) expect(b.getAttribute("title")?.length ?? 0).toBeGreaterThan(20);
+    // none of the old duplicates is anywhere on the card
+    const card = screen.getByTestId("insight-measure_rev_gb");
+    for (const gone of ["Explain top driver", "Show underlying rows", "Drill down in Ask", "Details", "Explain"]) {
+      expect(within(card).queryByRole("button", { name: gone })).toBeNull();
+    }
+    expect(within(card).queryByRole("link", { name: /Ask/ })).toBeNull();
+
     fireEvent.click(screen.getByTestId("tile-how-calc-measure_rev_gb"));
-    expect(screen.getByTestId("glass-box-inspector-measure_rev_gb")).toBeTruthy();
+    expect(await screen.findByTestId("glass-box-inspector-measure_rev_gb")).toBeTruthy();
 
-    // 1-click "Compare CAD vs USD" shows FX breakdown strip
+    // the comparisons are in the card's menu, named for what they do
+    fireEvent.click(screen.getByTestId("tile-menu-measure_rev_gb"));
+    expect(screen.getByTestId("tile-chip-fx-measure_rev_gb")).toHaveTextContent("Compare CAD and USD");
     fireEvent.click(screen.getByTestId("tile-chip-fx-measure_rev_gb"));
-    expect(screen.getByTestId("tile-compare-strip-measure_rev_gb")).toHaveTextContent("CAD / USD comparison");
-
-    // 1-click "Benchmark" switches comparison strip to average benchmark
+    expect(await screen.findByTestId("tile-compare-strip-measure_rev_gb")).toHaveTextContent("CAD / USD comparison");
+    fireEvent.click(screen.getByTestId("tile-menu-measure_rev_gb"));
+    expect(screen.getByTestId("tile-chip-benchmark-measure_rev_gb")).toHaveTextContent("Compare with its usual level");
     fireEvent.click(screen.getByTestId("tile-chip-benchmark-measure_rev_gb"));
-    expect(screen.getByTestId("tile-compare-strip-measure_rev_gb")).toHaveTextContent("Benchmark vs period average");
+    expect(await screen.findByTestId("tile-compare-strip-measure_rev_gb")).toHaveTextContent("Benchmark vs period average");
+    // the menu does not repeat the four actions
+    fireEvent.click(screen.getByTestId("tile-menu-measure_rev_gb"));
+    const menu = screen.getByTestId("tile-menu-popover-measure_rev_gb");
+    for (const gone of ["Open in Ask", "Why did it change?", "How it is calculated", "SQL & Data", "Refine or drill down"]) {
+      expect(within(menu).queryByText(gone)).toBeNull();
+    }
 
-    // 1-click Decision Bot button in GenieOneBar opens inline drawer
-    fireEvent.click(screen.getByTestId("genie-one-decision-bot-btn"));
-    expect(await screen.findByTestId("insights-decision-bot-drawer")).toBeTruthy();
+    // one way to ask: no Decision Bot, no Flash/Chat/Agent switch, one Deep switch
+    expect(screen.queryByTestId("genie-one-decision-bot-btn")).toBeNull();
+    expect(screen.queryByTestId("genie-mode-selector")).toBeNull();
+    expect(screen.getByTestId("genie-deep-switch")).toHaveAttribute("role", "switch");
   });
 
-  it("for staff the Insights page has no Decision Bot, and How it is calculated shows no SQL or table names", () => {
+  it("for staff How it is calculated shows no SQL or table names", async () => {
     reader.ops = false;
     try {
     const list: InsightList = {
@@ -313,11 +344,13 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
           streaming={false}
         />,
       );
-      expect(screen.getByTestId("genie-one-decision-bot-btn")).toBeTruthy();
+      expect(screen.queryByTestId("genie-one-decision-bot-btn")).toBeNull();
+      expect(screen.getByTestId("tile-how-calc-measure_rev_gb").getAttribute("title")).not.toContain("SQL");
       fireEvent.click(screen.getByTestId("tile-how-calc-measure_rev_gb"));
-      expect(screen.getByTestId("glass-box-inspector-measure_rev_gb")).toBeTruthy();
+      expect(await screen.findByTestId("glass-box-inspector-measure_rev_gb")).toBeTruthy();
       expect(screen.queryByTestId("glass-box-sql-measure_rev_gb")).toBeNull();
       expect(screen.queryByTestId("glass-box-lineage-measure_rev_gb")).toBeNull();
+      expect(screen.getByTestId("glass-box-inspector-measure_rev_gb")).not.toHaveTextContent("biz.");
     } finally {
       reader.ops = true;
     }
@@ -344,7 +377,7 @@ describe("Wave 4D Databricks Genie Parity: Trust Tier Badge, Safe CSV/Markdown E
     };
     const liveSql = deriveTrustTier(adHocTile, pass);
     expect(liveSql.kind).toBe("live_sql");
-    expect(liveSql.badgeText).toBe("Custom query");
+    expect(liveSql.badgeText).toBe("Not yet checked");
 
     const checks = new Map([[revenueTile.measure!.id, pass]]);
     const { unmount } = render(
@@ -354,11 +387,12 @@ describe("Wave 4D Databricks Genie Parity: Trust Tier Badge, Safe CSV/Markdown E
     );
     const verifiedBadge = screen.getByTestId("glass-box-trust-tier-measure_rev_gb");
     expect(verifiedBadge).toHaveAttribute("data-trust-tier", "verified_measure");
-    expect(verifiedBadge).toHaveTextContent("Trusted");
+    // it names what was checked and when (2 Dec, Toronto time)
+    expect(verifiedBadge).toHaveTextContent("Trusted · matched the database in the nightly check, 2 Dec");
     unmount();
 
     render(<GlassBoxInspector item={revenueTile} data={revenueResult} />);
-    expect(screen.getByTestId("glass-box-trust-tier-measure_rev_gb")).toHaveTextContent("not verified");
+    expect(screen.getByTestId("glass-box-trust-tier-measure_rev_gb")).toHaveTextContent("Not yet checked");
   });
 
   it("escapes CSV cells safely (RFC-4180 quotes, commas, newlines, formula-injection) while preserving negative numbers", () => {
@@ -465,48 +499,16 @@ describe("Wave 4D Databricks Genie Parity: Trust Tier Badge, Safe CSV/Markdown E
 });
 
 describe("Wave 5C Databricks Genie Parity: Inspect SQL Self-Verification, Editable Inline Filters & Feedback Loop", () => {
-  it("runs automated Inspect SQL self-verification checks and distinguishes green Verified vs amber Check", () => {
-    // Clean result with no exclusions, no nulls, clear currency, bounded dates, no truncation -> 4/4 Verified
-    const cleanResult: InsightResult = {
-      ...revenueResult,
-      excluded: [],
-    };
-    const cleanReport = deriveInspectChecks(revenueTile, cleanResult);
-    expect(cleanReport.overall).toBe("verified");
-    expect(cleanReport.passedCount).toBe(4);
-    expect(cleanReport.totalCount).toBe(4);
-    expect(cleanReport.checks.find((c) => c.id === "date_range")?.detail).toBe("2026-09 to 2026-11");
-    expect(cleanReport.checks.find((c) => c.id === "row_count")?.detail).toContain("3 of 3 rows");
-    expect(cleanReport.checks.find((c) => c.id === "data_hygiene")?.status).toBe("verified");
-    expect(cleanReport.checks.find((c) => c.id === "lineage_freshness")?.status).toBe("verified");
-
-    // Truncated result with null metric value and excluded rows -> amber Check
-    const noisyResult: InsightResult = {
-      ...revenueResult,
-      truncated: true,
-      row_count: 3,
-      total_rows: 120,
-      rows: [
-        ["2026-09-01", "Northstar Retail", null, "42"],
-        ["2026-10-01", "Harbor Wholesale", "145000.50", "51"],
-        ["2026-11-01", "Summit Goods", "180000.00", "63"],
-      ],
-    };
-    const noisyReport = deriveInspectChecks(revenueTile, noisyResult);
-    expect(noisyReport.overall).toBe("check");
-    expect(noisyReport.checks.find((c) => c.id === "row_count")?.status).toBe("check");
-    expect(noisyReport.checks.find((c) => c.id === "row_count")?.detail).toContain("3 of 120 rows (truncated)");
-    expect(noisyReport.checks.find((c) => c.id === "data_hygiene")?.status).toBe("check");
-    expect(noisyReport.checks.find((c) => c.id === "data_hygiene")?.detail).toContain("1 null value");
-
-    render(<GlassBoxInspector item={revenueTile} data={noisyResult} headlineValue={180000} />);
-    const inspectStrip = screen.getByTestId("glass-box-inspect-measure_rev_gb");
-    expect(inspectStrip).toHaveAttribute("data-inspect-status", "check");
-    expect(screen.getByTestId("glass-box-inspect-badge-measure_rev_gb")).toHaveTextContent("Check");
-    expect(screen.getByTestId("glass-box-inspect-check-measure_rev_gb-row_count")).toHaveAttribute(
-      "data-check-status",
-      "check",
-    );
+  it("states what the definition leaves out as a plain fact, never as a warning or a pass/check score (owner 12-02)", () => {
+    render(<GlassBoxInspector item={revenueTile} data={revenueResult} headlineValue={180000} />);
+    const panel = screen.getByTestId("glass-box-inspector-measure_rev_gb");
+    expect(screen.queryByTestId("glass-box-inspect-measure_rev_gb")).toBeNull();
+    expect(panel).not.toHaveTextContent(/Passed|Check \d\/\d|Nulls & currency/);
+    const left = screen.queryByTestId("glass-box-excluded-measure_rev_gb");
+    if (left) {
+      expect(left).toHaveTextContent(/^Left out by definition: /);
+      expect(left.className).not.toMatch(/warn|late/);
+    }
   });
 
   it("an empty tile and a definition-less tile name source views only to an owner/Team reader", () => {
@@ -521,23 +523,12 @@ describe("Wave 5C Databricks Genie Parity: Inspect SQL Self-Verification, Editab
     expect(screen.getByTestId(`empty-chart-notice-${revenueTile.id}`)).toHaveTextContent("Checked biz.bc_sales_invoices");
   });
 
-  it("the self-check names the source tables only to an owner/Team reader, and says Passed, not Verified", () => {
-    const { unmount } = render(<GlassBoxInspector item={revenueTile} data={revenueResult} headlineValue={180000} />);
-    const strip = screen.getByTestId("glass-box-inspect-measure_rev_gb");
-    expect(strip).not.toHaveTextContent("biz.bc_sales_invoices");
-    expect(strip).not.toHaveTextContent("Verified");
-    expect(strip).toHaveTextContent("Self-check of this number");
-    unmount();
-    render(<GlassBoxInspector item={revenueTile} data={revenueResult} headlineValue={180000} advanced />);
-    expect(screen.getByTestId("glass-box-inspect-measure_rev_gb")).toHaveTextContent("biz.bc_sales_invoices");
-  });
-
   it("supports Editable Inline Filter Pills (Last 30d/90d/YTD/All + CAD/USD display) and Apply in Ask / Re-run handoff", () => {
     const onApplyInlineFilters = vi.fn();
     render(
       <GlassBoxInspector
         item={revenueTile}
-        data={revenueResult}
+        data={revenueResultFx}
         headlineValue={180000}
         onApplyInlineFilters={onApplyInlineFilters}
       />,
@@ -600,14 +591,36 @@ describe("Wave 5C Databricks Genie Parity: Inspect SQL Self-Verification, Editab
 });
 
 describe("the tier on a card's face (fails closed)", () => {
-  const pass = { status: "trusted" as const, why: "Matched." };
-  it("says Trusted only for a matching check; otherwise says what the check did not do", async () => {
-    const { trustFaceLabel, excludedNotes } = await import("./glass-box-inspector");
-    expect(trustFaceLabel(revenueTile, pass).text).toBe("Trusted");
-    expect(trustFaceLabel(revenueTile).text).toBe("Agreed measure · not checked yet");
-    expect(trustFaceLabel(revenueTile, { status: "not_verified", why: "x", result: "not_checked" }).text).toBe("Agreed measure · not checked yet");
-    expect(trustFaceLabel(revenueTile, { status: "not_verified", why: "x", result: "differs" }).text).toBe("Agreed measure · differs from check");
-    expect(trustFaceLabel({ ...revenueTile, measure: undefined }, pass).text).toBe("Custom query");
+  const pass = { status: "trusted" as const, why: "Matched.", checked_at: "2026-12-02T06:20:00Z" };
+  it("one wording everywhere; the face shows only what a check said, and opens How it's calculated", async () => {
+    const { trustWords, TrustFaceLine, excludedNotes } = await import("./glass-box-inspector");
+    expect(trustWords(revenueTile, pass)).toMatchObject({ label: "Trusted", note: "matched the database in the nightly check, 2 Dec" });
+    expect(trustWords(revenueTile).label).toBe("Not yet checked");
+    expect(trustWords(revenueTile, { status: "not_verified", why: "x", result: "not_checked" }).label).toBe("Not yet checked");
+    expect(trustWords(revenueTile, { status: "not_verified", why: "x", result: "differs" }).label).toBe("Differs from the nightly check");
+    // a custom query is never Trusted, whatever the check map says
+    expect(trustWords({ ...revenueTile, measure: undefined }, pass).label).toBe("Not yet checked");
+
+    const onOpen = vi.fn();
+    const face = (checked?: typeof pass | { status: "not_verified"; why: string; result: "differs" | "not_checked" }) =>
+      render(
+        <MeasureChecksContext.Provider value={new Map(checked ? [[revenueTile.measure!.id, checked]] : [])}>
+          <TrustFaceLine item={revenueTile} onOpen={onOpen} />
+        </MeasureChecksContext.Provider>,
+      );
+    let r = face();
+    expect(screen.queryByTestId("trust-face-measure_rev_gb")).toBeNull();
+    r.unmount();
+    r = face({ status: "not_verified", why: "x", result: "not_checked" as const });
+    expect(screen.queryByTestId("trust-face-measure_rev_gb")).toBeNull();
+    r.unmount();
+    r = face({ status: "not_verified", why: "x", result: "differs" as const });
+    expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveTextContent("Differs from the nightly check");
+    r.unmount();
+    face(pass);
+    expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveTextContent("Trusted · matched the database in the nightly check, 2 Dec");
+    fireEvent.click(screen.getByTestId("trust-face-measure_rev_gb"));
+    expect(onOpen).toHaveBeenCalledOnce();
     expect(excludedNotes([
       { parameter: "a", says: "orders held only in FileMaker", n: 587 },
       { parameter: "b", says: "FileMaker order-entry forms", n: 0 },

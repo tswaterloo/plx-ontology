@@ -25,10 +25,11 @@ class Dashboard(MockBackend):
     def insights_list(self, who):   # pragma: no cover - only its presence is checked
         raise AssertionError("not read")
 
-    def insights_stream(self, who):
+    def insights_stream(self, who, eager=None, ids=None):   # the API's call (main-red 12-02: was (who))
         yield {"list": {"items": [{"id": f"t{i}"} for i in range(self.n)]}}
         for i in range(self.n):
-            yield {"id": f"t{i}", "result": {"rows": [[i, "Acme Supply", 1234.5]] * 20}}
+            yield {"id": f"t{i}", "result": {"rows": [[i, "Acme Supply", 1234.5]] * 20,
+                                             "sql": f"SELECT {i} FROM biz.x", "work": {"views": ["x"]}}}
 
 
 def client(n: int) -> TestClient:
@@ -60,6 +61,10 @@ class InsightsStream(unittest.TestCase):
                 plain = raw(r)
             self.assertEqual(lines, [json.loads(x) for x in plain.splitlines()])
             self.assertEqual([x["id"] for x in lines[1:]], [f"t{i}" for i in range(n)])
+            # every chart line reaches a staff reader once, in order, with its rows and without
+            # its statement (the per-line trim, N = 1, 10, 60)
+            self.assertEqual([x["result"]["rows"][0][0] for x in lines[1:]], list(range(n)))
+            self.assertTrue(all(x["result"]["sql"] == "" and x["result"]["work"] is None for x in lines[1:]))
             if n == 60:
                 self.assertLess(len(body), len(plain) / 5)
 

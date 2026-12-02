@@ -67,6 +67,9 @@ def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check
         if cannot:
             line += f"; {unread} could not be read" + (f", the first {NAMED} named" if unread > NAMED else "") \
                 + ": " + ", ".join(cannot[:NAMED])
+        quality = status.get("record_quality")
+        if isinstance(quality, dict) and quality.get("line"):
+            line += f"; {quality['line']}"
         check = _check(NAME, bad + unread, 0, bad + unread > 0, "numbers", line)
     check["level"] = "high"
     return check

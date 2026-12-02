@@ -1,8 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, ListChecks, Loader2, RotateCw } from "@/lib/icons";
 import Link from "next/link";
-import { Related } from "@/components/related";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/cn";
 import { FINAL_ERRORS, type NoticeKind } from "@/lib/errors";
@@ -13,18 +13,12 @@ import { lastPick, rememberPick } from "@/lib/picks";
 import { toggleSaved, useSaved } from "@/lib/saved";
 import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types";
 import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
-import { ProfitabilityView } from "./cost-breakdown";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
 import { EvidenceList } from "./evidence-list";
 import { Feedback } from "./feedback";
-import { EmailDraftButton } from "./email-draft-button";
-import { ExcelExportButton } from "./excel-export-button";
-import { ProposalCards } from "./proposal-cards";
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
-import { InstructionPart, type InstructAsk } from "./instruction-part";
+import type { InstructAsk } from "./instruction-part";
 import { ClarifyPart, type ClarifyReply } from "./clarify-part";
-import { AskOrganizer } from "./ask-organize";
-import { AskSchedulePopover } from "./ask-schedule-popover";
 import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
 import { Inlines, RichText } from "./rich-text";
@@ -32,8 +26,19 @@ import { CiteNumbers, EvidenceDrawer, SourceChips, sourceName } from "./source-c
 import { lateFigure, OpenRing, StatusGlyph, SystemCode } from "./ui/glyphs";
 import { ErrorNotice } from "./ui/notice";
 import { SimpleAnswer, type CanvasArtifact } from "./simple-answer";
+import { isSimple } from "./ask-answer-helpers";
+export { isSimple };
 import { ShowAll } from "@/components/show-all";
 import { colLabel } from "@/components/answer-format";
+
+const Related = dynamic(() => import("@/components/related").then((m) => m.Related));
+const ProfitabilityView = dynamic(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
+const EmailDraftButton = dynamic(() => import("./email-draft-button").then((m) => m.EmailDraftButton));
+const ExcelExportButton = dynamic(() => import("./excel-export-button").then((m) => m.ExcelExportButton));
+const ProposalCards = dynamic(() => import("./proposal-cards").then((m) => m.ProposalCards));
+const InstructionPart = dynamic(() => import("./instruction-part").then((m) => m.InstructionPart));
+const AskOrganizer = dynamic(() => import("./ask-organize").then((m) => m.AskOrganizer));
+const AskSchedulePopover = dynamic(() => import("./ask-schedule-popover").then((m) => m.AskSchedulePopover));
 
 /** Server prose as a reader reads it: codes and dates in words, amounts with their currency. */
 /** Answer prose as the app writes it: money as money, every PO/SO number spaced one way
@@ -872,11 +877,6 @@ type CardProps = {
   showNote?: boolean;
   hideClarify?: boolean;
 };
-
-/** Pure: the turn is the simple Ask's (its answer carries ``cited``, or its words streamed whole). */
-export function isSimple(turn: Turn): boolean {
-  return turn.answer ? turn.answer.cited != null : !!turn.simple;
-}
 
 /** The simple Ask's turn shows the answer and its Sources line alone; every other turn the full card. */
 export function AnswerCard(props: CardProps) {

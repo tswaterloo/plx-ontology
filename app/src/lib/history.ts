@@ -70,7 +70,9 @@ export function buildHistory(events: TimelineEvent[], linked: LinkedItem[]): His
       if (linkedSeen.has(k)) continue;
       linkedSeen.add(k);
     }
-    rows.push({ at, system: l.source?.system ?? LINK_SYSTEM[l.kind], kind: LINK_KIND[l.kind] ?? kindOf(l.source?.system ?? LINK_SYSTEM[l.kind], l.label), title: l.label, summary: null, source: l.source ?? null, count: 1 });
+    // a message the mail system or an app sent says so: never read as someone's message
+    const summary = l.system_mail ? "Sent by the mail system or an app, not a person" : null;
+    rows.push({ at, system: l.source?.system ?? LINK_SYSTEM[l.kind], kind: LINK_KIND[l.kind] ?? kindOf(l.source?.system ?? LINK_SYSTEM[l.kind], l.label), title: l.label, summary, source: l.source ?? null, count: 1 });
   }
   // dated newest first, then the undated; stable within a day
   rows.sort((a, b) => (a.at && b.at ? b.at.localeCompare(a.at) : a.at ? -1 : b.at ? 1 : 0));

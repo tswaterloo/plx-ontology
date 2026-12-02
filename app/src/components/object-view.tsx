@@ -685,6 +685,52 @@ function linkedCount(n: number, countedAll: boolean): string {
   return countedAll ? words : `at least ${words}`;
 }
 
+/**
+ * Messages and files that only mention the record (its number in their text) with no
+ * second fact to confirm them: folded, each saying why, never the record's history. System
+ * files are counted, never listed.
+ */
+export function PossiblyRelated({ items, leftOut, olderUnchecked = false, label = "" }: { items: LinkedItem[]; leftOut: number; olderUnchecked?: boolean; label?: string }) {
+  return (
+    <section data-testid="possibly-related">
+      {olderUnchecked && (
+        <p className="mb-2 text-[12px] leading-4 text-muted" data-testid="older-unchecked">
+          None of the newest linked messages and files is confirmed as this record&apos;s; older ones were not checked here.{" "}
+          <Link href={`/ask?q=${encodeURIComponent(`Find the mail and files about ${label}, oldest included`)}`} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
+            Show older
+          </Link>
+        </p>
+      )}
+      {items.length > 0 && (
+        <details className="group">
+          <summary className="cursor-pointer list-none text-[13px] font-medium text-fg">
+            <span className="mr-1.5 inline-block text-muted transition-transform group-open:rotate-90" aria-hidden>
+              ›
+            </span>
+            Possibly related, unconfirmed ({items.length})
+          </summary>
+          <p className="mt-1 text-[12px] leading-4 text-muted">They mention this record, but nothing else ties them to it: not its history.</p>
+          <ul className="mt-2 space-y-2" data-testid="possibly-related-rows">
+            {items.map((it, i) => (
+              <li key={`${it.source.handle}-${i}`} className="text-[13px] leading-5">
+                <span className="block truncate">{it.label}</span>
+                <span className="block text-[12px] leading-4 text-muted">
+                  {[SYSTEM_LABEL[it.source.system] ?? it.source.system, it.at ? formatDate(it.at, { short: true }) : null, it.basis].filter(Boolean).join(" · ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {leftOut > 0 && (
+        <p className="mt-1 text-[12px] text-muted" data-testid="system-files-left-out">
+          {leftOut === 1 ? "1 system file (a log, code or app output) that mentions it is left out." : `${leftOut} system files (logs, code or app output) that mention it are left out.`}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function Linked({
   items,
   withheld = 0,
@@ -1937,7 +1983,11 @@ export function ObjectView({
   const [obj, setObj] = useState<ObjectPage | null>(null);
   // a PO's steps its mail states (sent, acknowledged, the supplier's date, shipped, delivered,
   // invoiced) are drawn on the custody line and listed in the lifecycle card
-  const lifecycle = usePoLifecycle(obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null);
+  // only this order's: the business row it was opened by, else the order of its supplier
+  const ownSupplier = (obj?.related ?? []).find((r) => r.type === "Supplier")?.label;
+  const lifecycle = usePoLifecycle(obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null, (po) =>
+    filesFor ? po.po_handle === filesFor : !ownSupplier || po.supplier.toLowerCase() === ownSupplier.toLowerCase(),
+  );
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -2999,8 +3049,11 @@ export function ObjectView({
         </div>
       )}
       {(() => {
-        const conversationLinked = resolvedLinked.filter((l) => l.kind === "email" || l.kind === "teams");
-        const nonConversationLinked = resolvedLinked.filter((l) => l.kind !== "email" && l.kind !== "teams");
+        // a message the mail system or an app sent (a delivery report, an order confirmation
+        // Sage mailed) is the record's document, never someone's conversation
+        const isConversation = (l: LinkedItem) => (l.kind === "email" || l.kind === "teams") && !l.system_mail;
+        const conversationLinked = resolvedLinked.filter(isConversation);
+        const nonConversationLinked = resolvedLinked.filter((l) => !isConversation(l));
         const historyEvents =
           conversationLinked.length > 0
             ? (obj.timeline ?? []).filter((e) => e.system !== "Email" && e.system !== "Teams")
@@ -3075,6 +3128,11 @@ export function ObjectView({
                 />
               )}
             </div>
+            {!walking && ((obj.possible ?? []).length > 0 || (obj.left_out ?? 0) > 0 || obj.older_unchecked) && (
+              <div className={mainCard}>
+                <PossiblyRelated items={obj.possible ?? []} leftOut={obj.left_out ?? 0} olderUnchecked={!!obj.older_unchecked} label={obj.label} />
+              </div>
+            )}
           </>
         );
       })()}

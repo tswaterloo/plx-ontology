@@ -15,6 +15,7 @@ The API role appends only what the person does (``requested``, ``stop``, ``decid
 a trigger enforces it); it never sends or writes to a business system from here."""
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import logging
@@ -464,7 +465,102 @@ def _shown_premise(said: Any) -> Optional[m.AssistPremise]:
             for c in said.get("changed") or []])
 
 
-def shown(job: Mapping[str, Any]) -> m.AssistJob:
+_PREPARE_WRITE_HEAVY_FIELDS = frozenset({
+    "body", "html", "content", "lines", "salesQuoteLines", "purchaseOrderLines", "salesOrderLines",
+})
+
+
+def _clean_reads(raw: Any) -> list[str]:
+    """Normalize a piece's or plan's ``reads`` to compact URI handles.
+
+    Older worker logs occasionally recorded full MCP tool output dicts (e.g.
+    ``{'result': 'sql://...', 'rows': [...]}`` or ``{'searched': ...}``) into
+    ``reads``. Extracting only their real handle URIs avoids shipping tens of KB
+    of raw Python dict reprs on every ``GET /api/assist/jobs`` while keeping every
+    opened/queried handle intact and deduplicated.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        s = val.strip()
+        if not s or s in seen:
+            return
+        seen.add(s)
+        out.append(s)
+
+    for entry in raw or ():
+        obj: Any = None
+        if isinstance(entry, Mapping):
+            obj = entry
+        else:
+            s = str(entry).strip()
+            if not s:
+                continue
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = ast.literal_eval(s)
+                    if isinstance(parsed, Mapping):
+                        obj = parsed
+                except (ValueError, SyntaxError):
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, Mapping):
+                            obj = parsed
+                    except ValueError:
+                        obj = None
+                if obj is None:
+                    # Unparseable giant dict repr: never ship raw repr text as a handle.
+                    continue
+            else:
+                _add(s)
+                continue
+        for key in ("result", "citation", "handle", "url"):
+            val = obj.get(key)
+            if isinstance(val, str) and "://" in val:
+                _add(val)
+        for list_key in ("opened", "documents", "records"):
+            vals = obj.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, Mapping):
+                        for k in ("citation", "handle", "url"):
+                            v = item.get(k)
+                            if isinstance(v, str) and "://" in v:
+                                _add(v)
+                                break
+                    elif isinstance(item, str) and "://" in item:
+                        _add(item)
+    return out
+
+
+def _compact_tool_reads(raw: Any) -> list[Any]:
+    """Keep tool lookup metadata while omitting duplicated full write bodies from
+    ``plx.prepare_write`` calls (whose full payload is already present in ``proposals``)."""
+    out: list[Any] = []
+    for entry in raw or ():
+        if not isinstance(entry, Mapping):
+            out.append(entry)
+            continue
+        if entry.get("tool") == "plx.prepare_write" and isinstance(entry.get("arguments"), Mapping):
+            args = dict(entry["arguments"])
+            change = args.get("change")
+            if isinstance(change, Mapping):
+                compact_change: dict[str, Any] = {}
+                for k, v in change.items():
+                    if k in _PREPARE_WRITE_HEAVY_FIELDS:
+                        continue
+                    compact_change[k] = v
+                args["change"] = compact_change
+            out.append({**entry, "arguments": args})
+        else:
+            out.append(entry)
+    return out
+
+
+def shown(job: Mapping[str, Any], *, include_instruction: bool = True) -> m.AssistJob:
     """A folded job as the API's model. The person's edits are applied to the proposals they review, so the
     page shows what a prepare would use."""
     from operating import autopilot_jobs as ajobs
@@ -478,7 +574,8 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
                     _apply_edits_to_change(change, fields)
         over = max(0, len(props) - ajobs.MOST)
         pieces.append(m.AssistJobPiece(
-            n=p["n"], title=strip_job_metadata(strip_internal_uris(p.get("title", ""))), instruction=p.get("instruction", ""),
+            n=p["n"], title=strip_job_metadata(strip_internal_uris(p.get("title", ""))),
+            instruction=p.get("instruction", "") if include_instruction else "",
             status=p.get("status", "failed"), why=p.get("why", ""),
             message=_clean_message(p.get("why", ""), p.get("message", ""), piece=True),
             summary=strip_internal_uris(p.get("summary", "")), reply=p.get("reply", ""),
@@ -487,7 +584,7 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
             todos=_clean_todos(p.get("todos")),
             note=strip_internal_uris(p.get("note", "")), warning=strip_internal_uris(p.get("warning", "")),
             nothing=strip_internal_uris(p.get("nothing", "")), held_back=_clean_held_back(p.get("held_back")),
-            reads=[str(x) for x in p.get("reads") or []], tool_reads=p.get("tool_reads") or [],
+            reads=_clean_reads(p.get("reads")), tool_reads=_compact_tool_reads(p.get("tool_reads")),
             reads_traced=bool(p.get("reads_traced", True)),
             records_unread=[strip_internal_uris(x) for x in p.get("records_unread") or []],
             unread_reads=_clean_unread_reads(p.get("unread_reads")), planned_records=p.get("planned_records") or [],
@@ -507,19 +604,22 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
         found=strip_internal_uris(job["found"]), not_found=strip_internal_uris(job["not_found"]),
         nothing=strip_internal_uris(job["nothing"]), planned=job["planned"], unread=job["unread"],
         fallbacks=fallbacks, unread_reads=_clean_unread_reads(job.get("unread_reads")),
-        plan_reads=[str(x) for x in job["plan_reads"]], pieces=pieces, usd=job["usd"],
+        plan_reads=_clean_reads(job["plan_reads"]), pieces=pieces, usd=job["usd"],
         from_item=job.get("from_item"))
 
 
 def _held(backend: Any, reader: Reader) -> Optional[frozenset[str]]:
-    """The reader's markings (their grant), read through the reads pool; None when there is no grant."""
+    """The reader's markings (their grant), decided on the access worker; None when there is no grant."""
     def job(view: Any) -> Optional[frozenset[str]]:
         grant = getattr(getattr(view, "access", None), "grant", None)
         if grant is None:
             return None
         with view._request():
             return frozenset(grant()[1])
-    return backend.reads.run(reader, job, timeout=60)
+    # ahead of the queued page reads (``serving.access_run``): behind them the jobs list held
+    # its Assist connection 60.3 s for this (12-02 11:11 AM ET)
+    from .serving import access_run
+    return access_run(backend, reader, job, timeout=60)
 
 
 def recheck(backend: Any, reader: Reader, pg: Any, jobs: list[dict[str, Any]]) -> None:
@@ -662,7 +762,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                 return m.AssistJobs(status="not_run",
                                     reason="Jobs are not ready on this server yet (migration 0082 pending).")
             raise
-        return m.AssistJobs(jobs=[shown(j) for j in folded if not is_test_artifact_job(j)])
+        return m.AssistJobs(jobs=[shown(j, include_instruction=False) for j in folded if not is_test_artifact_job(j)])
 
     @app.post("/api/assist/jobs", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
     def job_request(body: AssistJobRequestBody, who: Reader = Depends(reader)) -> m.AssistJob:

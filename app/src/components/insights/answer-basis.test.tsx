@@ -7,7 +7,7 @@ vi.mock("@/lib/api", () => ({ saveInsight: (b: unknown) => saveInsight(b) }));
 
 import { AnswerBasis, answerBasis, pinOfAnswer } from "./answer-basis";
 import { GenieOneBar } from "./genie-one-bar";
-import { SAMPLE_GROUPS, firstGroup } from "./sample-questions";
+import { DEEP_QUESTIONS, SAMPLE_GROUPS, firstGroup } from "./sample-questions";
 
 type Cited = NonNullable<Answer["cited"]>[number];
 const revenue = { id: "revenue", name: "Revenue invoiced", definition: "Net line revenue on posted sales invoices.", owner: "Finance", version: "v1", period: "2026-11 (2026-11-01 to 2026-11-30) by invoice_date" };
@@ -96,27 +96,49 @@ describe("AnswerBasis on an Insights answer", () => {
     expect(saveInsight.mock.calls[0][0]).toMatchObject({ sql: measureTable.query, chart: { kind: "kpi", facet: "revenue_currency" } });
   });
 
-  it("shows Not verified with the custom-query fallback said", () => {
+  it("shows Not yet checked with the custom-query fallback said", () => {
     render(<AnswerBasis answer={{ cited: [customTable], charts: [] } as unknown as Answer} question="q" measures={[]} advanced={false} />);
-    expect(screen.getByTestId("answer-not-verified")).toBeTruthy();
+    // the same wording as the cards and How it's calculated (owner 12-02: one wording)
+    expect(screen.getByTestId("answer-not-verified")).toHaveTextContent("Not yet checked");
     expect(screen.queryByTestId("answer-trusted")).toBeNull();
     expect(screen.getByTestId("answer-custom-query")).toHaveTextContent("purchase order lines");
   });
 });
 
-describe("The question box: first-run line and sample questions by team", () => {
-  it("opens on the reader's team, says what Insights does until the first question, and sends a sample", () => {
+describe("The question box: one box, one Deep switch, sample questions by team", () => {
+  it("opens on the reader's team, says what an answer holds, and sends a sample as the plain ask or as Deep", () => {
     const onSubmit = vi.fn();
-    const { unmount } = render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onOpenGuide={vi.fn()} onSubmitPrompt={onSubmit} roles={["quality"]} />);
-    expect(screen.getByTestId("insights-intro")).toBeTruthy();
+    const onMode = vi.fn();
+    const { unmount } = render(<GenieOneBar mode="chat" onModeChange={onMode} onSubmitPrompt={onSubmit} roles={["quality"]} />);
+    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Each answer shows a chart, the table behind it and how it was worked out.");
     expect(screen.getByTestId("samples-quality")).toHaveAttribute("aria-selected", "true");
     const first = SAMPLE_GROUPS.find((g) => g.id === "quality")!.questions[0];
     fireEvent.click(screen.getByText(first));
     expect(onSubmit).toHaveBeenCalledWith(first, "chat");
-    expect(screen.queryByTestId("insights-intro")).toBeNull();
+    // typed question: sent once, box cleared
+    fireEvent.change(screen.getByTestId("genie-one-input"), { target: { value: "  open orders by customer " } });
+    fireEvent.click(screen.getByTestId("genie-one-submit"));
+    expect(onSubmit).toHaveBeenLastCalledWith("open orders by customer", "chat");
+    expect((screen.getByTestId("genie-one-input") as HTMLInputElement).value).toBe("");
+    // an empty box sends nothing
+    expect(screen.getByTestId("genie-one-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("genie-deep-switch"));
+    expect(onMode).toHaveBeenCalledWith("agent");
     unmount();
-    render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onOpenGuide={vi.fn()} onSubmitPrompt={onSubmit} />);
-    expect(screen.queryByTestId("insights-intro")).toBeNull();
+    render(<GenieOneBar mode="agent" onModeChange={onMode} onSubmitPrompt={onSubmit} />);
+    expect(screen.queryByTestId("samples-quality")).toBeNull();
+    fireEvent.click(screen.getByText(DEEP_QUESTIONS[0]));
+    expect(onSubmit).toHaveBeenLastCalledWith(DEEP_QUESTIONS[0], "agent");
+  });
+
+  it("text put in from a card's Ask about this lands in the box for the person to finish, not sent", () => {
+    const onSubmit = vi.fn();
+    const { rerender } = render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onSubmitPrompt={onSubmit} />);
+    rerender(<GenieOneBar mode="chat" onModeChange={vi.fn()} onSubmitPrompt={onSubmit} seed={{ id: 1, text: 'About the "Revenue invoiced" chart: ' }} />);
+    const box = screen.getByTestId("genie-one-input") as HTMLInputElement;
+    expect(box.value).toBe('About the "Revenue invoiced" chart: ');
+    expect(document.activeElement).toBe(box);
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it("four questions per team; the owner and readers with no known role start on Leadership", () => {

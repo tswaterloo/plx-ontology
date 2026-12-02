@@ -175,6 +175,52 @@ class Worker(unittest.TestCase):
         self.assertEqual(seen[1] - seen[0], 1)
         self.assertTrue(b)
 
+    def test_a_request_made_while_a_draft_runs_is_served_by_the_same_run(self):
+        """A person opening an item must not wait for another person's long draft, then for the
+        next timer: the run reads the requests again while it works."""
+        import threading
+        self.thread("t1")
+        self.thread("t2", 1)
+        self.cycle()
+        first = self.ask("t1")
+        started, release = threading.Event(), threading.Event()
+        later: list[str] = []
+
+        def draft(owner, oid):
+            if not started.is_set():           # the first draft is the long one
+                started.set()
+                self.assertTrue(release.wait(30))
+                return [{"draft": "long one"}]
+            return [{"draft": "quick one"}]
+        old = aw.LOOK_SECONDS
+        aw.LOOK_SECONDS = 0.05
+        self.addCleanup(setattr, aw, "LOOK_SECONDS", old)
+        import psycopg
+        outcome: list = []
+        worker = threading.Thread(target=lambda: outcome.append(aw.run_queue(self.pg, draft)))
+        worker.start()
+        self.assertTrue(started.wait(30))
+        # the second person's request arrives (the API's own insert on its own connection)
+        with psycopg.connect(self.dsn, autocommit=True) as other:
+            mid = other.execute("SELECT matter_id FROM assist.matters WHERE subject_key = 't2'"
+                                ).fetchone()[0]
+            other.execute("INSERT INTO assist.matter_log (matter_id, what, detail) VALUES "
+                          "(%s, 'requested', '{}')", (mid,))
+        later.append(mid)
+        for _ in range(200):
+            with psycopg.connect(self.dsn, autocommit=True) as other:
+                done = other.execute("SELECT plan_status FROM assist.matters WHERE matter_id = %s",
+                                     (mid,)).fetchone()[0]
+            if done == "drafted":
+                break
+            threading.Event().wait(0.05)
+        self.assertEqual(done, "drafted")              # served while the long draft still runs
+        self.assertTrue(worker.is_alive())
+        release.set()
+        worker.join(30)
+        self.assertEqual((outcome[0]["requested"], outcome[0]["served"]), (2, 2))
+        self.assertEqual(self.item(first)["body"], "Long one")
+
     def test_model_calls_are_n_and_statements_do_not_grow_with_n(self):
         counts = {}
         for n in (1, 10, 60):

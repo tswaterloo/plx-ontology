@@ -132,6 +132,45 @@ class Build(unittest.TestCase):
         self.assertTrue(hn._mc_approval_alert(mc_alert_kind))
         self.assertFalse(hn._mc_approval_alert(normal_alert))
 
+    def test_prepared_cards_without_a_matter_are_listed_once_and_a_failed_read_is_said(self):
+        # 12-02 walk: Assist listed a Teams ask and a decision as "Needs you" (prepared cards,
+        # no matter behind them) while Home, reading matters only, showed neither.
+        def card(item_id, kind="reply", message="Alex Patel - Kindly go through these"):
+            return m.AutopilotPrepared(item_id=item_id, sender="Rishi", channel="teams", kind=kind,
+                                       message=message, body="Will do.", created_at="2026-11-24T09:00:00Z")
+        backed = matter(2, channel="teams")
+        backed["sources_detail"] = {"records": [], "queue_item": "ap_backed"}
+        store = {"status": "ok", "reason": "", "as_of": NOW, "items": [backed]}
+        alarm = m.AutopilotPrepared(item_id="ap_alarm", sender="Vince", channel="mail", kind="reply",
+                                    subject="[PLX ops] STILL OPEN high: Disk forecast: the database disk fills",
+                                    body="ok", created_at="2026-11-24T09:00:00Z")
+        cards = m.AutopilotDrafts(items=[card("ap_only"), card("ap_backed"), card("ap_call", "your_call", "Pick A or B"),
+                                         alarm], never_senders=[])
+        backend = MockBackend()
+        with patch("operator_api.open_work_tool.store", return_value=store), \
+                patch.object(backend, "autopilot_prepared_list", return_value=cards), \
+                patch.object(hn, "_et_now", return_value=(NOW, NOW.date())):
+            got = hn.build(backend, reader(), None)
+        ids = [i.id for i in got.items] + [i.id for i in got.older_items]
+        self.assertEqual(ids.count("matter:ap_only"), 1)
+        self.assertEqual(ids.count("matter:ap_call"), 1)
+        self.assertNotIn("matter:ap_backed", ids)
+        # 12-02 walk: our own alarm mail (sent from a person's mailbox) was "Vince: No reply"
+        self.assertNotIn("matter:ap_alarm", ids)
+        only = next(i for i in got.items if i.id == "matter:ap_only")
+        self.assertEqual((only.title, only.source, only.href), ("Alex Patel - Kindly go through these", "teams", "/assist?item=ap_only"))
+        call = next(i for i in got.items if i.id == "matter:ap_call")
+        self.assertEqual((call.kind, call.action_label), ("question", "Decide"))
+        work = next(p for p in got.parts if p.source == "work")
+        self.assertEqual(work.status, "ok")
+        with patch("operator_api.open_work_tool.store", return_value=store), \
+                patch.object(backend, "autopilot_prepared_list", side_effect=OSError("queue gone")), \
+                patch.object(hn, "_et_now", return_value=(NOW, NOW.date())):
+            got = hn.build(backend, reader(), None)
+        work = next(p for p in got.parts if p.source == "work")
+        self.assertEqual(work.status, "partial")
+        self.assertIn("prepared replies could not be read", work.note)
+
     def test_two_reply_matters_on_one_record_both_survive(self):
         oid = "PurchaseOrder:demo:90412"
 

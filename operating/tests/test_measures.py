@@ -1298,3 +1298,15 @@ class PersonsMailScreen(unittest.TestCase):
         notice = dict(OWED_TESTS)["automated notice"]
         self.assertIn(notice.replace("e.sender", "l.sender").replace("e.subject", "l.subject"), got)
         self.assertNotIn("e.sender", got)
+
+
+class ExclusionWords(unittest.TestCase):
+    def test_every_left_out_phrase_reads_as_a_noun_phrase_after_a_count(self):
+        # 12-02 walk: "46 open on the books but not live: nothing left to deliver, or nobody has
+        # ordered ... than closed orders take are not counted" (the app writes "<n> <says> are
+        # not counted"); a phrase with a colon before its reasons cannot be followed by a verb
+        said = [p["says"] for entry in measures.measures().values() for p in entry.get("parameters") or ()
+                if p.get("says")]
+        self.assertTrue(said)
+        bad = [s for s in said if re.search(r"[:;]\s", re.sub(r"\([^)]*\)", "", s))]
+        self.assertEqual(bad, [])

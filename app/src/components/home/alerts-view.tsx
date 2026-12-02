@@ -1,6 +1,6 @@
 "use client";
 
-import { ALERTS_HREF, useHash } from "@/components/shell";
+import { ALERTS_HREF, useHash } from "@/components/nav-hash";
 import { Loader2, RefreshCw } from "@/lib/icons";
 import { Pending } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";

@@ -13,9 +13,9 @@ import { QueryToggle, ShowWork } from "@/components/query-work";
 import { proposeMeasureCandidate, readStatement, saveInsight } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
+import { pinChartSpec, type AskChart, type ChartSpec } from "@/components/ask-answer-helpers";
 
-export type AskChart = NonNullable<Answer["charts"]>[number];
-type ChartSpec = NonNullable<AskChart["spec"]>;
+export { pinChartSpec, type AskChart };
 
 /** Save or share a chart: PNG of the drawing, Excel / PowerPoint / Word / PDF, and optional Email this. */
 export function ChartSaves({
@@ -182,23 +182,6 @@ function ProposeChartDefinition({ chart, question }: { chart: AskChart; question
       {state === "failed" && problem && <span className="ml-2 text-muted" role="alert">{problem}</span>}
     </span>
   );
-}
-
-/** Pure: build a valid ChartSpec payload for POST /api/insights when pinning a chart. */
-export function pinChartSpec(chart: AskChart): ChartSpec | undefined {
-  if (chart.spec) return chart.spec;
-  const rawSeries = chart.series.length > 0 ? chart.series : (chart.panels?.[0]?.series ?? []);
-  const y = rawSeries.map((s) => s.name).filter(Boolean);
-  if (y.length === 0) return undefined;
-  const rawKind = chart.kind as string;
-  const isStacked = rawKind === "stacked_bar";
-  const kind = (isStacked ? "bar" : chart.kind) as ChartSpec["kind"];
-  return {
-    kind,
-    x: chart.x ?? null,
-    y,
-    ...(isStacked ? { stacked: true } : {}),
-  };
 }
 
 function PinOne({ chart, question }: { chart: AskChart; question: string }) {

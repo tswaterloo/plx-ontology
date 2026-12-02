@@ -294,7 +294,7 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
             "id": "g1",
             "kind": "lot_on_hold",
             "object_id": "Batch:portal:261015-A",
-            "summary": "Batch 261015-A on hold per Sage Oe invoice header (not rechecked since the rules changed on 2026-11-28).",
+            "summary": "Batch 261015-A on hold per Sage Oe invoice header (not rechecked since the rules changed; last checked 2026-11-28).",
             "follow_up": {"priority": "high", "days_late": 5},
             "event": {"batch_code": "261015-A", "product": "Castile Soap 1L"},
         }
@@ -312,8 +312,8 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
         self.assertFalse(assist_jobs.is_test_artifact_job({"text": "Follow up with Croda on PO100109", "pieces": []}))
 
         class FakeScreens(bs.ScreensMixin):
-            def _held_good(self, _key):
-                return None
+            def _held_good(self, key):   # the warm inbox is empty: the badge counts the jobs
+                return ("ts", SimpleNamespace(items=[])) if key[2][0] == "assist_drafts" else None
             def assist_jobs(self, _reader):
                 return {"jobs": [
                     {"text": "New Assist screen test", "pieces": [{"status": "prepared", "decision": None}]},

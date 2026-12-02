@@ -39,7 +39,7 @@ PIPELINE_STAGES: tuple[str, ...] = PURCHASING_STAGE_SEQUENCE
 PIPELINE_EXCEPTIONS: tuple[str, ...] = tuple(LOOP_EXCEPTION_NEXT_STEP.keys())
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
-MAX_OFFSET = 10_000
+PIPELINE_MAX_OFFSET = 10_000
 MAX_FETCH_WINDOW = 500
 PIPELINE_READ_SECONDS = 15.0
 PIPELINE_CACHE_TTL_SECONDS = 45.0
@@ -692,7 +692,7 @@ def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
             description="Case-insensitive filter on supplier name or PO number",
         ),
         limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
-        offset: int = Query(0, ge=0, le=MAX_OFFSET),
+        offset: int = Query(0, ge=0, le=PIPELINE_MAX_OFFSET),
         who: Any = Depends(reader),
     ) -> Response:
         """Return the authenticated reader's 6-stage purchasing pipeline and actionable exceptions."""
@@ -761,7 +761,7 @@ def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
             offset=offset,
         )
         masked = mask_served_in(payload.model_dump(mode="json"))
-        encoded = json.dumps(masked, ensure_ascii=False)
+        encoded = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
         cache.put_response(resp_key, encoded)
         return Response(
             encoded,
@@ -978,7 +978,7 @@ def register_lifecycle(app: FastAPI, backend: Any, reader: Callable[..., Any]) -
             items=[_lifecycle_po(i, bool(ids & {m.lower() for m in i.mailboxes}))
                    for i in report.items])
         return Response(json.dumps(mask_served_in(body.model_dump(mode="json")),
-                                   ensure_ascii=False), media_type="application/json",
+                                   ensure_ascii=False, separators=(",", ":")), media_type="application/json",
                         headers={"Cache-Control": "no-store"})
 
     @app.get("/api/po/mine", response_model=MyPosResponse, tags=["home"],
@@ -990,7 +990,7 @@ def register_lifecycle(app: FastAPI, backend: Any, reader: Callable[..., Any]) -
         receipt, invoiced with no receipt, and the review list of record updates."""
         body = my_pos(lifecycle_report(backend, who), who, scope)
         return Response(json.dumps(mask_served_in(body.model_dump(mode="json")),
-                                   ensure_ascii=False), media_type="application/json",
+                                   ensure_ascii=False, separators=(",", ":")), media_type="application/json",
                         headers={"Cache-Control": "no-store"})
 
     @app.post("/api/po/updates/prepare", response_model=PrepareUpdatesResponse,

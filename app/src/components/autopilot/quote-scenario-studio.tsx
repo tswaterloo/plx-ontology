@@ -169,8 +169,8 @@ export function buildInitialQuoteStudioState(draft?: MalleableDraftModel | null)
 } {
   const firstLine = draft?.lines?.[0];
   const currency: DraftCurrency = draft?.currency ?? firstLine?.priceCurrency ?? "USD";
-  const fxRate = draft && Number.isFinite(draft.fxRate) && draft.fxRate > 0 ? draft.fxRate : 1.38;
-  const fxSource = draft?.fxSource?.trim() || "Bank of Canada daily noon rate";
+  const fxRate = draft && Number.isFinite(draft.fxRate) && draft.fxRate > 0 ? draft.fxRate : NaN;   // never a constant: the person states the rate
+  const fxSource = draft?.fxSource?.trim() || "";
   const fxDate = draft?.fxDate?.trim() || todayIso();
 
   if (firstLine) {
@@ -268,7 +268,7 @@ export function scenarioToDraftModel(
     operationLabel: baseModel?.operationLabel ?? "Preliminary Sales Quote",
     lineKey: baseModel?.lineKey ?? "salesQuoteLines",
     currency: scenario.priceCurrency,
-    fxRate: Number.isFinite(fxRate) && fxRate > 0 ? fxRate : 1.38,
+    fxRate: Number.isFinite(fxRate) && fxRate > 0 ? fxRate : NaN,
     fxSource: fxSource.trim(),
     fxDate: fxDate.trim(),
     lines: [promotedLine, ...restLines],
@@ -284,7 +284,7 @@ export function buildQuoteWorkbookRequest(
   fxDate: string,
   customerRef = "",
 ): ExportXlsxRequest {
-  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "1.3800";
+  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "not stated";
   const fxAttr = [fxSource.trim(), fxDate.trim()].filter(Boolean).join(" | ") || "Unattributed";
   const title = customerRef.trim()
     ? `Quote Scenario Comparison - ${customerRef.trim()}`
@@ -350,7 +350,7 @@ export function buildAssistQuoteHandoffPrompt(
   fxDate: string,
   customerRef = "",
 ): string {
-  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "1.3800";
+  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "not stated";
   const fxAttr = [fxSource.trim(), fxDate.trim()].filter(Boolean).join(", ") || "unattributed FX";
   const marginText = metrics.landedMarginPct === null ? "N/A" : `${metrics.landedMarginPct.toFixed(1)}%`;
   const customerLine = customerRef.trim() ? `Customer / Reference: ${customerRef.trim()}. ` : "";
@@ -374,7 +374,7 @@ export function buildCustomerQuoteEmailRequest(
   customerRef = "",
   recipientEmail = "",
 ): EmailDraftRequest {
-  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "1.3800";
+  const fxText = Number.isFinite(fxRate) && fxRate > 0 ? fxRate.toFixed(4) : "not stated";
   const title = customerRef.trim()
     ? `Quote for ${customerRef.trim()} - ${winner.skuItem}`
     : `Quote for ${winner.skuItem}`;

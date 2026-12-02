@@ -233,7 +233,15 @@ def _split_version(handle: str, scheme: str) -> tuple[str, str]:
     return base, f"{head}/{item_id}"
 
 
-def _mail_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
+def _mail_url(conn: sqlite3.Connection, handle: str,
+              links: Optional[sqlite3.Connection] = None) -> Optional[str]:
+    """The Outlook link of a captured message (or of an attachment's parent message).
+
+    The stored ``webLink`` carries the immutable id, which Outlook on the web cannot open
+    ("moved or deleted"). When the REST-id sidecar exists (``integrations.mail_links``),
+    the link is built from the translated REST id of the same message, and a message with
+    no translation (not yet synced, or gone from the mailbox) has no link. Without the
+    sidecar (fixtures) the stored link is returned as before."""
     base, path_no_ver = _split_version(handle, "graph-mail://")
     url_expr = (
         "COALESCE("
@@ -241,12 +249,21 @@ def _mail_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
         "json_extract(record, '$.web_link'), "
         "json_extract(record, '$.webLink'))"
     )
+
+    def finish(row) -> Optional[str]:
+        if not row or not row[2]:
+            return None
+        if links is None:
+            return _safe_https(row[2])
+        from integrations import mail_links
+        return mail_links.lookup(links, row[0], row[1])
+
     row = conn.execute(
-        f"SELECT {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
+        f"SELECT mailbox_id, message_id, {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
         (base,),
     ).fetchone()
-    if row and row[0]:
-        return _safe_https(row[0])
+    if row and row[2]:
+        return finish(row)
     if "/" in path_no_ver:
         mailbox_raw, msg_raw = path_no_ver.split("/", 1)
         mailbox = unquote(mailbox_raw)
@@ -254,13 +271,13 @@ def _mail_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
         msg_candidates = [msg_id] if msg_id == msg_raw else [msg_id, msg_raw]
         placeholders = ",".join("?" for _ in msg_candidates)
         row = conn.execute(
-            f"SELECT {url_expr} FROM messages "
+            f"SELECT mailbox_id, message_id, {url_expr} FROM messages "
             f"WHERE mailbox_id = ? AND message_id IN ({placeholders}) "
             "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
             [mailbox, *msg_candidates],
         ).fetchone()
-        if row and row[0]:
-            return _safe_https(row[0])
+        if row and row[2]:
+            return finish(row)
     # Attachment handle fallback: resolve parent message_handle from attachments table.
     if "#attachment=" in handle:
         try:
@@ -274,11 +291,12 @@ def _mail_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
             parent_base, _ = _split_version(att_row[0], "graph-mail://")
             if parent_base != base:
                 row = conn.execute(
-                    f"SELECT {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
+                    f"SELECT mailbox_id, message_id, {url_expr} FROM messages "
+                    "WHERE l1_handle = ? LIMIT 1",
                     (parent_base,),
                 ).fetchone()
-                if row and row[0]:
-                    return _safe_https(row[0])
+                if row and row[2]:
+                    return finish(row)
     return None
 
 
@@ -684,7 +702,8 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
                 return copy_note(*copy)
             return ("This copy is in another person's mailbox and you have no copy of it, so "
                     "Outlook cannot open it for you; it opens here as captured.")
-        return "Outlook gave no web link for this message; it opens here."
+        return ("Outlook has no openable link for this message yet (or it is no longer in the mailbox); "
+                "it opens here.")
     if h.startswith(("mc://", "mission-control://")):
         return "Mission Control has a page for tasks only; this opens here."
     if h.startswith("bc://"):
@@ -763,7 +782,11 @@ def resolve_external_links_batch(
         # conversation's members only: with a reader both are checked below
         reader_checked = reader is not None and handle.startswith(
             ("graph-mail://", "teams-chat://", "teams-channel://"))
-        direct_url, direct_label = (None, None) if reader_checked else _url_from_fields(item.get("fields"), handle)
+        # a message's field link is the immutable-id link Outlook cannot open: with a
+        # capture store to read, the link is built from the store's translated REST id
+        mail_from_store = state_dir is not None and handle.startswith("graph-mail://")
+        direct_url, direct_label = ((None, None) if reader_checked or mail_from_store
+                                    else _url_from_fields(item.get("fields"), handle))
         if direct_url and direct_label:
             resolved[handle] = (direct_url, direct_label)
             continue
@@ -811,14 +834,21 @@ def resolve_external_links_batch(
             conn = _open_capture_store(base, "mail-capture")
             if conn is not None:
                 try:
+                    from integrations import mail_links
+                    links = mail_links.open_store(base)
+                except (sqlite3.Error, OSError):
+                    links = None
+                try:
                     for h, via in mail_via.items():
-                        url = _mail_url(conn, via)
+                        url = _mail_url(conn, via, links)
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
                 except sqlite3.Error:
                     pass
                 finally:
                     conn.close()
+                    if links is not None:
+                        links.close()
         if sp_handles:
             conn = _open_capture_store(base, "sharepoint-capture")
             if conn is not None:

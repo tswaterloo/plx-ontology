@@ -373,6 +373,12 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
           )}
           aria-describedby={undefined}
           data-testid="command-palette"
+          // the box a person types in takes the focus when the bar opens (12-02 walk: it landed on
+          // the first mode tab, so Ctrl+K then typing went nowhere)
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            inputRef.current?.focus();
+          }}
         >
           <Dialog.Title className="sr-only">Find a record, go somewhere or ask</Dialog.Title>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2" role="tablist" aria-label="Command palette modes" data-testid="palette-mode-strip">

@@ -4364,6 +4364,11 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
     return out
 
 
+# the most documents a record page lists as its evidence, and as possibly related, each
+# (display only: the page says how many it holds, never what it did not read)
+LINKED_SHOWN = 20
+
+
 def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -> m.ObjectPage:
     card = page.get("card") or {}
     oid, kind = page["object_id"], str((card.get("object") or {}).get("object_type") or "Object")
@@ -4411,10 +4416,11 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
     linked_withheld = _count(counted.get("not_permitted"))
     linked_unavailable = _count(counted.get("not_available"))
     linked_counted_all = counted.get("complete") is not False
-    shown = 0
-    seen_linked: set[tuple[str, str]] = set()
+    possible: list[m.LinkedItem] = []
+    left_out = 0
+    seen_linked: set[tuple[str, str, str]] = set()
     for doc in documents:
-        if shown >= 20:
+        if len(linked) >= LINKED_SHOWN and len(possible) >= LINKED_SHOWN:
             break
         handle = (citation_handle(doc.get("l1_handle"))
                   or citation_handle(doc.get("citation"))) if isinstance(doc, Mapping) else None
@@ -4430,14 +4436,24 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
         title = plain(doc.get("title")) or plain(doc.get("subject")) or record_words(handle)
         if is_dev_script_doc(handle, str(title)):
             continue
-        dedup_key = (kind_word, re.sub(r"\s+", " ", str(title).strip().lower()))
-        if dedup_key in seen_linked:
+        # the record's evidence, a possible one or left out (``operating.record_evidence``,
+        # judged by plx.documents); a document it did not judge is never history
+        evidence = doc.get("evidence") if isinstance(doc.get("evidence"), Mapping) else {}
+        shown_as = evidence.get("shown") or "possible"
+        basis = plain(evidence.get("basis")) or ("its link to this record was not checked")
+        if shown_as == "left_out":
+            left_out += 1
+            continue
+        into = linked if shown_as == "evidence" else possible
+        dedup_key = (shown_as, kind_word, re.sub(r"\s+", " ", str(title).strip().lower()))
+        if dedup_key in seen_linked or len(into) >= LINKED_SHOWN:
             continue
         seen_linked.add(dedup_key)
-        shown += 1
-        linked.append(m.LinkedItem(kind=kind_word, label=str(title)[:200],
-                                   at=doc.get("at") if isinstance(doc.get("at"), str) else None,
-                                   source=backend._source(view, handle)))
+        when = doc.get("at") or doc.get("date")
+        into.append(m.LinkedItem(kind=kind_word, label=str(title)[:200],
+                                 at=when if isinstance(when, str) else None,
+                                 source=backend._source(view, handle), basis=basis[:300],
+                                 system_mail=evidence.get("system_mail") is True))
     related = []
     seen_related: set[str] = set()
     skip_related_types = (
@@ -4536,7 +4552,11 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
             backend, view, kind, oid, label, values, facts, related, timeline)
     return m.ObjectPage(object_id=oid, type=kind, type_label=type_label,
                         label=label[:200], summary=str(summary)[:600],
-                        status=status, facts=facts, timeline=timeline[:50], linked=linked, linked_withheld=linked_withheld,
+                        status=status, facts=facts, timeline=timeline[:50], linked=linked,
+                        possible=possible, left_out=left_out,
+                        older_unchecked=bool(((page.get("documents") or {}).get("result") or {})
+                                             .get("older_unchecked")) and not linked,
+                        linked_withheld=linked_withheld,
                         linked_unavailable=linked_unavailable,
                         linked_counted_all=linked_counted_all,
                         people=None, landed_cost=None, late_lines=[], related=related,

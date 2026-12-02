@@ -20,7 +20,7 @@ import {
 } from "@/lib/icons";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { deriveTrustTier } from "@/components/insights/glass-box-inspector";
+import { deriveTrustTier } from "@/components/insights/glass-box-helpers";
 import { GENIE_INSTRUCTIONS_LOCAL_KEY } from "@/components/insights/genie-space-drawer";
 import { forgetMemory, getMemory, saveMemory } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -433,7 +433,7 @@ export function GenieKnowledgeDrawer({
         className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs"
         role="dialog"
         aria-modal="true"
-        aria-label="Genie Knowledge Store"
+        aria-label="Knowledge Store"
         data-testid="genie-knowledge-drawer"
         onClick={(e) => {
           if (e.target === e.currentTarget) onClose();
@@ -448,10 +448,10 @@ export function GenieKnowledgeDrawer({
             <div className="min-w-0 space-y-0.5">
               <h2 className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.015em] text-fg">
                 <BookOpen className="size-4 shrink-0 text-accent" strokeWidth={2} aria-hidden />
-                Genie Knowledge Store
+                Knowledge Store
               </h2>
               <p className="text-[12px] text-muted">
-                Governed measures, trusted SQL assets, domain rules, and benchmark eval health.
+                What the question box knows: the agreed measures and which ones the nightly check matched, the instructions it follows, and the accuracy checks.
               </p>
             </div>
             <button
@@ -486,10 +486,16 @@ export function GenieKnowledgeDrawer({
               <div className="text-[10.5px] text-muted">Active rules</div>
             </div>
             <div className="px-1.5">
-              <div className="text-[15px] font-semibold text-fg tabular-nums" data-testid="knowledge-count-eval">
-                {benchmarkHealth.passRatePct !== null ? `${benchmarkHealth.passRatePct}%` : `${benchmarkHealth.verifiedCount}/${benchmarkHealth.totalChecks}`}
+              {/* the nightly number check's own result per measure (the server's word), not
+                  the Accurate clicks kept in this browser */}
+              <div
+                className="text-[15px] font-semibold text-fg tabular-nums"
+                data-testid="knowledge-count-eval"
+                title="Agreed measures whose figures matched the database in the last nightly number check"
+              >
+                {measures.filter((m) => m.checked?.status === "trusted").length}/{measures.length}
               </div>
-              <div className="text-[10.5px] text-muted">Eval health</div>
+              <div className="text-[10.5px] text-muted">Matched nightly</div>
             </div>
           </div>
 
@@ -637,7 +643,7 @@ export function GenieKnowledgeDrawer({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface/40 px-3 py-2 text-[12px]">
                   <span className="text-muted">
                     <strong className="font-semibold text-fg">{verifiedAssetsCount}</strong> trusted ·{" "}
-                    <strong className="font-semibold text-fg">{unverifiedMeasureCount}</strong> agreed, not verified ·{" "}
+                    <strong className="font-semibold text-fg">{unverifiedMeasureCount}</strong> not yet checked ·{" "}
                     <strong className="font-semibold text-fg">{adhocAssetsCount}</strong> custom query
                   </span>
                   <div className="inline-flex items-center gap-1" role="group" aria-label="Filter trusted assets">

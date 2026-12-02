@@ -6,7 +6,7 @@ import { Pin, PinOff } from "@/lib/icons";
 import { cn } from "@/lib/cn";
 import { pinnable, pinsFrom, togglePin } from "@/lib/pins";
 import { useSaved } from "@/lib/saved";
-import { MobileAccount, MobileSearch } from "../shell";
+import { MobileAccount, MobileSearch } from "../mobile-chrome";
 import { useAuth } from "../auth";
 
 /** Pin this page to My work and the sidebar (or unpin it). `label`: what the pin says. */

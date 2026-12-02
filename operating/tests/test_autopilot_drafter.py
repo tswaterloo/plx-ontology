@@ -597,7 +597,9 @@ class LiveCycle(ta.Fixture):
     """In the live queue a reply item carries the model's draft or is not made at all; a
     replay's queue keeps the handler's work and never calls a model."""
 
-    def live(self, ids, writer, name="s.sqlite"):
+    def live(self, ids, writer, name="s.sqlite", ahead=True):
+        """``ahead``: prepared ahead of an open (``operating.prepare_when``), as these tests of the
+        drafter's own behaviour need; False is the live default (prepared when opened)."""
         path = self.dir / name
         if not path.exists():
             self.w.build(path)
@@ -606,7 +608,10 @@ class LiveCycle(ta.Fixture):
         q.__dict__.setdefault("_draft_context", {})["writer"] = writer
         try:
             out = ap.run_cycle(st, q, ids, people=ta.people(), registry=None,
-                               environ=self.env, now=ta.NOW,
+                               environ={k: v for k, v in self.env.items()
+                                        if k != "PLX_ASSIST_PREPARE_AHEAD"}
+                               | ({"PLX_ASSIST_PREPARE_AHEAD": "1"} if ahead else {}),
+                               now=ta.NOW,
                                landed_at=ap._iso(ta.NOW - timedelta(minutes=2)))
             items = [dict(r) for r in q.conn.execute("SELECT * FROM items")]
             return out, items
@@ -767,6 +772,25 @@ class LiveCycle(ta.Fixture):
         self.assertTrue(read)
         self.assertTrue(all(p != queue_path and not p.exists() for p in read), read)
         self.assertEqual(hashlib.sha256(queue_path.read_bytes()).hexdigest(), digest)
+
+    def test_nothing_is_prepared_ahead_of_an_open_by_default(self):
+        """Owner 2026-12-02: a model's draft is built when the person opens the item. The live
+        cycle names every message it left for open-time (counted, typed), calls no model, makes
+        no item, and the event is settled, not retried; ``PLX_ASSIST_PREPARE_AHEAD=1`` is the one
+        switch that brings the old behaviour back."""
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.setUp()
+                msgs = [self.message(800 + i, f"Could you send me the status of SO-1? {i}")
+                        for i in range(n)]
+                model = Model("Hi,\n\nSO-1 is open.")
+                writer = ad.Writer("opus", binary=BIN, home=HOME, seconds=5, per_cycle=n,
+                                   call=model, parallel=4)
+                self.addCleanup(writer.close)
+                out, items = self.live(msgs, writer, f"open{n}.sqlite", ahead=False)
+                self.assertEqual((out["prepared"], items, model.prompts), ({}, [], []))
+                self.assertEqual(out["skipped"].get("customer_request:prepares_on_open"), n)
+                self.assertFalse(out["skipped"].get("draft_busy"))
 
     def test_a_replay_queue_never_calls_the_model(self):
         msg = self.message(63, "Could you send me the status of SO-1? Thanks")

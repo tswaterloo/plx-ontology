@@ -357,6 +357,7 @@ class DeployFilesTest(unittest.TestCase):
         keeps_one = {   # unit -> the one credential it calls a business system with
             "plx-graph-subscriptions": "AZURE_CLIENT_SECRET",   # token + Graph /subscriptions
             "plx-org-capture": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only directory read
+            "plx-mail-links": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only Graph id translation
         }
         checked = []
         for path in sorted([*(DEPLOY / "systemd").glob("*.service"),
@@ -1008,6 +1009,44 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn("nothing pruned", out.stderr)
             self.assertEqual(len([p for p in rel.iterdir() if not p.is_symlink()]), 5)
 
+    def test_deploy_auto_prunes_stale_releases_after_healthy_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rel = Path(tmp, "rel")
+            for i, rid in enumerate(f"r{i}" for i in range(7)):
+                Path(rel, rid).mkdir(parents=True)
+                Path(rel, rid, "RELEASE.json").write_text("{}")
+                os.utime(Path(rel, rid), (1_000_000 + i, 1_000_000 + i))
+            os.symlink("r5", rel / "current")
+            os.symlink("r4", rel / "previous")
+            proc = Path(tmp, "proc")
+            Path(proc, "10").mkdir(parents=True)
+            os.symlink(str(rel / "r1" / "app"), proc / "10" / "cwd")  # r1 still busy
+            stubs = Path(tmp, "bin"); stubs.mkdir()
+            for name, body in (
+                ("sudo", '#!/bin/bash\n[ "$1" = -n ] && shift\nexec "$@"\n'),
+                ("systemctl", '#!/bin/bash\n'
+                              'case "$1" in is-active) exit 0 ;; show) echo "simple" ;; esac\nexit 0\n'),
+                ("curl", '#!/bin/bash\necho 200\n'),
+            ):
+                p = stubs / name
+                p.write_text(body)
+                p.chmod(0o755)
+            env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
+                   "PLX_DEPLOY_ENV": "/nonexistent", "PLX_RELEASES": str(rel),
+                   "PLX_STATE": f"{tmp}/state", "PLX_RELEASE_OWNER": "",
+                   "PLX_PROC": str(proc), "PLX_ONTOLOGY_PG": "off",
+                   "PLX_RELEASE_AUTH_PROBE": "0", "PLX_RELEASE_KEEP": "2"}
+            out = subprocess.run([str(DEPLOY / "release" / "plx-release"), "deploy", "r6"],
+                                 env=env, text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(os.readlink(rel / "current"), "r6")
+            self.assertEqual(os.readlink(rel / "previous"), "r5")
+            remaining = sorted(p.name for p in rel.iterdir()
+                               if not p.is_symlink() and p.name.startswith("r"))
+            # keeps newest 2 (r6, r5), previous (r5), current (r6), and busy (r1); prunes r0, r2, r3, r4
+            self.assertEqual(remaining, ["r1", "r5", "r6"])
+            self.assertIn("deployed release r6", out.stdout)
+
 
 class ReleaseRestart(unittest.TestCase):
     """plx-release restart (Fable 11-14 #2/#3): the API and the app are always started, the
@@ -1021,7 +1060,8 @@ class ReleaseRestart(unittest.TestCase):
                     check_root: str | None = None, preflight: str | None = None,
                     mint: str = "canary", release_mint: bool = False,
                     release_owner: str = "", probe: str | None = None,
-                    mint_version: int = 0, release_mint_version: int = 0
+                    mint_version: int = 0, release_mint_version: int = 0,
+                    measures: tuple[str, str] | None = None
                     ) -> subprocess.CompletedProcess:
         tmp = self.tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", tmp]))
@@ -1029,6 +1069,10 @@ class ReleaseRestart(unittest.TestCase):
         for rid in ("old", "new"):
             Path(rel, rid).mkdir(parents=True)
             Path(rel, rid, "RELEASE.json").write_text("{}")
+            if measures is not None:   # (old, new): each release's measure catalogue
+                Path(rel, rid, "operating").mkdir()
+                Path(rel, rid, "operating", "measures.json").write_text(
+                    measures[0] if rid == "old" else measures[1])
         os.symlink("new", rel / "current"); os.symlink("old", rel / "previous")
         stubs = Path(tmp, "bin"); stubs.mkdir()
         calls = Path(tmp, "calls"); calls.write_text("")
@@ -1219,6 +1263,20 @@ class ReleaseRestart(unittest.TestCase):
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(self.current, "new")
         self.assertEqual(self.alarms, [])
+
+    def test_a_changed_measure_catalogue_starts_the_number_check_at_once(self) -> None:
+        # 12-02: a measure's version changed with a landing and every Insights card read
+        # "not checked" until the 06:20 UTC run; the release that changes it checks again now
+        got = self.run_release("restart", measures=('{"a": 1}', '{"a": 2}'))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("start --no-block plx-numbers-check.service", self.calls)
+        self.assertIn("number check started", self.history)
+        got = self.run_release("restart", measures=('{"a": 1}', '{"a": 1}'))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn("plx-numbers-check", self.calls)
+        got = self.run_release("restart", health="000", measures=('{"a": 1}', '{"a": 2}'))
+        self.assertNotEqual(got.returncode, 0)     # not serving: no check of a release rolled back
+        self.assertNotIn("plx-numbers-check", self.calls)
 
     def test_a_switch_runs_the_preflight_and_a_failed_one_switches_nothing(self) -> None:
         got = self.run_release("switch", "old", check_ok=False)

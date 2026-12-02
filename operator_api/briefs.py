@@ -115,13 +115,23 @@ def _is_reply_noise(text: Any = "", *, sender: Any = "", subject: Any = "") -> b
 # a cut page was never kept, and the page took 53-60 s on every visit.
 
 
+def _slim_source(source: m.Source) -> m.Source:
+    """Omit redundant default ``/source?handle=...`` URL when ``handle`` is present:
+    ``SourceChip`` computes ``sourceHref(source.handle)`` directly, while external URLs
+    and ``&field=`` links are preserved verbatim."""
+    url = source.open_url
+    if source.handle and url and url.startswith("/source?handle=") and "&" not in url:
+        return source.model_copy(update={"open_url": None})
+    return source
+
+
 def _sources(raw: Any) -> list[m.Source]:
     from .backend import suggestion_source
     out = []
     for item in raw or ():
         source = suggestion_source(item)
         if source is not None:
-            out.append(source)
+            out.append(_slim_source(source))
     return out
 
 
@@ -173,7 +183,7 @@ def late_from_home(brief: m.Brief, late: Any) -> m.Brief:
         days_word = "1 day late" if eff_days == 1 else f"{eff_days} days late"
         bits = [clean_text(po.supplier) if po.supplier else "",
                 days_word if eff_days else "",
-                f"needed {po.due_date}" if po.due_date else ""]
+                f"expected {po.due_date}" if po.due_date else ""]
         po_label = clean_text(fix_po_prefix("PO", po.label)) or po.label
         rows.append(m.BriefRow(
             label=po_label, detail=", ".join(b for b in bits if b) or None, date=po.due_date,
@@ -185,7 +195,8 @@ def late_from_home(brief: m.Brief, late: Any) -> m.Brief:
         key="late_pos", title="Late purchase orders (open now)",
         state="shown" if rows else "empty", rows=rows, more=max(0, got.total - len(rows)),
         more_href="/late",
-        note="The same list as Home's Late, longest late first.",
+        note=" ".join(x for x in ("The same list as Home's Late, longest late first.",
+                                  got.dating.words if got.dating else "") if x),
         figures=[m.BriefFigure(label="Late purchase orders", value=str(got.total),
                                unit="records")] if got.total else [])
     sections = [section if s.key == "late_pos" else s for s in brief.sections]

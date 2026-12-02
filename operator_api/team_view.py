@@ -1179,7 +1179,12 @@ class TeamViewMixin:
                 shared=ta_accounts.is_shared(oid, people[oid], getattr(self, "state_dir", None)),
             )
             row["name"] = _disambiguate_name(oid, people, shown) or row["name"]
-            rows.append(m.TeamPerson(**{**row, "weeks": row["weeks"][-LIST_WEEKS:]}))
+            rows.append(m.TeamPerson(**{
+                **row,
+                "weeks": row["weeks"][-LIST_WEEKS:],
+                "trend": row["trend"] if any(row.get("trend") or ()) else [],
+                "hours": row["hours"] if any(row.get("hours") or ()) else [],
+            }))
         rows.sort(key=lambda p: (
             0 if (
                 sum(p.d28.values()) > 0

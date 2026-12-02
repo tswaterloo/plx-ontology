@@ -85,7 +85,7 @@ from .autopilot_engine import (
     item_roles, load_draft, pay_or_hr, settle, with_draft, SwitchGate)
 from .autopilot_reading import (
     _plain, _store, digest)
-from . import autopilot_agent_io, autopilot_engine, autopilot_handlers
+from . import autopilot_agent_io, autopilot_engine, autopilot_handlers, prepare_when
 from .autopilot_triage import (_ask_wanted, _judge_asks, earlier_for,  # noqa: F401
                                recheck_open_replies)
 from .autopilot_waits import cycle as _waits
@@ -749,6 +749,7 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
     # an event waiting on its draft is handed back once the draft is done, in this cycle
     drafting = queue.__dict__.setdefault("_draft_context", {})
     drafting["parallel"] = queue.path.parent.name == "autopilot"
+    drafting["prepare_ahead"] = prepare_when.ahead(environ)
     drafts_waiting: list[dict[str, Any]] = []
 
     def handle(event: dict[str, Any]) -> None:
@@ -960,6 +961,13 @@ def _dead_or_noise_card_reason(work: Mapping[str, Any], event: Mapping[str, Any]
     return None
 
 
+def _ahead(drafting: Mapping[str, Any]) -> bool:
+    """Whether this cycle prepares with a model ahead of an open (``prepare_when``): the cycle's
+    own environment when it set one, else the process's."""
+    held = drafting.get("prepare_ahead")
+    return prepare_when.ahead() if held is None else bool(held)
+
+
 def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str, Any], *,
              people: Any, directory: Mapping[str, str], addresses_of: Mapping[str, set[str]],
              roles: Mapping[str, list[str]], domains: Sequence[str], as_of: date,
@@ -1083,6 +1091,13 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                 # live only (an explicit opt-in): a replay never reads the Workbench
                 summary["skipped"][f"{ap['id']}:answered_in_workbench"] += 1
                 continue
+            if ap.get("draft") in ("model", "job", "agent") and not ap.get("standing") \
+                    and queue.path.parent.name == "autopilot" and not _ahead(drafting):
+                # a model's reply, plan or proposals are built when the person opens the item
+                # (``operating.prepare_when``), never for a message nobody opened
+                summary["skipped"][f"{ap['id']}:{prepare_when.SKIPPED}"] += 1
+                reasons.append(prepare_when.SKIPPED)
+                continue
             learned = _lessons(queue)
             drafting["learned"] = learned       # the model drafter's style (``_writing_style``)
             owner_roles = [r for r in roles if owner in _role_members(r, roles, directory)] \
@@ -1157,8 +1172,10 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                 # the system work the model proposes (``autopilot_jobs``; live queue only);
                 # no change proposed, no item. The assistant (``autopilot_agent``): the
                 # reply, the question or the changes, all from one session
-                if ap.get("standing") and queue.path.parent.name != "autopilot":
-                    # a replay never starts a job session: its standing work is the item
+                if ap.get("standing") and (queue.path.parent.name != "autopilot"
+                                           or not _ahead(drafting)):
+                    # a replay never starts a job session, nor does the live feed ahead of
+                    # an open (``prepare_when``): the standing work is the item
                     work, why = {k: v for k, v in work.items() if k != "material"}, None
                 else:
                     work, why = (_model_agent if ap["draft"] == "agent" else _model_job)(
@@ -1440,6 +1457,11 @@ def _model_draft(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
         # own text from the capture (``autopilot_chat.message_text``), screened as the rest
         from . import autopilot_chat as _chat_text
         text = _chat_text.message_text(queue.path.parent.parent, event)
+    from . import autopilot_chat as _chat_run
+    # the sender's unbroken run before this message is part of what they wrote (pages shared
+    # one by one, then "Kindly go through these"), with each one's links and attachments: the
+    # draft and the card both read it
+    text, _run = _chat_run.message_with_run(queue.path.parent.parent, event, text)
     found = [str(work[k]["body"]) for k in ("draft", "teams_draft")
              if isinstance(work.get(k), Mapping) and work[k].get("body")]
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}

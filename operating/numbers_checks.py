@@ -119,14 +119,38 @@ def po_test_sql(ctx: Ctx) -> str:
     return "(" + " OR ".join(parts) + ")"
 
 
+# A supplier's mail saying the goods arrived (``assist.po_events``, the model's reading of each
+# message, kept only with the exact words): the order is not late, its receipt is not posted.
+MAIL_DELIVERED = ("EXISTS (SELECT 1 FROM assist.po_events ev, jsonb_array_elements(ev.events) e "
+                  "WHERE ev.status = 'ok' AND e->>'kind' = 'delivered' AND e->>'po' = po.handle)")
+
+
 def late_pos_truth(ctx: Ctx) -> dict[str, str]:
-    """{PO key: supplier} for every open purchase order past its promised (else requested)
-    date today, not flagged as a test."""
+    """{PO key: supplier} for every open purchase order past its expected date today: the
+    requested-by date, else the supplier's latest stated date (a confirmation or its mail);
+    not one its mail says was delivered, not flagged as a test. Keyed by the number staff and
+    the supplier use (``supplier_po_number``, else ``po_number``)."""
     rows = ctx.db.q(
-        "/* numbers_check:late_pos */ SELECT po.po_number, po.supplier FROM biz.purchase_orders po "
-        "WHERE po.status = 'open' AND coalesce(po.promised_date, po.requested_date) < "
-        f"(now() AT TIME ZONE '{ET}')::date AND NOT {po_test_sql(ctx)}")
+        "/* numbers_check:late_pos */ SELECT coalesce(po.supplier_po_number, po.po_number), "
+        "po.supplier FROM biz.purchase_orders po "
+        "WHERE po.status = 'open' AND coalesce(po.requested_date, po.promised_date) < "
+        f"(now() AT TIME ZONE '{ET}')::date AND NOT {MAIL_DELIVERED} AND NOT {po_test_sql(ctx)}")
     return {po_key(r[0]): str(r[1]) for r in rows}
+
+
+def po_dating_truth(ctx: Ctx) -> dict[str, int]:
+    """What a late count can judge, from the order rows and the supplier's mail: the open
+    purchase orders not flagged as a test, how many have no expected date at all (no
+    requested-by date, no supplier date), how many its mail says arrived, and the orders no
+    record settles as open or closed."""
+    row = ctx.db.q(
+        "/* numbers_check:po_dating */ SELECT count(*) FILTER (WHERE po.status = 'open'), "
+        "count(*) FILTER (WHERE po.status = 'open' AND po.requested_date IS NULL AND "
+        f"po.promised_date IS NULL AND NOT {MAIL_DELIVERED}), "
+        f"count(*) FILTER (WHERE po.status = 'open' AND {MAIL_DELIVERED}), "
+        "count(*) FILTER (WHERE po.status = 'unknown') "
+        f"FROM biz.purchase_orders po WHERE NOT {po_test_sql(ctx)}")[0]
+    return {"open": row[0], "undated": row[1], "delivered": row[2], "status_unknown": row[3]}
 
 
 def late_page_items(ctx: Ctx) -> tuple[int, list[Mapping[str, Any]]]:
@@ -169,6 +193,42 @@ def late_pos(ctx: Ctx):
     yield ctx.compare("late_pos.no_test_po", "Late list: purchase orders flagged as test",
                       "late", "count", flagged, lambda: 0)
 
+    # coverage: the count is only as good as the dates under it. The page must say how many
+    # open orders it can judge at all; a late count over orders nothing dates reads as
+    # "1 late" when 112 of 131 open orders could not be judged (12-02 audit)
+    def dating() -> Mapping[str, Any]:
+        got = ctx.api.get("late?offset=0&limit=1").get("dating")
+        if not isinstance(got, Mapping):
+            raise Unreadable("the late list does not say how many open orders it can judge")
+        return got
+    truth = po_dating_truth(ctx)
+    for part, label in (("open", "open purchase orders"),
+                        ("undated", "open purchase orders with no expected date"),
+                        ("delivered", "open purchase orders delivered by mail, not received"),
+                        ("status_unknown", "purchase orders no record settles as open or closed")):
+        yield ctx.compare(f"late_pos.dating_{part}", f"Late list: {label}", "late", "count",
+                          lambda part=part: dating()[part], lambda part=part: truth[part])
+
+    # identity: an order is listed under the number staff and its supplier use, never under
+    # another system's copy's number another order also carries (BC PO100439 is the Portal's
+    # PO100553; the Portal's PO100439 is another supplier's order)
+    def listed_numbers() -> set[str]:
+        return {po_key(i["label"]) for i in late_page_items(ctx)[1]}
+
+    def shared() -> int:
+        numbers = listed_numbers()
+        if not numbers:
+            return 0
+        key = ("upper(regexp_replace(regexp_replace(coalesce(po.supplier_po_number, "
+               "po.po_number), '^\\s*PO\\s*', '', 'i'), '\\s+', '', 'g'))")
+        return len(ctx.db.q(
+            f"/* numbers_check:po_number_shared */ SELECT {key} FROM biz.purchase_orders po "
+            f"WHERE NOT {po_test_sql(ctx)} AND {key} = ANY(%s) GROUP BY 1 HAVING count(*) > 1",
+            (sorted(numbers),)))
+    yield ctx.compare("late_pos.number_one_order",
+                      "Late list: numbers listed that another order (not a test) also carries",
+                      "late", "count", shared, lambda: 0)
+
 
 # ---- what a sales order is (the business definition the truth side counts) -----------------------
 #
@@ -194,6 +254,13 @@ def order_open(t: str = "") -> str:
 
 
 ORDER_BOOKED, ORDER_OPEN = order_booked(), order_open()
+# An open order is counted as open only while it is live: something is left to ship and it is
+# not past its required date by more than closed orders take with nothing ordered or invoiced
+# since. One open on the books but not live (nothing outstanding, stale) is said beside the
+# count, never in it: the late count and the late share already count live orders only, and
+# an open count with 214 dead orders in it beside a late count without them read as 33 late
+# of 632 open (12-02 audit).
+ORDER_LIVE = "coalesce(open_state, 'live') = 'live'"
 
 
 # ---- the Home cards and the Insights canvas tiles -----------------------------------------------
@@ -246,13 +313,13 @@ def sql_customers_invoiced(ctx, months):
 def sql_late_orders(ctx, _m):
     return {"all": ctx.db.q(
         "/* numbers_check:late_orders */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
-        f"WHERE {ORDER_OPEN} AND days_late > 0 AND coalesce(open_state, 'live') = 'live'")[0][0]}
+        f"WHERE {ORDER_OPEN} AND days_late > 0 AND {ORDER_LIVE}")[0][0]}
 
 
 def sql_open_orders(ctx, _m):
     return {"all": ctx.db.q(
         "/* numbers_check:open_orders */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
-        f"WHERE {ORDER_OPEN} AND coalesce(open_state, '') <> 'copy_of_record'")[0][0]}
+        f"WHERE {ORDER_OPEN} AND {ORDER_LIVE}")[0][0]}
 
 
 def sql_late_purchase_orders(ctx, _m):
@@ -392,6 +459,37 @@ def schedule_late_orders(ctx: Ctx):
         return {"all": backlog["late_active_count"]}
     yield ctx.compare("schedule.late_orders", "Schedule: late sales orders now",
                       "schedule/overview", "count", page, lambda: sql_late_orders(ctx, []))
+
+
+# Home's "Overdue receivables by customer" (the receivables_to_chase tile): what each customer
+# owes past due in each currency and how much of it is over 60 days, owing documents only for
+# the 60-day column (a receipt left unapplied for 989 days is no debt: it made PHILLIP ADAM's
+# read -CA$157, 12-02 audit). Every customer with something overdue, net, as the tile lists.
+@check("tile.receivables_to_chase", "Home and Insights: overdue receivables by customer")
+def receivables_to_chase(ctx: Ctx):
+    def rows() -> list[dict[str, Any]]:
+        body = ctx.api.get("insights/receivables_to_chase")
+        if not isinstance(body, Mapping) or "rows" not in body:
+            raise Unreadable("the receivables tile has no rows")
+        return [dict(zip(body["columns"], r)) for r in body["rows"]]
+
+    def page(col: str) -> dict[str, Any]:
+        return {f"{r['customer']}|{r['currency']}": r[col] or 0 for r in rows()}
+
+    def truth(col: str) -> dict[str, Any]:
+        got = ctx.db.q(
+            "/* numbers_check:receivables_by_customer */ SELECT customer, amount_due_currency, "
+            "sum(amount_due) FILTER (WHERE days_overdue > 0), coalesce(sum(amount_due) FILTER "
+            "(WHERE days_overdue > 60 AND amount_due > 0), 0) FROM biz.customer_balances WHERE "
+            "amount_due IS NOT NULL AND coalesce(customer, '') !~* "
+            "'\\m(do\\s+not\\s+use|don''?t\\s+use)\\M' GROUP BY 1, 2 "
+            "HAVING sum(amount_due) FILTER (WHERE days_overdue > 0) > 0")
+        i = 2 if col == "overdue" else 3
+        return {f"{r[0]}|{r[1]}": r[i] for r in got}
+    for col, label in (("overdue", "overdue, net"), ("overdue_over_60", "over 60 days, owed")):
+        yield ctx.compare(f"tile.receivables_to_chase.{col}", f"Overdue receivables by customer: {label}",
+                          "insights/receivables_to_chase", "money",
+                          lambda col=col: page(col), lambda col=col: truth(col))
 
 
 # The Home cards of the owner's starting Home (app/src/app/(w)/home-modules.ts, preset "exec"):
@@ -723,8 +821,7 @@ def customers(ctx: Ctx):
             lambda summary=summary: summary()["open_orders"],
             lambda h=handle: ctx.db.q(
                 "/* numbers_check:open_orders_of */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
-                f"WHERE customer_handle = %s AND {ORDER_OPEN} "
-                "AND coalesce(open_state, '') <> 'copy_of_record'", (h,))[0][0])
+                f"WHERE customer_handle = %s AND {ORDER_OPEN} AND {ORDER_LIVE}", (h,))[0][0])
         yield _sales_year_check(ctx, f"customer.{i}.sales_ytd", f"Customer {name}: sales this year",
                                 handle)
 

@@ -171,7 +171,12 @@ class LineTitles(unittest.TestCase):
              "date": "2026-09-01"},
             {"openable": True, "title": {"untrusted_text": "f" * 40}, "date": "2026-09-02"},
             {"openable": True, "subject": "RE: release lot 4412.msg", "at": "2026-09-03T10:00"},
-            {"openable": True}]}}}
+            {"openable": True},
+            # judged not this record's evidence (a mention only, a sync log): names nothing
+            {"openable": True, "title": {"untrusted_text": "po_mirror_1105.log"},
+             "date": "2026-11-05", "evidence": {"shown": "left_out"}},
+            {"openable": True, "title": {"untrusted_text": "forecast screenshot"},
+             "date": "2026-11-03", "evidence": {"shown": "possible"}}]}}}
         self.assertEqual(source_documents(page, plain),
                          [("", "2026-09-02"), ("RE: release lot 4412", "2026-09-03")])
         self.assertEqual(source_documents({}, plain), [])

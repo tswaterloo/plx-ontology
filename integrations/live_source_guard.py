@@ -1016,6 +1016,51 @@ def check_batch_request(url: Any, body: Any, *, environ: Mapping[str, str] | Non
     return check_batch_body(body, environ=environ)
 
 
+# Graph id translation (Outlook links): one POST to
+# ``/v1.0/users/{object id}/translateExchangeIds`` converts ids and changes nothing. Allowed
+# only with the exact body {"inputIds": [1..1000 strings], "sourceIdType": "restImmutableEntryId",
+# "targetIdType": "restId"}; checked before I/O and again inside the sender.
+TRANSLATE_PATH = re.compile(r"^/v1\.0/users/([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})"
+                            r"/translateExchangeIds$")
+MAX_TRANSLATE_IDS = 1000
+_TRANSLATE_ID = re.compile(r"^[A-Za-z0-9_=-]{20,400}$")
+
+
+def check_translate_body(body: Any) -> list[str]:
+    """The input ids of a ``translateExchangeIds`` body (immutable -> REST only)."""
+    if not isinstance(body, (bytes, bytearray)) or len(body) > 1_200_000:
+        raise ReadOnlyGuardError("translate body invalid")
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ReadOnlyGuardError("translate body repeats a key")
+        return dict(pairs)
+    try:
+        parsed = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError):
+        raise ReadOnlyGuardError("translate body is not JSON") from None
+    if (not isinstance(parsed, dict)
+            or set(parsed) != {"inputIds", "sourceIdType", "targetIdType"}
+            or parsed["sourceIdType"] != "restImmutableEntryId" or parsed["targetIdType"] != "restId"):
+        raise ReadOnlyGuardError("translate body must be restImmutableEntryId -> restId only")
+    ids = parsed["inputIds"]
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_TRANSLATE_IDS
+            or not all(isinstance(i, str) and _TRANSLATE_ID.fullmatch(i) for i in ids)):
+        raise ReadOnlyGuardError("translate inputIds invalid")
+    return ids
+
+
+def check_translate_request(url: Any, body: Any) -> list[str]:
+    if not isinstance(url, str):
+        raise ReadOnlyGuardError("translate url invalid")
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or (parts.hostname or "").lower() != GRAPH_HOST
+            or parts.query or parts.port is not None or parts.username or parts.password
+            or TRANSLATE_PATH.fullmatch(parts.path) is None):
+        raise ReadOnlyGuardError("translate url must be the Graph user translateExchangeIds path")
+    return check_translate_body(body)
+
+
 def sharepoint_host_from_env(environ: Mapping[str, str] | None = None) -> str | None:
     """The one download host: the host part of a composite ``SHAREPOINT_SITE_ID``."""
     env = os.environ if environ is None else environ
@@ -1312,6 +1357,10 @@ def _refuse_non_read_send(method: str, url: str, body: bytes | None) -> None:
             and not parts.query:
         # A Graph $batch of GETs only (``check_batch_body``), re-checked here.
         check_batch_body(body)
+        return
+    if method == "POST" and host == GRAPH_HOST and TRANSLATE_PATH.fullmatch(parts.path) \
+            and not parts.query:
+        check_translate_body(body)
         return
     if method == "POST" and host == LWA_HOST and parts.path == LWA_TOKEN_PATH \
             and not parts.query:
@@ -1787,6 +1836,14 @@ class GuardedTransport:
         with self._count_lock:
             self.gets_sent += len(inner)   # each inner request is a GET
         return status, response_headers, raw
+
+    def translate(self, url: str, headers: Mapping[str, str], body: bytes
+                  ) -> tuple[int, Mapping[str, str], bytes]:
+        """One Graph ``translateExchangeIds`` POST (immutable -> REST ids; changes nothing),
+        checked before I/O; the sender re-checks the body."""
+        check_translate_request(url, body)
+        sent = {**dict(headers), "Content-Type": "application/json"}
+        return self._send("POST", url, sent, bytes(body), MAX_RESPONSE_BYTES)
 
     @property
     def download_hosts(self) -> frozenset[str]:
@@ -2611,6 +2668,63 @@ class SourceApi:
         if set(found) != wanted:
             raise SourceUnavailable("graph $batch response lacks a request")
         return found
+
+    def translate_immutable_ids(self, user: str, ids: Sequence[str]) -> dict[str, str | None]:
+        """REST ids of up to 1000 immutable message ids of one mailbox (``user``: its
+        object id), one ``translateExchangeIds`` POST retried like a GET. Returns
+        ``{immutable id: rest id}``; an id Graph could not translate maps to None."""
+        if self.source != "graph":
+            raise ReadOnlyGuardError("only Graph translates ids")
+        ids = list(ids)
+        body = json.dumps({"inputIds": ids, "sourceIdType": "restImmutableEntryId",
+                           "targetIdType": "restId"}, separators=(",", ":")).encode()
+        url = f"https://{GRAPH_HOST}/v1.0/users/{user}/translateExchangeIds"
+        check_translate_request(url, body)   # before the token request: no I/O if refused
+        sent = {"Accept": "application/json",
+                "Authorization": "Bearer " + self._tokens.bearer()}
+        if self._retry is not None:
+            self._retry.hold()
+            self._retry.request()
+        attempt = 0
+        while True:
+            try:
+                status, response_headers, raw = self._transport.translate(url, sent, body)
+            except SourceUnavailable as exc:
+                if (not is_transport_failure(exc) or self._retry is None
+                        or not self._retry.may_retry(attempt)):
+                    raise
+                self._retry.pause(attempt)
+                attempt += 1
+                continue
+            if (status in RETRY_STATUSES and self._retry is not None
+                    and self._retry.may_retry(attempt, response_headers)):
+                self._retry.pause(attempt, response_headers)
+                attempt += 1
+                continue
+            break
+        if status != 200:
+            error = _http_failure(SourceUnavailable(f"graph translateExchangeIds returned HTTP {status}"),
+                                  status, raw)
+            lowered = {str(k).lower(): v for k, v in (response_headers or {}).items()}
+            error.retry_after_seconds = (self._retry or BoundedBackoff()).retry_after(
+                lowered.get("retry-after"))
+            raise error
+        try:
+            parsed = _decimal_json(raw, exact_integers=self._exact_integers)
+        except ValueError:
+            raise SourceUnavailable("graph translateExchangeIds returned non-JSON") from None
+        values = parsed.get("value") if isinstance(parsed, Mapping) else None
+        if not isinstance(values, list):
+            raise SourceUnavailable("graph translateExchangeIds response lacks value")
+        out: dict[str, str | None] = {}
+        for item in values:
+            src = item.get("sourceId") if isinstance(item, Mapping) else None
+            if src not in ids or src in out:
+                raise SourceUnavailable("graph translateExchangeIds names another id")
+            tgt = item.get("targetId")
+            out[src] = tgt if isinstance(tgt, str) and tgt else None
+        # An id Graph left out is unknown, never guessed.
+        return {i: out.get(i) for i in ids}
 
     def get_document(self, url: str, *, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
         """The bytes of one document (``DOCUMENT_OPERATIONS``: BC ``$metadata``, CSDL XML;

@@ -25,6 +25,13 @@ describe("cross-system history", () => {
     expect(rows[rows.length - 1].at).toBeNull();
   });
 
+  it("a message the mail system sent says so: never read as someone's message", () => {
+    const ndr: LinkedItem = { kind: "email", label: "Undeliverable: PO#5508", at: "2026-10-01T16:28:00Z", source: src("Email", "mail://ndr"), system_mail: true };
+    const rows = buildHistory([], [ndr, linked[0]]);
+    expect(rows.find((r) => r.title === "Undeliverable: PO#5508")?.summary).toBe("Sent by the mail system or an app, not a person");
+    expect(rows.find((r) => r.title === "Customer asks for status")?.summary).toBeNull();
+  });
+
   it("two distinct events on the same source and day are two rows; a linked item that is one of them collapses once (WEB-013)", () => {
     const po = src("BC", "bc://po/1");
     const evs: TimelineEvent[] = [

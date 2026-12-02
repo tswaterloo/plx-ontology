@@ -25,7 +25,7 @@ SWAL=${SEALED_WAL_DIR:-plx-backup/wal-sealed}
 REC=${RECIPIENT:-.config/plx/backup-recipient.json}
 TOOLS='$HOME/plx-backup/tools'
 [[ "$SWAL" =~ ^[a-z0-9][a-z0-9/_-]{0,60}$ ]] || { echo '{"restorable": false, "error": "bad SEALED_WAL_DIR"}'; exit 3; }
-[[ "$REC" =~ ^[a-zA-Z0-9][a-zA-Z0-9/._-]{0,80}$ ]] || { echo '{"restorable": false, "error": "bad RECIPIENT"}'; exit 3; }
+[[ "$REC" =~ ^\.?[a-zA-Z0-9][a-zA-Z0-9/._-]{0,80}$ && "$REC" != *..* ]] || { echo '{"restorable": false, "error": "bad RECIPIENT"}'; exit 3; }
 [[ "$WAL" =~ ^[a-z0-9][a-z0-9/_-]{0,60}$ ]] || { echo '{"restorable": false, "error": "bad WAL_DIR"}'; exit 3; }
 [[ "${RESTORE_DIR:-plx-restore-test}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo '{"restorable": false, "error": "bad RESTORE_DIR"}'; exit 3; }
 t0=$(date +%s)

@@ -45,6 +45,20 @@ from .backend_common import HOME_EXAMPLES, STYLE_ANSWER_MARGIN
 SIDEBAR_SUPPLIERS = 8   # the sidebar names the suppliers with the most late POs, then "N more"
 
 
+
+def _dating_or_none(future: Any) -> Any:
+    """The late list's coverage (``page_sql.po_dating``), or None when it could not be read:
+    the list itself stands (it is read on its own), the page then says no coverage and the
+    nightly numbers check reports the coverage unreadable; the failure is logged."""
+    if future is None:
+        return None
+    from . import page_sql
+    try:
+        return future.result()
+    except page_sql.PageDoorUnavailable as exc:
+        logging.getLogger(__name__).warning("late list coverage not read: %s", exc)
+        return None
+
 class _Unread(errors.UserFacing):
     """A list read that could not be read (``DocList.error``): answered as is, never kept
     as a last good page (a ``UserFacing`` refusal ``_serving`` passes through)."""
@@ -488,7 +502,7 @@ class ScreensMixin:
                 try:
                     if stale:
                         total, items, as_of = pos(self, reader, offset=offset, limit=cache_limit, stale=True)
-                        other = None
+                        other = dating = None
                     else:
                         # Prime shared po_closing params once before parallel page + stale-count queries.
                         from . import po_closing
@@ -497,11 +511,15 @@ class ScreensMixin:
                         except page_sql.PageDoorUnavailable:
                             pass
                         # Run main page query and stale-group count in parallel instead of sequentially.
-                        with ThreadPoolExecutor(max_workers=2) as pool:
+                        with ThreadPoolExecutor(max_workers=3) as pool:
                             f_main = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=offset, limit=cache_limit)
                             f_other = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=0, limit=1, stale=True)
+                            # what the count can judge, on the first page (Home reads it)
+                            f_dating = pool.submit(contextvars.copy_context().run, page_sql.po_dating,
+                                                   self, reader) if offset == 0 else None
                             total, items, as_of = f_main.result()
                             other = f_other.result()[0]
+                            dating = _dating_or_none(f_dating)
                 except page_sql.PageDoorUnavailable:
                     if implicit_pg_door:
                         return m.LateList(total=0, offset=offset, next_offset=offset) if stale else self._late_list(
@@ -511,7 +529,7 @@ class ScreensMixin:
                 after = offset + len(items)
                 return m.LateList(total=total, offset=offset, items=items, more=after < total,
                                   next_offset=after, as_of=self.freshness().as_of or as_of,
-                                  stale_total=other)
+                                  stale_total=other, dating=dating)
             # View-As sessions and door-backed readers are strictly scoped inside Postgres via
             # `read_door()` (re-checking door stamp & people exclusion per query): bypass
             # `_serving`'s redundant `_access_later` workspace round-trip on `self.reads`
@@ -687,7 +705,8 @@ class ScreensMixin:
                 # one rule with the app's Assist badge (shell.tsx liveAssist): jobs with a prepared,
                 # undecided piece plus replies and your-call items waiting in the inbox. Without the
                 # inbox warm the count is not known here (None): the app counts it the same way
-                held_drafts = held_fn((reader.key, reader.mode, ("assist_drafts", False)))
+                held_drafts = (held_fn((reader.key, reader.mode, ("assist_drafts", False, "mine")))
+                               or held_fn((reader.key, reader.mode, ("assist_drafts", False))))
                 draft_items = (getattr(held_drafts[1], "items", None)
                                if held_drafts else None)
                 if jobs_cnt is not None and draft_items is not None:
@@ -1708,7 +1727,10 @@ class ScreensMixin:
                 held = frozenset(grant()[1]) if callable(grant) else frozenset()
                 decided = view.access.decide(list(handles)) if handles else {}
                 return held, dict(decided)
-        return self.reads.run(reader, job, timeout=READ_TIMEOUT_SECONDS)
+        # an access decision: ahead of the queued page reads (``serving.access_run``); a
+        # work-log thread asks one per kept Ask turn
+        from .serving import access_run
+        return access_run(self, reader, job, timeout=READ_TIMEOUT_SECONDS)
 
     def served_version(self) -> Optional[str]:
         """The served data's version: a short digest of the served store file's identity."""

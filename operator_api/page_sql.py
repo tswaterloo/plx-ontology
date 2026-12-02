@@ -182,6 +182,12 @@ def _money(amount: Any, currency: Any, *, max_decimals: int = 2) -> Optional[m.M
     return m.Money(amount=text, currency=currency)
 
 
+def po_digits(number: Any) -> str:
+    """A purchase order number's digits (the one key, ``purchasing_events.digits``)."""
+    from operating.purchasing_events import digits
+    return digits(number)
+
+
 def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, stale: bool = False
             ) -> m.LatePo:
     """One late purchase order of ``late_po_list`` as the late list shows it."""
@@ -193,9 +199,18 @@ def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, sta
     due = _iso(row.get("requested_date"))
     promised = _iso(row.get("promised_date"))
     days = _purchase_order_live_days_late(row)
-    reason = (f"Needed by {due}, still open" if due else "Past its needed-by date")
-    if promised and promised != due:
-        reason += f"; supplier promised {promised}"
+    # the number staff and the supplier use (FileMaker's, else Sage's: purchase_orders.
+    # supplier_po_number); the Portal's own number beside it when it differs
+    ours = row.get("supplier_po_number")
+    portal = row.get("po_number")
+    if due and promised == due:
+        reason = f"Supplier's delivery date {due}, still open"
+    else:
+        reason = f"Needed by {due}, still open" if due else "Past its needed-by date"
+        if promised and promised != due:
+            reason += f"; supplier promised {promised}"
+    if ours and portal and po_digits(ours) != po_digits(portal):
+        reason += f" (Portal {portal})"
     supplier = clean_text(row.get("supplier")) if isinstance(row.get("supplier"), str) else None
     amount = _money(row.get("total"), row.get("total_currency"))
     if not _hidden(row, "total"):
@@ -207,7 +222,7 @@ def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, sta
             elif lines_amt is not None:
                 amount = lines_amt
     return m.LatePo(
-        object_id=oid, label=_numbered("PO", row.get("po_number")) or "PO ?",
+        object_id=oid, label=_numbered("PO", ours or portal) or "PO ?",
         supplier=supplier or None,
         due_date=due, days_late=int(days) if isinstance(days, int) else None, stale=stale,
         amount=amount, reason=clean_text(reason),
@@ -234,6 +249,34 @@ def late_pos(backend: Any, reader: Any, *, offset: int = 0, limit: int = 25, sta
         _iso(built[0]) if built else None)
 
 
+
+
+def po_dating(backend: Any, reader: Any) -> m.PoDating:
+    """What the late count can judge (``po_dating``): the open purchase orders the reader may
+    see, how many nothing dates, how many its mail says arrived unreceived, and how many no
+    record settles as open or closed."""
+    from . import po_closing
+    gone = po_closing.params(backend, reader)
+    rows, _ids = read(backend, reader, [{"name": "po_dating", "params": {"closed": gone["closed"]}}])
+    row = rows["po_dating"][0]
+    d = m.PoDating(open=int(row["open"]), undated=int(row["undated"]),
+                   delivered=int(row["delivered"]), status_unknown=int(row["status_unknown"]),
+                   ship_only=int(row.get("ship_only") or 0))
+    return d.model_copy(update={"words": dating_words(d)})
+
+
+def dating_words(d: m.PoDating) -> str:
+    """The one sentence saying what a late count can judge (every page shows this text)."""
+    parts = [f"{d.open - d.undated} of {d.open} open orders have an expected date"]
+    if d.undated:
+        parts.append(f"{d.undated} have none yet, so they can't be counted late"
+                     + (f" ({d.ship_only} with only a ship or ready date from the supplier)"
+                        if d.ship_only else ""))
+    if d.delivered:
+        parts.append(f"{d.delivered} arrived by the supplier's mail with no receipt posted")
+    if d.status_unknown:
+        parts.append(f"{d.status_unknown} more aren't settled as open or closed")
+    return "; ".join(parts) + "."
 
 
 # ---- the SQL alerts (``operating.pg.alerts``) ---------------------------------------
@@ -1895,7 +1938,10 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
         if _od_pos:
             _od_s = " + ".join(f"${amt:,.2f} {c}".strip() for c, amt in _od_pos)
             facts.append(m.BizFact(label="Overdue", value=m.BizCell(text=_od_s)))
-        subtitle = "Customer"
+        # the code is the account (298 names are 838 accounts, each its own Sage code):
+        # in the header, so two accounts of one name are never read as one
+        subtitle = " · ".join(x for x in ("Customer", clean_text(head.get("customer_code")))
+                              if x)
     else:
         title = chain
         subtitle = f"Chain of {len(accounts)} accounts"
@@ -2044,8 +2090,10 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
                                    note="Separate accounts in the source systems; their "
                                    "orders and balances are on their own pages."))
     built = _built(rows["views_as_of"])
-    subtitle = supplier_role_label(head.get("name"), blocked=head.get("blocked"),
-                                   source_systems=head.get("source_systems"))
+    subtitle = " · ".join(x for x in (
+        supplier_role_label(head.get("name"), blocked=head.get("blocked"),
+                            source_systems=head.get("source_systems")),
+        clean_text(head.get("supplier_code"))) if x)
     return m.BizPage(kind="supplier", title=str(head.get("name") or head.get("supplier_code")
                                                 or "Supplier"), subtitle=subtitle,
                      facts=facts, sections=sections, as_of=day,
@@ -2254,10 +2302,18 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         h, lines = rows[kind][0], rows[f"{kind}_lines"]
     facts: list[m.BizFact] = []
     if kind == "purchase_order":
-        title = _numbered("PO", h.get("po_number"))
+        # the number staff and suppliers quote (FileMaker's, else Sage's: 47 of 60 sampled
+        # orders' FileMaker number is in mail, none of their Portal numbers), the other
+        # copies' numbers beside it: a Portal or BC number alone is two suppliers' orders
+        # for hundreds of numbers (``operating.record_identity``)
+        from operating import record_identity
+        shown = record_identity.display("purchase_order", h)
+        title = _numbered("PO", shown["number"])
         party = _t(h, "supplier", account_url("supplier", h["supplier_handle"])
                    if h.get("supplier_handle") else None)
         facts.append(m.BizFact(label="Supplier", value=party))
+        if shown["also"]:
+            facts.append(m.BizFact(label="Also numbered", value=m.BizCell(text=shown["also"])))
         spec = (("Status", "status", lambda r, c: _t(r, c, enum_kind="status")),
                 ("Ordered", "order_date", _d),
                 ("Needed by", "requested_date", _d), ("Promised", "promised_date", _d),

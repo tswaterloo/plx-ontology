@@ -195,26 +195,50 @@ class ProjectionChunker:
             asked = set(kinds) | ({"sharepoint", "attachment"}
                                   if {"sheet_row", "map_stage"} & set(kinds) else set())
             wanted = {d for d, k in DOCUMENT_KINDS.items() if k in asked}
-        rows = self.conn.execute(
-            "SELECT f.field_id, f.object_id, f.version_handle, f.citation, f.field_path, "
-            "f.document_kind, f.sender_class, f.markings, o.object_type, o.audience_key, "
-            "o.missing_from_source_since AS missing, v.markings AS version_markings, "
-            "v.superseded_at, v.recorded_at FROM text_fields f "
-            "JOIN objects o ON o.object_id = f.object_id "
-            "LEFT JOIN object_versions v ON v.object_id = f.object_id "
-            "AND v.l1_handle = f.version_handle"
-            # a layer's slice: only the versions holding one of its objects are read (a
-            # superset of the groups kept below), not every text field of the layer once
-            # per slice (a 700k-object layer was 35 full reads in Python for 0 chunks)
-            + ("" if objects is None else " WHERE f.version_handle IN (SELECT version_handle "
-               "FROM text_fields WHERE object_id IN (SELECT value FROM json_each(?)))")
-            # only the kinds asked are read (the mail history reads mail and attachments,
-            # not every text field of the store); an unknown kind is still counted below
-            # when every kind is read
-            + ("" if wanted is None else (" WHERE" if objects is None else " AND")
-               + " f.document_kind IN (SELECT value FROM json_each(?))"),
-            (() if objects is None else (_json_ids(objects),))
-            + (() if wanted is None else (json.dumps(sorted(wanted)),)))
+        if objects is not None:
+            # Resolve sibling fields for the slice's version handles via object_versions
+            # (indexed by l1_handle) -> text_fields (indexed by object_id): text_fields
+            # has no index on version_handle, so WHERE f.version_handle IN (...) forced
+            # a full seq scan of ontology.text_fields on Postgres and hit the 300 s
+            # statement timeout on every search-follow slice. Only non-superseded versions
+            # with markings are ever kept below anyway.
+            sql = (
+                "WITH target_handles AS ("
+                "SELECT DISTINCT version_handle FROM text_fields "
+                "WHERE object_id IN (SELECT value FROM json_each(?))) "
+                "SELECT f.field_id, f.object_id, f.version_handle, f.citation, f.field_path, "
+                "f.document_kind, f.sender_class, f.markings, o.object_type, o.audience_key, "
+                "o.missing_from_source_since AS missing, v.markings AS version_markings, "
+                "v.superseded_at, v.recorded_at "
+                "FROM target_handles th "
+                "JOIN object_versions v ON v.l1_handle = th.version_handle "
+                "AND v.superseded_at IS NULL "
+                "JOIN text_fields f ON f.object_id = v.object_id "
+                "AND f.version_handle = v.l1_handle "
+                "JOIN objects o ON o.object_id = f.object_id"
+                + ("" if wanted is None else
+                   " WHERE f.document_kind IN (SELECT value FROM json_each(?))")
+            )
+            params: tuple[Any, ...] = (_json_ids(objects),) + (
+                () if wanted is None else (json.dumps(sorted(wanted)),)
+            )
+        else:
+            sql = (
+                "SELECT f.field_id, f.object_id, f.version_handle, f.citation, f.field_path, "
+                "f.document_kind, f.sender_class, f.markings, o.object_type, o.audience_key, "
+                "o.missing_from_source_since AS missing, v.markings AS version_markings, "
+                "v.superseded_at, v.recorded_at FROM text_fields f "
+                "JOIN objects o ON o.object_id = f.object_id "
+                "LEFT JOIN object_versions v ON v.object_id = f.object_id "
+                "AND v.l1_handle = f.version_handle"
+                # only the kinds asked are read (the mail history reads mail and attachments,
+                # not every text field of the store); an unknown kind is still counted below
+                # when every kind is read
+                + ("" if wanted is None else
+                   " WHERE f.document_kind IN (SELECT value FROM json_each(?))")
+            )
+            params = () if wanted is None else (json.dumps(sorted(wanted)),)
+        rows = self.conn.execute(sql, params)
         groups: dict[tuple[str, str], list[_Field]] = defaultdict(list)
         for row in rows:
             if wanted is not None and row["document_kind"] not in wanted:

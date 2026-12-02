@@ -155,7 +155,7 @@ describe("GenieKnowledgeDrawer (4-pillar Databricks Genie Knowledge Store & Benc
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("Pillar 2 (Trusted Assets): distinguishes Trusted, agreed-not-verified and Custom query and wires 1-click Inspect", async () => {
+  it("Pillar 2 (Trusted Assets): distinguishes Trusted from Not yet checked (an agreed measure or a custom query), with the nightly result in the header, and wires 1-click Inspect", async () => {
     const onInspectTile = vi.fn();
     const onClose = vi.fn();
 
@@ -177,7 +177,11 @@ describe("GenieKnowledgeDrawer (4-pillar Databricks Genie Knowledge Store & Benc
     fireEvent.click(await screen.findByTestId("knowledge-tab-assets"));
     const pane = screen.getByTestId("knowledge-pane-assets");
     expect(pane).toHaveTextContent("Trusted ·");
-    expect(pane).toHaveTextContent("Custom query");
+    expect(pane).toHaveTextContent("1 trusted · 0 not yet checked · 1 custom query");
+    expect(screen.getByTestId("knowledge-asset-row-late_pos_adhoc")).toHaveTextContent("Not yet checked");
+    // the header's nightly figure is the server's check result per measure, not this browser's clicks
+    const matched = sampleList.measures!.filter((m) => m.checked?.status === "trusted").length;
+    expect(screen.getByTestId("knowledge-count-eval")).toHaveTextContent(`${matched}/${sampleList.measures!.length}`);
 
     // Filter to Verified only
     fireEvent.click(screen.getByTestId("knowledge-assets-filter-verified"));
@@ -335,7 +339,7 @@ describe("GenieKnowledgeDrawer (4-pillar Databricks Genie Knowledge Store & Benc
     expect(screen.getByTestId("knowledge-pane-measures")).not.toHaveTextContent("Late purchase orders");
     fireEvent.click(screen.getByTestId("knowledge-tab-assets"));
     const pane = screen.getByTestId("knowledge-pane-assets");
-    expect(pane).toHaveTextContent("Agreed measure · not verified");
+    expect(pane).toHaveTextContent("Not yet checked");
     expect(pane).not.toHaveTextContent(/Trusted · |Verified SQL/);
     expect(screen.getByTestId("knowledge-count-verified-assets")).toHaveTextContent("0/2");
     fireEvent.click(screen.getByTestId("knowledge-tab-benchmarks"));

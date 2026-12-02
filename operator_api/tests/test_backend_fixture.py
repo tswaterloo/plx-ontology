@@ -270,9 +270,9 @@ class FixtureBackend(unittest.TestCase):
         self.assertEqual(po["steps"][-1]["kind"], "verdict", po["steps"])
         self.assertTrue(po["verdict"])
         # the fixture PO's status word is unmapped: lateness and promises are not read,
-        # so nothing is said about a confirmation either way
-        self.assertEqual((po["state"], po["eta"], po["next_action"]),
-                         ("undetermined", None, None))
+        # so a confirmation is said to be not determined, never yes or no
+        self.assertEqual((po["state"], po["eta"]["state"], po["eta"]["promise"],
+                          po["next_action"]), ("undetermined", "not_determined", None, None))
         for step in po["steps"]:
             if step["source"] is None:
                 self.assertEqual((step["kind"], po["state"]), ("verdict", "undetermined"))
@@ -425,7 +425,10 @@ class FixtureBackend(unittest.TestCase):
         def not_whole(key):   # an earlier test may have kept this page whole
             return None if key and isinstance(key[0], str) else held(key)
 
+        # (the kept quick page of this record is not served as its core: that fast path is
+        # tested on its own; here the core is read from the card)
         with mock.patch.object(cache, "get", not_whole), \
+                mock.patch.object(self.ops.app.state.backend, "_held_good", lambda key: None), \
                 mock.patch.object(ow.ObjectWorkspace, "_around", walked), \
                 mock.patch.object(ow.ObjectWorkspace, "_timeline", walked), \
                 mock.patch.object(ow.ObjectWorkspace, "_documents", walked), \
@@ -484,7 +487,7 @@ class FixtureBackend(unittest.TestCase):
         missing = quote("PurchaseOrder:po-synth:no-such-order", safe="")
         routes = ("/api/object/PurchaseOrder/{}", "/api/object/PurchaseOrder/{}?quick=1",
                   "/api/object/PurchaseOrder/{}?quick=1&core=1",
-                  "/api/explore/PurchaseOrder/{}", "/api/history/PurchaseOrder/{}",
+                  "/api/explore/PurchaseOrder/{}",   # (/api/history/PurchaseOrder: 410 moved for any id)
                   "/api/as-of/PurchaseOrder/{}?at=2026-10-01",
                   "/api/object-impact/why/PurchaseOrder/{}",
                   *(f"/api/object-section/{name}/PurchaseOrder/{{}}"
@@ -503,7 +506,6 @@ class FixtureBackend(unittest.TestCase):
 
         crashes = (
             ("/api/explore/PurchaseOrder/" + oid, mock.patch.object(explorer, "_tiers", boom)),
-            ("/api/history/PurchaseOrder/" + oid, mock.patch.object(history, "_label", boom)),
             ("/api/as-of/PurchaseOrder/" + oid + "?at=2099-01-01",
              mock.patch.object(history, "_label", boom)),
             # a record reference never resolved before (nothing kept for it): the
@@ -1243,7 +1245,7 @@ class HomeFreshnessTest(unittest.TestCase):
         """11-19: every page's sidebar asks Home, and Home's freshness (the same for every
         reader) parsed the capture ledger again on each visit: most of a kept Home's CPU.
         A serving API reads it once per ``freshness_seconds`` of its clock; a record's own
-        freshness (its handles or base) is read each time, and so is every freshness of
+        freshness (its handles or base) reuses that reading, and every freshness of
         an API not serving (tests, fixtures). Each caller gets its own copy."""
         from datetime import datetime, timedelta, timezone
         now = [datetime(2026, 11, 19, 7, 0, 5, tzinfo=timezone.utc)]
@@ -1267,7 +1269,7 @@ class HomeFreshnessTest(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         backend.freshness(handles=["mail:x"])
         backend.freshness({"store": {}})
-        self.assertEqual(len(reads), 3)   # a record's own: read each time
+        self.assertEqual(len(reads), 1)   # a record's own rides the shared reading (no re-read)
         now[0] += timedelta(seconds=10)
         # the next window: the last reading at once, the next one made behind it (a cold
         # process's first read took ~1.5 s and held Home and the sidebar)
@@ -1276,15 +1278,15 @@ class HomeFreshnessTest(unittest.TestCase):
             if not backend.__dict__.get("_freshness_reading"):
                 break
             time.sleep(0.02)
-        self.assertEqual(len(reads), 4)
-        self.assertEqual(backend.freshness().label, "read 4")
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(backend.freshness().label, "read 2")
         # a reading older than the stale bound is never served: read at once
         with self._lock_held(backend):
             backend.__dict__["_freshness_held"] = (
                 backend.__dict__["_freshness_held"][0],
                 time.monotonic() - __import__("operator_api.backend_warm", fromlist=["x"]).FRESHNESS_STALE_SECONDS - 1, m.Freshness(label="old"))
         now[0] += timedelta(seconds=10)
-        self.assertEqual(backend.freshness().label, "read 5")
+        self.assertEqual(backend.freshness().label, "read 3")
 
     @staticmethod
     def _lock_held(backend):
@@ -1418,11 +1420,17 @@ class HomeFreshnessTest(unittest.TestCase):
         # over a day before it named beside it, never folded into it (demo-ready: Home
         # said 29 Oct from Teams while the late list said 1 Nov)
         self.assertEqual(backend.freshness().as_of, "2026-10-31T05:00:00Z")
-        # the ledger above holds failed captures, so the stale-capture alarm (judged at
-        # the backend's clock) closes the label
-        alarm = "; captures not refreshed: MC, Portal, SharePoint (oldest 2 h)"
+        # the ledger above holds failed captures, but every one is inside its bound (6 h), so
+        # the label carries no capture alarm yet; past the bound the alarm names them
+        self.assertIsNone(backend.freshness().capture_alarm)
         self.assertEqual(backend.freshness().label,
-                         "Data as of 31 Oct 2026 1:00 AM ET; some records last read: Teams 29 Oct" + alarm)
+                         "Data as of 31 Oct 2026 1:00 AM ET; some records last read: Teams 29 Oct")
+        later = datetime(2026, 10, 31, 12, 0, tzinfo=timezone.utc)
+        alarm = backend._capture_alarm(later)
+        self.assertIsNotNone(alarm)
+        self.assertIn("captures not refreshed", alarm.line)
+        for word in ("MC", "SharePoint"):   # the failed ones are named
+            self.assertIn(word, alarm.line)
         # with hybrid search on, a source whose searchable text ends over a day before its
         # capture says so (records after it exist but search cannot find them yet)
         with mock.patch.dict(os.environ, {"PLX_SEARCH": "hybrid"}), mock.patch(
@@ -1431,7 +1439,7 @@ class HomeFreshnessTest(unittest.TestCase):
                               "Portal": "2026-10-30T15:00:00+00:00"}):
             fresh = backend.freshness()
         self.assertEqual(fresh.label, "Data as of 31 Oct 2026 1:00 AM ET; some records last read: Teams 29 Oct; "
-                                      "searchable text: Teams to 27 Oct" + alarm)
+                                      "searchable text: Teams to 27 Oct")
         self.assertEqual({s.system: s.searchable_to for s in fresh.sources}["Teams"],
                          "2026-10-27T22:00:00+00:00")
         self.assertIsNone(backend.freshness().sources[0].searchable_to)   # search off
@@ -1892,8 +1900,10 @@ class SuggestionRankingTests(unittest.TestCase):
         orders = [s for s in out if s.type == "PurchaseOrder"]
         # two orders of one supplier sharing a number are two records, not copies
         self.assertEqual(len(orders), 2)
-        self.assertEqual({(s.label, s.sublabel) for s in orders}, {(
-            "PO9001", "Purchase order · Synthetic Oils Ltd (V0001) · BC")})
+        # and each says which it is (the id) so the two read apart
+        self.assertEqual({(s.label, s.sublabel) for s in orders}, {
+            ("PO9001 (#p1)", "Purchase order · BC · Synthetic Oils Ltd (V0001) · Order #p1"),
+            ("PO9001 (#p2)", "Purchase order · BC · Synthetic Oils Ltd (V0001) · Order #p2")})
         # the supplier itself keeps its own code; a name the reader may not read: the code
         supplier = next(s for s in out if s.type == "Supplier")
         self.assertEqual(supplier.sublabel, "Supplier · V0001 · BC")

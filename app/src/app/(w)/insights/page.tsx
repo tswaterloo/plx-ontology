@@ -118,7 +118,7 @@ function InsightsPageInner() {
         fresh.add(line.id);
         setFeed((f) => ({ ...f, [line.id]: { error: line.error } }));
       }
-    }, ctl.signal, priorityIds).then(
+    }, ctl.signal, priorityIds, round > 0).then(
       () => { if (!ctl.signal.aborted) done(true); },
       (e) => {
         if (ctl.signal.aborted) return;
@@ -145,6 +145,7 @@ function InsightsPageInner() {
           <>
             {data ? (
               <button
+                title={editing ? "Keep this arrangement" : "Move, resize, add or take off charts on My charts"}
                 ref={(el) => {
                   if (!el) return;
                   if (editing) {

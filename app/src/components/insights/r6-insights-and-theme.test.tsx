@@ -23,6 +23,10 @@ const getGaps = vi.fn();
 const getFeedback = vi.fn();
 const getAllFeedback = vi.fn();
 
+// an owner/Team reader: the builder's tools (Definitions, New chart) are theirs
+vi.mock("@/components/auth", () => ({
+  useAuth: () => ({ state: { status: "signed-in", me: { principal: "p", ops_reader: true } }, refresh: () => undefined }),
+}));
 vi.mock("@/lib/api", () => ({
   ask: (...a: unknown[]) => ask(...a),
   saveInsight: (...a: unknown[]) => saveInsight(...a),
@@ -213,6 +217,8 @@ describe("R6 portals, custom insight creation, dark tokens, and chart labels", (
       </div>,
     );
 
+    // New chart is a builder's tool, under Definitions
+    fireEvent.click(screen.getByTestId("tab-definitions"));
     fireEvent.click(screen.getByTestId("new-chart-link"));
 
     const modal = await screen.findByTestId("create-insight-modal");

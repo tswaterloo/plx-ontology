@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import gzip
 import json
 import os
 from pathlib import Path
@@ -62,8 +63,12 @@ def read(directory: str, start: dt.datetime,
     day = start.date()
     while day <= end.date():
         path = Path(directory) / f"usage-{day:%Y%m%d}.jsonl"
+        if not path.exists() and path.with_suffix(".jsonl.gz").exists():
+            path = path.with_suffix(".jsonl.gz")   # ``usage_meter prune`` gzips old days
         if path.exists():
-            with open(path, encoding="utf-8", errors="replace") as fh:
+            with (gzip.open(path, "rt", encoding="utf-8", errors="replace")
+                  if path.suffix == ".gz"
+                  else open(path, encoding="utf-8", errors="replace")) as fh:
                 for raw in fh:
                     try:
                         line = json.loads(raw)

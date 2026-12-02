@@ -807,5 +807,68 @@ class SearchFollowSplitTests(unittest.TestCase):
         ))
 
 
+class ProjectionDocumentsIndexedSliceTest(unittest.TestCase):
+    """ProjectionChunker.documents(objects=...) resolves sibling fields via
+    object_versions (l1_handle) -> text_fields (object_id) so Postgres never seq-scans
+    text_fields by version_handle, and translates cleanly through pg_source."""
+
+    def test_objects_slice_resolves_siblings_and_translates_for_pg(self) -> None:
+        from operating.chunking import pg_source
+        from operating.chunking.projection import ProjectionChunker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "proj.sqlite"
+            fx = _Fixture(db)
+            shared_h = "graph-mail://box/MSG-1@1"
+            fx.obj("EmailMessage:M1", "EmailMessage", f"mail:{STAFF_BOX}",
+                   handle=shared_h, kind="email",
+                   text={"body": ("c1", "Main body about widget")})
+            fx.obj("PurchaseOrder:PO1", "PurchaseOrder", f"mail:{STAFF_BOX}",
+                   handle=shared_h, kind="email",
+                   text={"note": ("c2", "Sibling field on same version handle")})
+            fx.obj("EmailMessage:M2", "EmailMessage", f"mail:{STAFF_BOX}",
+                   handle="graph-mail://box/MSG-2@1", kind="email",
+                   text={"body": ("c3", "Unrelated message")})
+            # Superseded version on same handle must not be returned
+            fx.conn.execute(
+                "INSERT INTO objects VALUES ('EmailMessage:OLD','EmailMessage','b','{}',?,'2026-10-01',NULL)",
+                (f"mail:{STAFF_BOX}",))
+            fx.conn.execute(
+                "INSERT INTO object_versions VALUES ('EmailMessage:OLD',?,'d','mail','[]','2026-10-01T00:00:00Z','2026-10-02T00:00:00Z')",
+                (shared_h,))
+            fx.conn.execute(
+                "INSERT INTO text_fields VALUES (999,'EmailMessage:OLD',?,'c_old','body','email','unknown','[]','x')",
+                (shared_h,))
+            fx.done()
+
+            seen_sql: list[str] = []
+
+            class _SpyConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+                    self._inner.row_factory = sqlite3.Row
+
+                def execute(self, sql: str, params=()):
+                    seen_sql.append(sql)
+                    return self._inner.execute(sql, params)
+
+            conn = sqlite3.connect(db)
+            try:
+                chunker = ProjectionChunker(_SpyConn(conn), _exclusion())
+                docs = chunker.documents(kinds=["mail"], objects=frozenset({"EmailMessage:M1"}))
+                self.assertEqual(len(docs), 1)
+                self.assertEqual(docs[0].handle, shared_h)
+                self.assertEqual(sorted(docs[0].objects), ["EmailMessage:M1", "PurchaseOrder:PO1"])
+                self.assertTrue(seen_sql)
+                # Verify the slice SQL uses the indexed object_versions join and translates for Postgres
+                slice_sql = seen_sql[0]
+                self.assertIn("WITH target_handles AS", slice_sql)
+                self.assertIn("JOIN object_versions v ON v.l1_handle = th.version_handle", slice_sql)
+                translated = pg_source.translate(slice_sql)
+                self.assertIn("WITH target_handles AS", translated)
+            finally:
+                conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,8 +24,11 @@ Sources, each by what the record itself says (never by its name's shape):
   source (bulk, packaging or raw material, as the record is typed).
 * **What each input cost**: every purchase order line of the item (``purchase_order_lines``
   with its header's order date), test (pilot) lines excluded because they are test data.
-* **What it cost the books**: the item's invoice lines with a booked cost (``sales_invoice_lines``).
+* **What it cost the books**: the item's invoice lines with a booked cost (``sales_invoice_lines``),
+  test (pilot) lines excluded as on purchase order lines.
 * **What the customer paid**: the customer's invoice lines for the item.
+* **What another customer pays** (``price_like``: the customer whose prices the quote follows):
+  that customer's invoice lines for the item, by the same identity rules as the customer.
 * **Exchange rate**: the newest dated USD rate in Business Central's exchange-rate table and the
   rate Sage posted on its newest USD invoice.
 * **A cost someone adds** (freight, a supplier's quote): the row its handle names in
@@ -247,8 +250,9 @@ def purchase_lines(q: Q, item_codes: Sequence[str]) -> list[dict[str, Any]]:
 
 def invoice_lines(q: Q, item_code: str, customer_code: Optional[str] = None
                   ) -> list[dict[str, Any]]:
-    """The item's invoice lines with a quantity, newest first; one customer's when named."""
-    where = "item_code = %(i)s AND quantity > 0"
+    """The item's invoice lines with a quantity, newest first; one customer's when named.
+    Test (pilot) lines are left out: they are test data, as on purchase order lines."""
+    where = "item_code = %(i)s AND quantity > 0 AND pilot IS NOT TRUE"
     params: dict[str, Any] = {"i": item_code}
     if customer_code:
         where += " AND customer_code = %(c)s"
@@ -354,13 +358,22 @@ def variant_option_inputs(q: Q, fm_row: Mapping[str, Any]) -> dict[str, Any]:
 
 def gather(q: Q, request: Mapping[str, Any], *, today: str) -> dict[str, Any]:
     """Everything ``quote_draft.build`` needs for ``request`` (``customer``, ``product``,
-    optional ``options``: more item codes to offer), or ``{"ask": ...}`` when the customer or
-    product is not one record (candidates listed, none picked)."""
+    optional ``options``: more item codes to offer; optional ``price_like``: the customer whose
+    invoiced prices the tiers follow), or ``{"ask": ...}`` when the customer, the product or
+    the customer to price like is not one record (candidates listed, none picked)."""
     cust = customers(q, request.get("customer", ""))
     if "match" not in cust:
         return {"ask": "customer", "candidates": cust.get("candidates") or [],
                 "why": "no customer matches" if cust.get("none") else
                 "several customers match: name one by its code"}
+    like = None
+    if str(request.get("price_like") or "").strip():
+        ref = customers(q, str(request.get("price_like")))
+        if "match" not in ref:
+            return {"ask": "price_like", "candidates": ref.get("candidates") or [],
+                    "why": "no customer matches the one to price like" if ref.get("none") else
+                    "several customers match the one to price like: name one by its code"}
+        like = ref["match"]
     asked_product = " ".join(str(request.get("product") or "").split())
     prod = products(q, asked_product)
     # a Sage item code is the FileMaker product's ERP code; the products view may list that
@@ -426,6 +439,9 @@ def gather(q: Q, request: Mapping[str, Any], *, today: str) -> dict[str, Any]:
             "po_lines": purchase_lines(q, sorted(codes)),
             "units": units(q, item), "invoice_lines": invoice_lines(q, item),
             "customer_lines": invoice_lines(q, item, str(customer.get("customer_code") or "")),
+            "price_like": like,
+            "price_like_lines": invoice_lines(q, item, str(like.get("customer_code") or ""))
+            if like else [],
             "rates": exchange_rates(q, today)}
 
 

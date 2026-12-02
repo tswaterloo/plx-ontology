@@ -991,6 +991,27 @@ def _orders_for_page(overview: ScheduleProductivityOverview) -> list[Any]:
     return [o for o in overview.orders if o.risk != "undated" or not o.stale]
 
 
+def _drop_none_dict(obj: Any) -> Any:
+    """Recursively remove keys whose value is ``None`` from a JSON-serializable dict/list."""
+    if isinstance(obj, dict):
+        return {k: _drop_none_dict(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_drop_none_dict(x) for x in obj]
+    return obj
+
+
+def _compact_schedule_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``None`` fields from heavy production-panel lists (``runs``, ``orders``,
+    ``qc_holds``, ``inbound``) where the UI uses nullish checks, while keeping ``None``
+    intact on ``blockers`` / ``areas`` / summary metrics."""
+    for key in ("runs", "orders", "qc_holds"):
+        if key in raw and isinstance(raw[key], list):
+            raw[key] = _drop_none_dict(raw[key])
+    if isinstance(raw.get("inbound"), dict):
+        raw["inbound"] = _drop_none_dict(raw["inbound"])
+    return raw
+
+
 def build_schedule_response(
     overview: ScheduleProductivityOverview,
     *,
@@ -999,9 +1020,17 @@ def build_schedule_response(
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
     group: str = "active",
+    summary: bool = False,
 ) -> ScheduleOverviewResponse:
-    """Apply blocker group/category/area filters and pagination over a built overview."""
+    """Apply blocker group/category/area filters and pagination over a built overview.
+
+    When ``summary=True`` (used by Home's ``?limit=1`` banner and ``?summary=1``), omit the
+    heavy production-list arrays (``runs``, ``qc_holds``, ``orders``, ``areas``, ``inbound``)
+    while keeping all counts, ``throughput``, ``open_backlog``, ``blocker_summary``,
+    ``run_summary``, ``orders_total``, and the requested ``blockers`` page intact.
+    """
     stale_group = group == "stale"
+    omit_lists = stale_group or summary
     filtered = list(overview.stale_blockers if stale_group else overview.blockers)
     if category:
         filtered = [b for b in filtered if b.category == category]
@@ -1103,7 +1132,7 @@ def build_schedule_response(
             production_departments=list(bs.production_departments),
         ),
         blockers=[_serialize_blocker(b) for b in page_slice],
-        areas=[
+        areas=[] if summary else [
             ScheduleAreaSummary(
                 area_id=a.area_id,
                 area_name=a.area_name,
@@ -1124,14 +1153,14 @@ def build_schedule_response(
         offset=offset,
         has_more=(offset + len(page_slice)) < len(filtered),
         group="stale" if stale_group else "active",
-        # The production sections ride with the active group only; a stale-group page
-        # carries just its blockers (the page already holds the rest).
-        runs=[] if stale_group else [ScheduleRun(**asdict(r)) for r in overview.runs],
+        # The production sections ride with the active group only; a stale-group or summary
+        # request carries just its summary figures and blockers.
+        runs=[] if omit_lists else [ScheduleRun(**asdict(r)) for r in overview.runs],
         run_summary=ScheduleRunSummary(**asdict(overview.run_summary)) if overview.run_summary and not stale_group else None,
-        qc_holds=[] if stale_group else [ScheduleQcHold(**asdict(h)) for h in overview.qc_holds],
-        orders=[] if stale_group else [ScheduleOrderAtRisk(**asdict(o)) for o in orders[:LIST_LIMIT]],
+        qc_holds=[] if omit_lists else [ScheduleQcHold(**asdict(h)) for h in overview.qc_holds],
+        orders=[] if omit_lists else [ScheduleOrderAtRisk(**asdict(o)) for o in orders[:LIST_LIMIT]],
         orders_total=0 if stale_group else len(orders),
-        inbound=ScheduleInbound(**asdict(overview.inbound)) if overview.inbound and not stale_group else None,
+        inbound=ScheduleInbound(**asdict(overview.inbound)) if overview.inbound and not omit_lists else None,
     )
 
 
@@ -1192,6 +1221,15 @@ def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
         if force_refresh:
             cache.invalidate_reader(reader_id)
 
+        raw_summary = (request.query_params.get("summary") or "").strip().lower()
+        summary_mode = raw_summary in ("1", "true", "yes") or (
+            limit == 1
+            and offset == 0
+            and cat_norm is None
+            and area_norm is None
+            and group_norm == "active"
+        )
+
         resp_key = (
             reader_id,
             door_digest,
@@ -1200,6 +1238,7 @@ def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
             limit,
             offset,
             group_norm,
+            summary_mode,
         )
         if not force_refresh:
             cached_json = cache.get_response(resp_key)
@@ -1237,9 +1276,10 @@ def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
             limit=limit,
             offset=offset,
             group=group_norm,
+            summary=summary_mode,
         )
-        masked = mask_served_in(payload.model_dump(mode="json"))
-        encoded = json.dumps(masked, ensure_ascii=False)
+        masked = mask_served_in(_compact_schedule_payload(payload.model_dump(mode="json")))
+        encoded = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
         cache.put_response(resp_key, encoded)
         return Response(
             encoded,

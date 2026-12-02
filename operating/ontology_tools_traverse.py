@@ -154,6 +154,7 @@ import datetime as dt
 from functools import cached_property, lru_cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -4543,23 +4544,45 @@ def _layer_spans(cur: Any, families: Sequence[str], owned: Sequence[str],
     return spans
 
 
+# The whole-family read joins most of the family's chunks (mail: 24.2M of 28.5M, the
+# planner guessed 9.8M) and is read whole by hashes: the nested loop the planner chose
+# walked every chunk by key with a probe of its field and object each, past 405 s on the
+# s7d3d standby and past CHUNK_SPAN_PATIENT_MS on the box every time, so the runs stayed
+# not known and every fold read the whole family again (133 such reads cancelled at 300 s
+# in 40 h, 12-01/02, two at once from plx-delta and plx-ontology-pg-follow). By hashes: 109 s
+# on the standby, 3.9 GB of temporary files at 256 MB, so it gets more memory to spill less.
+LOG = logging.getLogger(__name__)
+WHOLE_RUNS_SETTINGS = (("enable_nestloop", "off"), ("enable_mergejoin", "off"),
+                       ("work_mem", "512MB"))
+
+
 def _whole_chunk_runs(cur: Any, params: Mapping[str, Any]) -> "_WholeRuns | None":
-    """The family's chunk runs over all its objects (``chunk_runs_sql``), within
-    ``CHUNK_SPAN_PATIENT_MS``; None past it (the transaction goes on: a savepoint)."""
+    """The family's chunk runs over all its objects (``chunk_runs_sql``, read by hashes:
+    ``WHOLE_RUNS_SETTINGS``), within ``CHUNK_SPAN_PATIENT_MS``; None past it or past the
+    session's temporary-file limit, said in the log (the transaction goes on: a savepoint)."""
     import psycopg
     from operating.pg.ontology_reader import CHUNK_SPAN_PATIENT_MS, cell_runs, chunk_runs_sql
-    cur.execute("SHOW statement_timeout")
-    (before,) = cur.fetchone()
+    names = ("statement_timeout",) + tuple(name for name, _ in WHOLE_RUNS_SETTINGS)
+    cur.execute("SELECT " + ", ".join(f"current_setting('{n}')" for n in names))
+    before = dict(zip(names, cur.fetchone()))
     cur.execute("SAVEPOINT plx_whole_chunks")
     cur.execute(f"SET LOCAL statement_timeout = {CHUNK_SPAN_PATIENT_MS}")
+    for name, value in WHOLE_RUNS_SETTINGS:
+        cur.execute(f"SET LOCAL {name} = '{value}'")
+    started = time.monotonic()
     try:
         cur.execute(chunk_runs_sql("ontology."), params)
         rows = cur.fetchall()
-    except psycopg.errors.QueryCanceled:
+    except (psycopg.errors.QueryCanceled, psycopg.errors.ConfigurationLimitExceeded) as exc:
         cur.execute("ROLLBACK TO SAVEPOINT plx_whole_chunks")   # its SET LOCAL too
+        LOG.warning("whole chunk runs of %s not read (%s after %.0f s): kept not known",
+                    params.get("family"), type(exc).__name__, time.monotonic() - started)
         return None
     cur.execute("RELEASE SAVEPOINT plx_whole_chunks")
-    cur.execute("SELECT set_config('statement_timeout', %s, true)", (before,))
+    for name, value in before.items():
+        cur.execute("SELECT set_config(%s, %s, true)", (name, value))
+    LOG.info("whole chunk runs of %s read in %.0f s", params.get("family"),
+             time.monotonic() - started)
     return _WholeRuns(cell_runs(rows, 0) or ())
 
 

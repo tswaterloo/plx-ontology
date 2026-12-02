@@ -207,6 +207,8 @@
       "operating.tests.test_card_actions",
       "operating.tests.test_prepared_writes",
       "operating.tests.test_po_status",
+      "operating.tests.test_record_evidence",
+      "operating.tests.test_record_quality",
       "operating.tests.test_po_systems_disagree",
       "operating.tests.test_impact_chain",
       "operating.tests.test_changes_and_mo_identity",

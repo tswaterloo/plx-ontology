@@ -62,11 +62,15 @@ NEVER_FILE = "autopilot-writes/never-senders.jsonl"
 # a confirmed job change that went nowhere: offered for review again (``_apa_job_stage``)
 JOB_AGAIN = frozenset({"failed", "refused"})
 # each reply-from-line attempt (who, when; never the line): the hourly limit counts these
+# the note on an item whose draft was withheld as stale (``_apa_prepared``)
+STALE_NOTE = ("Prepared again when you open it: the first draft was written without what the "
+              "sender shared before this message.")
 LINE_ATTEMPTS_FILE = "autopilot-writes/line-attempts.jsonl"
 MESSAGE_CHARS = 1500      # the message shown beside a prepared reply: the newest one only
 CONFIRMS_FILE = "autopilot-writes/live-confirms.jsonl"   # offered and spent (digests)
 # which prepared change each reviewed job of an item became (item, index -> prepared id)
 JOBS_FILE = "autopilot-writes/jobs.jsonl"
+REDRAFTS_FILE = "autopilot-writes/redrafts.jsonl"   # a stale draft prepared again: what it was written from, and the new reply
 CONFIRM_SECONDS = 600
 BULK_LIVE = "A live item is not accepted in bulk: open it and confirm it alone."
 SNOOZE_DAYS = 30
@@ -505,6 +509,94 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 last[iid] = row
         return carried(last, self._apa_replaced() if replaced is None else replaced,
                        lambda r: r.get("decision") == "snooze")
+
+    def _apa_capture_root(self) -> Optional[Path]:
+        """The state directory the chat capture sits in (beside the queue's own folder), where
+        ``autopilot_chat`` reads a chat's messages."""
+        path = self._ap_queue_path()  # type: ignore[attr-defined]
+        return Path(path).parent.parent if path is not None else None
+
+    def _apa_redrafts(self, state: Optional[Path]) -> dict[str, dict[str, Any]]:
+        """The newest redraft of each item (``autopilot_redraft``)."""
+        if state is None or not (state / REDRAFTS_FILE).exists():
+            return {}
+        return {str(r.get("item_id")): r for r in Journal(state / REDRAFTS_FILE).rows()
+                if r.get("event") == "redraft" and isinstance(r.get("body"), str)}
+
+    def autopilot_redraft(self, reader: Reader, item_id: str) -> m.AssistWorking:
+        """A stale reply (written from the last line of a chat alone, the sender's run before it
+        unread: ``plan_status`` "stale" on the list) written again from the whole of what the
+        sender wrote, as the person (``operating.autopilot_chat.message_with_run``): the writer,
+        screens and the person's memory are a first draft's own. Kept as a redraft row the list
+        reads over the item; nothing is sent. Asked when the item is opened, never ahead."""
+        from operating import autopilot_chat
+        from operating import autopilot_drafter as ad
+        from operating.autopilot_work import first_name
+        env = self._ap_env()  # type: ignore[attr-defined]
+        state = self._apa_state()
+        found = self._apa_find_item(reader, item_id)
+        if found is None or not found["mine"]:
+            raise UserFacing("not_found", "That item is not on your list.", 404)
+        if state is None:
+            raise UserFacing("action_refused", "The autopilot's state directory is not "
+                             "configured on this server.", 409)
+        body = found["body"]
+        prepared, happened = body.get("prepared") or {}, body.get("happened") or {}
+        if happened.get("channel") != "teams":
+            raise UserFacing("action_refused", "Only a chat reply is prepared again here.", 409)
+        unit = (prepared.get("teams_draft") or {}).get("conversation") \
+            or next(iter(found.get("audiences") or ()), "")
+        event = {"channel": "teams", "object_id": happened.get("object_id"), "conversation_id": unit,
+                 "audience": unit, "sender": happened.get("sender"),
+                 "sender_name": happened.get("sender_name"), "subject": "", "to": [str(found["owner"])],
+                 "cc": [], "side": happened.get("side") or "internal", "at": happened.get("at")}
+        said = str((self._apa_redrafts(state).get(item_id) or {}).get("message")
+                   or (prepared.get("message") or {}).get("text") or happened.get("snippet") or "")
+        capture_root = self._apa_capture_root()
+        if capture_root is None:
+            raise UserFacing("action_refused", "The chat capture is not configured here.", 409)
+        text, run = autopilot_chat.message_with_run(capture_root, event, said)
+        if not run or all(r in said for r in run):
+            raise UserFacing("action_refused", "This draft was written from everything the sender "
+                             "wrote; nothing to prepare again.", 409)
+        people = self._apa_exclusion(env)
+        if people is None:
+            raise UserFacing("action_refused", "The people screen is not available, so no reply "
+                             "is written.", 409)
+        owner = str(found["owner"])
+        # screened exactly as a first draft's chat: the chat's unit and its sender, cleared
+        try:
+            event["cleared"] = bool(people.unit_clear(unit) and people.identity_clear(str(event["sender"] or ""))
+                                    and people.identity_clear(owner))
+        except Exception:  # noqa: BLE001 - undecidable: never read (fail closed)
+            event["cleared"] = False
+        writer = self.autopilot_writer if self.autopilot_writer is not None else ad.from_environ(env)
+        if writer is None:
+            raise UserFacing("action_refused", "No model is set up to write replies on this "
+                             "server.", 409)
+        mine = sorted(a for a in _identities(reader) if "@" in a)
+        own = mine[0] if mine else ""
+        reader_name = (ad.name_in(text, own) or first_name(own) or "") if own else ""
+        queue_path = self._ap_queue_path()  # type: ignore[attr-defined]
+        style: list[str] = []
+        if queue_path is not None:
+            style = ap._writing_style(ap._DryQueue(Path(queue_path)), {}, owner, mine, event, prepared)
+        material = ad.Material(
+            reader=reader_name, address=own, relation=ad.relation_of(event), channel="teams",
+            sender=autopilot_engine.sender_label(event["sender"], event["sender_name"]), subject="",
+            text=text, style=style,
+            thread=autopilot_chat.chat_thread(capture_root, event, owner, reader_name),
+            examples=autopilot_chat.reply_examples(capture_root, event, owner, people, {}))
+        got, why = writer.write(material, event, people, owner)
+        if got is None or not got.text:
+            raise UserFacing("action_refused", "A reply could not be written now (" + (why or "no draft")
+                             + "); write it yourself or try again.", 409)
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with Journal(state / REDRAFTS_FILE).locked() as held:
+            held.append({"event": "redraft", "item_id": item_id, "at": _iso(datetime.now(timezone.utc)),
+                         "by": sorted(self._apa_me(reader))[0], "message": text[:ad.MESSAGE_CHARS],
+                         "body": got.text})
+        return m.AssistWorking(status="working")
 
     def autopilot_reopen(self, reader: Reader, item_id: str, *,
                          reason: Optional[str] = None) -> bool:
@@ -1443,6 +1535,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             now = datetime.now(timezone.utc)
             used_cache: dict[str, Any] = {}
             jobs_cache: dict[str, Any] = {}
+            chats: dict[str, Any] = {}
+            redrafts = self._apa_redrafts(state)
+            capture_root = self._apa_capture_root()
             auto_would = self._apa_auto_would(state, mine_ids)
             out: list[m.AutopilotPrepared] = []
             # one card per real-world thing: an older item about the lot (or other subject) a
@@ -1485,6 +1580,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 card = prepared.get("your_call")
                 envelope = prepared.get("draft") or prepared.get("teams_draft") or {}
                 body = str(envelope.get("body") or "")
+                again_drafted = redrafts.get(item["item_id"])
+                if again_drafted:     # prepared again after it was found stale: that reply stands
+                    body = str(again_drafted.get("body") or body)
                 if again and dec.get("text"):
                     body = str(dec["text"])
                 if not body and not isinstance(card, Mapping):
@@ -1496,20 +1594,38 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     continue
                 happened = shown["body"].get("happened") or {}
                 teams = envelope is prepared.get("teams_draft") or happened.get("channel") == "teams"
+                said = (prepared.get("message") or {}).get("text") or happened.get("snippet")
+                stale = False
+                if teams and capture_root is not None:
+                    # what the sender wrote is their run before the message too, links and
+                    # attachments included; a draft written from the last line alone (an item made
+                    # before the run was read) is stale: it is not shown, the item is prepared again
+                    # when it is next opened
+                    from operating import autopilot_chat
+                    said, run = autopilot_chat.message_with_run(
+                        capture_root, {"channel": "teams", "object_id": happened.get("object_id"),
+                                "conversation_id": (prepared.get("teams_draft") or {}).get("conversation")
+                                or next(iter(item.get("audiences") or ()), "")},
+                        str(said or ""), chats)
+                    written_from = str((again_drafted or {}).get("message")
+                                       or (prepared.get("message") or {}).get("text") or "")
+                    stale = bool(run) and not all(r in written_from for r in run)
+                    if stale:
+                        body = ""
                 out.append(m.AutopilotPrepared(
                     item_id=item["item_id"], sender=str(happened.get("sender") or ""),
                     channel="teams" if teams else "mail",
                     subject=str(envelope.get("subject") or happened.get("subject") or ""),
-                    message=shown_message((prepared.get("message") or {}).get("text")
-                                          or happened.get("snippet")),
-                    kind="your_call" if isinstance(card, Mapping) and not body else "reply",
+                    message=shown_message(said),
+                    kind="your_call" if isinstance(card, Mapping) and not body and not stale else "reply",
+                    **({"plan_status": "stale"} if stale else {}),
                     redo=bool(body) and isinstance(kept.get("redo"), Mapping),
                     to=[str(t.get("address") if isinstance(t, Mapping) else t)
                         for t in envelope.get("to") or ()],
                     cc=[str(t.get("address") if isinstance(t, Mapping) else t)
                         for t in envelope.get("cc") or ()],
                     body=body, edited=bool(again and dec.get("text")),
-                    note=clean_note_spacing(str(prepared.get("warning") or "")),
+                    note=STALE_NOTE if stale else clean_note_spacing(str(prepared.get("warning") or "")),
                     ask=str((card or {}).get("ask") or "") if isinstance(card, Mapping) else "",
                     facts=[str(f) for f in (card or {}).get("facts") or ()]
                     if isinstance(card, Mapping) else [],

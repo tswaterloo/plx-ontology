@@ -83,7 +83,6 @@ STILL_CURRENT = {2: "NOT (r.events @> '[{\"kind\": \"invoiced\"}]'::jsonb)"}
 KINDS = ("sent", "acknowledged", "eta", "shipped", "delivered", "invoiced", "proforma")
 ETA_MEANS = ("ship", "ready", "arrive")
 CERTAINTY = ("stated", "inferred")
-STATUSES = ("ok", "screened", "failed")
 PAGE_CHARS = 150_000         # of a message's text per call (the model's window, with room)
 ATTEMPTS = 3
 RETRY_HOURS = 24
@@ -91,7 +90,7 @@ PARALLEL = 6                 # model calls at once
 SECONDS = 240.0              # one model call
 RUN_SECONDS = 300
 LOAD_ROWS = 1000
-MIN_QUOTE = 6
+MIN_PO_QUOTE = 6
 MAX_FIELD = 120
 RUN_LOCK = 41071
 MODEL_ENV = "PLX_PO_EVENTS_MODEL"
@@ -107,7 +106,8 @@ COLUMNS = ("source", "message_key", "handles", "said_at", "mailboxes", "candidat
 # --------------------------------------------------------------------------- the tables
 def ddl(s: str = SCHEMA) -> list[str]:
     """Migration 0096's tables (a test holds them equal to the file)."""
-    kinds = ", ".join(f"'{k}'" for k in STATUSES)
+    from operating.assist_readings import READING_STATUSES   # one vocabulary of reading states
+    kinds = ", ".join(f"'{k}'" for k in READING_STATUSES)
     return [
         f"CREATE SCHEMA IF NOT EXISTS {s}",
         f"CREATE TABLE IF NOT EXISTS {s}.{TABLE} (source text NOT NULL CHECK (source = "
@@ -472,7 +472,7 @@ def checked(raw: Any, pos: Sequence[Mapping[str, Any]], texts: Mapping[str, str]
         if not why:
             if where not in texts_n:
                 why = "unknown_source"
-            elif len(quote) < MIN_QUOTE or _norm(quote) not in texts_n[where]:
+            elif len(quote) < MIN_PO_QUOTE or _norm(quote) not in texts_n[where]:
                 why = "quote_not_in_text"
         day: Optional[str] = None
         if not why and ev.get("date") not in (None, "", "null"):

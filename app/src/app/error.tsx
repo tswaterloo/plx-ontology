@@ -1,6 +1,6 @@
 "use client";
 
-import { Logo } from "@/components/shell";
+import { Logo } from "@/components/brand";
 import { GENERIC_ERROR } from "@/lib/errors";
 
 // Never render the error itself: no messages, digests or stacks reach the page.

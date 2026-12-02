@@ -195,6 +195,10 @@ class ToolsPrintReferences(unittest.TestCase):
                                          call=lambda a, seen: got_seen.append(seen) or {"ok": 1},
                                          sees_results=True)
         plain = agent_session.LocalTool(spec={"name": "plx.memory"}, call=lambda a: {"ok": 2})
+
+        def breaks(a):
+            raise TypeError("expected string, got 'dict' for Harbor Naturals")
+        broken = agent_session.LocalTool(spec={"name": "plx.quote"}, call=breaks)
         payload = json.loads(LATE["result"])
         with tempfile.TemporaryDirectory() as tmp:
             host = Path(tmp) / "host.py"
@@ -226,14 +230,28 @@ class ToolsPrintReferences(unittest.TestCase):
                     "name": "plx.make_document", "arguments": {"content": "x"}}}) + "\n"
                 yield json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
                     "name": "plx.memory", "arguments": {}}}) + "\n"
-            agent_session.serve_gate(["plx.sql"], [sys.executable, str(host)],
-                                     Path(tmp) / "refused.jsonl", stdin=lines(), stdout=Out(),
-                                     local={"plx.make_document": seeing, "plx.memory": plain})
+                yield json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                    "name": "plx.quote", "arguments": {}}}) + "\n"
+            with self.assertLogs("operating.agent_session", "WARNING") as logged:
+                agent_session.serve_gate(["plx.sql"], [sys.executable, str(host)],
+                                         Path(tmp) / "refused.jsonl", stdin=lines(),
+                                         stdout=Out(),
+                                         local={"plx.make_document": seeing,
+                                                "plx.memory": plain, "plx.quote": broken})
         (seen,) = got_seen
         self.assertEqual([e["name"] for e in seen], ["plx.sql"])
         self.assertEqual(r.print_refs(f"{{{{count({A})}}}}", seen)[0], "2")
         replies = {m["id"]: m["result"] for m in map(json.loads, out.getvalue().splitlines())}
         self.assertEqual(json.loads(replies[4]["content"][0]["text"]), {"ok": 2})
+        # a local tool that breaks: the model is told its kind, the log says where it broke
+        # (frames), and no value its message carried reaches either
+        self.assertEqual(json.loads(replies[5]["content"][0]["text"]),
+                         {"ok": False, "error": "local_tool_failed", "kind": "TypeError"})
+        said = [json.loads(m.split(":", 2)[2]) for m in logged.output
+                if "local_tool_failed" in m]
+        self.assertEqual(said[0]["local_tool_failed"], "plx.quote")
+        self.assertTrue(any(f.endswith(" breaks") for f in said[0]["frames"]), said)
+        self.assertNotIn("Harbor", json.dumps(said) + json.dumps(replies[5]))
 
 
 class Form(unittest.TestCase):

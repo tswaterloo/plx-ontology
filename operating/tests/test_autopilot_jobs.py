@@ -619,7 +619,7 @@ class JobReview(unittest.TestCase):
         job = shown["ap_job"]
         self.assertEqual((job["kind"], job["channel"]), ("job", "system"))
         self.assertEqual(job["jobs"][0]["system"], "planner")
-        self.assertIsNone(job["jobs"][0]["prepared_id"])
+        self.assertIsNone(job["jobs"][0].get("prepared_id"))   # the drafts route leaves out a field with no value
         r = owner.post("/api/autopilot/items/ap_job/jobs/0/prepare")
         self.assertEqual(r.status_code, 200, r.text)
         card = r.json()
@@ -706,7 +706,7 @@ class JobReview(unittest.TestCase):
         first = owner.post("/api/autopilot/items/ap_job/jobs/0/prepare").json()["prepared_id"]
         with mock.patch.object(pw, "EXPIRES", timedelta(0)):
             job = self.drafts(owner)["ap_job"]["jobs"][0]
-            self.assertEqual((job["prepared_id"], job["state"]), (None, "expired"))
+            self.assertEqual((job.get("prepared_id"), job["state"]), (None, "expired"))
             again = owner.post("/api/autopilot/items/ap_job/jobs/0/prepare").json()
         self.assertNotEqual(again["prepared_id"], first)
         job = self.drafts(owner)["ap_job"]["jobs"][0]

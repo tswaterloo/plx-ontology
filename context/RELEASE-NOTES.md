@@ -289,6 +289,15 @@ Changed:
 - Home: one decision count everywhere, pricing alerts own section, newest asks first, job tab focus, neutral placeholder, KPI change per currency with vs month
 - ask: multimodal image viewing, runaway read-loop guard, prompt tightening, prewarm fix
 
+## Update 2026-12-02
+Changed:
+- Wire-bytes 3/3: Frontend bundle split (-31% /ask, -27% /insights, -70% /->/ask), ETag/304 early reads, write-safe validators, hover prefetch discipline (merged with)
+- Stale chat drafts: Home drawer and Assist show the sender's run with links
+- a draft written without it is withheld and rewritten on open
+- our own alarm mail is never an ask on Home or Assist
+- Disk growth: usage meter drops foreign (t3_*) metrics and prunes/gzips old days
+- disk forecast names growing directories and tables and keeps its samples between passes
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

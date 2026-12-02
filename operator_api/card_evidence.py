@@ -56,7 +56,16 @@ such than that the their theirs them then there these they this those through to
 up very was we were what when where which while who whom why will with would you your yours
 hi hello thanks thank regards please dear best kind cheers yes ok okay re fw fwd sent get got
 one two new also still need needs needed like know see make made want go going come back
+confirmed confirm date dates order orders pass along attached find update updated status
+department requested
 """.split())
+
+_REC_NUM = re.compile(r"\b(?:PO|SO|OR|IN|INV|WO)[#\s-]*(\d{4,})\b", re.IGNORECASE)
+
+
+def _record_nums(text: str) -> set[str]:
+    """Explicit business document numbers (PO/SO/OR/IN/WO + 4+ digits), normalized to digits."""
+    return {m.group(1).lstrip("0") or m.group(1) for m in _REC_NUM.finditer(str(text or ""))}
 
 
 def _terms(text: str) -> dict[str, str]:
@@ -128,7 +137,9 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
     ``RELATIVE`` of the best source); ``repeated``, one whose bearing passage repeats one
     already listed (a copy in another mailbox, or a reply quoting it)."""
     claim_terms: dict[str, str] = {}
+    claim_rec_nums: set[str] = set()
     for c in claims:
+        claim_rec_nums |= _record_nums(c)
         for k, w in _terms(c).items():
             claim_terms.setdefault(k, w)
     # a message's own words are what it says; its subject line is the thread's, shared by every
@@ -166,6 +177,14 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
     not_used = repeated = 0
     for tier, neg, _i, s, quote, shown in found:
         score = -neg
+        # If the card names specific PO/order numbers and this supporting source names only
+        # *different* PO/order numbers (e.g. PO 100481 card pulling an unrelated RE: PO#5553 mail),
+        # reject it so unrelated documents never masquerade as evidence.
+        if tier == 1 and claim_rec_nums:
+            src_nums = _record_nums(f"{s.get('title') or ''} {s.get('text') or ''}")
+            if src_nums and not (src_nums & claim_rec_nums):
+                not_used += 1
+                continue
         # enough in its own right (terms at full weight), and enough beside the best source
         own = sum(_weight(re.sub(r"[^a-z0-9]", "", w.lower())) for w in set(shown))
         if tier == 1 and (own < MIN_SCORE or score < RELATIVE * best):

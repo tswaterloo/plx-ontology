@@ -48,9 +48,16 @@ def _prefix_range(prefix: str) -> tuple[str, str]:
 
 
 def _tables(cur: Any, schema: str) -> list[str]:
-    cur.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = %s "
-                "AND column_name IN ('access_class', 'handle') GROUP BY 1 "
-                "HAVING count(*) = 2 ORDER BY 1", (schema,))
+    # from the catalog, whatever the login may read: information_schema lists only what it
+    # may, so a table it was not granted was left out of the count, a leak in it unseen
+    # (12-02: as plx_eval, the login the 11-25 standby drop-in named, ar_daily_snapshots,
+    # daily_changes and measure_values were not scanned). A table it may not read now
+    # fails the scan (InsufficientPrivilege), which is the finding.
+    cur.execute("SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                "ON n.oid = c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+                "WHERE n.nspname = %s AND c.relkind IN ('r', 'p', 'v', 'f') "
+                "AND a.attname IN ('access_class', 'handle') AND a.attnum > 0 "
+                "AND NOT a.attisdropped GROUP BY 1 HAVING count(*) = 2 ORDER BY 1", (schema,))
     # a refresh's build and swap tables (<view>_next, _new, _ship, _old) serve no reader and
     # come and go while a refresh runs: scanning one that was just swapped away failed the
     # whole scan (UndefinedTable) on most runs of 11-23
@@ -60,12 +67,21 @@ def _tables(cur: Any, schema: str) -> list[str]:
 STAGING_SUFFIXES = ("_next", "_new", "_ship", "_old")
 
 
+def _schemas(cur: Any) -> list[str]:
+    """``door.schemas`` from the catalog, whatever the login may read (as ``_tables``)."""
+    from operating.pg import door
+    cur.execute("SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                "ON n.oid = c.relnamespace WHERE c.relname = %s AND c.relkind IN ('r', 'p') "
+                "ORDER BY 1", (door.STATE,))
+    return [r[0] for r in cur.fetchall()]
+
+
 def business_unmarked(cur: Any) -> int:
     """Rows of the DOOR v2 schemas built from the set whose class is not the owner's."""
     from operating.pg import door
     from operating.pg.access_classes import OWNER_KEY
     total = 0
-    for schema in door.schemas(cur.connection if hasattr(cur, "connection") else cur):
+    for schema in _schemas(cur):
         for view in _tables(cur, schema):
             cur.execute(
                 f"SELECT count(*) FROM {schema}.{view} t JOIN {schema}.lineage l "

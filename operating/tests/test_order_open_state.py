@@ -93,7 +93,7 @@ class OneDefinitionOfLate(unittest.TestCase):
         self.assertIn("NOT (coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live')",
                       where)
         m = measures.measures()["late_orders"]
-        self.assertEqual([p["id"] for p in measures.parameters_of(m)], ["not_live"])
+        self.assertEqual([p["id"] for p in measures.parameters_of(m)], ["not_live", "order_entry_forms"])
         self.assertNotIn("open_state", measures.effective_where(m, {"not_live": True}))
         self.assertNotIn("AND of_record)", where)   # a copy-only order counts like any other
         self.assertIn("of_record IS NOT NULL", where)   # (names the column: no default filter)

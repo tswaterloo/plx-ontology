@@ -56,7 +56,7 @@ describe("the document a record was sent as", () => {
     expect(rows).toHaveLength(2);   // the signature image is not a document
     expect(rows[0].textContent).toContain("Inv 180109.pdf");
     expect(rows[0].textContent).toContain(`Sent ${fileDay("2026-11-12T17:56:06+00:00")} by Maria to lhardwick@mayfairclubs.com`);
-    expect(rows[1].textContent).toContain("to connie@petrasoap.com and 1 more");
+    expect(rows[1].textContent).toContain("to connie@petrasoap.com, x@y.com");
     expect(screen.getAllByTestId("sent-document-outlook")).toHaveLength(1);
     expect(screen.getAllByTestId("sent-document-file")[0].getAttribute("href")).toBe("/api/files/original?handle=x");
     expect(screen.getByTestId("source-copy-note").textContent).toMatch(/^Sage 300 has no web page to open\. This is a copy of the record as read from Sage 300, current as of /);

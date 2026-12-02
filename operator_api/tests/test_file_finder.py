@@ -222,13 +222,38 @@ class Finder(unittest.TestCase):
         self.assertIn("qa@supplier-b.example", got["items"][0]["context"])
 
     def test_files_linked_to_a_record(self) -> None:
-        self.rows = [mail(1, D1, "PO5563 confirmation.pdf", "2026-11-20T10:00:00+00:00")]
-        self.allowed = {ALICE[1]: {self.rows[0][1]}}
+        # only the record's evidence (record_evidence): a file that only mentions it (a
+        # screenshot citing a number two suppliers' orders carry) or a sync log is not its
+        # file; the list says how many were left out, never silently
+        self.rows = [mail(1, D1, "PO5563 confirmation.pdf", "2026-11-20T10:00:00+00:00"),
+                     sp(2, "po_mirror_1105.log", "2026-11-05T10:00:00+00:00"),
+                     sp(3, "forecast.png", "2026-11-03T10:00:00+00:00")]
+        self.allowed = {ALICE[1]: {r[1] for r in self.rows}}
+        judged = []
+
+        def evidence(record, handles):
+            judged.append((record, sorted(handles)))
+            return {self.rows[0][1]: {"shown": "evidence"}, self.rows[1][1]: {"shown": "left_out"},
+                    self.rows[2][1]: {"shown": "possible"}}
+        self.backend.file_evidence = evidence
         got = self.files(ALICE, record="api://public.app_purchase_order/x")
         self.assertEqual([i["name"] for i in got["items"]], ["PO5563 confirmation.pdf"])
+        self.assertIn("2 more files mention it", got["why"])
+        # a reader who may open only the record's own file is told of no other
+        self.allowed = {ALICE[1]: {self.rows[0][1]}}
+        file_finder._KEPT.clear()
+        got = self.files(ALICE, record="api://public.app_purchase_order/x")
+        self.assertEqual([i["name"] for i in got["items"]], ["PO5563 confirmation.pdf"])
+        self.assertIsNone(got["why"])
+        self.assertEqual(judged[0], ("api://public.app_purchase_order/x",
+                                     sorted(r[1] for r in self.rows)))
         sql, params = self.asked[-1]
         self.assertIn("a.records && ", sql)
         self.assertEqual(params["record"], "api://public.app_purchase_order/x")
+        # no verdict (unread): nothing listed as the record's
+        self.backend.file_evidence = lambda record, handles: {}
+        file_finder._KEPT.clear()
+        self.assertEqual(self.files(ALICE, record="api://public.app_purchase_order/x")["items"], [])
 
 
 class Original(unittest.TestCase):

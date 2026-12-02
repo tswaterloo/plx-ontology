@@ -152,6 +152,8 @@ class GenieMcpTests(unittest.TestCase):
                 return {
                     "rows": [{"value": 42}],
                     "sql": "SELECT 42 AS value",
+                    "scope": "reads biz.sales_invoices; where status = 'posted'",
+                    "measure": {"id": "revenue", "sql": "SELECT secret FROM biz.sales_invoices"},
                     "citations": ["m1"],
                 }
 
@@ -191,8 +193,13 @@ class GenieMcpTests(unittest.TestCase):
         self.assertFalse(result["isError"])
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual(payload["rows"], [{"value": 42}])
-        self.assertEqual(payload["measure"], "revenue")
+        self.assertEqual(payload["measure"], {"id": "revenue"})
         self.assertIn("as_of", payload)
+        # 12-02 walk: a forecast / read through here sent the governed statement to a reader who
+        # is not the builder; the figures stay, the statement does not (as the dashboard list)
+        self.assertNotIn("sql", payload)
+        self.assertNotIn("scope", payload)
+        self.assertNotIn("SELECT", result["content"][0]["text"])
 
     def test_genie_run_measure_marks_sql_errors(self) -> None:
         backend = MockBackend()

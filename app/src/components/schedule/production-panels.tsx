@@ -6,7 +6,7 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
-import { ArrowUpRight, ExternalLink, Sparkles } from "lucide-react";
+import { ArrowUpRight, ExternalLink, Sparkles } from "@/lib/icons";
 import { formatDate } from "@/lib/format";
 import type {
   RunCheckState,

@@ -531,7 +531,7 @@ _PO_FALLBACK_AMOUNT = (
     "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
     "ELSE to_jsonb(p) ->> 'lines_total_currency' END AS lines_total_currency"
 )
-LIST_COLS = ("p.po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
+LIST_COLS = ("p.po_number, p.supplier_po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
              "p.total, p.total_currency, p.lines_total, p.lines_total_currency, "
              "p.purchaser, p.line_count, p.handle, p.withheld")
 
@@ -543,8 +543,11 @@ def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
     ``record_links`` / ``records`` subplans across every row of ``purchase_orders`` before
     joining against ``alerts`` (1,455 ms -> ~5 ms on ``alerts_late_po_stale_count``)."""
     base_cols = (
-        "p.po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
-        f"p.order_date, p.total, p.total_currency, {_PO_FALLBACK_AMOUNT}, "
+        # the number staff and suppliers use, read through the row's JSON as the pilot
+        # column is (a table built before the column reads none rather than failing)
+        "p.po_number, (to_jsonb(p) ->> 'supplier_po_number') AS supplier_po_number, "
+        "p.supplier, p.days_late, p.promised_date, "
+        f"p.requested_date, p.order_date, p.total, p.total_currency, {_PO_FALLBACK_AMOUNT}, "
         "p.purchaser, p.line_count, p.handle, p.withheld"
     )
     cte = f"WITH base AS MATERIALIZED (SELECT {base_cols} FROM {frm} WHERE {base} AND {CLOSED}) "
@@ -764,7 +767,8 @@ QUERIES: dict[str, Query] = {
     # total_basis / lines_total read by name from the row (NULL from a table built before
     # them, until the views' next rebuild: the page then shows the stated total only)
     "purchase_order": Query(
-        "SELECT po_number, supplier, vendor_number, order_date, requested_date, "
+        "SELECT po_number, to_jsonb(p) ->> 'supplier_po_number' AS supplier_po_number, "
+        "supplier, vendor_number, order_date, requested_date, "
         "promised_date, status, status_reason, verdict, verdict_reason, days_late, total, "
         "total_currency, to_jsonb(p) ->> 'total_basis' AS total_basis, "
         "(to_jsonb(p) ->> 'lines_total')::numeric AS lines_total, "
@@ -928,6 +932,21 @@ QUERIES["late_po_candidates"] = Query(
     "AND a.handle = p.handle)) AND " + CLOSED + " AND " + STALE_CORE
     + " AND p.handle > %(after)s ORDER BY p.handle LIMIT " + str(MAX_ROWS), ("closed", "after"), MAX_ROWS)
 # (a page of MAX_ROWS handles after ``after``: ``po_closing.params`` reads on until a short page)
+# what the late count can judge, beside it: the open purchase orders (BC pilot orders and
+# orders closed here left out, as the late list leaves them), how many of them nothing dates
+# (no requested-by date, no supplier date in a confirmation or mail: never late, never on
+# time), how many its mail says arrived with no receipt posted, and the orders no record
+# settles as open or closed (a Sage order Sage shows open, copies that disagree)
+QUERIES["po_dating"] = Query(
+    "SELECT count(DISTINCT p.handle) FILTER (WHERE p.status = 'open') AS open, "
+    "count(DISTINCT p.handle) FILTER (WHERE p.status = 'open' AND p.verdict_reason = "
+    "'no_requested_date') AS undated, count(DISTINCT p.handle) FILTER (WHERE p.status = "
+    "'open' AND p.verdict_reason = 'delivered_no_receipt') AS delivered, "
+    "count(DISTINCT p.handle) FILTER (WHERE p.status = 'open' AND p.verdict_reason = "
+    "'no_requested_date' AND (to_jsonb(p) ->> 'supplier_date_note') IS NOT NULL) AS ship_only, "
+    "count(DISTINCT p.handle) FILTER (WHERE p.status = 'unknown') AS status_unknown "
+    "FROM purchase_orders p WHERE NOT " + bc_pilot_po_sql("p") + " AND " + CLOSED,
+    ("closed",))
 QUERIES.update(_late_family("late_po", "purchase_orders p",
                             "(" + where_sql("late_purchase_orders") + ")"))
 # ... and as the po_late alert rule found them: open po_late alerts joined to the order's

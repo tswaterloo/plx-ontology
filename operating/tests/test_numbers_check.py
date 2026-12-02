@@ -175,6 +175,19 @@ def world(**broken):
         "home": {"needs_attention": {"late_total": len(late), "late_pos": late}},
         "sidebar": {"late_total": len(late)},
         "late?offset=0&limit=100": {"total": len(late), "items": late, "more": False},
+        # what the late count can judge (12-02 audit: Home said "1 late" while nothing dated
+        # 112 of 131 open orders); ``undated`` breaks it to the count the page left unsaid
+        "late?offset=0&limit=1": {"total": len(late), "items": late[:1], "more": len(late) > 1,
+                                  **({} if broken.get("undated") else {"dating": {
+                                      "open": 131, "undated": 112, "delivered": 3,
+                                      "status_unknown": 78}})},
+        # Overdue receivables by customer: PHILLIP ADAM's unapplied receipts (989 days) read
+        # -CA$157 over 60 days on 12-02; ``over_60`` serves that again
+        "insights/receivables_to_chase": tile_body(
+            ["customer", "currency", "overdue", "overdue_over_60"],
+            [["PHILLIP ADAM INC (NA)", "CAD", "120481.07",
+              "-157.19" if broken.get("over_60") else None],
+             ["A1 American", "USD", "396553.00", "159242.00"]]),
         "insights/measure_revenue": tile_body(
             ["month", "revenue_currency", "value", "row_count", "unread_cells"],
             [["2026-10-01", "CAD", "100.10", "3", "0"], ["2026-11-01", "CAD", "200.20", "4", "0"]]),
@@ -242,6 +255,12 @@ def world(**broken):
         {"type": "Customer", "object_id": "C:1"}]}
     answers = {
         "late_pos": [("106001", "DSM")], "test_pos": [("PO100109",)],
+        "po_dating": [(131, 112, 3, 78)],
+        # the listed number another order also carries (BC PO100439 / the Portal's PO100439)
+        "po_number_shared": [("100439",)] if broken.get("shared") else [],
+        "receivables_by_customer": [
+            ("PHILLIP ADAM INC (NA)", "CAD", Decimal("120481.07"), Decimal("0")),
+            ("A1 American", "USD", Decimal("396553.00"), Decimal("159242.00"))],
         "revenue": [(date(2026, 10, 1), "CAD", Decimal("100.10")), (date(2026, 11, 1), "CAD", Decimal("200.20"))],
         "gross_margin": [(date(2026, 11, 1), "CAD", Decimal("50.00"))],
         "orders_booked": [(date(2026, 10, 1), 5), (date(2026, 11, 1), 7)],
@@ -308,6 +327,27 @@ class Fixture(unittest.TestCase):
         # what was not broken still matches: no check turns red because another did
         self.assertEqual(results["customer.1.open_orders"].status, "match")
         self.assertEqual(results["tile.revenue"].status, "match")
+
+    def test_a_late_count_that_does_not_say_what_it_can_judge_is_caught(self):
+        healthy, _ = run_world()
+        for part in ("open", "undated", "delivered", "status_unknown"):
+            self.assertEqual(healthy[f"late_pos.dating_{part}"].status, "match")
+        self.assertEqual(healthy["late_pos.number_one_order"].status, "match")
+        unsaid, _ = run_world(undated=True)
+        self.assertEqual(unsaid["late_pos.dating_undated"].status, "unreadable")
+        self.assertIn("can judge", unsaid["late_pos.dating_undated"].detail)
+        self.assertEqual(unsaid["late_pos.list_total"].status, "match")
+        shared, _ = run_world(shared=True)
+        self.assertEqual(shared["late_pos.number_one_order"].status, "mismatch")
+
+    def test_an_unapplied_receipt_never_reads_as_a_debt_over_60_days(self):
+        healthy, _ = run_world()
+        self.assertEqual(healthy["tile.receivables_to_chase.overdue_over_60"].status, "match")
+        wrong, _ = run_world(over_60=True)
+        got = wrong["tile.receivables_to_chase.overdue_over_60"]
+        self.assertEqual(got.status, "mismatch")
+        self.assertIn("PHILLIP ADAM", got.detail)
+        self.assertEqual(wrong["tile.receivables_to_chase.overdue"].status, "match")
 
     def test_the_combined_cad_total_and_the_margin_by_currency_are_checked_to_the_cent(self):
         healthy, _ = run_world()

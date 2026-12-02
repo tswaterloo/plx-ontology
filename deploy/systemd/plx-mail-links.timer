@@ -1,0 +1,10 @@
+# Keeps the Outlook link sidecar current: new captured mail is translated within minutes.
+[Unit]
+Description=PLX Workbench mail link translation, every 10 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

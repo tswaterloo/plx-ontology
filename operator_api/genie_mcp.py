@@ -428,7 +428,8 @@ def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
     }
 
 
-async def handle_mcp_request(request: Request, backend: Any, who: Any) -> JSONResponse:
+async def handle_mcp_request(request: Request, backend: Any, who: Any,
+                             builder: bool = False) -> JSONResponse:
     """Handle one MCP JSON-RPC 2.0 POST request for an authenticated ``Reader``."""
     try:
         body = await request.json()
@@ -521,6 +522,9 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any) -> JSONRe
         if name == "genie_run_measure":
             try:
                 res, is_error = await asyncio.to_thread(_run_measure, backend, who, args)
+                if not builder:      # the statement is the builder's, as on the dashboard list
+                    from .insights import hide_statement
+                    res = hide_statement(res)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
             except Exception as exc:
                 return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))

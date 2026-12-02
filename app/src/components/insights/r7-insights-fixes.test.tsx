@@ -462,16 +462,15 @@ describe("R7 Insights, Charts, Genie & Lineage Fixes", () => {
       />,
     );
 
-    // P2: measureView-synthesized measure tile exposes Chart / Table toggle
-    expect(screen.getByTestId("tile-view-toggle-measure_shipped")).toBeTruthy();
+    // P2: measureView-synthesized measure tile can show its rows
+    expect(screen.getByTestId("tile-chip-rows-measure_shipped")).toHaveTextContent("Show the rows");
 
     // P2: Chronological time series says "Show last 8" after clicking "Show all 12"
     fireEvent.click(screen.getByText("Show all 12"));
     expect(screen.getByText("Show last 8")).toBeTruthy();
 
     // P2: Switching to Table view hides internal row_count & unread_cells columns
-    const toggle = screen.getByTestId("tile-view-toggle-monthly_orders");
-    fireEvent.click(toggle.querySelectorAll("button")[1]);
+    fireEvent.click(screen.getByTestId("tile-chip-rows-monthly_orders"));
     const table = await screen.findByTestId("tile-table-monthly_orders");
     expect(table.textContent).not.toContain("Row count");
     expect(table.textContent).not.toContain("Unread cells");

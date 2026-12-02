@@ -678,6 +678,39 @@ class CompatTests(unittest.TestCase):
         self.assertTrue(all(800 <= n["Plan Rows"] <= 1000 for n in on_keys), on_keys)
         self.assertEqual(pg.execute("SELECT count(*) FROM sq_keys").fetchone()[0], 900)
 
+    def test_a_large_key_set_is_read_from_the_sessions_own_buffers(self):
+        """A key set past the server's 8 MB temporary-table cache is read again from the
+        session's buffers, not back from the kernel on every statement (live 12-02: 16-21
+        MB a statement, 1% held, 8.5 GB a minute across the API's sessions)."""
+        from operating.pg.sqlite_compat import PgCompatConnection
+        pg = PgCompatConnection(self.dsn)
+        self.addCleanup(pg.close)
+        sent = []
+        run = pg._run
+
+        def kept_run(cur, text, params):
+            sent.append((text, params))
+            return run(cur, text, params)
+        pg._run = kept_run
+        keys = json.dumps([f"aud:{n:07d}:{'k' * 40}" for n in range(120_000)])
+        sql = ("SELECT count(*) FROM objects WHERE audience_key IN (SELECT value FROM "
+               "json_each(:aud))")
+        pg.execute(sql, {"aud": keys}).fetchone()
+        text, params = sent[-1]
+        self.assertIn("pg_temp.sq_keys", text)
+        size = pg.execute("SELECT pg_total_relation_size('pg_temp.sq_keys')").fetchone()[0]
+        self.assertGreater(size, 8 * 1024 * 1024)     # past the server's default cache
+
+        def local_reads():
+            # the whole set, as a statement over many objects reads it (a hash of its keys)
+            plan = pg._conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*) "
+                                    "FROM pg_temp.sq_keys").fetchone()[0][0]["Plan"]
+            return plan.get("Local Read Blocks", 0), plan.get("Local Hit Blocks", 0)
+        local_reads()                                  # every block read in once
+        read, hit = local_reads()
+        self.assertEqual(read, 0)
+        self.assertGreater(hit, 8 * 1024 // 8)       # more blocks than 8 MB holds
+
     def test_repeated_distinct_lists_keep_the_key_sets_bounded(self):
         """A long-lived session that sees list after list (a new reader, a changed
         audience) never grows its key sets past the bounds: past them the sets are emptied

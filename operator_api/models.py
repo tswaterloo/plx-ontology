@@ -1307,6 +1307,24 @@ class NeedsAttention(_Model):
                     "('2 test records hidden'); null for none.")
 
 
+class PoDating(_Model):
+    """What the late count can judge, beside it (the late list's own rows: BC pilot orders and
+    orders closed here left out)."""
+    open: int = Field(ge=0, description="Open purchase orders this reader may see.")
+    undated: int = Field(ge=0, description="Of them, the ones nothing dates (no requested-by "
+                         "date, no supplier date in a confirmation or mail): never counted "
+                         "late or on time.")
+    delivered: int = Field(ge=0, description="Of them, the ones whose mail says the goods "
+                           "arrived with no receipt posted: never counted late.")
+    status_unknown: int = Field(ge=0, description="Purchase orders no record settles as open "
+                                "or closed (a Sage order Sage shows open, copies that "
+                                "disagree): not in open, never late.")
+    ship_only: int = Field(0, ge=0, description="Of the undated, the ones whose supplier's "
+                           "mail states only a ship or ready date (never a due date).")
+    words: str = Field("", description="The coverage in one sentence, as every page says it "
+                       "(``page_sql.dating_words``): Home, the late list, the Weekly review.")
+
+
 class LateList(_Model):
     """Every late purchase order this reader may see, a page at a time, longest late first
     (Home and the late-list answer show the first ones; "show all" pages the rest)."""
@@ -1320,6 +1338,10 @@ class LateList(_Model):
         None, json_schema_extra=_optional,
         description="How many more late orders are in the 'probably closed or missed in the "
                     "data' group (asked with stale=true); never hidden.")
+    dating: Optional[PoDating] = Field(
+        None, json_schema_extra=_optional,
+        description="The first page's coverage: how many open orders the late count can "
+                    "judge at all (null on later pages and the stale group).")
     as_of: Optional[str] = None
     stale_since: Optional[str] = Field(
         None, json_schema_extra=_optional,
@@ -1802,6 +1824,13 @@ class LinkedItem(_Model):
     label: str
     at: Optional[str] = None
     source: Source
+    basis: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "Why it is here: what ties it to the record (a firm link, or a mention with a "
+        "second fact), or, for a possible one, why it is not confirmed "
+        "(operating/record_evidence.py)."))
+    system_mail: bool = Field(False, json_schema_extra=_optional, description=(
+        "Sent by the mail system or an app (a delivery report, a system's notice), never "
+        "a person's message: shown with the record's documents, not its conversations."))
 
 
 class LinkRef(ObjectRef):
@@ -2175,6 +2204,18 @@ class ObjectPage(_Model):
                                     "only, never titled or cited.")
     linked_counted_all: bool = Field(True, description="False when the counts stopped at "
                                      "their page bound: each is then a lower bound.")
+    possible: list[LinkedItem] = Field(default_factory=list, json_schema_extra=_optional,
+                                       description=(
+        "Possibly related, unconfirmed: messages and files that only mention the record "
+        "(a number in their text) with no second fact (its counterparty, or a mail's day "
+        "within its life for a number no other record holds). Never its history; each says "
+        "why in basis."))
+    older_unchecked: bool = Field(False, json_schema_extra=_optional, description=(
+        "None of the linked documents read is the record's evidence and older ones were "
+        "left unread: the page says so (its history may be older), never 'no history'."))
+    left_out: int = Field(0, json_schema_extra=_optional, description=(
+        "Linked files left out as system files (code, configuration, logs, app output): "
+        "never business evidence. Counted, never listed."))
     people: Optional[list[Person]] = Field(None, description="Omitted when no people plan "
                                                              "answered for this record.")
     landed_cost: Optional[LandedCost] = None

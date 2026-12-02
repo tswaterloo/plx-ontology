@@ -14,9 +14,10 @@ from operating.tests import pg_testdb
 SETUP = """
 CREATE TABLE purchase_orders (handle text, po_number text, supplier text, days_late int,
   promised_date date, requested_date date, order_date date, status text, total numeric,
-  total_currency text, purchaser text, line_count int, withheld boolean, source_systems text,
+  total_currency text, purchaser text, line_count int, withheld text[], source_systems text,
   verdict text, pilot boolean);
 CREATE TABLE record_links (link_type text, to_handle text);
+CREATE TABLE purchase_order_lines (po_handle text, line_total numeric, line_total_currency text);
 CREATE TABLE alerts (rule text, state text, handle text);
 CREATE TABLE records (handle text, record_id text, changed_at text, first_seen text);
 """
@@ -25,7 +26,7 @@ D = "2026-01-01"
 
 def po(h, late, supplier="S", status="open", ordered="2025-12-01", requested=D, verdict="late"):
     return (h, h.upper(), supplier, late, None, requested, ordered, status, None, None, None, 1,
-            False, "bc,portal", verdict, False)
+            [], "bc,portal", verdict, False)
 
 
 class Stale(unittest.TestCase):
@@ -50,12 +51,18 @@ class Stale(unittest.TestCase):
             params.setdefault("alive", "")
         cols = pr.QUERIES[name]
         self.assertEqual(set(params), set(cols.params), name)   # every parameter named, none extra
-        return self.c.execute(cols.sql, params).fetchall()
+        cur = self.c.execute(cols.sql, params)
+        self.cols = [d.name for d in cur.description]   # read a column by its name, never its place
+        return cur.fetchall()
+
+    def handles(self, name, **params):
+        rows = self.q(name, **params)
+        return [r[self.cols.index("handle")] for r in rows]
 
     def split(self, closed="", alive=""):
         a = {"closed": closed, "alive": alive}
-        live = [r[9] for r in self.q("late_po_list", **a, limit=500, offset=0)]
-        stale = [r[9] for r in self.q("late_po_stale_list", **a, limit=500, offset=0)]
+        live = self.handles("late_po_list", **a, limit=500, offset=0)
+        stale = self.handles("late_po_stale_list", **a, limit=500, offset=0)
         self.assertEqual(self.q("late_po_count", **a)[0][0], len(live))
         self.assertEqual(self.q("late_po_stale_count", **a)[0][0], len(stale))
         return live, stale
@@ -146,15 +153,15 @@ class Stale(unittest.TestCase):
             "CREATE TABLE sales_orders (handle text, order_number text, customer text, "
             "customer_po text, order_type text, of_record boolean, days_late int, "
             "required_date date, order_date date, status text, value numeric, "
-            "value_currency text, salesperson text, line_count int, withheld boolean, "
+            "value_currency text, salesperson text, line_count int, withheld text[], "
             "source_systems text, verdict text)"
         )
         self.c.execute(
             "INSERT INTO sales_orders VALUES "
             "('so-2020', 'SO-2020', 'OldCo', 'CPO-1', 'standard', true, 2100, '2020-06-01', "
-            "'2020-05-01', 'open', 100, 'CAD', 'Rep', 1, false, 'sage', 'late'),"
+            "'2020-05-01', 'open', 100, 'CAD', 'Rep', 1, '{}', 'sage', 'late'),"
             "('so-2026', 'SO-2026', 'NewCo', 'CPO-2', 'standard', true, 10, '2026-11-01', "
-            "'2026-10-15', 'open', 200, 'CAD', 'Rep', 1, false, 'bc', 'late')"
+            "'2026-10-15', 'open', 200, 'CAD', 'Rep', 1, '{}', 'bc', 'late')"
         )
         self.assertEqual(self.c.execute(pr.QUERIES["late_order_count"].sql).fetchone()[0], 1)
         got_orders = [r[9] for r in self.c.execute(

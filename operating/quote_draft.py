@@ -670,13 +670,21 @@ def build(request: Mapping[str, Any], found: Mapping[str, Any], *, today: str,
         "tiers": [], "prices": {}, "fixed_costs": [], "options": [], "selected": None,
         "assumptions": [], "history": [], "evidence": {}, "finish": None,
     }
+    draft["price_like"] = price_like(found.get("price_like"), found.get("price_like_lines"),
+                                     selling)
     qty = dec(request.get("quantity"))
     tiers = [dec(t) for t in request.get("tiers") or []] or ([qty] if qty is not None else [])
+    if not tiers and draft["price_like"]:
+        # no quantity asked: the order sizes the customer priced like was invoiced at
+        tiers = [dec(q) for q in draft["price_like"]["quantities"]]
     draft["tiers"] = sorted({qty_text(t) for t in tiers if t is not None and t > 0},
                             key=Decimal)
     if not draft["tiers"]:
         raise QuoteRefused("no_quantity", "Say how many to quote (in the item's selling unit, "
-                                          f"{selling or 'its unit'}), or the tiers.")
+                                          f"{selling or 'its unit'}), or the tiers"
+                           + (f": {draft['price_like']['customer']['name']} has no invoice of "
+                              f"this item in {selling or 'its unit'} you may read to take them "
+                              "from." if found.get("price_like") else "."))
     po_lines = found.get("po_lines") or []
     variants = found.get("variants") or ([fm] if fm else [])
     letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -728,8 +736,90 @@ def build(request: Mapping[str, Any], found: Mapping[str, Any], *, today: str,
     return draft
 
 
+def price_like(customer: Optional[Mapping[str, Any]], lines: Optional[Sequence[Mapping[str, Any]]],
+               selling: str) -> Optional[dict[str, Any]]:
+    """The customer whose prices the quote follows (``price_like``) and its invoice lines of
+    the item in the quote's selling unit with a price, newest first, each as its record says
+    (quantity, unit, price, currency, invoice, date, handle); ``quantities``: the order sizes
+    they were invoiced at. None when no customer is named. Lines in another unit are counted
+    and left out (a case and an each are not one price)."""
+    if not customer:
+        return None
+    kept, other_unit, withheld = [], 0, 0
+    for ln in lines or ():
+        if "unit_price" in (ln.get("withheld") or ()):
+            withheld += 1   # the reader may not read it: said, never read as no invoice
+            continue
+        price, qty = dec(ln.get("unit_price")), dec(ln.get("quantity"))
+        if price is None or price <= 0 or qty is None or qty <= 0:
+            continue
+        if _s(ln.get("quantity_unit")).upper() != selling:
+            other_unit += 1
+            continue
+        kept.append({"quantity": qty_text(qty), "unit": selling, "price": unit_money(price),
+                     "currency": _s(ln.get("unit_price_currency")).upper(),
+                     "invoice": _s(ln.get("invoice_number")),
+                     "date": _iso(ln.get("invoice_date")), "handle": ln.get("handle")})
+    return {"customer": {k: customer.get(k) for k in ("name", "customer_code", "handle")},
+            "lines": kept, "other_unit": other_unit, "withheld": withheld, "on": True,
+            "quantities": sorted({ln["quantity"] for ln in kept}, key=Decimal)}
+
+
+def like_price(draft: Mapping[str, Any], tier: str) -> Optional[dict[str, Any]]:
+    """The price ``tier`` takes from the customer the quote follows: its invoice line with the
+    largest quantity at or below the tier (the size it was priced at), the newest of those;
+    in the quote's currency, converted at the draft's rate when invoiced in the other (said).
+    None: no such line (the tier is priced at the target margin, said)."""
+    like = draft.get("price_like") or {}
+    if not like.get("on"):
+        return None
+    q = Decimal(tier)
+    fit = [ln for ln in like.get("lines") or () if Decimal(ln["quantity"]) <= q]
+    if not fit:
+        return None
+    top = max(Decimal(ln["quantity"]) for ln in fit)
+    ln = next(x for x in fit if Decimal(x["quantity"]) == top)   # newest first
+    cur, price = draft["quote_currency"], Decimal(ln["price"])
+    said = (f"as {like['customer']['name']} was invoiced for {ln['quantity']} {ln['unit']} on "
+            f"{ln['invoice']} ({ln['date']})")
+    if ln["currency"] != cur:
+        rate = dec((draft.get("fx") or {}).get("rate"))
+        if ln["currency"] not in CURRENCIES or rate is None:
+            return {"price": None, "basis": said, "status": f"{ln['currency']} price, no rate "
+                                                            f"to {cur}"}
+        price = (price * rate if cur == "CAD" else price / rate).quantize(CENT, ROUND_HALF_UP)
+        said += f", {ln['price']} {ln['currency']} at {draft['fx']['rate']} CAD per USD"
+    return {"price": price, "basis": said, "line": ln}
+
+
 def assumptions(draft: Mapping[str, Any]) -> list[str]:
     out = [f"Target margin {draft['target_margin_pct']}%: {draft['margin_basis']}."]
+    like = draft.get("price_like")
+    if like:
+        who = like["customer"]["name"]
+        if not like.get("on"):
+            out.append(f"Priced at the target margin, not as {who} is (you set the margin).")
+        elif like["lines"]:
+            out.append(f"Each tier is priced as {who} was invoiced for this item at the largest "
+                       "order size at or below the tier (the newest such invoice); a tier below "
+                       f"every size they were invoiced at is priced at the target margin. "
+                       f"{who} was invoiced at: " + ", ".join(
+                           f"{ln['quantity']} {ln['unit']} {ln['price']} {ln['currency']} "
+                           f"({ln['invoice']}, {ln['date']})" for ln in like["lines"]) + ".")
+        elif like.get("withheld"):
+            out.append(f"{who}'s prices for this item are withheld from you "
+                       f"({like['withheld']} invoice lines): every tier is priced at the "
+                       "target margin.")
+        else:
+            out.append(f"{who} has no invoice of this item in "
+                       f"{(draft.get('product') or {}).get('selling_unit') or 'its unit'}: "
+                       "every tier is priced at the target margin.")
+        if like.get("withheld") and like["lines"]:
+            out.append(f"{like['withheld']} of {who}'s invoice lines of this item have their "
+                       "price withheld from you and are not used.")
+        if like.get("other_unit"):
+            out.append(f"{like['other_unit']} of {who}'s invoice lines of this item are in "
+                       "another unit and are not used.")
     fx = draft.get("fx")
     if fx:
         stale = f", {fx['age_days']} days old" if fx.get("age_days") else ""
@@ -832,9 +922,16 @@ def figures(draft: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             cost_unit = unit_cost + fixed / qty
             set_price = dec((draft.get("prices") or {}).get(t))
+            liked = like_price(draft, t) if set_price is None and opt["product"].get(
+                "item_code") == (draft.get("product") or {}).get("item_code") else None
             if set_price is not None:
                 price, how = set_price, "your price"
+            elif liked is not None and liked["price"] is not None:
+                price, how = liked["price"], liked["basis"]
+                row["source"] = {k: liked["line"][k] for k in ("invoice", "date", "handle")}
             else:
+                if liked is not None:
+                    row["price_like_status"] = liked["status"]
                 price_cad = cost_unit / (1 - target / HUNDRED)
                 if cur == "USD":
                     if rate is None:
@@ -1076,6 +1173,8 @@ def _apply_one(d: dict[str, Any], op: Mapping[str, Any], lookup: Optional[Lookup
             raise QuoteRefused("bad_margin", "A target margin is a percent from 0 to below 100.")
         d["target_margin_pct"] = qty_text(m)
         d["margin_basis"] = "the margin you set"
+        if d.get("price_like"):
+            d["price_like"] = {**d["price_like"], "on": False}
         return f"Target margin {qty_text(m)}%."
     if kind == "set_price":
         p = dec(op.get("price"))
@@ -1091,7 +1190,10 @@ def _apply_one(d: dict[str, Any], op: Mapping[str, Any], lookup: Optional[Lookup
         return f"Price {money(p)} {d['quote_currency']} for " + ", ".join(tiers) + "."
     if kind == "clear_price":
         d["prices"] = {}
-        return "Prices back to the target margin."
+        like = d.get("price_like") or {}
+        return ("Prices back to " + (f"{like['customer']['name']}'s invoiced prices where they "
+                                     "have one, else the target margin."
+                                     if like.get("on") else "the target margin."))
     if kind == "set_fx":
         basis = _s(op.get("basis"))
         rates = _need(lookup, "rates", {}) if basis != "person" else []

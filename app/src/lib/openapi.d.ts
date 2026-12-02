@@ -13175,6 +13175,8 @@ export type components = {
         LateList: {
             /** As Of */
             as_of?: string | null;
+            /** @description The first page's coverage: how many open orders the late count can judge at all (null on later pages and the stale group). */
+            dating?: components["schemas"]["PoDating"] | null;
             /** Items */
             items?: components["schemas"]["LatePo"][];
             /**
@@ -13578,6 +13580,11 @@ export type components = {
             /** At */
             at?: string | null;
             /**
+             * Basis
+             * @description Why it is here: what ties it to the record (a firm link, or a mention with a second fact), or, for a possible one, why it is not confirmed (operating/record_evidence.py).
+             */
+            basis?: string | null;
+            /**
              * Kind
              * @enum {string}
              */
@@ -13585,6 +13592,11 @@ export type components = {
             /** Label */
             label: string;
             source: components["schemas"]["Source"];
+            /**
+             * System Mail
+             * @description Sent by the mail system or an app (a delivery report, a system's notice), never a person's message: shown with the record's documents, not its conversations.
+             */
+            system_mail?: boolean;
         };
         /** LogoutResponse */
         LogoutResponse: {
@@ -14599,6 +14611,11 @@ export type components = {
             /** Late Lines */
             late_lines?: components["schemas"]["LateLine"][];
             /**
+             * Left Out
+             * @description Linked files left out as system files (code, configuration, logs, app output): never business evidence. Counted, never listed.
+             */
+            left_out?: number;
+            /**
              * Linked
              * @description Messages and documents linked to the record that this reader may open; each with its title and source.
              */
@@ -14631,10 +14648,20 @@ export type components = {
             /** Object Id */
             object_id: string;
             /**
+             * Older Unchecked
+             * @description None of the linked documents read is the record's evidence and older ones were left unread: the page says so (its history may be older), never 'no history'.
+             */
+            older_unchecked?: boolean;
+            /**
              * People
              * @description Omitted when no people plan answered for this record.
              */
             people?: components["schemas"]["Person"][] | null;
+            /**
+             * Possible
+             * @description Possibly related, unconfirmed: messages and files that only mention the record (a number in their text) with no second fact (its counterparty, or a mail's day within its life for a number no other record holds). Never its history; each says why in basis.
+             */
+            possible?: components["schemas"]["LinkedItem"][];
             /** @description A BC customer's or sales order's margin and why (the margin section). */
             profitability?: components["schemas"]["Profitability"] | null;
             /**
@@ -14993,6 +15020,45 @@ export type components = {
             new_since?: string[];
             /** Reason */
             reason?: string | null;
+        };
+        /**
+         * PoDating
+         * @description What the late count can judge, beside it (the late list's own rows: BC pilot orders and
+         *     orders closed here left out).
+         */
+        PoDating: {
+            /**
+             * Delivered
+             * @description Of them, the ones whose mail says the goods arrived with no receipt posted: never counted late.
+             */
+            delivered: number;
+            /**
+             * Open
+             * @description Open purchase orders this reader may see.
+             */
+            open: number;
+            /**
+             * Ship Only
+             * @description Of the undated, the ones whose supplier's mail states only a ship or ready date (never a due date).
+             * @default 0
+             */
+            ship_only: number;
+            /**
+             * Status Unknown
+             * @description Purchase orders no record settles as open or closed (a Sage order Sage shows open, copies that disagree): not in open, never late.
+             */
+            status_unknown: number;
+            /**
+             * Undated
+             * @description Of them, the ones nothing dates (no requested-by date, no supplier date in a confirmation or mail): never counted late or on time.
+             */
+            undated: number;
+            /**
+             * Words
+             * @description The coverage in one sentence, as every page says it (``page_sql.dating_words``): Home, the late list, the Weekly review.
+             * @default
+             */
+            words: string;
         };
         /** PoLifecycleResponse */
         PoLifecycleResponse: {

@@ -642,10 +642,11 @@ export function isEmptyNeedShell(i: HomeNeedItem): boolean {
   return !hasContent;
 }
 
-/** A job's title as a person would say it: strips internal bracketed prompt instructions and keeps the first sentence. */
+/** A job's title as a person would say it: strips internal bracketed prompt instructions and keeps the full sentence without truncating mid-word. */
 export const jobTitle = (t: string, job?: Pick<AssistJob, "summary" | "pieces">) => {
   const cleaned = stripPreparedLead(
     (t ?? "")
+      .replace(/^\s*do\s+it:\s*/i, "")
       .replace(/\s*\[(?:Systems scope:|Tone:|Prepare all required|cross-system writes)[\s\S]*?\]\s*/gi, " ")
       .replace(/\s*\[[^[\]]*(?:Prepare all required|Systems scope|Tone:|cross-system writes|ready for approval)[^[\]]*\]\s*$/gi, "")
       .replace(/\s+/g, " ")
@@ -657,17 +658,16 @@ export const jobTitle = (t: string, job?: Pick<AssistJob, "summary" | "pieces">)
     "Assist job";
   const base = cleaned || fallback;
   const s = base.split(/(?<=[.!?])\s|,\s(?=saying|with|and then)/)[0] ?? base;
-  return s.length > 96 ? `${s.slice(0, 94).trimEnd()}…` : s;
+  return s.trim();
 };
 
-/** A message's title when it has no subject: its first line that says something, never "Prepared for you: ". */
+/** A message's title when it has no subject: its first line that says something, never "Prepared for you: " and never cut off mid-word. */
 const uuidy = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i;
-const cap = (t: string) => (t.length > 90 ? `${t.slice(0, 88).trimEnd()}…` : t);
 export const itemTitle = (i: PreparedItem) => {
   const t = itemTitleFull(i);
-  if (!uuidy.test(t)) return cap(t);
+  if (!uuidy.test(t)) return t;
   const rest = t.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "").replace(/\b(request\s*id|id)\s*:?\s*$/i, "").trim();
-  return rest.length > 12 ? cap(rest) : `Request from ${formatPersonName(i.sender) || "sender"}`;
+  return rest.length > 12 ? rest : `Request from ${formatPersonName(i.sender) || "sender"}`;
 };
 const itemTitleFull = (i: PreparedItem) => {
   const subject = stripPreparedLead(i.subject);

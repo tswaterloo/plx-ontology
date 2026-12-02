@@ -1012,7 +1012,7 @@ class PageDoor(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
             self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
-            self.put_alert(c, "customer_order_late", "customer_order_late", one, late[one])
+            self.put_alert(c, "customer_order_at_risk", "customer_order_at_risk", one, late[one])
             try:
                 quality = bf.Routing(frozenset({"QUALITY"}))       # not purchasing
                 screens, reader = self.screens(FULL, routing=quality)
@@ -1031,33 +1031,33 @@ class PageDoor(unittest.TestCase):
                 ctx = SimpleNamespace(path=path, reader="r")
                 with mock.patch("operator_api.watch.view_context", return_value=ctx):
                     b = screens.briefing(reader)
-                    self.assertNotIn("customer_order_late", {g.event_type for g in b.groups})
+                    self.assertNotIn("customer_order_at_risk", {g.event_type for g in b.groups})
                     wl.WatchStore(path).add_rule("r", "late customer orders", {
                         "schema": wl.RULE_SCHEMA, "signal": {"kinds": [
-                            "late_customer_order"]}}, "late customer orders")
+                            "customer_order_at_risk"]}}, "late customer orders")
                     b = screens.briefing(reader)
                     self.assertEqual({g.event_type: g.count for g in b.groups}
-                                     .get("customer_order_late"), 1)
+                                     .get("customer_order_at_risk"), 1)
                     self.assertEqual(screens.briefing_items(
-                        reader, "customer_order_late").total, 1)
+                        reader, "customer_order_at_risk").total, 1)
                     # another reader's rule switches nothing on for this one (a fresh
                     # server: the reader's scope is kept for a screen's burst of reads)
                     screens, reader = self.screens(FULL)
                     other = SimpleNamespace(path=path, reader="someone-else")
                     with mock.patch("operator_api.watch.view_context", return_value=other):
-                        self.assertNotIn("customer_order_late",
+                        self.assertNotIn("customer_order_at_risk",
                                          {g.event_type for g in screens.briefing(reader).groups})
             finally:
                 c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_late')")
+                          "('lot_on_hold', 'customer_order_at_risk')")
                 c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_late')")
+                          "('lot_on_hold', 'customer_order_at_risk')")
 
     def test_alerts_switch_suggestion_cards_are_the_alerts_home_lists(self):
         """PLX_ALERTS_SQL=1: the suggestion cards are made from the reader's open SQL
         alerts of the suggestion types, so each card's subject is a late PO Home lists for
         that reader (FULL, OPS without the finance-marked ones, NOBODY none); a type off
-        for the reader (customer_order_late) or no suggestion (lot_on_hold) never; nothing
+        for the reader (customer_order_at_risk) or no suggestion (lot_on_hold) never; nothing
         routed, nothing; a stale rule is not complete; a failed read is unavailable."""
         import psycopg
         from operating import briefing as bf
@@ -1076,18 +1076,22 @@ class PageDoor(unittest.TestCase):
         with psycopg.connect(self.dsn, autocommit=True) as c, \
                 mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
             self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
-            self.put_alert(c, "customer_order_late", "customer_order_late", one, late[one])
+            self.put_alert(c, "customer_order_at_risk", "customer_order_at_risk", one, late[one])
+            # customer_order_late is on by default and a suggestion type: its rule has run
+            # and found nothing for this reader's rows
+            c.execute(f"INSERT INTO {bv.SCHEMA}.alert_runs (rule, run_at, status, ok_at) "
+                      "VALUES ('customer_order_late', now(), 'ok', now()) "
+                      "ON CONFLICT (rule) DO UPDATE SET ok_at = now(), status = 'ok'")
             try:
                 for actor in (FULL, OPS, NOBODY):
                     with self.subTest(actor=sorted(actor.principals)):
                         handles, _ = self.alerts(actor)
                         screens, reader = self.screens(actor)
                         out = ps.alert_suggestion_items(screens, reader, sug.KIND_OF_TYPE)
-                        # every page-path rule is current; the mail rule (no comms door
-                        # here) is said unavailable, so the list is never called complete
+                        # every page-path rule is current and no mail rule is a suggestion
+                        # type any more (vendor_no_reply: measured 1 of 6), so it is complete
                         self.assertEqual((out["status"], out["complete"],
-                                          out["unavailable_types"]),
-                                         ("read", False, ["vendor_no_reply"]))
+                                          out["unavailable_types"]), ("read", True, []))
                         items = out["items"]
                         self.assertEqual({i["event_type"] for i in items},
                                          {"po_late"} if handles else set())
@@ -1123,14 +1127,18 @@ class PageDoor(unittest.TestCase):
                 self.assertEqual((out["status"], out["complete"]), ("unavailable", False))
                 # a suggested type this path cannot show (a mail rule) is said unavailable
                 screens, reader = self.screens(FULL)
-                out = ps.alert_suggestion_items(screens, reader, {"vendor_no_reply"})
+                from operating import alert_kinds as ak
+                real = ak.suggested
+                with mock.patch.object(ak, "suggested",
+                                       lambda t: t == "vendor_no_reply" or real(t)):
+                    out = ps.alert_suggestion_items(screens, reader, {"vendor_no_reply"})
                 self.assertEqual((out["items"], out["complete"], out["unavailable_types"]),
                                  ([], False, ["vendor_no_reply"]))
             finally:
                 c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_late')")
+                          "('lot_on_hold', 'customer_order_at_risk')")
                 c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_late')")
+                          "('lot_on_hold', 'customer_order_at_risk', 'customer_order_late')")
                 al.run(self.dsn, rules, schema=bv.SCHEMA, owners={})
 
     def test_at_risk_card_is_visible_through_the_page_door_and_follows_the_exclusion(self):

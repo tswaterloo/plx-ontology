@@ -73,11 +73,12 @@ import {
   type ActedStatus,
   type Sel,
 } from "../../_core/data";
+import { useDraftOnOpen } from "../../_core/draft-on-open";
 import type { ItemDecisionMeta } from "../../_core/run";
 import { startJob } from "../../_core/search";
 import { itemTrail, jobTrail, type Entry } from "../../_core/trail";
 import { buildItemGlassBox, buildPieceGlassBox, externalOpenLabel, Inline, Item, Piece, Rich, stripInternalIds, Trail } from "../parts";
-import { useW, Who } from "../shell";
+import { ASSIST_FOCUS_NEEDS_EVENT, publishAssistReady, useW, Who } from "../shell";
 import { Glass, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "../glass";
 import { actionVerb, dueLabel, foldConversations, linkedJobLabel, orderNeeds, rowOf, Triage, type TRow } from "./triage";
 import { leaveDraftOk } from "@/lib/unsaved-draft";
@@ -202,9 +203,15 @@ function WAssistInner() {
   const isDesktop = useIsDesktop();
   const searchParams = useSearchParams();
   const [readOnly, setReadOnly] = useState(false);
+  const [vaKey, setVaKey] = useState("");
   useEffect(() => {
-    setReadOnly(Boolean(viewingAs()));
-    return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
+    const syncVa = () => {
+      const v = viewingAs();
+      setReadOnly(Boolean(v));
+      setVaKey(v?.key ?? "");
+    };
+    syncVa();
+    return onViewingAs(syncVa);
   }, []);
   const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
 
@@ -322,6 +329,26 @@ function WAssistInner() {
     () => [...readyDraftRows, ...readySuggestionRows],
     [readyDraftRows, readySuggestionRows],
   );
+  // Keep the sidebar Assist badge synced in 0ms to the exact Needs you count (including
+  // after dismiss / snooze / approve / undo and in View-As mode).
+  useEffect(() => {
+    if (!a.jobs.loading && !a.items.loading && !a.jobs.error && !a.items.error) {
+      if (typeof publishAssistReady === "function") {
+        publishAssistReady(vaKey, readyAllRows.length);
+      }
+    }
+  }, [a.jobs.loading, a.items.loading, a.jobs.error, a.items.error, vaKey, readyAllRows.length]);
+  // Clicking Assist in the sidebar while already on /assist jumps straight back to Needs you.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusNeeds = () => {
+      setTab("ready");
+      setReadySub("all");
+      setCursor(0);
+    };
+    window.addEventListener(ASSIST_FOCUS_NEEDS_EVENT, onFocusNeeds);
+    return () => window.removeEventListener(ASSIST_FOCUS_NEEDS_EVENT, onFocusNeeds);
+  }, [setTab]);
   const waitingRows = useMemo<TRow[]>(
     () => foldConversations(a.waitingItems.map((i) => rowOf({ item: i, linkedJob: a.jobFor(i.item_id) }, "task"))),
     [a.waitingItems, a.jobFor],
@@ -365,7 +392,7 @@ function WAssistInner() {
   useEffect(() => {
     if (!isDesktop || TOOLS.includes(tab as ToolTab) || (tab === "history" && historySub === "activity")) return;
     if (seq.length === 0) {
-      if (open && !(open.kind === "job" && a.job(open.id)) && !(open.kind === "item" && a.item(open.id))) {
+      if (open && !jobParam && !itemParam) {
         setOpen(null);
       }
       return;
@@ -972,8 +999,13 @@ export function formatAssistStaleBanner(reason: string | null | undefined, stale
   const cleanReason = humanizeIsoTimestamps(String(reason ?? "").trim())
     .trim()
     .replace(/\.+$/, "");
-  const base = cleanReason ? `Not fully up to date: ${cleanReason}.` : "Not fully up to date.";
   const checkedRaw = staleSince ? humanizeIsoTimestamps(at(staleSince)).trim() : "";
+  // Avoid repeating the exact same timestamp twice ("the matters were last re-checked 11:34 AM ET. Last checked Dec 2, 11:34 a.m.")
+  if (checkedRaw && /^the matters were last re-checked\b/i.test(cleanReason)) {
+    const checked = checkedRaw.endsWith(".") ? checkedRaw : `${checkedRaw}.`;
+    return `Not fully up to date: Last checked ${checked}`.replace(/\.{2,}/g, ".");
+  }
+  const base = cleanReason ? `Not fully up to date: ${cleanReason}.` : "Not fully up to date.";
   const checked = checkedRaw ? ` Last checked ${checkedRaw.endsWith(".") ? checkedRaw : `${checkedRaw}.`}` : "";
   return `${base}${checked}`.replace(/\.{2,}/g, ".");
 }
@@ -1070,31 +1102,16 @@ function JobChecklist({
 }
 
 function ExecutiveSummary({ text }: { text: string }) {
-  const [expanded, setExpanded] = useState(false);
   const clean = stripInternalIds(text).trim();
   if (!clean) return null;
-  const isLong = clean.length > 155 || clean.includes("\n");
   return (
     <div
-      className="flex items-start justify-between gap-2 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)]/60 px-3.5 py-2"
+      className="flex items-start justify-between gap-2 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)]/60 px-3.5 py-2.5"
       data-testid="assist-exec-summary"
     >
-      <div className={`min-w-0 flex-1 text-[13.5px] leading-[19px] text-[var(--w-ink-2)] ${expanded ? "" : "line-clamp-2"}`}>
-        {expanded ? (
-          <Rich text={clean} className="!text-[13.5px] !leading-[19px] !text-[var(--w-ink-2)]" />
-        ) : (
-          <Inline text={clean.replace(/\s*\n+\s*/g, " ")} />
-        )}
+      <div className="min-w-0 flex-1 text-[13.5px] leading-[19px] text-[var(--w-ink-2)]">
+        <Rich text={clean} className="!text-[13.5px] !leading-[19px] !text-[var(--w-ink-2)]" />
       </div>
-      {isLong && (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="shrink-0 text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
-        >
-          {expanded ? "Less" : "More"}
-        </button>
-      )}
     </div>
   );
 }
@@ -1603,6 +1620,7 @@ function DetailContent({
   const job = open.kind === "job" ? a.job(open.id) : null;
   const item = open.kind === "item" ? a.item(open.id) : null;
   const suggestion = open.kind === "suggestion" ? a.suggestion(open.id) : null;
+  const draftOnOpen = useDraftOnOpen(isHistory || readOnly ? null : item);
   const actedEntry = item ? a.historyItems.find((h) => h.item.item_id === item.item_id) ?? null : null;
   const steps = a.steps[open.id];
 
@@ -1809,6 +1827,7 @@ function DetailContent({
     <div
       className="flex min-h-0 flex-1 flex-col"
       onKeyDown={(e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         if ((e.target as HTMLElement).closest("input,textarea,select")) return;
         if (e.key === "j") {
           e.preventDefault();
@@ -1820,28 +1839,59 @@ function DetailContent({
         }
       }}
     >
-      <div className="px-5 pt-3.5">
-        <div className="flex items-start justify-between gap-2">
+      <div className="px-5 pt-3.5" data-testid="assist-detail-meta-strip">
+        <div className="flex items-start justify-between gap-3">
           <h2
-            className="min-w-0 flex-1 text-[18px] leading-[24px] font-bold tracking-[-0.015em] text-[var(--w-ink)]"
+            className="min-w-0 flex-1 text-[17.5px] leading-[23px] font-bold tracking-[-0.015em] text-[var(--w-ink)]"
             data-testid="assist-detail-title"
           >
             {heading}
           </h2>
-          {onClose && (
-            <button type="button" aria-label="Close" onClick={onClose} className="btn btn-quiet btn-sm shrink-0 !px-1.5">
-              <X className="size-4" />
+          <div className="flex shrink-0 items-center gap-1 pt-0.5">
+            <Link
+              href="/ask?port=1"
+              data-testid="assist-open-in-ask"
+              onClick={handleOpenInAsk}
+              className="btn btn-sm !h-7 !px-2 inline-flex items-center gap-1 !text-[12px]"
+              title="Open this item in Ask with full context"
+            >
+              <span>Open in Ask</span>
+              <ArrowUpRight className="size-3.5" aria-hidden />
+            </Link>
+            <button
+              type="button"
+              aria-label="Previous (K)"
+              title="Previous (K)"
+              onClick={() => move(-1)}
+              disabled={idx <= 0}
+              className="btn btn-sm !h-7 !px-1.5"
+            >
+              <ChevronUp className="size-3.5" />
             </button>
-          )}
+            <button
+              type="button"
+              aria-label="Next (J)"
+              title="Next (J)"
+              onClick={() => move(1)}
+              disabled={idx < 0 || idx >= count - 1}
+              className="btn btn-sm !h-7 !px-1.5"
+            >
+              <ChevronDown className="size-3.5" />
+            </button>
+            {onClose && (
+              <button type="button" aria-label="Close" onClick={onClose} className="btn btn-quiet btn-sm shrink-0 !h-7 !w-7 justify-center !px-0">
+                <X className="size-4" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Sleek 1-line metadata strip + right-aligned compact actions */}
+        {/* Clean 1-line metadata strip */}
         <div
-          className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
-          data-testid="assist-detail-meta-strip"
+          className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[18px] text-[var(--w-ink-2)]"
         >
           <div
-            className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[18px] text-[var(--w-ink-2)]"
+            className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1"
             data-testid={job ? "assist-job-meta" : item ? "assist-item-meta" : "assist-suggestion-meta"}
           >
             {job && (
@@ -1880,10 +1930,14 @@ function DetailContent({
               <>
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--w-ink)]">
                   <Who name={item.sender} channel={item.channel === "teams" ? "teams" : item.channel === "system" ? "system" : "mail"} />
-                  <span>{formatPersonName(item.sender) || (item.message_mine ? "Your own message" : "System")}</span>
+                  <span>{formatPersonName(item.sender) || (item.message_mine ? "Your own message" : "Record check")}</span>
                 </span>
-                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                <span>{item.channel === "teams" ? "Teams" : item.channel === "system" ? "System" : "Email"}</span>
+                {item.channel !== "system" && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span>{item.channel === "teams" ? "Teams" : "Email"}</span>
+                  </>
+                )}
                 <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
                 <span className="num text-[var(--w-ink-3)]">{at(item.created_at)}</span>
                 {(() => {
@@ -1937,39 +1991,6 @@ function DetailContent({
                 )}
               </>
             )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1">
-            <Link
-              href="/ask?port=1"
-              data-testid="assist-open-in-ask"
-              onClick={handleOpenInAsk}
-              className="btn btn-sm !h-7 !px-2 inline-flex items-center gap-1 !text-[12px]"
-              title="Open this item in Ask with full context"
-            >
-              <span>Open in Ask</span>
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-            <button
-              type="button"
-              aria-label="Previous (K)"
-              title="Previous (K)"
-              onClick={() => move(-1)}
-              disabled={idx <= 0}
-              className="btn btn-sm !h-7 !px-1.5"
-            >
-              <ChevronUp className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label="Next (J)"
-              title="Next (J)"
-              onClick={() => move(1)}
-              disabled={idx < 0 || idx >= count - 1}
-              className="btn btn-sm !h-7 !px-1.5"
-            >
-              <ChevronDown className="size-3.5" />
-            </button>
           </div>
         </div>
 
@@ -2103,6 +2124,18 @@ function DetailContent({
                         <RotateCcw className="size-3.5" />
                         {actedEntry.status === "snoozed" ? "Un-snooze" : "Reopen"}
                       </button>
+                    )}
+                  </div>
+                )}
+                {draftOnOpen.state !== "idle" && (
+                  <div className="well flex flex-wrap items-center justify-between gap-3 px-4 py-2.5" role="status" data-testid="draft-on-open">
+                    <p className="text-[14px] text-[var(--w-ink-2)]">
+                      {draftOnOpen.state === "preparing"
+                        ? `Preparing the draft (${draftOnOpen.elapsed}s). It shows here when it is ready; nothing is sent.`
+                        : draftOnOpen.note}
+                    </p>
+                    {draftOnOpen.state === "failed" && !readOnly && (
+                      <button type="button" className="btn btn-sm" onClick={draftOnOpen.again}>Ask again</button>
                     )}
                   </div>
                 )}

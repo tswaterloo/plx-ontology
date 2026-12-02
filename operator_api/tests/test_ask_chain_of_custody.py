@@ -235,3 +235,47 @@ class SystemFromTheRowsTests(unittest.TestCase):
                    ["currency", "total", "source_systems"], "sales_invoices")
         whole = ae.evidence_items([agg], answer=ae.Answered("", "Total 5.00 CAD."), environ={})
         self.assertEqual([i["system"] for i in whole], ["Sage"])
+
+
+class LiveSystemOfRecordTests(unittest.TestCase):
+    """12-02 walk: a receivables answer cited 19 "Business Central" customers (the test company)
+    with BC links, but every balance is Sage's. A record whose merged ``source_systems`` names
+    Sage is Sage's: named so, opened on the app's page, no BC link; one with no Sage copy stays BC,
+    and a failed lookup leaves the item as read."""
+    BC1 = "bc://production/fbd2ba74/customers/aaa@v1"      # two BC companies hold the one customer
+    BC2 = "bc://production/ca41a27f/customers/bbb@v1"
+    BC3 = "bc://production/fbd2ba74/customers/ccc@v1"      # a BC-only customer
+
+    def _events(self):
+        cols = ["customer_code", "customer", "amount_due", "customer_handle", "source_systems"]
+        rows = [["A1TEXT11", "A1 American", "5.00", self.BC1, "sage"],
+                ["A1TEXT11", "A1 American", "6.00", self.BC2, "sage"],
+                ["ZZBC01", "BC Only Ltd", "7.00", self.BC3, "sage"]]
+        return [_sql("sql://" + "d" * 20, rows, cols, "customer_balances")]
+
+    @staticmethod
+    def _systems(record_type, handles):
+        known = {"bc://production/fbd2ba74/customers/aaa@v1": ("bc,filemaker,portal,sage", "A1TEXT11"),
+                 "bc://production/ca41a27f/customers/bbb@v1": ("bc,filemaker,portal,sage", "A1TEXT11"),
+                 "bc://production/fbd2ba74/customers/ccc@v1": ("bc", "ZZBC01")}
+        return {h: known[h] for h in handles if h in known}
+
+    def test_a_customer_sage_also_holds_is_sage_and_opens_the_app_page_once(self):
+        shown = "A1TEXT11 owes 11.00 and ZZBC01 7.00."
+        got = ae.evidence_items(self._events(), answer=ae.Answered("", shown), environ={},
+                                record_systems=self._systems)
+        a1 = next(i for i in got if "A1TEXT11" in i["title"])
+        self.assertEqual((a1["system"], a1["open_url"]), ("Sage", "/customer/A1TEXT11"))
+        self.assertIsNone(a1["external_url"])
+        self.assertIn("Sage 300", a1["no_link"])
+        self.assertEqual(sum(1 for i in got if "A1TEXT11" in i["title"]), 1)    # two BC copies, one record
+        other = next(i for i in got if "ZZBC01" in i["title"])
+        self.assertNotEqual(other["system"], "Sage")                         # no Sage copy: as read
+
+    def test_a_failed_lookup_leaves_the_items_as_read(self):
+        def broken(record_type, handles):
+            raise OSError("db gone")
+        got = ae.evidence_items(self._events(), answer=ae.Answered("", "A1TEXT11 owes 11.00."),
+                                environ={}, record_systems=broken)
+        self.assertTrue(got)
+        self.assertTrue(all(i["open_url"] != "/customer/A1TEXT11" for i in got))

@@ -21,6 +21,8 @@ from operator_api import test_records
 
 BC = "bc://production/c/purchaseOrders/p1@e1"
 MAIL = "graph-mail://box/m1@c1"
+EVIDENCE = {"shown": "evidence", "basis": "linked by the systems' own records",
+            "tier": "verified", "system_mail": False}
 
 
 class Access:
@@ -68,7 +70,7 @@ def page(**extra):
             "timeline": {"events": [{"event_type": "po.posted", "at": "2026-07-07",
                                      "citation": BC}, "not an event"]},
             "documents": {"result": {"documents": [{"title": "Invoice", "citation": MAIL,
-                                                    "openable": True},
+                                                    "openable": True, "evidence": EVIDENCE},
                                                    {"title": "x", "citation": 7}]}},
             "around": {"hops": [{"result": {"objects": [
                 {"object_id": "PurchaseOrderLine:bc.purchase_order_lines:{\"id\":\"l1\"}",
@@ -96,7 +98,7 @@ class RecordPage(unittest.TestCase):
         portal = "api://portal/orders/9@v1"
         sage = "sage://ap/inv/4@v1"
         got = be._page_model(Backend(), View(), page(documents={"result": {"documents": [
-            {"title": "Invoice", "citation": MAIL, "openable": True},
+            {"title": "Invoice", "citation": MAIL, "openable": True, "evidence": EVIDENCE},
             {"title": "Severance terms for J. Doe", "subject": "Private", "citation": hidden,
              "openable": False, "not_openable_reason": "this record's own permissions "
              "do not admit you"},
@@ -116,14 +118,60 @@ class RecordPage(unittest.TestCase):
 
     def test_the_count_comes_from_every_page_of_linked_documents(self):
         # the workspace's count over all pages wins over the first page's marks
-        docs = [{"title": f"Mail {i}", "citation": f"graph-mail://box/m{i}@c", "openable": True}
-                for i in range(25)]
+        docs = [{"title": f"Mail {i}", "citation": f"graph-mail://box/m{i}@c", "openable": True,
+                 "evidence": EVIDENCE} for i in range(25)]
         got = be._page_model(Backend(), View(), page(documents={
             "result": {"documents": docs},
             "withheld": {"not_permitted": 41, "not_available": 3, "complete": False}}))
         self.assertEqual(len(got.linked), 20)
         self.assertEqual((got.linked_withheld, got.linked_unavailable,
                           got.linked_counted_all), (41, 3, False))
+
+    def test_only_a_records_evidence_is_its_history(self):
+        # 12-02 owner: a PO page's history was sync logs, app screenshots and bounces, all
+        # undated. Evidence (plx.documents' verdict) is history, dated by the document's own
+        # day; a mention with no second fact is possibly related, with why; a system file is
+        # counted, never listed; a document nobody judged is never history
+        def doc(n, shown, **extra):
+            return {"title": f"Doc {n}", "citation": f"graph-mail://box/d{n}@c",
+                    "openable": True, "date": f"2026-10-0{n}T12:00:00Z",
+                    "evidence": {"shown": shown, "basis": f"why {n}", "tier": "lead",
+                                 "system_mail": False, **extra}}
+        unjudged = {"title": "Doc 5", "citation": "graph-mail://box/d5@c", "openable": True}
+        got = be._page_model(Backend(), View(), page(documents={"result": {"documents": [
+            doc(1, "evidence"), doc(2, "possible"), doc(3, "left_out"),
+            doc(4, "evidence", system_mail=True), unjudged]}}))
+        self.assertEqual([(i.label, i.at, i.basis, i.system_mail) for i in got.linked],
+                         [("Doc 1", "2026-10-01T12:00:00Z", "why 1", False),
+                          ("Doc 4", "2026-10-04T12:00:00Z", "why 4", True)])
+        self.assertEqual([(i.label, i.basis) for i in got.possible],
+                         [("Doc 2", "why 2"),
+                          ("Doc 5", "its link to this record was not checked")])
+        self.assertEqual(got.left_out, 1)
+        self.assertNotIn("Doc 3", got.model_dump_json())
+        self.assertFalse(got.older_unchecked)
+        # none of what was read is evidence and older pages were left unread: said
+        older = be._page_model(Backend(), View(), page(documents={"result": {
+            "documents": [doc(2, "possible")], "older_unchecked": True}}))
+        self.assertTrue(older.older_unchecked)
+        self.assertEqual(older.linked, [])
+
+    def test_older_evidence_is_listed_and_unread_pages_are_said(self):
+        # the newest page holds no evidence: an older page's evidence is listed after it;
+        # none anywhere and pages left unread: older_unchecked, never "no history"
+        from types import SimpleNamespace
+        from operator_api.workspace.object_workspace import ObjectWorkspace
+        ws = SimpleNamespace(_mark_documents=lambda result, counts: None)
+        new = {"documents": [{"citation": "m1", "evidence": {"shown": "possible"}}]}
+        old = {"documents": [{"citation": "m2", "evidence": {"shown": "evidence"}},
+                             {"citation": "m3", "evidence": {"shown": "possible"}}]}
+        got = ObjectWorkspace._documents_marked(ws, [new, old, {"left": True}])["result"]
+        self.assertEqual([d["citation"] for d in got["documents"]], ["m1", "m2"])
+        self.assertFalse(got["older_unchecked"])
+        got = ObjectWorkspace._documents_marked(ws, [dict(new), {"left": True}])["result"]
+        self.assertTrue(got["older_unchecked"])
+        got = ObjectWorkspace._documents_marked(ws, [dict(new), {"left": False}])["result"]
+        self.assertFalse(got["older_unchecked"])
 
     def test_a_bc_records_company_is_said_first_and_cited(self):
         # C-07: a BC number recurs across companies; the page says which one, from the

@@ -151,7 +151,7 @@ class Jobs(unittest.TestCase):
             return type("S", (), {"handle": handle, "system": "Email", "label": "Email", "title": "Key model",
                                   "fields": {"sender": "Ricardo Savelli"}, "as_of": "2026-11-26T16:17:00+00:00",
                                   "text": "Hi. Please choose 1A or 2A before I build.", "external_url": None,
-                                  "external_label": None})()
+                                  "external_label": None, "copy_note": None})()   # every SourceView field
 
         self.backend.source = source
         got = self.client(OWNER).get(f"/api/assist/jobs/{jid}/pieces/1/evidence")

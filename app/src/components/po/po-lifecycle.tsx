@@ -177,7 +177,12 @@ export function LifecycleOfPo({ po, showUpdates = true }: { po: LifecyclePo; sho
 }
 
 /** The lifecycle of the PO(s) a number names, read once per page (`custodyExtra` draws it on the rail). */
-export function usePoLifecycle(poNumber: string | null): { data: PoLifecycle | null; error: string | null; retry: () => void } {
+/**
+ * The lifecycle of the POs carrying `poNumber` that `own` keeps: a number repeats across
+ * suppliers and systems (PO100439 is an Actera order and an MMP International draft), so a
+ * record page keeps only its own order's, never another's steps on its custody line.
+ */
+export function usePoLifecycle(poNumber: string | null, own?: (po: LifecyclePo) => boolean): { data: PoLifecycle | null; error: string | null; retry: () => void } {
   const [data, setData] = useState<PoLifecycle | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [n, setN] = useState(0);
@@ -191,10 +196,11 @@ export function usePoLifecycle(poNumber: string | null): { data: PoLifecycle | n
         // an answer of another shape is said, never drawn (the record page stays whole)
         if (!d || !Array.isArray(d.items) || !d.items.every((p) => Array.isArray(p?.steps) && Array.isArray(p?.updates)))
           setError("The lifecycle came back in a form this page cannot read.");
-        else setData(d);
+        else setData(own ? { ...d, items: d.items.filter(own) } : d);
       })
       .catch((e) => !ctl.signal.aborted && setError(plainError(e)));
     return () => ctl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `own` is read when the answer lands
   }, [poNumber, n]);
   return { data, error, retry: useCallback(() => setN((x) => x + 1), []) };
 }

@@ -160,10 +160,10 @@ export function itemTrail(item: PreparedItem, extra: Step[] = []): Entry[] {
       tone: "done",
     });
   }
-  const memoryLines = [
-    ...(used?.memory ?? []).map((m) => m.text).filter((t): t is string => Boolean(t && t.trim())),
-    ...(used?.related ?? []).map((r) => r.text).filter((t): t is string => Boolean(t && t.trim())),
-  ];
+  // only what changed the draft (``memory``): entries the preparer merely read for it
+  // (``related``) are not preferences the draft was written with (12-02: "I prefer answers with
+  // the PO number first" under a Teams reply about encryption documents)
+  const memoryLines = (used?.memory ?? []).map((m) => m.text).filter((t): t is string => Boolean(t && t.trim()));
   if (memoryLines.length > 0) {
     out.push({
       key: "mem",

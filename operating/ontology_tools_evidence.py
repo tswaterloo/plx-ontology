@@ -229,6 +229,9 @@ STORE_DOCUMENT_FAMILIES = tuple(f for f in DOCUMENT_FAMILIES if f != "original")
 MAX_EDGES = 100
 MAX_NEAR_MISSES = 20
 MAX_GAPS = 20
+# the statement limit of a page's document-evidence read (``_judge_evidence``): a lock wait,
+# never a cut of what is judged
+EVIDENCE_MS = 10000
 MAX_MENTIONS = 50
 # A listed document shows this many of its mentions (``summarise_mentions``); the rest are
 # counted in its ``mention_summary`` and paged with ``mention_offset`` (a page whose
@@ -1852,6 +1855,8 @@ class EvidenceTools:
         more = offset + limit < total
         cursor = (ot._write_cursor(offset + limit, scope_info["at"], fingerprint, mode)
                   if more else None)
+        if arguments.get("object_id") and page:
+            self._judge_evidence(str(arguments["object_id"]), page)
         stored = [doc for doc in page if "_object" in doc]
         if stored and not ontology_tools_policy.page_mentions_skipped():
             # Bounded: mention spans (some re-read through the citation reader) are
@@ -1905,6 +1910,40 @@ class EvidenceTools:
             result["withheld"] = {"properties": None, "objects": None, "reason": "audience"}
         return self._fit(result, "documents", lambda returned: ot._write_cursor(
             offset + returned, scope_info["at"], fingerprint, mode))
+
+    def _judge_evidence(self, root: str, page: Sequence[dict[str, Any]]) -> None:
+        """Each listed document's ``evidence`` about ``root`` (``operating.record_evidence``:
+        the record's evidence, a possible one, or left out, and why), read on the Postgres
+        store in one read-only transaction. A store with no Postgres judges nothing (no
+        ``evidence``: a caller shows such a document as unconfirmed); a read that fails says
+        so on every document, logged, never as evidence."""
+        from operating import record_evidence
+        from operating.page_reads import pool_for
+        conn = self.store.conn
+        dsn = getattr(conn, "dsn", None)
+        if getattr(conn, "postgres", False) is not True or not isinstance(dsn, str):
+            return
+        try:
+            # the page pool's own connection: never the store's live one, whose lock every
+            # other read of the host waits on
+            with pool_for(dsn).connection() as pg:
+                with pg.transaction():
+                    pg.execute("SET TRANSACTION READ ONLY")
+                    pg.execute(f"SET LOCAL statement_timeout = {EVIDENCE_MS}")
+                    verdicts = record_evidence.assess(pg, root, page)
+        except Exception as exc:  # noqa: BLE001 - said on every document, logged
+            import logging
+            logging.getLogger(__name__).warning("document evidence for %s not judged: %s",
+                                                root, type(exc).__name__)
+            verdicts = {}
+            why = f"its link to this record could not be checked ({type(exc).__name__})"
+            for doc in page:
+                doc["evidence"] = {"shown": record_evidence.POSSIBLE, "basis": why,
+                                   "tier": None, "system_mail": False}
+        for doc in page:
+            got = verdicts.get(doc.get("citation"))
+            if got is not None:
+                doc["evidence"] = got.as_dict()
 
     def _before_first_capture(self, sources: Sequence[str], info: Mapping[str, Any]
                               ) -> list[dict[str, Any]]:

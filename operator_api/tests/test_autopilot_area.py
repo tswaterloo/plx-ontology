@@ -1820,6 +1820,64 @@ class ReplyFromLine(unittest.TestCase):
         self.assertEqual(got.status_code, 200, got.text)
         self.assertFalse(got.json()["decision"]["sent"])
 
+    def _chat_item(self) -> str:
+        """A Teams card drafted from the last line alone, its sender's run (links) in the capture."""
+        import sqlite3
+        root = Path(self.backend.autopilot_queue).parent.parent
+        (root / "teams-capture").mkdir(exist_ok=True)
+        conn = sqlite3.connect(root / "teams-capture" / "capture.db")
+        conn.execute("CREATE TABLE versions (kind TEXT, unit TEXT, path TEXT, payload TEXT, superseded_at TEXT)")
+        unit = "teams:chat:19:rishi@thread.v2"
+        who = {"user": {"id": "bbbb", "display_name": "Rishi"}}
+        for mid, at, body, html in (
+                ("1", "2026-11-27T09:55:00Z", "Encryption guide",
+                 '<p><a href="https://docs.example/kms.html">Encryption guide</a></p>'),
+                ("2", "2026-11-27T09:56:00Z", "Kindly go through these", "<p>Kindly go through these</p>")):
+            conn.execute("INSERT INTO versions VALUES ('teams_chat', ?, ?, ?, NULL)", (unit, "p" + mid, json.dumps(
+                {"row": {"kind": "chat_message", "id": mid, "created_at": at, "from": who, "message_type": "message",
+                         "body_text": body, "body_content": html, "body_content_type": "html", "attachments": []}})))
+        conn.commit()
+        conn.close()
+        item = self.card("ap_chat_stale", OWNER[1])
+        prepared = item["body"]["prepared"]
+        prepared.pop("your_call")
+        prepared.pop("draft", None)
+        prepared["kind"] = "reply"
+        prepared["message"] = {"text": "Kindly go through these"}
+        prepared["teams_draft"] = {"channel": "teams", "conversation": unit, "post": False, "body":
+                                   "Nothing came through with your message. Could you resend it?"}
+        item["body"]["happened"] = {"channel": "teams", "event_type": "message.received", "sender": "bbbb",
+                                    "sender_name": "Rishi", "snippet": "Kindly go through these",
+                                    "object_id": 'TeamsChatMessage:gen.teams.chat_messages:{"chat_id":"19:rishi@thread.v2","id":"2"}'}
+        q = ap.Queue(self.backend.autopilot_queue)
+        with q.conn:
+            q.add_item(item)
+        q.close()
+        return "ap_chat_stale"
+
+    def test_a_draft_written_without_the_senders_run_is_withheld_and_written_again_on_open(self) -> None:
+        # 12-02 walk: Rishi shared three links, then wrote "Kindly go through these"; the draft asked him to resend
+        item_id = self._chat_item()
+        owner = self.client(OWNER)
+        self.backend.autopilot_people = type("ChatPeople", (self.People,), {"unit_clear": lambda self, unit: True})()
+        listed = {i["item_id"]: i for i in owner.get("/api/autopilot/drafts").json()["items"]}
+        card = listed[item_id]
+        self.assertEqual(card["plan_status"], "stale")
+        self.assertEqual(card["body"], "")                                   # the old draft is never shown
+        self.assertIn("https://docs.example/kms.html", card["message"])      # what they wrote: the run, links in
+        self.assertIn("Kindly go through these", card["message"])
+        self.backend.autopilot_writer, model = self.writer("Will do; I'll go through the encryption guide.")
+        got = owner.post(f"/api/autopilot/items/{item_id}/draft")
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertIn("https://docs.example/kms.html", model.prompts[0])     # the new draft read the links
+        after = {i["item_id"]: i for i in owner.get("/api/autopilot/drafts").json()["items"]}[item_id]
+        self.assertEqual(after["body"], "Will do; I'll go through the encryption guide.")
+        self.assertNotEqual(after.get("plan_status"), "stale")
+        # a draft already written from everything is nothing to write again
+        again = owner.post(f"/api/autopilot/items/{item_id}/draft")
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(owner.post("/api/autopilot/items/ap_card/draft").status_code, 409)
+
     def test_a_model_reply_is_rewritten_from_a_line_and_never_shows_its_material(self) -> None:
         q = ap.Queue(self.backend.autopilot_queue)
         item = self.card("ap_redo", OWNER[1])

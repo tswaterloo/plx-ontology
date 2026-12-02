@@ -11,7 +11,7 @@ import { fileDay, fileListNote, fileOpenHref, isInlineSignatureImage } from "@/c
 
 type Doc = FileHit & { to?: string[] | null; external_url?: string | null; external_label?: string | null };
 
-/** "Sent 12 Nov 2026 by Maria Hernandez to lhardwick@mayfairclubs.com and 1 more". */
+/** "Sent 12 Nov 2026 by Maria Hernandez to lhardwick@mayfairclubs.com, ana@mayfairclubs.com": every recipient. */
 export function sentLine(f: Pick<Doc, "at" | "sender" | "to">): string {
   const day = fileDay(f.at);
   const who = (f.sender ?? "").trim();

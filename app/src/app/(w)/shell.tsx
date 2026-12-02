@@ -115,6 +115,9 @@ export function Who({ name, channel }: { name: string | null | undefined; channe
 
 const HOME_DECISIONS_KEY = "workbench.home.decisions.v1";
 const HOME_COUNTS_EVENT = "workbench:home-counts";
+const ASSIST_READY_KEY = "workbench.assist.ready.v1";
+const ASSIST_COUNTS_EVENT = "workbench:assist-counts";
+export const ASSIST_FOCUS_NEEDS_EVENT = "workbench:assist-focus-needs";
 
 /** Publish the exact Home Decisions count (replies + tasks, matching the Decisions header on Home)
  *  so the sidebar badge stays consistent across reloads and route switches without oscillating. */
@@ -132,7 +135,30 @@ function readStoredHomeDecisions(vaKey: string): number | undefined {
     const raw = sessionStorage.getItem(`${HOME_DECISIONS_KEY}:${vaKey}`);
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as { n?: unknown; at?: unknown };
-    if (typeof parsed.n === "number" && typeof parsed.at === "number" && Date.now() - parsed.at < 30 * 60_000) {
+    if (typeof parsed.n === "number" && typeof parsed.at === "number" && Date.now() - parsed.at < 2 * 60_000) {
+      return parsed.n;
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+/** Publish the exact Assist "Needs you" count so the sidebar badge updates in 0ms on load,
+ *  dismiss, snooze, approve, undo, and View-As switches instead of staying stuck on stale /api/sidebar counts. */
+export function publishAssistReady(vaKey: string, count: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    sessionStorage.setItem(`${ASSIST_READY_KEY}:${vaKey}`, JSON.stringify({ n: count, at: Date.now() }));
+  } catch { /* ignore private window */ }
+  window.dispatchEvent(new CustomEvent(ASSIST_COUNTS_EVENT, { detail: { va: vaKey, assist: count } }));
+}
+
+function readStoredAssistReady(vaKey: string): number | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const raw = sessionStorage.getItem(`${ASSIST_READY_KEY}:${vaKey}`);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { n?: unknown; at?: unknown };
+    if (typeof parsed.n === "number" && typeof parsed.at === "number" && Date.now() - parsed.at < 2 * 60_000) {
       return parsed.n;
     }
   } catch { /* ignore */ }
@@ -354,16 +380,31 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     va: vaScope,
     n: readStoredHomeDecisions(vaScope),
   }));
+  const [publishedAssist, setPublishedAssist] = useState<{ va: string; n?: number }>(() => ({
+    va: vaScope,
+    n: readStoredAssistReady(vaScope),
+  }));
   useEffect(() => {
     setPublishedHome({ va: vaScope, n: readStoredHomeDecisions(vaScope) });
-    const onCounts = (e: Event) => {
+    setPublishedAssist({ va: vaScope, n: readStoredAssistReady(vaScope) });
+    const onHomeCounts = (e: Event) => {
       const detail = (e as CustomEvent<{ va?: string; home?: number }>).detail;
       if (detail && detail.va === vaScope && typeof detail.home === "number") {
         setPublishedHome({ va: vaScope, n: detail.home });
       }
     };
-    window.addEventListener(HOME_COUNTS_EVENT, onCounts);
-    return () => window.removeEventListener(HOME_COUNTS_EVENT, onCounts);
+    const onAssistCounts = (e: Event) => {
+      const detail = (e as CustomEvent<{ va?: string; assist?: number }>).detail;
+      if (detail && detail.va === vaScope && typeof detail.assist === "number") {
+        setPublishedAssist({ va: vaScope, n: detail.assist });
+      }
+    };
+    window.addEventListener(HOME_COUNTS_EVENT, onHomeCounts);
+    window.addEventListener(ASSIST_COUNTS_EVENT, onAssistCounts);
+    return () => {
+      window.removeEventListener(HOME_COUNTS_EVENT, onHomeCounts);
+      window.removeEventListener(ASSIST_COUNTS_EVENT, onAssistCounts);
+    };
   }, [vaScope]);
   const [keptCounts, setKeptCounts] = useState<{ va: string; home?: number; assist?: number }>({ va: "" });
   const needsDecisions = needs.data?.items
@@ -372,13 +413,18 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
   const exactHome = publishedHome.va === vaScope && publishedHome.n !== undefined
     ? publishedHome.n
     : needsDecisions;
+  const exactAssist = publishedAssist.va === vaScope && publishedAssist.n !== undefined
+    ? publishedAssist.n
+    : undefined;
   const liveHome = exactHome !== undefined ? exactHome : sbCounts?.home_decisions ?? undefined;
   const liveAssist =
-    sbCounts?.assist_ready ??
-    (jobs.data?.jobs || drafts.data?.items
-      ? (jobs.data?.jobs?.filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision)).length ?? 0) +
-        (drafts.data?.items?.filter((i) => i.kind === "reply" || i.kind === "your_call").length ?? 0)
-      : undefined);
+    exactAssist !== undefined
+      ? exactAssist
+      : sbCounts?.assist_ready ??
+        (jobs.data?.jobs || drafts.data?.items
+          ? (jobs.data?.jobs?.filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision)).length ?? 0) +
+            (drafts.data?.items?.filter((i) => i.kind === "reply" || i.kind === "your_call").length ?? 0)
+          : undefined);
   useEffect(() => {
     setKeptCounts((prev) => {
       if (prev.va !== vaScope) {
@@ -618,7 +664,18 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                     <Link
                       href={p.href}
                       prefetch={false}
-                      onClick={() => { hideTip(); onCloseMobile(); }}
+                      onClick={() => {
+                        hideTip();
+                        onCloseMobile();
+                        if (p.href === "/assist" && path.startsWith("/assist")) {
+                          window.dispatchEvent(new CustomEvent(ASSIST_FOCUS_NEEDS_EVENT));
+                        } else if (p.href === "/" && path === "/") {
+                          const target = document.querySelector<HTMLElement>('[data-home-needs="true"]');
+                          if (target && typeof target.scrollIntoView === "function") {
+                            target.scrollIntoView({ behavior: "smooth", block: "start" });
+                          }
+                        }
+                      }}
                       onPointerDown={() => warmLink(p.href, true)}
                       onPointerEnter={(e) => { warmLink(p.href, false); showTip(tipText, e.currentTarget); }}
                       onPointerLeave={() => { stopWarmLink(p.href); hideTip(); }}
@@ -630,7 +687,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                     >
                       <p.icon className="nav-ico" weight={active ? "fill" : "duotone"} />
                       {!effectiveRail && <span className="flex-1 truncate">{p.label}</span>}
-                      {n ? (effectiveRail ? <span className="nav-dot absolute top-1.5 right-1.5" aria-hidden /> : <span className="nav-n" title={p.count === "home" ? `${n} decisions waiting` : `${n} ready to approve`}><span className="nav-dot" aria-hidden />{n}</span>) : null}
+                      {n ? (effectiveRail ? <span className="nav-dot absolute top-1.5 right-1.5" aria-hidden /> : <span className="nav-n" data-testid={`nav-count-${p.count}`} title={p.count === "home" ? `${n} decisions waiting` : `${n} in Needs you`}><span className="nav-dot" aria-hidden />{n}</span>) : null}
                     </Link>
                   </li>
                 );

@@ -77,7 +77,7 @@ vi.mock("@/lib/api", async (orig) => {
   };
 });
 
-import { isAllowedInViewAs, WShell } from "./shell";
+import { isAllowedInViewAs, publishAssistReady, WShell } from "./shell";
 import WHome from "./page";
 import { clearSidebarPins, pinToSidebar } from "@/lib/sidebar-pins";
 import { clearSavedFor, setSavedUser } from "@/lib/saved";
@@ -238,5 +238,20 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
     );
     await screen.findByRole("navigation", { name: "Workbench" });
     expect(screen.queryByRole("combobox", { name: "Search or ask" })).toBeNull();
+  });
+
+  it("syncs the sidebar Assist badge immediately via publishAssistReady and clears it at 0", async () => {
+    window.sessionStorage.clear();
+    nav.path = "/assist";
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    expect(await screen.findByTestId("nav-count-assist")).toHaveTextContent("1");
+    publishAssistReady("", 4);
+    await waitFor(() => expect(screen.getByTestId("nav-count-assist")).toHaveTextContent("4"));
+    publishAssistReady("", 0);
+    await waitFor(() => expect(screen.queryByTestId("nav-count-assist")).toBeNull());
   });
 });

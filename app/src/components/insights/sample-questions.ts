@@ -63,6 +63,16 @@ export const SAMPLE_GROUPS: readonly SampleGroup[] = [
   },
 ];
 
+/** Sample questions for Deep (the box's multi-step mode): why and what-next questions, the
+ * Decision Bot's insights prompts folded into the one box (owner 12-02). A why question has no
+ * single database figure to match, so these are not in the checked bank above: the report's own
+ * figures carry their sources. */
+export const DEEP_QUESTIONS: readonly string[] = [
+  "What drove the change in revenue and gross margin last month?",
+  "Which of our numbers moved furthest from its usual level last month, and why?",
+  "Why are customer orders late right now, and which customers are hit most?",
+];
+
 /** The group shown first: the first whose roles the reader has (the owner counts as the role
  * "owner"); Leadership when none matches (roles unknown). */
 export function firstGroup(roles: readonly string[] | undefined, owner: boolean | undefined): SampleGroup {

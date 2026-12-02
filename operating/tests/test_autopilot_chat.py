@@ -197,7 +197,7 @@ class MessageText(unittest.TestCase):
                 return None, "nothing_useful"
 
         s = Store()
-        s.add(CHAT, "2026-11-17T11:00:00Z", JO, "earlier")
+        s.add(CHAT, "2026-11-17T11:00:00Z", ME, "earlier")   # the person's own: not the asker's run
         s.add(CHAT, "2026-11-17T12:00:00Z", JO, "Can you approve the neck size?", mid="m1")
         s.add(OTHER, "2026-11-17T12:00:00Z", JO, "same id, another chat", mid="m2")
         queue = SimpleNamespace(path=s.state / "autopilot" / "autopilot.sqlite")
@@ -214,3 +214,44 @@ class MessageText(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedLinks(unittest.TestCase):
+    """12-02 walk: a person shared three pages one by one, then wrote "Kindly go through these".
+    The text dropped each address (a title, cut with "…") and the card showed the last line only,
+    so the draft asked to have them resent."""
+
+    def _store(self, *, same_sender_run=True):
+        s = Store()
+        def put(at, sender, mid, html_body, text, atts=()):
+            payload = json.loads(_payload(at, sender, text, mid=mid))
+            payload["row"].update({"body_content": html_body, "body_content_type": "html",
+                                   "attachments": list(atts)})
+            s.conn.execute("INSERT INTO versions VALUES ('teams_chat', ?, ?, ?, NULL)",
+                           (CHAT, at + mid, json.dumps(payload)))
+        put("2026-11-27T09:00:00Z", JO, "a", '<p><a href="https://x.example/paper-on-keys/">https://x.example/paper-on-k…</a></p>',
+            "https://x.example/paper-on-k…")
+        put("2026-11-27T09:00:05Z", JO, "b", '<p><a href="https://docs.example/kms.html">Encryption guide</a></p>',
+            "Encryption guide")
+        if not same_sender_run:
+            put("2026-11-27T09:00:20Z", ME, "c", "<p>ok</p>", "ok")
+        put("2026-11-27T09:00:30Z", JO, "d", "<p>Kindly go through these</p>", "Kindly go through these",
+            atts=[{"name": "plan.pdf", "content_url": "https://files.example/plan.pdf"}])
+        s.conn.commit()
+        return s
+
+    EV = {"channel": "teams", "conversation_id": CHAT, "at": "2026-11-27T09:00:30Z",
+          "object_id": 'TeamsChatMessage:teams.chat:{"id":"d"}'}
+
+    def test_a_shared_page_keeps_its_address_and_the_run_before_the_ask_is_the_ask(self):
+        s = self._store()
+        run = chat.chat_run(s.state, self.EV)
+        self.assertEqual(len(run), 2)
+        self.assertIn("<https://x.example/paper-on-keys/>", run[0])        # the cut title's full address
+        self.assertIn("Encryption guide <https://docs.example/kms.html>", run[1])
+        self.assertIn("attachment plan.pdf <https://files.example/plan.pdf>",
+                      chat.message_text(s.state, self.EV))
+
+    def test_the_run_stops_where_someone_else_wrote(self):
+        s = self._store(same_sender_run=False)
+        self.assertEqual(chat.chat_run(s.state, self.EV), [])

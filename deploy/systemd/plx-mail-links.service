@@ -1,0 +1,24 @@
+# Outlook links that open: translates every newly captured message's immutable id to its REST
+# id (Graph translateExchangeIds, a read; one POST per up to 1000 ids) into the sidecar
+# <PLX_INGEST_STATE>/mail-links/links.sqlite. Capture rows and fingerprints are untouched;
+# a message with no stored translation gets no Outlook link. First run is the whole backfill.
+# Prints counts only.
+[Unit]
+Description=PLX Workbench mail link translation (immutable id to REST id, read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/ingest.env
+EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MC_MCP_API_KEY
+ExecStart=/data/venv/bin/python3 -m integrations.mail_links sync --state-dir ${PLX_INGEST_STATE}
+Nice=10
+CPUWeight=20
+MemoryMax=1G
+TimeoutStartSec=3h

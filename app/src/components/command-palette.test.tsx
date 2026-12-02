@@ -166,3 +166,18 @@ describe("palette: Ask modes, no slash commands or Playbooks (owner 12-02)", () 
     expect(screen.queryByText("Playbooks")).toBeNull();
   });
 });
+
+describe("Ctrl+K", () => {
+  it("opens the bar with the focus in the search box, so typing right after goes into it (12-02 walk)", async () => {
+    render(
+      <CommandPaletteProvider>
+        <Opener />
+      </CommandPaletteProvider>,
+    );
+    await userEvent.keyboard("{Control>}k{/Control}");
+    const input = await screen.findByTestId("palette-input");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    await userEvent.keyboard("90412");
+    expect((input as HTMLInputElement).value).toBe("90412");
+  });
+});

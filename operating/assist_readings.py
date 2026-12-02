@@ -483,6 +483,9 @@ def is_automated_system_alert(
     messages."""
     addr = _bare_email(sender)
     subj = str(subject or "").strip()
+    from operating.ops_notify import SUBJECT_PREFIX
+    if any(str(t or "").lstrip().startswith(SUBJECT_PREFIX) for t in (subject, summary, note, message)):
+        return True      # our own alarm mailer's mail (it is sent from a person's mailbox): an alarm, never their ask
     summ = str(summary or "").strip()
     note_text = str(note or "").strip()
     msg_text = str(message or "").strip()

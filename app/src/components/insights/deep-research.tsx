@@ -10,7 +10,7 @@ import {
   ThumbsUp,
   TrendingUp,
 } from "@/lib/icons";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadStoredBenchmarks, saveStoredBenchmarks } from "@/components/insights/benchmarks-panel";
 import { WhyDidItChange } from "@/components/insights/why";
 import { human } from "@/components/charts/scale";
@@ -421,7 +421,10 @@ export function DeepResearchPanel({
   onAskPrompt?: (prompt: string) => void;
   onPreserveScroll?: (fn: () => void) => void;
 }) {
-  const [mode, setMode] = useState<ResearchMode | null>(initialMode);
+  // a forecast or anomaly scan asked for from the card's menu is read as the panel opens; before
+  // 12-02 it only set the tab, and the panel showed an empty box with nothing reading
+  const startsReading = initialMode === "forecast" || initialMode === "anomalies";
+  const [mode, setMode] = useState<ResearchMode | null>(startsReading ? null : initialMode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ResearchTable | null>(null);
@@ -437,6 +440,13 @@ export function DeepResearchPanel({
   const [flagNote, setFlagNote] = useState("");
   const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current || !startsReading || !initialMode) return;
+    started.current = true;
+    void runAnalysis(initialMode);
+  }); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runAnalysis = async (nextMode: ResearchMode) => {
     const applyState = (fn: () => void) => (onPreserveScroll ? onPreserveScroll(fn) : fn());

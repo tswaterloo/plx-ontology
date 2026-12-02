@@ -1775,9 +1775,19 @@ class ObjectWorkspace:
             return {"status": "error", "error": result["error"]}
         counts = {"not_permitted": 0, "not_available": 0, "complete": True}
         self._mark_documents(result, counts)
+        older = []
         for more in read[1:]:
             self._mark_documents(dict(more), counts)
+            # an older page's evidence is listed after the newest page's documents
+            older += [d for d in more.get("documents") or () if isinstance(d, Mapping)
+                      and (d.get("evidence") or {}).get("shown") == "evidence"]
+        if older:
+            result["documents"] = [*(result.get("documents") or ()), *older]
         counts["complete"] = not left["left"]
+        # pages left unread and none read is the record's evidence: said, never "no history"
+        result["older_unchecked"] = bool(left["left"]) and not any(
+            (d.get("evidence") or {}).get("shown") == "evidence"
+            for d in result.get("documents") or () if isinstance(d, Mapping))
         return {"status": "read", "result": result, "withheld": counts}
 
     def _timeline(self, object_id: str, around: Mapping[str, Any]) -> dict[str, Any]:
@@ -4034,9 +4044,15 @@ def _documents_pages(call: Callable[[str, dict], Any], object_id: str,
             return [first, {"left": False}]
         pages = [first]
         cursor = (first.get("completeness") or {}).get("next_cursor")
-        if not (ungated or any(isinstance(d, Mapping) and isinstance(d.get("citation"), str)
-                               and d["citation"].startswith(COUNTABLE_SCHEMES)
-                               for d in first.get("documents") or ())):
+        # the older pages are read too when none of the newest is the record's evidence
+        # (``record_evidence``): its evidence may be older than its newest mentions
+        judged = [d.get("evidence") for d in first.get("documents") or ()
+                  if isinstance(d, Mapping) and isinstance(d.get("evidence"), Mapping)]
+        none_confirmed = bool(judged) and not any(e.get("shown") == "evidence" for e in judged)
+        if not (ungated or none_confirmed or any(
+                isinstance(d, Mapping) and isinstance(d.get("citation"), str)
+                and d["citation"].startswith(COUNTABLE_SCHEMES)
+                for d in first.get("documents") or ())):
             cursor = None
         for _ in range(MAX_DOCUMENT_COUNT_PAGES):
             if not isinstance(cursor, str) or not cursor:

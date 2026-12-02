@@ -6,6 +6,7 @@ Evidence label: ``isolated-fixture``.
 from __future__ import annotations
 
 import copy
+import json
 import unittest
 from decimal import Decimal
 
@@ -247,6 +248,93 @@ class BuildAndFigures(unittest.TestCase):
             return rows["customers"] if "FROM customers" in sql else []
         got = qe.gather(q, {"customer": "Harbor", "product": "x"}, today=TODAY)
         self.assertEqual((got["ask"], len(got["candidates"])), ("customer", 2))
+
+
+def _inv(no, date, qty, unit, price, cur="USD"):
+    return {"invoice_number": no, "invoice_date": date, "quantity": str(qty),
+            "quantity_unit": unit, "unit_price": str(price), "unit_price_currency": cur,
+            "handle": f"h:{no}"}
+
+
+BAYSIDE = {"name": "Bayside Supply", "customer_code": "BAYS01", "handle": "h:bays"}
+BAYSIDE_LINES = [_inv("IN-9", "2026-06-01", 48, "CSE", "25.00"),
+                 _inv("IN-8", "2026-05-01", 144, "CSE", "23.00"),
+                 _inv("IN-6", "2026-04-01", 12, "EA", "7.00"),     # another unit: not a CSE price
+                 _inv("IN-5", "2026-03-15", 96, "CSE", "30.00", "CAD"),
+                 _inv("IN-7", "2026-03-01", 48, "CSE", "27.00")]   # older at the same size
+
+
+class PricedLike(unittest.TestCase):
+    """A quote priced as another customer is (``price_like``): each tier at that customer's
+    invoiced price for the item at the largest size at or below it, cited, else said."""
+
+    def like(self, **req):
+        return qd.build({"customer": "HARB01", "product": "ZZ-100", **req},
+                        found(price_like=BAYSIDE, price_like_lines=BAYSIDE_LINES),
+                        today=TODAY, owner="ana")
+
+    def test_each_tier_takes_the_reference_customers_price_at_that_size_with_its_invoice(self):
+        d = self.like(tiers=[24, 48, 100, 144])
+        tiers = {t["quantity"]: t for t in qd.figures(d)["options"][0]["tiers"]}
+        # below every size Bayside was invoiced at: the target margin, said
+        self.assertEqual((tiers["24"]["price"], tiers["24"]["price_basis"]),
+                         ("20.41", "30% target margin"))
+        # 48: the newest of the two 48-case invoices, never the older 27.00
+        self.assertEqual(tiers["48"]["price"], "25.00")
+        self.assertEqual(tiers["48"]["source"]["invoice"], "IN-9")
+        self.assertIn("Bayside Supply was invoiced for 48 CSE on IN-9 (2026-06-01)",
+                      tiers["48"]["price_basis"])
+        # 25.00 USD at 1.4 = 35.00 CAD a case over a 20.00 CAD cost
+        self.assertEqual((tiers["48"]["margin_cad"], tiers["48"]["margin_pct"]),
+                         ("720.00", "42.9"))
+        # 100: the 96-case invoice in CAD, converted at the draft's rate and said
+        self.assertEqual(tiers["100"]["price"], "21.43")
+        self.assertIn("30.0000 CAD at 1.4000 CAD per USD", tiers["100"]["price_basis"])
+        self.assertEqual(tiers["144"]["price"], "23.00")
+        said = " ".join(d["assumptions"])
+        self.assertIn("1 of Bayside Supply's invoice lines of this item are in another unit",
+                      said)
+
+    def test_without_quantities_the_tiers_are_the_sizes_the_reference_was_invoiced_at(self):
+        d = self.like()
+        self.assertEqual(d["tiers"], ["48", "96", "144"])
+        with self.assertRaises(qd.QuoteRefused) as why:
+            qd.build({"customer": "HARB01", "product": "ZZ-100"},
+                     found(price_like=BAYSIDE, price_like_lines=[]), today=TODAY, owner="ana")
+        self.assertIn("Bayside Supply has no invoice of this item in CSE you may read", why.exception.message)
+
+    def test_a_reader_without_the_reference_prices_is_told_they_are_withheld(self):
+        hidden = [{**ln, "unit_price": None, "withheld": ["unit_price"]}
+                  for ln in BAYSIDE_LINES]
+        d = qd.build({"customer": "HARB01", "product": "ZZ-100", "tiers": [48]},
+                     found(price_like=BAYSIDE, price_like_lines=hidden), today=TODAY,
+                     owner="ana")
+        t = qd.figures(d)["options"][0]["tiers"][0]
+        self.assertEqual(t["price_basis"], "30% target margin")
+        said = " ".join(d["assumptions"])
+        self.assertIn("Bayside Supply's prices for this item are withheld from you (5 invoice "
+                      "lines)", said)
+        self.assertNotIn("has no invoice", said)
+        self.assertNotIn("25.00", json.dumps(d))
+
+    def test_setting_a_margin_prices_at_the_margin_not_as_the_reference(self):
+        d = self.like(tiers=[48])
+        new, change = qd.apply(d, [{"op": "set_margin", "pct": 30}], today=TODAY, by="ana")
+        t = qd.figures(new)["options"][0]["tiers"][0]
+        self.assertEqual((t["price"], t["price_basis"]), ("20.41", "30% target margin"))
+        self.assertIn("not as Bayside Supply is", " ".join(new["assumptions"]))
+
+    def test_an_ambiguous_customer_to_price_like_is_asked_never_picked(self):
+        def q(sql, params):
+            if "FROM customers" not in sql:
+                return []
+            if params.get("t") == "HARB01":
+                return [{"name": "Harbor Naturals", "customer_code": "HARB01"}]
+            return [{"name": "Bay A", "customer_code": "B1"}, {"name": "Bay B",
+                                                                "customer_code": "B2"}]
+        got = qe.gather(q, {"customer": "HARB01", "product": "x", "price_like": "Bay"},
+                        today=TODAY)
+        self.assertEqual((got["ask"], len(got["candidates"])), ("price_like", 2))
 
 
 class Changes(unittest.TestCase):

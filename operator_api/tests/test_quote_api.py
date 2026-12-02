@@ -187,6 +187,32 @@ class QuoteApiTests(unittest.TestCase):
                            "quantity": 1})
         self.assertEqual((asked["status"], len(asked["candidates"])), ("ask", 2))
 
+    def test_several_products_in_one_start_answer_each_in_order_none_dropped(self):
+        asked_for: list = []
+        ambiguous = {"ask": "product", "why": "several products match",
+                     "candidates": [{"item_code": "ZZ-1"}, {"item_code": "ZZ-2"}]}
+
+        def gather(q, req, today):
+            asked_for.append((req["product"], req.get("price_like")))
+            return copy.deepcopy(ambiguous if req["product"] == "Zed" else self.found)
+        tool = self.backend.quote_tool(self.ana)
+        with mock.patch.object(qe, "gather", gather):
+            got = tool.call({"action": "start", "customer": "HARB01", "quantity": 100,
+                             "products": ["ZZ-100", "Zed", "ZZ-100"],
+                             "price_like": "BAYS01"})
+            both = tool.call({"action": "start", "customer": "HARB01", "product": "ZZ-100",
+                              "products": ["ZZ-100"], "quantity": 1})
+        self.assertEqual(asked_for, [("ZZ-100", "BAYS01"), ("Zed", "BAYS01"),
+                                     ("ZZ-100", "BAYS01")])
+        self.assertEqual([(d["product"], d["status"]) for d in got["drafts"]],
+                         [("ZZ-100", "ok"), ("Zed", "ask"), ("ZZ-100", "ok")])
+        self.assertEqual(got["drafts"][0]["headline"]["price"], "20.41")
+        # each draft is kept for its reader on its own
+        ids = {d["draft"]["id"] for d in got["drafts"] if d["status"] == "ok"}
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(tool.call({"action": "list"})["total"], 2)
+        self.assertEqual((both["status"], both["code"]), ("refused", "missing"))
+
     def test_the_ask_offers_the_tool_and_a_session_viewing_as_someone_does_not(self):
         names = {t.spec["name"] for t in self.backend.assistant_tools(self.ana)}
         self.assertIn("plx.quote", names)

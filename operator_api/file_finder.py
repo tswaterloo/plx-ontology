@@ -590,13 +590,64 @@ def search(backend: Any, reader: Any, q: str, cursor: str = "", limit: int = 25)
 
 def for_record(backend: Any, reader: Any, record: str, cursor: str = "", limit: int = 25
                ) -> m.FileList:
-    """The files linked to the record ``record`` (its handle) this reader may open."""
+    """The files that are the record ``record``'s (its handle) evidence, this reader may
+    open (``operating.record_evidence``: a firm link, or a mention with a second fact). A
+    file that only mentions it, or a system file, is not listed: the page says how many."""
     start = _cursor(cursor)
     limit = max(1, min(PAGE_MOST, int(limit)))
     from operating.page_reads import RESOLVABLE
     cands = _candidates(backend, reader, ("record", record), record_sql(),
                         {"record": record, "views": sorted(RESOLVABLE)})
-    return _page(backend, reader, cands, start, limit)
+    verdicts = _evidence(backend, reader, record, cands)
+    kept = [c for c in cands if (verdicts.get(c.handle) or {}).get("shown") == "evidence"]
+    page = _page(backend, reader, kept, start, limit)
+    # counted only among the files this reader may open: a count never tells of a file
+    # its reader could not see
+    others = sorted({c.handle for c in cands
+                     if (verdicts.get(c.handle) or {}).get("shown") != "evidence"})
+    unconfirmed = len(gate(backend, reader, others)[0]) if others and start == 0 else 0
+    if unconfirmed:
+        said = ("1 more file mentions it but nothing else ties it to this record (or it is "
+                "a system file): not listed" if unconfirmed == 1 else
+                f"{unconfirmed} more files mention it but nothing else ties them to this "
+                "record (or they are system files): not listed")
+        page.why = f"{page.why} {said}." if page.why else f"{said}."
+    return page
+
+
+def _evidence(backend: Any, reader: Any, record: str, cands: Sequence[Candidate]
+              ) -> dict[str, dict[str, Any]]:
+    """Each candidate's verdict about the record (``record_evidence.assess``), read on the
+    reader's store; ``backend.file_evidence`` replaces it in tests. Unreadable: no verdict,
+    so nothing is listed as the record's (said as unavailable, never as none)."""
+    given = getattr(backend, "file_evidence", None)
+    if callable(given):
+        return given(record, [c.handle for c in cands])
+    if not cands:
+        return {}
+    from operating import record_evidence
+    from operating.page_reads import pool_for
+    from operating.pg.pool import PoolTimeout
+    from . import served
+    try:
+        _door, dsn, _comms = served._door_for(backend, reader)
+    except served.Unavailable as exc:
+        raise FinderUnavailable(exc.code) from None
+    try:
+        with pool_for(dsn).connection() as pg:
+            with pg.transaction():
+                pg.execute("SET TRANSACTION READ ONLY")
+                root = record_evidence.root_of_row(pg, record)
+                if root is None:
+                    return {}
+                got = record_evidence.assess(pg, root, [{"citation": c.handle}
+                                                        for c in {c.handle: c for c in cands}.values()])
+    except PoolTimeout:
+        raise FinderUnavailable("busy") from None
+    except Exception as exc:  # noqa: BLE001 - said to the reader as unavailable, and logged
+        LOG.warning("file evidence not read: %s", type(exc).__name__)
+        raise FinderUnavailable("unavailable") from None
+    return {h: v.as_dict() for h, v in got.items()}
 
 
 # ---- the documents a record went out or came in as ----------------------------------------------

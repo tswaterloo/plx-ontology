@@ -574,6 +574,58 @@ class DeltaToPostgresTests(unittest.TestCase):
             self.assertIsNotNone(held, family)
             self.assertEqual(held, read, family)
 
+    def test_a_whole_read_leaves_the_folds_own_settings_as_they_were(self):
+        """The whole-family read runs by hashes with its own limit and memory
+        (``WHOLE_RUNS_SETTINGS``) and hands the fold's transaction back with the fold's own
+        settings, read or not; past its limit it is not known, said in the log, and the
+        transaction goes on (live 12-02: the read by nested loop never finished, 133 times
+        cancelled at 300 s in 40 h)."""
+        import psycopg
+        from unittest import mock
+        from ontology.tests.test_delta import DeltaEquivalenceTests
+        from ontology.tests.test_projection import T1
+        from operating import ontology_tools_evidence as ev
+        from operating import ontology_tools_traverse as tt
+        from operating.pg import ontology_load, ontology_reader
+
+        fixture = DeltaEquivalenceTests("test_changed_records_equal_a_full_build_and_nothing_"
+                                        "else_is_owned")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.capture(T1)
+        ontology_load.load(fixture.full("gen1.sqlite"), self.dsn, workers=1, replace=True,
+                           log=io.StringIO())
+        names = ("statement_timeout", "enable_nestloop", "enable_mergejoin", "work_mem")
+
+        def settings(cur):
+            cur.execute("SELECT " + ", ".join(f"current_setting('{n}')" for n in names))
+            return cur.fetchone()
+        exact = ontology_reader.PgStoreReader.open(self.dsn, only=False)
+        self.addCleanup(exact.close)
+        with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = 123456")
+            cur.execute("SET LOCAL work_mem = '7MB'")
+            before = settings(cur)
+            for family in ev.STORE_DOCUMENT_FAMILIES:
+                params = {"family": family, "low": family + ":",
+                          "high": family + chr(ord(":") + 1), "runs": ontology_reader.CELL_RUNS}
+                got = tt._whole_chunk_runs(cur, params)
+                self.assertIsInstance(got, tt._WholeRuns, family)
+                # the same runs as the reader's own exact read
+                self.assertEqual(tuple(got), exact.family_chunk_span(family) or (), family)
+                self.assertEqual(settings(cur), before, family)
+            slow = ("SELECT pg_sleep(2)::text::bigint, NULL::bigint, %(family)s || %(low)s "
+                    "|| %(high)s || %(runs)s::text")
+            with mock.patch.object(ontology_reader, "CHUNK_SPAN_PATIENT_MS", 50), \
+                    mock.patch.object(ontology_reader, "chunk_runs_sql",
+                                      lambda schema="", owned=False: slow), \
+                    self.assertLogs(tt.LOG, "WARNING") as said:
+                self.assertIsNone(tt._whole_chunk_runs(cur, params))
+            self.assertIn("QueryCanceled", said.output[0])
+            self.assertEqual(settings(cur), before)
+            cur.execute("SELECT 1")
+            self.assertEqual(cur.fetchone(), (1,))
+
     def test_a_cycle_keeps_the_facts_of_its_version_when_no_earlier_ones_fold(self):
         """A delta cycle over the Postgres base keeps the traverse facts of the version it
         made even when no earlier version's facts were kept for this fact code (a deploy

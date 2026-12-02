@@ -2031,7 +2031,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     "checks": [], "queue": {"configured": False, "fresh": False}}
         from operating.jobq.status import read_snapshot
         from operating.ops_alarms import read_status
-        out = {**read_status(state_dir), "queue": read_snapshot(state_dir)}
+        from pathlib import Path as _Path
+        from operating.ops_alarms_spend import read as read_spend
+        out = {**read_status(state_dir), "queue": read_snapshot(state_dir),
+               "spend": read_spend(_Path(state_dir))}
         # the employee policy's refusal in full (public health shows only its code)
         policy_of = getattr(getattr(auth, "resolver", None), "policy_status", None)
         if callable(policy_of):
@@ -2644,8 +2647,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         with first_partial():
             return backend.home(who)
 
-    @app.get("/api/home/needs", response_model=m.HomeNeeds, tags=["home"],
-             responses={401: {"model": m.ErrorResponse}})
+    @app.get("/api/home/needs", response_model=m.HomeNeeds, response_model_exclude_none=True,
+             tags=["home"], responses={401: {"model": m.ErrorResponse}})
     def home_needs(request: Request, who: Reader = Depends(reader)) -> m.HomeNeeds:
         """Home's unified Needs-you list: Assist matters of every age, late purchase orders,
         alerts routed to you, and (for the owner) new feedback and undefined gap alerts, merged
@@ -2773,8 +2776,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return po_closing.reopen(backend, who, po_closing.handle_of(
             backend, who, body.handle, body.object_id))
 
-    @app.get("/api/briefing", response_model=m.Briefing, tags=["home"],
-             responses={401: {"model": m.ErrorResponse}})
+    @app.get("/api/briefing", response_model=m.Briefing, response_model_exclude_none=True,
+             tags=["home"], responses={401: {"model": m.ErrorResponse}})
     def briefing(view: Literal["all", "since_visit"] = "all", pages: bool = False,
                  who: Reader = Depends(reader)) -> m.Briefing:
         """Your briefing: the events routed to you that you may see, ranked by impact; the
@@ -2783,27 +2786,31 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         digest (never sent). ``view=since_visit``: only what is new since your last visit.
         ``pages=true``: also the first page of each group Home lists past its top items
         (``pages``), so Home asks once."""
+        from .briefing_view import slim_briefing_sources
         with first_partial():
             got = backend.briefing(who, since_visit=view == "since_visit")
         if not pages or got.status != "read":
-            return got
+            return slim_briefing_sources(got)
         kinds = _home_group_pages(got)
         if not kinds:
-            return got
-        return got.model_copy(update={"pages": _briefing_pages(
-            backend, who, kinds, HOME_GROUP_PAGE_ROWS, view == "since_visit")})
+            return slim_briefing_sources(got)
+        return slim_briefing_sources(got.model_copy(update={"pages": _briefing_pages(
+            backend, who, kinds, HOME_GROUP_PAGE_ROWS, view == "since_visit")}))
 
-    @app.get("/api/briefing/items", response_model=m.BriefingItems, tags=["home"],
+    @app.get("/api/briefing/items", response_model=m.BriefingItems,
+             response_model_exclude_none=True, tags=["home"],
              responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
     def briefing_items(event_type: m.EventType, offset: int = Query(0, ge=0, le=5000),
                        limit: int = Query(25, ge=1, le=100),
                        view: Literal["all", "since_visit"] = "all",
                        who: Reader = Depends(reader)) -> m.BriefingItems:
         """One event type's items of your briefing, a page at a time (a group's "+N more")."""
-        return backend.briefing_items(who, event_type, offset=offset, limit=limit,
-                                      since_visit=view == "since_visit")
+        from .briefing_view import slim_briefing_sources
+        return slim_briefing_sources(backend.briefing_items(
+            who, event_type, offset=offset, limit=limit, since_visit=view == "since_visit"))
 
-    @app.get("/api/briefing/pages", response_model=m.BriefingPages, tags=["home"],
+    @app.get("/api/briefing/pages", response_model=m.BriefingPages,
+             response_model_exclude_none=True, tags=["home"],
              responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
     def briefing_pages(event_type: list[m.EventType] = Query(min_length=1, max_length=12),
                        limit: int = Query(25, ge=1, le=100),
@@ -2813,9 +2820,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         request (Home's groups, one answer for what were four): each as
         ``/api/briefing/items`` answers it. A type that could not be read is left out; every
         one failing is that failure."""
+        from .briefing_view import slim_briefing_sources
         pages = _briefing_pages(backend, who, list(dict.fromkeys(event_type)), limit,
                                 view == "since_visit", must_one=True)
-        return m.BriefingPages(pages=pages)
+        return slim_briefing_sources(m.BriefingPages(pages=pages))
 
     @app.get("/api/briefing/unjudged", response_model=m.BriefingUnjudged, tags=["home"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
@@ -2829,8 +2837,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         data note's list on the briefing)."""
         return backend.briefing_unjudged(who, check, reason, offset=offset, limit=limit)
 
-    @app.get("/api/suggestions", response_model=m.Suggestions, tags=["home"],
-             responses={401: {"model": m.ErrorResponse}})
+    @app.get("/api/suggestions", response_model=m.Suggestions, response_model_exclude_none=True,
+             tags=["home"], responses={401: {"model": m.ErrorResponse}})
     def suggestions(who: Reader = Depends(reader)) -> m.Suggestions:
         """What needs your attention and what to do: late or unconfirmed purchase orders
         and the customer orders they hold up, "ETA confirmed?", customer orders at risk and
@@ -2904,7 +2912,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     "code": "view_as_refused", "message": va.READ_ONLY}}}
             try:
                 got = parts[name]()
-                return {"status": 200, "body": got.model_dump(mode="json", by_alias=True)}
+                return {"status": 200, "body": got.model_dump(
+                    mode="json", by_alias=True, exclude_none=name in ("briefing", "suggestions"))}
             except UserFacing as error:
                 return {"status": error.status,
                         "body": {"error": {"code": error.code, "message": error.message}}}
@@ -3224,6 +3233,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         measure's SQL and source table."""
         return ops_reader(who) and not getattr(getattr(who, "session", None), "view_as", False)
 
+    def _insight_sent(who: Reader, out: Any) -> Response:
+        """One chart's read as sent: its statement and parsed views only to a builder reader."""
+        from operator_api.insights import hide_builder_result
+        sent = out.model_dump(mode="json")
+        if not _builder_reader(who):
+            sent = hide_builder_result(sent)
+        return JSONResponse(sent, headers={"Cache-Control": "no-store"})
+
     def _insights() -> Any:
         if not hasattr(backend, "insights_list"):
             raise UserFacing("insights_not_served", "Insights aren't served here.", 503)
@@ -3235,9 +3252,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Your dashboard: the built-in team, org and customer insights you may see, then
         the ones you pinned or saved."""
         from operator_api.insights import hide_builder_fields
-        sent = _insights().insights_list(who).model_dump(mode="json")
+        sent = _insights().insights_list(who).model_dump(mode="json", exclude_none=True)
         if not _builder_reader(who):
             sent = hide_builder_fields(sent)
+            sent["measures"] = [{k: v for k, v in mi.items() if v is not None}
+                                for mi in sent.get("measures") or []]
         return JSONResponse(sent, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/insights/all/stream", tags=["insights"], response_class=StreamingResponse,
@@ -3258,13 +3277,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         except TypeError:
             lines = backend_.insights_stream(who, eager)
 
-        from operator_api.insights import hide_builder_fields
+        from operator_api.insights import hide_builder_fields, hide_builder_result
         hide = not _builder_reader(who)
 
         def body() -> Iterator[bytes]:
             for line in lines:
                 if hide and isinstance(line, dict) and isinstance(line.get("list"), dict):
                     line = {**line, "list": hide_builder_fields(line["list"])}
+                if hide and isinstance(line, dict) and isinstance(line.get("result"), dict):
+                    line = {**line, "result": hide_builder_result(line["result"])}
                 yield _compact_json_bytes(line) + b"\n"
         sent = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
         return StreamingResponse(stream_encoding(request.headers, body(), sent),
@@ -3317,7 +3338,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         backend_ = _insights()
         if live:
             out = backend_.insight_result(who, insight_id, True, stored_only=False)
-            return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+            return _insight_sent(who, out)
         try:
             out = backend_.insight_result(who, insight_id, again, stored_only=True)
         except NotStored:
@@ -3329,7 +3350,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     raise FILLING from None
             else:
                 raise FILLING   # its read is running in the background; nothing is computed here
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+        return _insight_sent(who, out)
 
     @app.get("/api/insights/{insight_id}/why", tags=["insights"],
              response_class=StreamingResponse, responses=errs)
@@ -3371,7 +3392,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """One insight read now with filters you changed or took out (its own statement's
         conditions only), as you: nothing is saved or kept."""
         out = _insights().insight_filtered(who, insight_id, body.edits)
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+        return _insight_sent(who, out)
 
     @app.post("/api/statement/read", response_model=m.StatementRead, tags=["insights"],
               responses=errs)
@@ -3721,8 +3742,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return problem("team_leadership_only", 403)
         return backend.workload(who)
 
-    @app.get("/api/team", response_model=m.TeamView, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
+    @app.get("/api/team", response_model=m.TeamView, response_model_exclude_none=True,
+             tags=["actions"], responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
     def team_view(who: Reader = Depends(reader)) -> Any:
         """Per person: activity in every captured system over 7 and 28 days, open work,
         median reply time, a daily trend and busiest hours. The owner and the named Team
@@ -3860,8 +3881,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         by default (``older`` says more are held; weeks=0 gives every week)."""
         return backend.labour(who, weeks)
 
-    @app.get("/api/brief/weekly", response_model=m.Brief, tags=["briefs"],
-             responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
+    @app.get("/api/brief/weekly", response_model=m.Brief, response_model_exclude_none=True,
+             tags=["briefs"], responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
     def weekly_review(week: Optional[date] = Query(None, description="Any day of the week "
                                                    "(Monday to Sunday); default: last week"),
                       who: Reader = Depends(reader)) -> m.Brief:
@@ -5146,7 +5167,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 403,
             )
         from .genie_mcp import handle_mcp_request
-        return await handle_mcp_request(request, backend, who)
+        return await handle_mcp_request(request, backend, who, builder=_builder_reader(who))
 
     return app
 

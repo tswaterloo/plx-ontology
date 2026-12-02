@@ -43,14 +43,20 @@ SPEC = {
     "name": NAME,
     "description": (
         "Draft quotes the person works on: a working object, not a fixed record. "
-        "action start (customer: its code or name; product: its item code or name; quantity "
-        "in the item's selling unit, or tiers: [quantities]; options: more item codes of "
+        "action start (customer: its code or name; product: its item code or name, or "
+        "products: [item codes or names] for several items at once, one draft each; quantity "
+        "in the item's selling unit, or tiers: [quantities]; price_like: a customer whose "
+        "invoiced prices the tiers follow (each tier priced as that customer was invoiced for "
+        "the item at the largest order size at or below it, cited; without quantity or tiers "
+        "the tiers are the sizes they were invoiced at); options: more item codes of "
         "packaging variants filled from the same bulk; currency CAD|USD, default the "
         "customer's): reads what it is made of (the newest manufacturing order), each input's "
         "price with its source, the booked cost, what the customer last paid and the "
-        "exchange rate, and builds options with cost, price per tier at the target margin and "
-        "margin in CAD and USD, a recommendation and why. If several customers or products "
-        "match it lists them: ask which. "
+        "exchange rate, and builds options with cost, price per tier (as the price_like "
+        "customer pays, else at the target margin) and margin in CAD and USD, a "
+        "recommendation and why. If several customers or products match it lists them: ask "
+        "which. Use it for any quote, price or margin of our products for a customer, before "
+        "reading costs or prices yourself; then read only what it says is missing. "
         "action change (id, changes: [...]): each change is {op: ...}: select_option "
         "{option}; drop_option {option}; add_option {item_code} (a variant from the same "
         "bulk); swap_component {option?, component, item_code, qty_per_each?}; "
@@ -76,6 +82,8 @@ SPEC = {
             "id": {"type": "string", "maxLength": 40},
             "customer": {"type": "string", "maxLength": 200},
             "product": {"type": "string", "maxLength": 200},
+            "products": {"type": "array", "items": {"type": "string", "maxLength": 200}},
+            "price_like": {"type": "string", "maxLength": 200},
             "quantity": {"type": "number"},
             "tiers": {"type": "array", "items": {"type": "number"}},
             "options": {"type": "array", "items": {"type": "string", "maxLength": 80}},
@@ -210,13 +218,37 @@ class QuoteMixin:
     # -- actions -------------------------------------------------------------------------
 
     def quote_start(self, reader: Any, args: Mapping[str, Any]) -> dict[str, Any]:
+        """One draft for ``product``; for ``products`` (several items), one draft each, every
+        item read in one snapshot, each answered in the order asked (a draft, a question back
+        or why it was refused), none dropped."""
         today = _today()
         req = {k: args.get(k) for k in ("customer", "product", "quantity", "tiers", "options",
-                                        "currency", "text")}
+                                        "currency", "text", "price_like")}
         req["origin"] = args.get("origin") or "ask"
-        if not str(req.get("customer") or "").strip() or not str(req.get("product") or "").strip():
+        many = args.get("products")
+        if many is not None and (not isinstance(many, list) or not many
+                                 or str(req.get("product") or "").strip()):
+            raise qd.QuoteRefused("missing", "Give product (one item) or products (a list of "
+                                             "items), not both.")
+        items = [str(p) for p in many] if many is not None else [str(req.get("product") or "")]
+        if not str(req.get("customer") or "").strip() or not all(p.strip() for p in items):
             raise qd.QuoteRefused("missing", "Name the customer and the product.")
-        found = self._quote_read(reader, lambda q: qe.gather(q, req, today=today))
+        reqs = [{**req, "product": p} for p in items]
+        found_all = self._quote_read(reader, lambda q: [qe.gather(q, r, today=today)
+                                                        for r in reqs])
+        if many is None:
+            return self._started(reader, reqs[0], found_all[0], today)
+        drafts = []
+        for r, found in zip(reqs, found_all):
+            try:
+                got = self._started(reader, r, found, today)
+            except qd.QuoteRefused as refused:
+                got = {"status": "refused", "code": refused.code, "why": refused.message}
+            drafts.append({"product": r["product"], **got})
+        return {"status": "ok", "drafts": drafts}
+
+    def _started(self, reader: Any, req: Mapping[str, Any], found: Mapping[str, Any],
+                 today: str) -> dict[str, Any]:
         if "ask" in found:
             return {"status": "ask", "which": found["ask"], "why": found["why"],
                     "candidates": [{k: c.get(k) for k in ("name", "customer_code", "item_code",
@@ -383,7 +415,8 @@ def _withheld(found: Mapping[str, Any]) -> list[str]:
     """Every column a read row says was withheld from the reader (its ``withheld``)."""
     cols: set[str] = set()
     rows: list[Any] = [*(found.get("po_lines") or []), *(found.get("invoice_lines") or []),
-                       *(found.get("customer_lines") or []), *(found.get("variants") or [])]
+                       *(found.get("customer_lines") or []), *(found.get("variants") or []),
+                       *(found.get("price_like_lines") or [])]
     for bom in (found.get("boms") or {}).values():
         rows.extend({"withheld": ln.get("line_withheld")} for ln in bom.get("lines") or [])
     for r in rows:

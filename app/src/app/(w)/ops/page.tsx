@@ -10,6 +10,7 @@ import { PageIntro } from "@/components/ui/page-intro";
 import { StoredAge } from "@/components/ui/stored-age";
 import { LoadProblem } from "@/components/ui/notice";
 import { LearningHealthCard } from "@/components/ui/learning-health-card";
+import { SpendSection } from "./spend";
 import { getLearningHealth, getOpsAlarms, type OpsAlarms, type OpsCheck, type OpsIncident, type OpsQueue } from "@/lib/api";
 import type { LearningHealthResponse } from "@/lib/types";
 import { useRead } from "@/lib/use-read";
@@ -544,6 +545,8 @@ export default function OpsPage() {
                 loading={!learningHealth && !learningError}
                 onScopeChange={setLearningScope}
               />
+
+              <SpendSection spend={alarms.spend} />
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button

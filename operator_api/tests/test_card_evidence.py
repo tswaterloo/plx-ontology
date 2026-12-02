@@ -77,6 +77,20 @@ class RankTest(unittest.TestCase):
         self.assertLessEqual(len(quote), card_evidence.QUOTE_CHARS)
         self.assertGreater(score, 0)
 
+    def test_different_po_number_email_rejected_even_when_sharing_generic_words(self) -> None:
+        claims = ["Chase Spacekraft on PO 100481: their confirmed delivery date 19 Nov 2026 has passed"]
+        sources = [
+            {"handle": "graph-mail://ross/m1@v1", "system": "Outlook", "kind": "Email",
+             "title": "RE: PO#5553 (order confirmation)",
+             "text": "Our production department confirmed we can meet your requested delivery date for PO#5553."},
+            {"handle": "graph-mail://ross/m2@v1", "system": "Outlook", "kind": "Email",
+             "title": "RE: PO 100481 Spacekraft schedule",
+             "text": "Spacekraft confirmed PO 100481 will ship after 19 Nov 2026."},
+        ]
+        got, not_used, _ = card_evidence.rank(claims, sources)
+        self.assertEqual([g["handle"] for g in got], ["graph-mail://ross/m2@v1"])
+        self.assertEqual(not_used, 1)
+
 
 class LinkTest(unittest.TestCase):
     def setUp(self) -> None:

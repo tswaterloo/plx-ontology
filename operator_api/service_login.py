@@ -106,6 +106,7 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/autopilot/items/{item_id}/reply-from-line"),
     ("POST", "/api/autopilot/items/{item_id}/jobs/{index}/prepare"),
     ("POST", "/api/autopilot/items/{item_id:matter}/draft"),
+    ("POST", "/api/autopilot/items/{item_id}/draft"),   # a stale chat draft written again; nothing is sent
     ("POST", "/api/autopilot/items/{item_id:matter}/hand"),
     ("POST", "/api/autopilot/items/{item_id:matter}/reply-from-line"),
     ("POST", "/api/autopilot/items/{item_id:matter}/take"),

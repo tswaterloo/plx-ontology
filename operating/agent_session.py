@@ -496,6 +496,23 @@ def asked_as(answer: Mapping[str, Any], question: str | None) -> dict[str, Any]:
 
 
 
+def failure_frames(error: BaseException) -> list[str]:
+    """Where ``error`` was raised, innermost last: ``file:line function`` per frame (the
+    repository-relative path), never the message or a local's value."""
+    import traceback
+    out = []
+    for frame in traceback.extract_tb(error.__traceback__):
+        path = frame.filename.replace("\\", "/")
+        for root in ("/operating/", "/operator_api/", "/integrations/", "/scripts/"):
+            if root in path:
+                path = root.strip("/") + "/" + path.split(root, 1)[1]
+                break
+        else:
+            path = path.rsplit("/", 1)[-1]
+        out.append(f"{path}:{frame.lineno} {frame.name}")
+    return out
+
+
 @dataclass(frozen=True)
 class LocalTool:
     """A tool the gate answers itself (``serve_gate`` ``local``): its MCP listing (``spec``:
@@ -991,6 +1008,11 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             content = [{"type": "text", "text": json.dumps(
                 {"ok": False, "error": "local_tool_failed", "kind": type(error).__name__})}]
             failed = True
+            # said where it broke (no silent failure): the tool, the type and the frames
+            # (file, line, function), never the message, which can carry a record's value
+            logging.getLogger("operating.agent_session").warning(json.dumps({
+                "local_tool_failed": str(tool.spec.get("name") or ""),
+                "kind": type(error).__name__, "frames": failure_frames(error)}))
         mcp_result: dict[str, Any] = {"content": content, "isError": failed}
         if guard_loop is not None and not failed:
             tool_name = str(tool.spec.get("name") or "")

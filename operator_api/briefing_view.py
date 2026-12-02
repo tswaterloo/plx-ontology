@@ -165,6 +165,38 @@ def briefing_test(item: Mapping[str, Any], labels: Mapping[str, str],
     return is_test((labels.get(oid),), named, ((suppliers or {}).get(oid),))
 
 
+def slim_briefing_sources(payload: Any) -> Any:
+    """Omit redundant default ``/source?handle=...`` URLs on ``Source`` chips inside
+    ``Briefing``, ``BriefingItems``, and ``BriefingPages`` responses (``SourceChip``
+    derives ``/source?handle=...`` directly from ``handle``; external links and
+    ``&field=`` URLs are preserved)."""
+    def _slim_item(item: m.BriefingItem) -> m.BriefingItem:
+        if not item.sources:
+            return item
+        changed = False
+        out: list[m.Source] = []
+        for s in item.sources:
+            if s.handle and s.open_url and s.open_url.startswith("/source?handle=") and "&" not in s.open_url:
+                out.append(s.model_copy(update={"open_url": None}))
+                changed = True
+            else:
+                out.append(s)
+        return item.model_copy(update={"sources": out}) if changed else item
+
+    if isinstance(payload, m.BriefingItems):
+        return payload.model_copy(update={"items": [_slim_item(i) for i in payload.items]})
+    if isinstance(payload, m.BriefingPages):
+        return payload.model_copy(update={"pages": [slim_briefing_sources(p) for p in payload.pages]})
+    if isinstance(payload, m.Briefing):
+        updates: dict[str, Any] = {}
+        if payload.items:
+            updates["items"] = [_slim_item(i) for i in payload.items]
+        if payload.pages:
+            updates["pages"] = [slim_briefing_sources(p) for p in payload.pages]
+        return payload.model_copy(update=updates) if updates else payload
+    return payload
+
+
 def briefing_item(item: Mapping[str, Any], labels: Mapping[str, str],
                   trail: Optional[m.EvidenceTrail], *,
                   counterpart: Optional[str] = None) -> m.BriefingItem:

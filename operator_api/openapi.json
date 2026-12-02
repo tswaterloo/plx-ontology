@@ -20216,6 +20216,17 @@
             ],
             "title": "As Of"
           },
+          "dating": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PoDating"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first page's coverage: how many open orders the late count can judge at all (null on later pages and the stale group)."
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/LatePo"
@@ -21102,6 +21113,18 @@
             ],
             "title": "At"
           },
+          "basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is here: what ties it to the record (a firm link, or a mention with a second fact), or, for a possible one, why it is not confirmed (operating/record_evidence.py).",
+            "title": "Basis"
+          },
           "kind": {
             "enum": [
               "email",
@@ -21119,6 +21142,11 @@
           },
           "source": {
             "$ref": "#/components/schemas/Source"
+          },
+          "system_mail": {
+            "description": "Sent by the mail system or an app (a delivery report, a system's notice), never a person's message: shown with the record's documents, not its conversations.",
+            "title": "System Mail",
+            "type": "boolean"
           }
         },
         "required": [
@@ -23517,6 +23545,11 @@
             "title": "Late Lines",
             "type": "array"
           },
+          "left_out": {
+            "description": "Linked files left out as system files (code, configuration, logs, app output): never business evidence. Counted, never listed.",
+            "title": "Left Out",
+            "type": "integer"
+          },
           "linked": {
             "description": "Messages and documents linked to the record that this reader may open; each with its title and source.",
             "items": {
@@ -23562,6 +23595,11 @@
             "title": "Object Id",
             "type": "string"
           },
+          "older_unchecked": {
+            "description": "None of the linked documents read is the record's evidence and older ones were left unread: the page says so (its history may be older), never 'no history'.",
+            "title": "Older Unchecked",
+            "type": "boolean"
+          },
           "people": {
             "anyOf": [
               {
@@ -23576,6 +23614,14 @@
             ],
             "description": "Omitted when no people plan answered for this record.",
             "title": "People"
+          },
+          "possible": {
+            "description": "Possibly related, unconfirmed: messages and files that only mention the record (a number in their text) with no second fact (its counterparty, or a mail's day within its life for a number no other record holds). Never its history; each says why in basis.",
+            "items": {
+              "$ref": "#/components/schemas/LinkedItem"
+            },
+            "title": "Possible",
+            "type": "array"
           },
           "profitability": {
             "anyOf": [
@@ -24591,6 +24637,57 @@
           "closed"
         ],
         "title": "PoClosure",
+        "type": "object"
+      },
+      "PoDating": {
+        "additionalProperties": false,
+        "description": "What the late count can judge, beside it (the late list's own rows: BC pilot orders and\norders closed here left out).",
+        "properties": {
+          "delivered": {
+            "description": "Of them, the ones whose mail says the goods arrived with no receipt posted: never counted late.",
+            "minimum": 0.0,
+            "title": "Delivered",
+            "type": "integer"
+          },
+          "open": {
+            "description": "Open purchase orders this reader may see.",
+            "minimum": 0.0,
+            "title": "Open",
+            "type": "integer"
+          },
+          "ship_only": {
+            "default": 0,
+            "description": "Of the undated, the ones whose supplier's mail states only a ship or ready date (never a due date).",
+            "minimum": 0.0,
+            "title": "Ship Only",
+            "type": "integer"
+          },
+          "status_unknown": {
+            "description": "Purchase orders no record settles as open or closed (a Sage order Sage shows open, copies that disagree): not in open, never late.",
+            "minimum": 0.0,
+            "title": "Status Unknown",
+            "type": "integer"
+          },
+          "undated": {
+            "description": "Of them, the ones nothing dates (no requested-by date, no supplier date in a confirmation or mail): never counted late or on time.",
+            "minimum": 0.0,
+            "title": "Undated",
+            "type": "integer"
+          },
+          "words": {
+            "default": "",
+            "description": "The coverage in one sentence, as every page says it (``page_sql.dating_words``): Home, the late list, the Weekly review.",
+            "title": "Words",
+            "type": "string"
+          }
+        },
+        "required": [
+          "open",
+          "undated",
+          "delivered",
+          "status_unknown"
+        ],
+        "title": "PoDating",
         "type": "object"
       },
       "PoLifecycleResponse": {

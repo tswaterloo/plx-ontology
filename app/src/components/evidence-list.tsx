@@ -7,7 +7,7 @@ import { cn } from "@/lib/cn";
 import { formatDate, safeHref } from "@/lib/format";
 import type { EvidenceItem, Source } from "@/lib/types";
 import { EvidenceDrawer } from "./source-chip";
-import { exactRecordHref, extractRecordIdentity, isGenericRecordTitle } from "./source-view";
+import { exactRecordHref, extractRecordIdentity, isGenericRecordTitle } from "./source-view-helpers";
 import { SystemCode } from "./ui/glyphs";
 import { cleanSenderName } from "./comms/clean-message";
 

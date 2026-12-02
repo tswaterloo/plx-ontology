@@ -258,6 +258,7 @@ class CheckedLine(unittest.TestCase):
         measure's own total over the same window (same door, same reader); a mismatch is said
         with both figures, a rate or snapshot is said not to be checked, never passed."""
         from decimal import Decimal
+        from operating import measures as ms
         from operator_api import insights as ins
         name = next(s.id for s in ins.declared() if s.id == "measure_revenue")
         spec = next(s for s in ins.declared() if s.id == name)
@@ -289,6 +290,15 @@ class CheckedLine(unittest.TestCase):
         self.assertIn("150.75", bad["says"])
         self.assertIn("151.00", bad["says"])
         self.assertEqual(len(calls), 2)
+        # the measure's own total is read over the tile's own window (whole months), never a
+        # different one: 365 days against whole months "differed" on every money tile (12-02)
+        tile_sql, _ = ins.tile_statement("revenue", "month", unchecked=True)
+        own_sql, _ = ms.statement("revenue", period=ins.TILE_MONTHS, unchecked=True)
+        self.assertEqual(calls[0], own_sql)
+        self.assertIn("interval '-12 months'", tile_sql)
+        self.assertIn("interval '-12 months'", calls[0])
+        self.assertNotIn("365", calls[0])
+        self.assertIn("the 12 full months before this one", ok["says"])
         rate = next(s for s in ins.declared() if s.id == "measure_late_order_share")
         self.assertEqual(ins.checked_of(B(), object(), rate, {"got": month})["status"], "not_checked")
         snap = next(s for s in ins.declared() if s.id == "measure_open_orders")

@@ -415,6 +415,9 @@ def _footer(cfg: Mapping[str, Any]) -> list[str]:
     return tail
 
 
+# The one marker every alarm mail's subject begins with: whatever reads mail (Assist, Home) knows
+# our own automation by it, never by guessing from the words.
+SUBJECT_PREFIX = "[PLX ops]"
 KIND_WORDS = {"open": "OPEN", "escalate": "WORSE", "resend": "STILL OPEN",
               "recover": "RECOVERED"}
 
@@ -422,7 +425,7 @@ KIND_WORDS = {"open": "OPEN", "escalate": "WORSE", "resend": "STILL OPEN",
 def event_mail(event: Mapping[str, Any], cfg: Mapping[str, Any], now: datetime
                ) -> dict[str, Any]:
     level = NAMES[event["level"]]
-    subject = f"[PLX ops] {KIND_WORDS[event['kind']]} {level}: {event['line']}"
+    subject = f"{SUBJECT_PREFIX} {KIND_WORDS[event['kind']]} {level}: {event['line']}"
     opened = _parse(event.get("opened_at"))
     body = [event["line"], ""]
     if event["kind"] == "recover":
@@ -449,7 +452,7 @@ def combined_mail(events: Sequence[Mapping[str, Any]], cfg: Mapping[str, Any],
     worst = max((e["level"] for e in events if e["kind"] != "recover"), default=None)
     said = ", ".join(f"{n} {KIND_WORDS[k].lower()}" for k, n in
                      sorted(counts.items(), key=lambda kv: list(KIND_WORDS).index(kv[0])))
-    subject = f"[PLX ops] {len(events)} changes" + (f", worst {NAMES[worst]}" if worst
+    subject = f"{SUBJECT_PREFIX} {len(events)} changes" + (f", worst {NAMES[worst]}" if worst
                                                     else "") + f": {said}"
     body = []
     for kind in KIND_WORDS:
@@ -472,10 +475,10 @@ def heartbeat_mail(held: Mapping[str, Any], cfg: Mapping[str, Any], now: datetim
     worst = max((int(v.get("level") or 0) for _, v in shown), default=0)
     day = now.astimezone(_eastern()).strftime("%a %b %-d")
     if not shown:
-        subject = f"[PLX ops] Daily {day}: all clear"
+        subject = f"{SUBJECT_PREFIX} Daily {day}: all clear"
         body = ["All clear: nothing is open at warning or above."]
     else:
-        subject = (f"[PLX ops] Daily {day}: {len(shown)} open, worst {NAMES[worst]}")
+        subject = (f"{SUBJECT_PREFIX} Daily {day}: {len(shown)} open, worst {NAMES[worst]}")
         body = [f"Open ({len(shown)}):"]
         for key, v in shown:
             opened = _parse(v.get("opened_at"))
@@ -647,7 +650,7 @@ def _within_hour_limit(log: list[dict[str, Any]], queue: list[dict[str, Any]],
         return queue
     if left >= 1:
         subjects = [str(m.get("subject")) for m in alarms]
-        held = {"subject": f"[PLX ops] {len(alarms)} alarm mails in one (hourly limit of "
+        held = {"subject": f"{SUBJECT_PREFIX} {len(alarms)} alarm mails in one (hourly limit of "
                 f"{cap} reached)"[:SUBJECT_MAX],
                 "body": "\n".join(["More alarm mails than the hourly limit allows; their "
                                    "subjects:"] + [f"- {x}" for x in subjects]

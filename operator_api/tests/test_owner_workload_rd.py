@@ -340,7 +340,7 @@ class Owner(unittest.TestCase):
         self.assertEqual((b["d7"], b["d28"]), ({"mail_sent": 7}, {"mail_sent": 28}))
         self.assertEqual((len(b["trend"]), len(b["hours"]), b["reply_minutes_7"]), (28, 24, 30))
         # no department on record: the derived role stays a role, never shown as the team
-        self.assertEqual((b["team"], b["roles"]), (None, ["Purchasing"]))
+        self.assertEqual((b.get("team"), b["roles"]), (None, ["Purchasing"]))   # absent from the list: no value
         self.assertEqual(by[NAMES[C]]["alerts"], 1)
         # no snapshot, or a stale one: the view says it is not built, and lists nobody
         (self.dir / ta.SNAPSHOT_FILE).unlink()
@@ -375,8 +375,10 @@ class Owner(unittest.TestCase):
         by = {p["name"]: p for p in self.team(OWNER).json()["people"]}
         # the list carries this week and last (its columns); the person's own page all four
         self.assertEqual([len(p["weeks"]) for p in by.values()], [2] * len(by))
+        # the list leaves out a field with no value (response_model_exclude_none); the page keeps it as null
         self.assertEqual(by[NAMES[B]]["weeks"],
-                         self.client(OWNER).get(f"/api/team/{tv.key_of(B)}").json()["person"]["weeks"][-2:])
+                         [{k: v for k, v in w.items() if v is not None} for w in
+                          self.client(OWNER).get(f"/api/team/{tv.key_of(B)}").json()["person"]["weeks"][-2:]])
         weeks = self.client(OWNER).get(f"/api/team/{tv.key_of(B)}").json()["person"]["weeks"]
         today = date.today()
         monday = today - timedelta(days=today.weekday())
@@ -394,7 +396,8 @@ class Owner(unittest.TestCase):
         self.assertEqual([w["closed"] for w in other], [0, 0, 0, 0])
         # the snapshot carries no per-week reply figures: none invented
         self.assertTrue(all(w["reply_minutes"] is None and w["replies"] == 0 for w in weeks))
-        self.assertEqual(tv.DONE_CHANNELS, frozenset(ta.CHANNELS) - {"mail_received"})
+        # (the view's Postgres enrichment also names a filemaker channel the snapshot has none of)
+        self.assertEqual(tv.DONE_CHANNELS, (frozenset(ta.CHANNELS) - {"mail_received"}) | {"filemaker"})
 
     def test_reply_weeks_are_medians_per_monday_week(self):
         until = date(2026, 11, 12)                       # a Thursday
@@ -428,8 +431,8 @@ class Owner(unittest.TestCase):
             named = {p["name"]: p["weeks"] for p in self.team(C).json()["people"]}
         self.assertEqual(sorted(named), sorted([NAMES[ME], NAMES[B], NAMES[C]]))
         self.assertEqual(named[NAMES[C]][-1]["saved_minutes"], per)
-        self.assertIsNone(named[NAMES[B]][-1]["saved_minutes"])
-        self.assertIsNone(named[NAMES[ME]][-1]["saved_minutes"])
+        self.assertIsNone(named[NAMES[B]][-1].get("saved_minutes"))    # withheld: left out of the list
+        self.assertIsNone(named[NAMES[ME]][-1].get("saved_minutes"))
         with mock.patch.dict(os.environ, {tv.READERS_ENV: C}):
             other = self.client(C).get(f"/api/team/{tv.key_of(B)}").json()["person"]
         self.assertIsNone(other["weeks"][-1]["saved_minutes"])
@@ -572,7 +575,7 @@ class Owner(unittest.TestCase):
         self.assertEqual(len(body["items"]), 3)
         one = by["awaiting_reply"]
         self.assertEqual((one["title"], one["counterpart"], one["age_days"], one["waiting_on"]),
-                         ("Sample 1", "buyer1@synth-customer.example", 4, NAMES[B]))
+                         ("Sample 1", "Buyer", 4, NAMES[B]))   # an address reads as a name
         self.assertEqual((one["record_type"], one["record_id"]), ("Email", "Email:1"))
         self.assertEqual((by["tasks"]["age_days"], by["tasks"]["waiting_on"]), (9, "OPS"))
         self.assertEqual(by["alerts"]["kind"], "price_below_cost")

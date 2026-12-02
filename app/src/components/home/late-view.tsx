@@ -20,7 +20,7 @@ import { noticeKind, plainError } from "@/lib/errors";
 import { listShown } from "@/lib/eta";
 import { doorKey, formatDate, formatMoney, objectHref, plural, recordLabel, safeHref, SYSTEM_LABEL } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
-import { chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateFilter, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
+import { chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateFilter, type PoDating, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
 import { useListKeys } from "@/lib/list-keys";
 import type { ActionResult, LatePo, ProactiveSuggestion } from "@/lib/types";
 
@@ -293,6 +293,7 @@ export function LateView() {
   const [states, setStates] = useState<Record<string, ActionResult>>({});
   // the very late orders that show no sign of life: counted always, listed when the group is opened
   const [staleTotal, setStaleTotal] = useState<number | null>(null);
+  const [dating, setDating] = useState<PoDating | null>(null);
   const [staleItems, setStaleItems] = useState<LatePo[] | null>(null);
   const [staleOpen, setStaleOpen] = useState(false);
   const [staleError, setStaleError] = useState<string | null>(null);
@@ -312,6 +313,7 @@ export function LateView() {
       setTotal(all.total);
       setItems(all.items);
       setStaleTotal(all.staleTotal);
+      setDating(all.dating);
       setStaleItems(null);
     })()
       .catch((e) => {
@@ -456,7 +458,7 @@ export function LateView() {
       {filtered ? `${shown.length} of ${items.length} match` : total > items.length ? `${items.length} of ${total} POs loaded` : plural(items.length, "PO")}
       {filtered && total > items.length ? ` · ${total} late in all` : ""}
       {/* the sidebar's Data as of is the screen's time: the purchase orders' own day only when it is behind */}
-      {asOf && Date.now() - new Date(asOf).getTime() > DAY_MS ? ` · BC as of ${formatDate(asOf, { short: true })}` : ""}
+      {asOf && Date.now() - new Date(asOf).getTime() > DAY_MS ? ` · orders as of ${formatDate(asOf, { short: true })}` : ""}
     </span>
   );
 
@@ -625,6 +627,7 @@ export function LateView() {
             </p>
           )}
           {ready && items.length > 0 && <div className="@container">{overview("figures")}</div>}
+          {ready && items.length > 0 && dating && <p className="text-[12.5px] text-muted" data-testid="late-po-dating">{dating.words}</p>}
           {controls}
           {error ? (
             <LoadProblem message={error} busy={busy} onRetry={() => load(false)} />
@@ -634,8 +637,9 @@ export function LateView() {
             <div className="rounded-[12px] border border-border/60 bg-surface/50 px-6 py-12 text-center">
               <p className="text-[14px] font-medium text-fg">{staleTotal ? "No late POs that show signs of life." : "No late POs."}</p>
               <p className="mt-1 text-[12.5px] text-muted">
-                Open purchase orders past their needed-by date appear here with supplier ETAs.
+                Open purchase orders past their expected date appear here: the needed-by date, else the supplier's latest date.
               </p>
+              {dating && <p className="mt-1 text-[12.5px] text-muted" data-testid="late-po-dating">{dating.words}</p>}
             </div>
           ) : (
             <section className="space-y-2" aria-label="Late POs">

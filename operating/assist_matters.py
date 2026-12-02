@@ -1806,7 +1806,8 @@ def ensure_items_view(pg: Any) -> str:
 
 
 # a wait is out of the list until it is due (a due time of NULL: the person is asked at once)
-_ITEMS = (f"SELECT * FROM {ITEMS_VIEW} WHERE (%(everyone)s OR owner_person = ANY(%(owners)s)) "
+_ITEMS = (f"SELECT * FROM {ITEMS_VIEW} WHERE (%(everyone)s OR owner_person = ANY(%(owners)s) "
+          "OR matter_id = ANY(%(extra_ids)s)) "
           "AND (kind <> 'wait' OR due_at IS NULL OR due_at <= now() OR state = 'unverified') "
           "ORDER BY basis_at DESC, matter_id")
 _SUFFIX = "__opened"
@@ -1833,7 +1834,7 @@ def _items_sql(sql: str) -> str:
 
 
 _ITEM_ONE = (f"SELECT * FROM {ITEMS_VIEW} WHERE matter_id = %(matter_id)s "
-             "AND (%(everyone)s OR owner_person = ANY(%(owners)s)) "
+             "AND (%(everyone)s OR owner_person = ANY(%(owners)s) OR matter_id = ANY(%(extra_ids)s)) "
              "AND (kind <> 'wait' OR due_at IS NULL OR due_at <= now() OR state = 'unverified')")
 
 
@@ -2503,6 +2504,7 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
 def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_view: bool = False,
              everyone: bool = False, all_ages: bool = False,
              matter_id: Optional[str] = None,
+             extra_ids: Iterable[str] = (),
              door: Callable[[Sequence[Mapping[str, Any]]], set] = lambda _items: set(),
              names_of: Optional[Callable[[Iterable[str]], Mapping[str, str]]] = None,
              now: Optional[dt.datetime] = None) -> dict[str, Any]:
@@ -2519,11 +2521,13 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
         return {"items": [], "total": 0, "next": None, "older": 0,
                 "status": "off", "reason": OPT_IN_UNREADABLE if shown is None else "not_opted_in"}
     owner_list = sorted(set(owners)) if everyone else _expand_owner_role_pools(pg, list(owners))
+    extra_list = sorted({str(x).strip() for x in extra_ids if str(x).strip()})
     if matter_id is not None:
         cur = pg.execute(_items_sql(_ITEM_ONE), {"matter_id": matter_id, "everyone": everyone,
-                                                 "owners": owner_list})
+                                                 "owners": owner_list, "extra_ids": extra_list})
     else:
-        cur = pg.execute(_items_sql(_ITEMS), {"everyone": everyone, "owners": owner_list})
+        cur = pg.execute(_items_sql(_ITEMS), {"everyone": everyone, "owners": owner_list,
+                                              "extra_ids": extra_list})
     cols = [d.name for d in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     for r in rows:   # the sealed columns opened in the statement, back under their names

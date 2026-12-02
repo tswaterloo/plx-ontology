@@ -116,6 +116,7 @@ from . import ops_alarms_coverage as _coverage
 from . import ops_alarms_invoices as _invoices
 from . import ops_alarms_numbers as _numbers
 from . import ops_alarms_timers as _timers
+from . import ops_alarms_spend as _spend
 from . import ops_alarms_watch as _watch
 from .ops_health import Check, _check, _minutes, targets
 
@@ -172,7 +173,7 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "ask_canary": "Live Ask canary",
           "exclusion_leak": "People exclusion leak scan",
           "maintenance_window": "Planned maintenance", _coverage.NAME: _coverage.LABEL,
-          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, "mounts": "Disk mounts",
+          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, "mounts": "Disk mounts",
           **_backup_stores.LABELS}
 # systemd's own result words, said plainly in the alarm line
 _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out of time",
@@ -289,6 +290,7 @@ class Probes:
     pg_follow: bool = True   # ops_health's Postgres-copy check opens its own connection
     disk_usage: Callable[[str], tuple[int, int]] = field(default=lambda p: disk_usage(p))
     pg_size: Callable[[str], int] = field(default=lambda dsn: pg_size(dsn))
+    dir_sizes: Callable[[], dict[str, int]] = field(default=lambda: dir_sizes())
     pg_tables: Callable[[str], dict[str, int]] = field(
         default=lambda dsn: pg_table_sizes(dsn))
     pg_health: Callable[[str], dict[str, Any]] = field(
@@ -1549,6 +1551,7 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
         checks += guarded("view_state", lambda: view_state.alarm_checks(dsn))
         checks += guarded("invoice_lines", lambda: _invoices.invoice_line_checks(
             dsn, now, t, held))
+    checks += guarded("model_spend", lambda: _spend.spend_checks(state, now, environ))
     checks += guarded("jobq", lambda: jobq_checks(state, now))
     checks += guarded("autopilot", lambda: autopilot_checks(state, now))
     checks += guarded("entry_holds", lambda: entry_holds_checks(state, now))
@@ -1589,7 +1592,7 @@ from .ops_alarms_slow import (  # noqa: E402,F401
     PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_SIZE_SQL, _gb, _norm, _PIN, _slope_per_day,
     disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_sample,
     mount_check, pg_health_checks, pg_health_probe, pg_size, pg_table_sizes, slow_checks,
-    table_sample, top_growers)
+    dir_sample, dir_sizes, table_sample, top_growers)
 from .ops_alarms_pauses import (  # noqa: E402,F401
     MAINTENANCE_FILE, MAINTENANCE_KEYS, MAX_PAUSE_HOURS, PAUSE_FILE, UNPAUSABLE, _et,
     pause_for, read_maintenance, read_pauses, set_maintenance, set_pause)
@@ -1724,7 +1727,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: incident[k] for k in keep if k in incident}
 
 
-SLOW_KEYS = ("growth", "pg_health", "drift", "load_samples",
+SLOW_KEYS = ("growth", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
              "truth_checked", "timer_runs", _invoices.HELD_KEY)
 
 

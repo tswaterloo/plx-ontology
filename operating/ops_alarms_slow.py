@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 from . import ops_health
@@ -91,6 +92,53 @@ def pg_health_probe(dsn: str) -> dict[str, Any]:
                       "vacuum_age_hours": None if r[3] is None else round(float(r[3]) / 3600,
                                                                           1)}
                      for r in dead]}
+
+
+DIRS_EVERY_HOURS, DIR_DEPTH, DIR_WALK_SECONDS = 6, 2, 150
+DIR_ROOT = "/data"
+# which directory under /data grew: the bytes (allocated blocks) under every directory
+# ``DIR_DEPTH`` levels below /data (``/data/plx-state/usage``), one walk, no content read.
+# /data/pg is unreadable here (its tables are named by ``pg_table_sizes``); a walk that
+# does not finish in ``DIR_WALK_SECONDS`` is an unreadable read, said, never a short total.
+
+
+def dir_sizes(root: str = DIR_ROOT, depth: int = DIR_DEPTH,
+              seconds: float = DIR_WALK_SECONDS) -> dict[str, int]:
+    deadline = time.monotonic() + seconds
+    totals: dict[str, int] = {}
+    base = len(Path(root).parts)
+    for here, dirs, files in os.walk(root, onerror=lambda _e: None):
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"walk of {root} over {seconds:g} s")
+        parts = Path(here).parts
+        key = str(Path(*parts[:base + depth])) if len(parts) >= base + depth else None
+        if key is None:
+            key = here   # files directly in a shallower directory count under it
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(here, name))
+            except OSError:
+                continue
+            totals[key] = totals.get(key, 0) + st.st_blocks * 512
+        dirs[:] = [d for d in dirs if not os.path.ismount(os.path.join(here, d))]
+    return totals
+
+
+def dir_sample(held: dict[str, Any], now: datetime, read: Callable[[], dict[str, int]]
+               ) -> tuple[list[list[Any]], Optional[str]]:
+    """``table_sample`` for directories: one ``[epoch, {dir: bytes}]`` sample every
+    ``DIRS_EVERY_HOURS``; the biggest 60 kept."""
+    series = [list(x) for x in held.get("dir_sizes") or ()]
+    stamp = now.timestamp()
+    error = None
+    if not series or stamp - series[-1][0] >= DIRS_EVERY_HOURS * 3600:
+        try:
+            top = sorted(dict(read()).items(), key=lambda kv: -kv[1])[:TABLES_TOP]
+            series.append([stamp, dict(top)])
+        except Exception as exc:  # noqa: BLE001 - a failed walk adds no sample, said
+            error = f"directory sizes unreadable ({type(exc).__name__})"
+    keep = stamp - GROWTH_KEEP_DAYS * 86400
+    return [x for x in series if x[0] >= keep], error
 
 
 def _slope_per_day(points: Sequence[tuple[float, float]]) -> float:
@@ -175,7 +223,8 @@ def _gb(value: float) -> str:
 def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: datetime,
                     t: Mapping[str, float],
                     floors: Optional[Mapping[str, float]] = None,
-                    growers: Sequence[tuple[str, Optional[float]]] = ()) -> list[Check]:
+                    growers: Sequence[tuple[str, Optional[float]]] = (),
+                    dir_growers: Sequence[tuple[str, Optional[float]]] = ()) -> list[Check]:
     """``disk_forecast:<target>``: days until its free space reaches the floor of its
     file system (``floors``: target -> bytes, ``operating.disk_floor``, the line under which
     the jobs that write there are refused or stopped; 0 when not given) at the last
@@ -205,8 +254,15 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             detail = (f"{what} is already under {line} ({_gb(free)} free): jobs that write "
                       "there are refused or stopped" if floor else f"{what} is full")
         elif rate <= 0:
-            out.append(_check(key, None, bound, False, "days",
-                              f"{what}: not growing ({_gb(free)} free)"))
+            detail = f"{what}: not growing at the least-squares rate ({_gb(free)} free)"
+            note = _swing_note(points) if name == "/data" else ""
+            if note:
+                detail += "; " + note
+            if name == "/data" and dir_growers:
+                detail += "; growing most: " + ", ".join(
+                    d if r is None else f"{d} +{r / 1024 ** 3:.1f} GB/day"
+                    for d, r in dir_growers)
+            out.append(_check(key, None, bound, False, "days", detail))
             continue
         else:
             days = round((free - floor) / rate, 1)
@@ -214,16 +270,37 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             detail = (f"{what} {reach} in about {days:g} days at {_gb(rate)}/day "
                       f"({_gb(free)} free"
                       + (f"; full in about {round(free / rate, 1):g} days)" if floor else ")"))
-        if name == "postgres" and growers:
-            detail += "; growing most: " + ", ".join(
-                table if rate_ is None else f"{table} +{rate_ / 1024 ** 3:.1f} GB/day"
-                for table, rate_ in growers)
+        if name in ("/data", "postgres"):
+            note = _swing_note(points)
+            if name == "/data" and note:
+                detail += "; " + note
+            named = growers if name == "postgres" else dir_growers
+            if named:
+                detail += "; growing most: " + ", ".join(
+                    table if rate_ is None else f"{table} +{rate_ / 1024 ** 3:.1f} GB/day"
+                    for table, rate_ in named)
         check = _check(key, days, bound, days < bound, "days", detail)
         if days < bound:
             check["level"] = next((lv for limit, lv in FORECAST_TIERS if days < limit),
                                   "warning")
         out.append(check)
     return out
+
+
+def _swing_note(points: Sequence[Sequence[float]]) -> str:
+    """What the raw slope hides: builds, copies and cleanups move /data's used space by tens
+    of GB inside a day, so the least-squares rate swings with them. The daily lows' growth
+    (UTC days, at least three) and the widest one-day swing are said beside it."""
+    days: dict[int, list[float]] = {}
+    for p in points:
+        days.setdefault(int(p[0] // 86400), []).append(p[1])
+    if len(days) < 3:
+        return ""
+    lows = sorted((d, min(v)) for d, v in days.items())
+    low_rate = _slope_per_day([(d * 86400.0, v) for d, v in lows])
+    swing = max(max(v) - min(v) for v in days.values())
+    return (f"daily lows {'+' if low_rate >= 0 else '-'}{abs(low_rate) / 1024 ** 3:.1f} GB/day, "
+            f"widest swing in a day {_gb(swing)}")
 
 
 FSTAB = "/etc/fstab"
@@ -400,7 +477,12 @@ def slow_checks(held: dict[str, Any], now: datetime, t: Mapping[str, float],
     growers: list[Any] = top_growers(held.get("table_sizes") or (), now)
     if unread:
         growers.append((unread, None))
-    return (forecast_checks(held["growth"], now, t, growth_floors(environ), growers)
+    held["dir_sizes"], dir_unread = dir_sample(held, now, probes.dir_sizes)
+    dir_growers: list[Any] = top_growers(held.get("dir_sizes") or (), now)
+    if dir_unread:
+        dir_growers.append((dir_unread, None))
+    return (forecast_checks(held["growth"], now, t, growth_floors(environ), growers,
+                            dir_growers)
             + [mount_check(read_fstab(environ.get("PLX_OPS_FSTAB") or FSTAB))]
             + (pg_health_checks(pg, t) if dsn else []) + [drift_check(drift, t)])
 

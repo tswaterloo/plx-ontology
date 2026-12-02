@@ -1,7 +1,8 @@
 """The nightly quality watch: census, Ask bank and Needs you, scored, kept and alarmed.
 
     python3 -m evals.watch.nightly run --state-dir STATE [--people FILE] [--n 15] [--pool 50]
-        [--holdout-k 5] [--needs-n 10] [--recall-m 5] [--days 2] [--only census,ask,needs] [--conc 2]
+        [--holdout-k 5] [--needs-n 10] [--recall-m 5] [--days 2] [--only census,ask,needs,records,trust]
+        [--conc 2]
     python3 -m evals.watch.nightly report --state-dir STATE [--day YYYY-MM-DD]
 
 ``run``:
@@ -15,7 +16,16 @@
    every night, whose answers are graded and then deleted (only the score is kept);
 3. Needs you: precision and recall per person in ``--people`` (a JSON list of addresses; the
    host's file, never code), judged by a model (``needs``, ``judge``; Haiku by default);
-4. the night's record goes to ``STATE/quality-watch/history.jsonl``; a score that fell past its
+3b. records: 50 random records of each core type scored by rule on the standby
+   (``operating.record_quality``: identity, counterparty, totals, dates, verified links, no
+   system files), no model; ``records.<kind>.pct`` is alarmed when it falls;
+4. the trust scoreboard (``trust``): a random sample of each kind of information the app shows
+   (records by rule; related items, emails, Teams messages, files and calendar items judged by
+   Haiku; whether their sources open through the walk), put in one table with the night's Ask,
+   Needs-you and number-check results: precision, n, top failure reasons and examples per type,
+   ``trust-<day>.md`` beside the history, and an alarm when a type falls below its last-7-night
+   mean by more than its noise or below 90%;
+5. the night's record goes to ``STATE/quality-watch/history.jsonl``; a score that fell past its
    limit (``core.regressions``) and a part that could not run go to
    ``STATE/quality-watch/status.json``, which the reliability alarm reads
    (``operating.ops_alarms_watch``: ops mail). The full report (items, answers, page texts)
@@ -43,10 +53,13 @@ import zoneinfo
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from operating import record_quality as rq
+
 from . import census as cz
 from . import core
 from . import judge as jd
 from . import needs as nd
+from . import trust as tr
 
 ROOT = Path(__file__).resolve().parents[2]
 ET = zoneinfo.ZoneInfo("America/New_York")
@@ -60,7 +73,9 @@ STANDBY_DSN = "host=/run/plx-standby2-pg dbname=plx user=plx_eval"
 # the metrics whose fall is alarmed, with the least sample a night needs to count
 METRICS = [("ask.pct", 12), ("ask.sources_open_pct", 12), ("holdout.pct", 5),
            ("needs.all.precision.pct", 20), ("needs.all.recall.pct", 10),
-           ("census.walked_ok_pct", 20)]
+           ("census.walked_ok_pct", 20), ("records.all.pct", 200),
+           *((f"records.{k}.pct", 40) for k in rq.KINDS)]
+PARTS = ("census", "ask", "needs", "records", "trust")
 
 
 def _write(path: Path, value: Any, mode: int = 0o600) -> None:
@@ -91,6 +106,7 @@ def walk(job: Mapping[str, Any], out: Path, conc: int) -> Optional[str]:
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     jf = out / "job.json"
     _write(jf, job)
+    (out / "result.json").unlink(missing_ok=True)   # an earlier session's result is never read as this one's
     why = mint()
     if why:
         return why
@@ -185,6 +201,16 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
         except (SystemExit, OSError, ValueError) as exc:
             parts["ask"] = {"status": "failed", "reason": f"bank unreadable: {exc}"[:200]}
         job["asks"] = [{"id": i["id"], "turns": i.get("turns") or [i["question"]]} for i in items]
+    trust_res: Optional[dict[str, Any]] = None
+    needs_full: Optional[dict[str, Any]] = None
+    if "trust" in only:
+        try:
+            with _pg() as pg:
+                trust_res = tr.run(pg, day.isoformat(), spend)
+            _write(out / "trust-sampled.json", {"types": trust_res["types"], "rows": trust_res["rows"], "failed": trust_res["failed"]})
+            job["gets"] = list(job["gets"]) + tr.open_paths([r for rs in trust_res["rows"].values() for r in rs if r.get("handle")])
+        except Exception as exc:  # noqa: BLE001 - the part's failure is the finding, said in the status
+            parts["trust"] = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     walked: dict[str, Any] = {}
     if job["pages"] or job["asks"] or job["gets"]:
         why = walk(job, out / "walk", conc)
@@ -211,6 +237,7 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
         summary = core.summarize(rows)
         _write(out / "ask.json", {"summary": summary, "rows": rows})
         record["ask"] = {k: v for k, v in summary.items() if k not in ("by_family",)}
+        record["ask"]["sources_n"] = sum(r["sources"]["n"] for r in rows if r.get("sources"))
         parts["ask"] = {"status": "ok" if summary["answered"] else "failed",
                         "reason": None if summary["answered"] else "no question was answered"}
     if walked and "census" in only and not parts.get("census"):
@@ -235,12 +262,37 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
                 with _pg() as pg:
                     res = nd.run(pg, emails, n=needs_n, m=recall_m, days=days, seed=day.isoformat(), spend=spend)
                 _write(out / "needs.json", res)
+                needs_full = res
                 record["needs"] = nd.public(res)
                 bad = [e for e, p in res["people"].items() if p.get("status") != "ok"]
                 parts["needs"] = {"status": "ok" if not bad else "partial",
                                   "reason": f"unknown people: {bad}" if bad else None}
             except Exception as exc:  # noqa: BLE001 - the part's failure is the finding, said in the status
                 parts["needs"] = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+
+    # 4: records: 50 random records of each core type scored by rule (operating.record_quality),
+    # on the standby; the status is also the number check's line
+    if "records" in only:
+        try:
+            res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
+                         seed=day.isoformat())
+            rq.write_status(state, res)
+            _write(out / "records.json", res)
+            record["records"] = {"all": res["all"], **{k: {"n": v["n"], "pct": v["pct"]}
+                                                     for k, v in res["kinds"].items()}}
+            parts["records"] = {"status": "ok"}
+        except Exception as exc:  # noqa: BLE001 - the part's failure is the finding, said
+            parts["records"] = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+
+    if trust_res is not None:
+        tr.finish(trust_res, walked or None)
+        numbers, why = tr.from_numbers(state / "numbers-check" / "status.json", now)
+        if why:
+            trust_res["failed"]["insights"] = why
+        record["trust"] = tr.assemble(record, trust_res["types"], numbers, needs_full)
+        _write(out / "trust.json", {"types": record["trust"], "rows": trust_res["rows"], "failed": trust_res["failed"]})
+        parts["trust"] = {"status": "ok" if not trust_res["failed"] else "partial",
+                          "reason": "; ".join(f"{k}: {v}" for k, v in trust_res["failed"].items()) or None}
 
     finished = dt.datetime.now(dt.timezone.utc)
     record["cost"] = {"judge": spend.as_dict(), "api_models": ledger_cost(started, finished),
@@ -254,15 +306,24 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
         record["speed"]["watch"] = {"median_s": core.median(secs), "n": len(secs),
                                     **({} if secs else {"why": "no watched question timed"})}
     history = _history(home)
-    ran = {"census", "ask", "needs"} & only | ({"holdout"} if held else set())
+    ran = set(PARTS) & only | ({"holdout"} if held else set())
     regs = core.regressions(history, record, metrics=[m for m in METRICS if m[0].split(".")[0] in ran])
     regs += core.speed_breaches(record)
+    if trust_res is not None:
+        asked = [k for k in tr.ORDER if not (k in ("ask", "ask_sources") and "ask" not in only) and not (k == "assist" and "needs" not in only)]
+        regs = regs + tr.regressions(history, record, asked)
+        text = tr.table(day.isoformat(), record["trust"], trust_res["failed"], regs)
+        summary_text = tr.summary(record["trust"], trust_res["failed"])
+        (home / f"trust-{day.isoformat()}.md").write_text(text + "\n" + summary_text + "\n")
+        os.chmod(home / f"trust-{day.isoformat()}.md", 0o600)
+        record["trust_summary"] = summary_text
     record["regressions"] = regs
     with (home / "history.jsonl").open("a") as f:
         f.write(json.dumps(record, default=str) + "\n")
     os.chmod(home / "history.jsonl", 0o600)
     status = {"schema": SCHEMA, "checked_at": finished.isoformat(), "day": day.isoformat(), "parts": parts,
-              "regressions": regs, "line": line(record), "cost": record["cost"], "run_dir": str(out)}
+              "regressions": regs, "line": line(record), "trust": record.get("trust"),
+              "trust_summary": record.get("trust_summary"), "cost": record["cost"], "run_dir": str(out)}
     _write(home / "status.json", status)
     _write(out / "record.json", record)
     return status
@@ -322,6 +383,13 @@ def line(rec: Mapping[str, Any]) -> str:
     if c:
         bits.append(f"{c['walked_ok_pct']}% of {c['n']} pages and tiles open cleanly, {c['broken']} broken, "
                     f"{c['leaky_pages']} pages show raw values")
+    r = (rec.get("records") or {}).get("all")
+    if r:
+        bits.append(f"records {r['pass']}/{r['n']} pass every rule ({r['pct']}%)")
+    t = {k: v for k, v in (rec.get("trust") or {}).items() if v.get("pct") is not None}
+    if t:
+        worst = sorted(t.items(), key=lambda kv: kv[1]["pct"])[:3]
+        bits.append("trust, lowest: " + ", ".join(f"{tr.NAMES[k].split(' (')[0]} {v['pct']:g}% of {v['n']}" for k, v in worst))
     sp = rec.get("speed") or {}
     said = [f"{name} median {g['median_s']:.0f} s of {g['n']}" for name, g in
             (("Ask", sp.get("watch") or {}), ("people's asks 24 h", sp.get("users_24h") or {}))
@@ -364,7 +432,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     r.add_argument("--needs-n", type=int, default=10)
     r.add_argument("--recall-m", type=int, default=5)
     r.add_argument("--days", type=int, default=2)
-    r.add_argument("--only", default="census,ask,needs")
+    r.add_argument("--only", default=",".join(PARTS))
     r.add_argument("--conc", type=int, default=2)
     rp = sub.add_parser("report")
     rp.add_argument("--state-dir", type=Path, required=True)
@@ -381,7 +449,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("--conc above 2 is refused: each Ask holds the primary's connections", file=sys.stderr)
         return 2
     only = {x for x in a.only.split(",") if x}
-    unknown = only - {"census", "ask", "needs"}
+    unknown = only - set(PARTS)
     if unknown:
         print(f"unknown parts: {sorted(unknown)}", file=sys.stderr)
         return 2

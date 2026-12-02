@@ -6,8 +6,8 @@
 import { ApiError, apiErrorFrom, incidentOf } from "./errors";
 import { searchTermOf } from "./format";
 import { quiet, quietly } from "./quiet";
-import { readAhead, registerFreshPeeker, rereadActive, writeEpoch } from "./use-read";
-import { DOOR_HEADER, forgetAnswer, isSettledAnswer, noteAnswerHeaders, noteOwnWrite, rememberAnswer } from "./read-store";
+import { registerFreshPeeker, rereadActive, writeEpoch } from "./use-read";
+import { DOOR_HEADER, forgetAnswer, isSettledAnswer, noteAnswerHeaders, noteOwnWrite, rememberAnswer, SESSION_HEADER, writeKeepsReads } from "./read-store";
 import { onSessionReset } from "./session-cache";
 import { SseParser } from "./sse";
 import { ownPath, setViewingAs, VIEW_AS_HEADER, viewingAs } from "./view-as";
@@ -286,17 +286,24 @@ async function call(path: string, init: RequestInit & { json?: unknown; ahead?: 
   const { json, ahead, ifNoneMatch, ...rest } = init;
   const method = (rest.method ?? "GET").toUpperCase();
   if (method !== "GET") {
-    autopilotLast = null;
-    writesSent += 1;
-    paneKept.clear();
-    freshReads.clear();
-    etagCache.clear();
-    clearSessionFresh();
-    insightsKept.clear();
-    insightsPrefetched = null;
-    askChatsKept.clear();
-    askChatsPrefetchedAt.clear();
-    recordAhead.clear();
+    const keepsReads = writeKeepsReads(path);
+    if (!keepsReads) {
+      autopilotLast = null;
+      writesSent += 1;
+      paneKept.clear();
+      freshReads.clear();
+      // Preserve etagCache + session ETags across writes: HTTP If-None-Match is server-validated,
+      // so mutated resources return fresh 200 bodies while unaffected endpoints return 0-byte 304s.
+      clearSessionFresh(undefined, false);
+      insightsKept.clear();
+      insightsPrefetched = null;
+      askChatsKept.clear();
+      askChatsPrefetchedAt.clear();
+      recordAhead.clear();
+    } else if (path === "/api/ask" || (path.startsWith("/api/ask/") && !path.startsWith("/api/ask/warm") && !path.startsWith("/api/ask/optionality"))) {
+      askChatsKept.clear();
+      askChatsPrefetchedAt.clear();
+    }
     noteOwnWrite(path);
   }
   const as = viewAsHeader(path, method);
@@ -414,21 +421,23 @@ function syncFreshFetch(): void {
     freshFetchRef = cur;
   }
 }
-function clearSessionFresh(except?: { principal: string }): void {
+function clearSessionFresh(except?: { principal: string }, includeEtags = true): void {
   if (typeof window === "undefined") return;
   try {
     for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
       const k = window.sessionStorage.key(i);
-      if (!k?.startsWith(SESSION_CACHE_PREFIX) && !k?.startsWith(SESSION_ETAG_PREFIX)) continue;
+      const isFresh = !!k?.startsWith(SESSION_CACHE_PREFIX);
+      const isEtag = includeEtags && !!k?.startsWith(SESSION_ETAG_PREFIX);
+      if (!isFresh && !isEtag) continue;
       let keep = false;
       if (except) {
         try {
-          keep = (JSON.parse(window.sessionStorage.getItem(k) ?? "null") as { principal?: unknown } | null)?.principal === except.principal;
+          keep = (JSON.parse(window.sessionStorage.getItem(k!) ?? "null") as { principal?: unknown } | null)?.principal === except.principal;
         } catch {
           keep = false;
         }
       }
-      if (!keep) window.sessionStorage.removeItem(k);
+      if (!keep) window.sessionStorage.removeItem(k!);
     }
   } catch {
     // private window / quota
@@ -709,6 +718,37 @@ function getPaneRead<T>(path: string, signal?: AbortSignal, ahead = false): Prom
   return read;
 }
 
+function recordEtagEntry(path: string, etag: string, text: string, body: unknown, door: string | null): void {
+  if (!path.startsWith("/api/") || !etag || !isSettledAnswer(body)) return;
+  const etagKey = readKey(path);
+  etagCache.delete(etagKey);
+  etagCache.set(etagKey, { etag, text, body, door });
+  while (etagCache.size > ETAG_KEPT_MOST) {
+    const first = etagCache.keys().next().value;
+    if (first === undefined) break;
+    etagCache.delete(first);
+  }
+  writeSessionEtag(path, etag, text, door);
+}
+
+function noteEarlyAnswer(path: string, got: EarlyAnswer, began: number): void {
+  if (got.door || got.session) {
+    const h = new Headers();
+    if (got.door) h.set(DOOR_HEADER, got.door);
+    if (got.session) h.set(SESSION_HEADER, got.session);
+    noteAnswerHeaders(h);
+  }
+  if (began !== writeEpoch() || got.body === undefined) return;
+  const text = typeof got.text === "string" ? got.text : undefined;
+  const door = typeof got.door === "string" ? got.door : null;
+  if (text !== undefined) {
+    rememberAnswer(path, text, door, got.body);
+    if (typeof got.etag === "string" && got.etag) {
+      recordEtagEntry(path, got.etag, text, got.body, door);
+    }
+  }
+}
+
 async function fetchJson<T>(path: string, signal?: AbortSignal, ahead = false): Promise<T> {
   syncFreshFetch();
   const etagKey = path.startsWith("/api/") ? readKey(path) : null;
@@ -743,14 +783,7 @@ async function fetchJson<T>(path: string, signal?: AbortSignal, ahead = false): 
     rememberAnswer(path, text, door, body); // not an answer read before a change of yours
     const etag = res.headers.get("etag");
     if (etagKey && etag && isSettledAnswer(body)) {
-      etagCache.delete(etagKey);
-      etagCache.set(etagKey, { etag, text, body, door });
-      while (etagCache.size > ETAG_KEPT_MOST) {
-        const first = etagCache.keys().next().value;
-        if (first === undefined) break;
-        etagCache.delete(first);
-      }
-      writeSessionEtag(path, etag, text, door);
+      recordEtagEntry(path, etag, text, body, door);
     }
   }
   return body;
@@ -762,6 +795,7 @@ async function getJson<T>(path: string, signal?: AbortSignal, ahead = false): Pr
   if (!ahead && !tokenProvider && !viewingAs()) {
     const early = takeEarly(`r:${path}`, signal);
     if (early) {
+      const began = writeEpoch();
       pageCallsOpen += 1;
       for (const f of [...callListeners]) f();
       let got: EarlyAnswer | null = null;
@@ -771,7 +805,10 @@ async function getJson<T>(path: string, signal?: AbortSignal, ahead = false): Pr
         pageCallsOpen = Math.max(0, pageCallsOpen - 1);
         for (const f of [...callListeners]) f();
       }
-      if (got?.ok && got.body !== undefined) return got.body as T;
+      if (got?.ok && got.body !== undefined) {
+        noteEarlyAnswer(path, got, began);
+        return got.body as T;
+      }
     }
   }
   // Single-flight deduplication for concurrent identical GETs across panels, tabs, and prefetches.
@@ -1038,6 +1075,7 @@ export function setBundlePrincipal(principal: string | null): void {
     bundleGiven.clear();
     freshReads.clear();
     paneKept.clear();
+    etagCache.clear();
     insightsKept.clear();
     insightsPrefetched = null;
     askChatsKept.clear();
@@ -1046,6 +1084,15 @@ export function setBundlePrincipal(principal: string | null): void {
   if (typeof window !== "undefined") {
     clearKeptBundles(principal ? { principal } : undefined);
     clearSessionFresh(principal ? { principal } : undefined);
+    if (principal && was === null) {
+      // Persist ETags captured from early reads before /api/me resolved so reloads get 0-byte 304s.
+      const prefix = `${viewingAs()?.key ?? ""} `;
+      for (const [k, entry] of etagCache) {
+        if (k.startsWith(prefix)) {
+          writeSessionEtag(k.slice(prefix.length), entry.etag, entry.text, entry.door);
+        }
+      }
+    }
   }
   notifyPrincipalWaiters();
 }
@@ -1150,6 +1197,10 @@ interface EarlyAnswer {
   ok: boolean;
   status: number;
   body?: unknown;
+  text?: string;
+  etag?: string | null;
+  door?: string | null;
+  session?: string | null;
 }
 
 /** How long after the head script read it an early answer may stand in for a read. */
@@ -1196,16 +1247,24 @@ onSessionReset(() => {
 });
 
 export async function getAuthConfig(signal?: AbortSignal): Promise<AuthConfig> {
+  const began = writeEpoch();
   const early = await takeEarly("config", signal);
-  if (early?.ok && early.body && typeof early.body === "object") return early.body as AuthConfig;
+  if (early?.ok && early.body && typeof early.body === "object") {
+    noteEarlyAnswer("/api/auth/config", early, began);
+    return early.body as AuthConfig;
+  }
   return getJson<AuthConfig>("/api/auth/config", signal);
 }
 
 export async function getMe(signal?: AbortSignal): Promise<Me> {
   // the head script read it with the session cookie alone: the answer only while no
   // Microsoft token is sent (Entra mode reads it again with the token)
+  const began = writeEpoch();
   const early = tokenProvider ? (takeEarly("me"), null) : await takeEarly("me", signal);
-  if (early?.ok && early.body && typeof early.body === "object") return early.body as Me;
+  if (early?.ok && early.body && typeof early.body === "object") {
+    noteEarlyAnswer("/api/me", early, began);
+    return early.body as Me;
+  }
   return getShared<Me>("/api/me", signal);
 }
 
@@ -1298,6 +1357,21 @@ export interface OpsAlarms {
   notify?: OpsNotify | null;
   checks: (OpsCheck & { line?: string })[];
   queue?: OpsQueue | null;
+  /** Where the model money went (operating/ops_alarms_spend.py), from the usage meter. */
+  spend?: OpsSpend | null;
+}
+
+/** Model spend per job (the systemd unit or login that started the call), last `hours` hours, API-price dollars. */
+export interface OpsSpend {
+  status: "ok" | "unknown";
+  reason?: string;
+  as_of?: string | null;
+  hours?: number;
+  total_usd?: number;
+  jobs: { source: string; caller: string; model: string; requests: number; usd: number }[];
+  hourly: { hour: string; usd: number; by_source: Record<string, number> }[];
+  spikes?: { source: string; hour: string; usd: number; usual_usd: number }[];
+  unreadable_lines?: number;
 }
 
 /** The host job queue's last snapshot (operating/jobq/status.py): written by its worker every pass. */
@@ -2032,9 +2106,11 @@ export function getAutopilotColleagues(signal?: AbortSignal): Promise<ViewAsPeop
   return getFresh<ViewAsPeople>("/api/autopilot/colleagues", 60_000, signal);
 }
 
-/** Pass an alert on your list to a colleague: on their list too, only to set aside there. */
-export async function handAutopilotItem(itemId: string, to: string): Promise<{ items: PreparedItem[] }> {
-  return (await (await call(`/api/autopilot/items/${encodeURIComponent(itemId)}/hand`, { method: "POST", json: { to } })).json()) as { items: PreparedItem[] };
+/** Pass an Assist item or alert on your list to a colleague (with an optional note), under their own access. */
+export async function handAutopilotItem(itemId: string, to: string, note?: string): Promise<{ items: PreparedItem[] }> {
+  const trimmed = note?.trim();
+  const payload = trimmed ? { to, note: trimmed } : { to };
+  return (await (await call(`/api/autopilot/items/${encodeURIComponent(itemId)}/hand`, { method: "POST", json: payload })).json()) as { items: PreparedItem[] };
 }
 
 /** Take an item your role holds (nobody named for it): yours alone from now. */
@@ -2475,23 +2551,14 @@ export function getObjectSection(section: SectionName, type: string, id: string,
   return reuse ? getPaneRead<ObjectSection>(path, signal) : getJson<ObjectSection>(path, signal);
 }
 
-export type ImpactChange = { kind: "delay"; days: number } | { kind: "out_of_stock" } | { kind: "customer_lost" } | { kind: "price_change"; percent: string };
-
-export function impactReadPath(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange): string {
-  const q = new URLSearchParams();
-  if (mode === "what_if" && change) {
-    q.set("change", change.kind);
-    if (change.kind === "delay") q.set("days", String(Math.max(1, Math.min(365, Math.round(change.days)))));
-    if (change.kind === "price_change") q.set("percent", change.percent);
-  }
-  const qs = q.toString();
-  return `/api/object-impact/${mode}/${type}/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`;
+export function impactWhyPath(type: string, id: string): string {
+  return `/api/object-impact/why/${type}/${encodeURIComponent(id)}`;
 }
 
-/** A record's Impact panel, read on demand: what-if (a change walked downstream) or why. */
-export function getImpact(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange, signal?: AbortSignal, ahead = false): Promise<ImpactPanel> {
+/** An order's Why panel, read on demand: its links followed back to what held it up. */
+export function getImpactWhy(type: string, id: string, signal?: AbortSignal, ahead = false): Promise<ImpactPanel> {
   if (!isObjectType(type) || !id || id.length > 700) return Promise.reject(new ApiError(404, "not_found"));
-  return getFresh<ImpactPanel>(impactReadPath(mode, type, id, change), 30_000, signal, ahead);
+  return getFresh<ImpactPanel>(impactWhyPath(type, id), 30_000, signal, ahead);
 }
 
 /** `page` with one section merged, as the full page (no `quick`) carries it. */
@@ -3078,7 +3145,7 @@ export type InsightsLine =
  * then reads again and replaces it. Dropped on sign-out, any write and a view-as change. */
 const insightsKept = new Map<string, { list: InsightList; tiles: Record<string, InsightResult> }>();
 let insightsPrefetched: { as: string; idsKey: string; at: number; writes: number; lines: InsightsLine[] } | null = null;
-const INSIGHTS_PREFETCH_TTL_MS = 30_000;
+const INSIGHTS_PREFETCH_TTL_MS = 60_000;
 onSessionReset(() => {
   insightsKept.clear();
   insightsPrefetched = null;
@@ -3195,11 +3262,11 @@ export function prefetchInsights(ids?: readonly string[]): Promise<void> {
     .catch(() => undefined);
 }
 
-export function streamInsights(on: (line: InsightsLine) => void, signal?: AbortSignal, ids?: readonly string[]): Promise<void> {
+export function streamInsights(on: (line: InsightsLine) => void, signal?: AbortSignal, ids?: readonly string[], force = false): Promise<void> {
   if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
   const as = viewingAs()?.key ?? "";
   const idsKey = ids !== undefined ? ids.join(",") : "*";
-  if (insightsPrefetched && insightsPrefetched.as === as && insightsPrefetched.idsKey === idsKey && insightsPrefetched.writes === writesSent && Date.now() - insightsPrefetched.at < INSIGHTS_PREFETCH_TTL_MS) {
+  if (!force && insightsPrefetched && insightsPrefetched.as === as && insightsPrefetched.idsKey === idsKey && insightsPrefetched.writes === writesSent && Date.now() - insightsPrefetched.at < INSIGHTS_PREFETCH_TTL_MS) {
     for (const line of insightsPrefetched.lines) on(line);
     return Promise.resolve();
   }
@@ -3630,37 +3697,8 @@ function warmSessionJson(path: string, ttlMs: number): void {
     });
 }
 
-function warmReadAheadJson(path: string): void {
-  const k = readKey(path);
-  if (prefetchActive.has(k) || prefetchActive.size >= PREFETCH_MAX_INFLIGHT) return;
-  const ctl = new AbortController();
-  prefetchActive.set(k, ctl);
-  readAhead(path, (s) => {
-    if (ctl.signal.aborted) return Promise.reject(ctl.signal.reason);
-    const onAbort = () => ctl.abort();
-    s.addEventListener("abort", onAbort, { once: true });
-    return readPath(path, ctl.signal, true).finally(() => {
-      s.removeEventListener("abort", onAbort);
-      if (prefetchActive.get(k) === ctl) prefetchActive.delete(k);
-    });
-  });
-}
-
 /** Quietly warm lightweight cached GET APIs for a nav route on explicit hover/focus intent
  * (`X-PLX-Ahead: 1`, strictly capped at <= 2 concurrent requests, never calling heavy/425 endpoints). */
-function savedCanvasInsightIds(): string[] | undefined {
-  if (typeof window === "undefined") return undefined;
-  try {
-    const raw = window.localStorage.getItem("plx.insights.bento.v1");
-    if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as { canvasIds?: unknown } | null;
-    if (!parsed || !Array.isArray(parsed.canvasIds) || parsed.canvasIds.length > 16) return undefined;
-    return parsed.canvasIds.filter((x): x is string => typeof x === "string");
-  } catch {
-    return undefined;
-  }
-}
-
 function warmFreshJson(path: string, ttlMs: number): void {
   if (shouldSkipPrefetch() || peekFresh(path) !== undefined) return;
   const k = readKey(path);
@@ -3717,7 +3755,7 @@ export function prefetchMeetingFollowUp(meetingId: string): void {
   warmFreshJson(meetingFollowUpPath(meetingId), 30_000);
 }
 
-/** Quietly warm an Assist secondary tab on hover/focus intent. */
+/** Quietly warm an Assist secondary tab on hover/focus intent (primary read only to avoid speculative fan-out). */
 export function prefetchAssistTab(tab: string): void {
   if (shouldSkipPrefetch()) return;
   switch (tab) {
@@ -3725,42 +3763,33 @@ export function prefetchAssistTab(tab: string): void {
       if (peekFresh("/api/suggestions") === undefined) {
         void getSuggestions(undefined, true).catch(() => undefined);
       }
-      warmPaneJson("/api/actions/state");
       break;
     case "workflows":
       warmSessionJson("/api/assist/workflows", 30_000);
       break;
     case "memory":
       warmPaneJson("/api/memory");
-      warmFreshJson("/api/memory/people", 30_000);
       break;
     case "log":
       warmFreshJson(workLogPath({ limit: 80 }), 20_000);
-      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
       break;
     case "actions":
       warmFreshJson("/api/actions/log", 20_000);
       break;
     case "scorecard":
       warmFreshJson("/api/work-log/autopilot-days?days=14", 30_000);
-      warmSessionJson("/api/time-saved", 30_000);
       break;
     case "audit":
       warmFreshJson("/api/autopilot/audit", 20_000);
       break;
     case "switches":
       warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
-      warmPaneJson("/api/teams/connection");
       break;
     case "automations":
       warmSessionJson("/api/assist/workflows", 30_000);
-      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
-      warmPaneJson("/api/teams/connection");
       break;
     case "history":
       warmFreshJson(workLogPath({ limit: 80 }), 20_000);
-      warmFreshJson("/api/actions/log", 20_000);
-      warmFreshJson("/api/autopilot", AUTOPILOT_REUSE_MS);
       break;
     default:
       break;
@@ -3785,10 +3814,10 @@ export function prefetchExplore(type: string, id: string): void {
   warmFreshJson(exploreReadPath(type, id), 30_000);
 }
 
-/** Quietly warm a record's Impact panel on hover/focus intent. */
-export function prefetchImpact(mode: "what_if" | "why", type: string, id: string, change?: ImpactChange): void {
+/** Quietly warm an order's Why panel on hover/focus intent. */
+export function prefetchImpactWhy(type: string, id: string): void {
   if (!isObjectType(type) || !id || id.length > 700) return;
-  warmFreshJson(impactReadPath(mode, type, id, change), 30_000);
+  warmFreshJson(impactWhyPath(type, id), 30_000);
 }
 
 /** Quietly warm a Records list view / quick filter / page on hover/focus intent. */
@@ -3849,48 +3878,27 @@ export function prefetchRouteData(href: string): void {
   const route = href.split(/[?#]/)[0] || "/";
   if (viewingAs() && !VIEW_AS_PREFETCH_ROUTES.has(route)) return;
 
+  // Warm only lightweight, safe endpoints on hover intent; never speculatively fan out
+  // heavy payloads (/api/home/needs, /api/ops/status 103 KB, /api/insights/all/stream, /api/team,
+  // /api/trust, /api/data-health) for nav links the user may never click.
   switch (route) {
-    case "/":
-      warmSessionJson("/api/home", 60_000);
-      warmSessionJson("/api/assist/jobs", 30_000);
-      break;
     case "/ask":
-      warmSessionJson("/api/home", 60_000);
       void prefetchAskChats();
       break;
     case "/assist":
       warmSessionJson("/api/assist/jobs", 30_000);
-      warmSessionJson("/api/assist/workflows", 30_000);
       break;
-    case "/insights": {
-      const ids = savedCanvasInsightIds();
-      if (ids !== undefined) {
-        void prefetchInsights(ids);
-      } else {
-        warmSessionJson("/api/insights", 60_000);
-      }
+    case "/insights":
+      warmSessionJson("/api/insights", 60_000);
       break;
-    }
     case "/artifacts":
       warmSessionJson("/api/sharepoint/folders", 300_000);
-      warmSessionJson("/api/insights", 60_000);
       break;
     case "/quality":
       warmSessionJson("/api/records/list?view=batches&q=&offset=0&facets=true&sort=realized_date&direction=desc", 20_000);
       break;
     case "/meetings":
       warmSessionJson("/api/brief/meetings", 60_000);
-      break;
-    case "/team":
-      warmSessionJson("/api/team", 30_000);
-      warmSessionJson("/api/workload", 30_000);
-      break;
-    case "/data-health":
-      warmSessionJson("/api/data-health", 30_000);
-      warmReadAheadJson("/api/trust");
-      break;
-    case "/ops":
-      warmReadAheadJson("/api/ops/status");
       break;
     default:
       break;

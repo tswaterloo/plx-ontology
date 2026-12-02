@@ -25,6 +25,7 @@ from operating.crypto import app_seal
 from operating.crypto.comms import relation as _comms_rel
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import inspect
 import json
@@ -44,6 +45,7 @@ LOG = logging.getLogger(__name__)
 SCHEMA = "assist"
 LOCK = 41050
 PARALLEL = 3
+LOOK_SECONDS = 2.0     # while drafts run, how often the requests are read again
 FEATURE = "assist_worker"
 
 def _requested_sql() -> str:
@@ -260,9 +262,28 @@ def run_queue(pg: Any, draft: Callable[..., Sequence[Mapping[str, Any]]], *,
                                    "model": model() if callable(model) else model})
                 count[res["status"]] = count.get(res["status"], 0) + 1
 
+        # A request that arrives while others are being served is picked up by this run too (a
+        # person who opens an item must not wait for another person's long draft to end, then
+        # for the next timer): every ``LOOK_SECONDS`` the requests are read again and the ones
+        # not yet taken are started; the run ends when nothing is running and nothing asked.
+        taken: set[Any] = set()
+        flying: list[Any] = []
+        asked = 0
         with ThreadPoolExecutor(max(1, parallel), thread_name_prefix="assist-draft") as pool:
-            list(pool.map(one, todo))
-        return {"status": "ok", "requested": len(todo), "served": sum(count.values()), **count}
+            while True:
+                fresh = [m for m in todo if m["matter_id"] not in taken]
+                for matter in fresh:
+                    taken.add(matter["matter_id"])
+                    flying.append(pool.submit(one, matter))
+                asked += len(fresh)
+                flying = [f for f in flying if not f.done()]
+                if not flying and not fresh:
+                    break
+                if flying:
+                    concurrent.futures.wait(flying, timeout=LOOK_SECONDS)
+                with write:
+                    todo = (select or requested)(pg)
+        return {"status": "ok", "requested": asked, "served": sum(count.values()), **count}
     finally:
         pg.execute("SELECT pg_advisory_unlock(%s)", (LOCK,))
 

@@ -17,7 +17,7 @@ import {
   TrendingUp,
   Users,
   X,
-} from "lucide-react";
+} from "@/lib/icons";
 import { LoadProblem } from "@/components/ui/notice";
 import { readPath } from "@/lib/api";
 import { askPortHref, portToAsk } from "@/lib/ask-port";

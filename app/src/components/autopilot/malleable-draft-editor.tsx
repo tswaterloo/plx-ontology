@@ -194,7 +194,7 @@ function extractFromPayload(
 
   const currency = asCurrency(change.currencyCode ?? change.currency, "USD");
   const fxRateRaw = asNum(change.fx_rate ?? change.fxRate, NaN);
-  const fxRate = Number.isFinite(fxRateRaw) && fxRateRaw > 0 ? fxRateRaw : 1.38;
+  const fxRate = Number.isFinite(fxRateRaw) && fxRateRaw > 0 ? fxRateRaw : NaN;   // never a constant: no stated rate, none shown
   const fxSource = String(change.fx_source ?? change.fxSource ?? "").trim();
   const fxDate = String(change.fx_date ?? change.fxDate ?? "").trim();
   const lines = parseRawLines(rawLines, currency, operation);
@@ -364,7 +364,7 @@ export function serializeMalleableDraftToChange(model: MalleableDraftModel): Rec
   return {
     [model.lineKey]: serializedLines,
     currencyCode: model.currency,
-    fx_rate: Number(model.fxRate) > 0 ? Number(model.fxRate) : 1.38,
+    fx_rate: Number(model.fxRate) > 0 ? Number(model.fxRate) : null,
     fx_source: model.fxSource.trim(),
     fx_date: model.fxDate.trim(),
   };

@@ -29,6 +29,8 @@ vi.mock("next/navigation", () => ({
 vi.mock("../shell", () => ({
   Avatar: ({ name }: { name: string }) => <span>{name}</span>,
   Who: ({ name }: { name?: string | null }) => <span>{name ?? "System"}</span>,
+  publishAssistReady: vi.fn(),
+  ASSIST_FOCUS_NEEDS_EVENT: "workbench:assist-focus-needs",
   useW: () => ({ tell: mocks.tell, openRecord: mocks.openRecord, search: mocks.search }),
 }));
 

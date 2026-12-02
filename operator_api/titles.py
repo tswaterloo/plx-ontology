@@ -243,6 +243,9 @@ def source_documents(page: Mapping[str, Any], plain) -> list[tuple[str, str]]:
     for doc in (result.get("documents") or ()) if isinstance(result, Mapping) else ():
         if not isinstance(doc, Mapping) or doc.get("openable") is not True:
             continue
+        evidence = doc.get("evidence")
+        if isinstance(evidence, Mapping) and evidence.get("shown") != "evidence":
+            continue   # a mere mention or a system file never names the record
         title = plain(doc.get("title")) or plain(doc.get("subject"))
         title = re.sub(r"\.(?:pdf|docx?|xlsx?|msg|eml|txt|csv)$", "", title.strip(), flags=re.I) \
             if isinstance(title, str) else ""

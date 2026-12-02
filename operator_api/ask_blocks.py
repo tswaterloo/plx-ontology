@@ -51,9 +51,9 @@ _ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | r
 _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 
 PROMPT_LINE = (
-    "- When the question can be read two ways that give different answers (which of several "
-    "matching records, parties, periods or measures) and neither the question, the "
-    "conversation nor the records settle it, ask it back instead of answering: one short "
+    "- When the question has two readings with different answers (which matching record, "
+    "party, period or measure) that neither it, the conversation nor the records settle, "
+    "ask it back instead of answering: one short "
     "line on why, then a ```clarify block holding {\"question\": \"...\", \"options\": "
     "[\"...\", \"...\"]} (2 to 4 short readings the person can pick). When no view, measure "
     "or search source holds what is asked (no such data in the dictionary, or the values "

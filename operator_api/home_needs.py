@@ -74,7 +74,7 @@ MC_APPROVAL_EVENT = "mc_approval_pending"
 MC_APPROVAL_TYPE = "MCApproval"
 LATE_PO_EVENT = "po_late"
 OLDER_NEEDS_AFTER_DAYS = 90
-STALE_ALERT_DAYS = 30
+from operating.briefs import STALE_ALERT_DAYS  # one definition: a late alert older than this is stale
 STALE_MC_TASK_DAYS = 21
 FRESH_ACTIVITY_DAYS = 14
 STALE_DUE_BEFORE_OPENED_DAYS = 7
@@ -1953,6 +1953,11 @@ def _matters(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNee
         if unplaced:
             raw_status = "partial" if raw_status == "ok" else raw_status
             raw_note = "; ".join(x for x in (raw_note, unplaced) if x)
+    cards, cards_note = _queue_card_rows(backend, reader, raw)
+    rows = rows + cards
+    if cards_note:
+        raw_status = "partial" if raw_status == "ok" else raw_status
+        raw_note = "; ".join(x for x in (raw_note, cards_note) if x)
     part = _part(
         "work",
         raw_status,
@@ -1963,6 +1968,53 @@ def _matters(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNee
     if horizon is not None:
         part = part.model_copy(update={"horizon_days": horizon[0], "horizon_basis": horizon[1]})
     return rows, part
+
+
+def _queue_card_rows(backend: Any, reader: Any, raw: list[Mapping[str, Any]]
+                     ) -> tuple[list[m.HomeNeedItem], str]:
+    """The reader's prepared cards that no Assist matter stands behind (a reply or decision the
+    queue prepared for them, e.g. a Teams message). Assist lists them under "Needs you"; Home
+    read only matters, so a real ask (12-02: a decision from Ricardo, a Teams ask from Rishi)
+    was on Assist and missing here. The same read Assist uses (``autopilot_prepared_list``:
+    already the reader's own, answered ones left out), kept to the kinds Assist counts as the
+    reader's move. A read that fails is said on the part, never an empty list."""
+    from . import assist_routes as routes
+    read = getattr(backend, "autopilot_prepared_list", None)
+    if not callable(read):
+        return [], ""
+    try:
+        got = read(reader)
+    except Exception as exc:  # noqa: BLE001 - said on the part; the matters stand
+        LOG.warning("home needs: prepared cards unread (%s)", type(exc).__name__, exc_info=True)
+        return [], "your prepared replies could not be read now"
+    claimed: set[str] = set()
+    for i in raw:
+        claimed.add(str(i.get("item_id") or ""))
+        detail = i.get("sources_detail") if isinstance(i.get("sources_detail"), Mapping) else {}
+        claimed.add(str(detail.get("queue_item") or ""))
+    out: list[m.HomeNeedItem] = []
+    for card in got.items:
+        if card.item_id in claimed or card.kind not in ("reply", "your_call", "todo", "job"):
+            continue
+        if routes._is_mc_approval_spam(card) or routes._is_automated_bot_or_noop_matter(card):
+            continue
+        if routes.is_automation_notice(card):
+            continue     # an automation notice (our own alarm mail among them) is not their ask
+        message = (card.message or "").strip()
+        first_line = message.splitlines()[0] if message else ""
+        head = (card.subject or card.summary or first_line).strip()
+        asked = {
+            "item_id": card.item_id, "sender": card.sender, "channel": card.channel,
+            "subject": head, "summary": card.summary, "note": card.note, "message": message,
+            "ask": card.ask, "body": card.body, "to": list(card.to), "basis_at": card.created_at,
+            "opened_at": card.created_at, "state": card.state or "open",
+            "kind_of_matter": "conversation", "sources_detail": {}, "plan_status": card.plan_status,
+        }
+        row = _matter_item(asked, reader=reader)
+        if card.kind == "your_call":
+            row = row.model_copy(update={"kind": "question", "action": "answer", "action_label": "Decide"})
+        out.append(row.model_copy(update={"href": f"/assist?item={quote(card.item_id)}"}))
+    return out, ""
 
 
 def _place_matters(backend: Any, raw: list[Mapping[str, Any]], rows: list[m.HomeNeedItem]

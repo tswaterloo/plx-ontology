@@ -122,6 +122,10 @@ class OtherScreens(unittest.TestCase):
         kept = object()
         self.backend._serving = lambda r, key, read, *a, **kw: kept   # a kept page, no read
         self.assertIs(self.backend.home(who), kept)
+        for _ in range(250):   # the read-ahead runs off the request thread
+            if warmed:
+                break
+            time.sleep(0.02)
         self.assertEqual(warmed, [who.key])
 
     def test_another_persons_decision_in_the_queue_is_not_hidden_behind_the_snapshot(self):

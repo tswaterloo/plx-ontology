@@ -276,13 +276,13 @@ def _is_automated_bot_or_noop_matter(item: Any) -> bool:
         if text and _WITHHELD_PRIVATE_RE.search(text):
             return True
 
-    if not body and not options:
+    if not body and not options and plan_status != "stale":    # stale: its draft is withheld, not empty
         if not summary and subject.lower() in ("", "prepared for you:", "prepared for you"):
             return True
         if summary and _NOOP_MATTER_RE.search(summary):
             return True
 
-    has_actionable = bool(body or todos or options)
+    has_actionable = bool(body or todos or options) or plan_status == "stale"
     if not has_actionable:
         if plan_status == "planned" and next_act == "nothing" and not ask:
             return True
@@ -295,6 +295,14 @@ def _is_automated_bot_or_noop_matter(item: Any) -> bool:
         if (subject and _CALENDAR_INVITE_RE.match(subject)) or (summary and _CALENDAR_INVITE_RE.match(summary)):
             return True
     return False
+
+
+def is_automation_notice(card: Any) -> bool:
+    """A prepared card made from an automation notice (our own alarm mail among them): never a
+    person's ask, so on neither Assist's nor Home's Needs you (one definition for both)."""
+    from operating.assist_readings import is_automated_system_alert
+    return is_automated_system_alert(sender=card.sender, subject=card.subject, summary=card.summary,
+                                     note=card.note, message=card.message)
 
 
 def _is_mc_approval_spam(item: Any) -> bool:
@@ -922,13 +930,17 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         rows = None             # unreadable: nobody is shown (F26), said as opt_in_unreadable
     shown = am.shown_to(ids, rows=rows, draft=ae.load_draft())
     extra = {"matter_id": matter_id} if matter_id is not None else {}
+    hands_fn = getattr(backend, "_apa_handed", None)
+    to_me_fn = getattr(backend, "_apa_to_me", None)
+    hands = hands_fn(state) if callable(hands_fn) else {}
+    to_me_ids = tuple(sorted(to_me_fn(hands, ids))) if (hands and callable(to_me_fn)) else ()
 
     def read_matters() -> dict[str, Any]:
         dmark = _door_mark_for(backend, reader) if matter_id is None else None
         ver = int(getattr(backend, "_assist_drafts_ver", 0))
         cache_key: Optional[tuple[Any, ...]] = (
             (id(backend), id(pool), getattr(reader, "key", None), dmark,
-             tuple(sorted(ids | pools)), owner, want_all, all_ages, shown)
+             tuple(sorted(ids | pools)), to_me_ids, owner, want_all, all_ages, shown)
             if (matter_id is None and not fresh and isinstance(dmark, str) and dmark)
             else None
         )
@@ -973,6 +985,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                         effective_shown = True
                     result = am.as_items(pg, ids | pools, shown=effective_shown, owner_view=owner,
                                          everyone=want_all, all_ages=all_ages,
+                                         extra_ids=to_me_ids,
                                          door=_door(backend, reader),
                                          names_of=_names_of(backend), **extra)
                 return result
@@ -1085,7 +1098,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         if replied_ids:
             kept_raw = [i for i in kept_raw if str(i.get("item_id")) not in replied_ids]
 
-    items = _put_off(backend, state, [_prepared(i) for i in kept_raw])
+    items = _put_off(backend, state, [_with_hand(_prepared(i), hands, ids) for i in kept_raw])
     _recheck_matters(backend, reader, pool, kept_raw, items)
     item_thread_keys: dict[str, set[str]] = {}
     for raw_m in kept_raw:
@@ -1100,6 +1113,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         filtered_queue = [
             qi for qi in queue_items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
+            and not is_automation_notice(qi)
         ]
         if filtered_queue:
             item_thread_keys.update(_queue_item_thread_keys(state, [qi.item_id for qi in filtered_queue]))
@@ -1726,7 +1740,8 @@ def refine_assist_item(
 def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -> None:
     """Register the routes (before the queue's item routes: see the module text)."""
 
-    @app.get("/api/autopilot/drafts", response_model=m.AutopilotDrafts, tags=["actions"],
+    @app.get("/api/autopilot/drafts", response_model=m.AutopilotDrafts,
+             response_model_exclude_none=True, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}})
     def assist_list(all_ages: bool = False, include_approvals: bool = False,
                     kind: Optional[str] = None,
@@ -1757,6 +1772,15 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
         _bump_assist_drafts(backend)
         return m.AssistWorking(status="working")
 
+    @app.post("/api/autopilot/items/{item_id}/draft", response_model=m.AssistWorking,
+              tags=["actions"], responses=_ERR, include_in_schema=False)
+    def assist_redraft(item_id: str, who: Reader = Depends(reader)) -> m.AssistWorking:
+        """A queue card whose draft is stale, written again (``autopilot_redraft``). Registered
+        after the matter route, so a matter's id never reaches it."""
+        out = backend.autopilot_redraft(who, item_id)
+        _bump_assist_drafts(backend)
+        return out
+
     @app.post("/api/autopilot/items/{item_id:matter}/decision", response_model=m.AutopilotItem,
               tags=["actions"], responses=_ERR)
     def assist_decide(item_id: str, body: m.AutopilotDecisionRequest,
@@ -1784,10 +1808,15 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
               tags=["actions"], responses=_ERR)
     def assist_hand(item_id: str, body: m.AutopilotHandRequest,
                     who: Reader = Depends(reader)) -> m.AutopilotDrafts:
+        """Pass any Assist matter on your list to a colleague (with an optional note).
+        The colleague only sees it under their own access control; nothing is sent or written
+        to external systems."""
         found = _matter(backend, who, item_id)
-        if not found["legacy"]:
-            raise UserFacing("action_refused", "This item cannot be passed on yet.", 409)
-        backend.autopilot_hand(who, found["legacy"], body)
+        if found["legacy"]:
+            backend.autopilot_hand(who, found["legacy"], body)
+            _bump_assist_drafts(backend)
+            return matters_list(backend, who, fresh=True)
+        _hand_matter(backend, who, item_id, body)
         _bump_assist_drafts(backend)
         return matters_list(backend, who, fresh=True)
 
@@ -1818,6 +1847,54 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
         Returns a preview with structured change notes for Before/After comparison; never
         sends emails or writes to external systems."""
         return refine_assist_item(backend, who, item_id, body)
+
+
+def _with_hand(item: m.AutopilotPrepared, hands: Mapping[str, Mapping[str, Any]],
+               me: set[str]) -> m.AutopilotPrepared:
+    """Attach who passed a matter and to whom (from ``handed.jsonl``), preserving an
+    optional 1-line handoff note on the recipient's card."""
+    row = hands.get(item.item_id)
+    if not row:
+        return item
+    note = str(row.get("note") or "").strip()
+    if str(row.get("to") or "").lower() in me or row.get("to") in me:
+        by_name = str(row.get("by_name") or "A colleague").strip()
+        label = f"{by_name}: {note}" if note else by_name
+        return item.model_copy(update={"handed_from": label})
+    to_name = str(row.get("to_name") or "a colleague").strip()
+    label = f"{to_name} ({note})" if note else to_name
+    return item.model_copy(update={"handed_to": label})
+
+
+def _hand_matter(backend: Any, reader: Reader, item_id: str,
+                 body: m.AutopilotHandRequest) -> None:
+    """Record passing an Assist matter to a colleague in ``handed.jsonl`` under fail-closed
+    colleague validation; nothing is sent or written to external systems."""
+    from datetime import datetime, timezone
+    from .autopilot_area import HAND_FILE, _iso
+    from operating.card_actions import Journal
+    state = backend._apa_state()
+    if state is None:
+        raise UserFacing("action_refused", "The autopilot's state directory is not configured "
+                         "on this server.", 409)
+    me = backend._apa_me(reader)
+    viewing = getattr(backend, "view_as", None)
+    to = viewing.named(body.to, me) if viewing is not None and viewing.available else None
+    if to is None:
+        raise UserFacing("not_found", "That person cannot be given items.", 404)
+    (state / HAND_FILE).parent.mkdir(parents=True, exist_ok=True)
+    with Journal(state / HAND_FILE).locked() as held:
+        held.append({
+            "event": "item_hand",
+            "item_id": item_id,
+            "to": to[0],
+            "to_name": to[1],
+            "by": sorted(me)[0],
+            "by_name": viewing.name_among(me),
+            "at": _iso(datetime.now(timezone.utc)),
+            "note": (body.note or "").strip() or None,
+            "matter": True,
+        })
 
 
 def _journal_decision(backend: Any, reader: Reader, item_id: str,

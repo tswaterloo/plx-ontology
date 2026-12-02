@@ -64,10 +64,8 @@ class ServingMixin:
         # a keystroke's search waits on this: on the access worker (the readers' policies
         # are decided there first), else ahead of the queued page reads, never behind them
         # (live 11-18: Records search answered "busy" behind a record page's section reads)
-        worker = getattr(self, "access_worker", None)
-        if worker is None or worker.stopped.is_set():
-            worker = self.reads
-        return worker.run(reader, job, timeout=10, priority=-1)
+        from .serving import access_run
+        return access_run(self, reader, job, timeout=10)
 
     def _scope(self, conn: Any, reader: Reader) -> Any:
         from operating.pg.permissions import reader_scope

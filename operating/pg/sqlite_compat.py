@@ -155,6 +155,13 @@ LONG_LIST_CHARS = 4096
 # tuples; one long-lived API session grew to 878 MB and each new list cost 58-170 ms).
 MAX_KEPT_LISTS = 256
 MAX_KEPT_KEYS = 400_000
+# The session's temporary-table cache, set before its first temporary table: room for the
+# key sets at ``MAX_KEPT_KEYS`` (84 MB with the primary key, measured live 12-02). At the
+# server's 8 MB each statement read its set back from the kernel: 16-21 MB a statement,
+# 1% held, 8.5 GB a minute across the API's sessions (12-02 11:50 AM ET,
+# pg_stat_statements local_blks_read). Local buffers are taken as a session touches them,
+# so a session with a small set holds no more.
+TEMP_BUFFERS = "128MB"
 _LIST_ANY = re.compile(
     r"(= ANY|<> ALL)\(ontology\.(sq_json_array(?:_int)?)\("
     r"(%s|%\(([A-Za-z_][A-Za-z0-9_]*)\)s)\)\)")
@@ -1235,6 +1242,14 @@ class PgCompatConnection:
             # the session's own temporary tables: made read-write even where the login
             # starts every transaction read-only (the eval role plx_eval,
             # deploy/pg/plx_eval_role.sql); its grants still allow no shared write
+            if not self.stateless:
+                # before any temporary table: Postgres refuses a change after the first one
+                try:
+                    with conn.transaction():
+                        cur.execute(f"SET temp_buffers = '{TEMP_BUFFERS}'")
+                except psycopg.Error as exc:
+                    log.warning("reader session: temp_buffers not set (%s); the key sets are "
+                                "read at the server's own size", type(exc).__name__)
             with (contextlib.nullcontext() if self.stateless else conn.transaction()):
                 if not self.stateless:
                     cur.execute("SET TRANSACTION READ WRITE")

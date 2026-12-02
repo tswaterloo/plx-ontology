@@ -124,22 +124,22 @@ class CensusTest(unittest.TestCase):
         job = census.walk_job(c)
         self.assertIn({"id": "/po/[ref]", "pattern": "^/po/[^/]+$"}, job["dynamic"])
         walked = {"pages": [
-            {"id": "/po", "path": "/po", "text": "PO 5563 for vendor bc://production/x/purchaseOrders/9@1 undefined",
+            {"id": "/order", "path": "/order", "text": "PO 5563 for vendor bc://production/x/purchaseOrders/9@1 undefined",
              "failed": ["GET /api/po/pipeline 503"], "errors": [], "calls": ["GET /api/po/pipeline"], "seconds": 30.1},
             {"id": "/help", "path": "/help", "text": "Help", "failed": [], "errors": [], "calls": ["GET /api/late"], "seconds": 1.0},
             {"id": "/po/[ref]", "path": None, "unreached": True, "problem": "no page linked to this route"}],
             "gets": [{"id": "insight:team_output", "status": 500}]}
         m = census.merge(c, walked)
         by = {(f["kind"], f["id"]): f for f in m["features"]}
-        self.assertEqual(by[("page", "/po")]["walk"]["status"], "failed")
-        self.assertEqual(set(by[("page", "/po")]["walk"]["leaks"]), {"handle", "placeholder"})
+        self.assertEqual(by[("page", "/order")]["walk"]["status"], "failed")
+        self.assertEqual(set(by[("page", "/order")]["walk"]["leaks"]), {"handle", "placeholder"})
         self.assertIn("walk", by[("page", "/help")]["coverage"])
         self.assertEqual(by[("page", "/ask")]["walk"]["status"], "not_walked")
         self.assertIn("walk", by[("endpoint", "GET /api/late")]["coverage"])
         self.assertEqual(by[("insight", "team_output")]["walk"]["status"], "failed")
         spots = census.blind_spots(m)
         self.assertIn("/po/[ref]", spots["unreached"])
-        self.assertEqual({b["id"] for b in spots["broken"]} >= {"/po", "team_output"}, True)
+        self.assertEqual({b["id"] for b in spots["broken"]} >= {"/order", "team_output"}, True)
 
 
 class FakePg:

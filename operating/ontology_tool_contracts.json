@@ -9472,6 +9472,44 @@
                         }
                       ]
                     },
+                    "evidence": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "shown": {
+                          "enum": [
+                            "evidence",
+                            "possible",
+                            "left_out"
+                          ]
+                        },
+                        "basis": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 300
+                        },
+                        "tier": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/tier"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "system_mail": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "shown",
+                        "basis",
+                        "tier",
+                        "system_mail"
+                      ],
+                      "description": "with object_id: whether the document is that record's evidence (a firm link, or a lead with a second fact: its counterparty, or, for mail, its day within the record's life for a number no other record holds), only possibly related (shown apart, unconfirmed), or left out (a system file: code, configuration, a log or app output); system_mail: sent by the mail system or an app, never a person's message (operating/record_evidence.py)"
+                    },
                     "snippet": {
                       "anyOf": [
                         {

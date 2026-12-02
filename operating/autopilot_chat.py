@@ -20,7 +20,9 @@ Evidence: isolated-fixture (``operating/tests/test_autopilot_chat.py``); live dr
 2026-11-18 on a copy of the live queue."""
 from __future__ import annotations
 
+import html
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -51,6 +53,39 @@ def _open(state: Path) -> Optional[sqlite3.Connection]:
         return None
 
 
+_ANCHOR = re.compile(r'<a\b[^>]*?\bhref="([^"]+)"[^>]*>(.*?)</a>', re.I | re.S)
+_TAGS = re.compile(r"<[^>]+>")
+
+
+def _with_links(row: Mapping[str, Any], text: str) -> str:
+    """The message's words with what it carries: every link its HTML holds (the text drops the
+    address: a shared page showed as its title, cut at ~100 characters with "…") and every
+    attachment it names (its file name and address). 12-02: a run of three shared pages and
+    "Kindly go through these" read as one line, and the draft asked to have them resent."""
+    carried: list[str] = []
+    body = str(row.get("body_content") or "") if row.get("body_content_type") == "html" else ""
+    for href, shown in _ANCHOR.findall(body):
+        href = html.unescape(href).strip()
+        label = " ".join(html.unescape(_TAGS.sub("", shown)).split())
+        if not href or href in text:
+            continue
+        if label and not label.startswith(href[:60]) and not label.endswith("…") and label in text:
+            text = text.replace(label, f"{label} <{href}>", 1)     # the page's title, now with its address
+        elif label.startswith(href[:60]) or label.endswith("…"):
+            text = text.replace(label, f"<{href}>", 1) if label in text else text
+            if f"<{href}>" not in text:
+                carried.append(f"<{href}>")
+        else:
+            carried.append(f"{label} <{href}>" if label else f"<{href}>")
+    for att in row.get("attachments") or ():
+        if isinstance(att, Mapping):
+            name = " ".join(str(att.get("name") or "").split())
+            url = str(att.get("content_url") or "").strip()
+            if name or url:
+                carried.append(f"attachment {name} <{url}>".replace(" <>", "").strip())
+    return " ".join([text, *carried]) if carried else text
+
+
 def _message(payload: str) -> Optional[dict[str, str]]:
     """A chat message's time, sender id, name and text; None for anything else (a system
     event, a deleted message, an empty one)."""
@@ -62,6 +97,7 @@ def _message(payload: str) -> Optional[dict[str, str]]:
             (row.get("message_type") or "message") != "message":
         return None
     text = str(row.get("body_text") or "").strip()
+    text = _with_links(row, text) if text else ""
     at = str(row.get("created_at") or "")
     if not text or not at:
         return None
@@ -198,3 +234,58 @@ def message_text(state: Path, event: Mapping[str, Any]) -> str:
         return ""
     finally:
         conn.close()
+
+
+def _located(state: Path, event: Mapping[str, Any], cache: Optional[dict] = None
+             ) -> tuple[list[dict[str, str]], Optional[int]]:
+    """The event's chat (its messages, oldest first) and the index of the event's own message in it."""
+    unit = str(event.get("conversation_id") or "")
+    if event.get("channel") != "teams" or not unit.startswith("teams:chat:"):
+        return [], None
+    try:
+        mid = str(json.loads(str(event.get("object_id") or "").split(":", 2)[2]).get("id") or "")
+    except (IndexError, ValueError, AttributeError):
+        return [], None
+    msgs = cache.get(unit) if cache is not None else None
+    if msgs is None:
+        conn = _open(state)
+        if conn is None:
+            return [], None
+        try:
+            msgs = _chat(conn, unit)
+        except sqlite3.Error:
+            return [], None
+        finally:
+            conn.close()
+        if cache is not None:
+            cache[unit] = msgs
+    return msgs, next((i for i, m in enumerate(msgs) if m["id"] == mid), None)
+
+
+def chat_run(state: Path, event: Mapping[str, Any], cache: Optional[dict] = None) -> list[str]:
+    """What the sender wrote just before this message with no one else writing in between (an
+    unbroken run of the same sender in the same chat), oldest first, links and attachments
+    included. A person shares pages one message at a time and then says "Kindly go through
+    these": the ask is the run, not its last line. [] for a message that starts a run, a
+    channel post, or anything unreadable. ``cache``: a list's chats read once each."""
+    msgs, at = _located(state, event, cache)
+    if at is None:
+        return []
+    run: list[str] = []
+    for m in reversed(msgs[:at]):
+        if m["sender"] != msgs[at]["sender"]:
+            break
+        run.append(m["text"])
+    return list(reversed(run))
+
+
+def message_with_run(state: Path, event: Mapping[str, Any], text: str,
+                     cache: Optional[dict] = None) -> tuple[str, list[str]]:
+    """(what the sender wrote: their run, then the message with its own links and attachments,
+    one line each; the run's lines). The one rule the draft, the card and the stale check share."""
+    msgs, at = _located(state, event, cache)
+    if at is None:
+        return text, []
+    run = chat_run(state, event, cache)
+    own = msgs[at]["text"] if msgs[at]["text"].startswith(text.strip()[:40]) or not text.strip() else text
+    return "\n".join([*run, own]), run

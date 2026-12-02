@@ -175,7 +175,7 @@ export function AnswerBasis({ answer, question, measures, advanced }: { answer: 
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 rounded-md bg-surface-2 px-1.5 py-0.5 font-medium text-muted" data-testid="answer-not-verified">
-            <CircleAlert className="size-3.5" aria-hidden /> Not verified
+            <CircleAlert className="size-3.5" aria-hidden /> Not yet checked
           </span>
         )}
         <span className="min-w-0 flex-1 text-muted">{basis.why}</span>

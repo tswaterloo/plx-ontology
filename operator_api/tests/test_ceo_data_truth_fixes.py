@@ -286,9 +286,9 @@ class Bug6DataHealthAndAssistDedupeBadgeTests(unittest.TestCase):
                 return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}
 
         _home, assist_ready = FakeScreens()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
-        # Sidebar Assist badge matches Assist's "Ready for you" (prepared undecided jobs only,
-        # excluding raw reply/your_call suggestions that belong on Suggestions/Home).
-        self.assertEqual(assist_ready, 1)
+        # Sidebar Assist badge is the app's: the prepared undecided job plus the inbox's
+        # reply and your-call items (not the todo), read from the kept "mine" inbox.
+        self.assertEqual(assist_ready, 3)
 
     def test_assist_dedupe_collapses_legacy_queue_and_active_prepared_job_duplicates(self) -> None:
         rishi_matter = m.AutopilotPrepared(

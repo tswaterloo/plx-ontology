@@ -53,7 +53,10 @@ class Fixture(unittest.TestCase):
         self.w = World()
         self.customer = self.w.obj("Customer", {"name": "Synth customer", "code": "C100",
                                                 "erp_code": "C100", "email": OUTSIDE})
-        self.env: dict[str, str] = {}
+        # these tests are of the preparers (the drafter, the assistant, the jobs), which the live feed
+        # runs only ahead of an open when asked (``operating.prepare_when``); the default's own
+        # test is ``test_autopilot_drafter.LiveCycle.test_nothing_is_prepared_ahead_of_an_open_by_default``
+        self.env: dict[str, str] = {"PLX_ASSIST_PREPARE_AHEAD": "1"}
         self.named_order: str | None = None
         # (kind, number, record, property): identifier rows ``build`` adds, as the store
         # builder derives them for transaction numbers (a PO's ``po_number``)

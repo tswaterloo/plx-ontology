@@ -336,10 +336,10 @@
     "order book"
    ],
    "owner": "Customer Service",
-   "version": "v30fb1476",
+   "version": "v93c1fbdc",
    "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Sales orders open now (not shipped and invoiced in full, not quotes). Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
+   "definition": "Sales orders open now and live, not quotes; open on the books but not live is said beside, never counted. Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -362,10 +362,16 @@
    ],
    "parameters": [
     {
+     "id": "not_live",
+     "default": false,
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
+     "says": "open orders on the books that are not live (nothing left to deliver, or no new order or invoice for longer than closed orders take)"
+    },
+    {
      "id": "copy_of_record",
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', '') = 'copy_of_record'",
-     "says": "copies of an order of record (same customer and customer PO): the copy is that order"
+     "says": "copies of an order of record (same customer and customer PO; the copy is that order)"
     },
     {
      "id": "order_entry_forms",
@@ -413,7 +419,7 @@
      "id": "not_live",
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "open on the books but not live: nothing left to deliver, or nobody has ordered or invoiced for longer than closed orders take"
+     "says": "open orders on the books that are not live (nothing left to deliver, or no new order or invoice for longer than closed orders take)"
     },
     {
      "id": "order_entry_forms",
@@ -729,10 +735,10 @@
     "overdue POs"
    ],
    "owner": "Purchasing",
-   "version": "vac05f195",
+   "version": "v898aab96",
    "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Purchase orders past their promised or requested date now (the order view's verdict is late). Business Central pilot orders are left out unless asked for.",
+   "definition": "Open purchase orders past their requested-by date, else the supplier's latest date (confirmation or mail); never one its mail says arrived. Orders with no date are said beside. BC pilot orders left out unless asked for.",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",

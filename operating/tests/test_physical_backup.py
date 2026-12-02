@@ -542,6 +542,17 @@ class StandbyBaseScriptTest(unittest.TestCase):
             self.assertEqual((store / "base-20261201T1700Z.log").read_text(), "done\n")
             self.assertFalse((d / "stage" / "base-20261201T1700Z").exists())   # staging removed
 
+    def test_restore_test_accepts_its_own_default_recipient_path(self):
+        # the default (.config/plx/backup-recipient.json) was refused as "bad RECIPIENT" on 2 Dec
+        for rec, bad in ((None, False), ("../x", True), ("a/../b", True)):
+            env = {k: v for k, v in os.environ.items() if k != "RECIPIENT"}
+            env.update(PLX_PG_DSN="postgresql:///nonexistent-plx-test", WAL_DIR="plx-backup/wal")
+            if rec:
+                env["RECIPIENT"] = rec
+            r = subprocess.run(["bash", str(pb.RESTORE_SCRIPT)], capture_output=True, text=True,
+                               env=env, timeout=60)
+            self.assertEqual("bad RECIPIENT" in r.stdout, bad, (rec, r.stdout, r.stderr[-200:]))
+
     def test_a_run_without_its_done_line_is_not_taken(self):
         class Cut(pb.Env):
             def ssh(self, host, remote_cmd, stdin=b"", timeout=600):
@@ -620,6 +631,43 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(c["backup_physical"]["state"], "breach")
         found = oab.physical_checks(NOW, targets({}), {oab.PHYS_STATE_ENV: "/nonexistent-x"})
         self.assertEqual(found[0]["state"], "unknown")
+
+
+class RestoreTestRecipientValidationTest(unittest.TestCase):
+    """deploy/backup/physical_restore_test.sh: RECIPIENT accepts the default leading-dot path
+    while rejecting path traversal, absolute paths, bare dot, and shell metacharacters."""
+
+    SCRIPT = ROOT / "deploy/backup/physical_restore_test.sh"
+
+    def _run(self, recipient: str | None) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory(prefix="plx-restore-rec-") as d:
+            # Stub psql so valid inputs fail cleanly on primary_settings_unread instead of
+            # touching Postgres or SSH, proving RECIPIENT validation passed.
+            psql = Path(d) / "psql"
+            psql.write_text("#!/bin/bash\nexit 0\n")
+            psql.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "RECIPIENT"}
+            env["PATH"] = f"{d}:{env.get('PATH', '')}"
+            if recipient is not None:
+                env["RECIPIENT"] = recipient
+            return subprocess.run(["bash", str(self.SCRIPT)], env=env,
+                                  capture_output=True, text=True)
+
+    def test_default_and_safe_recipients_pass_validation(self):
+        for val in (None, ".config/plx/backup-recipient.json", "plx-backup/recipient.json"):
+            with self.subTest(recipient=val):
+                res = self._run(val)
+                self.assertEqual(res.returncode, 3)
+                payload = json.loads(res.stdout.strip())
+                self.assertEqual(payload["error"], "primary_settings_unread", res.stdout)
+
+    def test_unsafe_recipients_are_rejected(self):
+        for bad in ("../etc/passwd", "a/../b", "/etc/passwd", ";rm -rf /", "a;id", ".", ".."):
+            with self.subTest(recipient=bad):
+                res = self._run(bad)
+                self.assertEqual(res.returncode, 3)
+                payload = json.loads(res.stdout.strip())
+                self.assertEqual(payload["error"], "bad RECIPIENT", res.stdout)
 
 
 if __name__ == "__main__":

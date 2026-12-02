@@ -7,6 +7,7 @@ thing, plain columns, currency beside every amount, system of record resolved.""
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import json
 import re
 from collections import Counter, defaultdict
@@ -21,6 +22,8 @@ from operating.pg.business_views import (
     unique_things, view)
 from operating.pg import business_views as _bv
 from operating.pg import party_keys, payee_class
+
+log = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- products
@@ -423,6 +426,7 @@ class Purchase:
     note: str | None = None          # receipt_note: where the order's copies disagree
     carrier: str | None = None       # the copy whose lines ``lines`` are (record_first)
     pilot: bool = False              # pilot_po
+    date_note: str | None = None     # supplier_date_note: a ship or ready date said, no due date
 
 
 @dataclass
@@ -468,6 +472,143 @@ def purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
     return rd.memo("purchase_orders", lambda: _purchase_model(rd, as_of))
 
 
+# The supplier's dates its mail states (``operating.purchasing_events``: one model reading per
+# message, every date kept only with the exact words it stands in): each ``eta`` step with a
+# date and what the date means (``eta_means``: arrive, ship or ready), and each ``delivered``
+# step, of an ``ok`` reading, with the first copy of its message (handle sort) as its
+# citation. ``po`` is the business row's handle the message was read against.
+MAIL_ETA_SQL = (
+    "SELECT ev.item->>'po', ev.item->>'kind', ev.item->>'date', p.said_at, h.handle, "
+    "e.object_ids[1], coalesce(ev.item->>'eta_means', '') "
+    "FROM assist.po_events p CROSS JOIN LATERAL jsonb_array_elements(p.events) ev(item) "
+    "CROSS JOIN LATERAL (SELECT min(u) AS handle FROM unnest(p.handles) u) h "
+    "JOIN biz.emails e ON e.handle = h.handle "
+    "WHERE p.status = 'ok' AND (ev.item->>'kind' = 'delivered' OR ev.item->>'kind' = 'eta' "
+    "AND ev.item->>'date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$')")
+
+
+# What a supplier's mail date may decide: only a date the goods ARRIVE by is a delivery date
+# (lateness reads it); a ship or ready date says when the goods leave, never when they are
+# due, so it dates nothing and is said beside the order; a date whose meaning was not read
+# (1 of 306 on 12-02) dates nothing and is counted in the log
+DELIVERY_MEANS = frozenset({"arrive"})
+LEAVING_MEANS = frozenset({"ship", "ready"})
+
+
+def mail_etas(rd: Reader, recs: Mapping[str, Rec]
+              ) -> tuple[dict[str, list[tuple[Any, Any, Any]]], dict[str, list[dict[str, Any]]],
+                         dict[str, list[dict[str, Any]]]]:
+    """(PO record id -> the supplier's delivery (arrive) dates its mail states, as ``po_status.promise``
+    reads a confirmation: ``(day said, date, item)``, the item the message's own record (its
+    audience and markings join the columns read from it, as a confirmation document's do).
+    The steps name a business row by its handle: each is the order's every record holding
+    that handle. No ``assist.po_events`` on this server: none, said in the log (the order is
+    then dated by its records and confirmations only).
+
+    Second: PO record id -> the messages saying the goods were delivered (``delivered``
+    steps, each the message's own record): an order its mail says arrived is no late order
+    whatever its date (its receipt is not posted: ``verdict_reason`` delivered_no_receipt).
+
+    Third: PO record id -> the ship and ready dates its mail states (``DELIVERY_MEANS``: never
+    a due date; ``supplier_date_note`` says them), each item with its ``means``."""
+    from operating import po_status
+    rows = _mail_eta_rows(rd)
+    by_handle: dict[str, list[str]] = defaultdict(list)
+    for oid, rec in recs.items():
+        for handle in rec.handles:
+            by_handle[handle].append(oid)
+    out: dict[str, list[tuple[Any, Any, Any]]] = defaultdict(list)
+    delivered: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    leaving: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unread = 0
+    for po, kind, day, said, handle, email_oid, means in rows:
+        stated = po_status.day_of(day)
+        if not email_oid:
+            continue
+        item = {"object_id": email_oid, "l1_handle": handle,
+                "value": stated.isoformat() if stated else None, "means": means or "",
+                "said": po_status.day_of(said),
+                "property": f"supplier_{kind}_in_mail", "field_path": "", "markings": "[]"}
+        for oid in by_handle.get(po, ()):
+            if kind == "delivered":
+                delivered[oid].append(item)
+            elif stated is None:
+                continue
+            elif means in DELIVERY_MEANS:
+                out[oid].append((po_status.day_of(said), stated, item))
+            elif means in LEAVING_MEANS:
+                leaving[oid].append(item)
+            else:
+                unread += 1
+    if unread:
+        log.info("purchase_orders: %d supplier mail dates with no meaning read: dating nothing, "
+                 "said nowhere", unread)
+    return out, delivered, leaving
+
+
+def date_note(leaving: Sequence[Mapping[str, Any]]) -> str | None:
+    """The supplier's latest ship or ready date in words, for an order no delivery date dates
+    ("Supplier said it ships 19 Nov 2026; no delivery date given"); None for none."""
+    dated = [i for i in leaving if i.get("value")]
+    if not dated:
+        return None
+    last = max(dated, key=lambda i: (i.get("said") or dt.date.min, i["value"]))
+    day = dt.date.fromisoformat(last["value"])
+    verb = {"ship": "ships", "ready": "is ready"}[last["means"]]
+    return f"Supplier said it {verb} {day.day} {day:%b %Y}; no delivery date given"
+
+
+def _read_also(cols: dict[str, "Sources"], columns: Sequence[str],
+               items: Sequence[Mapping[str, Any]]) -> None:
+    """Each of ``columns`` is read from ``items`` (messages) too, beside what it was read from."""
+    said = Sources().add(items)
+    for col in columns:
+        both = Sources()
+        for part in (cols.get(col), said):
+            if part is not None:
+                for oid, hs in part.ids.items():
+                    both.ids[oid] |= hs
+                both.links |= part.links
+                both.cells |= part.cells
+        cols[col] = both
+
+
+def _mail_eta_rows(rd: Reader) -> list[Any]:
+    there = list(rd.conn.execute("SELECT to_regclass('assist.po_events') IS NOT NULL"))
+    if not there or not there[0][0]:
+        log.warning("purchase_orders: assist.po_events is not on this server; no supplier "
+                    "dates from mail")
+        return []
+    return list(rd.conn.execute(MAIL_ETA_SQL))
+
+
+class _WithMailDates:
+    """A ``po_status`` source whose confirmations are its own and the supplier's dates its
+    mail states (``mail_etas``): the one purchase-order reader then dates an order no
+    record dates by the supplier's latest stated date (``vendor_eta``), and an order whose
+    requested-by date the supplier's date passes is at risk, as for a confirmation."""
+
+    def __init__(self, src: Any, dates: Mapping[str, list[tuple[Any, Any, Any]]]) -> None:
+        self._src, self._dates = src, dates
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._src, name)
+
+    def promises(self, oid: str, members: Sequence[str]) -> Any:
+        stated = self._src.promises(oid, members)
+        if stated is None:
+            return None   # a confirmation listing withheld: never decided from a part
+        seen: set[tuple[Any, ...]] = set()
+        out = list(stated)
+        for member in dict.fromkeys([oid, *members]):
+            for said, day, item in self._dates.get(member, ()):
+                key = (item["l1_handle"], day)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((said, day, item))
+        return out
+
+
 def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
     """Every purchase order once, read by the one purchase-order reader as the late-PO
     rule reads it (``po_status.read`` over ``po_status.StoreSource``): settled twins one
@@ -475,7 +616,10 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
     order. The order is late when any of its reads is (the latest days late)."""
     from operating import po_status
     src = po_status.StoreSource(EngineView(rd))
-    reads = [po_status.read(src, top, as_of) for top in sorted(src.clusters)]
+    recs = rd.records(po_status.PO_TYPE, PO_PROPS)
+    etas, delivered, leaving = mail_etas(rd, recs)
+    dated = _WithMailDates(src, etas)
+    reads = [po_status.read(dated, top, as_of) for top in sorted(src.clusters)]
     joined = [(po.members[0], other) for po in reads
               for other in (*po.members[1:], *po.date_twins)]
     root = po_status.clusters(joined, [m for po in reads for m in (*po.members,
@@ -483,16 +627,21 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
     groups: dict[str, list] = defaultdict(list)
     for po in reads:
         groups[root.get(po.root, po.root)].append(po)
-    recs = rd.records(po_status.PO_TYPE, PO_PROPS)
     out: dict[str, Purchase] = {}
     for top in sorted(groups):
-        found = sorted(groups[top], key=lambda po: (binding_rank(
-            po_status.binding_of(po.root) or ""), po.root))
-        members = sorted({m for po in found for m in po.members if m in recs},
+        members = sorted({m for po in groups[top] for m in po.members if m in recs},
                          key=lambda m: (binding_rank(recs[m].binding), m))
         if not members:
             continue
         thing = Thing([recs[m] for m in members])
+        pilot = pilot_po(thing)
+        # the reads of the order of record first (``record_first``): a BC posting of an order
+        # another system issued (the Portal posts FileMaker's orders to BC as Draft) is read
+        # as its own side, and read first its Draft spoke for the order: 39 issued orders
+        # (Portal and FileMaker Pending, B.Order, Revised) were drafts, never open or late
+        found = sorted(groups[top], key=lambda po: (
+            not pilot and pilot_binding(po_status.binding_of(po.root) or ""),
+            binding_rank(po_status.binding_of(po.root) or ""), po.root))
         late = [po for po in found if po.verdict and po.verdict[0] == po_status.LATE]
         risk = [po for po in found if po.verdict and po.verdict[0] == po_status.AT_RISK]
         chosen = (late or risk or found)[0]
@@ -505,7 +654,6 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
         marks = {m for po in found for m in (*po.marks, *po.identity_marks) if m}
         marks |= {r.get("markings") or "[]" for po in found for r in po.evidence
                   if isinstance(r, Mapping) and isinstance(r.get("markings"), str)}
-        pilot = pilot_po(thing)
         carrier = next((m.object_id for m in record_first(thing, pilot)
                         if src.lines_of.get(m.object_id)), None)
         reads, promised = Sources(), Sources()
@@ -526,12 +674,26 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
                                   in (po_status.AT_RISK, po_status.NEITHER) for po in found):
             # at risk (or not) only by the promise: the verdict is read from it
             cols.update(dict.fromkeys(("verdict", "verdict_reason"), promised))
-        note, noted = receipt_note(found)
+        arrived = [i for po in found for m in dict.fromkeys((*po.members, *po.date_twins))
+                   for i in delivered.get(m, ())]
+        if arrived and verdict in (po_status.LATE, po_status.AT_RISK):
+            # its mail says the goods arrived: no late order, a receipt not posted (the
+            # verdict is read from those messages too)
+            verdict, reason, days = po_status.UNKNOWN, "delivered_no_receipt", None
+            _read_also(cols, ("verdict", "verdict_reason", "days_late"), arrived)
+        gone = [i for po in found for m in dict.fromkeys((*po.members, *po.date_twins))
+                for i in leaving.get(m, ())]
+        note = date_note(gone) if (verdict, reason) == (po_status.UNKNOWN,
+                                                          "no_requested_date") else None
         if note is not None:
+            # dated by nothing: the supplier's ship or ready date is said, never a due date
+            _read_also(cols, ("supplier_date_note",), gone)
+        rnote, noted = receipt_note(found)
+        if rnote is not None:
             cols["receipt_note"] = noted
         out[top] = Purchase(thing, chosen, verdict, reason, days, marks,
                             sorted(src.lines_of.get(carrier, ())) if carrier else [],
-                            reads, cols, note, carrier, pilot)
+                            reads, cols, rnote, carrier, pilot, note)
     return {"orders": out}
 
 
@@ -703,14 +865,19 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
 @view("purchase_orders", "Every purchase order once (Portal, FileMaker, Sage and BC copies "
       "joined), its status and lateness by the one purchase-order reader (operating/"
       "po_status.py, the late-PO rule the engine, Home and the late list share): late = "
-      "status open (issued and a quantity still to receive) and the requested-by date has "
-      "passed. A draft (Portal/FileMaker DRAFT, BC Draft = not released) is never late; "
-      "the supplier's promised date never replaces the requested-by date, it only makes an "
-      "order at_risk; an order with no requested-by date is listed apart (verdict unknown, "
-      "verdict_reason no_requested_date), never counted late.",
-      [("po_number", "text", "PO number, NOT unique: the Portal's and BC's number series "
-        "overlap, so one number can be 2 suppliers' different orders (a BC order and a "
-        "Portal/FileMaker order of another supplier; hundreds do). One order is its "
+      "status open (issued and a quantity still to receive) and its expected date has "
+      "passed: the requested-by date (Sage's expected arrival and FileMaker's first), else "
+      "the supplier's latest delivery date (a confirmation, or an arrive date in its mail; a ship "
+      "or ready date never dates an order: supplier_date_note says it). A supplier date "
+      "later than the requested-by date makes the order at_risk. A draft (Portal/FileMaker "
+      "DRAFT, BC Draft = not released; a BC Draft posting of an order another system issued "
+      "is that order's copy, never its status) is never late; an order its mail says was "
+      "delivered is never late (verdict unknown, delivered_no_receipt); an order nothing "
+      "dates is listed apart (verdict unknown, no_requested_date), never counted late.",
+      [("po_number", "text", "PO number of the order of record's copy (the Portal's, else "
+        "Sage's or FileMaker's; BC's only for a BC pilot order), NOT unique: the Portal's and "
+        "BC's number series overlap, so one number can be 2 suppliers' different orders (a "
+        "BC pilot order and a Portal/FileMaker order of another supplier). One order is its "
         "number with its supplier: a lookup by number reads supplier too, and a copy or row "
         "under another supplier is another order, never this one's copy"),
        ("supplier_po_number", "text", "the number on the PO the supplier received and quotes "
@@ -726,7 +893,9 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "a day a source stamps on many orders at once (a migration or bulk default) or a "
         "placeholder day is no date"),
        ("promised_date", "date", "the supplier's latest promised date (SupplierConfirmation "
-        "delivery_date by document date, or its invoice): drives at_risk only. COLUMN "
+        "delivery_date by document date, or its invoice, or the delivery (arrive) date its mail "
+        "states: assist.po_events eta steps, the latest message's): at_risk when it passes the "
+        "requested-by date, and the due date of an order no record dates. COLUMN "
         "CLASS: read from the supplier's documents (often mail or SharePoint), so its "
         "sources' audience keys, markings and ids are this column's own (the row stays "
         "visible to a reader without them; a read using this column withholds the row)"),
@@ -747,10 +916,16 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "quantity and the one that holds. A receipt in any copy closes the order, so an "
         "order closed here may still show open lines in BC: reconcile, never late. COLUMN "
         "CLASS: read from both copies"),
+       ("supplier_date_note", "text", "for an open order nothing dates: the supplier's latest "
+        "ship or ready date its mail states, in words (\"Supplier said it ships 19 Nov 2026; no "
+        "delivery date given\"). A ship or ready date is never a due date: only a date the goods "
+        "arrive by dates an order. COLUMN CLASS: read from those messages"),
        ("verdict", "text", "late (status open, requested_date before as_of, the "
         "America/New_York day), at_risk (open, not yet due, promised_date after "
         "requested_date), neither (closed, draft or not due) or unknown (verdict_reason)"),
-       ("verdict_reason", "text", "why the verdict is unknown. verdict and verdict_reason "
+       ("verdict_reason", "text", "why the verdict is unknown (delivered_no_receipt: the "
+        "supplier's mail says the goods arrived and no receipt is posted, never late; "
+        "no_requested_date: no record, confirmation or supplier mail dates it). verdict and verdict_reason "
         "carry promised_date's column class when the promise decided them (at_risk, or "
         "neither for an open order not yet due); requested_date, days_late and the verdict "
         "do when the requested-by date is the supplier's promise (no record states one)"),
@@ -775,7 +950,7 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
              "Supplier"),
-      memos=("suppliers", "purchase_orders"), version=3)
+      memos=("suppliers", "purchase_orders"), version=4)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -847,11 +1022,17 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     thing = po.thing
     row = Row(thing)
     row.marks |= po.marks
+    # the order's numbers from the order of record's copy first (``record_first``): a BC
+    # posting of a Portal/FileMaker order carries BC's own series (BC PO100439 is the
+    # Portal's PO100553 / FileMaker PO5630 at MMP), which the Portal's series reuses for
+    # another supplier's order (the Portal's PO100439 is FileMaker PO5508 at Actera), so
+    # read first, the posting's number showed one order under another's number
+    numbered = Thing(record_first(thing, po.pilot))
     for prop in ("po_number", "sage_po_number", "fm_po_number"):
-        if fill(row, thing, "po_number", prop) is not None:
+        if fill(row, numbered, "po_number", prop) is not None:
             break
     for prop in ("fm_po_number", "sage_po_number"):
-        if fill(row, thing, "supplier_po_number", prop) is not None:
+        if fill(row, numbered, "supplier_po_number", prop) is not None:
             break
     sup = party_handle(row, "supplier", name_linked(
         row, [e for r in thing.members for e in ordered_from.get(r.object_id, ())],
@@ -871,6 +1052,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     row.values["pilot"] = po.pilot
     row.values["copy_statuses"] = copy_statuses(row, thing)
     row.values["receipt_note"] = po.note
+    row.values["supplier_date_note"] = po.date_note
     row.values["verdict"], row.values["verdict_reason"] = po.verdict, po.verdict_reason
     row.values["days_late"] = po.days_late
     po.reads.into(row)
@@ -938,7 +1120,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product"),
-      memos=("suppliers", "purchase_orders", "products"), version=3)
+      memos=("suppliers", "purchase_orders", "products"), version=4)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)

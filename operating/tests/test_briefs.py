@@ -496,6 +496,37 @@ class WeeklyReview(unittest.TestCase):
                 self.assertEqual(usd["currency"], "USD")
             self.assertTrue(booked["sources"])
 
+    def test_a_share_of_a_minority_is_not_a_headline(self):
+        # 12-02 walk: "Shipped on time 53%" rested on 30 of 100 shipments (70 had no required date)
+        for dated, undated, shown in ((3, 7, False), (6, 4, True)):
+            st = weekly_world(0)
+            for i in range(dated + undated):
+                so = st.add(f"SalesOrder:portal.app_sales_order:t-so-{i}", f"T-{i}", order_date="2026-11-03",
+                            **({"required_date": "2026-11-05"} if i < dated else {}))
+                sh = st.add(f"Shipment:bc.shipments:t-sh-{i}", f"TS-{i}", ship_date="2026-11-04")
+                st.link(sh, "Shipment.ships", so)
+            st.sees = OPS
+            ontime = self.figure(self.review(st), "Shipped on time")
+            self.assertEqual(ontime["value"] is not None, shown, (dated, undated))
+            if not shown:
+                self.assertIn(f"only {dated} of {dated + undated} shipments have a required date", ontime["note"])
+
+    def test_a_slip_counts_while_it_is_current(self):
+        # 12-02 walk: assembly orders 102 to 180 days past due, still open on paper, topped the slips
+        alerts = {"status": "read", "gaps": [
+            {**gap("production_late", "AssemblyOrder:portal.ao:old", "Assembly order is 180 days past its due date"),
+             "event": {"days": 180}},
+            {**gap("production_late", "AssemblyOrder:portal.ao:new", "Assembly order is 9 days past its due date"),
+             "event": {"days": 9}},
+            gap("promise_date_slip", "SalesOrder:portal.app_sales_order:p", "Promise date moved")]}
+        out = self.review(weekly_world(1), alerts=alerts)
+        slips = section(out, "slips")
+        text = dumped(slips)
+        self.assertIn("9 days past", text)
+        self.assertIn("Promise date moved", text)
+        self.assertNotIn("180 days past", text)
+        self.assertIn("1 more are over 30 days late", slips["note"])
+
     def test_restricted_reader_no_money_no_hidden_count(self):
         for leaky in (False, True):
             st = weekly_world(10)
@@ -822,12 +853,12 @@ class WeeklyAdditions(unittest.TestCase):
             self.assertNotIn("rechecked", r.get("detail") or "", r)
             self.assertNotIn("check failed", r.get("detail") or "", r)
         notes = [s["note"] or "" for s in out["sections"]]
-        said = [n for n in notes if "Not current" in n]
+        said = [n for n in notes if "may be out of date" in n]
         self.assertEqual(len(said), 1, notes)
-        self.assertIn("6 items not rechecked on the newest data", said[0])
-        self.assertIn("1 item from a check that failed", said[0])
+        self.assertIn("6 alerts last checked before the newest data came in", said[0])
+        self.assertIn("1 alert from a check that failed", said[0])
         self.assertIn("2026-11-01", said[0])   # the oldest of them
-        self.assertEqual(out["not_current"], said[0][said[0].index("Not current"):])
+        self.assertEqual(out["not_current"], said[0][said[0].index("These may be out of date"):])
         # nothing carried: nothing said
         self.assertIsNone(self.review(weekly_world(10), self.alerts(10))["not_current"])
 

@@ -27,6 +27,7 @@ import {
   type MalleableDraftModel,
 } from "@/components/autopilot/malleable-draft-editor";
 import { PreparedOutputs, TodoSteps } from "@/components/autopilot/todo";
+import { HandedBanner, PassToTeammate } from "@/components/autopilot/pass-to-teammate";
 import { markDraftDirty } from "@/lib/unsaved-draft";
 import type { Entry } from "../_core/trail";
 import { Avatar, useW } from "./shell";
@@ -857,7 +858,6 @@ export function Piece({
   const [prevBeforeRefine, setPrevBeforeRefine] = useState<string | null>(null);
   const [customNote, setCustomNote] = useState("");
   const [showCustomNote, setShowCustomNote] = useState(false);
-  const [showFullPrompt, setShowFullPrompt] = useState(false);
 
   const initialStructured = useMemo(() => extractStructuredDraftFromPiece(piece), [piece]);
   const [structuredModel, setStructuredModel] = useState<MalleableDraftModel | null>(() => initialStructured?.model ?? null);
@@ -896,7 +896,6 @@ export function Piece({
     setPrevBeforeRefine(null);
     setCustomNote("");
     setShowCustomNote(false);
-    setShowFullPrompt(false);
     setStructuredModel(initialStructured?.model ?? null);
     setStructuredDirty(false);
     setStructuredError(null);
@@ -977,7 +976,6 @@ export function Piece({
     setDraftText((cur) => (cur.trim() ? `${cur.trim()}\n\n${note}` : note));
     setCustomNote("");
     setShowCustomNote(false);
-    setShowFullPrompt(false);
     setPreviewMode(false);
     tell({ text: "Added note to draft" });
   };
@@ -1034,7 +1032,7 @@ export function Piece({
             )}
           </div>
           {cleanSummary && hasOutboundDraft && (
-            <p className={`t-meta ${hideWhyTrace ? "line-clamp-1" : ""}`}>{cleanSummary}</p>
+            <p className="t-meta">{cleanSummary}</p>
           )}
         </div>
         <span className={`badge ${badgeTone}`}>{badgeLabel}</span>
@@ -1090,27 +1088,13 @@ export function Piece({
       {(piece.ask?.question?.trim() || askOptions.length > 0) && (
         <section className={`${padX} border-t border-[var(--w-line)] ${hideWhyTrace ? "py-2.5" : "py-4"}`} data-testid="piece-ask">
           <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
-            {piece.ask?.question?.trim() ? (() => {
-              const qText = piece.ask.question.trim();
-              const isLongPrompt = qText.length > 260 || qText.split("\n").length > 5;
-              return (
-                <div className="min-w-0 flex-1 space-y-1">
-                  <p className={`text-[14px] font-semibold text-[var(--w-ink)] ${isLongPrompt && !showFullPrompt ? "line-clamp-4" : ""}`}>
-                    <Inline text={qText} />
-                  </p>
-                  {isLongPrompt && (
-                    <button
-                      type="button"
-                      onClick={() => setShowFullPrompt((v) => !v)}
-                      data-testid="piece-prompt-toggle"
-                      className="text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
-                    >
-                      {showFullPrompt ? "Show less" : "Show more"}
-                    </button>
-                  )}
-                </div>
-              );
-            })() : (
+            {piece.ask?.question?.trim() ? (
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-[14px] font-semibold text-[var(--w-ink)]">
+                  <Inline text={piece.ask.question.trim()} />
+                </p>
+              </div>
+            ) : (
               <p className="t-meta font-semibold text-[var(--w-ink-2)]">Options</p>
             )}
             {askOptions.length > 1 && pending && !readOnly && (
@@ -1135,7 +1119,7 @@ export function Piece({
                     )}
                   </div>
                   {(o.reply ?? "").trim() && (
-                    <div className={hideWhyTrace ? "mt-1 line-clamp-2" : "mt-1.5"}>
+                    <div className="mt-1.5">
                       <Rich text={o.reply} className="!text-[13.5px]" />
                     </div>
                   )}
@@ -1571,6 +1555,36 @@ export function Piece({
               </button>
             )}
           </>
+        ) : !hasOutboundDraft && Boolean(piece.ask?.question?.trim()) && askOptions.length === 0 ? (
+          pending && (
+            <Link
+              href="/ask?port=1"
+              className="btn btn-primary inline-flex items-center gap-1.5"
+              data-testid="piece-answer-in-ask-btn"
+              onClick={() => {
+                portToAsk(
+                  assistItemPortPayload(
+                    {
+                      id: `${job.job_id}:${piece.n}`,
+                      title: piece.title || jobTitle(job.text, job),
+                      kind: "Assist question",
+                      status: badgeLabel,
+                      when: job.requested_at ? at(job.requested_at) : undefined,
+                      summary: [piece.ask?.question?.trim(), cleanSummary, whyText ? `Why: ${whyText}` : ""].filter(Boolean).join("\n\n"),
+                    },
+                    {
+                      isJob: true,
+                      backHref: `/assist?job=${encodeURIComponent(job.job_id)}`,
+                      prefillPrompt: `Answer "${piece.ask?.question?.trim()}" and draft the follow-up for "${piece.title || jobTitle(job.text, job)}".`,
+                    },
+                  ),
+                );
+              }}
+            >
+              <Sparkles className="size-3.5" aria-hidden />
+              Answer in Ask
+            </Link>
+          )
         ) : (
           <>
             {pending && (
@@ -1884,7 +1898,7 @@ export function Item({
   });
   const [readOnly, setReadOnly] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [showFullMessage, setShowFullMessage] = useState(false);
+  const [localHandedTo, setLocalHandedTo] = useState<string | null>(null);
   const itemUnsaved = r.isReply && !readOnly && r.text !== (item.body ?? "");
   useEffect(() => {
     markDraftDirty(itemDirtyKey, itemUnsaved);
@@ -1895,7 +1909,7 @@ export function Item({
     return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
   }, []);
   useEffect(() => {
-    setShowFullMessage(false);
+    setLocalHandedTo(null);
   }, [item.item_id]);
   const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
   // a choice carried forward: the reply or change is drafted from it, for you to confirm
@@ -1982,36 +1996,29 @@ export function Item({
   };
 
   const rawContext = (item.message || item.summary || "").trim();
-  const isLongContext = rawContext.length > 160 || rawContext.includes("\n");
+  const normCmp = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const titleCmp = normCmp(itemTitle(item));
+  const ctxCmp = normCmp(rawContext);
+  const showContextBox = Boolean(rawContext) && ctxCmp !== titleCmp && !(titleCmp && ctxCmp.length >= 12 && titleCmp.includes(ctxCmp));
 
   return (
     <div className={hideWhyTrace ? "space-y-3.5" : "space-y-5"}>
+      <HandedBanner handedFrom={item.handed_from} handedTo={localHandedTo ?? item.handed_to} />
       {itemAttr.state === "outdated" && (
         <div className="-mx-5"><PremiseChanged premise={itemAttr.premise ?? null} /></div>
       )}
-      {rawContext && (
+      {showContextBox && (
         <section className={`well ${hideWhyTrace ? "px-3.5 py-2.5" : "px-5 py-4"}`}>
-          <div className="flex items-center justify-between gap-2">
-            <p className="t-meta" data-testid="item-message-heading">{messageHeading(item)}</p>
-            {hideWhyTrace && isLongContext && (
-              <button
-                type="button"
-                onClick={() => setShowFullMessage((v) => !v)}
-                className="text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
-              >
-                {showFullMessage ? "Show less" : "Show full"}
-              </button>
-            )}
-          </div>
-          <div className={hideWhyTrace && !showFullMessage ? "mt-1 line-clamp-2 text-[13.5px] leading-[19px]" : "mt-1.5"}>
-            <Rich text={rawContext} className={hideWhyTrace && !showFullMessage ? "!text-[13.5px] !leading-[19px]" : ""} />
+          <p className="t-meta" data-testid="item-message-heading">{messageHeading(item)}</p>
+          <div className="mt-1.5">
+            <Rich text={rawContext} />
           </div>
         </section>
       )}
       {hideWhyTrace && (
         <section className="space-y-1.5 px-0.5" data-testid="item-why-top">
           {item.why && (
-            <p className="line-clamp-3 text-[13.5px] leading-[20px] text-[var(--w-ink-2)]">
+            <p className="text-[13.5px] leading-[20px] text-[var(--w-ink-2)]">
               <span className="font-semibold text-[var(--w-ink)]">Why: </span>
               {stripInternalIds(item.why)}
             </p>
@@ -2114,6 +2121,13 @@ export function Item({
           <footer data-testid="item-action-bar" className="sticky bottom-0 z-10 flex flex-wrap items-center gap-2 border-t border-border bg-surface px-4 py-2.5">
             <button type="button" className="btn btn-primary" disabled={readOnly || !r.text.trim() || !!r.busy} title={readOnlyTip} onClick={r.send}><Send className="size-4" />{r.busy ? "Working..." : r.token ? "Confirm and send" : "Approve and send"}</button>
             <button type="button" className="btn" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>Tomorrow</button>
+            <PassToTeammate
+              itemId={item.item_id}
+              readOnly={readOnly}
+              readOnlyTip={readOnlyTip}
+              onPassed={(toName, note) => setLocalHandedTo(note ? `${toName} (${note})` : toName)}
+              onTell={(text) => tell({ text })}
+            />
             {r.text.trim().length > 0 && (
               <button type="button" className="btn btn-quiet" onClick={copyReply} data-testid="item-copy-btn">
                 {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
@@ -2125,9 +2139,10 @@ export function Item({
               onClick={portItemToAsk}
               data-testid="item-refine-in-ask"
               className="btn btn-quiet inline-flex items-center gap-1"
+              title="Open full thread in Ask"
             >
               <Sparkles className="size-3.5" aria-hidden />
-              <span>Open full thread in Ask</span>
+              <span>Ask</span>
             </Link>
             <button type="button" className="btn btn-quiet ml-auto" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>Not needed</button>
           </footer>
@@ -2171,14 +2186,22 @@ export function Item({
             )}
             <button type="button" className={externalAction ? "btn" : "btn btn-primary"} disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.done}><Check className="size-4" />Mark done</button>
             <button type="button" className="btn" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>Tomorrow</button>
+            <PassToTeammate
+              itemId={item.item_id}
+              readOnly={readOnly}
+              readOnlyTip={readOnlyTip}
+              onPassed={(toName, note) => setLocalHandedTo(note ? `${toName} (${note})` : toName)}
+              onTell={(text) => tell({ text })}
+            />
             <Link
               href="/ask?port=1"
               onClick={portItemToAsk}
               data-testid="item-refine-in-ask"
               className="btn btn-quiet inline-flex items-center gap-1"
+              title="Open full thread in Ask"
             >
               <Sparkles className="size-3.5" aria-hidden />
-              <span>Open full thread in Ask</span>
+              <span>Ask</span>
             </Link>
             <button type="button" className="btn btn-quiet ml-auto" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>Not mine</button>
           </div>

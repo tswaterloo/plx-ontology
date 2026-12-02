@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 
 from operating import usage_meter as um
@@ -77,6 +78,68 @@ class FlattenTests(unittest.TestCase):
                           ("claude_code.cost.usage", 0.25, "cumulative")])
         self.assertEqual(lines[0]["attrs"], {"type": "cacheRead", "model": "m"})
         self.assertEqual(um.lines_for("/v1/traces", payload), [])
+
+
+def metric_payload(*names):
+    return {"resourceMetrics": [{"resource": RES, "scopeMetrics": [{"metrics": [
+        {"name": n, "sum": {"aggregationTemporality": 2, "dataPoints": [
+            {"asInt": "1", "timeUnixNano": NOW_NS}, {"asInt": "2", "timeUnixNano": NOW_NS}]}}
+        for n in names]}]}]}
+
+
+class RetentionTests(unittest.TestCase):
+    """12-02: another exporter's counters (t3_*) were 92% of a 1.9 GB day file."""
+
+    def test_a_foreign_metric_is_not_written_and_is_counted(self):
+        dropped = [0]
+        lines = um.lines_for("/v1/metrics", metric_payload("claude_code.cost.usage",
+                                                           "t3_git_commands_total",
+                                                           "t3_rpc_requests_total"), dropped)
+        self.assertEqual([l["name"] for l in lines], ["claude_code.cost.usage"] * 2)
+        self.assertEqual(dropped[0], 4)
+
+    def test_prune_filters_closed_days_gzips_old_ones_and_leaves_today(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sink = um.Sink(tmp)
+            mixed = (um.lines_for("/v1/metrics", metric_payload("claude_code.cost.usage"))
+                     + [{"kind": "metric", "name": "t3_x", "res": {}, "attrs": {}, "value": 1}]
+                     + um.lines_for("/v1/logs", logs(request_event())))
+            for day in (dt.datetime(2026, 12, 2, 1, tzinfo=dt.timezone.utc),
+                        dt.datetime(2026, 12, 1, 1, tzinfo=dt.timezone.utc),
+                        dt.datetime(2026, 11, 1, 1, tzinfo=dt.timezone.utc)):
+                sink.write(mixed, now=day)
+            before_today = (Path(tmp) / "usage-20261202.jsonl").read_bytes()
+            report = um.prune(tmp, today=dt.date(2026, 12, 2))
+            self.assertEqual((Path(tmp) / "usage-20261202.jsonl").read_bytes(), before_today)
+            self.assertEqual(report["lines_removed"], 2)
+            self.assertEqual(len((Path(tmp) / "usage-20261201.jsonl").read_text().splitlines()), 3)
+            self.assertFalse((Path(tmp) / "usage-20261101.jsonl").exists())
+            old = [json.loads(l) for l in gzip.open(Path(tmp) / "usage-20261101.jsonl.gz", "rt")]
+            self.assertEqual(sorted(l["kind"] for l in old), ["event", "metric", "metric"])
+            self.assertFalse(any(l.get("name") == "t3_x" for l in old))
+
+    def test_the_first_write_of_a_day_runs_retention_and_health_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "usage-20200101.jsonl").write_text(
+                '{"kind":"metric","name":"t3_x","res":{},"attrs":{},"value":1}\n')
+            sink = um.Sink(tmp)
+            sink.write(um.lines_for("/v1/logs", logs(request_event())))
+            deadline = time.time() + 5
+            while sink.last_prune is None and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(sink.last_prune["lines_removed"], 1)
+            self.assertTrue(Path(tmp, "usage-20200101.jsonl.gz").exists())
+
+    def test_the_report_reads_a_gzipped_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            um.Sink(tmp).write(um.lines_for("/v1/logs", logs(request_event())),
+                               now=dt.datetime(2026, 11, 19, 23, 0, tzinfo=dt.timezone.utc))
+            um.prune(tmp, today=dt.date(2026, 12, 5))
+            self.assertTrue((Path(tmp) / "usage-20261119.jsonl.gz").exists())
+            self.assertFalse((Path(tmp) / "usage-20261119.jsonl").exists())
+            start = dt.datetime(2026, 11, 19, 22, 0, tzinfo=dt.timezone.utc)
+            rows = list(ur.read(tmp, start, start + dt.timedelta(hours=1)))
+            self.assertEqual([r["name"] for r in rows], ["api_request"])
 
 
 class ReceiverTests(unittest.TestCase):

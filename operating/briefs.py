@@ -134,6 +134,9 @@ LATE_PO_KINDS = frozenset({"late_po", "unconfirmed_po"})
 MARGIN_KINDS = frozenset({"negative_margin", "margin_erosion", "unit_cost_jump",
                           "price_below_cost", "customer_price_drop", "price_below_typical",
                           "po_impact_margin"})
+# A late alert older than this is a stale record, not a current slip: Home folds it under "Older"
+# (``operator_api.home_needs`` imports it) and the weekly review leaves it out of "Top slips".
+STALE_ALERT_DAYS = 30
 SLIP_KINDS = frozenset({"promise_date_slip", "eta_slipped", "late_customer_order",
                         "production_late", "order_at_risk", "po_impact"})
 AGING_KINDS = frozenset({"aged_receivable_worsening", "aged_payable_worsening",
@@ -488,6 +491,13 @@ def _cite_objects(gap: Mapping[str, Any]) -> set[str]:
     return {o for o in out if isinstance(o, str)}
 
 
+def _days_late(gap: Mapping[str, Any]) -> int | None:
+    """How many days late the alert says it is (its own ``event.days``); None when it states none."""
+    event = gap.get("event")
+    days = event.get("days") if isinstance(event, Mapping) else None
+    return days if isinstance(days, int) and not isinstance(days, bool) else None
+
+
 def alert_label(kind: str) -> str:
     try:
         from operating import briefing as bf
@@ -509,8 +519,8 @@ def _carried_note_re() -> Any:
 
 _BRIEF_RECHECK_NOTE_RE = _carried_note_re()
 # why a carried alert is not current, said once over the alerts it holds for
-CARRIED_SAID = {"older_data": "not rechecked on the newest data",
-                "older_code": "not rechecked since the rules changed",
+CARRIED_SAID = {"older_data": "last checked before the newest data came in",
+                "older_code": "last checked before the alert rules were updated",
                 "check_failed": "from a check that failed",
                 "check_incomplete": "from a check that did not finish"}
 
@@ -528,9 +538,9 @@ def carried_note(gaps: Iterable[Mapping[str, Any]]) -> str | None:
     for reason, said in sorted(stamps.items()):
         n = len(said)
         oldest = bf.at_words(min((t for t in said if t), default=None))
-        parts.append(f"{n} {'item' if n == 1 else 'items'} {CARRIED_SAID[reason]}"
-                     + (f" (the oldest last checked {oldest})" if oldest else ""))
-    return ("Not current: " + "; ".join(parts) + ".") if parts else None
+        parts.append(f"{n} {'alert' if n == 1 else 'alerts'} {CARRIED_SAID[reason]}"
+                     + (f" (the oldest was checked {oldest})" if oldest else ""))
+    return ("These may be out of date: " + "; ".join(parts) + ".") if parts else None
 _BRIEF_RAW_TABLES: tuple[tuple[Any, str], ...] = (
     (re.compile(r"\bSage\s+Oe\s+invoice\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales invoices"),
     (re.compile(r"\bSage\s+Oe\s+order\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales orders"),
@@ -2343,13 +2353,29 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
                                                 else None),
                                    sources=a[1] if a else ()))
     ot_now, ot_last = _on_time(reads, start, end), _on_time(reads, before, start)
-    pct_now = _pct(ot_now["on_time"], ot_now["on_time"] + ot_now["late"])
-    pct_last = _pct(ot_last["on_time"], ot_last["on_time"] + ot_last["late"])
+    # a share of a minority is no headline (12-02: 53% of the 30 of 100 shipments that had a
+    # required date): it is shown only when at least half the week's shipments could be judged
+    def _judged_share(ot: Mapping[str, Any]) -> Decimal | None:
+        judged = ot["on_time"] + ot["late"]
+        total = judged + ot["undated"]
+        return None if not total else Decimal(judged) / Decimal(total)
+
+    def _on_time_pct(ot: Mapping[str, Any]) -> Any:
+        share = _judged_share(ot)
+        return None if share is None or share < Decimal("0.5") else _pct(
+            ot["on_time"], ot["on_time"] + ot["late"])
+    pct_now, pct_last = _on_time_pct(ot_now), _on_time_pct(ot_last)
+    thin = (not ot_now.get("failed") and _judged_share(ot_now) is not None
+            and _judged_share(ot_now) < Decimal("0.5"))
     figures.append(_figure(
         "Shipped on time", str(pct_now) if pct_now is not None else None, unit="percent",
         previous=str(pct_last) if pct_last is not None else None,
         delta=_delta(pct_now, pct_last), sources=ot_now["sources"],
         note=("could not be read" if ot_now.get("failed") else
+              (f"Not shown as a percentage: only {ot_now['on_time'] + ot_now['late']} of "
+               f"{ot_now['on_time'] + ot_now['late'] + ot_now['undated']} shipments have a required "
+               f"date to judge them by ({ot_now['on_time']} on time, {ot_now['late']} late)")
+              if thin else
               f"{ot_now['on_time']} of {ot_now['on_time'] + ot_now['late']} shipments by "
               f"their order's required date" + (f"; {ot_now['undated']} without a readable "
                                                  "required date not counted"
@@ -2391,7 +2417,12 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
     late_pos = [g for g in seen if g["kind"] in LATE_PO_KINDS]
     quality = [g for g in seen if g["kind"] in QUALITY_KINDS]
     top = list(seen)
-    slips = [g for g in seen if g["kind"] in SLIP_KINDS]
+    slip_rows = [g for g in seen if g["kind"] in SLIP_KINDS]
+    # 12-02: assembly orders 102 to 180 days "past due" still open on paper topped the slips; a
+    # slip counts while it is current. The alert's own days late (``event.days``) decides; an
+    # alert that states none stays.
+    stale_slips = [g for g in slip_rows if _days_late(g) is not None and _days_late(g) > STALE_ALERT_DAYS]
+    slips = [g for g in slip_rows if g not in stale_slips]
     aging = [g for g in seen if g["kind"] in AGING_KINDS]
     suppliers = [g for g in seen if g["kind"] in SUPPLIER_KINDS]
     missed = [g for g in every if g["kind"] == "commitment_missed"
@@ -2415,7 +2446,10 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
                        figures=[_figure("Late purchase orders", str(len(late_pos)),
                                         unit="records")] if late_pos else [], reads=reads),
         _alert_section("slips", "Top slips and their reasons", slips, inbox, limit=TOP_ALERTS,
-                       note="Each reason is the alert's own cited summary.", reads=reads),
+                       note="Each reason is the alert's own cited summary."
+                            + (f" {len(stale_slips)} more are over {STALE_ALERT_DAYS} days late: "
+                               "old records, on the alert list, not counted as slips here."
+                               if stale_slips else ""), reads=reads),
         _alert_section("alert_flow", "Alerts opened and closed", [
             g for g in every if _in_week(g.get("first_seen"), start, end)], inbox,
             limit=TOP_ALERTS, figures=flow,

@@ -801,7 +801,7 @@ restart() {
   else seen=$(serving) && bad=0 || bad=1; fi
   log "restart ($units) $seen ($api) on $(current_id)"
   echo "$(plx_now) restarted on $(current_id): $seen ($api)"
-  [ "$bad" = 0 ] && return 0
+  if [ "$bad" = 0 ]; then measures_rechecked; return 0; fi
   local failed prev; failed=$(current_id)
   prev=$(basename "$(readlink "$PLX_RELEASES/previous" 2>/dev/null || true)")
   local served=""
@@ -832,6 +832,21 @@ restart() {
   die "API not serving on $failed ($seen$served): rolled back to $prev (${after:-})"
 }
 
+# Insights marks a measure Trusted only while its definition version is the one the number
+# check last compared with the database (status.json measure_versions): a release whose measure
+# catalogue changed starts the check at once, not left reading "not checked" until 06:20 UTC
+# (12-02: every card read unchecked for a day). Never blocks the restart; a failed start alarms.
+measures_rechecked() {
+  local now="$PLX_RELEASES/current/operating/measures.json" was="$PLX_RELEASES/previous/operating/measures.json"
+  [ -f "$now" ] || return 0
+  cmp -s "$now" "$was" && return 0
+  if sudo -n systemctl start --no-block plx-numbers-check.service; then
+    log "number check started: the measure catalogue changed with $(current_id)"
+  else
+    raise_alarm numbers_check "the measure catalogue changed with $(current_id) but the number check did not start: changed measures read not checked until its nightly run"
+  fi
+}
+
 deploy() {
   local id=${1:?deploy needs a release id}
   migrate "$id"   # nothing applied and nothing switched when it fails or a window is open
@@ -840,6 +855,11 @@ deploy() {
   # switched to restarts its units with its own copy of this tool (current_tool)
   local tool
   if tool=$(current_tool); then "$tool" restart 8>&-; else restart; fi
+  # Auto-prune stale releases after a healthy deploy so frequent deploys never exhaust /data;
+  # run in a subshell so an unreadable /proc or prune error never fails a healthy deploy.
+  if [ "${PLX_RELEASE_KEEP:-5}" != 0 ]; then
+    ( prune --keep "${PLX_RELEASE_KEEP:-5}" ) || echo "$(plx_now) plx-release: post-deploy prune skipped" >&2
+  fi
   echo "$(plx_now) deployed release $id"
 }
 

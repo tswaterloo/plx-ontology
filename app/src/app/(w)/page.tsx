@@ -15,9 +15,9 @@ import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Dialog } from "radix-ui";
-import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, getCurrencyAudit, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
+import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, invalidateAssistCaches, requestDraft, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
-import { CurrencyAuditStrip, rateSourceCaption } from "@/components/ui/currency-audit-strip";
+import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
 import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit, type CombinedField, type CombinedMonth } from "@/lib/combined-money";
 import { assistItemPortPayload, meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
@@ -409,13 +409,6 @@ function Desk() {
         </div>
       )}
 
-      {((!va && (lay.l.preset === "exec" || lay.l.preset === "finance")) ||
-        visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue")) && (
-        <SafeBoundary label="Dual-currency revenue audit">
-          <HomeCurrencyAuditBanner vaKey={va?.key ?? ""} />
-        </SafeBoundary>
-      )}
-
       {((!va && (lay.l.preset === "production" || me.roles.some((r) => /prod|sched|mfg|plant|warehouse/i.test(r)))) ||
         (Boolean(va) &&
           !visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue") &&
@@ -777,12 +770,12 @@ function readHomeChartKind(m: Mod): HomeChartKind | undefined {
   return typeof raw === "string" && HOME_CHART_KIND_SET.has(raw) ? (raw as HomeChartKind) : undefined;
 }
 
-/** Inline chart-kind switcher right on Home metric and list tiles. */
+/** One small "View" menu on a Home metric or list tile (12-02 walk: eight view buttons on every
+ *  card read as clutter): the current view shows, the others are one click away. */
 function HomeChartPicker({
   modKey,
   value,
   options,
-  compact,
   onChange,
 }: {
   modKey: string;
@@ -792,54 +785,21 @@ function HomeChartPicker({
   onChange: (next: HomeChartKind) => void;
 }) {
   if (options.length <= 1) return null;
-  if (compact) {
-    return (
-      <label className="inline-flex items-center">
-        <span className="sr-only">Chart view</span>
-        <select
-          aria-label="Switch chart view"
-          data-testid={`home-chart-select-${modKey}`}
-          value={value}
-          onChange={(e) => onChange(e.target.value as HomeChartKind)}
-          className="h-6 rounded-md border border-[var(--w-line)] bg-[var(--w-well)] px-1.5 text-[11.5px] font-medium text-[var(--w-ink-2)] outline-none transition-colors hover:border-[var(--w-line-2)] hover:text-[var(--w-ink)]"
-        >
-          {options.map((opt) => (
-            <option key={opt.kind} value={opt.kind}>{opt.label}</option>
-          ))}
-        </select>
-      </label>
-    );
-  }
   return (
-    <div
-      role="group"
-      aria-label="Chart view"
-      data-testid={`home-chart-switcher-${modKey}`}
-      className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--w-line)] bg-[var(--w-well)] p-0.5"
-    >
-      {options.map((opt) => {
-        const Icon = opt.icon;
-        const active = value === opt.kind;
-        return (
-          <button
-            key={opt.kind}
-            type="button"
-            aria-pressed={active}
-            title={opt.label}
-            data-testid={`home-chart-opt-${modKey}-${opt.kind}`}
-            onClick={() => onChange(opt.kind)}
-            className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium transition-colors cursor-pointer ${
-              active
-                ? "bg-[var(--w-canvas)] text-[var(--w-ink)] shadow-[var(--w-shadow-1)]"
-                : "text-[var(--w-ink-3)] hover:text-[var(--w-ink)]"
-            }`}
-          >
-            <Icon className="size-3 shrink-0" aria-hidden />
-            <span>{opt.label}</span>
-          </button>
-        );
-      })}
-    </div>
+    <label className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--w-ink-3)]">
+      <span>View</span>
+      <select
+        aria-label="Switch view"
+        data-testid={`home-chart-select-${modKey}`}
+        value={value}
+        onChange={(e) => onChange(e.target.value as HomeChartKind)}
+        className="h-6 rounded-md border border-[var(--w-line)] bg-[var(--w-well)] px-1.5 text-[11.5px] font-medium text-[var(--w-ink-2)] outline-none transition-colors hover:border-[var(--w-line-2)] hover:text-[var(--w-ink)]"
+      >
+        {options.map((opt) => (
+          <option key={opt.kind} value={opt.kind}>{opt.label}</option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -1054,7 +1014,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   const vaFirst = va ? va.name.trim().split(/\s+/)[0] : "";
   const needsHeading = vaFirst ? `Needs ${vaFirst}` : "Needs you";
   return (
-    <section aria-label={m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)} className="card pb-2 overflow-hidden" onKeyDown={keys}>
+    <section data-home-needs="true" aria-label={m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)} className="card pb-2 overflow-hidden" onKeyDown={keys}>
       <div className="sticky top-0 z-10 flex items-center justify-between bg-[var(--w-canvas)] px-5 pt-4 pb-1.5">
         <h2 className="t-page flex items-center gap-2.5"><PhTray className={`mod-ico mod-ico-lg ${order.length === 1 && order[0] === "holds" ? "t-quality" : "t-home"}`} weight="duotone" aria-hidden />{m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)}</h2>
         <span className="t-meta num">{h.needs.loading ? "" : `${total} open`}</span>
@@ -1874,7 +1834,7 @@ function LateKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Layout
     <KpiFrame tone="purchasing" kicker="Purchasing" href="/?show=late" pick={editing ? <MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={<ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
       title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} others={[]} deltas={[]} series={[]}
-      period="Right now, from the live late list" prev={null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
+      period="Right now, from the live late list" prev={late.dating ? late.dating.words : null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
   );
 }
 function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, others, deltas, series, period, prev, parts = null, note }: { tone: string; kicker: string; href: string; pick: React.ReactNode; controls?: React.ReactNode; title: string; loading: boolean; figure: string; others: string[]; deltas: KpiDelta[]; series: number[]; period: string; prev: string | null; parts?: string | null; note: string | null }) {
@@ -2254,7 +2214,10 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
                     new Set(shownRows.map((r) => String(r[curCol] ?? "").trim().toUpperCase()).filter(Boolean)).size > 1;
                   return shownRows.map((row, i) => (
                     <tr key={i} className="border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0">
-                      {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
+                      {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x ? (
+                        // a row opens Ask on that line of the list (12-02 walk: "Customers waiting on us" rows did nothing)
+                        <Link href={`/ask?q=${encodeURIComponent(`In "${displayTitle}", show me everything behind ${String(raw)}: what is open, how long, and what to do next.`)}`} className="hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
+                      ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
                     </tr>
                   ));
                 })()}
@@ -2287,7 +2250,7 @@ function useLate() {
   });
   const reading = !!late.data?.reading && (late.data?.items ?? []).length === 0;
   useEffect(() => { if (!reading) return; const t = setTimeout(late.retry, 4000); return () => clearTimeout(t); }, [reading, late.retry]);
-  return { ...late, reading, rows: late.data?.items ?? [], total: late.data?.total ?? 0 };
+  return { ...late, reading, rows: late.data?.items ?? [], total: late.data?.total ?? 0, dating: late.data?.dating ?? null };
 }
 function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSetAlert: (name: string) => void }) {
   const late = useLate();
@@ -2301,7 +2264,7 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
       </Head>
       {(late.loading || late.reading) && <div className="space-y-2" aria-label="Reading late purchase orders">{[0, 1, 2].map((k) => <div key={k} className="h-10 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {late.error && <p className="text-[15px] text-[var(--w-ink-2)]">Late orders are still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={late.retry}>Try again</button></p>}
-      {!late.loading && !late.reading && !late.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">No purchase orders are late.</p>}
+      {!late.loading && !late.reading && !late.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">{(late.dating?.undated ?? 0) > 0 ? "None of the dated purchase orders are late." : "No purchase orders are late."}</p>}
       <ul className="divide-y divide-[var(--w-line)]">
         {rows.slice(0, wide ? 8 : 5).map((p) => {
           const cleanPoLabel = p.label.replace(/^PO(?=\d)/i, "PO ");
@@ -2325,6 +2288,7 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           );
         })}
       </ul>
+      {late.dating && <p className="mt-2 text-[13px] text-[var(--w-ink-3)]" data-testid="late-po-dating">{late.dating.words}</p>}
     </div>
   );
 }
@@ -3196,6 +3160,18 @@ function NeedSheet({
           rows.find((x) => item.id === `matter:${x.item_id}`) ??
           null;
         if (match) setPreparedMatch(match);
+        // a draft the server withheld as stale (written without what the sender shared first) is
+        // written again now that the item is opened, then read again; the old draft is never shown
+        if (match?.plan_status === "stale") {
+          requestDraft(match.item_id)
+            .then(() => { invalidateAssistCaches(); return getAutopilotDrafts(c.signal, true); })
+            .then((again) => {
+              if (c.signal.aborted) return;
+              const fresh = (again.items ?? []).find((x) => x.item_id === match.item_id);
+              if (fresh) setPreparedMatch(fresh);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {});
     return () => c.abort();
@@ -3842,30 +3818,6 @@ function NeedSheet({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-  );
-}
-
-function HomeCurrencyAuditBanner({ vaKey }: { vaKey: string }) {
-  const audit = useLoad(async (signal) => {
-    try {
-      return await getCurrencyAudit(undefined, signal);
-    } catch {
-      return null;
-    }
-  }, [vaKey]);
-  const ytd = audit.data?.ytd;
-  if (!ytd) return null;
-  return (
-    <div className="mt-4" data-testid="home-currency-audit">
-      <CurrencyAuditStrip
-        bucket={{
-          ...ytd,
-          exchange_rate_applied: ytd.exchange_rate_applied ?? null,
-        }}
-        label={`${audit.data?.year ?? ytd.period} YTD Invoiced`}
-        compact
-      />
-    </div>
   );
 }
 

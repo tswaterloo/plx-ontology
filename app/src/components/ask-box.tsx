@@ -13,7 +13,6 @@ import { useShortcut } from "@/lib/platform";
 import type { Suggestion } from "@/lib/types";
 import { parseSlashInput, type AskSkillSpec } from "@/lib/ask-commands";
 import { GLASS_PRESETS, useGlass } from "@/app/(w)/glass";
-import { Switch } from "glisse";
 import { AskCommandBar, type AskOptionalityState, type AskScopeOption } from "./ask-command-bar";
 import { SystemCode } from "./ui/glyphs";
 import { VoiceMicButton } from "./voice-mic-button";
@@ -923,11 +922,27 @@ export function AskBox({
                 >
                   <Brain className="size-3.5" strokeWidth={2} aria-hidden />
                   <span>Deep research</span>
-                  <Switch
-                    checked={effectiveDeep}
-                    onCheckedChange={(next) => setDeep(next)}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={effectiveDeep}
                     aria-label="Deep research"
-                  />
+                    onClick={() => setDeep(!effectiveDeep)}
+                    className={cn(
+                      "relative inline-flex h-[18px] w-[30px] shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                      effectiveDeep
+                        ? "border-accent/60 bg-accent"
+                        : "border-border-strong bg-surface-2",
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn(
+                        "pointer-events-none block size-3.5 rounded-full bg-white shadow-sm transition-transform duration-150",
+                        effectiveDeep ? "translate-x-[13px]" : "translate-x-[1px]",
+                      )}
+                    />
+                  </button>
                 </label>
               )}
               {hasCommandBar && (

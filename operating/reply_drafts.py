@@ -461,6 +461,10 @@ def line_draft(st: Any, registry: Mapping[str, Any], people: Any, maps: Sequence
         return [{"why": str(prepared.get("skip") or prepared.get("error"))}]
     material = (prepared.get("work") or {}).get("material") or {}
     text = str(material.get("text") or event.get("text") or "")
+    if state_dir is not None:
+        # a chat's sender wrote a run before the message (pages shared one by one): that is the ask
+        from .autopilot_chat import message_with_run
+        text, _run = message_with_run(Path(state_dir), event, text)
     mine = sorted(addresses_of.get(owner) or ())
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}
     person = next((a for a in mine if a in sent_to), mine[0] if mine else owner)
@@ -517,6 +521,13 @@ def cli(a: Any, registry: Mapping[str, Any]) -> int:
     if not a.state_dir:
         print(json.dumps({"error": "assist-drafts needs --state-dir"}))
         return 2
+    from . import prepare_when
+    if not prepare_when.ahead():
+        # a draft is made when the person opens the line, never for every open line ahead
+        # (``prepare_when``); said, not a silent nothing
+        print(json.dumps({"schema": "plx-reply-drafts/v1", "status": "off",
+                          "reason": prepare_when.SKIPPED, "wanted": 0}, sort_keys=True))
+        return 0
     state = Path(a.state_dir)
     kept = Kept(path_of(state))
     inbox = state / "projection" / "ontology.sqlite.gap-inbox.sqlite"

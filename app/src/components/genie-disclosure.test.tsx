@@ -241,8 +241,7 @@ describe("Genie 2026 completeness: verified measures, how calculated, Chart/Tabl
     };
     render(<InsightTile item={item} entry={{ result }} streaming={false} />);
     expect(screen.getByTestId("chart-body-measure_revenue")).toBeInTheDocument();
-    const toggle = screen.getByTestId("tile-view-toggle-measure_revenue");
-    await userEvent.click(toggle.querySelectorAll("button")[1]);
+    await userEvent.click(screen.getByTestId("tile-chip-rows-measure_revenue"));
     expect(screen.queryByTestId("chart-body-measure_revenue")).toBeNull();
     expect(screen.getByTestId("csv-export-btn")).toBeInTheDocument();
     expect(screen.getByText("148500")).toBeInTheDocument();

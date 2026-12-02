@@ -3,7 +3,7 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth";
-import { DevBanner, Logo } from "@/components/shell";
+import { DevBanner, Logo } from "@/components/brand";
 import { ErrorNotice } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { devLogin } from "@/lib/api";

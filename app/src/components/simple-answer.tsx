@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
@@ -29,7 +30,6 @@ import { WorkItems } from "./work-items";
 import { Feedback } from "./feedback";
 import { PreparedChanges } from "./prepared-change";
 import { ProposalCards } from "./proposal-cards";
-import { SharePointUploadPopover } from "./artifacts/sharepoint-upload-popover";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts/artifacts-studio";
 import { ErrorNotice } from "./ui/notice";
 import { useViewingAs } from "./view-as";
@@ -39,160 +39,12 @@ import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
 export { splitTables, type Segment };
 import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
+import { artifactsFromAnswer, filterHiddenTableColumns, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
+export { artifactsFromAnswer, type CanvasArtifact, type Cited };
 
-export type Cited = NonNullable<Answer["cited"]>[number];
-
-export interface CanvasArtifact {
-  id: string;
-  kind: "chart" | "table" | "document";
-  title: string;
-  subtitle: string;
-  question: string;
-  charts?: AskChart[];
-  table?: {
-    head: string[];
-    rows: (string | null)[][];
-    sql?: string | null;
-    asOf?: string | null;
-    totalRows?: number | null;
-    truncated?: boolean;
-  };
-  documents?: NonNullable<Answer["documents"]>;
-  cited?: Cited[];
-  summary?: string;
-}
-
-const ARTIFACT_LEAD_FILLER = /^(?:please\s+|can\s+you\s+|could\s+you\s+|show\s+me\s+|tell\s+me\s+(?:about\s+)?|give\s+me\s+|list\s+(?:all\s+)?|find\s+(?:all\s+)?|check\s+(?:on\s+)?)/i;
-
-function cleanArtifactTitle(raw: string | null | undefined, fallback: string, fromQuestion = false): string {
-  const text = (raw || "").trim();
-  if (!text) return fallback;
-  let cleaned = text.replace(/^Focus\s+on\s+[^:]+:\s*/i, "").replace(/\s+/g, " ").trim();
-  if (fromQuestion) {
-    const firstBreak = cleaned.search(/[?!.]\s+/);
-    if (firstBreak >= 10) cleaned = cleaned.slice(0, firstBreak).trim();
-    cleaned = cleaned.replace(ARTIFACT_LEAD_FILLER, "").replace(/[?!.]+$/, "").trim();
-    // Collapse verbose multi-clause prompts (e.g. "Soapbox shipments and vendor discussions with ...") into the leading topic.
-    if (cleaned.length > 44) {
-      const clause = cleaned.split(/\s+(?:and|with|about|where|that|which)\s+/i)[0]?.trim();
-      if (clause && clause.length >= 10) cleaned = clause;
-    }
-  }
-  if (!cleaned) return fallback;
-  const maxLen = fromQuestion ? 44 : 56;
-  if (cleaned.length > maxLen) {
-    const cut = cleaned.slice(0, maxLen);
-    const space = cut.lastIndexOf(" ");
-    cleaned = (space >= 12 ? cut.slice(0, space) : cut).replace(/[,;:\-?!.]+$/, "").trim();
-  }
-  if (!cleaned) return fallback;
-  return cleaned[0].toUpperCase() + cleaned.slice(1);
-}
-
-function filterHiddenTableColumns(
-  head: string[],
-  rows: (string | null)[][],
-): { head: string[]; rows: (string | null)[][] } {
-  const keep = head
-    .map((h, i) => (isHiddenColumn(h, rows, i) ? -1 : i))
-    .filter((i) => i >= 0);
-  if (keep.length === 0 || keep.length === head.length) return { head, rows };
-  return {
-    head: keep.map((i) => head[i]),
-    rows: rows.map((r) => keep.map((i) => r[i] ?? null)),
-  };
-}
-
-/** Pure: extract side-panel deliverable artifacts (charts, structured tables, generated documents) from an answer. */
-export function artifactsFromAnswer(
-  answer: Answer | undefined,
-  charts: AskChart[] | undefined,
-  question: string | undefined,
-  turnId = "turn",
-): CanvasArtifact[] {
-  const out: CanvasArtifact[] = [];
-  const activeCharts = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
-  const cited = answer?.cited ?? [];
-  const q = (answer?.question || question || "Workbench result").trim();
-  const shortQ = cleanArtifactTitle(q, "Workbench result", true);
-  const summary = answer?.direct_answer ?? "";
-
-  if (activeCharts.length > 0) {
-    const first = activeCharts[0];
-    const pointCount = first.labels?.length ?? first.rows ?? 0;
-    const subtitleParts = [
-      activeCharts.length > 1 ? `${activeCharts.length} charts` : "Interactive chart",
-      pointCount > 0 ? plural(pointCount, "point") : null,
-      first.as_of ? `as of ${formatDate(first.as_of)}` : null,
-    ].filter(Boolean);
-    out.push({
-      id: `${turnId}:chart`,
-      kind: "chart",
-      title: cleanArtifactTitle(first.title, shortQ),
-      subtitle: subtitleParts.join(" · "),
-      question: q,
-      charts: activeCharts,
-      cited,
-      summary,
-    });
-  } else {
-    const dataSource = cited.find((t) => (t.columns ?? []).length > 0 && (t.rows ?? []).length > 0);
-    const mdTable = !dataSource && summary ? splitTables(summary).find((s) => s.kind === "table") : undefined;
-    if (dataSource) {
-      const cleanDs = filterHiddenTableColumns(dataSource.columns ?? [], dataSource.rows ?? []);
-      out.push({
-        id: `${turnId}:table`,
-        kind: "table",
-        title: cleanArtifactTitle(dataSource.about, shortQ),
-        subtitle: `Data table · ${plural(dataSource.records || cleanDs.rows.length, "row")}`,
-        question: q,
-        table: {
-          head: cleanDs.head,
-          rows: cleanDs.rows,
-          sql: dataSource.query ?? null,
-          asOf: dataSource.as_of ?? null,
-          totalRows: dataSource.records,
-          truncated: cleanDs.rows.length < dataSource.records,
-        },
-        cited,
-        summary,
-      });
-    } else if (mdTable && mdTable.kind === "table" && mdTable.rows.length > 0) {
-      const cleanMd = filterHiddenTableColumns(mdTable.head, mdTable.rows);
-      out.push({
-        id: `${turnId}:table`,
-        kind: "table",
-        title: shortQ,
-        subtitle: `Data table · ${plural(cleanMd.rows.length, "row")}`,
-        question: q,
-        table: {
-          head: cleanMd.head,
-          rows: cleanMd.rows,
-        },
-        cited,
-        summary,
-      });
-    }
-  }
-
-  const docs = answer?.documents ?? [];
-  if (docs.length > 0) {
-    const first = docs[0];
-    const kb = Math.max(1, Math.round(first.size / 1024));
-    out.push({
-      id: `${turnId}:document`,
-      kind: "document",
-      title: docs.length === 1 ? first.name : `${first.name} (${docs.length} files)`,
-      subtitle: docs.length === 1 ? `Generated file · ${kb} KB` : `${docs.length} generated files`,
-      question: q,
-      documents: docs,
-      cited,
-      summary,
-    });
-  }
-
-  return out;
-}
+const SharePointUploadPopover = dynamic(() =>
+  import("./artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
+);
 
 /** Pure: how many records the Sources line opens to. */
 export function sourceCount(cited: Cited[] | null | undefined): number {

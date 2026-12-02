@@ -843,12 +843,36 @@ def measure_checks(state_dir: Any, ids: Sequence[str],
     return out
 
 
+def hide_builder_result(read: dict[str, Any]) -> dict[str, Any]:
+    """One chart's read (as sent) for a reader who is not the owner or a Team reader: its
+    statement and the views and filters parsed from it are the builder's (12-02: SQL and table
+    names stay Advanced-only on the server too, not only hidden on the page). The rows, chart,
+    definition in words, period and exclusions are everyone's."""
+    return {**read, "sql": "", "work": None}
+
+
 def hide_builder_fields(listed: dict[str, Any]) -> dict[str, Any]:
     """The dashboard list (as sent) for a reader who is not the owner or a Team reader: each
     measure's governed SQL and source table are the builder's, so they are not sent (the page
     hides them too, but a hidden field still travels)."""
     return {**listed, "measures": [{**mi, "sql": None, "source": ""}
                                    for mi in listed.get("measures") or []]}
+
+
+# What a read of a measure carries from its statement: the governed SQL (``sql``), the measure's
+# own entry's copy of it, the table work-out of the statement (``work``) and the scope line the
+# host writes from its conditions. The builder sees them; every other reader gets the figures.
+_STATEMENT_KEYS = frozenset({"sql", "statement", "work", "scope"})
+
+
+def hide_statement(payload: Any) -> Any:
+    """``payload`` (a measure read as the genie tool returns it, any depth) without the
+    statement it was worked out from: the same rule as ``hide_builder_fields`` on the list."""
+    if isinstance(payload, dict):
+        return {k: hide_statement(v) for k, v in payload.items() if k not in _STATEMENT_KEYS}
+    if isinstance(payload, list):
+        return [hide_statement(v) for v in payload]
+    return payload
 
 
 def measure_list(state_dir: Any = None) -> list[m.MeasureInfo]:
@@ -1177,7 +1201,10 @@ def checked_of(backend: Any, reader: Any, spec: Spec, out: Mapping[str, Any],
         return {"status": "not_checked", "says": "This measure is a rate or a count of distinct "
                 "things: months do not add up to it, so the rows are not totalled."}
     try:
-        sql, _cite = ms.statement(name, days=ms.TREND_DAYS, unchecked=True)
+        # the same window the tile reads (whole months, TILE_MONTHS): the 365 days it read before
+        # 12-02 were a different window since the tile moved to whole months on 12-01, so every
+        # money tile said "differs" in red under a Trusted label
+        sql, _cite = ms.statement(name, period=TILE_MONTHS, unchecked=True)
         whole = read_sql(backend, reader, sql, seconds, ahead=ahead)
     except Refused as exc:
         return {"status": "not_checked", "says": f"The measure's own total could not be read: {exc.message}"}
@@ -1213,18 +1240,18 @@ def checked_of(backend: Any, reader: Any, spec: Spec, out: Mapping[str, Any],
         nonzero = [(k, v) for k, v in sorted(own.items()) if k or v != 0]
         total = ", ".join(f"{k + ' ' if k else ''}{v:,}" for k, v in nonzero) or "0"
         return {"status": "reconciles", "says": f"The months add up to the measure's own "
-                f"{ms.TREND_DAYS}-day total{unit}: {total}."}
+                f"total over {TILE_MONTHS_SAID}{unit}: {total}."}
     first = sorted(differs)[0]
     a, b = differs[first]
     if len(differs) == 1:
         return {"status": "differs", "says": f"The months add up to {a:,} but the measure's own "
-                f"{ms.TREND_DAYS}-day total is {b:,}{(' for ' + first) if first else ''}. "
+                f"total over the same months is {b:,}{(' for ' + first) if first else ''}. "
                 "Rows near the window's edge can move between the two reads: read again to confirm."}
     # the count first, then every one that differs (a list is never cut)
     each = "; ".join(f"{k or 'total'}: the months add up to {x:,}, the measure's own total is {y:,}"
                      for k, (x, y) in sorted(differs.items()))
-    return {"status": "differs", "says": f"The months and the measure's own {ms.TREND_DAYS}-day "
-            f"total differ in {len(differs)} places: {each}. "
+    return {"status": "differs", "says": f"The months and the measure's own total over the same "
+            f"months differ in {len(differs)} places: {each}. "
             "Rows near the window's edge can move between the two reads: read again to confirm."}
 
 
@@ -1538,9 +1565,20 @@ class InsightsMixin:
                     keeper.ahead(reader, ahead_refs(warm_specs))
         else:
             self._insight_keeper().ahead(reader, ahead_refs(specs))
+        items_out = [info(s) for s in specs]
+        hidden_out = [info(s) for s in away]
+        # Measures that already have a built-in tile in this catalog carry their full SQL on
+        # GET /api/insights/{id}; omitting redundant raw SQL from the list payload trims ~25 KB.
+        tiled_measures = {
+            it.measure.id for it in (*items_out, *hidden_out) if it.measure is not None
+        }
+        measures_out = [
+            mi.model_copy(update={"sql": None}) if mi.id in tiled_measures else mi
+            for mi in measure_list(getattr(self, "state_dir", None))
+        ]
         return m.InsightList(scope="everyone" if everyone else "self",
-                             items=[info(s) for s in specs], saving=store is not None,
-                             measures=measure_list(getattr(self, "state_dir", None)), hidden=[info(s) for s in away],
+                             items=items_out, saving=store is not None,
+                             measures=measures_out, hidden=hidden_out,
                              customised=customised, layout_problem=problem, home=home)
 
     def insight_layout(self, reader: Any, body: m.InsightLayout) -> m.InsightList:
@@ -1572,7 +1610,7 @@ class InsightsMixin:
         import contextvars
         from concurrent.futures import ThreadPoolExecutor, as_completed
         listed = self.insights_list(reader, warm_ids=ids)
-        yield {"list": listed.model_dump(mode="json")}
+        yield {"list": listed.model_dump(mode="json", exclude_none=True)}
         if not listed.items:
             return
         scope = self._insight_scope(reader)   # once for all tiles

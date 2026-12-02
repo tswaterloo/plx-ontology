@@ -152,7 +152,7 @@ function rowStatusLabel(r: TRow): { label: string; tone: string } {
 const ACT_VERB: Record<string, string> = {
   reply: "Reply",
   forward: "Forward",
-  new_message: "Write",
+  new_message: "Follow up",
   attach: "Send a file",
   prepare_document: "Prepare a document",
   system_write: "Enter in a system",
@@ -195,7 +195,12 @@ function whyLine(i: PreparedItem): string {
     .split("\n")
     .map((l) => l.replace(/\s+/g, " ").trim())
     .filter((l) => l && !/^(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^.!?]*[,!]?$/i.test(l));
-  const quote = lines.join(" ").trim();
+  const quote = lines
+    .join(" ")
+    .replace(/\bRequest\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
+    .replace(/\bCorrelation\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (quote) return quote.length > 140 ? `“${quote.slice(0, 138).trimEnd()}…”` : `“${quote}”`;
   return "";
 }
@@ -349,7 +354,7 @@ export function rowOf(
   // a why that only repeats the title ("yes you are" / "“yes you are”") adds nothing
   const why = whyRaw.replace(/^“|”$|…”$/g, "").trim().toLowerCase() === rawTitle.trim().toLowerCase() ? "" : whyRaw;
   const subject = stripPreparedLead(i.subject);
-  const rawSub = why || (subject && subject !== title ? subject : i.channel === "teams" ? "In Teams" : i.channel === "system" ? "From a system" : "By email");
+  const rawSub = why || (subject && subject !== title ? subject : i.channel === "teams" ? "In Teams" : i.channel === "system" ? "Record check" : "By email");
   const sub = cleanLeadingHandle(rawSub, i.sender);
   return {
     s: { kind: "item", id: i.item_id },
@@ -442,6 +447,7 @@ export function Triage({
   const me = useMe();
   const saved = useViews(me.who);
   const [q, setQ] = useState("");
+  const [focus, setFocus] = useState<"all" | "drafts" | "decisions" | "due" | "passed">("all");
   const [group, setGroup] = useState<Group>("none");
   const [sources, setSources] = useState<string[]>([]);
   const [ages, setAges] = useState<string[]>([]);
@@ -456,15 +462,48 @@ export function Triage({
 
   const effectiveMode: "list" | "table" = compact ? "list" : mode;
 
+  const isDraftRow = (r: TRow) =>
+    r.kind === "job" ||
+    r.kind === "reply" ||
+    Boolean(r.item?.body?.trim()) ||
+    Boolean(r.suggestion?.draft?.body?.trim());
+  const isDecisionRow = (r: TRow) =>
+    r.kind === "your call" || Boolean(r.item?.decisions?.length);
+  const isDueRow = (r: TRow) => {
+    const d = dueLabel(r.due);
+    return Boolean(d && (d.late || /today|tomorrow/i.test(d.label)));
+  };
+  const isPassedRow = (r: TRow) =>
+    Boolean(r.item?.handed_from?.trim() || r.item?.handed_to?.trim());
+
+  const focusCounts = useMemo(() => {
+    let drafts = 0;
+    let decisions = 0;
+    let due = 0;
+    let passed = 0;
+    for (const r of rows) {
+      if (isDraftRow(r)) drafts++;
+      if (isDecisionRow(r)) decisions++;
+      if (isDueRow(r)) due++;
+      if (isPassedRow(r)) passed++;
+    }
+    return { drafts, decisions, due, passed };
+  }, [rows]);
+
   const shown = useMemo(() => {
     const w = q.trim().toLowerCase();
     return rows.filter(
       (r) =>
         (!w || `${r.title} ${r.sub} ${r.who ?? ""} ${r.record ?? ""}`.toLowerCase().includes(w)) &&
         (!sources.length || sources.includes(r.source)) &&
-        (!ages.length || ages.includes(AGE(r.at))),
+        (!ages.length || ages.includes(AGE(r.at))) &&
+        (focus === "all" ||
+          (focus === "drafts" && isDraftRow(r)) ||
+          (focus === "decisions" && isDecisionRow(r)) ||
+          (focus === "due" && isDueRow(r)) ||
+          (focus === "passed" && isPassedRow(r))),
     );
-  }, [rows, q, sources, ages]);
+  }, [rows, q, sources, ages, focus]);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -844,6 +883,44 @@ export function Triage({
           </div>
         )}
       </div>
+
+      {rows.length > 5 && (focusCounts.drafts > 0 || focusCounts.decisions > 0 || focusCounts.due > 0 || focusCounts.passed > 0) && (
+        <div
+          className="mt-2 flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Focus filter"
+          data-testid="assist-focus-pills"
+        >
+          {(
+            [
+              ["all", "All", rows.length],
+              ["drafts", "Ready drafts", focusCounts.drafts],
+              ["decisions", "Decisions", focusCounts.decisions],
+              ["due", "Due / Overdue", focusCounts.due],
+              ["passed", "Passed", focusCounts.passed],
+            ] as const
+          )
+            .filter(([k, , n]) => k === "all" || n > 0)
+            .map(([k, lbl, n]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={focus === k}
+                onClick={() => {
+                  setFocus(k);
+                  setCursor(0);
+                }}
+                className={`h-7 cursor-pointer rounded-md px-2.5 text-[12px] font-medium transition-colors ${
+                  focus === k
+                    ? "bg-surface-2 text-fg ring-1 ring-border-strong"
+                    : "text-muted hover:bg-hover hover:text-fg"
+                }`}
+              >
+                {lbl} <span className="num opacity-75">{n}</span>
+              </button>
+            ))}
+        </div>
+      )}
 
       {shown.length === 0 ? (
         <p className="t-read mt-8 text-[var(--w-ink-2)]">{rows.length ? "Nothing matches these filters." : empty}</p>

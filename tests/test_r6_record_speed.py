@@ -157,11 +157,15 @@ class TestProcessFactsAndEventTypeMaps(unittest.TestCase):
         with mock.patch.object(self.ott, "GATED_SCHEMES", ("graph-mail",)):
             slices = tt._pg_grouped_slices_fast("event", "email.received")
 
-        self.assertGreaterEqual(len(executed), 4)
+        # past the cap the probe stops the scan: no GROUP BY read, every marking set bounds the
+        # type and its kept handles are unknown (None)
+        self.assertEqual(len(executed), 3)
         self.assertIn("LIMIT 20", executed[0])
         self.assertIn("OFFSET", executed[1])
         self.assertIn("SELECT COUNT(*) FROM", executed[2])
-        self.assertEqual(slices, {"email.received": ({"mark:a": "~", "mark:b": "~"}, None)})
+        self.assertFalse(any("GROUP BY" in sql for sql in executed))
+        self.assertEqual(slices, {"email.received": (
+            {m: self.ott._OPEN for m in self.ott.store_ddl.MARKING_SETS}, None)})
 
     def test_event_type_maps_and_slices_of_use_wait_false_on_postgres(self) -> None:
         wait_args: list[bool] = []
@@ -618,6 +622,8 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
                 nonlocal dsn_calls
                 if "to_regclass" in sql:
                     return SimpleNamespace(fetchone=lambda: (True,))
+                if "pg_class" in sql:   # the staff table's catalog stamp the cache keys on
+                    return SimpleNamespace(fetchone=lambda: (16385, 3))
                 with lock:
                     dsn_calls += 1
                 time.sleep(0.02)
@@ -922,7 +928,7 @@ class TestSimpleAskFastAndCover(unittest.TestCase):
             self.assertEqual(why, "low_risk_reads_complete")
 
         sync_multi, why_m = ask_cover.needs_sync_check(
-            "Both items confirmed.",
+            "All 2 items confirmed.",
             [
                 {"type": "tool_call", "name": "plx.open", "arguments": {}, "result": {"ok": True}},
                 {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "SELECT 1 WHERE 1=1"}, "result": {"rows": [[1]]}},
@@ -970,11 +976,11 @@ class TestRouteSpeedCachingAndQueries(unittest.TestCase):
     def test_hot_read_cache_ttls(self) -> None:
         from operator_api.app import _HotReadCache
 
-        self.assertEqual(_HotReadCache.ttl_for("/api/records/list"), 20.0)
-        self.assertEqual(_HotReadCache.ttl_for("/api/sharepoint/folders"), 60.0)
+        self.assertEqual(_HotReadCache.ttl_for("/api/records/list"), 30.0)
+        self.assertEqual(_HotReadCache.ttl_for("/api/sharepoint/folders"), 300.0)
         self.assertEqual(_HotReadCache.ttl_for("/api/biz/page"), 20.0)
         self.assertEqual(_HotReadCache.ttl_for("/api/records/views"), 120.0)
-        self.assertEqual(_HotReadCache.ttl_for("/api/insights"), 20.0)
+        self.assertEqual(_HotReadCache.ttl_for("/api/insights"), 30.0)
 
     def test_sharepoint_folders_single_flight_and_stale_while_revalidate(self) -> None:
         from operator_api.instruct_api import InstructMixin
@@ -1015,7 +1021,7 @@ class TestRouteSpeedCachingAndQueries(unittest.TestCase):
         self.assertEqual(len(outs), 5)
 
         with obj._sp_folders_lock:
-            obj._sp_folders_cache = (time.monotonic() - 400.0, [{"id": "f1", "name": "Ops", "path": "/Ops"}])
+            obj._sp_folders_cache = (time.monotonic() - 700.0, [{"id": "f1", "name": "Ops", "path": "/Ops"}])
         with mock.patch("threading.Thread") as bg_thread:
             stale_hit = obj.sharepoint_folders(reader, limit=10)
         self.assertEqual(stale_hit[0]["id"], "f1")

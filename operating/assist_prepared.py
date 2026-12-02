@@ -781,9 +781,13 @@ def main(argv: Optional[Sequence[str]] = None,
                    help="pin every read to the matter's basis (a replay for the check)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    people = prepared_for(os.environ, a.person)
+    from operating import prepare_when
+    # ahead of an open only when asked for (``prepare_when``); a person named on the command line
+    # is an explicit start and always runs
+    people = prepared_for(os.environ if prepare_when.ahead() else {}, a.person)
     if not people:
-        print(json.dumps({"status": "off", "reason": f"{ENV} names nobody"}))
+        why = f"{ENV} names nobody" if prepare_when.ahead() else prepare_when.SKIPPED
+        print(json.dumps({"status": "off", "reason": why}))
         return 0
     import psycopg
     from operating import assist_plan as plan

@@ -1412,9 +1412,12 @@ class BusinessViews(unittest.TestCase):
     def test_purchase_orders_once_with_the_late_verdict(self):
         rows = self.po_rows()
         # BC pilot orders (PO100-PL, PO100-MG) are left out unless asked for
+        # a BC posting of an order another system issued is listed under the order of
+        # record's number (PO-BT, never the posting's PO100-BT: on served data BC's PO100439
+        # is the Portal's PO100553 while the Portal's own PO100439 is another supplier's)
         self.assertEqual(sorted(rows), ["PO-1", "PO-2", "PO-3", "PO-B1", "PO-B10", "PO-B60",
-                                        "PO-DUPA", "PO-DUPB", "PO-FIN", "PO-HL", "PO-LN",
-                                        "PO-NP", "PO100-BT", "PO100-DR", "PO100-RC"])
+                                        "PO-BT", "PO-DR", "PO-DUPA", "PO-DUPB", "PO-FIN",
+                                        "PO-HL", "PO-LN", "PO-NP", "PO-RC"])
 
         def got(n, *cols):
             return tuple(rows[n]["values"][c]["value"] for c in cols)
@@ -1484,7 +1487,7 @@ class BusinessViews(unittest.TestCase):
         receipt_note, and only for a reader who may read the BC copy."""
         def rc(actor, cols):
             out = self.call({"view": "purchase_orders", "select": ["po_number", *cols],
-                             "where": [{"field": "po_number", "op": "=", "value": "PO100-RC"}]},
+                             "where": [{"field": "po_number", "op": "=", "value": "PO-RC"}]},
                             actor)
             return out, [r["values"] for r in out["rows"]]
         out, rows = rc(FULL, ["status", "verdict", "receipt_note"])
@@ -1497,8 +1500,9 @@ class BusinessViews(unittest.TestCase):
         # each copy's reader names the conflict from its own side: one part, not two
         self.assertEqual(note.count("receipt state:"), 1, note)
         self.assertEqual(len(note.split("; ")), len(set(note.split("; "))), note)
-        # one row (the BC copy's number, as BC PO100040 reads on served data), not two
-        self.assertNotIn("PO-RC", self.po_rows(FULL))
+        # one row under the order of record's number (the Portal's PO4166, never its BC
+        # posting's PO100040 on served data), not two
+        self.assertNotIn("PO100-RC", self.po_rows(FULL))
         # OPS cannot read the finance-marked BC copy: no read path (a listing, a filter on
         # the note, a grouped count) ever shows the note read from it
         out = self.call({"view": "purchase_orders", "select": ["po_number", "receipt_note"],
@@ -1526,11 +1530,11 @@ class BusinessViews(unittest.TestCase):
         rows = {self.text(r["values"]["po_number"]["value"]): {
             c: r["values"][c]["value"] for c in cols[1:]} for r in out["rows"]}
         self.assertEqual({n: (rows[n]["pilot"], rows[n]["verdict"]) for n in (
-            "PO100-PL", "PO100-MG", "PO100-DR", "PO100-RC", "PO100-BT", "PO-1")},
+            "PO100-PL", "PO100-MG", "PO-DR", "PO-RC", "PO-BT", "PO-1")},
             {"PO100-PL": (True, "late"), "PO100-MG": (True, "late"),
-             "PO100-DR": (False, "neither"), "PO100-RC": (False, "neither"),
-             "PO100-BT": (False, "neither"), "PO-1": (False, "late")})
-        bt = rows["PO100-BT"]
+             "PO-DR": (False, "neither"), "PO-RC": (False, "neither"),
+             "PO-BT": (False, "neither"), "PO-1": (False, "late")})
+        bt = rows["PO-BT"]
         self.assertEqual((bt["status"], bt["status_reason"], bt["total"], bt["line_count"]),
                          ("closed", "received_in_full", "120", "1"))
         self.assertEqual(rows["PO-1"]["status_reason"], None)   # open: no reason
@@ -1551,7 +1555,7 @@ class BusinessViews(unittest.TestCase):
             pbt_lines = c.execute(
                 "SELECT received_quantity FROM biz.purchase_order_lines l JOIN "
                 "biz.purchase_orders p ON p.handle = l.po_handle WHERE p.po_number = "
-                "'PO100-BT'").fetchall()
+                "'PO-BT'").fetchall()
         self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN"])
         self.assertEqual([str(r[0]) for r in pbt_lines], ["4"])   # the Portal's lines
 
@@ -1563,15 +1567,15 @@ class BusinessViews(unittest.TestCase):
             "po_number", "status", "verdict", "copy_statuses", "source_systems"], "limit": 200})
         rows = {self.text(r["values"]["po_number"]["value"]): r["values"]
                 for r in out["rows"]}
-        dr = rows["PO100-DR"]
+        dr = rows["PO-DR"]
         self.assertEqual((dr["status"]["value"], dr["verdict"]["value"]), ("closed", "neither"))
         self.assertEqual(self.text(dr["copy_statuses"]["value"]),
                          "BC PO100-DR Draft; Portal PO-DR Complete")
         # which systems hold a copy: a filter for "in BC" / "in FileMaker" questions
         self.assertEqual({n: self.text(rows[n]["source_systems"]["value"]) for n in (
-            "PO100-DR", "PO-1", "PO-3")}, {"PO100-DR": "bc,portal", "PO-1": "portal,sage",
+            "PO-DR", "PO-1", "PO-3")}, {"PO-DR": "bc,portal", "PO-1": "portal,sage",
                                            "PO-3": "portal"})
-        for other in ("PO-1", "PO100-RC", "PO-2"):   # Pending vs Sage open, Open vs Pending
+        for other in ("PO-1", "PO-RC", "PO-2"):   # Pending vs Sage open, Open vs Pending
             self.assertIsNone(rows[other]["copy_statuses"]["value"], other)
         # OPS cannot read the finance-marked BC copy: no listing, filter or group shows
         # the statuses read from it
@@ -1588,7 +1592,7 @@ class BusinessViews(unittest.TestCase):
             (col_objects,) = c.execute(
                 "SELECT l.col_objects FROM biz.purchase_orders t JOIN biz.lineage l ON "
                 "l.view = 'purchase_orders' AND l.handle = t.handle WHERE t.po_number = "
-                "'PO100-DR'").fetchone()
+                "'PO-DR'").fetchone()
         self.assertEqual(set(col_objects.get("copy_statuses") or ()), {
             "PurchaseOrder:bc.purchase_orders:pdr",
             "PurchaseOrder:portal.app_purchase_order:pdr"}, col_objects)
@@ -1604,7 +1608,7 @@ class BusinessViews(unittest.TestCase):
                 "SELECT a.rec_marks, k.needs, l.col_objects FROM biz.purchase_orders t "
                 "JOIN biz.access_classes a ON a.id = t.access_class JOIN biz.col_classes k "
                 "ON k.id = t.col_class JOIN biz.lineage l ON l.view = 'purchase_orders' AND "
-                "l.handle = t.handle WHERE t.po_number = 'PO100-RC'").fetchone()
+                "l.handle = t.handle WHERE t.po_number = 'PO-RC'").fetchone()
             bc_marks = c.execute(
                 "SELECT v.markings FROM ontology.object_versions v WHERE v.object_id = %s "
                 "AND v.superseded_at IS NULL", ("PurchaseOrder:bc.purchase_orders:prc",)
@@ -2487,6 +2491,138 @@ def currency_store():
     o8 = so(s, "portal.app_sales_order", "c8", "SO-C8", odd, status="OPEN")
     line(s, "c8-a", o8, "1", "8.00")
     return s
+
+
+def po_identity_store():
+    """Served 12-02: the Portal posts FileMaker's orders to BC as Draft, in BC's own number
+    series, which the Portal's series reuses for another supplier's order (BC PO100439 is
+    the Portal's PO100553 / FileMaker PO5630 at MMP; the Portal's PO100439 is FileMaker
+    PO5508 at Actera). And no record dates 112 of 131 open orders, while their suppliers'
+    mail states a date (assist.po_events)."""
+    s = tab.Store()
+    mmp = obj(s, "Supplier", "portal.app_supplier", "mmp", {"name": "MMP", "code": "MMP"})
+    act = obj(s, "Supplier", "portal.app_supplier", "act", {"name": "Actera", "code": "ACT"})
+    # issued in the Portal (Pending, nothing received), posted to BC as a Draft under BC's
+    # own number: one open order under the Portal's number, never a draft
+    posted = purchase(s, "pnd", "PO100-53", mmp, None, [("2", "0")])
+    bc = obj(s, "PurchaseOrder", "bc.purchase_orders", "pnd", {
+        "po_number": "PO100-39", "bc_status": "Draft", "bc_fully_received": "false",
+        "currency": "CAD"})
+    ln = obj(s, "PurchaseOrderLine", "bc.purchase_order_lines", "pnd-0", {
+        "ordered_quantity": "2", "received_quantity": "0", "item_code": "RM-P"})
+    s.link("bpl-pnd-0", "PurchaseOrderLine.line_of", ln, bc, "verified")
+    s.link("tw-pnd", "PurchaseOrder.same_record_as", posted, bc, "verified")
+    # the Portal's own order under the number BC gave the posting: another supplier's
+    purchase(s, "own", "PO100-39", act, "2026-11-10", [("5", "0")])
+    # no record dates these two; their suppliers' mail does (rows below)
+    purchase(s, "eta", "PO-ETA", act, None, [("1", "0")])
+    purchase(s, "dlv", "PO-DLV", act, None, [("1", "0")])
+    purchase(s, "none", "PO-NONE", act, None, [("1", "0")])
+    purchase(s, "shp", "PO-SHIP", act, None, [("1", "0")])
+    return s
+
+
+class PurchaseOrderIdentity(unittest.TestCase):
+    """One order under its own number, an issued order open whatever its BC posting says,
+    and late by the best-known date: the requested-by date, else the supplier's date in its
+    mail; an order its mail says arrived is never late."""
+    @classmethod
+    def setUpClass(cls):
+        from operating.tests import pg_store_mode
+        from operating.pg import business_views_supply as bvs
+        import tempfile
+        cls._org_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._org_dir.cleanup)
+        org_capture(cls._org_dir.name)
+        env = mock.patch.dict(os.environ, {"PLX_STATE_DIR": cls._org_dir.name})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        cls.store = po_identity_store()
+        cls.dsn = pg_store_mode._load("", cls.store.conn)
+        import psycopg
+        from operating.pg.migrate import MIGRATIONS_DIR
+        with psycopg.connect(cls.dsn, autocommit=True) as c:
+            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql", "0041_business_views.sql"):
+                c.execute((MIGRATIONS_DIR / mig).read_text())
+        mail = "Email:graph_mail.messages:{}"
+        rows = [  # (row handle, kind, date, said, message handle, message record, means)
+            (_api("portal.app_purchase_order", "eta"), "eta", "2026-11-01",
+             dt.datetime(2026, 10, 20, 15), "graph-mail://box/m1", mail.format("m1"), "arrive"),
+            # revised later: the latest message's date governs
+            (_api("portal.app_purchase_order", "eta"), "eta", "2026-11-05",
+             dt.datetime(2026, 10, 25, 15), "graph-mail://box/m2", mail.format("m2"), "arrive"),
+            (_api("portal.app_purchase_order", "dlv"), "eta", "2026-11-01",
+             dt.datetime(2026, 10, 20, 15), "graph-mail://box/m3", mail.format("m3"), "arrive"),
+            (_api("portal.app_purchase_order", "dlv"), "delivered", None,
+             dt.datetime(2026, 11, 3, 15), "graph-mail://box/m4", mail.format("m4"), ""),
+            # served 12-02 (Spacekraft PO5553): only ship dates, 11-12 then 11-19: the goods
+            # leave then, nothing says when they arrive; never late, said beside the order
+            (_api("portal.app_purchase_order", "shp"), "eta", "2026-11-12",
+             dt.datetime(2026, 10, 23, 15), "graph-mail://box/m5", mail.format("m5"), "ship"),
+            (_api("portal.app_purchase_order", "shp"), "eta", "2026-11-19",
+             dt.datetime(2026, 10, 26, 15), "graph-mail://box/m6", mail.format("m6"), "ship"),
+            # a date whose meaning was not read dates nothing either
+            (_api("portal.app_purchase_order", "none"), "eta", "2026-11-02",
+             dt.datetime(2026, 10, 21, 15), "graph-mail://box/m7", mail.format("m7"), "")]
+        with mock.patch.object(bvs, "_mail_eta_rows", lambda rd: rows):
+            bv.build(cls.dsn, ["suppliers", "purchase_orders"], schema=SCHEMA, as_of=AS_OF)
+
+    def rows(self):
+        import psycopg
+        with psycopg.connect(self.dsn) as c:
+            got = c.execute(
+                "SELECT po_number, supplier_po_number, supplier, status, verdict, "
+                "verdict_reason, requested_date, promised_date, days_late, pilot, "
+                "supplier_date_note FROM biz.purchase_orders ORDER BY po_number, supplier"
+            ).fetchall()
+        return [dict(zip(("po_number", "supplier_po_number", "supplier", "status", "verdict",
+                          "verdict_reason", "requested", "promised", "days_late", "pilot",
+                          "note"), r))
+                for r in got]
+
+    def test_a_bc_posting_neither_numbers_nor_drafts_the_order_it_copies(self):
+        rows = self.rows()
+        by = {(r["po_number"], r["supplier"]): r for r in rows}
+        # one row per order: the posted order under the Portal's number, and the Portal's
+        # own PO100-39 once, at its own supplier
+        self.assertEqual(sorted(by), [("PO-DLV", "Actera"), ("PO-ETA", "Actera"),
+                                      ("PO-NONE", "Actera"), ("PO-SHIP", "Actera"),
+                                      ("PO100-39", "Actera"), ("PO100-53", "MMP")])
+        posted = by[("PO100-53", "MMP")]
+        self.assertEqual((posted["status"], posted["pilot"]), ("open", False))
+        self.assertEqual((posted["verdict"], posted["verdict_reason"]),
+                         ("unknown", "no_requested_date"))
+        self.assertEqual(by[("PO100-39", "Actera")]["verdict"], "late")
+
+    def test_late_by_the_suppliers_latest_mail_date_never_once_delivered(self):
+        by = {r["po_number"]: r for r in self.rows()}
+        eta = by["PO-ETA"]
+        self.assertEqual((eta["verdict"], str(eta["requested"]), str(eta["promised"]),
+                          eta["days_late"]), ("late", "2026-11-05", "2026-11-05", 12))
+        dlv = by["PO-DLV"]
+        self.assertEqual((dlv["verdict"], dlv["verdict_reason"], dlv["days_late"]),
+                         ("unknown", "delivered_no_receipt", None))
+        self.assertEqual((by["PO-NONE"]["verdict"], by["PO-NONE"]["verdict_reason"],
+                          by["PO-NONE"]["note"]), ("unknown", "no_requested_date", None))
+
+    def test_a_ship_or_ready_date_never_dates_an_order_and_is_said_beside_it(self):
+        ship = {r["po_number"]: r for r in self.rows()}["PO-SHIP"]
+        self.assertEqual((ship["verdict"], ship["verdict_reason"], ship["requested"],
+                          ship["promised"], ship["days_late"]),
+                         ("unknown", "no_requested_date", None, None, None))
+        self.assertEqual(ship["note"],
+                         "Supplier said it ships 19 Nov 2026; no delivery date given")
+
+    def test_the_mail_date_joins_the_columns_read_from_it(self):
+        import psycopg
+        with psycopg.connect(self.dsn) as c:
+            (col_objects,) = c.execute(
+                "SELECT l.col_objects FROM biz.purchase_orders t JOIN biz.lineage l ON "
+                "l.view = 'purchase_orders' AND l.handle = t.handle WHERE t.po_number = "
+                "'PO-ETA'").fetchone()
+        for col in ("promised_date", "requested_date", "verdict"):
+            self.assertTrue({"Email:graph_mail.messages:m1", "Email:graph_mail.messages:m2"}
+                            <= set(col_objects.get(col) or ()), (col, col_objects))
 
 
 class OrderCurrency(unittest.TestCase):

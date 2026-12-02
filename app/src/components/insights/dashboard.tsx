@@ -6,20 +6,16 @@ import {
   ArrowUp,
   BarChart3,
   Bell,
-  BookOpen,
   Check,
   ChevronDown,
   Clock,
-  Code2,
   Download,
   EyeOff,
   FileSpreadsheet,
-  GitBranch,
   GripVertical,
-  HelpCircle,
+  Hash,
   Layers,
   LayoutGrid,
-  MessageSquare,
   MoreHorizontal,
   Network,
   Plus,
@@ -28,9 +24,7 @@ import {
   Search,
   Pin,
   Sparkles,
-  Table2,
   TrendingDown,
-  ArrowUpRight,
   TrendingUp,
   X,
 } from "@/lib/icons";
@@ -40,20 +34,18 @@ import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffec
 import { useAuth } from "@/components/auth";
 import { isOpsReader } from "@/components/shell-access";
 import { CombinedTotal } from "@/components/insights/combined-total";
+import { combinedFieldOf } from "@/lib/combined-money";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { createPortal } from "react-dom";
 import { AnswerCharts, ChartSaves } from "@/components/answer-chart";
 import { saveCsv, saveExcel } from "@/components/charts/export";
 import { cn } from "@/lib/cn";
-import { DefinitionLines, definitionMeta } from "@/components/definition-lines";
 import { ShowWork } from "@/components/query-work";
 import { LoadProblem } from "@/components/ui/notice";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
 import type { CreateInsightLayout } from "@/components/insights/create-insight-modal";
 import type { ResearchMode } from "@/components/insights/deep-research";
-import { SqlLineageInspector } from "@/components/insights/sql-lineage";
-import { TileFollowUpBar } from "@/components/insights/tile-follow-up";
 import {
   GenieOneBar,
   loadGenieMode,
@@ -61,21 +53,16 @@ import {
   type GenieMode,
 } from "@/components/insights/genie-one-bar";
 import {
-  BenchmarkCompareStrip,
   DualCurrencyBadge,
   EmptyChartNotice,
-  GlassBoxInspector,
   MeasureChecksContext,
   TrustFaceLine,
   excludedNotes,
-  buildDrillDownAskHref,
   computeDualCurrencyDisplay,
   detectTileCurrency,
-} from "@/components/insights/glass-box-inspector";
+} from "@/components/insights/glass-box-helpers";
 import {
   consumeInsightsPort,
-  insightTilePortPayload,
-  portToAsk,
   type InsightsPortPayload,
 } from "@/lib/ask-port";
 
@@ -110,7 +97,7 @@ const loadMonitorsAndBriefsPanel = () => import("@/components/insights/genie-pan
 const loadInsightNewsList = () => import("@/components/insights/news");
 const loadOntologyAndMeasuresPanel = () => import("@/components/insights/ontology-map");
 const loadWidgetLibraryDrawer = () => import("@/components/insights/widget-library-drawer");
-const loadDecisionBotPanel = () => import("@/components/companion/decision-bot-panel");
+const loadGlassBoxInspector = () => import("@/components/insights/glass-box-inspector");
 
 const ExcelExportButton = dynamic(() => loadExcelExportButton().then((m) => m.ExcelExportButton));
 const DeepResearchPanel = dynamic(() => loadDeepResearchPanel().then((m) => m.DeepResearchPanel));
@@ -125,7 +112,8 @@ const MonitorsAndBriefsPanel = dynamic(() => loadMonitorsAndBriefsPanel().then((
 const InsightNewsList = dynamic(() => loadInsightNewsList().then((m) => m.InsightNewsList));
 const OntologyAndMeasuresPanel = dynamic(() => loadOntologyAndMeasuresPanel().then((m) => m.OntologyAndMeasuresPanel));
 const WidgetLibraryDrawer = dynamic(() => loadWidgetLibraryDrawer().then((m) => m.WidgetLibraryDrawer));
-const DecisionBotPanel = dynamic(() => loadDecisionBotPanel().then((m) => m.DecisionBotPanel));
+const GlassBoxInspector = dynamic(() => loadGlassBoxInspector().then((m) => m.GlassBoxInspector));
+const BenchmarkCompareStrip = dynamic(() => loadGlassBoxInspector().then((m) => m.BenchmarkCompareStrip));
 import {
   BENTO_CHART_BOX,
   BENTO_COL_SPAN,
@@ -229,11 +217,6 @@ export function topOf(chart: Drawn, n = TOP): Drawn {
   };
 }
 
-/** What to type into Ask about a tile: its title as a question the reader can edit. */
-export function askAbout(title: string): string {
-  return `About the Insights chart "${title}": what changed lately, and why?`;
-}
-
 /** Re-export canonical domain normalizer for callers importing from dashboard.tsx. */
 export { normalizeInsightDomain };
 
@@ -289,6 +272,15 @@ export function placed(items: InsightInfo[], from: string, to: string): string[]
 }
 
 const PEOPLE = new Set(["person", "who", "busiest_person"]);
+
+/** A card action: one look for the four of them, quiet until it is open. */
+const ACTION_CLASS = "inline-flex h-7 items-center rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer";
+const ACTION_ON = "border-accent bg-accent-soft text-accent";
+const ACTION_OFF = "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg";
+
+/** Ask about a chart in the page's one question box: the text is put in the box (and asked at
+ * once when ``run``). Provided by the dashboard; a card outside it does nothing. */
+export const AskAboutCtx = createContext<(text: string, run: boolean) => void>(() => {});
 
 /** Pure: one cell as people read it. */
 export function cellText(cell: string | null | undefined, column: string, row: readonly (string | null)[], columns: readonly string[]): string {
@@ -396,11 +388,10 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
   const latestKey = allLabels[allLabels.length - 1];
   const latestMonth = monthWords(`${latestKey}-01`);
   const latestTag = latestMonth
-    ? (latestMonth.running ? `So far in ${latestMonth.name}` : latestMonth.name)
+    ? (latestMonth.running ? `${latestMonth.name} so far` : `${latestMonth.name} ${latestMonth.year}`)
     : latestKey;
-  const compactLatestTag = latestMonth
-    ? (latestMonth.running ? `${latestMonth.shortName} MTD` : latestMonth.shortName)
-    : latestKey;
+  // the headline adds up every month the rows hold: it says which months, never a bare total
+  const spanWords = monthSpanWords(allLabels[0], latestKey);
 
   if (entries.length >= 2) {
     const headline = entries.map((e) => formatCompactCurrency(e.total, e.cur || null)).join(" · ");
@@ -414,7 +405,7 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
     const kpi: KpiSummary = {
       headline,
       rawValue: entries[0].total,
-      label: latestBreakdown ? `${compactLatestTag}: ${latestBreakdown}` : "Last 12 months",
+      label: latestBreakdown ? `Total ${spanWords} · ${latestTag}: ${latestBreakdown}` : `Total ${spanWords}`,
       deltaPct: null,
       deltaLabel: null,
       positive: null,
@@ -454,7 +445,7 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
   const kpi: KpiSummary = {
     headline: only.cur ? formatCompactCurrency(only.total, only.cur) : only.total.toLocaleString("en-CA", { maximumFractionDigits: 1 }),
     rawValue: only.total,
-    label: `Last 12 months · ${latestTag}: ${only.cur ? formatCompactCurrency(latestVal, only.cur) : latestVal.toLocaleString("en-CA", { maximumFractionDigits: 1 })}`,
+    label: `Total ${spanWords} · ${latestTag}: ${only.cur ? formatCompactCurrency(latestVal, only.cur) : latestVal.toLocaleString("en-CA", { maximumFractionDigits: 1 })}`,
     deltaPct: null,
     deltaLabel: null,
     positive: null,
@@ -731,13 +722,21 @@ function monthWords(s?: string | null): { name: string; shortName: string; year:
   const cur = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", timeZone: "America/Toronto" }).format(new Date()).slice(0, 7);
   return { name, shortName, year: m[1], running: `${m[1]}-${m[2]}` === cur };
 }
+/** The months a total covers, in words: "Jan to Dec 2026", "Dec 2025 to Nov 2026" (keys YYYY-MM). */
+export function monthSpanWords(first: string, last: string): string {
+  const a = monthWords(`${first}-01`), b = monthWords(`${last}-01`);
+  if (!a || !b) return `${first} to ${last}`;
+  if (first === last) return `${b.shortName} ${b.year}${b.running ? " so far" : ""}`;
+  const head = a.year === b.year ? a.shortName : `${a.shortName} ${a.year}`;
+  return `${head} to ${b.shortName} ${b.year}${b.running ? " (so far)" : ""}`;
+}
 /** The part of the company an Insights group or measure owner belongs to, for its hue. */
 function toneOfGroup(g?: string | null): string {
   const s = (g ?? "").toLowerCase();
   return /financ|receiv|payab|revenue|margin/.test(s) ? "finance" : /purchas|supplier/.test(s) ? "purchasing" : /qa|qc|quality/.test(s) ? "quality" : /sales|customer/.test(s) ? "sales" : /operation|production|stock|batch|warehouse/.test(s) ? "production" : /team|people|org|leader|decision|waiting/.test(s) ? "team" : "insights";
 }
 
-function KpiCardBody({ kpi, title, compact = false }: { kpi: KpiSummary; title: string; compact?: boolean }) {
+function KpiCardBody({ kpi, title, compact = false, fxRate = null, fxLabel }: { kpi: KpiSummary; title: string; compact?: boolean; fxRate?: number | null; fxLabel?: string }) {
   // a month still running is never set against a finished one as a percentage (it always reads as
   // a fall); it says "so far" and gives last month's figure instead
   const now = monthWords(kpi.label);
@@ -768,7 +767,7 @@ function KpiCardBody({ kpi, title, compact = false }: { kpi: KpiSummary; title: 
         </div>
         {kpi.currency && (
           <div className="pt-0.5">
-            <DualCurrencyBadge amount={kpi.rawValue} currency={kpi.currency} compact testId="kpi-dual-currency" />
+            <DualCurrencyBadge amount={kpi.rawValue} currency={kpi.currency} fxRateUsdToCad={fxRate} fxSourceLabel={fxLabel} compact testId="kpi-dual-currency" />
           </div>
         )}
         <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
@@ -1354,9 +1353,7 @@ export const InsightTile = memo(function InsightTile({
   const data = useMemo(() => sayWithheld(read), [read]);
   const [error, setError] = useState<unknown>(() => (streaming !== undefined && !entry?.later && entry?.error ? new ApiError(entry.error.status, entry.error.code, undefined, entry.error.message) : null));
   const [open, setOpen] = useState(false);
-  const [sqlDirect, setSqlDirect] = useState(false);
   const advanced = useAdvanced();
-  const [techLineageOpen, setTechLineageOpen] = useState(false);
   const [glassBoxOpen, setGlassBoxOpen] = useState(forceInspectOpen);
   useEffect(() => {
     if (forceInspectOpen) setGlassBoxOpen(true);
@@ -1365,7 +1362,7 @@ export const InsightTile = memo(function InsightTile({
   const [infoOpen, setInfoOpen] = useState(false);
   const [whyOpen, setWhyOpen] = useState(false);
   const [researchInitialMode, setResearchInitialMode] = useState<ResearchMode | null>(null);
-  const [queuedFollowUp, setQueuedFollowUp] = useState<string | null>(null);
+  const askAboutChart = useContext(AskAboutCtx);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [pinnedHome, setPinnedHome] = useState(false);
   const [pinToast, setPinToast] = useState(false);
@@ -1382,9 +1379,6 @@ export const InsightTile = memo(function InsightTile({
   useEffect(() => {
     if (!menuOpen) setShowAllChartKinds(false);
   }, [menuOpen]);
-  useEffect(() => {
-    if (sqlDirect) setTechLineageOpen(true);
-  }, [sqlDirect]);
   const [round, setRound] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [preparing, setPreparing] = useState(() => Boolean(entry?.waiting));
@@ -1781,6 +1775,12 @@ export const InsightTile = memo(function InsightTile({
     : "";
   // the date the figures are as of is in the footer's tooltip and in Details; the bar keeps what changes what you see
   const asOfTitle = asOfDate ? `As of ${formatDate(asOfDate, { short: true })}` : undefined;
+  // the chart drawn on the card (when there is one): the rows toggle and Export work on it
+  const chartForControls =
+    (effectiveDrawn && effectiveDrawn.kind !== "table" ? effectiveDrawn : null) ??
+    (effectiveOwn?.kind === "chart" ? effectiveOwn.drawn : null);
+  const hasChartView = Boolean(data && !data.not_measurable && (chartForControls || (data.drawn && data.drawn.kind !== "table")));
+  const exportChart = chartForControls ?? (data?.drawn && data.drawn.kind !== "table" ? data.drawn : null);
   // "Show all N" already says how many there are: the count is not said twice in the bar
   const footerMeta = [
     // "Top 8 of 13" / "Last 8 of 13" beside "Show all 13" says the count twice; "Top 8 per currency" stays
@@ -1789,17 +1789,6 @@ export const InsightTile = memo(function InsightTile({
     refreshing ? "updating" : round > 0 && error ? "refresh failed" : null,
   ].filter(Boolean);
 
-  const toggleSqlInspector = () => {
-    preserveScroll(() => {
-      if (open && sqlDirect) {
-        setOpen(false);
-        setSqlDirect(false);
-      } else {
-        setOpen(true);
-        setSqlDirect(true);
-      }
-    });
-  };
 
   return (
     <section
@@ -1867,23 +1856,8 @@ export const InsightTile = memo(function InsightTile({
                 >
                   {item.title}
                 </h3>
-                {item.measure ? (
-                  <button
-                    type="button"
-                    onClick={() => preserveScroll(() => {
-                      setOpen(true);
-                      setSqlDirect(true);
-                    })}
-                    title={`${item.measure.name}: ${item.measure.definition} (${definitionMeta(item.measure)})`}
-                    className="hidden shrink-0 items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-fg sm:inline-flex cursor-pointer"
-                    data-testid={`verified-pill-${item.id}`}
-                  >
-                    <span>{item.measure.version ? `Definition ${item.measure.version}` : "Definition"}</span>
-                    <span className="sr-only">{item.measure.owner}</span>
-                  </button>
-                ) : null}
               </div>
-              <TrustFaceLine item={item} />
+              <TrustFaceLine item={item} onOpen={() => preserveScroll(() => setGlassBoxOpen(true))} />
             </div>
           </div>
 
@@ -2000,103 +1974,6 @@ export const InsightTile = memo(function InsightTile({
                         className="fixed z-50 max-h-[min(82vh,640px)] w-64 space-y-1 overflow-y-auto rounded-lg border border-border-strong bg-bg px-2 pt-2 pb-2.5 text-[12.5px] text-fg shadow-xl"
                       >
                     <div className="space-y-0.5 [&_a]:py-[5px] [&_button]:py-[5px]">
-                      <Link
-                        prefetch={false}
-                        role="menuitem"
-                        href="/ask?port=1"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          portToAsk(
-                            insightTilePortPayload(
-                              { id: item.id, title: item.title, group: item.group },
-                              data ?? undefined,
-                            ),
-                          );
-                        }}
-                        data-testid={`tile-open-ask-${item.id}`}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover"
-                      >
-                        <ArrowUpRight className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                        <span>Open in Ask</span>
-                      </Link>
-                      {data && !data.not_measurable && (
-                        hasMeasureWhy ? (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setWhyOpen((v) => !v);
-                              setMenuOpen(false);
-                            }}
-                            {...hoverPrefetchProps(`insights-why:${item.id}`, () => {
-                              void loadWhyDidItChange();
-                            })}
-                            data-testid={`why-trigger-${item.id}`}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
-                          >
-                            <GitBranch className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                            <span>{whyOpen ? "Hide breakdown" : "Why did it change?"}</span>
-                          </button>
-                        ) : (
-                          <Link
-                            prefetch={false}
-                            role="menuitem"
-                            href={`/ask?q=${encodeURIComponent(askAbout(item.title))}`}
-                            onClick={() => {
-                              setMenuOpen(false);
-                              portToAsk(
-                                insightTilePortPayload(
-                                  { id: item.id, title: item.title, group: item.group },
-                                  data,
-                                  { autoSubmit: true, matchQuery: askAbout(item.title) },
-                                ),
-                              );
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover"
-                          >
-                            <Sparkles className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                            <span>Investigate in Ask</span>
-                          </Link>
-                        )
-                      )}
-
-                      {advanced && data?.sql && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpen(true);
-                            setSqlDirect(true);
-                            setMenuOpen(false);
-                          }}
-                          data-testid={`menu-sql-${item.id}`}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
-                        >
-                          <Code2 className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                          <span>SQL &amp; Data</span>
-                        </button>
-                      )}
-
-                      {data && !data.not_measurable && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpen(true);
-                            setSqlDirect(false);
-                            setMenuOpen(false);
-                            window.setTimeout(() => {
-                              document.querySelector<HTMLInputElement>(`[data-testid="tile-followup-input-${item.id}"]`)?.focus({ preventScroll: true });
-                            }, 40);
-                          }}
-                          data-testid={`menu-followup-${item.id}`}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
-                        >
-                          <MessageSquare className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                          <span>Refine or drill down</span>
-                        </button>
-                      )}
-
                       {data && !data.not_measurable && (
                         <button
                           type="button"
@@ -2104,9 +1981,9 @@ export const InsightTile = memo(function InsightTile({
                           onClick={() => {
                             setResearchInitialMode("forecast");
                             setOpen(true);
-                            setSqlDirect(false);
                             setMenuOpen(false);
                           }}
+                          title="Where this number is heading, and what looks unusual in it"
                           data-testid={`menu-research-${item.id}`}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
@@ -2115,19 +1992,40 @@ export const InsightTile = memo(function InsightTile({
                         </button>
                       )}
 
-                      {data && !data.not_measurable && (
+                      {data && !data.not_measurable && totalPoints >= 2 && (
                         <button
                           type="button"
                           role="menuitem"
+                          aria-pressed={compareMode === "benchmark"}
                           onClick={() => {
-                            preserveScroll(() => setGlassBoxOpen((v) => !v));
+                            preserveScroll(() => setCompareMode((m) => (m === "benchmark" ? null : "benchmark")));
                             setMenuOpen(false);
                           }}
-                          data-testid={`menu-glass-box-${item.id}`}
+                          title="Set the latest figure against its own average over the period shown"
+                          data-testid={`tile-chip-benchmark-${item.id}`}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
-                          <HelpCircle className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                          <span>{glassBoxOpen ? "Hide calculation" : "How it is calculated"}</span>
+                          <BarChart3 className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>{compareMode === "benchmark" ? "Hide the comparison" : "Compare with its usual level"}</span>
+                        </button>
+                      )}
+                      {/* not on a card whose figure is already one CAD total at each invoice's own rate
+                          with each currency beside it: a second, reference rate would contradict it */}
+                      {data && !data.not_measurable && tileCurrency.isMonetary && !combinedFieldOf(item.measure?.id) && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          aria-pressed={compareMode === "currency"}
+                          onClick={() => {
+                            preserveScroll(() => setCompareMode((m) => (m === "currency" ? null : "currency")));
+                            setMenuOpen(false);
+                          }}
+                          title="The figure in Canadian and in US dollars side by side"
+                          data-testid={`tile-chip-fx-${item.id}`}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
+                        >
+                          <Hash className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
+                          <span>{compareMode === "currency" ? "Hide the comparison" : "Compare CAD and USD"}</span>
                         </button>
                       )}
 
@@ -2141,6 +2039,7 @@ export const InsightTile = memo(function InsightTile({
                               setMenuOpen(false);
                             }}
                             data-testid={`tile-export-csv-${item.id}`}
+                          title="The rows behind this chart as a CSV file"
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                           >
                             <Download className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
@@ -2165,6 +2064,7 @@ export const InsightTile = memo(function InsightTile({
                               }, data.title);
                             }}
                             data-testid={`tile-export-xlsx-${item.id}`}
+                          title="The rows behind this chart as an Excel file"
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                           >
                             <FileSpreadsheet className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
@@ -2182,6 +2082,7 @@ export const InsightTile = memo(function InsightTile({
                           setMenuOpen(false);
                         }}
                         data-testid={`tile-refresh-${item.id}`}
+                          title="Read this chart again from your systems now"
                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                       >
                         <RotateCw className={cn("size-3.5 text-muted", refreshing && "animate-spin")} strokeWidth={2} aria-hidden />
@@ -2197,6 +2098,7 @@ export const InsightTile = memo(function InsightTile({
                             onSetTrigger();
                           }}
                           data-testid={`set-trigger-${item.id}`}
+                          title="Tell me when this number crosses a line I set"
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
                           <Bell className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
@@ -2213,6 +2115,7 @@ export const InsightTile = memo(function InsightTile({
                             setMenuOpen(false);
                           }}
                           data-testid={`schedule-trigger-${item.id}`}
+                          title="Run this saved chart on a schedule and say when it finds something"
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
                           <Clock className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
@@ -2235,6 +2138,7 @@ export const InsightTile = memo(function InsightTile({
                               setMenuOpen(false);
                             }}
                             data-testid={`propose-${item.id}`}
+                          title="Send this chart to the owner to become an agreed measure"
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover disabled:opacity-50 cursor-pointer"
                           >
                             <Plus className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
@@ -2350,6 +2254,7 @@ export const InsightTile = memo(function InsightTile({
                           }}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                           data-testid={`tile-pin-home-${item.id}`}
+                          title="Show this chart on your Home page too"
                         >
                           <Pin className={cn("size-3.5", pinnedHome ? "text-ok" : "text-muted")} strokeWidth={2} aria-hidden />
                           <span>{pinnedHome ? "Pinned to Home" : "Pin to Home"}</span>
@@ -2375,6 +2280,7 @@ export const InsightTile = memo(function InsightTile({
                               setMenuOpen(false);
                               onRemoveFromCanvas();
                             }}
+                            title="Take this chart off My charts; it stays in All charts"
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
                           >
                             <EyeOff className="size-3.5" strokeWidth={2} aria-hidden />
@@ -2464,16 +2370,18 @@ export const InsightTile = memo(function InsightTile({
             />
           ) : isPureKpiCard && kpi ? (
             <div key={`kpi-${chartKindOverride ?? "default"}`} className="chart-view-swap">
-              <KpiCardBody kpi={kpi} title={item.title} />
+              <KpiCardBody kpi={kpi} title={item.title} fxRate={tileCurrency.fxRateUsdToCad} fxLabel={tileCurrency.fxSourceLabel} />
             </div>
           ) : effectiveOwn?.kind === "kpi" && view === "chart" ? (
             <div key={`own-kpi-${chartKindOverride ?? "default"}`} className="chart-view-swap">
-              <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} />
+              <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} fxRate={tileCurrency.fxRateUsdToCad} fxLabel={tileCurrency.fxSourceLabel} />
             </div>
           ) : effectiveOwn?.kind === "chart" && view === "chart" ? (
             <div key={`own-${chartKindOverride ?? "default"}`} className="chart-view-swap space-y-2.5">
-              {effectiveOwn.kpi && effectiveOwn.drawn.kind !== "kpi" && (
-                <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} compact />
+              {/* the combined month total in CAD is this card's figure when the measure has one: the
+                  per-currency sums over the whole span would be a second, competing total */}
+              {effectiveOwn.kpi && effectiveOwn.drawn.kind !== "kpi" && !combinedFieldOf(item.measure?.id) && (
+                <KpiCardBody kpi={effectiveOwn.kpi} title={item.title} compact fxRate={tileCurrency.fxRateUsdToCad} fxLabel={tileCurrency.fxSourceLabel} />
               )}
               {effectiveOwn.drawn.kind === "kpi" && (effectiveOwn.drawn.panels?.length ?? 0) >= 2 ? (
                 <MultiCurrencyKpiGrid chart={effectiveOwn.drawn} title={item.title} />
@@ -2492,7 +2400,7 @@ export const InsightTile = memo(function InsightTile({
             </div>
           ) : effectiveDrawn && view === "chart" && effectiveDrawn.kind !== "table" ? (
             <div key={`drawn-${chartKindOverride ?? "default"}`} className="chart-view-swap space-y-2.5">
-              {showCompactKpiStrip && kpi && <KpiCardBody kpi={kpi} title={item.title} compact />}
+              {showCompactKpiStrip && kpi && <KpiCardBody kpi={kpi} title={item.title} compact fxRate={tileCurrency.fxRateUsdToCad} fxLabel={tileCurrency.fxSourceLabel} />}
               {effectiveDrawn.kind === "kpi" && (effectiveDrawn.panels?.length ?? 0) >= 2 ? (
                 <MultiCurrencyKpiGrid chart={effectiveDrawn} title={item.title} />
               ) : (
@@ -2514,125 +2422,76 @@ export const InsightTile = memo(function InsightTile({
             </div>
           )}
 
-          {/* Genie Quick Follow-Up Chips & Glass-Box Trigger Strip */}
+          {/* The card's four actions (owner 12-02): each says what it does; the rest is under "..." */}
           {!arrange && !data.not_measurable && (
             <div
               className="flex flex-wrap items-center gap-1.5 pt-0.5"
               role="group"
-              aria-label={`Quick actions for ${item.title}`}
+              aria-label={`Actions for ${item.title}`}
               data-testid={`tile-genie-chips-${item.id}`}
             >
+              {(data.rows?.length ?? 0) > 0 && hasChartView && (
+                <button
+                  type="button"
+                  aria-pressed={view === "table"}
+                  onClick={() => preserveScroll(() => setView((v) => (v === "table" ? "chart" : "table")))}
+                  title={view === "table" ? "Back to the chart" : "The records behind this figure, as a table you can sort and filter"}
+                  data-testid={`tile-chip-rows-${item.id}`}
+                  className={cn(ACTION_CLASS, view === "table" ? ACTION_ON : ACTION_OFF)}
+                >
+                  {view === "table" ? "Show the chart" : "Show the rows"}
+                </button>
+              )}
               <button
                 type="button"
                 aria-expanded={glassBoxOpen}
                 onClick={() => preserveScroll(() => setGlassBoxOpen((v) => !v))}
+                title={advanced
+                  ? "What this figure counts, the period, what it leaves out, where it is read from, and its SQL"
+                  : "What this figure counts, the period, what it leaves out and where it is read from"}
                 data-testid={`tile-how-calc-${item.id}`}
-                className={cn(
-                  "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
-                  glassBoxOpen
-                    ? "border-fg bg-fg text-bg"
-                    : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
-                )}
+                className={cn(ACTION_CLASS, glassBoxOpen ? ACTION_ON : ACTION_OFF)}
               >
-                <HelpCircle className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                <span>How it&apos;s calculated</span>
+                How it&apos;s calculated
               </button>
-              <button
-                type="button"
-                onClick={() =>
-                  preserveScroll(() => {
-                    if (hasMeasureWhy) {
-                      setWhyOpen((v) => !v);
-                    } else {
-                      setOpen(true);
-                      setSqlDirect(false);
-                      setQueuedFollowUp(`Explain the top driver behind "${item.title}"`);
-                    }
-                  })
-                }
-                data-testid={`tile-chip-driver-${item.id}`}
-                className={cn(
-                  "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
-                  whyOpen
-                    ? "border-accent bg-accent-soft text-accent"
-                    : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
-                )}
-              >
-                <span>Explain top driver</span>
-              </button>
-              {(data.rows?.length ?? 0) > 0 && (
+              {(hasMeasureWhy || totalPoints >= 2) && (
                 <button
                   type="button"
+                  aria-expanded={hasMeasureWhy ? whyOpen : undefined}
                   onClick={() =>
                     preserveScroll(() => {
-                      if (effectiveDrawn || effectiveOwn?.kind === "chart") {
-                        setView((v) => (v === "table" ? "chart" : "table"));
+                      if (hasMeasureWhy) {
+                        setWhyOpen((v) => !v);
                       } else {
-                        setGlassBoxOpen(true);
+                        // not an agreed measure: no stored breakdown to open, so the question is
+                        // asked in the page's box, where the answer shows its chart and table
+                        askAboutChart(`Why did "${item.title}" change recently? Break down the main drivers.`, true);
                       }
                     })
                   }
-                  data-testid={`tile-chip-rows-${item.id}`}
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
-                    view === "table"
-                      ? "border-accent bg-accent-soft text-accent"
-                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
-                  )}
+                  {...(hasMeasureWhy
+                    ? hoverPrefetchProps(`insights-why:${item.id}`, () => {
+                        void loadWhyDidItChange();
+                      })
+                    : {})}
+                  title={hasMeasureWhy
+                    ? "Breaks the latest change down into the customers, products or other parts that moved it"
+                    : "Asks why this chart changed in the box at the top; the answer shows the drivers with their chart and table"}
+                  data-testid={`tile-chip-why-${item.id}`}
+                  className={cn(ACTION_CLASS, hasMeasureWhy && whyOpen ? ACTION_ON : ACTION_OFF)}
                 >
-                  <span>{view === "table" ? "Back to chart" : "Show underlying rows"}</span>
+                  Why did it change?
                 </button>
               )}
-              {tileCurrency.isMonetary && (
-                <button
-                  type="button"
-                  aria-pressed={compareMode === "currency"}
-                  onClick={() => preserveScroll(() => setCompareMode((m) => (m === "currency" ? null : "currency")))}
-                  data-testid={`tile-chip-fx-${item.id}`}
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
-                    compareMode === "currency"
-                      ? "border-accent bg-accent-soft text-accent"
-                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
-                  )}
-                >
-                  <span>Compare CAD vs USD</span>
-                </button>
-              )}
-              {totalPoints >= 2 && (
-                <button
-                  type="button"
-                  aria-pressed={compareMode === "benchmark"}
-                  onClick={() => preserveScroll(() => setCompareMode((m) => (m === "benchmark" ? null : "benchmark")))}
-                  data-testid={`tile-chip-benchmark-${item.id}`}
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
-                    compareMode === "benchmark"
-                      ? "border-accent bg-accent-soft text-accent"
-                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
-                  )}
-                >
-                  <span>Benchmark</span>
-                </button>
-              )}
-              <Link
-                prefetch={false}
-                href={buildDrillDownAskHref(item, data, { advanced })}
-                onClick={() =>
-                  portToAsk(
-                    insightTilePortPayload(
-                      { id: item.id, title: item.title, group: item.group },
-                      data,
-                      { autoSubmit: true, matchQuery: `Analyze "${item.title}": explain the top drivers and underlying records` },
-                    ),
-                  )
-                }
+              <button
+                type="button"
+                onClick={() => askAboutChart(`About the "${item.title}" chart: `, false)}
+                title="Ask a question about this chart in the box at the top; the answer reads the same data"
                 data-testid={`tile-chip-ask-${item.id}`}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-border/80 bg-surface/60 px-2 text-[11px] font-medium text-accent transition-colors hover:border-border-strong hover:bg-hover"
+                className={cn(ACTION_CLASS, ACTION_OFF)}
               >
-                <span>Drill down in Ask</span>
-                <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-              </Link>
+                Ask about this
+              </button>
             </div>
           )}
 
@@ -2652,8 +2511,9 @@ export const InsightTile = memo(function InsightTile({
               data={data}
               headlineValue={kpi?.rawValue ?? null}
               filtered={filtered}
+              // the builder's filter editor below has its own Reset filters: one button, not two
               onResetFilters={
-                filtered
+                filtered && !(advanced && work)
                   ? () => {
                       setFiltered(false);
                       retry();
@@ -2666,26 +2526,41 @@ export const InsightTile = memo(function InsightTile({
                   setGlassBoxOpen(false);
                 })
               }
-              onExplainDriver={(prompt) =>
-                preserveScroll(() => {
-                  setOpen(true);
-                  setSqlDirect(false);
-                  setQueuedFollowUp(prompt);
-                })
-              }
-              onApplyInlineFilters={({ prompt }) =>
-                preserveScroll(() => {
-                  setOpen(true);
-                  setSqlDirect(false);
-                  setQueuedFollowUp(prompt);
-                })
-              }
-              onRefresh={() => {
-                setFiltered(false);
-                retry();
-              }}
-              refreshing={refreshing}
-            />
+              onApplyInlineFilters={({ prompt }) => askAboutChart(prompt, true)}
+            >
+              {/* the builder's part of the calculation: the filters it reads, editable, and the
+                  stored check of the tile against the measure's own total */}
+              {advanced && (() => {
+                const checkedObj = data.checked ?? null;
+                return (
+                  <>
+                    {checkedObj && ["reconciles", "differs"].includes(checkedObj.status) && (
+                      <p
+                        className={cn("text-[12px]", checkedObj.status === "differs" ? "text-late" : "text-muted")}
+                        data-testid={`checked-${item.id}`}
+                      >
+                        Checked: {tidyNumbers(checkedObj.says ?? "")}
+                      </p>
+                    )}
+                    {work && (
+                      <ShowWork
+                        key={round}
+                        work={work}
+                        testId={`insight-work-${item.id}`}
+                        read={async (edits) => {
+                          setData(await readInsightFiltered(item.id, edits));
+                          setFiltered(true);
+                        }}
+                        onReset={() => {
+                          setFiltered(false);
+                          retry();
+                        }}
+                      />
+                    )}
+                  </>
+                );
+              })()}
+            </GlassBoxInspector>
           )}
 
           {excludedNotes(data.excluded).map((x) => (
@@ -2701,7 +2576,7 @@ export const InsightTile = memo(function InsightTile({
             </p>
           )}
 
-          {/* Multi-dimension Why? attribution panel */}
+          {/* Why did it change: the measure's own breakdown */}
           {hasMeasureWhy && whyOpen && (
             <div className="rounded-lg border border-border/70 bg-bg/70 p-3" data-testid={`why-panel-${item.id}`}>
               <WhyDidItChange
@@ -2713,69 +2588,27 @@ export const InsightTile = memo(function InsightTile({
             </div>
           )}
 
-          {/* Quiet 1-Line Studio Footer: hidden during Customize mode so S/M/L/Full never collides with Details / Show all */}
-          {!arrange && (() => {
-            const chartForControls =
-              (effectiveDrawn && effectiveDrawn.kind !== "table" ? effectiveDrawn : null) ??
-              (effectiveOwn?.kind === "chart" ? effectiveOwn.drawn : null);
-            const hasChartView = Boolean(!data.not_measurable && (chartForControls || (data.drawn && data.drawn.kind !== "table")));
-            const exportChart = chartForControls ?? (data.drawn && data.drawn.kind !== "table" ? data.drawn : null);
-            return (
+          {/* Why / forecast / unusual points for a chart that is not an agreed measure, and the
+              forecast from the menu for any chart */}
+          {open && !data.not_measurable && (
+            <div className="border-t border-border/60 pt-3" data-testid="insight-definition">
+              <DeepResearchPanel
+                item={item}
+                data={data}
+                initialMode={researchInitialMode}
+                hasMeasureWhy={hasMeasureWhy}
+                onAskPrompt={(prompt) => askAboutChart(prompt, true)}
+                onPreserveScroll={preserveScroll}
+              />
+            </div>
+          )}
+
+          {/* A quiet footer: how many rows, how fresh, show all, export */}
+          {!arrange && (
           <footer className="tile-foot mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 pr-7" title={asOfTitle}>
             <div className="foot-l flex flex-wrap items-center gap-1.5 text-[12px] text-faint tabular-nums">
-              {advanced && data.sql && (
-                <button
-                  type="button"
-                  aria-expanded={open && sqlDirect}
-                  onClick={toggleSqlInspector}
-                  data-testid={`sql-trigger-${item.id}`}
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium transition-colors hover:bg-hover hover:text-fg cursor-pointer",
-                    open && sqlDirect ? "bg-surface-2 text-fg" : "text-muted",
-                  )}
-                  title="Show governed SQL query"
-                >
-                  <Code2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  SQL
-                </button>
-              )}
-              {hasChartView && (
-                <div
-                  role="group"
-                  aria-label={`View mode for ${item.title}`}
-                  data-testid={`tile-view-toggle-${item.id}`}
-                  className="inline-flex h-6 items-center rounded-md border border-border bg-bg p-0.5"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={view === "chart"}
-                    onClick={() => preserveScroll(() => setView("chart"))}
-                    className={cn(
-                      "inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium transition-colors cursor-pointer",
-                      view === "chart" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
-                    )}
-                    title="Chart view"
-                  >
-                    <BarChart3 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Chart</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={view === "table"}
-                    onClick={() => preserveScroll(() => setView("table"))}
-                    className={cn(
-                      "inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11.5px] font-medium transition-colors cursor-pointer",
-                      view === "table" ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
-                    )}
-                    title="Table view"
-                  >
-                    <Table2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Table</span>
-                  </button>
-                </div>
-              )}
               {exportChart && !data.not_measurable && (
-                <span className="foot-export inline-flex items-center">
+                <span className="foot-export inline-flex items-center" title="Save this chart as a picture, a spreadsheet or an email">
                   <ChartSaves
                     chart={all ? exportChart : topOf(exportChart)}
                     figure={here}
@@ -2803,232 +2636,18 @@ export const InsightTile = memo(function InsightTile({
                   type="button"
                   className="foot-all inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] font-medium text-accent hover:bg-hover cursor-pointer"
                   onClick={() => preserveScroll(() => setAll((a) => !a))}
+                  title={all ? "Back to the shorter chart" : "Draw every point, not only the first ones"}
                 >
                   {all ? (isTimeSeries ? `Show last ${TOP}` : `Show top ${TOP}`) : `Show all ${totalPoints}`}
                 </button>
               )}
-              {!data.not_measurable && (
-                <button
-                  type="button"
-                  data-testid={`tile-quick-research-${item.id}`}
-                  onClick={() => preserveScroll(() => {
-                    setResearchInitialMode("why");
-                    setOpen(true);
-                    setSqlDirect(false);
-                  })}
-                  title="Why it moved, what looks unusual, and where it is heading"
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-                >
-                  <Sparkles className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  <span>Explain</span>
-                </button>
-              )}
-              {advanced && data.sql && !data.not_measurable && (
-                <button
-                  type="button"
-                  data-testid={`tile-quick-sql-${item.id}`}
-                  onClick={() => preserveScroll(() => {
-                    setOpen(true);
-                    setSqlDirect(true);
-                  })}
-                  title="Inspect SQL and how this is calculated"
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-                >
-                  <Code2 className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  <span>SQL</span>
-                </button>
-              )}
-              <Link
-                prefetch={false}
-                href={`/ask?q=${encodeURIComponent(askAbout(item.title))}`}
-                onClick={() =>
-                  portToAsk(
-                    insightTilePortPayload(
-                      { id: item.id, title: item.title, group: item.group },
-                      data ?? undefined,
-                      { autoSubmit: true, matchQuery: askAbout(item.title) },
-                    ),
-                  )
-                }
-                aria-label="Ask about this"
-                title="Ask about this chart"
-                className="foot-ask inline-flex h-6 items-center rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg"
-              >
-                Ask
-              </Link>
-              <button
-                type="button"
-                className="inline-flex h-6 items-center rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-                aria-expanded={open}
-                onClick={() => preserveScroll(() => {
-                  setOpen((o) => !o);
-                  setSqlDirect(false);
-                })}
-              >
-                {open ? "Hide details" : "Details"}
-              </button>
               {proposeState === "sent" && (
                 <span className="px-1.5 text-[11.5px] text-ok" data-testid={`proposed-${item.id}`}>Proposed for review</span>
               )}
               {proposeState === "failed" && proposeProblem && <span className="text-[11.5px] text-muted" role="alert">{proposeProblem}</span>}
-              <button
-                type="button"
-                aria-label="Refresh"
-                title="Refresh"
-                onClick={() => { setFiltered(false); retry(); }}
-                className="foot-refresh inline-flex size-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg cursor-pointer"
-              >
-                <RotateCw className={cn("size-3", refreshing && "animate-spin")} strokeWidth={2} aria-hidden />
-                <span className="sr-only">Refresh</span>
-              </button>
             </div>
           </footer>
-            );
-          })()}
-
-          {/* Details / Plain-English Definition, Deep Research, Follow-up, Data Table & Collapsible Technical SQL/Lineage */}
-          {open && (() => {
-            const plainDefinition =
-              (item.measure && typeof item.measure === "object" && item.measure.definition)
-                ? item.measure.definition.trim()
-                : "";
-            const rawAbout = (data.about ?? "").trim();
-            const showAbout = Boolean(
-              !infoOpen &&
-              rawAbout &&
-              !data.not_measurable &&
-              (!plainDefinition || !rawAbout.toLowerCase().startsWith(plainDefinition.toLowerCase().slice(0, 48))),
-            );
-            const checkedObj = (data as InsightResult & { checked?: { status: string; says: string } | null }).checked ?? null;
-            const hasChecked = Boolean(checkedObj && ["reconciles", "differs"].includes(checkedObj.status));
-            return (
-            <div className="space-y-3 border-t border-border/60 pt-3" data-testid="insight-definition">
-              {/* Clean plain-English summary without raw version hashes or duplicated text */}
-              {(plainDefinition || showAbout) && (
-                <div className="space-y-1 text-[12.5px] leading-5 text-muted">
-                  {plainDefinition && (
-                    <p className="text-fg/90">
-                      {plainDefinition}
-                      {item.measure?.owner ? (
-                        <>
-                          {" "}
-                          <span className="ml-1 text-[11.5px] text-faint">
-                            ({item.measure.owner}{asOfDate ? ` · As of ${formatDate(asOfDate, { short: true })}` : ""})
-                          </span>
-                        </>
-                      ) : null}
-                    </p>
-                  )}
-                  {showAbout && <p>{rawAbout}</p>}
-                </div>
-              )}
-
-              {/* Deep Research (Why? / Forecast / Anomalies) + Accuracy Feedback */}
-              {!data.not_measurable && (
-                <DeepResearchPanel
-                  item={item}
-                  data={data}
-                  initialMode={researchInitialMode}
-                  hasMeasureWhy={hasMeasureWhy}
-                  onAskPrompt={(prompt) => setQueuedFollowUp(prompt)}
-                  onPreserveScroll={preserveScroll}
-                />
-              )}
-
-              {/* Conversational Multi-Turn Follow-up Refinement Bar */}
-              {!data.not_measurable && (
-                <TileFollowUpBar
-                  item={item}
-                  data={data}
-                  dimensions={measureDimensions}
-                  onPinned={onRemoved}
-                  externalPrompt={queuedFollowUp}
-                  onConsumedExternal={() => setQueuedFollowUp(null)}
-                  hideWhyChip
-                />
-              )}
-
-              {data.drawn && !sqlDirect && <Rows data={data} />}
-
-              {/* Explicit Collapsible Technical SQL & Lineage Drawer (raw SQL, version hash, Postgres filters, reconciliation check): builders only */}
-              {advanced && <div className="rounded-lg border border-border/70 bg-surface/35">
-                <button
-                  type="button"
-                  aria-expanded={techLineageOpen}
-                  onClick={() => preserveScroll(() => setTechLineageOpen((v) => !v))}
-                  data-testid={`technical-lineage-toggle-${item.id}`}
-                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-muted transition-colors hover:text-fg cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Code2 className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
-                    <span>Technical SQL &amp; lineage</span>
-                  </span>
-                  <ChevronDown
-                    className={cn("size-3.5 shrink-0 text-faint transition-transform", techLineageOpen && "rotate-180")}
-                    strokeWidth={2}
-                    aria-hidden
-                  />
-                </button>
-                {techLineageOpen && (
-                  <div className="space-y-3 border-t border-border/60 p-3" data-testid={`technical-lineage-body-${item.id}`}>
-                    {item.measure && typeof item.measure === "object" && (item.measure.name || item.measure.definition) && (
-                      <div className="text-[12px] leading-5 text-muted [&_dl]:text-[12px] [&_[data-testid='verified-measure-badge']]:hidden">
-                        <DefinitionLines definitions={[item.measure]} testId={`measure-definition-${item.id}`} />
-                      </div>
-                    )}
-                    <SqlLineageInspector
-                      item={item}
-                      data={data}
-                      sqlExpandedDefault={sqlDirect}
-                      onRefresh={() => {
-                        setFiltered(false);
-                        retry();
-                      }}
-                      refreshing={refreshing}
-                    />
-                    {hasChecked && checkedObj && (
-                      <p
-                        className={cn("text-[12px]", checkedObj.status === "differs" ? "text-late" : "text-muted")}
-                        data-testid={`checked-${item.id}`}
-                      >
-                        Checked: {tidyNumbers(checkedObj.says ?? "")}
-                      </p>
-                    )}
-                    {work && (
-                      <ShowWork
-                        key={round}
-                        work={work}
-                        testId={`insight-work-${item.id}`}
-                        read={async (edits) => {
-                          setData(await readInsightFiltered(item.id, edits));
-                          setFiltered(true);
-                        }}
-                        onReset={() => {
-                          setFiltered(false);
-                          retry();
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
-              </div>}
-
-              {onSetTrigger && (
-                <div className="flex items-center justify-end border-t border-border/60 pt-2 pr-7">
-                  <button
-                    type="button"
-                    onClick={onSetTrigger}
-                    data-testid={`details-trigger-${item.id}`}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg hover:border-border-strong hover:bg-hover cursor-pointer"
-                  >
-                    <Bell className="size-3.5 shrink-0 text-muted" strokeWidth={2} aria-hidden />
-                    Set alert or trigger
-                  </button>
-                </div>
-              )}
-            </div>
-            );
-          })()}
+          )}
         </div>
       )}
 
@@ -3273,24 +2892,22 @@ function Customise({
   );
 }
 
-export type InsightsTab = "dashboard" | "agent" | "benchmarks" | "ontology" | "monitors";
-/** The builder's tools, one "Advanced" tab for the owner and Team readers (pilot 12-02). */
-const ADVANCED_TABS: readonly InsightsTab[] = ["benchmarks", "ontology", "monitors"];
-/** The Advanced tabs that show SQL or source tables: for the owner and Team readers only. */
-const BUILDER_ONLY_TABS: readonly InsightsTab[] = ["benchmarks", "ontology"];
-const ADVANCED_TAB_LABELS: readonly [InsightsTab, string][] = [
-  ["benchmarks", "Accuracy checks"],
-  ["ontology", "Definitions"],
-  ["monitors", "Alerts"],
+export type InsightsTab = "dashboard" | "benchmarks" | "ontology" | "monitors";
+/** The builder's area (owner 12-02): one "Definitions" view for the owner and Team readers only,
+ * holding each measure's definition and SQL, the accuracy checks and the Knowledge Store. */
+const DEFINITION_TABS: readonly InsightsTab[] = ["ontology", "benchmarks"];
+const TAB_CLASS = "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer";
+const DEFINITION_TAB_LABELS: readonly [InsightsTab, string, string][] = [
+  ["ontology", "Measures", "Each agreed measure: what it counts, its SQL and the records it reads"],
+  ["benchmarks", "Accuracy checks", "Questions with known answers, run against the data to catch a wrong number"],
 ];
-/** What the tab in view is for, in one plain line, and how to add to it. */
+/** What the view in sight is for, in one plain line, and how to add to it. */
 export function tabHelp(tab: InsightsTab, mine: boolean): string {
-  if (tab === "agent") return "Agent mode: ask a why or what-next question and it looks at the numbers several ways, then writes a short report.";
   if (tab === "benchmarks") return "Questions with known answers, run against the data to catch a wrong number before anyone relies on it.";
-  if (tab === "ontology") return "How each number is worked out and which records it reads.";
-  if (tab === "monitors") return "Rules that tell you when a number crosses a line you set. Add one with New alert.";
+  if (tab === "ontology") return "How each number is worked out, the SQL behind it and which records it reads.";
+  if (tab === "monitors") return "Alerts tell you when a number crosses a line you set, and what they found. Add one with New trigger.";
   return mine
-    ? "The charts you keep, read fresh from your systems. Add one from All charts with Add a chart, or ask for a new one below."
+    ? "The charts you keep, read fresh from your systems. Add one from All charts with Add a chart, or ask a question and pin its chart."
     : "Every chart the Workbench can draw, by area. Add any of them to My charts.";
 }
 
@@ -3345,9 +2962,9 @@ export function InsightsDashboard({
     return onViewingAs(() => setViewing(!!viewingAs()));
   }, []);
   const advanced = !viewing && authState.status === "signed-in" && isOpsReader(authState.me);
-  // Definitions and Accuracy checks show the SQL and the source tables: the owner and Team
-  // readers only. Anyone else asking for them (a drawer button, a link) lands on Alerts.
-  const activeTab: InsightsTab = !advanced && BUILDER_ONLY_TABS.includes(requestedTab) ? "monitors" : requestedTab;
+  // Definitions (measures with their SQL, accuracy checks) are the owner's and Team readers' only;
+  // anyone else asking for them (a link, a drawer button) sees their charts.
+  const activeTab: InsightsTab = !advanced && DEFINITION_TABS.includes(requestedTab) ? "dashboard" : requestedTab;
   const [createInsightOpen, setCreateInsightOpen] = useState(false);
   const [portedTile, setPortedTile] = useState<InsightsPortPayload | null>(null);
   const handledPortRef = useRef(false);
@@ -3367,7 +2984,6 @@ export function InsightsDashboard({
     setCreateTriggerOpen(true);
   }, []);
   const [askOpen, setAskOpen] = useState(false);
-  const [decisionBotOpen, setDecisionBotOpen] = useState(false);
   const measureChecks = useMemo(
     () => new Map((list.measures ?? []).flatMap((m) => (m.checked ? [[m.id, m.checked] as const] : []))),
     [list.measures],
@@ -3388,12 +3004,17 @@ export function InsightsDashboard({
   const handleGeniePrompt = useCallback((prompt: string, mode: GenieMode) => {
     handleGenieModeChange(mode);
     setQueuedAskPrompt({ id: Date.now(), text: prompt, mode });
-    if (mode === "agent") {
-      setActiveTab("agent");
-    } else {
-      setAskOpen(true);
-    }
+    setActiveTab("dashboard");
+    setAskOpen(true);
   }, [handleGenieModeChange]);
+  const [boxSeed, setBoxSeed] = useState<{ id: number; text: string } | null>(null);
+  const askAboutChart = useCallback((text: string, run: boolean) => {
+    if (run) handleGeniePrompt(text, genieMode);
+    else {
+      setActiveTab("dashboard");
+      setBoxSeed({ id: Date.now(), text });
+    }
+  }, [handleGeniePrompt, genieMode]);
   const dimensionsByMeasure = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const m of list.measures ?? []) {
@@ -3949,9 +3570,10 @@ export function InsightsDashboard({
 
   return (
     <AdvancedCtx.Provider value={advanced}>
+    <AskAboutCtx.Provider value={askAboutChart}>
     <MeasureChecksContext.Provider value={measureChecks}>
     <div ref={gridContainerRef} className="mx-auto w-full max-w-[1680px] space-y-4 text-[14px] leading-6">
-      {/* Single Unified h-12 Studio Header: Liquid Glass 4-Mode Switcher + Effortless Actions */}
+      {/* One header: the two views (and Definitions for builders), then the two things to do */}
       <div
         className="flex min-h-12 flex-wrap items-center justify-between gap-3 border-b border-border/80 pb-2"
         data-testid="insights-view-tabs"
@@ -3959,7 +3581,7 @@ export function InsightsDashboard({
         <div
           ref={tabsGlass}
           role="tablist"
-          aria-label="Analytics studio views"
+          aria-label="Chart views"
           className="liquid-glass-pill inline-flex items-center gap-0.5 overflow-x-auto rounded-lg p-0.5"
         >
           <button
@@ -3970,19 +3592,16 @@ export function InsightsDashboard({
               setActiveTab("dashboard");
               setActiveCategory("Canvas");
             }}
+            title="The charts you keep on this page"
             data-testid="tab-dashboard"
             className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "dashboard" && effectiveCategory === "Canvas"
-                ? "liquid-glass-active"
-                : "text-muted hover:text-fg",
+              TAB_CLASS,
+              activeTab === "dashboard" && effectiveCategory === "Canvas" ? "liquid-glass-active" : "text-muted hover:text-fg",
             )}
           >
             <LayoutGrid className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
             My charts
-            <span className="num text-[11px] opacity-75">
-              {canvasItems.length}
-            </span>
+            <span className="num text-[11px] opacity-75">{canvasItems.length}</span>
           </button>
           <button
             type="button"
@@ -3992,59 +3611,36 @@ export function InsightsDashboard({
               setActiveTab("dashboard");
               setActiveCategory("All");
             }}
+            title="Every chart the Workbench can draw, by area"
             data-testid="tab-all-views"
             className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "dashboard" && effectiveCategory !== "Canvas"
-                ? "liquid-glass-active"
-                : "text-muted hover:text-fg",
+              TAB_CLASS,
+              activeTab === "dashboard" && effectiveCategory !== "Canvas" ? "liquid-glass-active" : "text-muted hover:text-fg",
             )}
           >
             <Layers className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
             All charts
             <span className="num text-[11px] opacity-75">{visibleItems.length}</span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "agent"}
-            onClick={() => {
-              handleGenieModeChange("agent");
-              setActiveTab("agent");
-            }}
-            {...(activeTab !== "agent"
-              ? hoverPrefetchProps("insights-tab:agent", () => {
-                  void loadInsightsAsk();
-                })
-              : {})}
-            data-testid="tab-genie-agent"
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "agent" ? "liquid-glass-active" : "text-muted hover:text-fg",
-            )}
-          >
-            <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Agent
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={ADVANCED_TABS.includes(activeTab)}
-            onClick={() => setActiveTab(ADVANCED_TABS.includes(activeTab) ? activeTab : advanced ? "benchmarks" : "monitors")}
-            {...(!ADVANCED_TABS.includes(activeTab)
-              ? hoverPrefetchProps("insights-tab:benchmarks", () => {
-                  void loadBenchmarksPanel();
-                })
-              : {})}
-            data-testid="tab-advanced"
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              ADVANCED_TABS.includes(activeTab) ? "liquid-glass-active" : "text-muted hover:text-fg",
-            )}
-          >
-            <Network className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Advanced
-          </button>
+          {advanced && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={DEFINITION_TABS.includes(activeTab)}
+              onClick={() => setActiveTab(DEFINITION_TABS.includes(activeTab) ? activeTab : "ontology")}
+              {...(!DEFINITION_TABS.includes(activeTab)
+                ? hoverPrefetchProps("insights-tab:benchmarks", () => {
+                    void loadBenchmarksPanel();
+                  })
+                : {})}
+              title="How each number is defined, its SQL, the accuracy checks and what the question box knows (builders only)"
+              data-testid="tab-definitions"
+              className={cn(TAB_CLASS, DEFINITION_TABS.includes(activeTab) ? "liquid-glass-active" : "text-muted hover:text-fg")}
+            >
+              <Network className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
+              Definitions
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
@@ -4058,6 +3654,7 @@ export function InsightsDashboard({
               {...hoverPrefetchProps("insights-chunk:library", () => {
                 void loadWidgetLibraryDrawer();
               })}
+              title="Pick charts from All charts to keep on My charts"
               data-testid="open-widget-library"
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
             >
@@ -4065,86 +3662,84 @@ export function InsightsDashboard({
               Add a chart
             </button>
           )}
-          {activeTab !== "monitors" && <button
+          <button
             type="button"
-            onClick={() => setCreateTriggerOpen(true)}
-            {...hoverPrefetchProps("insights-chunk:trigger", () => {
-              void loadCreateTriggerModal();
-            })}
-            data-testid="new-trigger-btn"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
+            aria-pressed={activeTab === "monitors"}
+            onClick={() => setActiveTab(activeTab === "monitors" ? "dashboard" : "monitors")}
+            title="Your alerts: rules that tell you when a number crosses a line, and what they found"
+            data-testid="tab-alerts"
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+              activeTab === "monitors" ? "border-border bg-surface-2 text-fg" : "border-transparent text-muted hover:border-border hover:bg-hover hover:text-fg",
+            )}
           >
             <Bell className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Set alert
-          </button>}
+            Alerts
+          </button>
+        </div>
+      </div>
+
+      {DEFINITION_TABS.includes(activeTab) && (
+        <div className="flex flex-wrap items-center gap-1" data-testid="advanced-tabs">
+          <div role="tablist" aria-label="Definitions" className="flex flex-wrap items-center gap-1">
+            {DEFINITION_TAB_LABELS.map(([k, label, help]) => (
+              <button
+                key={k}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === k}
+                onClick={() => setActiveTab(k)}
+                title={help}
+                data-testid={`tab-${k}`}
+                className={cn(
+                  "inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer",
+                  activeTab === k ? "bg-surface-2 text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setGenieSpaceOpen(true)}
+            title="What the question box knows: each measure, the instructions it follows, a glossary and sample questions"
+            data-testid="genie-one-guide-btn"
+            className="inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
+          >
+            Knowledge Store{sessionInstruction.trim() ? " (instruction on)" : ""}
+          </button>
           <button
             type="button"
             onClick={() => setCreateInsightOpen(true)}
             {...hoverPrefetchProps("insights-chunk:create", () => {
               void loadCreateInsightModal();
             })}
+            title="Make a chart from a measure, a description or your own SQL, and save it"
             data-testid="new-chart-link"
-            className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-3 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 cursor-pointer"
+            className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-hover cursor-pointer"
           >
+            <Plus className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
             New chart
           </button>
         </div>
-      </div>
-
-      {ADVANCED_TABS.includes(activeTab) && (
-        <div role="tablist" aria-label="Advanced" className="flex flex-wrap items-center gap-1" data-testid="advanced-tabs">
-          {ADVANCED_TAB_LABELS.filter(([k]) => advanced || !BUILDER_ONLY_TABS.includes(k)).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === k}
-              onClick={() => setActiveTab(k)}
-              data-testid={`tab-${k}`}
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer",
-                activeTab === k ? "bg-surface-2 text-fg" : "text-muted hover:bg-hover hover:text-fg",
-              )}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
       )}
 
-      <p className="max-w-[90ch] text-[13px] leading-5 text-muted" data-testid="insights-tab-help">
-        {tabHelp(activeTab, effectiveCategory === "Canvas")}
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="max-w-[90ch] text-[13px] leading-5 text-muted" data-testid="insights-tab-help">
+          {tabHelp(activeTab, effectiveCategory === "Canvas")}
+        </p>
+      </div>
 
-      {(activeTab === "dashboard" || activeTab === "agent") && (
+      {activeTab === "dashboard" && (
         <GenieOneBar
           mode={genieMode}
           onModeChange={handleGenieModeChange}
           onSubmitPrompt={handleGeniePrompt}
-          onToggleDecisionBot={() => setDecisionBotOpen((v) => !v)}
-          onOpenGuide={() => setGenieSpaceOpen(true)}
-          decisionBotOpen={decisionBotOpen}
-          measures={list.measures ?? []}
-          sessionInstruction={sessionInstruction}
           roles={authState.status === "signed-in" && !viewing ? authState.me.roles : undefined}
           owner={authState.status === "signed-in" && !viewing ? authState.me.owner : undefined}
+          seed={boxSeed}
         />
-      )}
-
-      {/* Decision Bot (Neon): talk or type a decision; it asks the same Ask and starts the same
-          Assist jobs and drafts. Every reader (owner 12-02: no feature hidden for the pilot). */}
-      {decisionBotOpen && activeTab === "dashboard" && (
-        <div
-          className="rounded-xl border border-border-strong/70 bg-surface/65 p-4"
-          data-testid="insights-decision-bot-drawer"
-        >
-          <SafeBoundary label="Decision Bot">
-            <DecisionBotPanel
-              pathname="/insights"
-              pageContext={`Insights canvas (${canvasItems.map((i) => i.title).slice(0, 5).join(", ")})`}
-            />
-          </SafeBoundary>
-        </div>
       )}
 
       {askOpen && activeTab === "dashboard" && (
@@ -4163,21 +3758,7 @@ export function InsightsDashboard({
         </div>
       )}
 
-      {activeTab === "agent" ? (
-        <div className="rounded-xl border border-border/80 bg-surface/60 p-4 space-y-4" data-testid="genie-agent-workspace">
-          <SafeBoundary label="Genie Agent Mode">
-            <InsightsAsk
-              mode="agent"
-              customInstruction={sessionInstruction}
-              measures={list.measures ?? []}
-              advanced={advanced}
-              onPinned={onChanged}
-              queuedPrompt={queuedAskPrompt}
-              onConsumedPrompt={() => setQueuedAskPrompt(null)}
-            />
-          </SafeBoundary>
-        </div>
-      ) : activeTab === "benchmarks" ? (
+      {activeTab === "benchmarks" ? (
         <div data-testid="benchmarks-workspace">
           <BenchmarksPanel
             list={list}
@@ -4761,6 +4342,7 @@ export function InsightsDashboard({
       )}
     </div>
     </MeasureChecksContext.Provider>
+    </AskAboutCtx.Provider>
     </AdvancedCtx.Provider>
   );
 }
@@ -4787,12 +4369,12 @@ function CanvasMicroRow({ shown, spare, onLibrary, onClear }: { shown: number; s
       <span className="flex flex-wrap items-center gap-1">
         {latest && <span className="px-1.5 tabular-nums" title={formatDate(latest)}>Read {ago(latest)}</span>}
         {onClear && (
-          <button type="button" className="micro-act" data-testid="clear-canvas-btn" onClick={onClear}>
+          <button type="button" className="micro-act" data-testid="clear-canvas-btn" onClick={onClear} title="Take every chart off My charts (asks first, and can be undone)">
             <X className="size-3" strokeWidth={2} aria-hidden />
             Clear
           </button>
         )}
-        <button type="button" className="micro-act" disabled={busy} onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); window.setTimeout(() => setBusy(false), 20_000); }}>
+        <button type="button" className="micro-act" disabled={busy} title="Read every chart on this page again from your systems" onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); window.setTimeout(() => setBusy(false), 20_000); }}>
           <RotateCw className={cn("size-3", busy && "animate-spin")} strokeWidth={2} aria-hidden />
           {busy ? "Refreshing" : "Refresh all"}
         </button>
