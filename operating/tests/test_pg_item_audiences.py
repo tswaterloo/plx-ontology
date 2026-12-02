@@ -80,16 +80,21 @@ class FakeRuntime:
 
 
 class Base:
-    """The tools' item gate seam: ``_item_allowed`` is ``OntologyTools``'s own."""
+    """The tools' item gate seam: ``_item_allowed`` and the ``_item_decision`` it asks
+    (d1ae94e56b: a failing gate is told apart) are ``OntologyTools``'s own."""
 
     def __init__(self, gate) -> None:
         from operating.ontology_tools import OntologyTools
         self.item_gate = gate
         self.item_gate_scope = ("test-host",)
         self._allowed = OntologyTools._item_allowed
+        self._decision = OntologyTools._item_decision
 
     def _item_allowed(self, actor, handle):
         return self._allowed(self, actor, handle)
+
+    def _item_decision(self, actor, handle):
+        return self._decision(self, actor, handle)
 
 
 def _handles() -> dict[str, dict]:

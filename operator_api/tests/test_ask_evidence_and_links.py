@@ -201,9 +201,10 @@ class AskEvidenceTest(unittest.TestCase):
             self.assertIn("PO100432", by_h[bc_h]["title"])
 
             # Verify answer_payload attaches evidence cleanly
+            said = "Found 4 shipments, among them PO100432."
             run = simple_ask.SimpleRun(
-                text="Found 4 shipments.",
-                agent_text="Found 4 shipments.",
+                text=said,
+                agent_text=said,
                 unverified=[],
                 events=events,
                 seconds=1.2,
@@ -215,8 +216,117 @@ class AskEvidenceTest(unittest.TestCase):
             payload = simple_ask.answer_payload(
                 run, "Shipments?", "conv-1", 1200, "ans-1", state_dir=state
             )
-            self.assertEqual(len(payload.evidence), 4)
+            # what the answer stands on: the two documents it opened and the PO it names;
+            # the SharePoint search hit it never opened nor named is not in the chain
+            self.assertEqual(sorted(e.handle for e in payload.evidence),
+                             sorted([mail_h, att_h, bc_h]))
             self.assertEqual(payload.evidence[0].external_label, "Open in Outlook")
+            # an answer naming neither the PO nor the file keeps only what it opened:
+            # the chain of custody is what the answer stands on (12-02)
+            bare = simple_ask.SimpleRun(
+                text="Found 4 shipments.", agent_text="Found 4 shipments.", unverified=[],
+                events=events, seconds=1.2, stopped=False, failure=None, usage={},
+                as_of="2026-12-01T21:00:00Z")
+            got = simple_ask.answer_payload(bare, "Shipments?", "conv-1", 1200, "ans-2",
+                                            state_dir=state)
+            self.assertEqual(sorted(e.handle for e in got.evidence), sorted([mail_h, att_h]))
+
+
+class TeamsLinksOpenForTheReaderTest(unittest.TestCase):
+    """Owner 12-02: a Teams source in a Chain of Custody did not open. Teams opens a chat or
+    channel message only for the conversation's members, and the full reader sees every
+    captured chat: a link to a chat the reader is not in is dead. With a reader a Teams
+    message links only when the reader is among the members the capture read for its
+    conversation; otherwise it opens as our captured copy and ``no_link`` says why. The links
+    are Graph's own ``webUrl`` (chat: ``/l/message/<chatId>/<messageId>?context=chat``;
+    channel: ``groupId``, ``tenantId``, ``parentMessageId``)."""
+    ME, OTHER, THIRD = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002",
+                        "cccccccc-0000-4000-8000-000000000003")
+    CHAT = "19%3Aaaaaaaaa-0000-4000-8000-000000000001_bbbbbbbb-0000-4000-8000-000000000002%40unq.gbl.spaces"
+    THEIRS = "19%3Abbbbbbbb-0000-4000-8000-000000000002_cccccccc-0000-4000-8000-000000000003%40unq.gbl.spaces"
+    UNREAD = "19%3Ameeting_Zm9vYmFy%40thread.v2"
+    TEAM, CHANNEL = "dddddddd-0000-4000-8000-000000000004", "19%3Aops0000000000000000%40thread.tacv2"
+
+    def _store(self, root: Path) -> None:
+        def chat_url(chat: str, mid: str) -> str:
+            return (f"https://teams.microsoft.com/l/message/{chat}/{mid}"
+                    "?context=%7b%22contextType%22%3a%22chat%22%7d&tenantId=t")
+        rows = [
+            ("teams_chat", f"{self.CHAT}/conversation", {"participants": [{"id": self.ME}, {"id": self.OTHER}]}),
+            ("teams_chat", f"{self.CHAT}/1795709866565", {"original_url": chat_url(self.CHAT, "1795709866565")}),
+            ("teams_chat", f"{self.THEIRS}/conversation", {"participants": [{"id": self.OTHER}, {"id": self.THIRD}]}),
+            ("teams_chat", f"{self.THEIRS}/1796075281282", {"original_url": chat_url(self.THEIRS, "1796075281282")}),
+            # a conversation whose membership the capture did not read
+            ("teams_chat", f"{self.UNREAD}/1796000000000", {"original_url": chat_url(self.UNREAD, "1796000000000")}),
+            ("teams_channel", f"{self.TEAM}/{self.CHANNEL}/conversation",
+             {"participants": [{"id": self.ME.upper()}], "participants_basis": "team_members"}),
+            ("teams_channel", f"{self.TEAM}/{self.CHANNEL}/1796222284814", {"original_url": (
+                f"https://teams.microsoft.com/l/message/{self.CHANNEL}/1796222284814?groupId={self.TEAM}"
+                "&tenantId=t&createdTime=1796222284814&parentMessageId=1796222284814")}),
+        ]
+        (root / "teams-capture").mkdir(parents=True)
+        with sqlite3.connect(root / "teams-capture" / "capture.db") as c:
+            c.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, kind TEXT, path TEXT, "
+                      "payload TEXT, superseded_at TEXT)")
+            for i, (kind, path, row) in enumerate(rows, 1):
+                c.execute("INSERT INTO versions VALUES (?, ?, ?, ?, NULL)",
+                          (i, kind, path, json.dumps({"row": row})))
+
+    def test_a_teams_link_only_for_a_member_else_the_copy_says_why(self) -> None:
+        mine = f"teams-chat://{self.CHAT}/1795709866565@c7f46f0e7f4f3f3b-642024"
+        theirs = f"teams-chat://{self.THEIRS}/1796075281282@c7f46f0e7f4f3f3b-643190"
+        unread = f"teams-chat://{self.UNREAD}/1796000000000@v1"
+        channel = f"teams-channel://{self.TEAM}/{self.CHANNEL}/1796222284814@v1"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self._store(state)
+            # a stored link carried in the row's fields is the same dead link: never taken unchecked
+            items = [{"handle": mine}, {"handle": theirs, "fields": {"original_url": "https://teams.microsoft.com/l/x"}},
+                     {"handle": unread}, {"handle": channel}]
+            reader = source_links.LinkReader(mailboxes=frozenset({self.ME}))
+            got = source_links.resolve_external_links_batch(items, state_dir=state, reader=reader)
+            self.assertEqual(sorted(got), sorted([mine, channel]))
+            self.assertTrue(got[mine][0].startswith(f"https://teams.microsoft.com/l/message/{self.CHAT}/1795709866565?"))
+            self.assertIn("%22chat%22", got[mine][0])
+            self.assertEqual(got[mine][1], "Open in Teams")
+            self.assertIn("parentMessageId=1796222284814", got[channel][0])
+            self.assertIn(f"groupId={self.TEAM}", got[channel][0])
+            not_in = source_links.no_link_reason(theirs, "Teams", reader=reader)
+            self.assertIn("You are not in this Teams chat", not_in)
+            self.assertIn("captured copy", not_in)
+            self.assertIn("are not known", source_links.no_link_reason(unread, "Teams", reader=reader))
+
+            # a reader whose account is unknown gets no link that may be dead; one in the other chat does
+            nobody = source_links.LinkReader(mailboxes=frozenset())
+            self.assertEqual(source_links.resolve_external_links_batch(items, state_dir=state, reader=nobody), {})
+            self.assertIn("not known here", source_links.no_link_reason(mine, "Teams", reader=nobody))
+            other = source_links.LinkReader(mailboxes=frozenset({self.THIRD}))
+            self.assertEqual(sorted(source_links.resolve_external_links_batch(items, state_dir=state, reader=other)),
+                             [theirs])
+            self.assertIn("not a member of this Teams channel's team",
+                          source_links.no_link_reason(channel, "Teams", reader=other))
+
+    def test_the_chain_of_custody_names_the_sender_and_says_why_a_chat_has_no_link(self) -> None:
+        theirs = f"teams-chat://{self.THEIRS}/1796075281282@c7f46f0e7f4f3f3b-643190"
+        party = json.dumps({"display_name": "Morgan Lee", "id": self.OTHER, "kind": "user"})
+        events = [{"name": "plx.sql", "result": json.dumps({
+            "views": ["teams_messages"], "columns": ["created_at", "sender", "said", "handle"],
+            "rows": [{"cite": "sql://abc#row=0",
+                      "cells": ["2026-11-30T21:48:01Z", party, "We publish bridge updates to Sandbox2.", theirs]}]})},
+                  {"name": "plx.open", "result": json.dumps({"opened": [{
+                      "citation": theirs, "text": {"untrusted_text": "We publish bridge updates to Sandbox2."}}]})}]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self._store(state)
+            items = ask_evidence.evidence_items(
+                events, state_dir=state, answer_text="Alex said they publish bridge updates to Sandbox2.",
+                reader=source_links.LinkReader(mailboxes=frozenset({self.ME})))
+        (item,) = [it for it in items if it["handle"] == theirs]
+        self.assertEqual(item["who"], "Morgan Lee")
+        self.assertNotIn("display_name", json.dumps(item))
+        self.assertIsNone(item["external_url"])
+        self.assertIn("You are not in this Teams chat", item["no_link"])
+        self.assertTrue(item["open_url"].startswith("/source?handle="))
 
 
 class OpenRefsAndMailAttachmentsTest(unittest.TestCase):

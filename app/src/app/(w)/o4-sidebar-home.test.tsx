@@ -77,7 +77,7 @@ vi.mock("@/lib/api", async (orig) => {
   };
 });
 
-import { WShell } from "./shell";
+import { isAllowedInViewAs, WShell } from "./shell";
 import WHome from "./page";
 import { clearSidebarPins, pinToSidebar } from "@/lib/sidebar-pins";
 import { clearSavedFor, setSavedUser } from "@/lib/saved";
@@ -135,6 +135,11 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
     expect(within(navEl).queryByRole("link", { name: "Meetings" })).toBeNull();
     expect(within(navEl).queryByRole("link", { name: "Documents" })).toBeNull();
     expect(within(navEl).getByRole("link", { name: "Team" })).toHaveAttribute("href", "/team");
+    // one flat list (pilot 12-02): no section header over a single item; no Records list (owner 12-02)
+    expect(within(navEl).queryByRole("link", { name: "Records" })).toBeNull();
+    expect(within(navEl).queryByRole("link", { name: "Data" })).toBeNull();
+    expect(navEl.querySelector("[data-group=\"people\"], [data-group=\"admin\"]")).toBeNull();
+    expect(within(navEl).queryByText("People")).toBeNull();
 
     const searchBtn = within(navEl).getByTestId("sidebar-search-trigger");
     expect(searchBtn).toHaveTextContent("Search orders, suppliers, files...");
@@ -185,5 +190,53 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
 
     // Sheet footer also links directly to Weekly review
     expect(screen.getByTestId("full-week-weekly-review")).toHaveAttribute("href", "/meetings?view=weekly");
+  });
+
+  it("drops Records, Purchasing, Projects, Files and Schedule from the sidebar, positions toasts top-right, and allows a PO's own page in View-As", async () => {
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+
+    const navEl = await screen.findByRole("navigation", { name: "Workbench" });
+    for (const gone of ["Records", "Purchasing", "Files", "Schedule", "Projects"]) expect(within(navEl).queryByRole("link", { name: gone })).toBeNull();
+
+    const toastHost = screen.getByTestId("shell-toast-host");
+    expect(toastHost.className).toContain("top-4");
+    expect(toastHost.className).not.toContain("bottom-6");
+
+    expect(isAllowedInViewAs("/po/100412", null)).toBe(true);
+    expect(isAllowedInViewAs("/source", null)).toBe(true);
+    expect(isAllowedInViewAs("/assist", "waiting")).toBe(true);
+    expect(isAllowedInViewAs("/team", null)).toBe(false);
+    expect(isAllowedInViewAs("/ops", null)).toBe(false);
+    expect(isAllowedInViewAs("/ask", null)).toBe(false);
+  });
+
+  it("opens search on a ?find= address (an old Records, Files or Projects link) and drops the param", async () => {
+    Element.prototype.scrollIntoView = () => undefined; // cmdk scrolls its selected row into view
+    window.history.replaceState(null, "", "/ask?find=COA%20glycerin");
+    nav.path = "/ask";
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    const box = await screen.findByRole("combobox", { name: "Search or ask" });
+    expect((box as HTMLInputElement).value).toBe("COA glycerin");
+    expect(window.location.search).toBe("");
+  });
+
+  it("does not open search on a plain Ask address", async () => {
+    window.history.replaceState(null, "", "/ask");
+    nav.path = "/ask";
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    await screen.findByRole("navigation", { name: "Workbench" });
+    expect(screen.queryByRole("combobox", { name: "Search or ask" })).toBeNull();
   });
 });

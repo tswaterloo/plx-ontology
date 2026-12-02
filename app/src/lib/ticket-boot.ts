@@ -37,12 +37,6 @@ export const EARLY_ROUTE_READS: Readonly<Record<string, string>> = {
   "/data-health": "/api/trust",
   "/memory": "/api/memory",
   "/meetings": "/api/brief/meetings",
-  "/records": "/api/records/views",
-  "/orders": "/api/records/list?view=purchase_orders&q=&offset=0&facets=true&sort=days_late&direction=desc",
-  "/customers": "/api/records/list?view=customers&q=&offset=0&facets=true",
-  "/suppliers": "/api/records/list?view=suppliers&q=&offset=0&facets=true",
-  "/products": "/api/records/list?view=products&q=&offset=0&facets=true",
-  "/more": "/api/records/list?view=sales_invoices&q=&offset=0&facets=true",
   "/activity": "/api/actions/log",
   "/team": "/api/team",
 };

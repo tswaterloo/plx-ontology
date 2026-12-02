@@ -34,6 +34,7 @@ import datetime as dt
 from collections import Counter
 from typing import Any, Iterable, Mapping, Sequence
 
+from operating.pg import lineage_apply
 from operating.pg import swap_lock
 
 UNREADABLE = "*search-store-unreadable*"   # operating/pg/door.py's token: documents unresolved
@@ -322,8 +323,9 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                           f"rows) SELECT %s, access_class, col_class, count(*) FROM {S}.{nxt} "
                           "GROUP BY 2, 3", (name,))
             rows = write.execute(f"SELECT count(*) FROM {S}.{nxt}").fetchone()[0]
-            write.execute(f"DELETE FROM {S}.lineage WHERE view = %s", (name,))
-            write.execute(f"INSERT INTO {S}.lineage ({lcols}) SELECT {lcols} FROM {S}.{lin}")
+            # only the rows that differ move (lineage_apply): a whole DELETE + INSERT left
+            # the view's old lineage dead and wrote both copies to WAL on every build
+            lineage_apply.apply(write, S, name, f"{S}.{lin}")
             write.execute(f"DROP TABLE {S}.{lin}")
             write.execute(
                 f"INSERT INTO {S}.state (view, built_at, digest, rows, seconds, notes) "

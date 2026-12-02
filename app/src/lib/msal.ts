@@ -30,6 +30,40 @@ let redirecting = false;
 const SILENT_TOKEN_TIMEOUT_MS = 3000;
 const TOKEN_SKEW_MS = 60_000;
 
+const HINT_KEY = "plx.entra.login_hint";
+
+/** The work account this browser last signed in with (its sign-in name, not a secret): kept
+ *  across tabs and sign-outs so the next sign-in goes straight to it. */
+export function knownLoginHint(): string | null {
+  try {
+    const v = typeof window === "undefined" ? null : window.localStorage.getItem(HINT_KEY);
+    return v && v.includes("@") ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLoginHint(account: AccountInfo | null): void {
+  try {
+    if (account?.username && typeof window !== "undefined") window.localStorage.setItem(HINT_KEY, account.username);
+  } catch {
+    // storage restricted: the next sign-in shows the picker
+  }
+}
+
+/** The redirect request for a sign-in: with a known account (and no request to switch) it
+ *  names that account, so Microsoft signs in silently when its session is live; with none, or
+ *  when the person chose to switch, it shows the account picker. */
+export function signInRequest(
+  scopes: string[],
+  next: string,
+  hint: string | null,
+  switchAccount: boolean,
+): { scopes: string[]; state: string; prompt?: string; loginHint?: string } {
+  if (hint && !switchAccount) return { scopes, state: next, loginHint: hint };
+  return { scopes, state: next, prompt: "select_account" };
+}
+
 export interface EntraStart {
   account: AccountInfo | null;
   /** Where to go after a sign-in redirect completed (a same-origin path), if any. */
@@ -128,6 +162,7 @@ export async function startEntra(raw: EntraConfig): Promise<EntraStart> {
   }
   const account = result?.account ?? pca.getActiveAccount() ?? pca.getAllAccounts()[0] ?? null;
   if (account) pca.setActiveAccount(account);
+  rememberLoginHint(account);
   return { account, next: result?.state ?? null };
 }
 
@@ -191,14 +226,17 @@ export async function entraToken(): Promise<string | null> {
   return tokenInFlight;
 }
 
-export async function entraSignIn(next: string): Promise<void> {
+/** ``switchAccount``: show the account picker even when an account is known. */
+export async function entraSignIn(next: string, switchAccount = false): Promise<void> {
   if (!pca) throw Object.assign(new Error("entra not configured"), { code: "microsoft_sign_in_failed" });
   cachedToken = null;
   redirecting = true;
   clearMsalInteractionStatus();
   removeStaleMsalIframes();
   try {
-    await pca.loginRedirect({ scopes, state: next, prompt: "select_account" });
+    const known = pca.getActiveAccount() ?? pca.getAllAccounts()[0] ?? null;
+    const hint = known?.username || knownLoginHint();
+    await pca.loginRedirect(signInRequest(scopes, next, hint, switchAccount));
   } catch (e) {
     redirecting = false;
     throw e;

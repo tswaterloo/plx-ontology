@@ -128,13 +128,28 @@ def is_question(sentence: str) -> bool:
     return words[0] in AUX and len(words) > 1 and words[1] in SUBJ
 
 
+def _dated(tok: str) -> bool:
+    """A year or a day written as numbers: never a record's identifier."""
+    return bool(re.fullmatch(r"(19|20)\d\d", tok) or re.fullmatch(r"\d{1,2}[-/]\d{1,2}([-/]\d{2,4})?", tok))
+
+
 def id_tokens(text: str) -> list[str]:
+    """The identifier tokens of ``text``. An amount (a number after a currency sign, or with a
+    decimal part: "$1539.35") and a year or date are never one, also when a word runs into
+    it ("coded 2024": 12-02 watch, two finance items whose truth was a supplier invoice
+    numbered like the amount or the year the question named)."""
     out = []
-    for m in ID_TOKEN.finditer(text or ""):
+    text = text or ""
+    for m in ID_TOKEN.finditer(text):
         raw = m.group(1)
-        if re.fullmatch(r"(19|20)\d\d", raw) or re.fullmatch(r"\d{1,2}[-/]\d{1,2}([-/]\d{2,4})?", raw):
+        start, end = m.span(1)
+        if text[start - 1:start] in ("$", "€", "£") or re.match(r"[.,]\d", text[end:end + 2]) \
+                or re.search(r"\d[.,]$", text[max(0, start - 2):start]):
             continue
-        out += [raw.replace(" ", ""), raw.replace(" ", "-")] + ([raw.split(" ", 1)[1]] if " " in raw else [])
+        tail = raw.split(" ", 1)[1] if " " in raw else None
+        if _dated(raw) or (tail is not None and _dated(tail)):
+            continue
+        out += [raw.replace(" ", ""), raw.replace(" ", "-")] + ([tail] if tail else [])
     return list(dict.fromkeys(out))
 
 

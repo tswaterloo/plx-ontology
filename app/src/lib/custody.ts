@@ -122,8 +122,14 @@ function markOfTitle(title: string, track: Track): MarkKind {
   return track === "Email" || track === "Teams" ? "message" : "record";
 }
 
-/** The chain of custody of an order page, or null when it has fewer than two dated events. */
-export function custodyOf(obj: ObjectPage, now: Date = new Date()): Custody | null {
+/** The chain of custody of an order page, or null when it has fewer than two dated events.
+ * `extra`: the steps its mail states (`custodyExtra` of `/api/po/lifecycle`), drawn on the same
+ * line: a message the page already shows is not drawn twice. */
+export function custodyOf(
+  obj: ObjectPage,
+  now: Date = new Date(),
+  extra: { events: CustodyEvent[]; promises: Promise_[] } = { events: [], promises: [] },
+): Custody | null {
   // "today" is the day the data is as of when that is earlier (a record read last week is
   // late by the days up to that read, as its page says), else the calendar day
   const asOf = dayOf(obj.freshness?.as_of);
@@ -177,6 +183,16 @@ export function custodyOf(obj: ObjectPage, now: Date = new Date()): Custody | nu
     const track: Track = l.kind === "email" ? "Email" : "Teams";
     push({ id: `l${i}`, day, at: l.at!, track, mark: "message", title: l.label, detail: null, source: l.source });
   }
+  // what the mail states (sent, acknowledged, the supplier's date, shipped, delivered, invoiced):
+  // a step read from a message the page lists already replaces that plain message mark
+  for (const e of extra.events) {
+    const h = e.source?.handle;
+    const plain = h ? events.findIndex((x) => x.source?.handle === h && x.mark === "message") : -1;
+    if (plain >= 0 && e.mark !== "message") events.splice(plain, 1);
+    if (h && events.some((x) => x.source?.handle === h && x.mark === e.mark)) continue;
+    events.push(e);
+  }
+  for (const p of extra.promises) if (!promises.some((q) => q.day === p.day && q.promised === p.promised)) promises.push(p);
   // the order's own date ("Order date: Mar 28, 2026"), when no step says when it was placed
   if (!events.some((e) => e.mark === "issued")) {
     const f = (obj.facts ?? []).find((x) => /^(?:order|document) date\b/i.test(x.text));

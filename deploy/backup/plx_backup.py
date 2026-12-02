@@ -969,7 +969,7 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                 # -d names only the throwaway database (no secret); the rest is in the env.
                 try:
                     with reader(dump) as plain:
-                        subprocess.run([_pg_bin("pg_restore"), "--exit-on-error", "--no-owner",
+                        subprocess.run([_pg_bin("pg_restore"), "--exit-on-error", "--no-owner", "--no-tablespaces",
                                         "-d", db], check=True, stdin=plain, env=_pg_env(target))
                 except subprocess.CalledProcessError as exc:
                     problems.append(f"restore_failed:pg_restore exited {exc.returncode}")

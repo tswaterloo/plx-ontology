@@ -255,7 +255,7 @@ export function CreateInsightModal({
   initialTitle = "",
   initialSql = "",
   initialChartKind,
-  destinationLabel = "My canvas",
+  destinationLabel = "My charts",
   allowPinToHome = false,
   onOpenTrigger,
 }: CreateInsightModalProps) {
@@ -628,10 +628,10 @@ export function CreateInsightModal({
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="min-w-0">
             <h2 className="font-display text-[16px] font-semibold tracking-[-0.02em] text-fg">
-              Build anything for {targetDestinationText}
+              New chart for {targetDestinationText}
             </h2>
             <p className="mt-0.5 text-[12.5px] text-muted">
-              Ask for any metric, chart, or table in plain English, or pick from governed measures.
+              Describe the chart in your own words, or pick one of the numbers the Workbench already works out.
             </p>
           </div>
           <button
@@ -666,7 +666,7 @@ export function CreateInsightModal({
               )}
             >
               <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-              Custom with AI
+              Describe it
             </button>
             <button
               type="button"
@@ -682,14 +682,14 @@ export function CreateInsightModal({
                 mode === "measure" ? "liquid-glass-active" : "text-muted hover:text-fg",
               )}
             >
-              Governed measures
+              Pick a number
             </button>
           </div>
 
           {allowPinToHome && (
             <div className="flex items-center gap-1" role="group" aria-label="Pin destination" data-testid="create-insight-destination">
               {([
-                ["canvas", "My canvas", LayoutGrid],
+                ["canvas", "My charts", LayoutGrid],
                 ["home", "Home", Home],
                 ["both", "Both", Plus],
               ] as const).map(([id, label, Icon]) => {
@@ -739,7 +739,7 @@ export function CreateInsightModal({
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder="Search Finance, Sales, Purchasing, Operations, or Quality measures"
-                    aria-label="Search governed measures"
+                    aria-label="Search numbers"
                     data-testid="create-insight-search"
                     className="min-w-0 flex-1 bg-transparent text-fg outline-none focus-visible:outline-none placeholder:text-faint"
                   />
@@ -811,7 +811,7 @@ export function CreateInsightModal({
                                     {alreadyOnCanvas && (
                                       <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ok">
                                         <Check className="size-3" strokeWidth={2.2} aria-hidden />
-                                        On canvas
+                                        In My charts
                                       </span>
                                     )}
                                   </div>
@@ -884,7 +884,7 @@ export function CreateInsightModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-strong bg-surface/60 px-3 py-2.5">
                   <div className="min-w-0">
                     <div className="text-[11px] font-medium uppercase tracking-[0.04em] text-ok">
-                      Instant live tile available
+                      Already a chart
                     </div>
                     <div className="truncate text-[13px] font-medium text-fg">{instantMatch.title}</div>
                   </div>
@@ -897,7 +897,7 @@ export function CreateInsightModal({
                     className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90 cursor-pointer"
                   >
                     <Plus className="size-3" strokeWidth={2.2} aria-hidden />
-                    Add live tile
+                    Add it
                   </button>
                 </div>
               )}
@@ -969,7 +969,7 @@ export function CreateInsightModal({
 
             <div className="space-y-3 sm:col-span-5">
               <div className="space-y-1.5">
-                <div className="text-[11.5px] font-medium text-muted">Canvas width</div>
+                <div className="text-[11.5px] font-medium text-muted">Width</div>
                 <div className="flex items-center gap-1" role="group" aria-label="Canvas width preset">
                   {WIDTH_PRESETS.map((preset) => {
                     const active = widthPreset === preset.id;

@@ -43,11 +43,17 @@ MAX_WORKSPACES = _max_workspaces_default()
 _LIBC_TRIM: Any = None
 
 
-def trim_allocator() -> bool:
-    """Reclaim freed Python cycles and return idle glibc arena pages to the OS.
-    Best-effort no-op on non-glibc platforms."""
+def trim_allocator(collect: bool = True) -> bool:
+    """Return idle glibc arena pages to the OS, after reclaiming freed Python cycles when
+    ``collect``. Best-effort no-op on non-glibc platforms.
+
+    A full ``gc.collect()`` holds the GIL while it walks every object: on the API's main
+    process (2.6 GB, 166 threads) that stalled every request ~1.1-1.7 s once a minute (12-01,
+    /api/health probed every 250 ms: the stalls 61-62 s apart, py-spy --gil on this line) and
+    far longer when the heap was in swap. ``malloc_trim`` itself releases the GIL (ctypes)."""
     global _LIBC_TRIM
-    gc.collect()
+    if collect:
+        gc.collect()
     try:
         if _LIBC_TRIM is None:
             libc = ctypes.CDLL("libc.so.6")
@@ -63,6 +69,23 @@ def trim_allocator() -> bool:
     except Exception:  # noqa: BLE001 - non-glibc or unavailable
         _LIBC_TRIM = False
     return False
+
+
+# The API main process returns idle arena pages once it is past this size (``periodic_trim``).
+TRIM_FLOOR_MB = 1536
+
+
+def periodic_trim(memory: Callable[[], Optional[int]]) -> bool:
+    """The API main process's once-a-minute memory pass: past ``TRIM_FLOOR_MB``, idle arena
+    pages go back to the OS. No forced full collection: that froze every request thread
+    (``trim_allocator``); Python's own generational collector still reclaims cycles."""
+    used = memory()
+    if used is None or used < TRIM_FLOOR_MB:
+        return False
+    trim_allocator(collect=False)
+    return True
+
+
 MAX_FACTS = 12
 # The late purchase orders Home lists and the late-list answer names: one limit, one list.
 LATE_LIST_LIMIT = MAX_FACTS

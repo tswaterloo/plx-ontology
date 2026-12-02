@@ -105,8 +105,14 @@ export type Segment = { kind: "text"; text: string } | { kind: "table"; head: st
 const MD_TABLE_ROW = /^\s*\|.*\|\s*$/;
 const MD_TABLE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
+// a line break the answer wrote inside a cell as HTML (<br>, <br/>) is a line break, never shown as text
 function tableCells(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.replace(/\s*<br\s*\/?>\s*/gi, "\n").trim());
 }
 
 /** Pure: the answer's text with each Markdown table (header row, rule row, body rows) taken out as a table. */

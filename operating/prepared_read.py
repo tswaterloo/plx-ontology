@@ -51,8 +51,10 @@ class Unreadable(Exception):
 
 def _bc_label(entity: str) -> str:
     return {"salesOrders": "Sales order", "purchaseOrders": "Purchase order",
+            "salesQuotes": "Sales quote",
             "customers": "Customer", "vendors": "Vendor", "salesOrderLines": "Sales line",
-            "purchaseOrderLines": "Purchase line"}.get(entity, entity)
+            "purchaseOrderLines": "Purchase line",
+            "salesQuoteLines": "Sales quote line"}.get(entity, entity)
 
 
 class SystemReader:

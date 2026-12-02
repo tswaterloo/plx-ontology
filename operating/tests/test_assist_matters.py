@@ -70,7 +70,7 @@ class Matters(unittest.TestCase):
         p.execute("DROP SCHEMA IF EXISTS assist CASCADE; DROP SCHEMA IF EXISTS biz CASCADE; "
                   "DROP SCHEMA IF EXISTS ontology CASCADE; CREATE SCHEMA biz; CREATE SCHEMA "
                   "ontology")
-        for stmt in ar.ddl():
+        for stmt in ar.ddl() + ar.several():
             p.execute(stmt)
         p.execute((MIGRATIONS_DIR / "0063_assist_work.sql").read_text(encoding="utf-8"))
         self.biz_tables()
@@ -185,6 +185,146 @@ class Matters(unittest.TestCase):
         self.cycle()
         self.assertEqual([r[3] for r in self.matters()], ["open"])       # no age closes it
 
+    def test_an_open_ask_closes_only_when_two_readings_agree_it_asks_nothing(self):
+        """12-02: the rubric changed (cold pitches, invitations, personal mail) and the open
+        matters' messages are read again (``reread``). One reading can miss an ask or name
+        another person (10 of 44 genuine asks on one re-read), so a matter closes only when a
+        second reading, made after the first said so, agrees; a second reading that finds the
+        ask keeps it open. A person's reminder to themselves stays theirs."""
+        t0 = NOW - dt.timedelta(hours=5)
+        hs = {}
+        for t in ("pitch", "flip", "own", "real"):
+            hs[t] = self.mail(t, OUT, ["ann@ours.example"], at=t0)
+            self.read(hs[t], thread=t, actor=ANN, at=t0)
+        self.pg.execute("UPDATE assist.readings SET sender_person = %s WHERE message_key = %s",
+                        (ANN, hs["own"]))                       # Ann's note to herself
+        self.cycle()
+        open_now = lambda: {r[2]: r[3:5] for r in self.matters("conversation") if r[0] == ANN}
+        self.assertEqual({k: v[0] for k, v in open_now().items()},
+                         dict.fromkeys(("pitch", "flip", "own", "real"), "open"))
+        self.assertEqual(ar.reread(self.pg), 4)
+        self.cycle()                     # marked, not read yet: nothing changes
+        self.assertEqual({v[0] for v in open_now().values()}, {"open"})
+
+        def reading(key, needs, actor):
+            self.pg.execute("UPDATE assist.readings SET read_ver = %s, needs_act = %s, "
+                            "actor_person = %s, read_at = clock_timestamp() "
+                            "WHERE message_key = %s", (ar.READ_VER, needs, actor, key))
+        reading(hs["pitch"], False, None)
+        reading(hs["flip"], True, BOB)    # this reading names someone else
+        reading(hs["own"], True, ANN)
+        reading(hs["real"], True, ANN)
+        self.cycle()                     # one reading says no ask: still open, read again
+        self.assertEqual({k: v[0] for k, v in open_now().items()},
+                         dict.fromkeys(("pitch", "flip", "own", "real"), "open"))
+        due = {k for (k,) in self.pg.execute(
+            "SELECT message_key FROM assist.readings WHERE read_ver < %s", (ar.READ_VER,))}
+        self.assertEqual(due, {hs["pitch"], hs["flip"]})
+        reading(hs["pitch"], False, None)  # the second reading agrees
+        reading(hs["flip"], True, ANN)     # the second reading finds Ann's ask
+        self.cycle()
+        got = open_now()
+        self.assertEqual(got["pitch"], ("done", "not_asked_on_two_readings"))
+        self.assertEqual(got["flip"], ("open", None))
+        # flip's mark was cleared by its asking reading: one later "asks nothing" only marks it
+        # again and has it read again, it never closes it alone
+        self.cycle()
+        reading(hs["flip"], False, None)
+        self.cycle()
+        self.assertEqual(open_now()["flip"], ("open", None))
+        reading(hs["flip"], False, None)
+        self.cycle()
+        self.assertEqual(open_now()["flip"], ("done", "not_asked_on_two_readings"))
+        self.assertEqual(got["own"], ("open", None))
+        self.assertEqual(got["real"], ("open", None))
+
+    def test_a_message_asking_several_people_is_on_each_ones_list(self):
+        # 12-02 judge: every recall miss was a mail asking several people read as one's
+        t0 = NOW - dt.timedelta(hours=3)
+        h = self.mail("t9", OUT, ["ann@ours.example", "bob@ours.example"], at=t0)
+        self.read(h, thread="t9", actor=ANN, at=t0)
+        self.pg.execute("UPDATE assist.readings SET also_persons = %s WHERE message_key = %s", ([BOB], h))
+        self.cycle()
+        self.assertEqual([(r[0], r[2], r[3]) for r in self.matters("conversation")],
+                         [(ANN, "t9", "open"), (BOB, "t9", "open")])
+        # each item closes by its own rule: Bob's by his reply, Ann's as answered for her in the
+        # thread (a colleague wrote back to the person who asked)
+        self.mail("t9", "bob@ours.example", [OUT], box=BOB, at=t0 + dt.timedelta(hours=1))
+        self.cycle()
+        self.assertEqual([(r[0], r[3], r[4]) for r in self.matters("conversation")],
+                         [(ANN, "done", "answered_in_thread"), (BOB, "done", "owner_acted")])
+
+    def test_a_later_message_answering_the_ask_closes_it(self):
+        # 12-02: DHL's thanks for the HS code left Ross's matter open
+        t0 = NOW - dt.timedelta(hours=4)
+        h1 = self.mail("t8", OUT, ["ann@ours.example"], at=t0)
+        self.read(h1, thread="t8", actor=ANN, at=t0)
+        self.cycle()
+        later = t0 + dt.timedelta(hours=1)
+        h2 = self.mail("t8", "dhl@carrier.example", [OUT], at=later)
+        self.read(h2, thread="t8", actor=None, at=later, needs=False, summary="Thanks for the HS code")
+        self.cycle()
+        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("open", None)])  # not read as answering
+        self.pg.execute("UPDATE assist.readings SET answers_earlier = true WHERE message_key = %s", (h2,))
+        self.cycle()
+        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("done", "answered_later")])
+        # a later message that answers one thing but asks again does not close it
+        t1 = NOW - dt.timedelta(hours=2)
+        h3 = self.mail("t7", OUT, ["ann@ours.example"], at=t1)
+        self.read(h3, thread="t7", actor=ANN, at=t1)
+        h4 = self.mail("t7", OUT, ["ann@ours.example"], at=t1 + dt.timedelta(minutes=5))
+        self.read(h4, thread="t7", actor=None, at=t1 + dt.timedelta(minutes=5), needs=False)
+        self.pg.execute("UPDATE assist.readings SET answers_earlier = true, needs_act = true, "
+                        "also_persons = %s WHERE message_key = %s", ([ANN], h4))
+        self.cycle()
+        self.assertIn(("t7", "open"), [(r[2], r[3]) for r in self.matters("conversation")])
+
+    def test_the_several_actors_reread_counts_before_it_marks(self):
+        t0 = NOW - dt.timedelta(hours=6)
+        h1 = self.mail("t6", OUT, ["ann@ours.example"], at=t0)
+        self.read(h1, thread="t6", actor=ANN, at=t0)
+        h2 = self.mail("t6", OUT, ["ann@ours.example"], at=t0 + dt.timedelta(hours=1))
+        self.read(h2, thread="t6", actor=None, at=t0 + dt.timedelta(hours=1), needs=False)
+        h3 = self.mail("t5", OUT, ["ann@ours.example"], at=t0 - dt.timedelta(days=90))
+        self.read(h3, thread="t5", actor=None, at=t0 - dt.timedelta(days=90), needs=False)
+        self.pg.execute("UPDATE assist.readings SET read_ver = %s", (ar.READ_VER,))
+        self.cycle()
+        # the open ask's own message (asking, recent) and the later one in its thread; not the old FYI
+        self.assertEqual(ar.reread_several(self.pg, 30), {"messages": 2, "model_calls": 1, "dry_run": True})
+        self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.readings WHERE read_ver < %s",
+                                         (ar.READ_VER,)).fetchone()[0], 0)
+        self.assertEqual(ar.reread_several(self.pg, 30, dry_run=False)["marked"], 2)
+
+    def test_the_cycle_keeps_each_open_matters_place_for_the_api(self):
+        from operating import needs_rank as nr
+        from operating.pg.migrate import MIGRATIONS_DIR
+        self.pg.execute((MIGRATIONS_DIR / "0101_assist_matter_places.sql").read_text(encoding="utf-8"))
+        # what placement reads beyond this fixture's minimal tables (production holds them)
+        self.pg.execute("ALTER TABLE biz.staff ADD COLUMN manager_email text")
+        self.pg.execute("CREATE TABLE biz.parties (party_id bigint, kind text, name text)")
+        self.pg.execute("ALTER TABLE biz.teams_messages ADD COLUMN author_kind text")
+        self.pg.execute("ALTER TABLE biz.emails ADD COLUMN is_bulk boolean")
+        t0 = NOW - dt.timedelta(hours=2)
+        h1 = self.mail("p1", OUT, ["ann@ours.example"], at=t0)
+        self.read(h1, thread="p1", actor=ANN, at=t0)
+        h2 = self.mail("p2", OUT, ["ann@ours.example"], at=t0)
+        self.read(h2, thread="p2", actor=ANN, at=t0)
+        out = self.cycle()
+        self.assertEqual((out["places"]["owners"], out["places"]["failed"]), (1, []), out["places"])
+        got = dict(self.pg.execute("SELECT subject_key, p.grp FROM assist.matter_places p JOIN assist.matters m "
+                                   "USING (matter_id)").fetchall())
+        self.assertEqual(set(got), {"p1", "p2"})
+        self.assertTrue(set(got.values()) <= {"now", "waiting", "later", "older", "recurring"})
+        mid = next(r[0] for r in self.pg.execute("SELECT matter_id FROM assist.matters WHERE subject_key = 'p1'"))
+        places, horizons = nr.read_places(self.pg, [mid], [ANN])
+        self.assertIn(mid, places)
+        self.assertIn(ANN, horizons)
+        # Ann answers p1: closed, and its place goes
+        self.mail("p1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(minutes=30))
+        self.cycle()
+        self.assertEqual([r[0] for r in self.pg.execute(
+            "SELECT m.subject_key FROM assist.matter_places p JOIN assist.matters m USING (matter_id)")], ["p2"])
+
     def test_the_owner_answering_closes_and_a_new_ask_reopens(self):
         t0 = NOW - dt.timedelta(hours=5)
         h1 = self.mail("t1", OUT, ["ann@ours.example"], at=t0)
@@ -245,6 +385,34 @@ class Matters(unittest.TestCase):
         self.cycle()
         self.assertEqual([(r[2], r[3], r[4]) for r in self.matters()],
                          [("t1", "done", "answered_in_thread"), ("t2", "open", None)])
+
+    def teams_msg(self, chat, n, who, at):
+        h = f"teams-chat://{chat}/{n}"
+        self.pg.execute("INSERT INTO biz.teams_messages VALUES (%s, %s, %s, %s, NULL, %s, '{[]}', %s)",
+                        (h, chat, json.dumps({"id": who, "display_name": who}), at, [f"teams:chat:{chat}"],
+                         [f"o:{chat}{n}"]))
+        return h
+
+    def test_a_message_brings_its_senders_whole_turn_into_the_evidence(self):
+        """Walk 12-01: "Kindly go through these" lost the three links its sender posted seconds before it."""
+        t0 = NOW - dt.timedelta(hours=5)
+        s = dt.timedelta(seconds=1)
+        earlier = self.teams_msg("c9", 1, BOB, t0 - 600 * s)           # 10 minutes before: another turn
+        links = [self.teams_msg("c9", n, BOB, t0 - k * s) for n, k in ((2, 30), (3, 28), (4, 10))]
+        basis = self.teams_msg("c9", 5, BOB, t0)
+        other = self.teams_msg("c9", 6, CY, t0 + 20 * s)
+        after = self.teams_msg("c9", 7, BOB, t0 + 40 * s)                # someone else wrote in between
+        self.read(basis, source="teams_messages", thread="c9", actor=ANN, at=t0, basis="teams_id")
+        self.cycle()
+        item = am.as_items(self.pg, [ANN], shown=True, door=self.everything, now=NOW)["items"][0]
+        self.assertTrue(set(links + [basis]) <= set(item["citations"]), item["citations"])
+        self.assertFalse({earlier, other, after} & set(item["citations"]))
+        # the turn is never cut: 60 messages 4 minutes apart (4 hours) come back whole, 1/10/60 alike
+        from operating import message_turn
+        for n in (1, 10, 60):
+            run = [self.teams_msg(f"r{n}", i, BOB, t0 + i * 240 * s) for i in range(n)]
+            got = message_turn.turns(self.pg, "biz.teams_messages", [run[n // 2]])
+            self.assertEqual([t["handle"] for t in got[run[n // 2]]], run)
 
     def test_a_teams_turn_closes_when_the_owner_posts_after_it(self):
         t0 = NOW - dt.timedelta(hours=5)
@@ -755,6 +923,82 @@ class Matters(unittest.TestCase):
         }
         item = am.item_of(row, now=NOW)
         self.assertEqual(item["kind"], "todo")
+
+    def test_only_a_stated_due_date_is_a_conversations_due_date(self):
+        """12-02 walk: an ask whose message named no date read "Overdue 6 d" (the matter stored
+        said_at + 1 day, and kept it when a later message moved the basis). A due date is stored
+        only when a reading of the matter states one (due by the end of that business day); rows
+        holding anything else are cleared by the cycle; a stated one is kept."""
+        t0 = NOW - dt.timedelta(days=3)
+        for t in ("dated", "undated", "stale", "history"):
+            self.read(self.mail(t, OUT, ["ann@ours.example"], at=t0), thread=t, actor=ANN, at=t0)
+        self.pg.execute("UPDATE assist.readings SET due = '2026-11-30' WHERE message_key LIKE 'mail://dated/%'")
+        self.pg.execute("UPDATE assist.readings SET due = '2026-11-10' WHERE message_key LIKE 'mail://history/%'")
+        self.cycle()
+        due = lambda: {r[0]: r[1] for r in self.pg.execute(
+            "SELECT subject_key, due_at FROM assist.matters WHERE kind = 'conversation'").fetchall()}
+        got = due()
+        self.assertEqual(got["dated"], dt.datetime(2026, 12, 1, 5, 0, tzinfo=dt.timezone.utc))  # Nov 30, end of day (ET)
+        self.assertIsNone(got["undated"])
+        self.assertIsNone(got["history"])        # a date before the message itself is history, not a due date
+        # a row written before the fix (a placeholder, left behind by a later basis) is cleared; the stated one is not
+        self.pg.execute("UPDATE assist.matters SET due_at = basis_at - interval '20 hours' WHERE subject_key = 'stale'")
+        self.pg.execute("UPDATE assist.matters SET due_at = basis_at + interval '1 day' WHERE subject_key = 'undated'")
+        out = self.cycle()
+        self.assertEqual(out["unstated_dues_cleared"], 2)
+        again = due()
+        self.assertEqual((again["dated"], again["stale"], again["undated"], again["history"]),
+                         (got["dated"], None, None, None))
+        self.assertEqual(self.cycle()["unstated_dues_cleared"], 0)       # idempotent
+
+    def test_a_matter_whose_quoted_message_is_the_owners_names_the_other_person_never_the_owner(self):
+        """12-02 walk: a peer's ask (where the quoted message was the owner's own earlier line in
+        their one-to-one chat) showed the owner as the person. The person is who the one-to-one
+        chat is with; where that cannot be told (a group chat, a person the directory does not
+        name) the row names nobody, never the owner."""
+        owner, peer = "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        chat = f"teams-chat://19%3A{owner}_{peer}%40unq.gbl.spaces/1790272837930@c7f-1"
+        row = {"matter_id": "c" * 24, "owner_person": owner, "kind": "conversation", "counterpart": "",
+               "source": "teams_messages", "sender": None, "subject": "",
+               "tsender": json.dumps({"display_name": "Alex Rivera", "id": owner, "kind": "user"}),
+               "title": "Jordan asks Alex and Morgan to choose the key model", "quote": "Can you add the app?",
+               "detail": "", "next_act": "ask_person", "plan": {}, "plan_status": "none", "plan_reason": "",
+               "plan_at": None, "requested_at": None, "basis_at": NOW, "due_at": None, "touched_at": None,
+               "state": "open", "verified_at": NOW, "verify_note": "", "legacy_item_id": None,
+               "sources": {}, "audiences": [], "markings": [], "handles": [chat]}
+        names = {owner: "Alex Rivera", peer: "Jordan Patel"}
+        got = am.item_of(row, names=names, now=NOW)
+        self.assertEqual((got["sender"], got["message_mine"]), ("Jordan Patel", True))
+        self.assertEqual(am.item_of(row, names={owner: "Alex Rivera"}, now=NOW)["sender"], "")   # not named: nobody
+        group = {**row, "handles": [chat, "teams-chat://19%3Aabc%40thread.v2/1@c7f-2"]}
+        self.assertEqual(am.item_of(group, names=names, now=NOW)["sender"], "")
+        theirs = {**row, "tsender": json.dumps({"display_name": "Jordan Patel", "id": peer, "kind": "user"})}
+        got = am.item_of(theirs, names=names, now=NOW)
+        self.assertEqual((got["sender"], got["message_mine"]), ("Jordan Patel", False))
+
+    def test_the_quoted_message_is_attributed_to_who_wrote_it(self):
+        """Walk 12-01: the owner's own Teams line showed as "What they wrote" from the person waited on."""
+        base = {"matter_id": "w" * 24, "owner_person": ANN, "kind": "wait", "counterpart": "Stephen",
+                "subject": "", "title": "Waiting for Stephen's answers", "quote": "whats the address of your place?",
+                "detail": "", "next_act": "", "plan": {}, "plan_status": "none", "plan_reason": "", "plan_at": None,
+                "requested_at": None, "basis_at": NOW, "due_at": NOW, "touched_at": None, "state": "open",
+                "verified_at": NOW, "verify_note": "", "legacy_item_id": None, "sources": {}, "audiences": [],
+                "markings": [], "handles": []}
+        teams = {**base, "source": "teams_messages", "sender": None,
+                 "tsender": json.dumps({"display_name": "Ann Example", "id": ANN.upper(), "kind": "user"})}
+        item = am.item_of(teams, now=NOW)
+        self.assertEqual((item["sender"], item["message_from"], item["message_mine"]),
+                         ("Stephen", "Ann Example", True))
+        other = {**teams, "kind": "conversation",
+                 "tsender": json.dumps({"display_name": "Stephen", "id": "stephen-oid", "kind": "user"})}
+        self.assertIs(am.item_of(other, now=NOW)["message_mine"], False)
+        addresses = {"ann@ours.example": frozenset({ANN.lower()}),
+                     "shared@ours.example": frozenset({ANN.lower(), BOB.lower()})}
+        mail = {**base, "kind": "conversation", "source": "emails", "tsender": None}
+        for sender, mine in (("Ann@Ours.example", True), ("buyer@supplier.example", False),
+                             ("shared@ours.example", None)):     # a shared box: not known, never guessed
+            got = am.item_of({**mail, "sender": sender}, addresses=addresses, now=NOW)
+            self.assertIs(got["message_mine"], mine, sender)
 
     def test_the_true20_check_samples_shown_peoples_matters_and_needs_hand_verdicts(self):
         import contextlib

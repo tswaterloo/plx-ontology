@@ -1,5 +1,6 @@
 "use client";
 
+import { orderAndFillMonths } from "@/lib/time-axis";
 import {
   ArrowDown,
   ArrowUp,
@@ -35,7 +36,11 @@ import {
 } from "@/lib/icons";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useAuth } from "@/components/auth";
+import { isOpsReader } from "@/components/shell-access";
+import { CombinedTotal } from "@/components/insights/combined-total";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { createPortal } from "react-dom";
 import { AnswerCharts, ChartSaves } from "@/components/answer-chart";
 import { saveCsv, saveExcel } from "@/components/charts/export";
@@ -49,7 +54,24 @@ import type { CreateInsightLayout } from "@/components/insights/create-insight-m
 import type { ResearchMode } from "@/components/insights/deep-research";
 import { SqlLineageInspector } from "@/components/insights/sql-lineage";
 import { TileFollowUpBar } from "@/components/insights/tile-follow-up";
-import { GenieOneBar, type GenieMode } from "@/components/insights/genie-one-bar";
+import {
+  GenieOneBar,
+  loadGenieMode,
+  saveGenieMode,
+  type GenieMode,
+} from "@/components/insights/genie-one-bar";
+import {
+  BenchmarkCompareStrip,
+  DualCurrencyBadge,
+  EmptyChartNotice,
+  GlassBoxInspector,
+  MeasureChecksContext,
+  TrustFaceLine,
+  excludedNotes,
+  buildDrillDownAskHref,
+  computeDualCurrencyDisplay,
+  detectTileCurrency,
+} from "@/components/insights/glass-box-inspector";
 import {
   consumeInsightsPort,
   insightTilePortPayload,
@@ -59,9 +81,26 @@ import {
 
 import { hoverPrefetchProps } from "@/lib/prefetch";
 
+/** Whether this reader sees the builder's tools (accuracy checks, definitions with their SQL,
+ *  alerts): the owner and the Team readers. Everyone else sees charts and plain explanations
+ *  (pilot 12-02: SQL, lineage and measure jargon were the first thing a buyer saw). */
+const AdvancedCtx = createContext(false);
+const useAdvanced = () => useContext(AdvancedCtx);
+
+const GENIE_SESSION_RULE_KEY = "plx.genie.session.instruction.v1";
+
+function readStoredSessionInstruction(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(GENIE_SESSION_RULE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 const loadExcelExportButton = () => import("@/components/excel-export-button");
 const loadDeepResearchPanel = () => import("@/components/insights/deep-research");
-const loadGenieSpaceDrawer = () => import("@/components/insights/genie-space-drawer");
+const loadGenieKnowledgeDrawer = () => import("@/components/insights/genie-knowledge-drawer");
 const loadInsightsAsk = () => import("@/components/insights/ask-here");
 const loadWhyDidItChange = () => import("@/components/insights/why");
 const loadBenchmarksPanel = () => import("@/components/insights/benchmarks-panel");
@@ -71,10 +110,11 @@ const loadMonitorsAndBriefsPanel = () => import("@/components/insights/genie-pan
 const loadInsightNewsList = () => import("@/components/insights/news");
 const loadOntologyAndMeasuresPanel = () => import("@/components/insights/ontology-map");
 const loadWidgetLibraryDrawer = () => import("@/components/insights/widget-library-drawer");
+const loadDecisionBotPanel = () => import("@/components/companion/decision-bot-panel");
 
 const ExcelExportButton = dynamic(() => loadExcelExportButton().then((m) => m.ExcelExportButton));
 const DeepResearchPanel = dynamic(() => loadDeepResearchPanel().then((m) => m.DeepResearchPanel));
-const GenieSpaceDrawer = dynamic(() => loadGenieSpaceDrawer().then((m) => m.GenieSpaceDrawer));
+const GenieKnowledgeDrawer = dynamic(() => loadGenieKnowledgeDrawer().then((m) => m.GenieKnowledgeDrawer));
 
 const InsightsAsk = dynamic(() => loadInsightsAsk().then((m) => m.InsightsAsk));
 const WhyDidItChange = dynamic(() => loadWhyDidItChange().then((m) => m.WhyDidItChange));
@@ -85,6 +125,7 @@ const MonitorsAndBriefsPanel = dynamic(() => loadMonitorsAndBriefsPanel().then((
 const InsightNewsList = dynamic(() => loadInsightNewsList().then((m) => m.InsightNewsList));
 const OntologyAndMeasuresPanel = dynamic(() => loadOntologyAndMeasuresPanel().then((m) => m.OntologyAndMeasuresPanel));
 const WidgetLibraryDrawer = dynamic(() => loadWidgetLibraryDrawer().then((m) => m.WidgetLibraryDrawer));
+const DecisionBotPanel = dynamic(() => loadDecisionBotPanel().then((m) => m.DecisionBotPanel));
 import {
   BENTO_CHART_BOX,
   BENTO_COL_SPAN,
@@ -384,11 +425,8 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
     };
     const panels = entries.map((e) => {
       const pLabels = [...e.pts.keys()].sort();
-      return {
-        title: e.cur || "Total",
-        labels: pLabels,
-        series: [{ name: "value", values: pLabels.map((l) => e.pts.get(l) ?? null) }],
-      };
+      const t = orderAndFillMonths(pLabels, [{ name: "value", values: pLabels.map((l) => e.pts.get(l) ?? null) }]);
+      return { title: e.cur || "Total", labels: t.labels, series: t.series };
     });
     return {
       kind: "chart",
@@ -408,8 +446,10 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
   }
 
   const only = entries[0];
-  const labels = [...only.pts.keys()].sort();
-  if (labels.length < 2) return null;
+  const sortedLabels = [...only.pts.keys()].sort();
+  if (sortedLabels.length < 2) return null;
+  const timed = orderAndFillMonths(sortedLabels, [{ name: "value", values: sortedLabels.map((l) => only.pts.get(l) ?? null) }]);
+  const labels = timed.labels;
   const latestVal = only.pts.get(latestKey) ?? 0;
   const kpi: KpiSummary = {
     headline: only.cur ? formatCompactCurrency(only.total, only.cur) : only.total.toLocaleString("en-CA", { maximumFractionDigits: 1 }),
@@ -431,7 +471,7 @@ export function measureView(item: InsightInfo, data: InsightResult): { kind: "kp
       title: item.title,
       x: "month",
       labels,
-      series: [{ name: only.cur ? `${human("value")} (${only.cur})` : human("value"), values: labels.map((l) => only.pts.get(l) ?? null) }],
+      series: [{ name: only.cur ? `${human("value")} (${only.cur})` : human("value"), values: timed.series[0].values }],
       currency: only.cur || null,
       open_period: latestMonth?.running ? latestKey : null,
     } as unknown as Drawn,
@@ -726,6 +766,11 @@ function KpiCardBody({ kpi, title, compact = false }: { kpi: KpiSummary; title: 
         <div className={cn("font-semibold tracking-[-0.025em] text-fg tabular-nums", compact ? "text-[22px] leading-7" : "text-[28px] leading-9")}>
           {kpi.headline}
         </div>
+        {kpi.currency && (
+          <div className="pt-0.5">
+            <DualCurrencyBadge amount={kpi.rawValue} currency={kpi.currency} compact testId="kpi-dual-currency" />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
           {deltaText && (
             <span
@@ -819,6 +864,14 @@ function MultiCurrencyKpiGrid({ chart, title }: { chart: Drawn; title: string })
                 {latest ? full(latest.value, null) : "–"}
                 {ccy && <span className="ml-1.5 text-[13px] font-normal text-muted">{ccy}</span>}
               </div>
+              {latest && ccy && (() => {
+                const dual = computeDualCurrencyDisplay(latest.value, ccy, { compact: true });
+                return dual ? (
+                  <div className="text-[11px] text-faint tabular-nums" data-testid={`kpi-panel-dual-${p.title}`}>
+                    ~{dual.counterpartFormatted} ({dual.rateLabel})
+                  </div>
+                ) : null;
+              })()}
               {change !== null && (
                 <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[12px] tabular-nums">
                   <span
@@ -859,6 +912,24 @@ function MultiCurrencyKpiGrid({ chart, title }: { chart: Drawn; title: string })
 }
 
 const INTERNAL_TABLE_COLS = new Set(["row_count", "unread_cells"]);
+
+/** A chart whose every amount the reader may not read (each row's unread_cells is its row_count:
+ *  the reader's access withholds the cells) says so, instead of drawing an empty table of months
+ *  (pilot 12-02: a buyer saw Revenue as 13 months with blank values). unread_cells also counts values never recorded, so the line names both causes. Any row with a readable
+ *  cell, or a result without the count, is shown as it came. */
+export function sayWithheld(d: InsightResult | null): InsightResult | null {
+  if (!d || d.not_measurable || !d.columns || !d.rows || d.rows.length === 0) return d;
+  const u = d.columns.indexOf("unread_cells");
+  const n = d.columns.indexOf("row_count");
+  if (u < 0 || n < 0) return d;
+  const all = d.rows.every((r) => {
+    const unread = Number(r[u]);
+    const count = Number(r[n]);
+    return Number.isFinite(unread) && Number.isFinite(count) && count > 0 && unread === count;
+  });
+  if (!all) return d;
+  return { ...d, drawn: null, not_measurable: "No amounts to show here: they're either not shared with your account or not recorded." };
+}
 
 /** Interactive sortable & searchable rows table behind a tile, with instant CSV & Excel export. */
 function Rows({ data }: { data: InsightResult }) {
@@ -1259,6 +1330,7 @@ export const InsightTile = memo(function InsightTile({
   onRemoveFromCanvas,
   fillSolo,
   measureDimensions,
+  forceInspectOpen = false,
 }: {
   item: InsightInfo;
   onRemoved?: () => void;
@@ -1276,12 +1348,20 @@ export const InsightTile = memo(function InsightTile({
   onRemoveFromCanvas?: () => void;
   fillSolo?: boolean;
   measureDimensions?: readonly string[];
+  forceInspectOpen?: boolean;
 }) {
-  const [data, setData] = useState<InsightResult | null>(() => (streaming !== undefined && !entry?.later && entry?.result ? entry.result : null));
+  const [read, setData] = useState<InsightResult | null>(() => (streaming !== undefined && !entry?.later && entry?.result ? entry.result : null));
+  const data = useMemo(() => sayWithheld(read), [read]);
   const [error, setError] = useState<unknown>(() => (streaming !== undefined && !entry?.later && entry?.error ? new ApiError(entry.error.status, entry.error.code, undefined, entry.error.message) : null));
   const [open, setOpen] = useState(false);
   const [sqlDirect, setSqlDirect] = useState(false);
+  const advanced = useAdvanced();
   const [techLineageOpen, setTechLineageOpen] = useState(false);
+  const [glassBoxOpen, setGlassBoxOpen] = useState(forceInspectOpen);
+  useEffect(() => {
+    if (forceInspectOpen) setGlassBoxOpen(true);
+  }, [forceInspectOpen]);
+  const [compareMode, setCompareMode] = useState<"benchmark" | "currency" | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [whyOpen, setWhyOpen] = useState(false);
   const [researchInitialMode, setResearchInitialMode] = useState<ResearchMode | null>(null);
@@ -1470,7 +1550,7 @@ export const InsightTile = memo(function InsightTile({
   const effectiveSize: BentoSize = dragSizePreview ?? sizeOverride ?? defaultTileSize(item, data);
   const effectiveHeight: BentoHeight | undefined = dragHeightPreview ?? heightOverride;
   const wideTableActive = view === "table" && (data?.columns?.length ?? 0) >= 6;
-  const expandedFullRow = !arrange && !dragSizePreview && (open || whyOpen || wideTableActive);
+  const expandedFullRow = !arrange && !dragSizePreview && (open || whyOpen || glassBoxOpen || wideTableActive);
   const colSpanClass = expandedFullRow
     ? "lg:col-span-12"
     : fillSolo && !sizeOverride && !dragSizePreview && effectiveSize === "m"
@@ -1675,6 +1755,7 @@ export const InsightTile = memo(function InsightTile({
     !effectiveDrawn.panels?.length,
   );
   const domainCaption = item.measure?.owner || (item.group ? item.group.replace(/^Measures:\s*/i, "") : "");
+  const tileCurrency = useMemo(() => detectTileCurrency(item, data), [item, data]);
   const hasMeasureWhy = Boolean(item.measure && item.id.startsWith("measure_") && (data?.columns ?? []).includes("month"));
 
   const asOfDate = data?.drawn?.as_of ?? data?.as_of ?? null;
@@ -1782,9 +1863,9 @@ export const InsightTile = memo(function InsightTile({
                 <h3
                   id={`insight-${item.id}-title`}
                   className="min-w-0 truncate text-[13px] font-semibold leading-5 tracking-[-0.01em] text-fg"
-                  title={item.id === "receivables_to_chase" ? item.title.replace(/oldest first to act on/i, "largest overdue first") : item.title}
+                  title={item.title}
                 >
-                  {item.id === "receivables_to_chase" ? item.title.replace(/oldest first to act on/i, "largest overdue first") : item.title}
+                  {item.title}
                 </h3>
                 {item.measure ? (
                   <button
@@ -1794,15 +1875,15 @@ export const InsightTile = memo(function InsightTile({
                       setSqlDirect(true);
                     })}
                     title={`${item.measure.name}: ${item.measure.definition} (${definitionMeta(item.measure)})`}
-                    className="hidden shrink-0 items-center gap-1 rounded-md border border-ok/30 bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok transition-colors hover:bg-ok/15 sm:inline-flex cursor-pointer"
+                    className="hidden shrink-0 items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-fg sm:inline-flex cursor-pointer"
                     data-testid={`verified-pill-${item.id}`}
                   >
-                    <Check className="size-2.5 shrink-0" strokeWidth={2.4} aria-hidden />
-                    <span>{item.measure.version ? `Verified · ${item.measure.version}` : "Verified"}</span>
+                    <span>{item.measure.version ? `Definition ${item.measure.version}` : "Definition"}</span>
                     <span className="sr-only">{item.measure.owner}</span>
                   </button>
                 ) : null}
               </div>
+              <TrustFaceLine item={item} />
             </div>
           </div>
 
@@ -1864,7 +1945,7 @@ export const InsightTile = memo(function InsightTile({
               <button
                 type="button"
                 aria-label={`Remove ${item.title} from canvas`}
-                title="Remove from canvas"
+                title="Remove from My charts"
                 onClick={onRemoveFromCanvas}
                 data-testid={`tile-quick-remove-${item.id}`}
                 className="inline-flex size-7 items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/tile:opacity-100 cursor-pointer"
@@ -1979,7 +2060,7 @@ export const InsightTile = memo(function InsightTile({
                         )
                       )}
 
-                      {data?.sql && (
+                      {advanced && data?.sql && (
                         <button
                           type="button"
                           role="menuitem"
@@ -2034,18 +2115,19 @@ export const InsightTile = memo(function InsightTile({
                         </button>
                       )}
 
-                      {data?.about && !data.not_measurable && (
+                      {data && !data.not_measurable && (
                         <button
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setInfoOpen((v) => !v);
+                            preserveScroll(() => setGlassBoxOpen((v) => !v));
                             setMenuOpen(false);
                           }}
+                          data-testid={`menu-glass-box-${item.id}`}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
                           <HelpCircle className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                          <span>{infoOpen ? "Hide explanation" : "How it is calculated"}</span>
+                          <span>{glassBoxOpen ? "Hide calculation" : "How it is calculated"}</span>
                         </button>
                       )}
 
@@ -2118,7 +2200,7 @@ export const InsightTile = memo(function InsightTile({
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg transition-colors hover:bg-hover cursor-pointer"
                         >
                           <Bell className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
-                          <span>Set alert or trigger</span>
+                          <span>Set alert</span>
                         </button>
                       )}
 
@@ -2296,7 +2378,7 @@ export const InsightTile = memo(function InsightTile({
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
                           >
                             <EyeOff className="size-3.5" strokeWidth={2} aria-hidden />
-                            <span>Remove from canvas</span>
+                            <span>Remove from My charts</span>
                           </button>
                         ) : null}
                       </div>
@@ -2367,7 +2449,20 @@ export const InsightTile = memo(function InsightTile({
               {data.not_measurable}
             </p>
           )}
-          {data.not_measurable ? null : isPureKpiCard && kpi ? (
+          {!data.not_measurable && (data.rows?.length ?? 0) > 0 && <CombinedTotal item={item} data={data} />}
+          {data.not_measurable ? null : (data.rows?.length ?? 0) === 0 && totalPoints === 0 ? (
+            <EmptyChartNotice
+              advanced={advanced}
+              item={item}
+              data={data}
+              filtered={filtered}
+              onResetFilters={() => {
+                setFiltered(false);
+                retry();
+              }}
+              onInspectQuery={() => preserveScroll(() => setGlassBoxOpen(true))}
+            />
+          ) : isPureKpiCard && kpi ? (
             <div key={`kpi-${chartKindOverride ?? "default"}`} className="chart-view-swap">
               <KpiCardBody kpi={kpi} title={item.title} />
             </div>
@@ -2419,11 +2514,183 @@ export const InsightTile = memo(function InsightTile({
             </div>
           )}
 
-          {(data.excluded ?? []).map((x) => (
+          {/* Genie Quick Follow-Up Chips & Glass-Box Trigger Strip */}
+          {!arrange && !data.not_measurable && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 pt-0.5"
+              role="group"
+              aria-label={`Quick actions for ${item.title}`}
+              data-testid={`tile-genie-chips-${item.id}`}
+            >
+              <button
+                type="button"
+                aria-expanded={glassBoxOpen}
+                onClick={() => preserveScroll(() => setGlassBoxOpen((v) => !v))}
+                data-testid={`tile-how-calc-${item.id}`}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
+                  glassBoxOpen
+                    ? "border-fg bg-fg text-bg"
+                    : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                )}
+              >
+                <HelpCircle className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                <span>How it&apos;s calculated</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  preserveScroll(() => {
+                    if (hasMeasureWhy) {
+                      setWhyOpen((v) => !v);
+                    } else {
+                      setOpen(true);
+                      setSqlDirect(false);
+                      setQueuedFollowUp(`Explain the top driver behind "${item.title}"`);
+                    }
+                  })
+                }
+                data-testid={`tile-chip-driver-${item.id}`}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
+                  whyOpen
+                    ? "border-accent bg-accent-soft text-accent"
+                    : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                )}
+              >
+                <span>Explain top driver</span>
+              </button>
+              {(data.rows?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    preserveScroll(() => {
+                      if (effectiveDrawn || effectiveOwn?.kind === "chart") {
+                        setView((v) => (v === "table" ? "chart" : "table"));
+                      } else {
+                        setGlassBoxOpen(true);
+                      }
+                    })
+                  }
+                  data-testid={`tile-chip-rows-${item.id}`}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
+                    view === "table"
+                      ? "border-accent bg-accent-soft text-accent"
+                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <span>{view === "table" ? "Back to chart" : "Show underlying rows"}</span>
+                </button>
+              )}
+              {tileCurrency.isMonetary && (
+                <button
+                  type="button"
+                  aria-pressed={compareMode === "currency"}
+                  onClick={() => preserveScroll(() => setCompareMode((m) => (m === "currency" ? null : "currency")))}
+                  data-testid={`tile-chip-fx-${item.id}`}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
+                    compareMode === "currency"
+                      ? "border-accent bg-accent-soft text-accent"
+                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <span>Compare CAD vs USD</span>
+                </button>
+              )}
+              {totalPoints >= 2 && (
+                <button
+                  type="button"
+                  aria-pressed={compareMode === "benchmark"}
+                  onClick={() => preserveScroll(() => setCompareMode((m) => (m === "benchmark" ? null : "benchmark")))}
+                  data-testid={`tile-chip-benchmark-${item.id}`}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer",
+                    compareMode === "benchmark"
+                      ? "border-accent bg-accent-soft text-accent"
+                      : "border-border/80 bg-surface/60 text-muted hover:border-border-strong hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <span>Benchmark</span>
+                </button>
+              )}
+              <Link
+                prefetch={false}
+                href={buildDrillDownAskHref(item, data, { advanced })}
+                onClick={() =>
+                  portToAsk(
+                    insightTilePortPayload(
+                      { id: item.id, title: item.title, group: item.group },
+                      data,
+                      { autoSubmit: true, matchQuery: `Analyze "${item.title}": explain the top drivers and underlying records` },
+                    ),
+                  )
+                }
+                data-testid={`tile-chip-ask-${item.id}`}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border/80 bg-surface/60 px-2 text-[11px] font-medium text-accent transition-colors hover:border-border-strong hover:bg-hover"
+              >
+                <span>Drill down in Ask</span>
+                <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+              </Link>
+            </div>
+          )}
+
+          {compareMode && !arrange && !data.not_measurable && (
+            <BenchmarkCompareStrip
+              item={item}
+              data={data}
+              mode={compareMode}
+              onClose={() => setCompareMode(null)}
+            />
+          )}
+
+          {glassBoxOpen && !arrange && !data.not_measurable && (
+            <GlassBoxInspector
+              advanced={advanced}
+              item={item}
+              data={data}
+              headlineValue={kpi?.rawValue ?? null}
+              filtered={filtered}
+              onResetFilters={
+                filtered
+                  ? () => {
+                      setFiltered(false);
+                      retry();
+                    }
+                  : undefined
+              }
+              onOpenTable={() =>
+                preserveScroll(() => {
+                  setView("table");
+                  setGlassBoxOpen(false);
+                })
+              }
+              onExplainDriver={(prompt) =>
+                preserveScroll(() => {
+                  setOpen(true);
+                  setSqlDirect(false);
+                  setQueuedFollowUp(prompt);
+                })
+              }
+              onApplyInlineFilters={({ prompt }) =>
+                preserveScroll(() => {
+                  setOpen(true);
+                  setSqlDirect(false);
+                  setQueuedFollowUp(prompt);
+                })
+              }
+              onRefresh={() => {
+                setFiltered(false);
+                retry();
+              }}
+              refreshing={refreshing}
+            />
+          )}
+
+          {excludedNotes(data.excluded).map((x) => (
             <p key={x.parameter} className="text-[12px] text-muted" data-testid={`excluded-${item.id}-${x.parameter}`}>
-              {x.n === null || x.n === undefined
-                ? `Not included: ${x.says}${x.why ? ` (${x.why})` : ""}`
-                : `${x.n.toLocaleString()} more ${x.says}`}
+              {x.text}
             </p>
           ))}
 
@@ -2456,7 +2723,7 @@ export const InsightTile = memo(function InsightTile({
             return (
           <footer className="tile-foot mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 pr-7" title={asOfTitle}>
             <div className="foot-l flex flex-wrap items-center gap-1.5 text-[12px] text-faint tabular-nums">
-              {data.sql && (
+              {advanced && data.sql && (
                 <button
                   type="button"
                   aria-expanded={open && sqlDirect}
@@ -2549,14 +2816,14 @@ export const InsightTile = memo(function InsightTile({
                     setOpen(true);
                     setSqlDirect(false);
                   })}
-                  title="Deep Research: Why?, Forecast, Anomalies & Verify"
+                  title="Why it moved, what looks unusual, and where it is heading"
                   className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
                 >
                   <Sparkles className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  <span>Research</span>
+                  <span>Explain</span>
                 </button>
               )}
-              {data.sql && !data.not_measurable && (
+              {advanced && data.sql && !data.not_measurable && (
                 <button
                   type="button"
                   data-testid={`tile-quick-sql-${item.id}`}
@@ -2683,8 +2950,8 @@ export const InsightTile = memo(function InsightTile({
 
               {data.drawn && !sqlDirect && <Rows data={data} />}
 
-              {/* Explicit Collapsible Technical SQL & Lineage Drawer (raw SQL, version hash, Postgres filters, reconciliation check) */}
-              <div className="rounded-lg border border-border/70 bg-surface/35">
+              {/* Explicit Collapsible Technical SQL & Lineage Drawer (raw SQL, version hash, Postgres filters, reconciliation check): builders only */}
+              {advanced && <div className="rounded-lg border border-border/70 bg-surface/35">
                 <button
                   type="button"
                   aria-expanded={techLineageOpen}
@@ -2744,7 +3011,7 @@ export const InsightTile = memo(function InsightTile({
                     )}
                   </div>
                 )}
-              </div>
+              </div>}
 
               {onSetTrigger && (
                 <div className="flex items-center justify-end border-t border-border/60 pt-2 pr-7">
@@ -3007,6 +3274,25 @@ function Customise({
 }
 
 export type InsightsTab = "dashboard" | "agent" | "benchmarks" | "ontology" | "monitors";
+/** The builder's tools, one "Advanced" tab for the owner and Team readers (pilot 12-02). */
+const ADVANCED_TABS: readonly InsightsTab[] = ["benchmarks", "ontology", "monitors"];
+/** The Advanced tabs that show SQL or source tables: for the owner and Team readers only. */
+const BUILDER_ONLY_TABS: readonly InsightsTab[] = ["benchmarks", "ontology"];
+const ADVANCED_TAB_LABELS: readonly [InsightsTab, string][] = [
+  ["benchmarks", "Accuracy checks"],
+  ["ontology", "Definitions"],
+  ["monitors", "Alerts"],
+];
+/** What the tab in view is for, in one plain line, and how to add to it. */
+export function tabHelp(tab: InsightsTab, mine: boolean): string {
+  if (tab === "agent") return "Agent mode: ask a why or what-next question and it looks at the numbers several ways, then writes a short report.";
+  if (tab === "benchmarks") return "Questions with known answers, run against the data to catch a wrong number before anyone relies on it.";
+  if (tab === "ontology") return "How each number is worked out and which records it reads.";
+  if (tab === "monitors") return "Rules that tell you when a number crosses a line you set. Add one with New alert.";
+  return mine
+    ? "The charts you keep, read fresh from your systems. Add one from All charts with Add a chart, or ask for a new one below."
+    : "Every chart the Workbench can draw, by area. Add any of them to My charts.";
+}
 
 interface ActivePointerDrag {
   id: string;
@@ -3049,9 +3335,19 @@ export function InsightsDashboard({
     else setLocalEditing(next);
   };
 
-  const [activeTab, setActiveTab] = useState<InsightsTab>("dashboard");
+  const [requestedTab, setActiveTab] = useState<InsightsTab>("dashboard");
   const [libraryOpen, setLibraryOpen] = useState(false);
-  const [genieSpaceOpen, setGenieSpaceOpen] = useState(false);
+  const { state: authState } = useAuth();
+  // viewing as someone shows what they see: their Insights has no Advanced tab
+  const [viewing, setViewing] = useState(false);
+  useEffect(() => {
+    setViewing(!!viewingAs());
+    return onViewingAs(() => setViewing(!!viewingAs()));
+  }, []);
+  const advanced = !viewing && authState.status === "signed-in" && isOpsReader(authState.me);
+  // Definitions and Accuracy checks show the SQL and the source tables: the owner and Team
+  // readers only. Anyone else asking for them (a drawer button, a link) lands on Alerts.
+  const activeTab: InsightsTab = !advanced && BUILDER_ONLY_TABS.includes(requestedTab) ? "monitors" : requestedTab;
   const [createInsightOpen, setCreateInsightOpen] = useState(false);
   const [portedTile, setPortedTile] = useState<InsightsPortPayload | null>(null);
   const handledPortRef = useRef(false);
@@ -3071,21 +3367,33 @@ export function InsightsDashboard({
     setCreateTriggerOpen(true);
   }, []);
   const [askOpen, setAskOpen] = useState(false);
-  const [genieMode, setGenieMode] = useState<GenieMode>("ask");
-  const [queuedAskPrompt, setQueuedAskPrompt] = useState<{ id: number; text: string } | null>(null);
+  const [decisionBotOpen, setDecisionBotOpen] = useState(false);
+  const measureChecks = useMemo(
+    () => new Map((list.measures ?? []).flatMap((m) => (m.checked ? [[m.id, m.checked] as const] : []))),
+    [list.measures],
+  );
+  const [genieSpaceOpen, setGenieSpaceOpen] = useState(false);
+  const [genieMode, setGenieMode] = useState<GenieMode>(() => loadGenieMode());
+  const [sessionInstruction, setSessionInstruction] = useState<string>(() => readStoredSessionInstruction());
+  const [inspectTileId, setInspectTileId] = useState<string | null>(null);
+  const [queuedAskPrompt, setQueuedAskPrompt] = useState<{ id: number; text: string; mode?: GenieMode } | null>(null);
+  const handleGenieModeChange = useCallback((next: GenieMode) => {
+    setGenieMode(next);
+    saveGenieMode(next);
+  }, []);
   const runSampleQuestion = useCallback((question: string) => {
     setAskOpen(true);
-    setQueuedAskPrompt({ id: Date.now(), text: question });
-  }, []);
+    setQueuedAskPrompt({ id: Date.now(), text: question, mode: genieMode });
+  }, [genieMode]);
   const handleGeniePrompt = useCallback((prompt: string, mode: GenieMode) => {
-    setGenieMode(mode);
-    setQueuedAskPrompt({ id: Date.now(), text: prompt });
+    handleGenieModeChange(mode);
+    setQueuedAskPrompt({ id: Date.now(), text: prompt, mode });
     if (mode === "agent") {
       setActiveTab("agent");
     } else {
       setAskOpen(true);
     }
-  }, []);
+  }, [handleGenieModeChange]);
   const dimensionsByMeasure = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const m of list.measures ?? []) {
@@ -3224,9 +3532,24 @@ export function InsightsDashboard({
     [updateBento, visibleItems, roles],
   );
 
+  // Clear asks first and can be undone (12-01 walk: one click wiped the canvas, no way back)
+  const [clearedCanvas, setClearedCanvas] = useState<{ ids: string[] | undefined } | null>(null);
   const handleClearCanvas = useCallback(() => {
+    if (typeof window !== "undefined" && !window.confirm("Take every chart off My charts? You can undo this.")) return;
+    setClearedCanvas({ ids: bento.canvasIds });
     updateBento((prev) => ({ ...prev, canvasIds: [] }));
-  }, [updateBento]);
+  }, [bento.canvasIds, updateBento]);
+  const undoClearCanvas = useCallback(() => {
+    if (!clearedCanvas) return;
+    const back = clearedCanvas.ids;
+    updateBento((prev) => {
+      const next = { ...prev };
+      if (back === undefined) delete next.canvasIds;
+      else next.canvasIds = back;
+      return next;
+    });
+    setClearedCanvas(null);
+  }, [clearedCanvas, updateBento]);
 
   const handleApplyPreset = useCallback(
     (presetIds: readonly string[]) => {
@@ -3402,7 +3725,6 @@ export function InsightsDashboard({
           const nextGroup = placed(visibleItems, item.id, latestTarget);
           if (nextGroup.some((x, idx) => x !== shownIds[idx])) {
             onArrange(nextGroup, serverHiddenIds);
-            return;
           }
         }
         updateBento((prev) => ({ ...prev, order: currentOrder }));
@@ -3438,14 +3760,16 @@ export function InsightsDashboard({
     return {
       up: canUp
         ? () => {
+            // the canvas draws from this order: keep it whether or not the server keeps one too
+            // (12-01 walk: the server saved the move, the canvas kept the old order)
             if (onArrange) onArrange(up, serverHiddenIds);
-            else updateBento((prev) => ({ ...prev, order: up }));
+            updateBento((prev) => ({ ...prev, order: up }));
           }
         : undefined,
       down: canDown
         ? () => {
             if (onArrange) onArrange(down, serverHiddenIds);
-            else updateBento((prev) => ({ ...prev, order: down }));
+            updateBento((prev) => ({ ...prev, order: down }));
           }
         : undefined,
       off: () => handleHideTile(it.id),
@@ -3624,6 +3948,8 @@ export function InsightsDashboard({
   const bentoCustom = isBentoCustomized(bento);
 
   return (
+    <AdvancedCtx.Provider value={advanced}>
+    <MeasureChecksContext.Provider value={measureChecks}>
     <div ref={gridContainerRef} className="mx-auto w-full max-w-[1680px] space-y-4 text-[14px] leading-6">
       {/* Single Unified h-12 Studio Header: Liquid Glass 4-Mode Switcher + Effortless Actions */}
       <div
@@ -3653,7 +3979,7 @@ export function InsightsDashboard({
             )}
           >
             <LayoutGrid className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Canvas
+            My charts
             <span className="num text-[11px] opacity-75">
               {canvasItems.length}
             </span>
@@ -3675,7 +4001,7 @@ export function InsightsDashboard({
             )}
           >
             <Layers className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Explore
+            All charts
             <span className="num text-[11px] opacity-75">{visibleItems.length}</span>
           </button>
           <button
@@ -3683,7 +4009,7 @@ export function InsightsDashboard({
             role="tab"
             aria-selected={activeTab === "agent"}
             onClick={() => {
-              setGenieMode("agent");
+              handleGenieModeChange("agent");
               setActiveTab("agent");
             }}
             {...(activeTab !== "agent"
@@ -3698,70 +4024,26 @@ export function InsightsDashboard({
             )}
           >
             <Sparkles className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Genie Agent
+            Agent
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === "benchmarks"}
-            onClick={() => setActiveTab("benchmarks")}
-            {...(activeTab !== "benchmarks"
+            aria-selected={ADVANCED_TABS.includes(activeTab)}
+            onClick={() => setActiveTab(ADVANCED_TABS.includes(activeTab) ? activeTab : advanced ? "benchmarks" : "monitors")}
+            {...(!ADVANCED_TABS.includes(activeTab)
               ? hoverPrefetchProps("insights-tab:benchmarks", () => {
                   void loadBenchmarksPanel();
                 })
               : {})}
-            data-testid="tab-benchmarks"
+            data-testid="tab-advanced"
             className={cn(
               "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "benchmarks" ? "liquid-glass-active" : "text-muted hover:text-fg",
-            )}
-          >
-            <Check className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Benchmarks
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "ontology"}
-            onClick={() => setActiveTab("ontology")}
-            {...(activeTab !== "ontology"
-              ? hoverPrefetchProps("insights-tab:ontology", () => {
-                  void loadOntologyAndMeasuresPanel();
-                })
-              : {})}
-            data-testid="tab-ontology"
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "ontology" ? "liquid-glass-active" : "text-muted hover:text-fg",
+              ADVANCED_TABS.includes(activeTab) ? "liquid-glass-active" : "text-muted hover:text-fg",
             )}
           >
             <Network className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Measures &amp; Lineage
-            <span className="num text-[11px] opacity-75">{catalogMeasuresCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "monitors"}
-            onClick={() => setActiveTab("monitors")}
-            {...(activeTab !== "monitors"
-              ? hoverPrefetchProps("insights-tab:monitors", () => {
-                  void loadInsightNewsList();
-                  void loadBenchmarksPanel();
-                  void loadMonitorsAndBriefsPanel();
-                })
-              : {})}
-            data-testid="tab-monitors"
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors cursor-pointer",
-              activeTab === "monitors" ? "liquid-glass-active" : "text-muted hover:text-fg",
-            )}
-          >
-            <Bell className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Triggers
-            {activeMonitorsCount > 0 && (
-              <span className="num text-[11px] opacity-75">{activeMonitorsCount}</span>
-            )}
+            Advanced
           </button>
         </div>
 
@@ -3780,7 +4062,7 @@ export function InsightsDashboard({
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
             >
               <Plus className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              Add widget
+              Add a chart
             </button>
           )}
           {activeTab !== "monitors" && <button
@@ -3793,7 +4075,7 @@ export function InsightsDashboard({
             className="inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-hover hover:text-fg cursor-pointer"
           >
             <Bell className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
-            Set trigger
+            Set alert
           </button>}
           <button
             type="button"
@@ -3804,28 +4086,78 @@ export function InsightsDashboard({
             data-testid="new-chart-link"
             className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg px-3 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 cursor-pointer"
           >
-            New insight
+            New chart
           </button>
         </div>
       </div>
 
-      <GenieOneBar
-        mode={genieMode}
-        onModeChange={setGenieMode}
-        onSubmitPrompt={handleGeniePrompt}
-        onOpenGuide={() => setGenieSpaceOpen(true)}
-        measures={list.measures ?? []}
-        verifiedCount={catalogMeasuresCount}
-      />
+      {ADVANCED_TABS.includes(activeTab) && (
+        <div role="tablist" aria-label="Advanced" className="flex flex-wrap items-center gap-1" data-testid="advanced-tabs">
+          {ADVANCED_TAB_LABELS.filter(([k]) => advanced || !BUILDER_ONLY_TABS.includes(k)).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === k}
+              onClick={() => setActiveTab(k)}
+              data-testid={`tab-${k}`}
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer",
+                activeTab === k ? "bg-surface-2 text-fg" : "text-muted hover:bg-hover hover:text-fg",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {askOpen && activeTab !== "agent" && (
+      <p className="max-w-[90ch] text-[13px] leading-5 text-muted" data-testid="insights-tab-help">
+        {tabHelp(activeTab, effectiveCategory === "Canvas")}
+      </p>
+
+      {(activeTab === "dashboard" || activeTab === "agent") && (
+        <GenieOneBar
+          mode={genieMode}
+          onModeChange={handleGenieModeChange}
+          onSubmitPrompt={handleGeniePrompt}
+          onToggleDecisionBot={() => setDecisionBotOpen((v) => !v)}
+          onOpenGuide={() => setGenieSpaceOpen(true)}
+          decisionBotOpen={decisionBotOpen}
+          measures={list.measures ?? []}
+          sessionInstruction={sessionInstruction}
+          roles={authState.status === "signed-in" && !viewing ? authState.me.roles : undefined}
+          owner={authState.status === "signed-in" && !viewing ? authState.me.owner : undefined}
+        />
+      )}
+
+      {/* Decision Bot (Neon): talk or type a decision; it asks the same Ask and starts the same
+          Assist jobs and drafts. Every reader (owner 12-02: no feature hidden for the pilot). */}
+      {decisionBotOpen && activeTab === "dashboard" && (
+        <div
+          className="rounded-xl border border-border-strong/70 bg-surface/65 p-4"
+          data-testid="insights-decision-bot-drawer"
+        >
+          <SafeBoundary label="Decision Bot">
+            <DecisionBotPanel
+              pathname="/insights"
+              pageContext={`Insights canvas (${canvasItems.map((i) => i.title).slice(0, 5).join(", ")})`}
+            />
+          </SafeBoundary>
+        </div>
+      )}
+
+      {askOpen && activeTab === "dashboard" && (
         <div className="rounded-xl border border-border/80 bg-surface/60 p-4" data-testid="insights-ask-panel">
           <SafeBoundary label="Ask about your numbers">
             <InsightsAsk
               mode={genieMode}
+              customInstruction={sessionInstruction}
               onPinned={onChanged}
               queuedPrompt={queuedAskPrompt}
               onConsumedPrompt={() => setQueuedAskPrompt(null)}
+              measures={list.measures ?? []}
+              advanced={advanced}
             />
           </SafeBoundary>
         </div>
@@ -3833,9 +4165,12 @@ export function InsightsDashboard({
 
       {activeTab === "agent" ? (
         <div className="rounded-xl border border-border/80 bg-surface/60 p-4 space-y-4" data-testid="genie-agent-workspace">
-          <SafeBoundary label="Genie Deep Research Agent">
+          <SafeBoundary label="Genie Agent Mode">
             <InsightsAsk
               mode="agent"
+              customInstruction={sessionInstruction}
+              measures={list.measures ?? []}
+              advanced={advanced}
               onPinned={onChanged}
               queuedPrompt={queuedAskPrompt}
               onConsumedPrompt={() => setQueuedAskPrompt(null)}
@@ -4072,14 +4407,19 @@ export function InsightsDashboard({
                 shown={canvasItems.length}
                 spare={visibleItems.length - canvasItems.length}
                 onLibrary={() => setLibraryOpen(true)}
-                onLineage={() => setActiveTab("ontology")}
                 onClear={canvasItems.length > 0 ? handleClearCanvas : undefined}
               />
+              {clearedCanvas && (
+                <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface/70 px-3 py-2 text-[13px]" data-testid="canvas-cleared">
+                  <span>My charts is empty.</span>
+                  <button type="button" className="font-semibold text-accent hover:underline" onClick={undoClearCanvas} data-testid="undo-clear-canvas">Undo</button>
+                </div>
+              )}
               {canvasItems.length === 0 ? (
                 <div className="rounded-2xl border border-border/80 bg-surface/60 p-8 text-center space-y-4" data-testid="empty-canvas-builder">
                   <div className="space-y-1">
-                    <p className="text-[15px] font-semibold text-fg">Build your own canvas</p>
-                    <p className="text-[13px] text-muted">Start clean: pick the exact charts you care about, create a custom chart, or load an optional starter set.</p>
+                    <p className="text-[15px] font-semibold text-fg">No charts here yet</p>
+                    <p className="text-[13px] text-muted">Pick charts from the full list, ask for a new one, or start from a set for your area.</p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -4096,11 +4436,11 @@ export function InsightsDashboard({
                       className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-3 text-[12.5px] font-medium text-fg hover:border-border-strong hover:bg-hover cursor-pointer"
                     >
                       <Sparkles className="size-3.5" aria-hidden />
-                      Create custom chart
+                      New chart
                     </button>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                    <span className="text-[11.5px] text-muted mr-1">Optional starters:</span>
+                    <span className="text-[11.5px] text-muted mr-1">Start with:</span>
                     {STARTER_CANVAS_PRESETS.map((preset) => (
                       <button
                         key={preset.key}
@@ -4142,6 +4482,7 @@ export function InsightsDashboard({
                           onRemoveFromCanvas={() => handleRemoveFromCanvas(it.id)}
                           fillSolo={canvasItems.length === 1}
                           measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                          forceInspectOpen={inspectTileId === it.id}
                         />
                       </SafeBoundary>
                     );
@@ -4188,6 +4529,7 @@ export function InsightsDashboard({
                         onSetTrigger={() => openTriggerFor(it.measure?.name || it.title)}
                         fillSolo={displayedAllItems.length === 1}
                         measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                        forceInspectOpen={inspectTileId === it.id}
                       />
                     </SafeBoundary>
                   );
@@ -4262,6 +4604,7 @@ export function InsightsDashboard({
                             onSetTrigger={() => openTriggerFor(it.measure?.name || it.title)}
                             fillSolo={items.length === 1}
                             measureDimensions={it.measure?.id ? dimensionsByMeasure.get(it.measure.id) : undefined}
+                            forceInspectOpen={inspectTileId === it.id}
                           />
                         </SafeBoundary>
                       ))}
@@ -4285,7 +4628,7 @@ export function InsightsDashboard({
           )}
 
           {list.saving && !visibleItems.some((i) => i.saved) && (
-            <p className="text-[13px] text-muted">Ask for a chart and pin it from the answer: it shows here and stays live. Set it to check by itself and it is listed under Triggers.</p>
+            <p className="text-[13px] text-muted">Ask for a chart above and keep it from the answer: it shows here and is read fresh each time.</p>
           )}
         </>
       )}
@@ -4318,12 +4661,22 @@ export function InsightsDashboard({
       )}
 
       {genieSpaceOpen && (
-        <GenieSpaceDrawer
+        <GenieKnowledgeDrawer
           open={genieSpaceOpen}
           onClose={() => setGenieSpaceOpen(false)}
           list={list}
+          canvasItems={canvasItems}
           onRunQuestion={runSampleQuestion}
           onJumpToTile={jumpToTile}
+          onInspectTile={(id) => {
+            setInspectTileId(id);
+            jumpToTile(id);
+          }}
+          advanced={advanced}
+          onOpenOntology={() => setActiveTab("ontology")}
+          onOpenBenchmarks={() => setActiveTab("benchmarks")}
+          sessionInstruction={sessionInstruction}
+          onSessionInstructionChange={setSessionInstruction}
         />
       )}
 
@@ -4407,13 +4760,15 @@ export function InsightsDashboard({
         />
       )}
     </div>
+    </MeasureChecksContext.Provider>
+    </AdvancedCtx.Provider>
   );
 }
 
 /** The canvas's top row, as on a product-analytics dashboard: how many tiles, when they were last
  *  read (the newest read any tile reports), and Refresh all, Add from library and Lineage on the
  *  right, quiet until pointed at. */
-function CanvasMicroRow({ shown, spare, onLibrary, onLineage, onClear }: { shown: number; spare: number; onLibrary: () => void; onLineage: () => void; onClear?: () => void }) {
+function CanvasMicroRow({ shown, spare, onLibrary, onClear }: { shown: number; spare: number; onLibrary: () => void; onClear?: () => void }) {
   const [latest, setLatest] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [, tick] = useState(0);
@@ -4428,13 +4783,13 @@ function CanvasMicroRow({ shown, spare, onLibrary, onLineage, onClear }: { shown
   }, []);
   return (
     <div className="canvas-micro flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted" data-testid="canvas-micro-row">
-      <span className="tabular-nums" title="Drag a tile's handle to reorder it, or its bottom-right corner to resize it">{shown} {shown === 1 ? "tile" : "tiles"} on your canvas{spare > 0 ? ` · ${spare} available in Explore` : ""}</span>
+      <span className="tabular-nums" title="Drag a tile's handle to reorder it, or its bottom-right corner to resize it">{shown} {shown === 1 ? "chart" : "charts"} in My charts{spare > 0 ? ` · ${shown + spare} in All charts` : ""}</span>
       <span className="flex flex-wrap items-center gap-1">
         {latest && <span className="px-1.5 tabular-nums" title={formatDate(latest)}>Read {ago(latest)}</span>}
         {onClear && (
           <button type="button" className="micro-act" data-testid="clear-canvas-btn" onClick={onClear}>
             <X className="size-3" strokeWidth={2} aria-hidden />
-            Clear canvas
+            Clear
           </button>
         )}
         <button type="button" className="micro-act" disabled={busy} onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); window.setTimeout(() => setBusy(false), 20_000); }}>

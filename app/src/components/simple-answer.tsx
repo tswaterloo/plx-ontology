@@ -9,13 +9,13 @@ import { EvidenceList } from "./evidence-list";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
 import { chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, plural } from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
 import { parseMarkdown } from "@/lib/markdown";
 import { savedUser, toggleSaved, useSaved } from "@/lib/saved";
 import type { ActionResult, Answer, CardActionOffer, EmailDraftPrepared, StatementRead } from "@/lib/types";
-import { getSharePointFolders, prepareEmailDraft, readStatement, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem, type SharePointFolderInfo } from "@/lib/api";
+import { ASSIST_JOB_CONFIRM, getSharePointFolders, prepareEmailDraft, readStatement, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem, type SharePointFolderInfo } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { saveCsv } from "@/components/charts/export";
 import { ShowWork } from "./query-work";
@@ -33,6 +33,9 @@ import { SharePointUploadPopover } from "./artifacts/sharepoint-upload-popover";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts/artifacts-studio";
 import { ErrorNotice } from "./ui/notice";
 import { useViewingAs } from "./view-as";
+import { useAuth } from "@/components/auth";
+import { isOpsReader } from "@/components/shell-access";
+import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
 export { splitTables, type Segment };
 import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
@@ -233,7 +236,9 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     ids[j] && isRecordNumber(text)
       ? <RecordCell value={text.replace(/\*\*/g, "").trim()} kind={labels[j]} />
       : written
-        ? <Inlines xs={inlines(text)} />
+        ? text.includes("\n")
+          ? text.split("\n").map((part, k) => <Fragment key={k}>{k > 0 && <br />}<Inlines xs={inlines(part)} /></Fragment>)
+          : <Inlines xs={inlines(text)} />
         : checked(formatCellValue(text, head[j], { monthOnly: monthCols[j] }));
   // a long table shows its first rows and "Show all N rows" opens the rest
   const [all, setAll] = useState(false);
@@ -462,6 +467,27 @@ export function partLine(p: { reads?: number; found?: number }): string {
 
 /** The second check of the answer against the records (Ask plan A4), in one line: what it found and how long it took;
  * a claim it still disagrees with is written under the answer itself. */
+/** The answer's figures read again with no model call (server ``ask_inspect``): the one
+ * "Checked: ..." line for everyone; each check with its figures for an Advanced reader. */
+export function InspectLine({ inspect }: { inspect: NonNullable<Answer["inspect"]> }) {
+  const { state } = useAuth();
+  const advanced = state.status === "signed-in" && isOpsReader(state.me);
+  const bad = inspect.status === "disagrees";
+  return (
+    <div className="space-y-1 text-[12.5px] leading-5" data-testid="simple-inspect">
+      <p className={cn("flex items-start gap-1.5", bad ? "text-risk" : "text-muted")}>
+        {bad ? <ShieldAlert className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} aria-hidden /> : <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />}
+        <span>{inspect.plain}</span>
+      </p>
+      {advanced && (inspect.detail ?? []).length > 0 && (
+        <ul className="space-y-0.5 pl-5 text-[12px] text-muted tabular-nums" data-testid="simple-inspect-detail">
+          {(inspect.detail ?? []).map((d, i) => <li key={i}>{d}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function checkLine(c: NonNullable<Answer["check"]>): string {
   const n = plural(c.claims ?? 0, "statement");
   switch (c.status) {
@@ -703,6 +729,8 @@ function HandAnswerToAssist({ question, summary, className = UTIL_BTN }: { quest
   const [state, setState] = useState<"idle" | "sending" | "done" | "failed">("idle");
   const go = async () => {
     if (state === "sending") return;
+    // a one-click hand-off starts a paid job: asked first (the server refuses one not confirmed)
+    if (!window.confirm(ASSIST_JOB_CONFIRM)) return;
     setState("sending");
     try {
       await requestAssistJob(`Follow up on this: ${question}\n\nWhat Ask found: ${summary.slice(0, 900)}`);
@@ -1258,7 +1286,20 @@ export function SimpleAnswer({
         </ul>
       )}
       {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
-      {answer && (((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) || cited.length > 0 || evidence.length > 0) && (
+      {answer && evidence.length > 0 && (
+        <section className="space-y-2 pt-1" aria-label="Chain of custody" data-testid="chain-of-custody">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted">
+              <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+              <span>Chain of custody</span>
+              <span className="num font-normal text-faint">· {plural(evidence.length, "source")}</span>
+            </p>
+          </div>
+          <EvidenceList items={evidence} />
+        </section>
+      )}
+      {answer?.inspect && answer.inspect.status !== "not_checked" && <InspectLine inspect={answer.inspect} />}
+      {answer && (((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) || (evidence.length === 0 ? cited.length > 0 : (nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0))) && (
         <div className="flex flex-wrap items-start gap-x-2 gap-y-1.5 pt-0.5" data-testid="simple-provenance">
           {((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) && (() => {
             const cov = answer.coverage ?? [];
@@ -1345,31 +1386,21 @@ export function SimpleAnswer({
               </details>
             );
           })()}
-          {(evidence.length > 0 || cited.length > 0) && (
+          {(evidence.length === 0 ? cited.length > 0 : (nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0)) && (
             <details className="group open:w-full" data-testid="simple-sources">
               <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-                <span>Sources ({plural(sourcesSummaryCount, sourcesSummaryNoun)})</span>
+                <span>
+                  {evidence.length > 0
+                    ? `Data tables & SQL (${plural(nonSearchCited.length || sourcesSummaryCount, nonSearchCited.length ? "table" : sourcesSummaryNoun)})`
+                    : `Sources (${plural(sourcesSummaryCount, sourcesSummaryNoun)})`}
+                </span>
               </summary>
               <div className="space-y-3 pt-2.5 pb-2 pl-2">
                 <SourcesCoverage coverage={answer.coverage ?? []} notFound={answer.not_found ?? []} />
-                {evidence.length > 0 && <EvidenceList items={evidence} />}
-                {evidence.length > 0 && nonSearchCited.length > 0 ? (
-                  <details className="text-[12px]" data-testid="simple-sources-tables">
-                    <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                      Data tables &amp; SQL ({nonSearchCited.length})
-                    </summary>
-                    <div className="mt-2 space-y-3">
-                      {nonSearchCited.map((t, i) => (
-                        <CitedSource key={i} t={t} />
-                      ))}
-                    </div>
-                  </details>
-                ) : (
-                  nonSearchCited.map((t, i) => (
-                    <CitedSource key={i} t={t} />
-                  ))
-                )}
+                {nonSearchCited.map((t, i) => (
+                  <CitedSource key={i} t={t} />
+                ))}
                 {(answer.cited_more ?? 0) > 0 && <p className="text-[12px] text-muted" data-testid="simple-sources-more">{plural(answer.cited_more ?? 0, "more result")} read, not listed here.</p>}
               </div>
             </details>
@@ -1458,6 +1489,52 @@ export function SimpleAnswer({
           {!answer.clarify && (
             <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />
           )}
+          {/* owner 12-02: the real output actions sit on the answer (no command menu) */}
+          {!answer.clarify && canExport && (
+            <ExcelExportButton
+              title={answer.question || "Workbench answer"}
+              label="Export to Excel"
+              className={UTIL_BTN}
+              req={() => ({
+                title: answer.question || "Workbench answer",
+                summary: answer.direct_answer || "",
+                tables: cited.map((t) => ({
+                  title: t.about,
+                  columns: t.columns,
+                  rows: t.rows,
+                  sql: t.query ?? null,
+                  as_of: t.as_of ?? null,
+                  total_rows: t.records,
+                  records: t.records,
+                  truncated: t.rows.length < t.records,
+                })),
+                charts: answer.charts ?? [],
+              })}
+            />
+          )}
+          {!answer.clarify && onAsk && answerQuestion && (
+            <button
+              type="button"
+              onClick={() => onAsk("Make a Word document (.docx) from your last answer, with its figures, tables and sources.")}
+              data-testid="make-document-btn"
+              className={UTIL_BTN}
+            >
+              <FileText className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+              <span>Make a document</span>
+            </button>
+          )}
+          {!answer.clarify && canExport && !viewing && (
+            <button
+              type="button"
+              onClick={() => void openEmailDraft()}
+              disabled={emailBusy}
+              data-testid="email-draft-btn"
+              className={UTIL_BTN}
+            >
+              <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+              <span>{emailBusy ? "Drafting" : "Draft follow-up email"}</span>
+            </button>
+          )}
           {!answer.clarify && answerQuestion && (
             <AskSchedulePopover question={answerQuestion} spaceLabel={spaceLabel} />
           )}
@@ -1486,40 +1563,6 @@ export function SimpleAnswer({
                   <PortToChartsButton answer={answer} chart={pinnableChart} question={answerQuestion} className={MENU_ITEM_BTN} />
                   <SaveAsInsightsPageButton answer={answer} charts={activeCharts} question={answerQuestion} className={MENU_ITEM_BTN} />
                   <PinAnswerToHome answer={answer} chart={pinnableChart} className={MENU_ITEM_BTN} />
-                  {canExport && (
-                    <ExcelExportButton
-                      title={answer.question || "Workbench answer"}
-                      label="Export Excel"
-                      className={MENU_ITEM_BTN}
-                      req={() => ({
-                        title: answer.question || "Workbench answer",
-                        summary: answer.direct_answer || "",
-                        tables: cited.map((t) => ({
-                          title: t.about,
-                          columns: t.columns,
-                          rows: t.rows,
-                          sql: t.query ?? null,
-                          as_of: t.as_of ?? null,
-                          total_rows: t.records,
-                          records: t.records,
-                          truncated: t.rows.length < t.records,
-                        })),
-                        charts: answer.charts ?? [],
-                      })}
-                    />
-                  )}
-                  {canExport && !viewing && (
-                    <button
-                      type="button"
-                      onClick={() => void openEmailDraft()}
-                      disabled={emailBusy}
-                      data-testid="email-draft-btn"
-                      className={MENU_ITEM_BTN}
-                    >
-                      <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-                      <span>{emailBusy ? "Drafting" : "Draft email"}</span>
-                    </button>
-                  )}
                   {answerQuestion && (
                     <HandAnswerToAssist question={answerQuestion} summary={answer.direct_answer || ""} className={MENU_ITEM_BTN} />
                   )}

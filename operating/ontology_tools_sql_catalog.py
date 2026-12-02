@@ -18,12 +18,12 @@ RULES = (
     "one real thing (its Portal, Sage, BC and FileMaker copies joined); records deleted at "
     "the source are left out; money columns sit beside a <column>_currency column (CAD and "
     "USD rows exist). Dates are business dates (America/"
-    "New_York). sales_invoices.pilot = true marks Business Central invoices. Text compares "
-    "case-sensitively: use ILIKE "
-    "'%word%' for names. An array column (addresses, domains, customers, suppliers, "
+    "New_York). sales_invoices.pilot = true marks Business Central invoices; "
+    "purchase_orders.pilot = true marks Business Central pilot orders (test and migration "
+    "orders no other system issued: leave them out unless asked). Text compares "
+    "case-sensitively: ILIKE '%word%' for names. An array column (addresses, domains, customers, suppliers, "
     "records) is indexed for containment: domains @> ARRAY['univar.com'] (exact, lower "
-    "case) uses the index, where unnest() with ILIKE reads every row and runs past the "
-    "time limit. A column in a row's withheld list is one you may not read (NULL). "
+    "case) uses the index; unnest() with ILIKE reads every row (past the time limit). A column in a row's withheld list is one you may not read (NULL). "
     "Each row has a handle: select it to cite the record. A result row's cells line up "
     "with its columns.")
 # the generic views' rule (``records``), said only while they are served (``served_views``)
@@ -140,6 +140,35 @@ COMMS_DERIVED_ABOUT = {
             "url": "text: the address the message names (the file's SharePoint address)",
             "via": "text: url_exact (the message's address is the file's) or url_owner_path "
                    "(the file in that person's OneDrive at that path)"}),
+    "po_events": (
+        "a purchase order's lifecycle steps read out of the mail about it (one row per step a "
+        "message states, once per copy of the message this reader's own mail view shows; a "
+        "message this reader cannot read shows none). quote is the message's exact words: "
+        "open handle with plx.open to read it. The supplier's date (kind eta) is what the "
+        "supplier said, never the requested-by date: eta_means says whether it ships, is "
+        "ready or arrives that day", {
+            "message_key": "text: the message, once across its copies",
+            "n": "bigint: the step's number within that message's reading",
+            "po_handle": "text: purchase_orders.handle (join purchase_orders ON handle = "
+                         "po_handle)",
+            "kind": "text: sent, acknowledged, eta, shipped, delivered, invoiced (the "
+                    "supplier's bill) or proforma (a proforma invoice or prepayment request, "
+                    "not the bill)",
+            "event_date": "date: the date the step states (NULL: the text gives none)",
+            "eta_means": "text: for kind eta, ship, ready or arrive ('' not stated)",
+            "supplier_ref": "text: the supplier's own order or confirmation number",
+            "carrier": "text", "tracking": "text: tracking number", "bol": "text: bill of "
+            "lading number", "invoice_number": "text: the supplier's invoice number",
+            "amount": "text: the amount the message states (a decimal; currency beside it)",
+            "currency": "text: the amount's currency ('' not stated)",
+            "quote": "text: the exact words the step was read from",
+            "cited_in": "text: message or attachment",
+            "attachment": "text: the attachment's name when cited_in is attachment",
+            "attachment_handle": "text: that attachment's handle",
+            "confidence": "text: high (stated and named) or medium",
+            "said_at": "timestamptz: when the message was sent",
+            "mailbox": "text: the mailbox of the visible copy",
+            "sender": "text: the message's sender", "subject": "text: the mail subject"}),
 }
 COMMS_DERIVED = tuple(COMMS_DERIVED_ABOUT)
 SNAPSHOT_ABOUT = {

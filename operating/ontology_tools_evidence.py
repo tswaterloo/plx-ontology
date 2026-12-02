@@ -1047,9 +1047,10 @@ class RuntimeCitations(CitationReader):
                           ) -> dict[str, Any] | None:
         """The answer for page ``page`` of a captured attachment (or member) ``base``
         this reader may read whose captured text holds no such page: ``skipped_by_cap``
-        past the page cap and ``page_text_not_read`` when no text of it was read (a scan
-        the capture could not OCR), both typed unknowns, never a page that does not
-        exist; else ``page_not_found``. None when ``base`` is not readable."""
+        past the page cap, ``page_text_not_read`` when no text of it was read (a scan
+        the capture could not OCR) and ``page_spans_unknown`` when its text was read
+        without page breaks, all typed unknowns, never a page that does not exist; else
+        ``page_not_found``. None when ``base`` is not readable."""
         from ontology.mentions import page_citation
         whole = self.mail_capture(base, gated, audience, text=True)
         if whole is None:
@@ -1062,6 +1063,16 @@ class RuntimeCitations(CitationReader):
                                     or skipped["first_page"] <= page <= skipped["last_page"]):
             return self._out("unresolvable", "skipped_by_cap",
                              gaps=[skipped_gap(cited, skipped)])
+        if row.get("pages_known") is False:
+            # its text was read whole with no page breaks (a PDF whose pages could not be
+            # counted): which pages exist is unknown, never "not found" (11-25 the cap
+            # removal made such a file's text unpaged, and its page citations read as
+            # page_not_found: the gate denied a page of a file the reader may read)
+            return self._out("unresolvable", "page_spans_unknown", gaps=[_gap(
+                "not_ingested", "page_spans_unknown", cited,
+                "this attachment's text was read without its page breaks (its page count "
+                "could not be read): whether this page exists, and what it says, is "
+                "unknown")])
         if not isinstance(row.get("content_text"), str):
             return self._out("unresolvable", "page_text_not_read", gaps=[_gap(
                 "not_ingested", "page_text_not_read", cited,

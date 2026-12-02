@@ -16,8 +16,9 @@ export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]
 /** Columns each width preset spans on the 12-column grid; a dragged width overrides it. */
 export const SPAN: Record<Size, number> = { s: 4, m: 6, l: 8, xl: 12 };
 export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" | "finance";
-export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean };
+export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean };
 
+// 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
 export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting"];
 export const SECTION_LABEL: Record<Section, string> = { decisions: "Decisions", holds: "Quality holds", customers: "Customers ordering less", waiting: "Waiting on others" };
 export const SIZES: Size[] = ["s", "m", "l", "xl"];
@@ -36,11 +37,13 @@ export const MODULES: { type: ModType; title: string; about: string; sizes: Size
   { type: "assist", title: "Assist", about: "Work ready for your approval and what is running.", sizes: ["s", "m"], size: "s" },
 ];
 
+// Needs you: what people ask of the reader. Pricing alerts are not asks (owner 12-02): they stay
+// in Insights alerts, not here.
 export const NEEDS_ORDER: Record<Preset, Section[]> = {
   exec: ["decisions", "waiting"],
   purchasing: ["decisions", "waiting"],
   quality: ["holds", "decisions", "waiting"],
-  sales: ["customers", "decisions", "waiting"],
+  sales: ["decisions", "waiting", "customers"],
   production: ["decisions", "waiting"],
   finance: ["decisions", "waiting"],
 };
@@ -55,7 +58,9 @@ const PRESET_PULSE: Record<Preset, string[]> = {
   finance: ["measure_revenue", "measure_gross_margin", "measure_receivables_overdue_net", "measure_payables_open"],
 };
 const PRESET_LIST: Record<Preset, string | null> = {
-  exec: "customers_waiting",
+  // the company-wide desk lists what is overdue, and beside it who waits on us
+  // ("Customers waiting on us", read from each message's model reading: an ask, not "no reply")
+  exec: "receivables_to_chase",
   purchasing: "supplier_lead_time",
   quality: "complaints_latest",
   sales: "customers_lost",
@@ -79,30 +84,117 @@ export function presetLayout(p: Preset): Layout {
     { key: "today", type: "today", size: "s" },
     ...(p === "purchasing" || p === "exec" || p === "production" ? [{ key: "late", type: "late", size: "s" } as Mod] : []),
     { key: "assist", type: "assist", size: "s" },
-    ...(list ? [{ key: "list", type: "insight", size: p === "exec" ? "l" : "l", insight: list } as Mod] : []),
+    ...(list ? [{ key: "list", type: "insight", size: p === "exec" ? "m" : "l", insight: list } as Mod] : []),
+    // owner 12-02: the company-wide Home shows who waits on us beside what is overdue
+    ...(p === "exec" ? [{ key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" } as Mod] : []),
     { key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) },
   ];
-  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true };
+  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true };
 }
 
-/** The preset a reader starts from, from their work roles on the team snapshot. */
-export function presetFor(roles: string[] | undefined, owner: boolean | undefined): Preset {
+/** The start of a person's Home from what they work on (the server's ``home`` on the Insights
+ * list, operator_api/home_fit.py): the company view for the company basis; for the work basis
+ * the cards are the measures their work is over, in the server's order (three cards, the rest in
+ * the pulse), with Needs you holding what people ask of them. Null when the server has no such
+ * start (no measured work, or it could not be read): the org-chart start stands, as before. */
+export function fitLayout(fit: { basis: string; measures?: string[] | null } | null | undefined, fallback: Preset): Layout | null {
+  if (!fit) return null;
+  if (fit.basis === "company") return presetLayout("exec");
+  const cards = fit.basis === "work" ? (fit.measures ?? []) : [];
+  if (cards.length === 0) return null;
+  const base = presetLayout(fallback);
+  const mods: Mod[] = [
+    { key: "ask", type: "ask", size: "xl" },
+    ...cards.slice(0, 3).map((id, i): Mod => ({ key: `kpi-${i + 1}`, type: "kpi", size: "s", insight: id })),
+    { key: "needs", type: "needs", size: "l", sections: ["decisions", "waiting"] },
+    { key: "today", type: "today", size: "s" },
+    { key: "assist", type: "assist", size: "s" },
+    ...(cards.length > 3 ? [{ key: "pulse", type: "pulse", size: "s", metrics: cards.slice(3) } as Mod] : []),
+  ];
+  return { ...base, mods };
+}
+
+export interface PresetReaderAccess {
+  accessLabel?: string | null;
+  teamLeader?: boolean;
+  canReadFinance?: boolean;
+  fullRead?: boolean;
+}
+
+/** The preset a reader starts from, from their work roles and access grants on the team snapshot. */
+export function presetFor(
+  roles: string[] | undefined,
+  owner: boolean | undefined,
+  access?: PresetReaderAccess,
+): Preset {
   const r = (roles ?? []).map((x) => x.toLowerCase());
   const has = (re: RegExp) => r.some((x) => re.test(x));
-  if (owner && r.length === 0) return "exec";
+  const hasExecAccess = Boolean(
+    owner ||
+      access?.fullRead ||
+      access?.canReadFinance ||
+      access?.teamLeader ||
+      (access?.accessLabel && /full[- ]?read/i.test(access.accessLabel)),
+  );
+  if (hasExecAccess && r.length === 0) return "exec";
+  if (has(/\b(ceo|cfo|coo|chief|president|executive|exec|founder|vp|vice\s+president|managing\s+director|general\s+manager|full[_\s-]?read)\b/)) return "exec";
   if (has(/purchas|procure|buyer|supply|sourc/)) return "purchasing";
   if (has(/quality|qa|qc|regulat|lab\b|chemist|formulat|r\s*&\s*d|research/)) return "quality";
   if (has(/financ|accounting|accountant|controller|payable|receivable|billing/)) return "finance";
   if (has(/sales|customer|service|account\s+manag|commercial|marketing/)) return "sales";
   if (has(/production|operations|plant|manufactur|warehouse|shipping|receiving|logistics|inventory|maintenance|packag|compound|batch|planning|schedul|facility/)) return "production";
-  return owner ? "exec" : "production";
+  return hasExecAccess ? "exec" : "production";
+}
+
+/** Build the Home modules shown during View-As from the viewed person's server-scoped Insights catalog.
+ *  When the viewed person has executive/finance metrics (e.g. CEO / full-read / finance leadership),
+ *  they receive the executive KPI strip and lists; otherwise infer their department preset from the
+ *  server's role-ordered catalog and include only metrics their catalog permits. */
+export function viewAsHomeMods(catalog: readonly { id: string }[], fallbackMods: readonly Mod[]): Mod[] {
+  const ids = new Set(catalog.map((c) => c.id));
+  const hasExecKpis = ids.has("measure_revenue") || ids.has("measure_gross_margin");
+  const topId = catalog[0]?.id ?? "";
+  let sourceMods: readonly Mod[] = fallbackMods;
+  if (hasExecKpis) {
+    sourceMods = presetLayout("exec").mods;
+  } else if (topId === "supplier_lead_time") {
+    sourceMods = presetLayout("purchasing").mods;
+  } else if (topId === "stock_vs_open_orders") {
+    sourceMods = presetLayout("production").mods;
+  } else if (
+    topId === "complaints_latest" ||
+    topId === "feedback_topics" ||
+    (topId === "approvals_waiting" && !ids.has("supplier_lead_time"))
+  ) {
+    sourceMods = presetLayout("quality").mods;
+  } else if (topId === "customers_waiting" || topId === "customer_mail") {
+    sourceMods = presetLayout("sales").mods;
+  }
+  const out: Mod[] = [];
+  for (const m of sourceMods) {
+    if (m.type === "kpi" || m.type === "insight") {
+      if (m.insight === "@late") {
+        out.push(m);
+      } else if (m.insight && ids.has(m.insight)) {
+        out.push(m);
+      }
+      continue;
+    }
+    if (m.type === "pulse") {
+      const kept = (m.metrics ?? []).filter((id) => id === "@late" || ids.has(id));
+      if (kept.length > 0) out.push({ ...m, metrics: kept });
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
 }
 
 const SIZE_OK = new Set<string>(SIZES);
 const TYPE_OK = new Set<string>(["ask", "needs", "today", "pulse", "kpi", "late", "assist", "insight", "assist-view", "workflow"]);
 const ID = /^@?[\w-]{1,80}$/;
 
-function clean(raw: unknown, fallback: Layout): Layout {
+export function clean(raw: unknown, fallback: Layout): Layout {
   if (!raw || typeof raw !== "object" || (raw as Layout).v !== 2) return fallback;
   const o = raw as Partial<Layout>;
   const mods = (Array.isArray(o.mods) ? o.mods : [])
@@ -140,12 +232,36 @@ function clean(raw: unknown, fallback: Layout): Layout {
         : m,
     );
   }
-  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true };
+  // a layout saved while Pricing to review was a section drops it: pricing alerts are Insights
+  // alerts, not asks; any section this build does not know is dropped the same way
+  migratedMods = migratedMods.map((m) => {
+    if (m.type !== "needs" || !m.sections) return m;
+    const keep = m.sections.filter((s) => (SECTIONS as string[]).includes(s));
+    return keep.length === m.sections.length ? m : { ...m, sections: keep.length ? keep : ["decisions"] };
+  });
+  // 12-02 pilot: a layout saved before Needs you held asks only swaps the company "Customers
+  // waiting" list once (the reader's own replies owed are in Needs you); adding it back afterwards sticks
+  if (o.asksOnly !== true) {
+    migratedMods = migratedMods
+      .map((m) => (m.type === "insight" && m.insight === "customers_waiting" && preset === "exec"
+        ? { ...m, insight: "receivables_to_chase" }
+        : m));
+  }
+  // owner 12-02: "Customers waiting on us" (made true) is back beside Receivables to chase on a
+  // company-wide layout that lost it, once; removing it afterwards sticks
+  if (o.waitingBack !== true && preset === "exec" && !migratedMods.some((m) => m.type === "insight" && m.insight === "customers_waiting")) {
+    const at = migratedMods.findIndex((m) => m.type === "insight" && m.insight === "receivables_to_chase");
+    const mod: Mod = { key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" };
+    migratedMods = at >= 0 ? [...migratedMods.slice(0, at + 1), mod, ...migratedMods.slice(at + 1)] : [...migratedMods, mod];
+  }
+  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true };
 }
 
-export function useHomeLayout(who: string, start: Preset) {
+export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null) {
   const key = `workbench.home.v2:${who || "me"}`;
-  const fallback = useMemo(() => presetLayout(start), [start]);
+  // the person's own saved arrangement wins; without one, the start learned from their work
+  // (``fitLayout``), else their org-chart department's
+  const fallback = useMemo(() => fitted ?? presetLayout(start), [fitted, start]);
   const [l, setL] = useState<Layout>(fallback);
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -175,6 +291,73 @@ export function useHomeLayout(who: string, start: Preset) {
     place: (key: string, before: string) => edit((ms) => { if (key === before) return ms; const m = ms.find((x) => x.key === key); if (!m) return ms; const rest = ms.filter((x) => x.key !== key); const i = rest.findIndex((x) => x.key === before); rest.splice(i < 0 ? rest.length : i, 0, m); return rest; }),
     density: (d: Layout["density"]) => save({ ...l, density: d }),
     usePreset: (p: Preset) => save(presetLayout(p)),
-    reset: () => save(presetLayout(l.preset)),
+    /** Back to the start: the one learned from their work when there is one. */
+    reset: () => save(fitted ?? presetLayout(l.preset)),
+  };
+}
+
+/** A change shown on a KPI card: the percent, the currency it is for (when the card holds more than
+ * one) and what it compares with. 12-01 walk: "+29%" was the CAD change only while USD fell 29%. */
+export type KpiDelta = { pct: number; cur: string | null; vs: string };
+
+/** Each currency's change on a KPI card against the month before, said with what it compares to. A
+ * card with one currency shows one change; with more, one per currency (never one currency's change
+ * standing for the whole card). A month still running shows none. */
+export function kpiDeltas(f: { currency: string | null; running: boolean; delta: number | null; prev: { period: string; value: number } | null; others: { currency: string; value: number; prev?: { period: string; value: number } | null }[] }): KpiDelta[] {
+  if (f.running || f.delta == null || !f.prev) return [];
+  const multi = f.others.length > 0;
+  const vs = `vs ${f.prev.period}`;
+  const out: KpiDelta[] = [{ pct: f.delta, cur: multi ? (f.currency ?? "").toUpperCase() || null : null, vs }];
+  for (const o of f.others) {
+    if (!o.prev || !o.prev.value) continue;
+    out.push({ pct: ((o.value - o.prev.value) / Math.abs(o.prev.value)) * 100, cur: (o.currency ?? "").toUpperCase() || null, vs: `vs ${o.prev.period}` });
+  }
+  return out;
+}
+
+/** One month's figure from a by-month (and by-currency) measure, as a Home card shows it. */
+export type MonthFigure = {
+  /** the month shown ("2026-11-01"), its value in the main (largest) currency */
+  month: string; currency: string; value: number;
+  /** true only when no finished month is held: the card then says "so far" */
+  running: boolean;
+  prev: { month: string; value: number } | null;
+  series: number[];
+  /** the other currencies, for the SAME month (and the same month before) */
+  others: { currency: string; value: number; prev: { month: string; value: number } | null }[];
+  /** the month still running, when the card shows the finished month before it */
+  sofar: { month: string; parts: { currency: string; value: number }[] } | null;
+};
+
+/** The month a by-month card shows, the same for every currency on it (12-02 Home walk: the CAD
+ * figure was November while the USD figure beside it was the 1 day of December, "USD −96%").
+ * The latest month any currency holds; while that month is still running and a finished month
+ * comes before it, the finished month is shown with its change, and the running month is said
+ * as "so far" beside it. A currency with nothing in a month it lacks rows for had none that
+ * month (0): the rows are sums by month. ``running``: the month (YYYY-MM-01) still under way. */
+export function monthFigure(points: { currency: string; month: string; value: number }[], runningMonth: string): MonthFigure | null {
+  const months = [...new Set(points.map((p) => p.month))].sort();
+  if (months.length === 0) return null;
+  const at = new Map<string, Map<string, number>>();
+  for (const p of points) {
+    const m = at.get(p.currency) ?? new Map<string, number>();
+    m.set(p.month, (m.get(p.month) ?? 0) + p.value);
+    at.set(p.currency, m);
+  }
+  const latest = months[months.length - 1];
+  const latestRunning = latest.slice(0, 7) === runningMonth.slice(0, 7);
+  const shown = latestRunning && months.length > 1 ? months[months.length - 2] : latest;
+  const before = months[months.indexOf(shown) - 1] ?? null;
+  const val = (cur: string, month: string) => at.get(cur)?.get(month) ?? 0;
+  const ranked = [...at.keys()].sort((a, b) => Math.abs(val(b, shown)) - Math.abs(val(a, shown)) || a.localeCompare(b));
+  const main = ranked[0];
+  const upTo = months.slice(0, months.indexOf(shown) + 1).slice(-12);
+  return {
+    month: shown, currency: main, value: val(main, shown),
+    running: latestRunning && shown === latest,
+    prev: before ? { month: before, value: val(main, before) } : null,
+    series: upTo.map((m) => val(main, m)),
+    others: ranked.slice(1).map((c) => ({ currency: c, value: val(c, shown), prev: before ? { month: before, value: val(c, before) } : null })),
+    sofar: shown !== latest ? { month: latest, parts: ranked.map((c) => ({ currency: c, value: val(c, latest) })) } : null,
   };
 }

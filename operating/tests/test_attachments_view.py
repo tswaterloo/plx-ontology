@@ -35,3 +35,29 @@ class AttachmentsView(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttachmentDoorReadsItsMessageByHandle(unittest.TestCase):
+    """12-02 live: listing one mail's 2 attachments through ``biz_sql.attachments`` ran 17+
+    minutes (IO-bound; > 170 s reproduced), because the rule "an attachment is read only
+    where its message is" went through the mail VIEW, which the planner read whole once per
+    attachment row. The rule now reads the mail TABLE by the message's handle under exactly
+    the mail door's conditions (the one ``_where``): 0.45 s for the same list."""
+
+    def test_the_message_rule_is_the_mail_doors_own_conditions_by_handle(self):
+        from operating.pg import business_comms as bc
+        from operating.pg import business_views as bv
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                ddl = bc.view_ddl(bv.VIEWS["attachments"], "biz", "biz_sql", ai=ai)
+                mail_where, _join = bc._where(bv.VIEWS["emails"], "biz", "biz_sql", ai=ai,
+                                              a="pm")
+                self.assertNotIn("FROM biz_sql.emails", ddl)
+                self.assertIn("EXISTS (SELECT 1 FROM biz.emails pm WHERE pm.handle = "
+                              "split_part(t.handle, '#attachment=', 1) AND "
+                              + " AND ".join(mail_where) + ")", ddl)
+                # every condition of the mail door, its unit clause first, is in the rule
+                mail_door = bc.view_ddl(bv.VIEWS["emails"], "biz", "biz_sql", ai=ai)
+                for cond in bc._where(bv.VIEWS["emails"], "biz", "biz_sql", ai=ai)[0]:
+                    self.assertIn(cond, mail_door)
+                    self.assertIn(cond.replace("t.", "pm."), ddl)

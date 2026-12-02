@@ -37,7 +37,8 @@ beforeEach(() => forgetKeptReads());
 describe("Team dashboard", () => {
   it("lists people by name, sorts by any column and leaves out columns nobody has a figure in", () => {
     render(<TeamDashboard data={view} />);
-    expect(names()).toEqual(["Bea Okafor", "Avery Lindqvist", "Cal Mendes"]);   // most activity first
+    // owner 12-02: by name, never ranked by how much each person sends
+    expect(names()).toEqual(["Avery Lindqvist", "Bea Okafor", "Cal Mendes"]);
     const table = screen.getByTestId("team-table");
     expect(within(table).queryByTitle(/Planner tasks/)).toBeNull();              // nobody in 7 days
     expect(within(table).queryByTitle(/Business Central/)).toBeNull();
@@ -51,8 +52,8 @@ describe("Team dashboard", () => {
     for (const r of screen.getAllByTestId("team-row")) expect(r.querySelectorAll("td")).toHaveLength(cols);
     // the page title line says what the table is for: the dashboard does not say it again
     expect(screen.queryByTestId("team-intro")).toBeNull();
-    fireEvent.click(within(table).getByText("Person"));
-    expect(names()).toEqual(["Avery Lindqvist", "Bea Okafor", "Cal Mendes"]);
+    fireEvent.click(within(table).getByText(/^Person/));
+    expect(names()).toEqual(["Cal Mendes", "Bea Okafor", "Avery Lindqvist"]);
     fireEvent.click(within(table).getByText("Median"));
     expect(names()[0]).toBe("Bea Okafor");
     fireEvent.click(screen.getByTestId("period-28"));
@@ -298,24 +299,27 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     expect(mailHeader.className).toContain("text-right");
   });
 
-  it("renders Top output and Needs attention monitoring panels and opens the person drawer on click", async () => {
+  it("ranks most output and needs support inside each role by contribution, each row saying why, and opens the person", async () => {
     vi.mocked(getTeamPerson).mockClear();
-    render(<TeamDashboard data={view} />);
+    const st = (output_rank: number, need_rank: number, why: string) => ({ role: "Purchasing", compared_with: "Purchasing", of: 2, output_rank, need_rank, closed: 0, replies: 0, handled: 0, reply_minutes: null, waiting: 0, why });
+    const ranked: TeamView = {
+      ...view,
+      people: [
+        person("k1", "Avery Lindqvist", { team: "Purchasing", roles: ["Purchasing"], d28: { mail_sent: 400 }, awaiting_reply: 9, standing: st(2, 1, "Closed 3 asks, 9 waiting on them now") }),
+        person("k2", "Bea Okafor", { team: "Purchasing", roles: ["Purchasing"], d28: { mail_sent: 2 }, standing: st(1, 2, "Closed 23 asks, median reply 2.1 h") }),
+      ],
+    };
+    render(<TeamDashboard data={ranked} />);
     const panel = screen.getByTestId("team-monitoring-panel");
-    const legend = within(panel).getByTestId("team-channel-legend");
-    expect(legend).toHaveTextContent("Comms");
-    expect(legend).toHaveTextContent("Docs & Planner");
-    expect(legend).toHaveTextContent("ERP & Ops");
-
-    const topOutput = within(panel).getByTestId("team-top-output");
-    expect(topOutput).toHaveTextContent("Bea Okafor");
-    expect(topOutput).toHaveTextContent("Avery Lindqvist");
-
-    const watchlist = within(panel).getByTestId("team-watchlist");
-    expect(watchlist).toHaveTextContent("Avery Lindqvist");
-    expect(watchlist).toHaveTextContent("2 replies");
-
-    fireEvent.click(within(watchlist).getByRole("button", { name: /Avery Lindqvist/ }));
+    const output = within(panel).getByTestId("team-top-output");
+    // Bea sent far fewer messages but closed more: she leads output; message volume never ranks
+    expect(within(output).getAllByRole("button").map((b) => b.textContent?.split(" ")[0])).toEqual(["Bea", "Avery"]);
+    expect(output).toHaveTextContent("1 of 2 in Purchasing");
+    expect(output).toHaveTextContent("Closed 23 asks, median reply 2.1 h");
+    const need = within(panel).getByTestId("team-watchlist");
+    expect(within(need).getAllByRole("button")[0]).toHaveTextContent("Avery Lindqvist");
+    expect(need).toHaveTextContent("9 waiting on them now");
+    fireEvent.click(within(need).getByRole("button", { name: /Avery Lindqvist/ }));
     await waitFor(() => expect(getTeamPerson).toHaveBeenCalledWith("k1", expect.anything()));
   });
 

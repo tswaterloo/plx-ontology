@@ -518,7 +518,13 @@ def extract_grounded_facts(
     periods = list(dict.fromkeys(_clean(m_p.group(1)) for m_p in _PERIOD_RE.finditer(combined)))
     dates = list(dict.fromkeys(m_d.group(1) for m_d in _DATE_RE.finditer(combined)))
     counterpart = _clean(m.get("counterpart") or "")
-    records = [dict(r) for r in grounded_records if isinstance(r, Mapping)]
+    raw_records = [dict(r) for r in grounded_records if isinstance(r, Mapping)]
+    # Apply canonical ERP precedence (bc > portal > sage > filemaker) when multi-ERP rows exist.
+    from operating import canonical_truth as ct
+    records = ct.reconcile_product_records(raw_records) if raw_records else []
+    erp_variances = [
+        v for rec in records for v in (rec.get("legacy_variances") or ()) if isinstance(v, Mapping)
+    ]
 
     return {
         "order_refs": order_refs,
@@ -527,6 +533,84 @@ def extract_grounded_facts(
         "dates": dates,
         "counterpart": counterpart,
         "records": records,
+        "erp_variances": erp_variances,
+    }
+
+
+_DOC_STYLE_KIND_MAP: dict[str, tuple[str, ...]] = {
+    "quote": ("quote", "quotation", "proposal"),
+    "pricing_sheet": ("price_list", "pricing_sheet", "quote"),
+    "purchase_order": ("purchase_order", "po"),
+    "memo": ("letter", "memo", "sop"),
+    "summary": ("proposal", "letter", "spec_sheet"),
+}
+
+
+def match_org_template(
+    doc_type: str,
+    *,
+    state_dir: Optional[Path] = None,
+    author: str = "",
+) -> Optional[dict[str, Any]]:
+    """Look up the best matching learned org template in ``<state_dir>/doc-style/templates.json``.
+
+    Fail-safe: returns None when no state dir, no templates file, invalid schema, or no
+    matching template kind exists.
+    """
+    if state_dir is None:
+        return None
+    templates_path = Path(state_dir) / "doc-style" / "templates.json"
+    if not templates_path.is_file():
+        return None
+    from operating import doc_style as ds
+    try:
+        templates, _learned_at = ds.load_kept(templates_path)
+    except (ds.StyleRefused, OSError, ValueError):
+        return None
+    wanted_kinds = _DOC_STYLE_KIND_MAP.get(doc_type, (doc_type,))
+    chosen: Optional[Mapping[str, Any]] = None
+    author_norm = str(author or "").strip()
+    if author_norm:
+        for k in wanted_kinds:
+            try:
+                chosen = ds.choose(templates, author_norm, k)
+            except (KeyError, TypeError):
+                chosen = None
+            if chosen is not None:
+                break
+    if chosen is None:
+        for k in wanted_kinds:
+            cands = [t for t in templates if str(t.get("kind") or "").strip().lower() == k]
+            if cands:
+                cands.sort(key=lambda t: (-len(t.get("members") or ()), str(t.get("id") or "")))
+                chosen = cands[0]
+                break
+    if chosen is None:
+        return None
+    conv = chosen.get("conventions") if isinstance(chosen.get("conventions"), Mapping) else {}
+    currency = _clean(conv.get("currency_code") or conv.get("currency") or "")
+    terms = [_clean(t) for t in (chosen.get("terms") or ()) if _clean(t)][:3]
+    signoff = [_clean(s) for s in (chosen.get("signoff") or ()) if _clean(s)][:4]
+    exemplar = chosen.get("exemplar") if isinstance(chosen.get("exemplar"), Mapping) else {}
+    digest = str(exemplar.get("digest") or "").strip()
+    ext = str(exemplar.get("ext") or exemplar.get("kind") or "").strip().lstrip(".")
+    exemplar_path = ""
+    if digest:
+        ex_dir = Path(state_dir) / "doc-style" / "exemplars"
+        for cand_name in (f"{digest}.{ext}" if ext else digest, digest):
+            cand = ex_dir / cand_name
+            if cand.is_file():
+                exemplar_path = str(cand)
+                break
+    return {
+        "template_id": str(chosen.get("id") or ""),
+        "template_kind": str(chosen.get("kind") or ""),
+        "author": str(chosen.get("author") or ""),
+        "member_count": len(chosen.get("members") or ()),
+        **({"currency": currency} if currency else {}),
+        **({"terms": terms} if terms else {}),
+        **({"signoff": signoff} if signoff else {}),
+        **({"exemplar_path": exemplar_path} if exemplar_path else {}),
     }
 
 
@@ -642,14 +726,23 @@ def build_document_spec(
     matter: Optional[Mapping[str, Any]] = None,
     matter_text: str = "",
     grounded_records: Sequence[Mapping[str, Any]] = (),
+    state_dir: Optional[Path] = None,
+    author: str = "",
 ) -> dict[str, Any]:
     """Build a deterministic, grounded document spec ready for ``instruct_files.make``."""
+    from operating import canonical_truth as ct
     norm = normalize_document_act(act)
     kind = norm["kind"]
     doc_type = norm["doc_type"]
     title = norm["title"]
     about = norm["about"]
     facts = extract_grounded_facts(matter, matter_text, grounded_records)
+    doc_role = ct.classify_document_role(f"{title}.{kind}", text=f"{about}\n{matter_text}").role
+    org_template = match_org_template(
+        doc_type,
+        state_dir=state_dir,
+        author=author or str((matter or {}).get("owner_person") or ""),
+    )
     grounded_list: list[str] = []
     if facts["counterpart"]:
         grounded_list.append(f"Counterpart: {facts['counterpart']}")
@@ -666,10 +759,15 @@ def build_document_spec(
     spec: dict[str, Any] = {
         "kind": kind,
         "doc_type": doc_type,
+        "document_role": doc_role,
         "title": title,
         "about": about,
         "grounded_facts": grounded_list,
     }
+    if facts.get("erp_variances"):
+        spec["erp_variances"] = list(facts["erp_variances"])
+    if org_template is not None:
+        spec["org_template"] = org_template
 
     if kind in ("xlsx", "csv"):
         explicit_headers = norm.get("headers")
@@ -936,29 +1034,44 @@ def build_document_spec(
     elif doc_type == "quote":
         customer = facts["counterpart"] or TBD_PLACEHOLDER
         line_rows = []
-        if facts["quantities"]:
+        if facts["records"]:
+            for idx, rec in enumerate(facts["records"], 1):
+                item_label = _clean(rec.get("item") or rec.get("description") or rec.get("sku") or title)
+                qty_val = _clean(rec.get("quantity") if rec.get("quantity") is not None else TBD_PLACEHOLDER)
+                price_val = _clean(rec.get("unit_price") if rec.get("unit_price") is not None else TBD_PLACEHOLDER)
+                ext_val = _clean(rec.get("extended_total") if rec.get("extended_total") is not None else TBD_PLACEHOLDER)
+                line_rows.append([str(idx), item_label, qty_val, price_val, ext_val])
+                if price_val == TBD_PLACEHOLDER:
+                    placeholders_needed.append("Unit Price")
+                if ext_val == TBD_PLACEHOLDER:
+                    placeholders_needed.append("Extended Total")
+            placeholders_needed.append("Valid Until Date")
+        elif facts["quantities"]:
             for idx, q in enumerate(facts["quantities"], 1):
                 line_rows.append([str(idx), q["item"], q["quantity"], TBD_PLACEHOLDER, TBD_PLACEHOLDER])
+            placeholders_needed.extend(["Unit Price", "Extended Total", "Valid Until Date"])
         else:
             line_rows.append(["1", title, TBD_PLACEHOLDER, TBD_PLACEHOLDER, TBD_PLACEHOLDER])
-        placeholders_needed.extend(["Unit Price", "Extended Total", "Valid Until Date"])
+            placeholders_needed.extend(["Unit Price", "Extended Total", "Valid Until Date"])
+        quote_summary_lines = [
+            f"Customer: {customer}",
+            f"Valid Until: {TBD_PLACEHOLDER}",
+            f"Lead Time: {TBD_PLACEHOLDER}",
+        ]
+        if org_template and org_template.get("currency"):
+            quote_summary_lines.append(f"Currency (org template): {org_template['currency']}")
+        if org_template and org_template.get("template_id"):
+            quote_summary_lines.append(f"Template: {org_template['template_id']}")
+        review_lines = [
+            "Verify unit pricing and freight terms against Business Central price lists.",
+            "Confirm lead time with production planning.",
+        ]
+        if org_template and org_template.get("terms"):
+            review_lines.extend(f"Standard term: {t}" for t in org_template["terms"])
         sections = [
-            {
-                "heading": "Quote Summary",
-                "lines": [
-                    f"Customer: {customer}",
-                    f"Valid Until: {TBD_PLACEHOLDER}",
-                    f"Lead Time: {TBD_PLACEHOLDER}",
-                ],
-            },
+            {"heading": "Quote Summary", "lines": quote_summary_lines},
             {"heading": "Grounded Request Context", "lines": list(grounded_list)},
-            {
-                "heading": "Review Before Sending",
-                "lines": [
-                    "Verify unit pricing and freight terms against Business Central price lists.",
-                    "Confirm lead time with production planning.",
-                ],
-            },
+            {"heading": "Review Before Sending", "lines": review_lines},
         ]
         md = [
             f"# Customer Quote Draft: {title}",
@@ -1055,6 +1168,7 @@ def prepare_document_artifact(
         matter=matter,
         matter_text=matter_text,
         grounded_records=grounded_records,
+        state_dir=state_dir,
     )
     if screen is not None:
         why = screen(spec["title"] + "\n" + spec["content"])
@@ -1169,6 +1283,7 @@ def prepare_document_artifact(
         "filename": filename,
         "title": spec["title"],
         "doc_type": spec["doc_type"],
+        "document_role": spec.get("document_role", "other"),
         "summary": spec["summary"],
         "download_ready": True,
         "path": str(dest),
@@ -1178,6 +1293,11 @@ def prepare_document_artifact(
         "grounded_facts": list(spec.get("grounded_facts") or ()),
         "placeholders_needed": list(spec.get("placeholders_needed") or ()),
     }
+    if spec.get("org_template"):
+        meta["org_template"] = spec["org_template"]
+        meta["template_id"] = spec["org_template"].get("template_id", "")
+    if spec.get("erp_variances"):
+        meta["erp_variances"] = spec["erp_variances"]
     if "sheets" in spec:
         meta["sheets"] = spec["sheets"]
     if "slides" in spec:

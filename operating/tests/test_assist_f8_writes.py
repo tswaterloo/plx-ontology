@@ -205,6 +205,43 @@ class FiveSystemsDryRunTests(unittest.TestCase):
                 self.assertEqual(intent["before"], expected_before)
                 self.assertEqual(intent["readiness"]["status"], "ready-live")
 
+    def test_a_quote_is_created_and_its_draft_header_changed_through_bc_sales_quotes(self):
+        """Assist's canonical create_quote and update_quote were wired to nothing; they are BC
+        salesQuotes writes (class B, a person's confirm) like a sales order's, a header edit only
+        while the quote is Draft (once Sent, the customer holds what it says)."""
+        from integrations import live_source_guard as lsg
+        from operating import autopilot_write_adapters as wa
+        line = {"lineType": "Item", "lineObjectNumber": "ITEM-101", "quantity": "25", "unitPrice": "12.40"}
+        created = asw.build_write_intent(
+            {"system": "bc", "operation": "create_quote", "target": {"company_id": COMPANY_ID},
+             "change": {"customerNumber": "C-100", "lines": [line]}, "reason": "Quote for Harbor."},
+            OWNER, **_base_kwargs())
+        self._assert_dry_run_shape(created, "bc", "sales_quote_create")
+        self.assertEqual(created["safety_class"], "class_b")
+        draft = {"name": "SQ-1001", "condition": {"etag": 'W/"q1"', "status": "Draft"},
+                 "values": {"validUntilDate": "2026-12-15"}}
+        step = {"system": "bc", "operation": "update_quote",
+                "target": {"company_id": COMPANY_ID, "document_id": DOC_ID},
+                "change": {"validUntilDate": "2026-12-31"}, "reason": "Customer asked for more time."}
+        changed = asw.build_write_intent(step, OWNER, **_base_kwargs(read_current=lambda _p, _a: draft))
+        self._assert_dry_run_shape(changed, "bc", "sales_quote_update")
+        self.assertEqual((changed["safety_class"], changed["before"]), ("class_b", {"validUntilDate": "2026-12-15"}))
+        sent = {**draft, "condition": {"etag": 'W/"q1"', "status": "Sent"}}
+        with self.assertRaises(pw.Refused):
+            asw.build_write_intent(step, OWNER, **_base_kwargs(read_current=lambda _p, _a: sent))
+        with self.assertRaises(pw.Refused):          # an edit is never prepared without the record read
+            asw.build_write_intent(step, OWNER, **_base_kwargs())
+        request = wa.BCAdapter(environ=BC_ENV).request({
+            "system": "bc", "operation": "sales_quote_update", "target": step["target"],
+            "payload": step["change"], "precondition": {"etag": 'W/"q1"', "status": "Draft",
+                                                        "prior": {"validUntilDate": "2026-12-15"}}})
+        self.assertEqual((request["method"], request["headers"]["If-Match"]), ("PATCH", 'W/"q1"'))
+        self.assertTrue(request["url"].endswith(f"/companies({COMPANY_ID})/salesQuotes({DOC_ID})"))
+        tenant = "dc28356c-0000-4000-8000-000000000000"
+        self.assertEqual(lsg.check_write_request(
+            "PATCH", f"https://{lsg.BC_HOST}" + request["url"].replace("{tenant}", tenant),
+            request["headers"], request["body_json"].encode("utf-8"), environ={lsg.WRITES_FLAG: "bc"}), "bc")
+
     def test_five_calendar_prepared_writes_in_dry_run_with_before_and_after(self):
         cases = [
             (

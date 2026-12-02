@@ -365,7 +365,11 @@ def _build_conv_enrichment(
             changed = True
         readings = list(new_sources.get("readings") or [])
         if pair not in readings:
-            readings.append(pair)
+            # first, never last: the last entry is the matter's basis everywhere (``->-1``: the
+            # list view's quote and sender, the checks); appended, the owner's own promise became
+            # the basis of 94 of 677 conversations (12-02: Vince's ask from Ricardo quoted another
+            # message and showed the wrong person)
+            readings.insert(0, pair)
             new_sources["readings"] = readings
             changed = True
 
@@ -449,14 +453,26 @@ SELECT n.sender_person, n.kind, n.tk, n.source, n.message_key, n.said_at, {said}
        n.due, due.at AS due_at, coalesce(n.counterpart, ''), n.counterpart_party,
        {summary}, {act}, {quote},
        coalesce((SELECT jsonb_agg(DISTINCT a) FROM (
-           SELECT unnest(e.audience_keys) AS a FROM {_comms_rel('emails')} e WHERE e.handle = ANY(n.handles)
-           UNION ALL SELECT unnest(t.audience_keys) FROM {_comms_rel('teams_messages')} t
-           WHERE t.handle = ANY(n.handles)) z), '[]'::jsonb) AS audiences,
+           SELECT unnest(e.audience_keys) AS a
+           FROM unnest(n.handles) AS u(h)
+           JOIN {_comms_rel('emails')} e ON e.handle = u.h
+           WHERE n.source = 'emails'
+           UNION ALL
+           SELECT unnest(t.audience_keys)
+           FROM unnest(n.handles) AS u(h)
+           JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
+           WHERE n.source = 'teams_messages') z), '[]'::jsonb) AS audiences,
        coalesce((SELECT jsonb_agg(DISTINCT mk) FROM (
            SELECT jsonb_array_elements_text(rm::jsonb) AS mk FROM (
-             SELECT unnest(e.rec_marks) AS rm FROM {_comms_rel('emails')} e WHERE e.handle = ANY(n.handles)
-             UNION ALL SELECT unnest(t.rec_marks) FROM {_comms_rel('teams_messages')} t
-             WHERE t.handle = ANY(n.handles)) y) z), '[]'::jsonb) AS markings,
+             SELECT unnest(e.rec_marks) AS rm
+             FROM unnest(n.handles) AS u(h)
+             JOIN {_comms_rel('emails')} e ON e.handle = u.h
+             WHERE n.source = 'emails'
+             UNION ALL
+             SELECT unnest(t.rec_marks)
+             FROM unnest(n.handles) AS u(h)
+             JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
+             WHERE n.source = 'teams_messages') y) z), '[]'::jsonb) AS markings,
        e_info.sender, e_info.subject, coalesce(e_info.to_addresses, '{{}}'::text[]),
        t_info.sender, t_info.subject,
        coalesce((SELECT m.addrs FROM mine m WHERE m.mailbox = n.sender_person LIMIT 1), '{{}}'::text[])
@@ -465,12 +481,16 @@ LEFT JOIN lag l ON l.person = n.sender_person AND l.kind = n.kind
 CROSS JOIN LATERAL (SELECT coalesce(((n.due + 1)::timestamp AT TIME ZONE %(tz)s),
                                     n.said_at + l.p75 * interval '1 second') AS at) due
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject, e.to_addresses FROM {_comms_rel('emails')} e
-    WHERE n.source = 'emails' AND e.handle = ANY(n.handles) LIMIT 1
+    SELECT e.sender, e.subject, e.to_addresses
+    FROM unnest(n.handles) AS u(h)
+    JOIN {_comms_rel('emails')} e ON e.handle = u.h
+    WHERE n.source = 'emails' LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
-    WHERE n.source = 'teams_messages' AND t.handle = ANY(n.handles) LIMIT 1
+    SELECT t.sender, t.subject
+    FROM unnest(n.handles) AS u(h)
+    JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
+    WHERE n.source = 'teams_messages' LIMIT 1
 ) t_info ON true"""
 
 _MT = "assist.matters"
@@ -585,6 +605,12 @@ v AS (
     WHEN m.src = 'teams_messages' AND m.kind = 'promise' AND EXISTS (SELECT 1
          FROM {_comms_rel('teams_messages')} t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
            AND t.sender LIKE '{{%%' AND t.sender::jsonb->>'id' = m.owner_person) THEN 'kept'
+    -- a later message of the thread from the other side read as settling what was asked or
+    -- promised (assist_readings.answers_earlier; 12-02: Crown thanked for the fill update)
+    WHEN m.kind = 'promise' AND EXISTS (SELECT 1 FROM {SCHEMA}.readings o WHERE o.source = m.src
+         AND o.thread_key = m.subject_key AND o.said_at > m.basis_at AND o.status = 'ok'
+         AND o.answers_earlier AND NOT coalesce(o.needs_act, true)
+         AND o.sender_person IS DISTINCT FROM m.owner_person) THEN 'settled_later'
     END AS why FROM m),
 upd AS (UPDATE {SCHEMA}.matters mm SET state = 'done', done_reason = v.why, done_at = now()
         FROM v WHERE mm.matter_id = v.matter_id AND v.why IS NOT NULL RETURNING mm.matter_id, v.why),

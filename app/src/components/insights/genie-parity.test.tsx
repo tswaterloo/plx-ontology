@@ -2,13 +2,26 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { InsightInfo, InsightList, InsightResult } from "@/lib/types";
 
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
+  usePathname: () => "/insights",
+}));
+
 const getMemory = vi.fn();
 const saveMemory = vi.fn();
 const forgetMemory = vi.fn();
 const sendNoteFeedback = vi.fn();
 const getInsight = vi.fn();
+const askMock = vi.fn();
 
+// The reader: an owner/Team reader (ops) sees the builder's tools (Advanced, SQL); anyone else not.
+const reader = vi.hoisted(() => ({ ops: true }));
+vi.mock("@/components/auth", () => ({
+  useAuth: () => ({ state: { status: "signed-in", me: { principal: "p", ops_reader: reader.ops } }, refresh: () => undefined }),
+}));
 vi.mock("@/lib/api", () => ({
+  ask: (...a: unknown[]) => askMock(...a),
   getMemory: (...a: unknown[]) => getMemory(...a),
   saveMemory: (...a: unknown[]) => saveMemory(...a),
   forgetMemory: (...a: unknown[]) => forgetMemory(...a),
@@ -30,8 +43,11 @@ vi.mock("@/lib/api", () => ({
   setFeedbackStatus: vi.fn(),
 }));
 
+import { resetThreadStoreForTests } from "@/lib/thread";
+import { InsightsAsk } from "./ask-here";
 import { BENCHMARKS_STORAGE_KEY } from "./benchmarks-panel";
 import { DeepResearchPanel, computeLocalAnomalies, computeLocalForecast } from "./deep-research";
+import { GENIE_MODE_STORAGE_KEY, askRequestExtraForGenieMode, loadGenieMode } from "./genie-one-bar";
 import { GenieSpaceDrawer } from "./genie-space-drawer";
 import { SqlLineageInspector, extractSqlSources } from "./sql-lineage";
 import { buildFollowUpChips } from "./tile-follow-up";
@@ -88,6 +104,9 @@ const sampleResult: InsightResult = {
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
+  resetThreadStoreForTests();
+  askMock.mockReset();
   getMemory.mockReset().mockResolvedValue({
     available: true,
     items: [{ id: 10, kind: "instruction", text: "Fiscal year starts Jan 1.", at: "2026-11-20T00:00:00Z" }],
@@ -109,12 +128,12 @@ describe("Genie Parity: Verified SQL & Query Lineage Inspector", () => {
     expect(extractSqlSources(sampleResult.sql, ["sales_invoices"])).toEqual(["sales_invoices"]);
   });
 
-  it("shows Verified asset badge, queried sources, row count, and Copy SQL", async () => {
+  it("shows a Defined measure badge (no Verified until accuracy checks run), queried sources, row count, and Copy SQL", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 
     render(<SqlLineageInspector item={measureItem} data={sampleResult} sqlExpandedDefault />);
-    expect(screen.getByTestId("trusted-asset-badge-measure_revenue")).toHaveTextContent("Verified asset");
+    expect(screen.getByTestId("trusted-asset-badge-measure_revenue")).toHaveTextContent("Defined measure");
     expect(screen.getByTestId("lineage-rows-measure_revenue")).toHaveTextContent("6 rows");
     expect(screen.getByText("biz.sales_invoices")).toBeTruthy();
     expect(screen.getByText("biz.customers")).toBeTruthy();
@@ -262,7 +281,7 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
       />,
     );
 
-    expect(screen.getByTestId("genie-one-guide-btn")).toBeTruthy();
+    expect(screen.getByTestId("genie-one-guide-btn")).toHaveTextContent("Knowledge Store");
     const search = screen.getByTestId("table-search-suppliers_open");
     fireEvent.change(search, { target: { value: "Fox" } });
     expect(screen.getByText("Showing 1 of 6 rows")).toBeTruthy();
@@ -276,8 +295,8 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
   });
 });
 
-describe("Genie One UX Unification: Command Strip, Workspace Tabs & 1-Click Tile Actions", () => {
-  it("renders the Genie One command strip with Ask Genie / Deep Research Agent mode toggle and 1-click workspace tabs", async () => {
+describe("Genie One UX Unification: 3-Mode Flash | Chat | Agent Mode, Knowledge Store & 1-Click Tile Actions", () => {
+  it("renders the 3-mode switcher (Chat by default) with a one-line when-to-use, sample questions, and builder tools only for an owner/Team reader", async () => {
     const list: InsightList = {
       scope: "everyone",
       saving: true,
@@ -298,6 +317,10 @@ describe("Genie One UX Unification: Command Strip, Workspace Tabs & 1-Click Tile
       ],
     };
 
+    expect(askRequestExtraForGenieMode("flash")).toEqual({ mode: "fast", deep: false });
+    expect(askRequestExtraForGenieMode("chat")).toEqual({ mode: "auto", deep: false });
+    expect(askRequestExtraForGenieMode("agent")).toEqual({ mode: "deep", deep: true });
+
     render(
       <InsightsDashboard
         list={list}
@@ -307,26 +330,190 @@ describe("Genie One UX Unification: Command Strip, Workspace Tabs & 1-Click Tile
       />,
     );
 
-    // Genie One Command Strip + mode toggle + smart chips
+    // Genie One Command Strip defaults to the plain question flow (Chat); each mode says when to use it
     expect(screen.getByTestId("genie-one-command-strip")).toBeTruthy();
-    expect(screen.getByTestId("genie-mode-ask")).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("Show Revenue invoiced by month");
+    expect(screen.getByTestId("genie-mode-chat")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Use Chat for most questions");
+    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("What were our sales last month?");
+    expect(screen.getByTestId("genie-one-chips")).not.toHaveTextContent(/Show .* by month/);
 
-    // Switch to Deep Research Agent mode
+    // Switch to Flash mode -> persists & updates the when-to-use line + quick lookup chips
+    fireEvent.click(screen.getByTestId("genie-mode-flash"));
+    expect(screen.getByTestId("genie-mode-flash")).toHaveAttribute("aria-checked", "true");
+    expect(window.localStorage.getItem(GENIE_MODE_STORAGE_KEY)).toBe("flash");
+    expect(loadGenieMode()).toBe("flash");
+    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Use Flash when you want one number fast");
+    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("Current Revenue invoiced total");
+
+    // Switch to Agent Mode -> persists & updates the when-to-use line + playbook chips
     fireEvent.click(screen.getByTestId("genie-mode-agent"));
     expect(screen.getByTestId("genie-mode-agent")).toHaveAttribute("aria-checked", "true");
+    expect(window.localStorage.getItem(GENIE_MODE_STORAGE_KEY)).toBe("agent");
+    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Use Agent for why or what-next questions");
     expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("Forecast Revenue invoiced next 3 months");
+    fireEvent.click(screen.getByTestId("genie-mode-chat"));
 
-    // 1-click tile actions: Verified badge + version, SQL, and Deep Research
-    expect(screen.getByTestId("verified-pill-measure_revenue")).toHaveTextContent("Verified · v2");
+    // An owner/Team reader: SQL on the tile, Explain
+    expect(screen.getByTestId("verified-pill-measure_revenue")).toHaveTextContent("Definition v2");
     expect(screen.getByTestId("tile-quick-sql-measure_revenue")).toHaveTextContent("SQL");
-    expect(screen.getByTestId("tile-quick-research-measure_revenue")).toHaveTextContent("Research");
+    expect(screen.getByTestId("tile-quick-research-measure_revenue")).toHaveTextContent("Explain");
 
-    // 1-click Benchmarks and Genie Agent workspace tabs
+    // Knowledge Store drawer opens from GenieOneBar and wires Inspect -> GlassBoxInspector
+    fireEvent.click(screen.getByTestId("genie-one-guide-btn"));
+    expect(await screen.findByTestId("genie-knowledge-drawer")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("knowledge-tab-assets"));
+    fireEvent.click(screen.getByTestId("knowledge-inspect-tile-measure_revenue"));
+    expect(await screen.findByTestId("glass-box-inspector-measure_revenue")).toBeTruthy();
+
+    // The one Advanced tab holds the builder's tools
+    fireEvent.click(screen.getByTestId("tab-advanced"));
     fireEvent.click(screen.getByTestId("tab-benchmarks"));
     expect(await screen.findByTestId("benchmarks-workspace")).toBeTruthy();
+  });
 
-    fireEvent.click(screen.getByTestId("tab-genie-agent"));
-    expect(await screen.findByTestId("genie-agent-workspace")).toBeTruthy();
+  it("a chart whose every amount the reader may not read says so instead of an empty table; one readable cell keeps it", () => {
+    const withheld = (unread: (r: number) => number) => ({
+      ...sampleResult,
+      drawn: null,
+      columns: ["month", "revenue_currency", "value", "row_count", "unread_cells"],
+      rows: [["2026-10-01", null, null, "1365", String(unread(0))], ["2026-11-01", null, null, "1226", String(unread(1))]],
+    }) as unknown as InsightResult;
+    const { unmount } = render(
+      <InsightsDashboard list={{ scope: "everyone", saving: true, items: [measureItem], measures: [] } as unknown as InsightList}
+        onChanged={vi.fn()} feed={{ measure_revenue: { result: withheld((r) => (r === 0 ? 1365 : 1226)) } }} streaming={false} />,
+    );
+    fireEvent.click(screen.getByTestId("tab-all-views"));
+    expect(screen.getByTestId("unmeasurable-measure_revenue")).toHaveTextContent("not shared with your account");
+    unmount();
+    render(
+      <InsightsDashboard list={{ scope: "everyone", saving: true, items: [measureItem], measures: [] } as unknown as InsightList}
+        onChanged={vi.fn()} feed={{ measure_revenue: { result: withheld((r) => (r === 0 ? 1365 : 0)) } }} streaming={false} />,
+    );
+    fireEvent.click(screen.getByTestId("tab-all-views"));
+    expect(screen.queryByTestId("unmeasurable-measure_revenue")).toBeNull();
+  });
+
+  it("a reader who is not the owner or a Team reader reaches every tool (Advanced, Set alert, Guide, Decision Bot) but never the SQL", () => {
+    reader.ops = false;
+    try {
+      render(
+        <InsightsDashboard
+          list={{ scope: "everyone", saving: true, items: [measureItem], measures: [] } as unknown as InsightList}
+          onChanged={vi.fn()}
+          feed={{ measure_revenue: { result: sampleResult } }}
+          streaming={false}
+        />,
+      );
+      expect(screen.getByTestId("tab-advanced")).toBeTruthy();
+      expect(screen.getByTestId("new-trigger-btn")).toHaveTextContent("Set alert");
+      expect(screen.getByTestId("genie-one-guide-btn")).toBeTruthy();
+      expect(screen.getByTestId("genie-one-decision-bot-btn")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("tab-all-views"));
+      expect(screen.queryByTestId("tile-quick-sql-measure_revenue")).toBeNull();
+      expect(screen.queryByTestId("sql-trigger-measure_revenue")).toBeNull();
+      expect(screen.getByTestId("tile-quick-research-measure_revenue")).toHaveTextContent("Explain");
+      expect(screen.getByTestId("insights-tab-help")).toHaveTextContent(/The charts you keep|Every chart the Workbench can draw/);
+    } finally {
+      reader.ops = true;
+    }
+  });
+
+  it("a reader who is not the owner or a Team reader cannot reach Definitions or Accuracy checks, from the tab or from the Knowledge Store", async () => {
+    reader.ops = false;
+    try {
+      render(
+        <InsightsDashboard
+          list={{ scope: "everyone", saving: true, items: [measureItem], measures: [] } as unknown as InsightList}
+          onChanged={vi.fn()}
+          feed={{ measure_revenue: { result: sampleResult } }}
+          streaming={false}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("tab-advanced"));
+      expect(screen.getByTestId("tab-monitors")).toBeTruthy();
+      expect(screen.queryByTestId("tab-ontology")).toBeNull();
+      expect(screen.queryByTestId("tab-benchmarks")).toBeNull();
+      expect(screen.queryByTestId("ontology-tab-panel")).toBeNull();
+      expect(screen.queryByTestId("benchmarks-workspace")).toBeNull();
+      fireEvent.click(screen.getByTestId("tab-dashboard"));
+      fireEvent.click(screen.getByTestId("genie-one-guide-btn"));
+      await screen.findByTestId("genie-knowledge-drawer");
+      expect(screen.queryByTestId("knowledge-open-ontology-btn")).toBeNull();
+    } finally {
+      reader.ops = true;
+    }
+  });
+
+  it("shows Agent Mode workflow stages, Answer now early synthesis control, and forwards session instruction focus", async () => {
+    const releaseRef: { fn: (() => void) | null } = { fn: null };
+    askMock.mockImplementationOnce(
+      (_req: unknown, signal?: AbortSignal) =>
+        (async function* () {
+          yield { event: "status", data: { step: "planning", message: "Planning multi-step queries" } };
+          await new Promise<void>((resolve) => {
+            releaseRef.fn = resolve;
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        })(),
+    );
+    askMock.mockImplementationOnce(() =>
+      (async function* () {
+        yield {
+          event: "answer",
+          data: {
+            answer_id: "a-now",
+            question: "Summary",
+            conversation_id: "c-now",
+            outcome: "answered",
+            latency_ms: 420,
+            direct_answer: "Concise cited summary.",
+            facts: [],
+            not_found: [],
+            hidden: { count: 0 },
+            conflicts: [],
+            freshness: { as_of: "2026-12-01T00:00:00Z" },
+            cited: [],
+          },
+        };
+      })(),
+    );
+
+    render(
+      <InsightsAsk
+        mode="agent"
+        customInstruction="Always split CAD and USD ledgers"
+        onPinned={vi.fn()}
+        queuedPrompt={{ id: 1, text: "Why did revenue spike in November?", mode: "agent" }}
+      />,
+    );
+
+    expect(screen.getByTestId("genie-agent-stages")).toHaveTextContent("Plan");
+    expect(screen.getByTestId("genie-agent-stages")).toHaveTextContent("Multi-SQL");
+    expect(screen.getByTestId("genie-agent-stages")).toHaveTextContent("Reflect");
+    expect(screen.getByTestId("genie-agent-stages")).toHaveTextContent("Cited report");
+    expect(screen.getByTestId("insights-ask-session-rule")).toHaveTextContent("Always split CAD and USD ledgers");
+
+    // Verify Agent Mode sent deep=true, mode="deep", and focus=customInstruction
+    await waitFor(() => expect(askMock).toHaveBeenCalledTimes(1));
+    expect(askMock.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        mode: "deep",
+        deep: true,
+        focus: "Always split CAD and USD ledgers",
+      }),
+    );
+
+    // While busy in Agent Mode, "Answer now" button appears and steers to immediate fast synthesis
+    const answerNowBtn = await screen.findByTestId("genie-agent-answer-now");
+    fireEvent.click(answerNowBtn);
+
+    await waitFor(() => expect(askMock).toHaveBeenCalledTimes(2));
+    expect(askMock.mock.calls[1][0]).toEqual(
+      expect.objectContaining({
+        mode: "fast",
+        deep: false,
+      }),
+    );
+    releaseRef.fn?.();
   });
 });

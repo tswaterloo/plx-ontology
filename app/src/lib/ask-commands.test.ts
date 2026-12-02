@@ -16,7 +16,7 @@ import {
 } from "./ask-commands";
 
 describe("ask-commands catalog & parser", () => {
-  it("exposes all 5 Ask modes, 15 slash commands, 8 MCP sources, and 6 display formats", () => {
+  it("exposes all 5 Ask modes, 14 slash commands, 8 MCP sources, and 6 display formats", () => {
     expect(ASK_MODES.map((m) => m.id)).toEqual(["auto", "fast", "deep", "builder", "action"]);
     expect(DISPLAY_FORMATS.map((f) => f.id)).toEqual([
       "brief",
@@ -42,7 +42,6 @@ describe("ask-commands catalog & parser", () => {
       "/chart",
       "/draft",
       "/playbook",
-      "/mcp",
     ]);
     expect(ASK_DEPARTMENTS.map((d) => d.id)).toEqual([
       "all",
@@ -101,7 +100,7 @@ describe("ask-commands catalog & parser", () => {
     expect(resolved.format).toBe("table");
     expect(resolved.sources).toEqual(["erp", "genie_mcp"]);
     expect(resolved.cleanPrompt).toContain("Maple vs Cedar pricing");
-    expect(resolved.cleanPrompt).toContain("Sources: ERP, Genie MCP");
+    expect(resolved.cleanPrompt).toContain("Sources: Business records]");
 
     expect(
       buildAskHref({
@@ -112,5 +111,17 @@ describe("ask-commands catalog & parser", () => {
         skill: "sales-customer-at-risk",
       }),
     ).toBe("/ask?q=late+orders&mode=deep&format=cards&sources=erp%2Cmail&skill=sales-customer-at-risk");
+  });
+});
+
+describe("Sources picker choices (walk 12-01: entries that restricted nothing)", () => {
+  it("offers one choice per store the search keeps apart, covering every source id once, with no internal names", async () => {
+    const { SOURCE_CHOICES } = await import("./ask-commands");
+    const ids = SOURCE_CHOICES.flatMap((c) => [...c.ids]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([...ids].sort()).toEqual([...ALL_MCP_SOURCE_IDS].sort());
+    const copy = SOURCE_CHOICES.map((c) => `${c.label} ${c.description}`).join(" ");
+    expect(copy).not.toMatch(/MCP|Genie|Databricks|transcript|governed/i);
+    expect(SLASH_COMMANDS.map((c) => `${c.label} ${c.description}`).join(" ")).not.toMatch(/MCP|Genie|governed/);
   });
 });

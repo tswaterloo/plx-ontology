@@ -443,6 +443,41 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(seen["comms"][0]["sources"], ["graph_mail", "sharepoint", "teams"])
         self.assertEqual(seen["docs"][0]["sources"], ["sharepoint", "original"])
 
+    def test_the_persons_sources_choice_bounds_every_search_whatever_the_model_asks(self):
+        """Walk 12-01: unticking a source in Ask's picker restricted nothing (a prompt hint only). The
+        session's host carries the choice; a search never reads a source outside it."""
+        from unittest import mock
+        records_asked = []
+
+        def records(arguments):
+            records_asked.append(arguments)
+            return {"documents": [], "searched": {"sources": ["records"]}, "gaps": [],
+                    "completeness": {"complete": True, "truncated": False, "returned": 0}}
+        with mock.patch.dict("os.environ", {s.SCOPE_ENV: "teams,records"}):
+            seen, comms, docs = self.calls()
+            s.run(docs, {"query": "pallets"}, call_comms=comms, call_records=records)
+            self.assertEqual(seen["comms"][0]["sources"], ["teams"])
+            self.assertEqual((seen["docs"], len(records_asked)), ([], 1))
+            seen, comms, docs = self.calls()
+            got = s.run(docs, {"query": "pallets", "sources": ["graph_mail", "sharepoint"]},
+                        call_comms=comms, call_records=records)
+            self.assertEqual(got["error"]["code"], "excluded_by_scope")
+            self.assertEqual((seen["comms"], seen["docs"], len(records_asked)), ([], [], 1))
+        with mock.patch.dict("os.environ", {s.SCOPE_ENV: ""}):     # nothing chosen that search reads
+            seen, comms, docs = self.calls()
+            self.assertEqual(s.run(docs, {"query": "pallets"}, call_comms=comms)["error"]["code"],
+                             "excluded_by_scope")
+            self.assertEqual((seen["comms"], seen["docs"]), ([], []))
+        from operator_api import ask_optionality as ao
+        self.assertEqual(ao.search_sources_for(["teams", "mission_control"]), ["teams", "records"])
+        self.assertEqual(ao.search_sources_for(["teams", "meetings"]), ["teams"])
+        self.assertEqual(ao.scope_gaps(["erp", "portal", "mail"])[0].split(" could")[0],
+                         "Mission Control, Meetings & Notes, Databricks Genie MCP")
+        self.assertEqual(ao.scope_gaps(["mail", "teams"]), [])       # all left out: enforced, no gap
+        meetings = {x["id"]: x for x in ao.list_mcp_sources(0)}["meetings"]["description"]
+        self.assertNotIn("transcripts,", meetings.lower())
+        self.assertIn("transcripts", {x["id"]: x for x in ao.list_mcp_sources(3)}["meetings"]["description"])
+
     def test_a_slow_leg_is_waited_for_and_returns_all_its_hits(self):
         """No deadline cut. A leg that takes long still finishes and its
         hits are in the answer; nothing is named unfinished."""

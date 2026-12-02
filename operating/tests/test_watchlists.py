@@ -422,11 +422,17 @@ class ApiAsTheReader(unittest.TestCase):
     """The /api/watch calls through a reader's view: their grant, their own state."""
 
     def setUp(self):
-        tmp = Path(tempfile.mkdtemp())
-        w = World()
+        tmp = self.tmp = Path(tempfile.mkdtemp())
+        w = self.world = World()
         self.po = w.obj("PurchaseOrder", {"po_number": "SYNTH-PO-1", "status": "Open"},
                         audience="api:buyers")
         self.ceo = w.obj("PurchaseOrder", {"po_number": "SYNTH-PO-2"}, audience="mail:ceo")
+        # ids shaped as the store makes them, the source key as JSON (braces, quotes, pipes)
+        self.real = [w.obj("PurchaseOrder", {"po_number": "SYNTH-PO-3"}, audience="api:buyers",
+                           binding=binding, native=native)
+                     for binding, native in (
+                         ("bc.purchase_orders", {"id": "8c1f2e4a-77b0-4f0e-9a51-0d3c6b1e2f90"}),
+                         ("gen.sage.ar_pjd", {"_sage_pk": "CA|7211|14867|1|6"}))]
         self.store = w.build(tmp / "served.sqlite")
 
     def view(self, principal: str, keys=("api:buyers",), held=()):
@@ -438,6 +444,19 @@ class ApiAsTheReader(unittest.TestCase):
 
     def ctx(self, *args, **kw):
         return watch.view_context(self.view(*args, **kw))
+
+    def test_a_real_record_id_is_followed(self):
+        """Every stored id carries its source key as JSON; following one was refused as
+        "not a record id" (walk 12-01). A control character in an id is still refused."""
+        buyer = self.ctx("employee:buyer")
+        for real in self.real:
+            self.assertTrue(watch.follow(buyer, real, True).following, real)
+        self.assertEqual(sorted(f.object_id for f in watch.state(buyer, signals_ok=False).follows),
+                         sorted(self.real))
+        self.assertFalse(watch.follow(buyer, self.real[0], False).following)
+        with self.assertRaises(wl.RuleRefused):
+            wl.WatchStore(buyer.path).follow("employee:buyer", self.real[1] + "\n",
+                                             "PurchaseOrder", None)
 
     def test_a_restricted_reader_follows_and_makes_only_what_they_may(self):
         buyer = self.ctx("employee:buyer")

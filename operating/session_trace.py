@@ -45,15 +45,18 @@ def said_nothing(text: str) -> None:
 def begin() -> None:
     """Start a trace on this thread (an earlier one not collected is dropped)."""
     _LOCAL.trace = {"usd": None, "calls": [], "sessions": 0, "withheld": [], "unread": [],
-                    "tokens": {}, "turns": 0, "nothing": ""}
+                    "tokens": {}, "turns": 0, "nothing": "", "refs": {}}
 
 
-def note(usd: Any, calls: Sequence[Mapping[str, Any]], usage: Optional[Mapping[str, Any]] = None) -> None:
-    """Add one session: the cost it reported (None: not reported) and its tool calls."""
+def note(usd: Any, calls: Sequence[Mapping[str, Any]], usage: Optional[Mapping[str, Any]] = None,
+         refs: Optional[Mapping[str, str]] = None) -> None:
+    """Add one session: the cost it reported (None: not reported), its tool calls and the
+    short refs its results showed (``open_refs``: ref -> full handle)."""
     trace = getattr(_LOCAL, "trace", None)
     if trace is None:
         return
     trace["sessions"] += 1
+    trace["refs"].update(refs or {})
     if usd is not None:
         trace["usd"] = (trace["usd"] or Decimal(0)) + Decimal(str(usd))
     trace["calls"].extend(dict(c) for c in calls)
@@ -71,4 +74,4 @@ def end() -> dict[str, Any]:
     trace: Optional[dict[str, Any]] = getattr(_LOCAL, "trace", None)
     _LOCAL.trace = None
     return trace or {"usd": None, "calls": [], "sessions": 0, "withheld": [], "unread": [],
-                     "tokens": {}, "turns": 0, "nothing": ""}
+                     "tokens": {}, "turns": 0, "nothing": "", "refs": {}}

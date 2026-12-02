@@ -19,13 +19,14 @@ import {
   type AssistPiece,
   type PreparedItem,
 } from "@/lib/api";
-import { ApiError } from "@/lib/errors";
+import { ApiError, userMessage } from "@/lib/errors";
 import type { HomeNeedItem, PreparedWrite } from "@/lib/types";
 import { at, plain } from "../(main)/live";
 import type { Step } from "./data";
 
 const now = () => at(new Date().toISOString());
-export const say = (e: unknown) => plain(e instanceof Error ? e.message : String(e));
+// an API failure is said in words (never its code); any other error keeps its own message
+export const say = (e: unknown) => (e instanceof ApiError ? userMessage(e) : plain(e instanceof Error ? e.message : String(e)));
 
 export type TellFn = (t: { text: string; undo?: () => void; action?: { label: string; href: string } }) => void;
 
@@ -241,8 +242,8 @@ export function usePiece(
           text:
             r.state === "confirmed"
               ? r.live
-                ? `Sent: ${piece.title} — recorded in History.`
-                : `Dry run confirmed: ${piece.title} — recorded in History.`
+                ? `Sent: ${piece.title} — recorded in Done.`
+                : `Dry run confirmed: ${piece.title} — recorded in Done.`
               : `Not sent (${r.state}): ${r.reason || piece.title}`,
         });
       }),
@@ -361,6 +362,10 @@ const GENERIC_ACTION_LABELS = new Set([
   "close",
 ]);
 
+/** What starting an Assist job from a Home item does, asked before it starts (a paid model run). */
+export const handConfirmText = (i: HomeNeedItem) =>
+  `${nextStep(i)}: start an Assist job for "${i.title}"? It runs the AI model, which is billed, and prepares work for you to approve. Nothing is sent.`;
+
 export const nextStep = (i: HomeNeedItem) => {
   const label = (i.action_label ?? "").trim();
   if (label && !GENERIC_ACTION_LABELS.has(label.toLowerCase()) && !/^waiting\b/i.test(label)) {
@@ -404,7 +409,9 @@ export function useNeedActions(
       setBusy(null);
     }
   };
-  const hand = async (i: HomeNeedItem): Promise<AssistJob | null> => {
+  const hand = async (i: HomeNeedItem, ask: (msg: string) => boolean = (m) => window.confirm(m)): Promise<AssistJob | null> => {
+    // 12-01 walk: "Review pricing" silently started a paid Assist job ($0.27); every hand-off asks first
+    if (!ask(handConfirmText(i))) return null;
     setBusy(i.id + "assist");
     try {
       const detail = [
@@ -414,7 +421,9 @@ export function useNeedActions(
       ]
         .filter(Boolean)
         .join("\n\n");
-      const job = await requestAssistJob(`${nextStep(i)}: ${i.title}${detail ? `\n\n${detail}` : ""}`);
+      // a card that is an Assist matter is named, so its list row carries the job
+      const fromItem = i.matter_id ?? null;
+      const job = await requestAssistJob(`${nextStep(i)}: ${i.title}${detail ? `\n\n${detail}` : ""}`, fromItem);
       onJobStarted?.(job);
       tell({
         text: `Assist started: ${i.title}`,

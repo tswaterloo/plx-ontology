@@ -14,6 +14,16 @@ export interface Attachment {
   image: boolean;
   /** The id the server gave the file once it had it (what the Ask request carries). */
   upload: string;
+  /** Local object URL for image thumbnail preview in the composer and sent bubble. */
+  previewUrl?: string;
+}
+
+/** Neutral wire prompt sent only when a user submits attached files with no typed text. */
+export const ATTACHMENT_ONLY_WIRE_PROMPT = "Review the attached file(s).";
+
+export function isAttachmentOnlyFallback(text: string): boolean {
+  const norm = text.trim();
+  return norm === ATTACHMENT_ONLY_WIRE_PROMPT || norm === "What does this show?";
 }
 
 const EXT = /\.(pdf|xlsx?|docx?|pptx|csv|txt|md|png|jpe?g|gif|webp)$/i;
@@ -36,6 +46,13 @@ export function refusal(file: { name: string; size: number; type: string }, have
 
 /** Take a file off a question: the server forgets what it kept. */
 export function dropFile(file: Attachment): void {
+  if (file.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(file.previewUrl);
+    } catch {
+      // Ignore revoke errors in test environments.
+    }
+  }
   void removeAskFile(file.upload).catch(() => undefined);
 }
 
@@ -53,7 +70,16 @@ export async function addFiles(files: Iterable<File>, have: Attachment[]): Promi
     }
     try {
       const sent = await uploadAskFile(file, name);
-      next.push({ id: `${Date.now()}-${next.length}`, name, size: file.size, image: IMAGE.test(file.type), upload: sent.id });
+      const isImg = IMAGE.test(file.type);
+      let previewUrl: string | undefined;
+      if (isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        try {
+          previewUrl = URL.createObjectURL(file);
+        } catch {
+          previewUrl = undefined;
+        }
+      }
+      next.push({ id: `${Date.now()}-${next.length}`, name, size: file.size, image: isImg, upload: sent.id, previewUrl });
     } catch (err) {
       const detail = plainError(err);
       problems.push(detail && detail !== "Could not upload this file; please try again." ? `${name}: ${detail}` : `${name} could not be sent: attach it again.`);

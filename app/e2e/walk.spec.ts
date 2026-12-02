@@ -42,19 +42,19 @@ const ROLES: Record<Role, Record<string, unknown>> = {
 };
 const WALK_ROLES = (process.env.WALK_ROLES?.split(",") as Role[] | undefined) ?? (Object.keys(ROLES) as Role[]);
 
-/** The owner's nav decision (11-14): six sections plus Records; Admin for the owner and admins. */
-const SECTIONS_ALL = ["My work", "Ask", "Watching", "Autopilot", "Meetings", "Team", "Records", "Admin"];
+/** The owner's nav decision (11-14): six sections; Admin for the owner and admins. */
+const SECTIONS_ALL = ["My work", "Ask", "Watching", "Autopilot", "Meetings", "Team", "Admin"];
 const SECTIONS: Record<Role, string[]> = { owner: SECTIONS_ALL, admin: SECTIONS_ALL, member: SECTIONS_ALL.slice(0, 7), reader: SECTIONS_ALL.slice(0, 7) };
 /** Places only some readers have, and who has them. */
 const GATED: Record<string, Role[]> = { "/ops": ["owner", "admin"], "/trust": ["owner", "admin"], "/feedback": ["owner", "admin"] };
 /** Each section's own page: memory, templates and logs must be a click away from every one. */
-const SECTION_PAGES = ["/", "/ask", "/watching", "/autopilot", "/meetings", "/records", "/ops"];
+const SECTION_PAGES = ["/", "/ask", "/watching", "/autopilot", "/meetings", "/ops"];
 const EVERYWHERE = [/^\/memory\b/, /^\/templates\b/, /^\/work-log\b/];
 
 /** Every page route, and record pages the fixture holds, so nothing waits on a link to it. */
 const SEEDS = [
   "/", "/my-work", "/activity", "/ask", "/memory", "/templates", "/help", "/watching", "/late",
-  "/watching#data-health", "/autopilot", "/autopilot?tab=audit", "/meetings", "/meetings?view=weekly", "/meetings?view=follow-ups", "/work-log", "/team", "/records",
+  "/watching#data-health", "/autopilot", "/autopilot?tab=audit", "/meetings", "/meetings?view=weekly", "/meetings?view=follow-ups", "/work-log", "/team",
   "/ops", "/trust", "/feedback",
   "/object/PurchaseOrder/PurchaseOrder%3Ademo%3A90412", "/object/SalesOrder/SalesOrder%3Ademo%3A77120",
   "/po/90412", "/customer/glow", "/meetings/brief/Customer/Customer%3Ademo%3Aglow", "/source?handle=bc%3A%2F%2Fdemo%2FpurchaseOrders%2F90412",
@@ -435,7 +435,7 @@ test("narrow widths: tablet and small laptop", async ({ page }, info) => {
   const faults: string[] = [];
   for (const width of [768, 1024, 1180]) {
     await page.setViewportSize({ width, height: 900 });
-    for (const url of ["/", "/ask", "/watching", "/late", "/autopilot", "/meetings", "/team", "/records", "/memory", "/templates", "/work-log", "/ops", ...(LIVE ? [] : ["/object/PurchaseOrder/PurchaseOrder%3Ademo%3A90412"])]) {
+    for (const url of ["/", "/ask", "/watching", "/late", "/autopilot", "/meetings", "/team", "/memory", "/templates", "/work-log", "/ops", ...(LIVE ? [] : ["/object/PurchaseOrder/PurchaseOrder%3Ademo%3A90412"])]) {
       const v = await visit(page, url, w, width);
       for (const f of v.faults) faults.push(`${url}: ${f}`);
       // the places under a section must be reachable at this width too

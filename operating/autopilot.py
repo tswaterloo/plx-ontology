@@ -901,6 +901,65 @@ def _reader_names(owner: str, addresses_of: Mapping[str, Any]) -> list[str]:
 # by autopilot id: the open items are re-titled to the registry's label now
 
 
+def _card_summary(work: Mapping[str, Any], event: Mapping[str, Any]) -> str:
+    """Return a concise, non-empty summary for a prepared card (never blank when todos or
+    event subject carry the actionable topic)."""
+    summary = str(work.get("summary") or "").strip()
+    if summary:
+        return summary
+    for todo in work.get("todos") or ():
+        if isinstance(todo, Mapping):
+            what = str(todo.get("what") or "").strip()
+            if what:
+                return what
+    note = str(work.get("note") or "").strip()
+    if note:
+        return note
+    return str(event.get("subject") or "").strip()
+
+
+def _prepared_card_title(label: str, work: Mapping[str, Any], event: Mapping[str, Any]) -> str:
+    """Format a prepared card title cleanly without ever emitting a trailing blank
+    ``Prepared for you: ``."""
+    clean_label = str(label or "Prepared for you").strip().rstrip(":")
+    tail = _card_summary(work, event)[:SUMMARY_CHARS].strip()  # guard-ok: one-line queue-title label shape; full summary stays in body.prepared
+    return f"{clean_label}: {tail}" if tail else clean_label
+
+
+def _dead_or_noise_card_reason(work: Mapping[str, Any], event: Mapping[str, Any]) -> Optional[str]:
+    """Refuse to queue automated ops/bot spam, model self-noop cards with no actionable
+    jobs/drafts, or dead blank cards."""
+    from .assist_readings import is_automated_system_alert, is_noop_model_summary
+    has_actionable = bool(
+        work.get("jobs")
+        or work.get("also_jobs")
+        or work.get("draft")
+        or work.get("teams_draft")
+        or work.get("your_call")
+        or work.get("ask")
+        or work.get("write")
+        or work.get("writes")
+    )
+    todos_text = " ".join(
+        f"{t.get('record') or ''} {t.get('system') or ''} {t.get('what') or ''}"
+        for t in (work.get("todos") or ()) if isinstance(t, Mapping)
+    )
+    if is_automated_system_alert(
+        sender=event.get("sender") or "",
+        subject=event.get("subject") or "",
+        summary=work.get("summary") or "",
+        note=work.get("note") or "",
+        message=" ".join(p for p in (str(event.get("text") or event.get("message") or ""), todos_text) if p),
+    ):
+        return "system_noise"
+    if not has_actionable:
+        if is_noop_model_summary(work.get("summary")) or is_noop_model_summary(work.get("note")):
+            return "nothing_to_do"
+        if not _card_summary(work, event):
+            return "empty_card"
+    return None
+
+
 def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str, Any], *,
              people: Any, directory: Mapping[str, str], addresses_of: Mapping[str, set[str]],
              roles: Mapping[str, list[str]], domains: Sequence[str], as_of: date,
@@ -1154,6 +1213,15 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                                            work, event)
             # the preferences the model said it followed are recorded only as ``used``
             work = {k: v for k, v in work.items() if k != "memory_followed"}
+            skip_why = _dead_or_noise_card_reason(work, event)
+            if skip_why:
+                summary["skipped"][f"{ap['id']}:{skip_why}"] += 1
+                reasons.append(skip_why)
+                continue
+            card_summary = _card_summary(work, event)
+            if card_summary and not str(work.get("summary") or "").strip():
+                work = {**work, "summary": card_summary}
+            card_title = _prepared_card_title(ap["label"], work, event)
             # the assistant's changes beside its reply or question: their own job item
             # (one card per kind of work: the queue shows a job's proposals on a job card)
             also = work.pop("also_jobs", None)
@@ -1165,8 +1233,7 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                         "item_id": "ap_" + _digest(ap["id"] + ":job", event["event_id"],
                                                    owner)[:24],  # guard-ok: fixed-length derived item identifier, not content
                         "event_id": event["event_id"], "autopilot": ap["id"], "owner": owner,
-                        "title": f"{ap['label']}: " + str(work.get("summary") or "")[
-                            :SUMMARY_CHARS],  # guard-ok: one-line queue-title label shape; the whole summary rides in body.prepared, not a silent cut
+                        "title": card_title,
                         "body": {"happened": _happened(event),
                                  "prepared": {"kind": "job", "summary": work.get("summary"),
                                               "jobs": also, "drafted_by": "model"},
@@ -1181,8 +1248,7 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
             with queue.conn:
                 queue.add_item({
                     "item_id": item_id, "event_id": event["event_id"], "autopilot": ap["id"],
-                    "owner": owner, "title": f"{ap['label']}: "
-                    + str(work.get("summary") or "")[:SUMMARY_CHARS],  # guard-ok: one-line queue-title label shape; the whole summary rides in body.prepared, not a silent cut
+                    "owner": owner, "title": card_title,
                     "body": {"happened": _happened(event), "prepared": work,
                              "done_when": ap["done_when"], "label": ap["label"],
                              **({"context_used": used} if used else {})},

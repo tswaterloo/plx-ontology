@@ -2201,6 +2201,83 @@ class CustomerSummaryTests(unittest.TestCase):
         self.assertTrue(all(r.amount_note == "value not recorded" and not r.sources
                             for r in rows.values() if r.amount is None), rows)
 
+    @staticmethod
+    def page_view(reads, sql=None):
+        """A reader's view whose ``plx.page`` answers ``reads`` (name -> rows) and whose
+        ``plx.sql`` answers ``sql`` (a result, or an exception to raise)."""
+        calls = []
+
+        class View:
+            tools = {"plx.page", "plx.sql", "plx.around"}
+
+            def _call(self, tool, args):
+                calls.append((tool, args))
+                if tool == "plx.page" and "resolve" in args:
+                    return {"handle": "h:" + args["resolve"]["view"]}
+                if tool == "plx.page":
+                    out = {}
+                    for r in args["reads"]:
+                        rows = reads.get(r["name"], [])
+                        cols = sorted({k for row in rows for k in row})
+                        out[r["name"]] = {"columns": cols,
+                                          "rows": [[row.get(c) for c in cols] for row in rows]}
+                    return {"reads": out}
+                if tool == "plx.sql":
+                    if isinstance(sql, Exception):
+                        raise sql
+                    return sql
+                return {"objects": []}
+        return View(), calls
+
+    def test_the_pg_path_counts_every_order_never_the_open_ones_again(self):
+        # 12-02 live: Crown Grooming read "Open orders 8 / Orders 8" (the open count stood in
+        # for the total); the account holds 602 orders of record
+        backend = SimpleNamespace(today=lambda: date(2026, 11, 1),
+                                  _source=lambda v, h: m.Source(system="Portal", handle=h,
+                                                                label="x"))
+        view, calls = self.page_view({
+            "customer_accounts": [{"name": "Crown", "handle": "h:customers"}],
+            "customer_open_totals": [{"currency": "CAD", "orders": 2}],
+            "customer_order_count": [{"orders": 602}]})
+        out = be.customer_summary(backend, view, "Customer:bc.customers:{\"id\":\"c\"}")[0]
+        self.assertEqual((out.open_orders, out.orders_total), (2, 602))
+        # the count could not be read: no total stated, never the open count
+        view, _ = self.page_view({"customer_accounts": [{"name": "Crown", "handle": "h"}],
+                                  "customer_open_totals": [{"currency": "CAD", "orders": 2}]})
+        out = be.customer_summary(backend, view, "Customer:bc.customers:{\"id\":\"c\"}")[0]
+        self.assertEqual((out.open_orders, out.orders_total), (2, None))
+
+    def test_a_supplier_counts_every_po_and_its_newest_message_through_the_mail_door(self):
+        # 12-02 live: Croda read "POs on record 5" (the links one page listed; the account
+        # holds 109) and "Last message 7 Sep 2021" (mail from it arrived that day)
+        from operator_api import page_parts as pp
+        backend = SimpleNamespace(_source=lambda v, h: m.Source(system="Email", handle=h,
+                                                                label="x"))
+        mail = {"columns": ["received_at", "subject", "handle"], "rows": [
+            {"cells": ["2026-12-01T15:17:35+00:00", {"untrusted_text": "RE: PO106001"},
+                       "mail://m1"]}]}
+        view, calls = self.page_view({"supplier_po_count": [
+            {"placed": 101, "drafts": 8, "pilot": 0, "orders": 109,
+             "last_order": "2026-11-23"}]}, mail)
+        out = pp.supplier_summary(backend, view, "Supplier:bc.vendors:{\"id\":\"v\"}")
+        self.assertEqual((out.orders_total, out.drafts, out.last_order), (101, 8, "2026-11-23"))
+        self.assertEqual((out.last_message.at, out.last_message.label,
+                          out.last_message.source.handle),
+                         ("2026-12-01T15:17:35+00:00", "RE: PO106001", "mail://m1"))
+        sql = next(a["sql"] for t, a in calls if t == "plx.sql")
+        self.assertIn("suppliers && ARRAY['h:suppliers']::text[]", sql)
+        self.assertIn("ORDER BY received_at DESC", sql)
+        self.assertEqual(out.not_established, [])
+        # the reader's mail door refuses or fails: said and logged, never "none found"
+        for answer in ({"error": {"code": "withheld_marking"}}, RuntimeError("down")):
+            view, _ = self.page_view({"supplier_po_count": [
+                {"placed": 1, "drafts": 0, "orders": 1, "last_order": None}]}, answer)
+            with self.assertLogs("operator_api.page_parts", level="WARNING"):
+                out = pp.supplier_summary(backend, view, "Supplier:bc.vendors:{\"id\":\"v\"}")
+            self.assertIsNone(out.last_message)
+            self.assertTrue(any(n.startswith("Last message: could not be read")
+                                for n in out.not_established), out.not_established)
+
     def test_contacts_are_the_people_writing_from_the_customers_mail(self):
         none = self.summary(self.view(total=3)[0])
         self.assertEqual(none.contacts, [])

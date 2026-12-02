@@ -421,7 +421,12 @@ class CaseRuntime:
             raise CaseRuntimeUnavailable("live_readers_invalid")
         if live is not None and live.audience.tenant != tenant:
             raise CaseRuntimeUnavailable("live_source_audience_tenant_mismatch")
-        self.live = live
+        # Captured mail is read with the host's audience map plus the mail an employee
+        # reads by the workspace mail-audience rules (their own mailbox and the shared ones, every one for
+        # a full reader): the map alone refused every employee but its eval reader their
+        # own mail (``employee_mail_audience``, 2026-12-02).
+        from .employee_mail_audience import for_runtime
+        self.live = for_runtime(live, self)
         # One read-only connection per host capture store (BC, Teams, MC), kept
         # while the file is the same one (``_capture_read``); the lock serialises its use.
         self._capture_reads: dict[Path, tuple[tuple[int, ...], CaptureStore]] = {}
@@ -535,8 +540,10 @@ class CaseRuntime:
         acl = record.get("source_acl") if isinstance(record, Mapping) else None
         if entitlement.item_acl_allows(acl, statuses=_ITEM_ACL_STATUSES.get(scheme, ("read",))):
             return None
-        if entitlement.full_read_allows(scheme, acl, record):
-            # The employee's declared full-read grant (people exclusion re-checked).
+        if entitlement.full_read_allows(scheme, acl, record) and (
+                scheme != "graph-mail" or self._full_read_mailbox(entitlement, acl)):
+            # The employee's declared full-read grant (people exclusion re-checked); a
+            # mailbox within the reader's mail reach only.
             return None
         if self._staff_item_allows(entitlement, scheme, acl, record):
             return None
@@ -544,6 +551,20 @@ class CaseRuntime:
                 and acl.get("status") == "derived" and acl.get("kind") == "mailbox_owner"):
             return MAILBOX_ACCESS_UNDETERMINED
         return EMPLOYEE_ACL_DENIED
+
+    def _full_read_mailbox(self, entitlement: Any, acl: Any) -> bool:
+        """Whether a full reader's mail reach (``employee_mail_audience.mail_reach``) holds
+        the mailbox a derived owner ACL names by object id: every one for a full-mail
+        reader, else their own, their reports' and the staff shared ones."""
+        from .employee_mail_audience import mail_reach, mailbox_of, reach_allows
+        if entitlement.full_read.grant.mail_scope != "all":
+            return True   # a narrower grant (``shared_only``) already decided its mailboxes
+        identities = acl.get("identities") if isinstance(acl, Mapping) else None
+        if not isinstance(identities, (list, tuple)):
+            return False
+        reach = mail_reach(self, entitlement)
+        return reach_allows(reach, mailbox_of(
+            [f"mail:{i}" for i in identities if isinstance(i, str)]))
 
     def _staff_item_allows(self, entitlement: Any, scheme: str, acl: Any,
                            record: Any) -> bool:

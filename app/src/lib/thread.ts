@@ -68,7 +68,10 @@ export function askUrlKey(p: { q: string | null; object: string | null; source?:
 
 /** Optional domain space hint attached when asking inside a Genie Space. */
 export interface RunSpaceOptions {
+  /** Page context (a meeting, a panel): sent as `ported`, data beside the question. */
   promptPrefix?: string;
+  /** The department focus picked: sent as `focus`, an instruction (never fenced as data). */
+  focus?: string;
   spaceLabel?: string;
   displayQuestion?: string;
 }
@@ -76,7 +79,7 @@ export interface RunSpaceOptions {
 /** The request a turn was sent with, kept whole so Retry sends exactly it again. */
 export type AskRunExtra = Pick<
   AskRequest,
-  "context" | "mode" | "display_format" | "skill" | "sources" | "instruction" | "clarified" | "deep"
+  "context" | "mode" | "display_format" | "skill" | "sources" | "instruction" | "clarified" | "deep" | "focus"
 >;
 
 export interface TurnRequest {
@@ -498,6 +501,8 @@ class ThreadStore {
     rec.runSeq += 1;
     const seq = rec.runSeq;
     const id = newId();
+    // the focus is the person's direction: it rides in the request (kept for retry and follow-ups)
+    if (spaceOpts?.focus?.trim()) extra = { ...extra, focus: spaceOpts.focus.trim().slice(0, 400) };
 
     // API-009: continuing an instruction sends its first turn's files again (the server
     // keeps none of them); after a reload the server asks for them by name instead

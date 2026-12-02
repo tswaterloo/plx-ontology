@@ -203,6 +203,20 @@
     "CREATE TABLE sessions (session_id INTEGER PRIMARY KEY AUTOINCREMENT,\n  kind TEXT NOT NULL CHECK (kind IN ('batch', 'retry')), parent INTEGER,\n  started_at TEXT NOT NULL, ended_at TEXT, state TEXT NOT NULL CHECK (state IN\n  ('running', 'answered', 'folded', 'interrupted', 'failed')), entries TEXT NOT NULL,\n  result TEXT, summary TEXT)"
    ]
   ],
+  "ask_queries": [
+   [
+    "index",
+    "query_reader",
+    "query",
+    "CREATE INDEX query_reader ON query (reader, at)"
+   ],
+   [
+    "table",
+    "query",
+    "query",
+    "CREATE TABLE query (\n  rid TEXT PRIMARY KEY, at TEXT NOT NULL, reader TEXT NOT NULL, door_mark TEXT,\n  answer_id TEXT, about TEXT NOT NULL, statement TEXT NOT NULL,\n  columns TEXT NOT NULL, rows TEXT NOT NULL, records INTEGER NOT NULL,\n  as_of TEXT, measure TEXT)"
+   ]
+  ],
   "autopilot_queue": [
    [
     "index",

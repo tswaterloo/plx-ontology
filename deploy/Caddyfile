@@ -54,12 +54,22 @@
 		# a deploy's readiness probe (/api/ready) is for loopback only, never served here
 		@ready path /api/ready
 		respond @ready 404
-		# JSON answers compressed (11-21: Home ~260 KB of JSON, Team's labour 355 KB; 6-18x
-		# smaller) for a reader on the tailnet; only JSON, so the Ask's event stream is
-		# never held back in a compressor's buffer
-		encode zstd gzip {
+		# Compress non-streaming API responses (JSON, CSV exports, plain/markdown/HTML text,
+		# SVG/XML) with zstd better / gzip 6 down to 256 B; explicit Content-Type allowlist
+		# guarantees SSE (text/event-stream) and NDJSON (application/x-ndjson) streams are
+		# never held back in a compressor's buffer.
+		encode {
+			zstd better
+			gzip 6
+			minimum_length 256
 			match {
 				header Content-Type application/json*
+				header Content-Type text/plain*
+				header Content-Type text/csv*
+				header Content-Type text/html*
+				header Content-Type text/markdown*
+				header Content-Type image/svg+xml*
+				header Content-Type application/xml*
 			}
 		}
 		# Which API serves (ARCH-T6, deploy/release/plx-release): 127.0.0.1:8780
@@ -97,17 +107,29 @@
 	}
 
 	# Next.js immutable static chunks served directly by Caddy (compiled Go file_server + zstd),
-	# bypassing the Node.js proxy hop completely for <1ms static asset TTFB.
+	# bypassing the Node.js proxy hop completely for <1ms static asset TTFB. Uses precompressed
+	# .zst/.br/.gz sidecars when present, else zstd best / gzip 6 (immutable 1-year cache, so
+	# each chunk is compressed once per deploy per reader for ~8% smaller cold transfer).
 	handle_path /_next/static/* {
 		root * {$PLX_STATIC_ROOT:/data/plx-releases/current/app/.next/static}
 		header Cache-Control "public, max-age=31536000, immutable"
-		encode zstd gzip
-		file_server
+		encode {
+			zstd best
+			gzip 6
+			minimum_length 256
+		}
+		file_server {
+			precompressed zstd br gzip
+		}
 	}
 
 	# Everything else is the web app.
 	handle {
-		encode zstd gzip
+		encode {
+			zstd better
+			gzip 6
+			minimum_length 256
+		}
 		# A deploy restarts the web app when its tree changed (deploy/release/plx-release);
 		# for its boot nothing listens on 3000. A request that cannot connect is tried again
 		# every 100 ms for up to 20 s (nothing was sent yet, so any request may go again):

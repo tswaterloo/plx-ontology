@@ -119,7 +119,7 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
         use = f"-L $HOME/{db}.list "
     try:
         with (opener() if opener else open(dump, "rb")) as f:
-            _ssh(host, f"pg_restore --exit-on-error --no-owner --no-privileges {use}-d {db}",
+            _ssh(host, f"pg_restore --exit-on-error --no-owner --no-privileges --no-tablespaces {use}-d {db}",
                  stdin=f, runner=runner)
         sql = " UNION ALL ".join(
             f"SELECT '{t}', count(*) FROM {t.split('.')[0]}.{t.split('.')[1]}" for t in tables)

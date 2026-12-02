@@ -80,12 +80,12 @@ function SignIn() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.status, devAvailable]);
 
-  async function microsoft() {
+  async function microsoft(switchAccount = false) {
     setBusy(true);
     setError(null);
     try {
       const msal = await import("@/lib/msal");
-      await msal.entraSignIn(next);
+      await msal.entraSignIn(next, switchAccount);
     } catch (err) {
       setError(plainError(err));
       setBusy(false);
@@ -127,7 +127,7 @@ function SignIn() {
                 <div className="space-y-2.5">
                   <button
                     type="button"
-                    onClick={microsoft}
+                    onClick={() => void microsoft()}
                     disabled={!entra || busy}
                     className="flex h-10 w-full items-center justify-center gap-2.5 rounded-md border border-border-strong bg-card text-[13px] font-medium text-foreground shadow-xs transition-[background-color,border-color,transform] duration-150 hover:border-foreground/30 hover:bg-muted active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                   >
@@ -137,6 +137,16 @@ function SignIn() {
                   <p className="text-center text-[12px] leading-4 text-muted-foreground">
                     {entra ? "Your PLX work account. You see only what your role allows." : link ? "Microsoft sign-in is not on here yet." : "Microsoft sign-in is off on this demo server."}
                   </p>
+                  {entra && (
+                    <button
+                      type="button"
+                      onClick={() => void microsoft(true)}
+                      disabled={busy}
+                      className="mx-auto block text-[12px] leading-4 text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50 cursor-pointer"
+                    >
+                      Use a different account
+                    </button>
+                  )}
                 </div>
                 {devAvailable && (
                   <div className="space-y-3">

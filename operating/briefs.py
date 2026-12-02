@@ -55,11 +55,13 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import re
+import logging
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from operating.cited_reads import CitedReads, text_of
 from . import time_window
 
+LOG = logging.getLogger(__name__)
 MEETING_SCHEMA = "plx-meeting-brief/v1"
 WEEKLY_SCHEMA = "plx-weekly-review/v1"
 FINANCE = "finance"
@@ -140,6 +142,78 @@ SUPPLIER_KINDS = frozenset({"supplier_reliability", "vendor_no_reply", "eta_slip
                             "unconfirmed_po"})
 ASK_KINDS = frozenset({"customer_chasing_order", "teams_unanswered_ask", "needs_my_reply",
                        "tell_before_they_ask", "quote_accepted_no_order"})
+# Kept off the review's general lists (12-02): Mission Control's work has its own section (stuck
+# tasks and approvals waiting, longest waiting first, decided in Mission Control), the margin and price alerts (131 rows on 12-01, 67 of
+# 68 below-cost ones still true on the latest sale, but a wall with no ranking) stay on the alert
+# list, and an alert resting only on pilot (test) records is out (``pilot_cited``). Each is
+# counted in the review's note; no week figure rests on them.
+MISSION_CONTROL_KINDS = frozenset({"mc_task_stuck", "mc_approval_pending"})
+WEEKLY_OUT_KINDS = MISSION_CONTROL_KINDS | MARGIN_KINDS
+
+
+# The business views that flag a test (pilot) record: ``pilot`` true is a Business Central
+# record while BC is the pilot system (``business_views.PILOT_DOC``), and flips with go-live.
+PILOT_VIEWS = ("sales_invoices", "sales_invoice_lines", "purchase_orders",
+               "purchase_order_lines", "supplier_invoices", "receipts", "receipt_lines",
+               "shipments")
+
+
+def _base_handle(handle: str) -> str:
+    """A record handle without its version (``...@<version>``)."""
+    return handle.rsplit("@", 1)[0] if "@" in handle.split("://", 1)[-1] else handle
+
+
+def pilot_cited(reads: "Reads", gaps: Sequence[Mapping[str, Any]]) -> set[str] | None:
+    """The cited handles (without version) of ``gaps`` that are pilot records in a business
+    view, in ONE door-guarded ``plx.sql`` statement: the same ``pilot`` flag every measure
+    leaves out. None when it could not be read (then nothing is left out, and it is said)."""
+    wanted = sorted({_base_handle(h) for g in gaps for h in _cite_handles(g)})
+    if not wanted:
+        return set()
+    arr = "ARRAY[" + ", ".join("'" + h.replace("'", "''") + "'" for h in wanted) + "]::text[]"
+    sql = " UNION ".join(
+        f"SELECT split_part(handle, '@', 1) AS h FROM {v} WHERE pilot AND "
+        f"split_part(handle, '@', 1) = ANY({arr})" for v in PILOT_VIEWS)
+    try:
+        out = reads.call("plx.sql", {"sql": sql})
+    except Exception:  # noqa: BLE001 - unread: nothing left out, the brief says so
+        LOG.warning("weekly review: the pilot flag of cited records could not be read",
+                    exc_info=True)
+        return None
+    if not isinstance(out, Mapping) or out.get("error") or not isinstance(out.get("rows"), list):
+        return None
+    got: set[str] = set()
+    for row in out["rows"]:
+        cells = _sql_row_cells(row)
+        if cells:
+            value = _sql_cell_value(cells[0])
+            if isinstance(value, str) and value:
+                got.add(value)
+    return got
+
+
+def _left_out_note(left_out: Mapping[str, int], pilot: set[str] | None) -> str:
+    """What the review leaves off its lists, counted (never silent)."""
+    parts = []
+    if left_out.get("pilot"):
+        parts.append(f"{left_out['pilot']} resting only on test (pilot) records")
+    said = ("Left out of these lists: " + "; ".join(parts) + ". Price and margin alerts are "
+            "counted under Margin movers; Mission Control's work has its own section.") \
+        if parts else ("Price and margin alerts are counted under Margin movers; Mission "
+                       "Control's work has its own section.")
+    if pilot is None:
+        said += (" Whether an alert rests only on test records could not be read now, so "
+                 "none was left out for that.")
+    return said
+
+
+def _pilot_only(gap: Mapping[str, Any], pilot: set[str] | None) -> bool:
+    """Whether every record an alert cites is a pilot record (an alert citing nothing, or
+    one whose records' flag could not be read, is kept)."""
+    handles = _cite_handles(gap)
+    return bool(pilot) and bool(handles) and all(_base_handle(h) in pilot for h in handles)
+
+
 # Finance-marked alert kinds: shown only to a finance reader, whatever section they fit.
 FINANCE_KINDS = MARGIN_KINDS | AGING_KINDS
 # Sections whose lines come from people's mail, chats and meetings: withheld while the
@@ -423,9 +497,40 @@ def alert_label(kind: str) -> str:
         return kind.replace("_", " ")
 
 
-_BRIEF_RECHECK_NOTE_RE = re.compile(
-    r"\s*\(not rechecked since the rules changed[^)]*\)", re.IGNORECASE,
-)
+def _carried_note_re() -> Any:
+    """Every not-current note the alert list appends to a finding's words
+    (``proactive_engine_inbox.CARRIED_WORDS``, in parentheses): a brief says it once per
+    section or review (``carried_note``), never on every row."""
+    from operating.proactive_engine_inbox import CARRIED_WORDS
+    alts = "|".join(re.escape(w).replace(r"\{checked\}", "[^)]*").replace(r"\{failed\}", "[^)]*")
+                    for w in CARRIED_WORDS.values())
+    return re.compile(r"\s*\((?:" + alts + r")\)", re.IGNORECASE)
+
+
+_BRIEF_RECHECK_NOTE_RE = _carried_note_re()
+# why a carried alert is not current, said once over the alerts it holds for
+CARRIED_SAID = {"older_data": "not rechecked on the newest data",
+                "older_code": "not rechecked since the rules changed",
+                "check_failed": "from a check that failed",
+                "check_incomplete": "from a check that did not finish"}
+
+
+def carried_note(gaps: Iterable[Mapping[str, Any]]) -> str | None:
+    """One sentence for the alerts that are not current (their ``carried``): how many, why,
+    and when the oldest of them was last checked; None when every one is current."""
+    from operating import briefing as bf
+    stamps: dict[str, list[str]] = {}
+    for g in gaps:
+        c = g.get("carried")
+        if isinstance(c, Mapping) and c.get("reason") in CARRIED_SAID:
+            stamps.setdefault(c["reason"], []).append(str(c.get("last_checked") or ""))
+    parts = []
+    for reason, said in sorted(stamps.items()):
+        n = len(said)
+        oldest = bf.at_words(min((t for t in said if t), default=None))
+        parts.append(f"{n} {'item' if n == 1 else 'items'} {CARRIED_SAID[reason]}"
+                     + (f" (the oldest last checked {oldest})" if oldest else ""))
+    return ("Not current: " + "; ".join(parts) + ".") if parts else None
 _BRIEF_RAW_TABLES: tuple[tuple[Any, str], ...] = (
     (re.compile(r"\bSage\s+Oe\s+invoice\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales invoices"),
     (re.compile(r"\bSage\s+Oe\s+order\s+(?:header|detail)s?\b", re.IGNORECASE), "Sage sales orders"),
@@ -509,7 +614,7 @@ def _alert_rows(gaps: Iterable[Mapping[str, Any]], reads: Any = None) -> list[di
     out: list[dict[str, Any]] = []
     for g in ranked:
         kind_lbl = alert_label(str(g.get("kind")))
-        detail = _clean_brief_prose(_clip(g.get("summary"), 300))
+        detail = _clip(_clean_brief_prose(g.get("summary")), 300)
         subj = _alert_subject_from_gap(g, reads=reads) if reads is not None else ""
         if subj:
             label = subj if subj.lower() in detail.lower() else f"{kind_lbl}: {subj}"
@@ -544,12 +649,19 @@ def alerts_read(alerts: Mapping[str, Any] | None, reads: "Reads") -> bool:
 def _alert_section(key: str, title: str, gaps: Iterable[Mapping[str, Any]], read: bool, *,
                    limit: int | None = None, note: str | None = None,
                    figures: list[dict[str, Any]] | None = None,
-                   reads: Any = None) -> dict[str, Any]:
+                   reads: Any = None, carried: bool = True) -> dict[str, Any]:
+    """A section of alerts; ``carried``: its own note says which are not current
+    (``carried_note``; False when the brief says it once for every section)."""
     if not read:
         return _section(key, title, [], state="unread", note=UNREAD_NOTE)
+    gaps = list(gaps)
     rows = _alert_rows(gaps, reads=reads)
-    return _section(key, title, rows[:limit] if limit else rows,
-                    note=_clean_brief_prose(note) if note else note, figures=figures)
+    said = " ".join(p for p in (_clean_brief_prose(note) if note else None,
+                                carried_note(gaps) if carried else None) if p) or None
+    return _section(key, title, rows[:limit] if limit else rows, note=said, figures=figures)
+
+
+_alert_section_of = _alert_section   # the weekly review's sections leave the note to its top
 
 
 def gate_alerts(gaps: list[Mapping[str, Any]], decide: Decide | None
@@ -1995,7 +2107,9 @@ def _sql_handles(value: Any) -> list[str]:
 
 
 _COUNT_SQL_VIEW: dict[tuple[str, str], tuple[str, str]] = {
-    ("SalesOrder", "order_date"): ("sales_orders", "COALESCE(of_record, true)"),
+    # orders booked as the catalogue counts them (``measures`` orders_booked: quotes and
+    # FileMaker order-entry forms are no orders)
+    ("SalesOrder", "order_date"): ("sales_orders", "measure:orders_booked"),
     ("Shipment", "ship_date"): ("shipments", "NOT COALESCE(pilot, false)"),
     ("SalesInvoice", "invoice_date"): ("sales_invoices", "NOT COALESCE(pilot, false)"),
 }
@@ -2012,6 +2126,9 @@ def _counts_sql(reads: Reads, object_type: str, prop: str,
     if spec is None or reads.cited.over():
         return None
     view, extra = spec
+    if extra.startswith("measure:"):
+        from operating.measures import where_sql
+        extra = where_sql(extra[len("measure:"):])
     s0, s1, s2 = before.isoformat(), start.isoformat(), end.isoformat()
     out = reads.call("plx.sql", {
         "sql": (
@@ -2045,7 +2162,8 @@ def _counts_sql(reads: Reads, object_type: str, prop: str,
 def _sums_sql(reads: Reads, before: date, start: date, end: date
               ) -> tuple[dict[str, tuple[Decimal, list[str]]],
                          dict[str, tuple[Decimal, list[str]]]] | None:
-    """Sum ``SalesInvoice.total`` by currency for ``[start, end)`` and ``[before, start)``
+    """Sum ``SalesInvoice.subtotal`` (before tax: revenue is net everywhere, as the measure
+    ``revenue`` and Home count it) by currency for ``[start, end)`` and ``[before, start)``
     in ONE door-guarded ``plx.sql`` statement over ``sales_invoices``. Falls back to
     ``_sums`` when ``plx.sql`` is unavailable or any row's amount is masked/NULL."""
     if reads.cited.over():
@@ -2054,9 +2172,9 @@ def _sums_sql(reads: Reads, before: date, start: date, end: date
     out = reads.call("plx.sql", {
         "sql": (
             f"SELECT CASE WHEN invoice_date >= '{s1}' THEN 'now' ELSE 'prev' END AS bucket, "
-            "upper(btrim(total_currency)) AS cur, "
-            "sum(total) AS total, "
-            "count(*) FILTER (WHERE total IS NULL) AS hidden_cnt, "
+            "upper(btrim(subtotal_currency)) AS cur, "
+            "sum(subtotal) AS total, "
+            "count(*) FILTER (WHERE subtotal IS NULL) AS hidden_cnt, "
             f"(array_agg(handle ORDER BY invoice_date DESC, handle))[1:{MAX_SOURCES}] AS handles "
             f"FROM sales_invoices WHERE invoice_date >= '{s0}' AND invoice_date < '{s2}' "
             "AND NOT COALESCE(pilot, false) GROUP BY 1, 2"
@@ -2210,8 +2328,8 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
         if sums_sql is not None:
             this, last = sums_sql
         else:
-            this, last = (_sums(reads, "SalesInvoice", "invoice_date", "total_amount", start, end),
-                          _sums(reads, "SalesInvoice", "invoice_date", "total_amount", before, start))
+            this, last = (_sums(reads, "SalesInvoice", "invoice_date", "subtotal", start, end),
+                          _sums(reads, "SalesInvoice", "invoice_date", "subtotal", before, start))
         for currency in sorted(set(this or {}) | set(last or {})):
             a, b = (this or {}).get(currency), (last or {}).get(currency)
             figures.append(_figure(f"Invoiced ({currency})", _money(a[0]) if a else
@@ -2251,12 +2369,27 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
     gated = gate_alerts(visible_alerts(alerts), decide)
     if gated is None:
         inbox, gated = alerts_read(None, reads), []
-    every = [g for g in gated if (reads.finance() or g["kind"] not in FINANCE_KINDS)
-             and not (blocked and g["kind"] in PEOPLE_KINDS)]
+    allowed = [g for g in gated if (reads.finance() or g["kind"] not in FINANCE_KINDS)
+               and not (blocked and g["kind"] in PEOPLE_KINDS)]
+    pilot = pilot_cited(reads, allowed)
+    every = [g for g in allowed
+             if g["kind"] not in WEEKLY_OUT_KINDS and not _pilot_only(g, pilot)]
+    left_out = {
+        "pilot": sum(1 for g in allowed if _pilot_only(g, pilot)
+                     and g.get("state") != "resolved"),
+    }
+    # owner 12-02: Mission Control's work is kept, in its own section: approvals waiting first,
+    # then stuck tasks, each the longest waiting first (never a test record's)
+    mission = sorted((g for g in allowed if g["kind"] in MISSION_CONTROL_KINDS
+                      and g.get("state") != "resolved" and not _pilot_only(g, pilot)),
+                     key=lambda g: (g["kind"] != "mc_approval_pending",
+                                    str(g.get("since") or g.get("first_seen") or "")))
     seen = [g for g in every if g.get("state") != "resolved"]
+    # the margin and price alerts are counted here and listed on the alert list (WEEKLY_OUT_KINDS)
+    margin_open = sum(1 for g in allowed if g["kind"] in MARGIN_KINDS
+                      and g.get("state") != "resolved" and not _pilot_only(g, pilot))
     late_pos = [g for g in seen if g["kind"] in LATE_PO_KINDS]
     quality = [g for g in seen if g["kind"] in QUALITY_KINDS]
-    margin = [g for g in seen if g["kind"] in MARGIN_KINDS]
     top = list(seen)
     slips = [g for g in seen if g["kind"] in SLIP_KINDS]
     aging = [g for g in seen if g["kind"] in AGING_KINDS]
@@ -2267,10 +2400,17 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
     asks = [g for g in seen if g["kind"] in ASK_KINDS]
     flow = _alert_flow(alerts, every, start, end) if inbox else []
     over = reads.cited.over() is not None
+    # whether the alerts below are current is said once, here, never on each of them
+    stale = carried_note(every) if inbox else None
+
+    def _alert_section(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return _alert_section_of(*args, carried=False, **kwargs)
     sections = [
         _section("figures", "This week", [], figures=figures, partial=partial or over,
                  note=f"Week of {start.isoformat()} to {(end - timedelta(days=1)).isoformat()}"
-                      f", compared with the week of {before.isoformat()}."),
+                      f", compared with the week of {before.isoformat()}."
+                      + (" Invoiced is before tax." if reads.finance() else "")
+                      + (f" {stale}" if stale else "")),
         _alert_section("late_pos", "Late purchase orders (open now)", late_pos, inbox,
                        figures=[_figure("Late purchase orders", str(len(late_pos)),
                                         unit="records")] if late_pos else [], reads=reads),
@@ -2280,16 +2420,25 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
             g for g in every if _in_week(g.get("first_seen"), start, end)], inbox,
             limit=TOP_ALERTS, figures=flow,
             note="Counted over your alert list; the rows are alerts first seen this week.", reads=reads),
-        _alert_section("top_alerts", "Top alerts", top, inbox, limit=TOP_ALERTS, reads=reads),
+        _alert_section("top_alerts", "Top alerts", top, inbox, limit=TOP_ALERTS, reads=reads,
+                       note=_left_out_note(left_out, pilot)),
         (_alert_section("cash", "Cash, AR and AP aging", aging, inbox,
                         figures=_cash(reads, today),
                         note="Aged balances as captured now, and the aging alerts open now.", reads=reads)
          if reads.finance() else _finance_marked("cash", "Cash, AR and AP aging")),
-        (_alert_section("margin", "Margin movers", margin, inbox,
-                        note=("Margin signals from the margin and price alerts open now; a "
-                              "per-week margin figure needs a per-week cost basis the store "
-                              "does not hold yet."), reads=reads)
+        (_alert_section("margin", "Margin movers", [], inbox,
+                        figures=[_figure("Price and margin alerts open", str(margin_open),
+                                         unit="records")] if margin_open else [],
+                        note=("Price and margin alerts are listed on the alert list, each with "
+                              "its customer and item; a per-week margin figure needs a per-week "
+                              "cost basis the store does not hold yet."), reads=reads)
          if reads.finance() else _finance_marked("margin", "Margin movers")),
+        _alert_section("mission_control", "Mission Control: approvals waiting and stuck work",
+                       mission, inbox, figures=[_figure("Waiting in Mission Control",
+                                                        str(len(mission)), unit="records")]
+                       if mission else [],
+                       note=("Decided in Mission Control. Approvals waiting first, then tasks "
+                             "with no update, each the longest waiting first."), reads=reads),
         _alert_section("suppliers", "Supplier reliability", suppliers, inbox, reads=reads),
         (_withheld("commitments_missed", "Promises missed") if blocked else
          _alert_section("commitments_missed", "Promises missed", missed, inbox, reads=reads)),
@@ -2303,8 +2452,10 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
             "subject": None, "subject_sources": [], "when": start.isoformat(),
             "as_of": today.isoformat(), "parties": [], "possible_parties": [],
             "sections": sections, "gaps": reads.gaps(), "budget": reads.cited.budget(),
+            "not_current": stale,
             "basis": ("Counted from the records you may read; alerts are those "
-                      "open now on your alert list; money per currency, never converted.")}
+                      "open now on your alert list; invoiced is before tax, as revenue is "
+                      "everywhere; money per currency, never converted.")}
 
 
 # ------------------------------------------------------------------------- weekly archive

@@ -1,0 +1,12 @@
+[Unit]
+Description=PLX number check, nightly
+
+[Timer]
+# 06:20 UTC, 1:20 AM ET: after the evening's delta cycles, before the 8 AM ET daily ops mail
+OnCalendar=*-*-* 06:20:00
+RandomizedDelaySec=10min
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

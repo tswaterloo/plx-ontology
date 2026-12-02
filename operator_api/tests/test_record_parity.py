@@ -38,10 +38,10 @@ class RecordParityTests(unittest.TestCase):
         self.assertIn("Production", labels)
         self.assertIn("Not made yet", labels["Production"].text or "")
         # Product, Item code, Lot, and Customer PO are clickable links
-        self.assertEqual(labels["Product"].href, "/records?q=BLK-01")
-        self.assertEqual(labels["Item code"].href, "/records?q=BLK-01")
-        self.assertEqual(labels["Lot"].href, "/records?q=L-100")
-        self.assertEqual(labels["Customer PO"].href, "/records?q=PO-99")
+        self.assertEqual(labels["Product"].href, "/ask?find=BLK-01")
+        self.assertEqual(labels["Item code"].href, "/ask?find=BLK-01")
+        self.assertEqual(labels["Lot"].href, "/ask?find=L-100")
+        self.assertEqual(labels["Customer PO"].href, "/ask?find=PO-99")
 
     def test_realized_batch_with_on_hold_keeps_hold_fact(self):
         row = {
@@ -84,7 +84,7 @@ class RecordParityTests(unittest.TestCase):
             page = ps.item(object(), object(), "api://p/1")
         row_cells = page.sections[0].rows[0]
         self.assertEqual(row_cells[0].href, "/object/Batch/Batch%3Ademo%3A1")
-        self.assertEqual(row_cells[1].href, "/records?q=LOT-77")
+        self.assertEqual(row_cells[1].href, "/ask?find=LOT-77")
 
     def test_sales_order_unknown_value_never_renders_zero_dollars(self):
         so = {"order_number": "SO-1", "customer": "Acme", "customer_handle": "api://c/1",
@@ -94,7 +94,7 @@ class RecordParityTests(unittest.TestCase):
             page = ps.order(object(), object(), "sales_order", "api://so/1")
         val = next(f.value for f in page.facts if f.label == "Value")
         self.assertIsNone(val.money)
-        self.assertEqual(val.text, "Not recorded")
+        self.assertEqual(val.text, "No price on record")
 
     def test_years_unknown_amounts_show_dash_not_zero_dollars(self):
         table = ps._years([{"currency": "CAD", "this_year": None, "last_year_to_date": Decimal("100"),

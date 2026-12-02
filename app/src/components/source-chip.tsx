@@ -119,6 +119,7 @@ const SHORT: Record<SourceSystem, string> = {
   MC: "Mission Control",
   Calendar: "Calendar",
   Planner: "Planner",
+  Query: "Calculation",
 };
 
 /**

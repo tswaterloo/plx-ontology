@@ -107,6 +107,15 @@ class Catalogue(unittest.TestCase):
             if m in of_record:
                 self.assertRegex(measures.statement(name, **opts)[0],
                                  r"(?<!NOT )\bof_record\b(?! *=)", (name, opts))
+        # a FileMaker order-entry form is a customer PO as it was taken in (no number, date
+        # or value; live 12-02: all 100 "open" FileMaker orders, 47 of them counted late):
+        # every order count leaves it out as a stated parameter, never silently
+        for name in ("open_orders", "late_orders", "late_order_share", "open_orders_not_live",
+                     "orders_booked"):
+            m = measures.measures()[name]
+            self.assertIn("order_entry_forms", [p["id"] for p in measures.parameters_of(m)])
+            self.assertIn("NOT (coalesce(source_systems, '') = 'filemaker')",
+                          measures.statement(name)[0], name)
 
     def test_a_named_period_reads_its_edges_in_the_company_time_zone(self):
         """A month of mail is the month in Toronto (live 11-21: Oct 2026 mail sent was 3
@@ -620,6 +629,19 @@ class MeasureDoor(unittest.TestCase):
         self.assertTrue(any(r["status"] == "open" and not _true(r["of_record"])
                             for r in orders))
         self.assertEqual(value("open_orders"), len(open_kept))
+        # a quote is no order booked; quotes_issued counts the quotes (12-02: November's 336
+        # "orders booked" held 20 quotes; "quotes issued" read 5 Portal drafts, not the 136
+        # Sage quotes of the year)
+        dated = raw("SELECT handle, order_type, of_record, order_date FROM sales_orders "
+                    "WHERE order_date IS NOT NULL")
+        dated = [r for r in dated
+                 if dt.date.fromisoformat(str(r["order_date"])[:10]) > since]
+        quotes = {r["handle"] for r in dated if r["order_type"] == "quote"}
+        self.assertTrue(quotes)
+        self.assertEqual(value("quotes_issued", days=3650), len(quotes))
+        self.assertEqual(value("orders_booked", days=3650),
+                         len({r["handle"] for r in dated if r["order_type"] != "quote"
+                              and _true(r["of_record"])}))
 
     def test_shares_of_a_change_add_up_to_100_per_currency(self):
         out = self.call({"measure": "receivables_open", "by": "customer"}, FULL)
@@ -1225,3 +1247,54 @@ class MeasureAccuracyA8(unittest.TestCase):
         po_sql, _ = measures.statement("po_count_and_value_by_supplier")
         self.assertIn("count(DISTINCT handle)", po_sql)
         self.assertNotIn("po_number", po_sql)
+
+
+class Synonyms(unittest.TestCase):
+    """The words people use for a figure ("sales", "invoiced" are revenue) belong to one
+    measure each, are in the catalogue listing and in the Ask prompt's measure lines."""
+
+    def test_sales_revenue_and_invoiced_are_the_one_revenue_measure(self):
+        from operating import measures as ms
+        owners = {}
+        for mid, m in ms.measures().items():
+            owners[m["name"].lower()] = mid
+            for w in ms.synonyms_of(m):
+                owners.setdefault(w.lower(), mid)
+                self.assertEqual(owners[w.lower()], mid, w)
+        self.assertEqual(owners["sales"], "revenue")
+        self.assertEqual(owners["invoiced"], "revenue")
+        listed = {e["id"]: e for e in ms.listing()["measures"]}
+        self.assertIn("sales", listed["revenue"]["synonyms"])
+        self.assertTrue(any(line.startswith("- revenue ") and "also: sales" in line
+                            for line in ms.lines()))
+
+    def test_a_word_that_already_means_another_measure_is_refused(self):
+        from operating import measures as ms
+        base = {"a": {"name": "Revenue invoiced", "synonyms": ["sales"]},
+                "b": {"name": "Units sold", "synonyms": ["Sales"]}}
+        with self.assertRaises(ValueError):
+            ms._check_synonyms(base)
+        with self.assertRaises(ValueError):
+            ms._check_synonyms({"a": {"name": "Revenue invoiced", "synonyms": ["x\\y"]}})
+        with self.assertRaises(ValueError):
+            ms._check_synonyms({"a": {"name": "Revenue invoiced"},
+                                "b": {"name": "Units", "synonyms": ["revenue invoiced"]}})
+
+    def test_the_ask_prompt_runs_the_measure_first_and_says_a_custom_query(self):
+        from operator_api.simple_ask import PROMPT_MOST, system_prompt
+        p = system_prompt()
+        self.assertLessEqual(len(p), PROMPT_MOST)
+        self.assertIn("Prefer a figure's governed measure when one fits; say when you use custom SQL.", p)
+
+class PersonsMailScreen(unittest.TestCase):
+    """12-02 review: a tile's person's-mail screen is the readings' bulk flags and the reply
+    rule's automated-notice test, filled in from their one definition (never a copy)."""
+
+    def test_the_placeholder_is_the_reply_rules_notice_test_on_the_tiles_alias(self):
+        from operating.pg.alerts import OWED_TESTS
+        got = measures.fill("SELECT 1 FROM emails l WHERE {not_automated:l}")
+        self.assertNotIn("{", got.split("WHERE", 1)[1].split("~*")[0])
+        self.assertIn("l.is_bulk IS FALSE AND coalesce(l.bulk_sender, false) IS FALSE", got)
+        notice = dict(OWED_TESTS)["automated notice"]
+        self.assertIn(notice.replace("e.sender", "l.sender").replace("e.subject", "l.subject"), got)
+        self.assertNotIn("e.sender", got)

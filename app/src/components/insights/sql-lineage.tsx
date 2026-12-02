@@ -94,12 +94,13 @@ export function SqlLineageInspector({
         <div className="flex flex-wrap items-center gap-1.5">
           {item.measure ? (
             <span
-              className="inline-flex items-center gap-1 rounded-md border border-ok/30 bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok"
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-muted"
               title={definitionMeta(item.measure)}
               data-testid={`trusted-asset-badge-${item.id}`}
             >
+              {/* "Verified" waits for accuracy checks that have run (12-01: 0 of 76 had) */}
               <ShieldCheck className="size-3 shrink-0" strokeWidth={2.2} aria-hidden />
-              Verified asset
+              Defined measure
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-muted">

@@ -82,6 +82,12 @@ class DocStyleApi(ti.InstructApi):
         self.assertIn("Kind regards,", words)
         self.assertNotIn("Bluefin", words)
         self.assertNotIn(dg.PARTIAL, made["notes"])
+        # the quote is offered as a BC sales quote to prepare from the made file (never written
+        # by the offer: the next Ask prepares it, a card the person confirms)
+        file_id = made["download_url"].rsplit("/", 1)[-1]
+        [offer] = out.json()["answer"]["follow_ups"]
+        self.assertIn(f"file:{file_id}", offer)
+        self.assertIn("BC sales quote", offer)
         # a gather the time limit cut short still gives the draft, labelled partial
         StyleWorld.partial = True
         made = self.instruct(self.ana, "make a quote for Harbor Naturals like Pat does"

@@ -1,0 +1,35 @@
+# The nightly quality watch (evals.watch.nightly; docs/quality-watch.md): one walk session of the
+# live app (sudo -n plx-mint-link --walk: the server refuses it every send, approved write,
+# upload and live Autopilot) opens every page and Insights tile the code defines (the feature
+# census) and asks 15 of a fixed 50-item benchmark of hard questions from the question bank
+# (cross-system, multi-step, follow-ups, mined from real use; rotating, each graded on its
+# numbers, names and dates against its own SQL truth and on its cited sources opening) plus the
+# same 5 hard held-out questions every night (QBANK_HOLDOUT=1: graded, then answers deleted);
+# then a model (Haiku) judges each pilot person's Needs-you items and recent mail against the
+# messages: precision and recall. People: <state>/quality-watch/people.json (a JSON list of
+# addresses, the host's file; none = the part says not_configured). Writes
+# <state>/quality-watch/status.json (the reliability alarm quality_watch reads it: a score that
+# fell, a part that could not run, a night missed), history.jsonl and runs/<day>/ (0700).
+# After the question bank's truth refresh (02:35 ET). Asks, never confirms or sends anything.
+[Unit]
+Description=PLX nightly quality watch (Ask bank, Needs you, feature census)
+After=plx-api.service postgresql.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/ingest.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET ANTHROPIC_API_KEY
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=QBANK_DIR=/data/scratch/qbank
+Environment=QBANK_HOLDOUT=1
+ExecStart=/data/venv/bin/python3 -m evals.watch.nightly run --state-dir ${PLX_INGEST_STATE} --people ${PLX_INGEST_STATE}/quality-watch/people.json --n 15 --pool 50 --holdout-k 5 --needs-n 10 --recall-m 5 --conc 2
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=3G
+TimeoutStartSec=4h
+UMask=0077

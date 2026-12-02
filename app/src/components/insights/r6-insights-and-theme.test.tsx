@@ -42,6 +42,7 @@ vi.mock("@/lib/api", () => ({
   getGaps: (...a: unknown[]) => getGaps(...a),
   getFeedback: (...a: unknown[]) => getFeedback(...a),
   getAllFeedback: (...a: unknown[]) => getAllFeedback(...a),
+  sendNoteFeedback: vi.fn().mockResolvedValue({ ok: true }),
   getInsightNews: () => Promise.resolve({ items: [] }),
   putAwayInsightNews: () => Promise.resolve(),
 }));
@@ -343,6 +344,9 @@ describe("R6 portals, custom insight creation, dark tokens, and chart labels", (
       "src/components/insights/create-insight-modal.tsx",
       "src/components/insights/create-trigger-modal.tsx",
       "src/components/insights/genie-space-drawer.tsx",
+      "src/components/insights/genie-knowledge-drawer.tsx",
+      "src/components/insights/genie-one-bar.tsx",
+      "src/components/insights/glass-box-inspector.tsx",
       "src/components/autopilot/assist-workflows.tsx",
       "src/components/autopilot/suggestions-tab.tsx",
       "src/components/artifacts/artifacts-studio.tsx",

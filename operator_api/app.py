@@ -60,6 +60,7 @@ from .auth import SESSION_COOKIE, AuthRequired, DevAuth, Reader
 from . import service_login as sl
 from operating.session_identity import SessionIdentityRefused
 from .errors import BUSY, RecordNotFound, UserFacing, source_refused
+from . import team_access
 
 log = logging.getLogger("operator_api")
 latency_log = logging.getLogger("operator_api.latency")
@@ -97,7 +98,10 @@ MEASURE_ROUTES = frozenset({
     "/api/sharepoint/folders",
     # every screen as the owner sees it (owner 11-23): the feedback list, the autopilot's
     # audit; the work log's threads and days are under MEASURE_PREFIXES
-    "/api/feedback", "/api/autopilot/audit", "/api/ask/optionality"})
+    "/api/feedback", "/api/autopilot/audit", "/api/ask/optionality",
+    "/api/finance/currency-audit",
+    "/api/assist/learning-health",
+    "/api/schedule/overview"})
 # what the measure may POST: an Ask (a service session's Ask is nobody's: no work log,
 # memory, chat, upload or kept session, and always the answer path, never the
 # instruction engine) and the briefing's "seen" mark, answered without marking anything
@@ -153,6 +157,10 @@ MESSAGES = {
     "origin_refused": "This request came from a page the Workbench does not trust.",
     "not_served": "That part of the Workbench isn't switched on here yet.",
     "forbidden": "Only the owner and the admins can do that.",
+    "team_leadership_only": "The Team page is open to the company's leadership only.",
+    "files_unavailable": "Files can't be searched right now. Try again in a minute.",
+    "original_not_held": "Only the text of this file was kept, not the file itself. Its text "
+                         "is on its page.",
     "internal": "The Workbench server failed on this request. Try again; if it keeps happening, "
                 "quote incident {incident}.",
 }
@@ -189,6 +197,16 @@ except ImportError:
     _orjson = None
 
 
+def _compact_json_bytes(obj: Any) -> bytes:
+    """Serialize ``obj`` to compact UTF-8 JSON bytes with no extra whitespace."""
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj)
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 class JSONResponse(_JSONResponse):
     """Every JSON body the API sends, with credential-shaped text and payment card numbers
     masked (SEC-S-09, ``operating.card_text``: a secret or a card in captured mail, an OCR
@@ -207,7 +225,7 @@ class JSONResponse(_JSONResponse):
 def sse(event: str, payload: Any) -> str:
     data = payload.model_dump(mode="json") if hasattr(payload, "model_dump") else payload
     data = mask_served_in(data)
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    return f"event: {event}\ndata: {_compact_json_bytes(data).decode('utf-8')}\n\n"
 
 
 # How often a stream with nothing new to send says it is still alive (an SSE comment the
@@ -607,9 +625,15 @@ class _HotReadCache:
     SWR_WINDOW_SECONDS: float = 300.0
 
     _EXACT_TTL: dict[str, float] = {
+        "/api/me": 30.0,
         "/api/sharepoint/folders": 300.0,
         "/api/records/views": 120.0,
         "/api/ask/optionality": 120.0,
+        "/api/alert-kinds": 60.0,
+        "/api/autopilot/catalog": 60.0,
+        "/api/autopilot/colleagues": 60.0,
+        "/api/autopilot/schedules": 30.0,
+        "/api/autopilot/audit": 20.0,
         "/api/suggest": 30.0,
         "/api/source": 30.0,
         "/api/source/records": 30.0,
@@ -622,6 +646,14 @@ class _HotReadCache:
         "/api/home/bundle": 30.0,
         "/api/home/needs": 30.0,
         "/api/home": 30.0,
+        "/api/briefing": 20.0,
+        "/api/briefing/items": 20.0,
+        "/api/briefing/pages": 20.0,
+        "/api/briefing/unjudged": 20.0,
+        "/api/replies": 20.0,
+        "/api/my-work": 20.0,
+        "/api/prepared": 20.0,
+        "/api/writes": 15.0,
         "/api/late": 30.0,
         "/api/records/list": 30.0,
         "/api/team": 45.0,
@@ -638,6 +670,7 @@ class _HotReadCache:
         "/api/insight-news": 30.0,
         "/api/assist/jobs": 15.0,
         "/api/assist/workflows": 20.0,
+        "/api/assist/learning-health": 30.0,
         "/api/autopilot/drafts": 20.0,
         "/api/autopilot": 20.0,
         "/api/ask/chats": 15.0,
@@ -649,22 +682,38 @@ class _HotReadCache:
         "/api/ops/status": 15.0,
         "/api/trust": 30.0,
         "/api/templates": 30.0,
+        "/api/templates/learned": 30.0,
+        "/api/templates/answer-bank": 30.0,
         "/api/memory": 20.0,
+        "/api/memory/people": 30.0,
         "/api/actions/log": 15.0,
         "/api/work-log": 15.0,
+        "/api/work-log/autopilot-days": 30.0,
+        "/api/digests": 30.0,
+        "/api/files": 20.0,
         "/api/feeds": 30.0,
         "/api/teams/connection": 30.0,
         "/api/instructions/recurring": 20.0,
+        "/api/finance/currency-audit": 60.0,
+        "/api/schedule/overview": 30.0,
     }
     _PREFIX_TTL: tuple[tuple[str, float], ...] = (
         ("/api/object-section/", 30.0),
+        ("/api/object-impact/", 20.0),
         ("/api/object/", 20.0),
+        ("/api/record-pack/", 20.0),
         ("/api/explore/", 30.0),
+        ("/api/history/", 30.0),
+        ("/api/as-of/", 30.0),
         ("/api/label-revisions/", 30.0),
         ("/api/label-changes/", 30.0),
         ("/api/insights/", 30.0),
         ("/api/brief/", 30.0),
         ("/api/team/", 30.0),
+        ("/api/work-log/threads/", 15.0),
+        ("/api/autopilot/workflows/", 20.0),
+        ("/api/meetings/follow-up/", 20.0),
+        ("/api/alerts/", 20.0),
     )
 
     def __init__(self, *, max_entries: int = 512, max_bytes: int = 4_000_000,
@@ -1121,9 +1170,58 @@ def _fast_core_from_held(backend: Any, who: Reader, object_type: str,
         return None
 
 
+_API_VARY_TOKENS: tuple[bytes, ...] = (b"Cookie", b"Authorization", b"Accept-Encoding")
+_API_VARY_HEADER: bytes = b", ".join(_API_VARY_TOKENS)
+
+
+def _accepts_encoding(accept_header: bytes, coding: bytes) -> bool:
+    """True when RFC 9110 ``Accept-Encoding`` accepts ``coding`` with q > 0."""
+    if not accept_header or len(accept_header) > 512:
+        return False
+    target = coding.lower()
+    for part in accept_header.split(b","):
+        bits = [b.strip().lower() for b in part.split(b";")]
+        if not bits or bits[0] != target:
+            continue
+        q = 1.0
+        for param in bits[1:]:
+            if param.startswith(b"q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    return False
+        return q > 0.0
+    return False
+
+
+def _ensure_vary(headers: list[tuple[bytes, bytes]],
+                 required: tuple[bytes, ...] = _API_VARY_TOKENS) -> list[tuple[bytes, bytes]]:
+    """Ensure ``Vary`` includes every token in ``required`` without duplicating values."""
+    existing: list[bytes] = []
+    seen: set[bytes] = set()
+    out: list[tuple[bytes, bytes]] = []
+    for k, v in headers:
+        if k.lower() == b"vary":
+            for part in v.split(b","):
+                tok = part.strip()
+                tl = tok.lower()
+                if tok and tl not in seen:
+                    seen.add(tl)
+                    existing.append(tok)
+        else:
+            out.append((k, v))
+    for req in required:
+        rl = req.lower()
+        if rl not in seen:
+            seen.add(rl)
+            existing.append(req)
+    out.append((b"vary", b", ".join(existing)))
+    return out
+
+
 class _StreamingSafeGZipMiddleware:
     """ASGI GZip compression, weak ETag / 304 validation, and optional short-TTL hot-read cache
-    for JSON/text API responses >= ``minimum_size`` bytes.
+    for JSON/text/CSV/SVG API responses >= ``minimum_size`` bytes.
 
     Strictly passes through streaming media types (``text/event-stream``, ``application/x-ndjson``),
     already-encoded bodies, binary downloads, and 204/304 responses with zero buffering so live
@@ -1135,10 +1233,24 @@ class _StreamingSafeGZipMiddleware:
         b"application/octet-stream",
         b"application/pdf",
         b"application/vnd.",
-        b"image/",
+        b"image/png",
+        b"image/jpeg",
+        b"image/webp",
+        b"image/gif",
+        b"image/x-icon",
     )
 
-    def __init__(self, app: Any, *, minimum_size: int = 512, compresslevel: int = 4,
+    _ETAG_PREFIXES = (
+        b"application/json",
+        b"text/plain",
+        b"text/csv",
+        b"text/html",
+        b"text/markdown",
+        b"image/svg+xml",
+        b"application/xml",
+    )
+
+    def __init__(self, app: Any, *, minimum_size: int = 256, compresslevel: int = 6,
                  hot_cache: Optional[_HotReadCache] = None,
                  auth: Any = None, backend: Any = None,
                  warmer: Optional[Any] = None) -> None:
@@ -1218,10 +1330,11 @@ class _StreamingSafeGZipMiddleware:
                 if_none_match = v
             elif kl in (b"x-forwarded-for", b"x-forwarded-proto"):
                 has_forwarded = True
-        # When proxied behind Caddy (which runs compiled Go `encode zstd gzip` on application/json*),
-        # skip Python-side gzip so Caddy delivers faster, 25-40% smaller zstd at zero Python GIL cost.
-        via_proxy_zstd = (b"zstd" in accept) and has_forwarded
-        wants_gzip = (b"gzip" in accept) and not via_proxy_zstd
+        # When proxied behind Caddy (which runs compiled Go `encode { zstd better; gzip 6 }` on
+        # non-streaming API content types), skip Python-side gzip when zstd is accepted so Caddy
+        # delivers faster, smaller zstd at zero Python GIL cost.
+        via_proxy_zstd = _accepts_encoding(accept, b"zstd") and has_forwarded
+        wants_gzip = _accepts_encoding(accept, b"gzip") and not via_proxy_zstd
         is_read = method in ("GET", "HEAD")
 
         cache_key: Optional[tuple] = None
@@ -1246,7 +1359,7 @@ class _StreamingSafeGZipMiddleware:
                             (b"etag", etag_cached),
                             (b"cache-control", b"no-store"),
                             (b"x-content-type-options", b"nosniff"),
-                            (b"vary", b"Accept-Encoding"),
+                            (b"vary", _API_VARY_HEADER),
                         ]
                         if door_cached:
                             headers_304.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
@@ -1270,7 +1383,7 @@ class _StreamingSafeGZipMiddleware:
                         (b"etag", etag_cached),
                         (b"cache-control", b"no-store"),
                         (b"x-content-type-options", b"nosniff"),
-                        (b"vary", b"Accept-Encoding"),
+                        (b"vary", _API_VARY_HEADER),
                     ]
                     if door_cached:
                         out_headers.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
@@ -1287,7 +1400,7 @@ class _StreamingSafeGZipMiddleware:
                             (b"etag", etag_cached),
                             (b"cache-control", b"no-store"),
                             (b"x-content-type-options", b"nosniff"),
-                            (b"vary", b"Accept-Encoding"),
+                            (b"vary", _API_VARY_HEADER),
                         ]
                         if door_cached:
                             headers_304.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
@@ -1304,11 +1417,12 @@ class _StreamingSafeGZipMiddleware:
         start_message: dict[str, Any] = {}
         resp_ct = b""
         resp_status = 200
-        has_etag = False
+        existing_etag: Optional[bytes] = None
+        is_etag_eligible = False
         chunks: list[bytes] = []
 
         async def _send(message: dict[str, Any]) -> None:
-            nonlocal started, passthrough, start_message, resp_ct, resp_status, has_etag
+            nonlocal started, passthrough, start_message, resp_ct, resp_status, existing_etag, is_etag_eligible
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 started = True
@@ -1316,7 +1430,7 @@ class _StreamingSafeGZipMiddleware:
                 headers = list(message.get("headers") or ())
                 ct = b""
                 has_ce = False
-                has_etag = False
+                existing_etag = None
                 for k, v in headers:
                     kl = k.lower()
                     if kl == b"content-type":
@@ -1324,7 +1438,7 @@ class _StreamingSafeGZipMiddleware:
                     elif kl == b"content-encoding":
                         has_ce = True
                     elif kl == b"etag":
-                        has_etag = True
+                        existing_etag = v
                 resp_ct = ct
                 if (
                     has_ce
@@ -1335,7 +1449,10 @@ class _StreamingSafeGZipMiddleware:
                     passthrough = True
                     await send(message)
                     return
-                if not wants_gzip and not (is_read and resp_status == 200 and ct.startswith(b"application/json")):
+                is_etag_eligible = is_read and resp_status == 200 and any(
+                    ct.startswith(p) for p in self._ETAG_PREFIXES
+                )
+                if not wants_gzip and not is_etag_eligible:
                     passthrough = True
                     await send(message)
                     return
@@ -1355,8 +1472,8 @@ class _StreamingSafeGZipMiddleware:
                 raw = b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
                 chunks.clear()
                 headers = list(start_message.get("headers") or ())
-                etag_val: Optional[bytes] = None
-                if is_read and resp_status == 200 and resp_ct.startswith(b"application/json") and not has_etag:
+                etag_val: Optional[bytes] = existing_etag
+                if is_etag_eligible and etag_val is None:
                     etag_val = _weak_etag(raw)
                     headers.append((b"etag", etag_val))
                 compressed: Optional[bytes] = None
@@ -1380,12 +1497,10 @@ class _StreamingSafeGZipMiddleware:
                         ttl=cache_ttl,
                     )
                 if etag_val is not None and _etag_matches(if_none_match, etag_val):
-                    headers_304 = [
+                    headers_304 = _ensure_vary([
                         (k, v) for k, v in headers
                         if k.lower() not in (b"content-length", b"content-encoding", b"content-type")
-                    ]
-                    if not any(k.lower() == b"vary" for k, _ in headers_304):
-                        headers_304.append((b"vary", b"Accept-Encoding"))
+                    ])
                     await send({"type": "http.response.start", "status": 304, "headers": headers_304})
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
                     return
@@ -1395,13 +1510,13 @@ class _StreamingSafeGZipMiddleware:
                     ]
                     new_headers.append((b"content-encoding", b"gzip"))
                     new_headers.append((b"content-length", str(len(compressed)).encode("ascii")))
-                    if not any(k.lower() == b"vary" for k, _ in new_headers):
-                        new_headers.append((b"vary", b"Accept-Encoding"))
+                    new_headers = _ensure_vary(new_headers)
                     await send({**start_message, "headers": new_headers})
-                    await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                    await send({"type": "http.response.body", "body": b"" if method == "HEAD" else compressed, "more_body": False})
                     return
-                await send({**start_message, "headers": headers})
-                await send({"type": "http.response.body", "body": raw, "more_body": False})
+                out_headers = _ensure_vary(headers) if is_etag_eligible else headers
+                await send({**start_message, "headers": out_headers})
+                await send({"type": "http.response.body", "body": b"" if method == "HEAD" else raw, "more_body": False})
                 return
 
             await send(message)
@@ -1496,12 +1611,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         trim_stop = threading.Event()
         if state_dir is not None:
             def _trim_loop() -> None:
-                from .serving import trim_allocator
+                from .serving import periodic_trim
                 from .warm_process import own_memory_mb
                 while not trim_stop.wait(60.0):
-                    used = own_memory_mb()
-                    if used is not None and used >= 1536:
-                        trim_allocator()
+                    periodic_trim(own_memory_mb)
             threading.Thread(target=_trim_loop, daemon=True, name="plx-mem-trim").start()
         try:
             yield
@@ -1528,7 +1641,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                        limits={"/api/ask": ASK_JSON_MAX,
                                GRAPH_NOTIFY_PATH: GRAPH_NOTIFY_BODY_MAX},
                        streamed=STREAMED)
-    app.add_middleware(_StreamingSafeGZipMiddleware, minimum_size=512, compresslevel=4,
+    app.add_middleware(_StreamingSafeGZipMiddleware, minimum_size=256, compresslevel=6,
                        hot_cache=hot_cache, auth=auth, backend=backend,
                        warmer=lambda: warmer_box[0])
     register_graph_notify_route(app, backend)
@@ -1600,6 +1713,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return bool(decide(who)) if callable(decide) else fb.owner_open(who.session)
         except Exception:  # noqa: BLE001 - an undecidable reader is not the owner
             return False
+
+    def views_as(who: Reader) -> bool:
+        """Who may view as someone: the owner-open reader who also reads every mailbox
+        (``SessionIdentity.full_mail``, ``EmployeeEntitlement.full_mail``: the owner, or a
+        full reader ``PLX_FULL_MAIL_READERS`` names). A view
+        shows that person's own mail, so a reader whose mail is scoped may not view."""
+        return is_owner(who) and getattr(getattr(who, "session", None), "full_mail",
+                                         False) is True
 
     def ops_reader(who: Reader) -> bool:
         """Who reads the reliability alarms (2026-11-11, the
@@ -1806,7 +1927,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             identity.note_reader(f"{who.key} viewing as {asked}")
             try:
                 return viewing.reader_for(who, asked, method=request.method,
-                                          route=request.url.path, is_owner=is_owner,
+                                          route=request.url.path, is_owner=views_as,
                                           reader_type=Reader)
             except va.Refused as refused:
                 raise UserFacing("view_as_refused", refused.message, refused.status) from None
@@ -1950,7 +2071,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Whom the owner may view as (active in the Portal, cleared by the people
         exclusion, never the owner): an opaque key and a name each. The owner only (403
         for every other reader). Viewing is read only and audited."""
-        if not is_owner(who):
+        if not views_as(who):
             raise UserFacing("forbidden", "Only the owner can view as someone else.", 403)
         mine = set(getattr(who.session, "identities", ()) or ())
         return m.ViewAsPeople(available=viewing.available,
@@ -1965,7 +2086,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         (the reads in between are audited one by one). The owner only; nothing else
         changes."""
         try:
-            viewing.mark(who, body.key, event, is_owner=is_owner)
+            viewing.mark(who, body.key, event, is_owner=views_as)
         except va.Refused as refused:
             raise UserFacing("view_as_refused", refused.message, refused.status) from None
         if event == "start":
@@ -1973,7 +2094,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             warm_fn = getattr(viewing, "warm_reader", None)
             if doors is not None and callable(getattr(doors, "decide", None)) and callable(warm_fn):
                 try:
-                    viewed = warm_fn(who, body.key, is_owner=is_owner, reader_type=Reader)
+                    viewed = warm_fn(who, body.key, is_owner=views_as, reader_type=Reader)
                 except Exception:  # noqa: BLE001 - best-effort door pre-warm only
                     viewed = None
                 if viewed is not None:
@@ -2087,9 +2208,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         out = backend.me(who).model_copy(update={"feedback_admin": fb.is_admin(who),
                                                  "roles": roles(who) if roles else [],
                                                  "ops_reader": ops_reader(who),
+                                                 "team_leader": team_access.is_leader(backend, who),
                                                  "owner": is_owner(who),
                                                  "can_view_as": viewing.available
-                                                 and is_owner(who)})
+                                                 and views_as(who)})
         if warmer_box[0] is not None:
             warmer_box[0].warm_reader(who)
         return out
@@ -2230,10 +2352,19 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                             pass
                     from . import answer_cost
                     spent = answer_cost.take(payload.answer_id)
+                    door_fn = getattr(backend, "_ask_door_mark", None)
+                    dmark = door_fn(who) if callable(door_fn) else None
+                    # the query results it cites open as long as it is kept (``ask_queries``);
+                    # one that could not be kept is left without a link, said why
+                    from . import ask_queries
+                    payload = ask_queries.finish(
+                        payload, ask_queries.keep(backend, who, payload, dmark),
+                        ops_reader(who))
                     notes.ask(who, payload, review={
                         "steps": steps[:40],
                         "stream_ms": stream_ms,
-                        **({"cost": spent} if spent else {})})
+                        **({"cost": spent} if spent else {})},
+                        door_mark=dmark)
                 emit(event, payload)
             if cancelled() and not answered:
                 emit("error", m.ErrorBody(
@@ -2831,6 +2962,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     assist_workflows.install(app, backend, reader)
     from . import sharepoint_upload_routes   # SharePoint folder discovery + artifact upload
     sharepoint_upload_routes.install(app, backend, reader)
+    from . import projects_routes   # Shared projects & cross-team handoffs roadmap
+    projects_routes.install(app, backend, reader)
+    from . import quote_api   # draft quotes (the same store and steps as plx.quote)
+    quote_api.install(app, backend, reader)
+    from . import finance_routes    # Dual-currency numbers audit (USD | CAD | Functional CAD)
+    finance_routes.install(app, backend, reader)
+    from . import learning_routes   # Live Assist learning & anticipation health
+    learning_routes.install(app, backend, reader)
 
     @app.get("/api/autopilot", response_model=m.AutopilotArea, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}})
@@ -3080,6 +3219,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             404: {"model": m.ErrorResponse}, 409: {"model": m.ErrorResponse},
             422: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}}
 
+    def _builder_reader(who: Reader) -> bool:
+        """The owner and the Team readers (not while viewing as someone): who sees a
+        measure's SQL and source table."""
+        return ops_reader(who) and not getattr(getattr(who, "session", None), "view_as", False)
+
     def _insights() -> Any:
         if not hasattr(backend, "insights_list"):
             raise UserFacing("insights_not_served", "Insights aren't served here.", 503)
@@ -3090,8 +3234,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     def insights_list(who: Reader = Depends(reader)) -> Response:
         """Your dashboard: the built-in team, org and customer insights you may see, then
         the ones you pinned or saved."""
-        out = _insights().insights_list(who)
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+        from operator_api.insights import hide_builder_fields
+        sent = _insights().insights_list(who).model_dump(mode="json")
+        if not _builder_reader(who):
+            sent = hide_builder_fields(sent)
+        return JSONResponse(sent, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/insights/all/stream", tags=["insights"], response_class=StreamingResponse,
              responses={401: {"model": m.ErrorResponse}})
@@ -3111,9 +3258,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         except TypeError:
             lines = backend_.insights_stream(who, eager)
 
+        from operator_api.insights import hide_builder_fields
+        hide = not _builder_reader(who)
+
         def body() -> Iterator[bytes]:
             for line in lines:
-                yield json.dumps(line, separators=(",", ":")).encode() + b"\n"
+                if hide and isinstance(line, dict) and isinstance(line.get("list"), dict):
+                    line = {**line, "list": hide_builder_fields(line["list"])}
+                yield _compact_json_bytes(line) + b"\n"
         sent = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
         return StreamingResponse(stream_encoding(request.headers, body(), sent),
                                  media_type="application/x-ndjson", headers=sent)
@@ -3204,9 +3356,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
         def body() -> Iterator[bytes]:
             if first is not None:
-                yield json.dumps(first, separators=(",", ":")).encode() + b"\n"
+                yield _compact_json_bytes(first) + b"\n"
             for line in lines:
-                yield json.dumps(line, separators=(",", ":")).encode() + b"\n"
+                yield _compact_json_bytes(line) + b"\n"
         sent = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
         return StreamingResponse(stream_encoding(request.headers, body(), sent),
                                  media_type="application/x-ndjson", headers=sent)
@@ -3560,24 +3712,35 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return backend.autopilot_undo(who, key)
 
     @app.get("/api/workload", response_model=m.Workload, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}})
-    def workload(who: Reader = Depends(reader)) -> m.Workload:
+             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
+    def workload(who: Reader = Depends(reader)) -> Any:
         """Open threads awaiting reply, open tasks and alerts per team; per person only
-        your own and the teams the owner granted you. Counts only."""
+        your own and the teams the owner granted you. Counts only. Leadership only
+        (``team_access``): 403 for anyone else."""
+        if not team_access.is_leader(backend, who):
+            return problem("team_leadership_only", 403)
         return backend.workload(who)
 
     @app.get("/api/team", response_model=m.TeamView, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}})
-    def team_view(who: Reader = Depends(reader)) -> m.TeamView:
+             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
+    def team_view(who: Reader = Depends(reader)) -> Any:
         """Per person: activity in every captured system over 7 and 28 days, open work,
         median reply time, a daily trend and busiest hours. The owner and the named Team
         readers see everyone; every other reader only their own row. Each row carries a
-        weekly tracker (done, received, closed, reply time, time saved)."""
+        weekly tracker (done, received, closed, reply time, time saved). Leadership only
+        (``team_access``): 403 for anyone else."""
+        if not team_access.is_leader(backend, who):
+            return problem("team_leadership_only", 403)
         view = backend.team_view(who)
         if getattr(view, "state", None) != "ready" or not view.people:
             return view
         view = view.model_copy(deep=True)
         team_saved(view.people, who, everyone=view.scope == "everyone")
+        # standing by contribution and need within each role (owner 12-02), never by counts
+        from .team_rank import standings
+        ranked = standings([p for p in view.people if not p.shared])
+        for p in view.people:
+            p.standing = ranked.get(p.key)
         return view
 
     def team_saved(people: list, who: Reader, *, everyone: bool) -> None:
@@ -3593,11 +3756,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         attach_saved(people, found, alone)
 
     @app.get("/api/team/{key}", response_model=m.TeamPersonDetail, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
-    def team_person(key: str, who: Reader = Depends(reader)) -> m.TeamPersonDetail:
+             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
+    def team_person(key: str, who: Reader = Depends(reader)) -> Any:
         """One person's drill-down: each day of the last 28 across systems, who they work
         with most and their open items (marked items you cannot open stay withheld). 404 for
-        a person you may not open."""
+        a person you may not open. Leadership only (``team_access``): 403 for anyone else."""
+        if not team_access.is_leader(backend, who):
+            return problem("team_leadership_only", 403)
         found = backend.team_person(who, key).model_copy(deep=True)
         # only a person the reader may open reaches here (404 otherwise)
         team_saved([found.person], who, everyone=True)
@@ -3616,19 +3781,23 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     @app.get("/api/workload/grants", response_model=m.WorkloadGrantSheet, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
                         404: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}})
-    def workload_grant_sheet(who: Reader = Depends(reader)) -> m.WorkloadGrantSheet:
+    def workload_grant_sheet(who: Reader = Depends(reader)) -> Any:
         """The owner's grant editor: each person the exclusion clears, their team and the
         teams they see per person. Owner only (403 for every other reader)."""
+        if not team_access.is_leader(backend, who):
+            return problem("team_leadership_only", 403)
         return backend.workload_grant_sheet(who)
 
     @app.post("/api/workload/grants", response_model=m.WorkloadGrants, tags=["actions"],
               responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
                          422: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}})
     def assign_workload_grants(body: m.WorkloadGrants,
-                               who: Reader = Depends(reader)) -> m.WorkloadGrants:
+                               who: Reader = Depends(reader)) -> Any:
         """The owner assigns each person's team and the teams each manager sees per
         person (kept in the Workbench's own data directory). Entries for people the grant
         sheet never shows are kept as they are."""
+        if not team_access.is_leader(backend, who):
+            return problem("team_leadership_only", 403)
         return backend.assign_workload_grants(who, body)
 
     @app.get("/api/label-changes/{object_id:path}", response_model=m.LabelChanges,
@@ -3882,7 +4051,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
     @app.delete("/api/watch/follow/{object_id:path}", response_model=m.WatchFollow,
                 tags=["watch"], responses={401: {"model": m.ErrorResponse}})
-    def watch_unfollow(object_id: str = PathParam(min_length=1, max_length=400),
+    def watch_unfollow(object_id: str = PathParam(min_length=1, max_length=2000),
                        who: Reader = Depends(reader)) -> m.WatchFollow:
         """Stop following a record."""
         found = backend.watch_unfollow(who, object_id)
@@ -4100,15 +4269,73 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
     def source(handle: str = Query(..., min_length=3, max_length=2000),
                text_offset: int = Query(0, ge=0, le=10_000_000),
+               lines: bool = Query(False),
                who: Reader = Depends(reader)) -> Response:
-        """A cited source as this reader may open it (a Source's open_url page reads it)."""
+        """A cited source as this reader may open it (a Source's open_url page reads it).
+        ``lines``: a cited calculation's records one per line, not one per document."""
         try:
-            view = backend.source(who, handle, text_offset)
+            # a cited calculation's statement is an Advanced reader's only (as Insights)
+            view = (backend.source(who, handle, text_offset, advanced=ops_reader(who),
+                                   by_line=lines)
+                    if handle.startswith("sql://") else backend.source(who, handle, text_offset))
         except (LookupError, ValueError) as error:   # only a not-found: else a logged 500
             if not source_refused(error):
                 raise
             return problem("not_found", 404)
         return JSONResponse(view.model_dump(mode="json"))
+
+    @app.get("/api/files", response_model=m.FileList, tags=["search"],
+             responses={401: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}})
+    def files(q: str = Query("", max_length=200), record: str = Query("", max_length=2000),
+              carrying: str = Query("", max_length=2000),
+              cursor: str = Query("", max_length=12), limit: int = Query(25, ge=1, le=100),
+              who: Reader = Depends(reader)) -> Response:
+        """Files you may open (captured mail attachments and SharePoint files), newest first:
+        those whose name or folder holds every word of ``q``, those linked to the record
+        ``record`` (its handle), or the ones the record ``carrying`` (its handle) went out or
+        came in as: mail attachments whose text holds its number, the record read through
+        your door first. Each was checked for you by your own access before it is listed;
+        ``next`` reads on (``operator_api.file_finder``)."""
+        from . import file_finder
+        if sum(bool(x.strip()) for x in (q, record, carrying)) != 1:
+            return problem("invalid_request", 422)
+        try:
+            out = (file_finder.search(backend, who, q, cursor, limit) if q.strip()
+                   else file_finder.for_record(backend, who, record.strip(), cursor, limit)
+                   if record.strip()
+                   else file_finder.for_document(backend, who, carrying.strip(), cursor, limit))
+        except ValueError:
+            return problem("invalid_request", 422)
+        except file_finder.FinderUnavailable as exc:
+            return problem("files_unavailable", 503)
+        return JSONResponse(out.model_dump(mode="json"))
+
+    @app.get("/api/files/original", tags=["search"], response_class=Response,
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        410: {"model": m.ErrorResponse}})
+    def file_original(handle: str = Query(..., min_length=3, max_length=2000),
+                      download: bool = Query(False),
+                      who: Reader = Depends(reader)) -> Response:
+        """The original of a mail attachment or SharePoint file your access opens now (the
+        bytes as captured). Not one you may open reads as not found; one you may open whose
+        original was not kept (only its text) is 410 ``original_not_held``. A PDF or image is
+        shown inline unless ``download``; anything else is only ever a download."""
+        from . import file_finder
+        try:
+            got = file_finder.original(backend, who, handle)
+        except ValueError:
+            return problem("not_found", 404)
+        except LookupError as exc:
+            if str(exc.args[0] if exc.args else "") == "original_not_held":
+                return problem("original_not_held", 410)
+            return problem("not_found", 404)
+        name = got.name.replace('"', "").replace("\r", " ").replace("\n", " ")
+        disposition = "inline" if got.inline and not download else "attachment"
+        return Response(content=got.content, media_type=got.media_type, headers={
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Cache-Control": "private, no-store"})
 
     @app.get("/api/source/records", response_model=m.SourceRecords, tags=["object"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
@@ -4696,9 +4923,20 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         cited source is no longer open to them (or cannot be decided) is withheld."""
         for turn in resumed.get("turns") or ():
             try:
-                held = backend.ask_withheld(who, cited_handles(turn["answer"] or {}))
+                ans = turn["answer"] or {}
+                handles = cited_handles(ans)
+                if any(h.startswith("sql://") for h in handles):
+                    try:
+                        held = backend.ask_withheld(
+                            who, handles,
+                            sql_door_mark=ans.get("_door_mark") if isinstance(ans, Mapping) else None,
+                        )
+                    except TypeError:
+                        held = backend.ask_withheld(who, handles)
+                else:
+                    held = backend.ask_withheld(who, handles)
                 again = getattr(backend, "instruction_withheld", None)
-                held = held or (again(who, turn["answer"] or {}) if again else None)
+                held = held or (again(who, ans) if again else None)
             except Exception:  # noqa: BLE001 - undecidable: withheld
                 held = "undecided"
             if held:
@@ -4715,6 +4953,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 turn["answer"].pop("_kept", None)
                 turn["answer"].pop("_cited", None)
                 turn["answer"].pop("_review", None)
+                turn["answer"].pop("_door_mark", None)
         return resumed
 
     @app.post("/api/work-log/threads/{thread:path}", response_model=m.WorkLogThread,

@@ -6,7 +6,7 @@
   --bg: #ffffff;
   --bg-subtle: #f5fafb;
   --sidebar: #eaf3f5;
-  --surface: #edf5f7;
+  --surface: #f5f3ee;
   --surface-2: #e2eff3;
   --raised: #ffffff;
   --hover: rgb(12 52 68 / 0.048);
@@ -275,17 +275,8 @@
   contain-intrinsic-size: auto 280px;
 }
 
-/* Charts draw in on first sight only (ChartView sets data-draw="in" once per chart): bars grow
-   from their baseline, lines draw along their length, values and dots fade up. Reduced motion
-   is cut to nothing by the rule at the top of this file. */
-@keyframes chart-grow { from { transform: scaleY(0); } to { transform: none; } }
-@keyframes chart-grow-x { from { transform: scaleX(0); } to { transform: none; } }
-@keyframes chart-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
-@keyframes chart-fade { from { opacity: 0; } to { opacity: 1; } }
-[data-draw="in"] .chart-bar { transform-box: fill-box; transform-origin: center bottom; animation: chart-grow 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-[data-draw="in"] .chart-bar-h { transform-box: fill-box; transform-origin: left center; animation: chart-grow-x 420ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-[data-draw="in"] .chart-line { stroke-dasharray: 1; animation: chart-draw 480ms ease-out both; }
-[data-draw="in"] .chart-value { animation: chart-fade 260ms ease-out 300ms both; }
+/* Chart entrance animations (.chart-bar, .chart-bar-h, .chart-line, .chart-area, .chart-value)
+   live canonically in globals.css with prefers-reduced-motion and clean stroke-dasharray reset. */
 
 /* A placeholder's gentle shimmer: a slow brightness pulse, no travelling gradient. */
 @keyframes skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }

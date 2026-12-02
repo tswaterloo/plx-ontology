@@ -12,11 +12,15 @@ export function buildCsp(nonce: string, { dev = false }: { dev?: boolean } = {})
     // 'unsafe-eval' only in development (React's dev tooling); never in production.
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,
     `style-src 'self' 'nonce-${nonce}'`,
-    "img-src 'self' data:",
+    // blob: a file the reader opened (fetched with their sign-in, checked by the server) is shown
+    // from a blob URL the app made itself: a PDF in a frame, an image (components/files.tsx)
+    "img-src 'self' data: blob:",
     "font-src 'self'",
     `connect-src 'self' ${MICROSOFT_LOGIN}`,
-    "object-src 'none'",
-    `frame-src ${MICROSOFT_LOGIN}`, // MSAL's silent token renewal runs in a hidden iframe
+    // blob: only: Chrome hands a PDF in a frame to its viewer as plugin content, which object-src
+    // governs (a blob frame inherits this policy); blob URLs are made by the app's own scripts
+    "object-src blob:",
+    `frame-src ${MICROSOFT_LOGIN} blob:`, // MSAL's silent token renewal runs in a hidden iframe; blob: a PDF the reader opened
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",

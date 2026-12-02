@@ -454,7 +454,7 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
                   },
                   null,
                   {
-                    backHref: "/meetings",
+                    backHref: `/meetings/brief/${encodeURIComponent(m.object.type)}/${encodeURIComponent(m.object.object_id)}`,
                     prefillPrompt: `Prepare a meeting brief for "${title}" with key context, open items, and risks. Keep it structured so we can add sections in chat.`,
                     autoSubmit: true,
                   },

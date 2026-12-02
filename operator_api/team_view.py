@@ -221,11 +221,36 @@ def _learn_owner(path: Optional[Path], oids: Iterable[str]) -> None:
             pass
 
 
+_SAME_PERSON: dict[tuple[int, tuple[str, ...]], dict[str, frozenset[str]]] = {}
+
+
+def _same_person(people: Mapping[str, Any], domains: Iterable[str]
+                 ) -> dict[str, frozenset[str]]:
+    """Per object id, every object id of the same person by ``merge_identities``' rules (the
+    one definition of who one person is here), computed once per snapshot."""
+    key = (id(people), tuple(sorted(str(d).lower() for d in domains)))
+    with _LOCK:
+        held = _SAME_PERSON.get(key)
+    if held is not None:
+        return held
+    _merged, _counts, members = merge_identities(people, list(people), {}, key[1])
+    # ids compare lower-case here, as every hidden id is kept
+    groups = {o.lower(): frozenset(x.lower() for x in ms) for ms in members.values() for o in ms}
+    with _LOCK:
+        if len(_SAME_PERSON) > 4:
+            _SAME_PERSON.clear()
+        _SAME_PERSON[key] = groups
+    return groups
+
+
 def hidden_people(env_values: Iterable[str], learned: Iterable[str],
-                  people: Optional[Mapping[str, Any]] = None) -> frozenset[str]:
+                  people: Optional[Mapping[str, Any]] = None,
+                  domains: Iterable[str] = ()) -> frozenset[str]:
     """Object ids shown to nobody: ``PLX_TEAM_HIDDEN_PEOPLE`` (object ids or e-mail
     addresses; an address is resolved through the snapshot's addresses, one that resolves
-    to nobody hides nobody) and the owner ids kept from owner sessions."""
+    to nobody hides nobody) and the owner ids kept from owner sessions, each with every
+    other account of the same person (``merge_identities`` over the snapshot and its
+    ``domains``): a hidden person's second account is that person, never a row of its own."""
     out = {str(v).lower() for v in learned}
     by_address = {a: o for o, row in (people or {}).items()
                   for a in (row.get("addresses") or ())}
@@ -234,7 +259,10 @@ def hidden_people(env_values: Iterable[str], learned: Iterable[str],
         if _OID_RE.fullmatch(v):
             out.add(v)
         elif v in by_address:
-            out.add(by_address[v])
+            out.add(str(by_address[v]).lower())
+    if out and people:
+        same = _same_person(people, domains)
+        out |= {o for h in list(out) for o in same.get(h, ())}
     return frozenset(out)
 
 
@@ -351,7 +379,7 @@ def person_row(oid: str, row: Mapping[str, Any], *, until: date, team: Optional[
     reply, n = row.get("reply") or {}, row.get("reply_n") or {}
     name = clean_text(row.get("name")) or str(row.get("name") or "")
     return {"key": key_of(oid), "name": name, "self": is_self, "shared": shared,
-            "team": _clean_csv(team or row.get("department")),   # a derived role is a role, never a team
+            "team": _clean_csv(team or row.get("department") or row.get("job_title") or row.get("title")),   # a derived role is a role, never a team
             "roles": roles,
             "d7": _sum(days, until - timedelta(days=6), until),
             "d28": _sum(days, until - timedelta(days=27), until),
@@ -816,6 +844,42 @@ def enrich_from_pg(
         except Exception:  # noqa: BLE001
             pass
 
+    # Enrich missing department/title/roles from biz.staff so staff without snapshot role
+    # tags fall into their real org-chart department or title rather than "No role".
+    try:
+        with _subtx():
+            has_staff = bool(pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0])
+            if has_staff:
+                from operating import autopilot_roster as ar_roster
+                from operating import team_activity as ta
+                for pid, email, dept, title in pg.execute(
+                    "SELECT person_id, email, to_jsonb(s)->>'department', to_jsonb(s)->>'title' "
+                    "FROM biz.staff s WHERE person_id IS NOT NULL"
+                ).fetchall():
+                    rep = (
+                        oid_to_rep.get(str(pid or "").strip().lower())
+                        or addr_to_rep.get(str(email or "").strip().lower())
+                    )
+                    if not rep:
+                        continue
+                    slot_row = out_people[rep]
+                    dept_s = str(dept or "").strip()
+                    title_s = str(title or "").strip()
+                    if dept_s and not slot_row.get("department"):
+                        slot_row["department"] = dept_s
+                    if title_s and not slot_row.get("job_title"):
+                        slot_row["job_title"] = title_s
+                    if not slot_row.get("roles") and (dept_s or title_s):
+                        if not ar_roster.is_non_operational_staff(dept_s, title_s):
+                            inferred = [
+                                r for r in ar_roster.DEPARTMENT_RULES
+                                if r in ta.ROLE_LABELS and ar_roster.staff_matches_role(r, dept_s, title_s)
+                            ]
+                            if inferred:
+                                slot_row["roles"] = inferred
+    except Exception:  # noqa: BLE001 - best-effort org-chart enrichment
+        pass
+
     # Strip any literal zero-valued channel entries so users without calendar capture
     # never appear with a synthetic "meetings": 0 entry.
     for row in out_people.values():
@@ -925,10 +989,19 @@ class TeamViewMixin:
             _learn_owner(owners_file, me)
         snap = snapshot(self._team_file())
         hidden = hidden_people(_listed(HIDDEN_ENV), _learned_owners(owners_file) | (
-            me if owner else frozenset()), (snap or {}).get("people"))
+            me if owner else frozenset()), (snap or {}).get("people"),
+            (snap or {}).get("domains") or ())
         # no owner known (never signed in, nothing set): a plain reader's view must not
         # name anyone it cannot be sure is not the owner
-        everyone = bool(hidden) and (owner or bool(held & _listed(READERS_ENV)))
+        # a leader (``team_access``: the owner-open reader, a full-read leadership persona,
+        # or one PLX_TEAM_LEADERS names) sees everyone; the /api/team route refuses non-leaders
+        # and view-as separately (owner 12-02: leadership only)
+        from .feedback import has_full_read_access
+        from .team_access import named_leaders
+        full_read = has_full_read_access(getattr(reader, "session", None))
+        everyone = bool(hidden) and (
+            owner or full_read or bool(held & (_listed(READERS_ENV) | named_leaders()))
+        )
         excluded = it.excluded_by(br.env_people())
 
         def gone(oid: str) -> bool:
@@ -1107,6 +1180,19 @@ class TeamViewMixin:
             )
             row["name"] = _disambiguate_name(oid, people, shown) or row["name"]
             rows.append(m.TeamPerson(**{**row, "weeks": row["weeks"][-LIST_WEEKS:]}))
+        rows.sort(key=lambda p: (
+            0 if (
+                sum(p.d28.values()) > 0
+                or sum(p.d7.values()) > 0
+                or p.awaiting_reply > 0
+                or p.tasks > 0
+                or p.alerts > 0
+                or p.alerts_closed > 0
+                or p.replies_28 > 0
+                or p.reply_minutes_28 is not None
+            ) else 1,
+            (p.name or "").lower(),
+        ))
         return m.TeamView(scope="everyone" if everyone else "self", state="ready",
                           as_of=snap.get("generated_at"), window_to=snap["window"]["to"],
                           people=rows, note=NOTE,

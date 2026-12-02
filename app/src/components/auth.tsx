@@ -89,8 +89,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const runId = ++refreshRunRef.current;
     const c = new AbortController();
     beginAuthCheck();
-    // Safety watchdog: never leave the entire app stuck in "loading" if MSAL/network stalls.
-    const watchdog = setTimeout(() => {
+    // Safety watchdog for the Microsoft sign-in library only (a silent token can hang in its
+    // iframe): never leave the app stuck in "loading" on MSAL. Our own reads (/api/auth/config,
+    // /api/me) are not timed here: the page renders while they load, and a slow server is not a
+    // failed or ended session (12-01: a 6.5 s watchdog over both turned 5-6 s server stalls into
+    // "Could not check your session", and would have signed Microsoft users out).
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const armWatchdog = () => setTimeout(() => {
       if (c.signal.aborted) return;
       c.abort();
       if (refreshRunRef.current === runId) settleAuth();
@@ -118,6 +123,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setState({ status: "error", config, message: plainError(new ApiError(503, "not_served")) });
             return;
           }
+          watchdog = armWatchdog();
           const msal = await import("@/lib/msal");
           const start = await msal.startEntra(config.entra);
           if (c.signal.aborted) return;
@@ -142,6 +148,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             return;
           }
           setTokenProvider(msal.entraToken);
+          clearTimeout(watchdog);
         } else {
           setTokenProvider(null);
           captureTicket();

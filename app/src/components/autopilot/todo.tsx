@@ -256,7 +256,15 @@ export function TodoCard({
     const n = noteParts(item.note ?? "");
     const [subjectLine, summary, noteText, message] = saidOnce([item.subject ?? "", item.summary ?? "", n.text, item.message ?? ""]);
     const senderInfo = formatSender(item.sender);
-    const title = cleanHeadline(subjectLine || summary || senderInfo.name || "Action item");
+    const happenedSubject = (item as { happened?: { subject?: string | null } }).happened?.subject ?? "";
+    const firstTodo = item.todos?.find((t) => (t.what ?? "").trim())?.what ?? "";
+    const title =
+      cleanHeadline(subjectLine) ||
+      cleanHeadline(summary) ||
+      cleanHeadline(firstTodo) ||
+      cleanHeadline(happenedSubject) ||
+      senderInfo.name ||
+      "Action item";
     const contextSummary = summary && cleanHeadline(summary) !== title ? summary : "";
     const statusTone = asked || item.plan_status === "working" ? "new" : isWaiting ? "neutral" : "risk";
     const statusLabel = asked || item.plan_status === "working" ? "Drafting" : isWaiting ? "Waiting" : isPromise ? "Follow up" : "Needs input";
@@ -403,8 +411,12 @@ export function TodoCard({
       {(() => {
         const n = noteParts(item.note ?? "");
         const [subjectLine, summary, noteText, message] = saidOnce([item.subject ?? "", item.summary ?? "", n.text, item.message ?? ""]);
-        const headline = summary || subjectLine;
-        const subHeader = summary && subjectLine ? subjectLine : "";
+        const firstTodo = item.todos?.find((t) => (t.what ?? "").trim())?.what ?? "";
+        const happenedSubject = (item as { happened?: { subject?: string | null } }).happened?.subject ?? "";
+        const cleanSummary = cleanHeadline(summary);
+        const cleanSubj = cleanHeadline(subjectLine);
+        const headline = cleanSummary || cleanSubj || cleanHeadline(firstTodo) || cleanHeadline(happenedSubject);
+        const subHeader = cleanSummary && cleanSubj && cleanSummary !== cleanSubj ? cleanSubj : "";
         return (
           <>
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">

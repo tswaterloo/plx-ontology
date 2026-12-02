@@ -26,8 +26,8 @@ import { GLASS_PRESETS, LiquidGlidePill, useGlass } from "./glass";
 import { prefersReducedMotion } from "@/lib/liquid-glass-optics";
 import { eastern, formatPersonName } from "@/lib/format";
 import { Backdrop } from "./backdrop";
-import { ChartBar, ChatCircleText, FileText as PhFileText, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
-import { useMe } from "../_core/data";
+import { ChartBar, ChatCircleText, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
+import { isDecision, useMe } from "../_core/data";
 
 const SearchSheet = dynamic(() => import("./shell-sheets").then((m) => m.SearchSheet));
 const RecordSheet = dynamic(() => import("./shell-sheets").then((m) => m.RecordSheet));
@@ -38,17 +38,17 @@ const C = createContext<Ctx>({ tell: () => {}, openRecord: () => {}, search: () 
 export const useW = () => useContext(C);
 
 type Place = { href: string; label: string; icon: React.ComponentType<{ className?: string; weight?: "duotone" | "fill" | "regular"; strokeWidth?: number }>; tone: string; count?: "home" | "assist"; match?: (path: string, q: URLSearchParams) => boolean };
+/** One flat list (owner 12-02: a section header over a single item, "People" over Team and
+ *  "Admin" over Admin, only added a word to read). Owner 12-02: no Records list in the sidebar (it
+ *  duplicates the Portal and Mission Control); records and files are found with search (Cmd+K) and
+ *  open as single-record pages. Team and Admin show to the readers they serve. */
 const GROUPS: { label: string | null; items: Place[] }[] = [
   { label: null, items: [
     { href: "/", label: "Home", tone: "home", icon: House, count: "home", match: (p) => p === "/" },
     { href: "/ask", label: "Ask", tone: "ask", icon: ChatCircleText },
     { href: "/assist", label: "Assist", tone: "assist", icon: Tray, count: "assist" },
     { href: "/insights", label: "Insights", tone: "insights", icon: ChartBar },
-  ] },
-  { label: "People", items: [
     { href: "/team", label: "Team", tone: "team", icon: UsersThree },
-  ] },
-  { label: "Admin", items: [
     { href: "/ops", label: "Admin", tone: "ops", icon: Pulse, match: (p) => p === "/ops" || p === "/data-health" || p === "/feedback" },
   ] },
 ];
@@ -68,16 +68,19 @@ function useVisibleGroups() {
   const canOps = !va && isOpsReader(authMe);
   const canFeedbackAdmin = !va && !!authMe?.feedback_admin;
   const VIEW_AS_UNSUPPORTED_NAV = useMemo(() => new Set(["/ask", "/artifacts"]), []);
-  const visibleGroups = useMemo<{ label: string | null; items: Place[] }[]>(() => GROUPS.map((g) => {
-    if (g.label === null && va) return { ...g, items: g.items.filter((p) => !VIEW_AS_UNSUPPORTED_NAV.has(p.href)) };
-    if (g.label === "People") return { ...g, items: g.items.filter((p) => p.href !== "/team" || canTeam) };
-    if (g.label === "Admin") {
-      if (canOps) return g;
-      if (canFeedbackAdmin) return { ...g, items: [{ href: "/feedback", label: "Feedback triage", tone: "ops", icon: Pulse } as Place] };
-      return { ...g, items: [] as Place[] };
-    }
-    return g;
-  }).filter((g) => g.items.length > 0), [va, VIEW_AS_UNSUPPORTED_NAV, canTeam, canOps, canFeedbackAdmin]);
+  const visibleGroups = useMemo<{ label: string | null; items: Place[] }[]>(() => GROUPS.map((g) => ({
+    ...g,
+    items: g.items.flatMap((p): Place[] => {
+      if (va && VIEW_AS_UNSUPPORTED_NAV.has(p.href)) return [];
+      if (p.href === "/team") return canTeam ? [p] : [];
+      if (p.href === "/ops") {
+        if (canOps) return [p];
+        if (canFeedbackAdmin) return [{ href: "/feedback", label: "Feedback triage", tone: "ops", icon: Pulse }];
+        return [];
+      }
+      return [p];
+    }),
+  })).filter((g) => g.items.length > 0), [va, VIEW_AS_UNSUPPORTED_NAV, canTeam, canOps, canFeedbackAdmin]);
   return { visibleGroups, visibleNav: useMemo(() => visibleGroups.flatMap((g) => g.items), [visibleGroups]), hydrated, va, authMe };
 }
 
@@ -364,7 +367,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
   }, [vaScope]);
   const [keptCounts, setKeptCounts] = useState<{ va: string; home?: number; assist?: number }>({ va: "" });
   const needsDecisions = needs.data?.items
-    ? needs.data.items.filter((i) => i.kind === "reply" || i.kind === "task").length
+    ? needs.data.items.filter(isDecision).length
     : undefined;
   const exactHome = publishedHome.va === vaScope && publishedHome.n !== undefined
     ? publishedHome.n
@@ -758,9 +761,9 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
  *  (including alerts & late POs), Assist (inbox, jobs, workflows & switches), Insights, Meetings,
  *  read-only record/order/account pages, Data health, and Help.
  *  Every other page gets a clear notice instead of firing 403 Forbidden reads. */
-const VIEW_AS_ASSIST_TABS = new Set(["overview", "ready", "replies", "tasks", "working", "done", "workflows", "switches"]);
+const VIEW_AS_ASSIST_TABS = new Set(["overview", "ready", "waiting", "replies", "tasks", "working", "done", "history", "workflows", "switches", "automations", "memory", "log"]);
 
-function isAllowedInViewAs(path: string, tab: string | null): boolean {
+export function isAllowedInViewAs(path: string, tab: string | null): boolean {
   if (
     path === "/" ||
     path === "/help" ||
@@ -768,10 +771,12 @@ function isAllowedInViewAs(path: string, tab: string | null): boolean {
     path === "/order" ||
     path === "/account" ||
     path === "/data-health" ||
+    path.startsWith("/po/") ||
+    path === "/source" ||
+    path.startsWith("/source/") ||
     path === "/meetings" ||
     path.startsWith("/meetings/") ||
     path.startsWith("/object/") ||
-    path.startsWith("/po/") ||
     path.startsWith("/supplier/") ||
     path.startsWith("/customer/") ||
     path.startsWith("/ao/")
@@ -867,7 +872,7 @@ function RouteEffects({ onPathChange }: { onPathChange?: () => void }) {
   useEffect(() => {
     onPathChange?.();
     const p = path || "/";
-    const area = p === "/" || p.startsWith("/assist") ? "home" : p.startsWith("/ask") ? "ask" : p.startsWith("/insights") ? "insights" : p.startsWith("/records") || p.startsWith("/object") || p.startsWith("/order") ? "data" : p.startsWith("/meetings") ? "meetings" : "other";
+    const area = p === "/" || p.startsWith("/assist") ? "home" : p.startsWith("/ask") ? "ask" : p.startsWith("/insights") ? "insights" : p.startsWith("/object") || p.startsWith("/order") ? "data" : p.startsWith("/meetings") ? "meetings" : "other";
     if (document.documentElement.getAttribute("data-area") !== area) {
       document.documentElement.setAttribute("data-area", area);
     }
@@ -962,6 +967,20 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
   }, [fontClass]);
   useEffect(() => { try { setRail(localStorage.getItem("workbench.sidebar.rail") === "1"); } catch { /* private window */ } }, []);
   const fold = useCallback(() => setRail((r) => { try { localStorage.setItem("workbench.sidebar.rail", r ? "0" : "1"); } catch { /* ignore */ } return !r; }), []);
+  // the old list addresses (/records, /projects, /files, /po, /schedule) land on Ask with ?find= and
+  // open search (with the text, when the old address carried a search); the param is then dropped
+  const pathNow = usePathname() ?? "/";
+  const [findText, setFindText] = useState("");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const u = new URL(window.location.href);
+    const f = u.searchParams.get("find");
+    if (f === null) return;
+    setFindText(f === "1" ? "" : f);
+    setSrch(true);
+    u.searchParams.delete("find");
+    window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+  }, [pathNow]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSrch((o) => !o); } };
     window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k);
@@ -1091,11 +1110,11 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
             </RouteStage>
           </RequireAuth>
         </main>
-        {srch && <SearchSheet open={srch} onOpen={setSrch} onRecord={openRecord} tell={tell} nav={visibleNav} />}
+        {srch && <SearchSheet open={srch} onOpen={(o) => { setSrch(o); if (!o) setFindText(""); }} initialQuery={findText} onRecord={openRecord} tell={tell} nav={visibleNav} />}
         {rec && <RecordSheet handle={rec} page={recPage} onClose={() => setRec(null)} />}
-        <div role="status" aria-live="polite" className={`toast-host wn pointer-events-none fixed bottom-6 z-[70] left-1/2 ${rail ? "md:left-[calc(50%+39px)]" : "md:left-[calc(50%+127px)]"}`}>
+        <div role="status" aria-live="polite" data-testid="shell-toast-host" className="toast-host wn pointer-events-none fixed top-4 right-5 z-[70] max-w-[min(460px,calc(100vw-32px))]">
           {toast && (
-            <div className="toast pointer-events-auto flex -translate-x-1/2 items-center gap-4 rounded-[14px] bg-[var(--w-ink)] px-5 py-3 text-[15px] text-[var(--w-canvas)] shadow-[var(--w-shadow-2)]">
+            <div className="toast pointer-events-auto flex items-center gap-4 rounded-[14px] bg-[var(--w-ink)] px-5 py-3 text-[15px] text-[var(--w-canvas)] shadow-[var(--w-shadow-2)]">
               <span>{toast.text}</span>
               {toast.action && (
                 <Link

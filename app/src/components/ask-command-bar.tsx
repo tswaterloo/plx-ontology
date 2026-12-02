@@ -5,9 +5,12 @@ import {
   ALL_MCP_SOURCE_IDS,
   ASK_DEPARTMENTS,
   ASK_MODES,
+  PICKABLE_ASK_MODES,
   DEPARTMENT_SKILLS,
   DISPLAY_FORMATS,
-  MCP_SOURCES,
+  SOURCE_CHOICES,
+  sourceChoiceOn,
+  type SourceChoice,
   SLASH_COMMANDS,
   filterSkills,
   filterSlashCommands,
@@ -243,38 +246,7 @@ export function AskCommandBar({
 
   const parsedInput = React.useMemo(() => parseSlashInput(inputText), [inputText]);
 
-  // Open slash menu automatically when composer text starts with an unfinished `/query`
-  React.useEffect(() => {
-    if (!handleAutoSlash) return;
-    if (slashOpen !== undefined) {
-      autoSlashRef.current = false;
-      setOpenMenu((prev) => (slashOpen ? "slash" : prev === "slash" ? null : prev));
-      return;
-    }
-    if (!parsedInput.hasSlash) {
-      dismissedSlashRef.current = false;
-      if (openMenuRef.current !== "slash") {
-        setSlashFilter("");
-      }
-      if (autoSlashRef.current && openMenuRef.current === "slash") {
-        autoSlashRef.current = false;
-        setSlashFilter("");
-        setOpenMenu(null);
-      }
-      return;
-    }
-    if (!parsedInput.args && !parsedInput.exactCommand) {
-      if (dismissedSlashRef.current) return;
-      autoSlashRef.current = true;
-      setOpenMenu("slash");
-      setSlashFilter(parsedInput.filterQuery);
-      setActiveCmdIdx(0);
-    } else if (autoSlashRef.current && openMenuRef.current === "slash") {
-      autoSlashRef.current = false;
-      setSlashFilter("");
-      setOpenMenu(null);
-    }
-  }, [handleAutoSlash, inputText, parsedInput.args, parsedInput.exactCommand, parsedInput.filterQuery, parsedInput.hasSlash, slashOpen]);
+  // owner 12-02: no slash-command or Playbooks menus (prompt prefixes over the same Ask)
 
   const setMenu = React.useCallback(
     (next: PopoverKind) => {
@@ -412,11 +384,11 @@ export function AskCommandBar({
   );
 
   const toggleSource = React.useCallback(
-    (id: McpSourceId) => {
-      const exists = state.sources.includes(id);
-      const nextSources = exists
-        ? state.sources.filter((s) => s !== id)
-        : [...state.sources, id];
+    (choice: SourceChoice) => {
+      const on = sourceChoiceOn(choice, state.sources);
+      const nextSources: McpSourceId[] = on
+        ? state.sources.filter((s) => !choice.ids.includes(s))
+        : [...state.sources, ...choice.ids.filter((id) => !state.sources.includes(id))];
       // Prevent locking into zero sources unintentionally: keep at least one active.
       if (nextSources.length === 0) return;
       commit({ sources: nextSources });
@@ -456,6 +428,7 @@ export function AskCommandBar({
   const activeModeSpec = ASK_MODES.find((m) => m.id === state.mode) ?? ASK_MODES[0];
   const activeFormatSpec = DISPLAY_FORMATS.find((f) => f.id === state.format) ?? DISPLAY_FORMATS[0];
   const allSourcesOn = state.sources.length === ALL_MCP_SOURCE_IDS.length;
+  const sourcesOnCount = SOURCE_CHOICES.filter((c) => sourceChoiceOn(c, state.sources)).length;
   const activeScope = scopes?.find((s) => s.id === scopeId) ?? scopes?.[0] ?? null;
   const hasCustomTools = Boolean(activeSkill) || !allSourcesOn || state.format !== "brief";
   const toolsSubOpen = openMenu === "tools" || openMenu === "slash" || openMenu === "skills" || openMenu === "sources" || openMenu === "format";
@@ -592,7 +565,7 @@ export function AskCommandBar({
               >
                 <Database className="size-3 text-accent" aria-hidden />
                 <span>
-                  Sources {state.sources.length}/{ALL_MCP_SOURCE_IDS.length}
+                  Sources {sourcesOnCount}/{SOURCE_CHOICES.length}
                 </span>
               </button>
               <button
@@ -655,7 +628,7 @@ export function AskCommandBar({
                 data-lg-variant="seg-active"
                 className="slide-pill lg-glide-pill lg-glide-seg-active"
               />
-              {ASK_MODES.map((mode) => {
+              {PICKABLE_ASK_MODES.map((mode) => {
                 const active = state.mode === mode.id;
                 return (
                   <button
@@ -709,47 +682,6 @@ export function AskCommandBar({
               </span>
             )}
 
-            {showTop && (
-              <button
-                ref={slashBtnRef}
-                type="button"
-                aria-expanded={openMenu === "slash"}
-                data-testid="slash-menu-trigger"
-                onClick={() => setMenu(openMenu === "slash" ? null : "slash")}
-                className={cn(
-                  "inline-flex shrink-0 items-center rounded-md border whitespace-nowrap transition-colors motion-reduce:transition-none cursor-pointer",
-                  narrow ? "h-6 gap-0.5 px-1.5 text-[11px]" : "h-6.5 gap-1 px-2 text-[11.5px]",
-                  openMenu === "slash"
-                    ? "border-border-strong bg-bg font-medium text-fg"
-                    : "border-border bg-surface/60 text-muted hover:border-border-strong hover:text-fg",
-                )}
-              >
-                <Slash className="size-3 shrink-0" aria-hidden />
-                <span>Commands</span>
-              </button>
-            )}
-
-            {showTop && (
-              <button
-                ref={skillsBtnRef}
-                type="button"
-                aria-expanded={openMenu === "skills"}
-                data-testid="skills-menu-trigger"
-                onClick={() => setMenu(openMenu === "skills" ? null : "skills")}
-                className={cn(
-                  "inline-flex shrink-0 items-center rounded-md border whitespace-nowrap transition-colors motion-reduce:transition-none cursor-pointer",
-                  narrow ? "h-6 gap-0.5 px-1.5 text-[11px]" : "h-6.5 gap-1 px-2 text-[11.5px]",
-                  openMenu === "skills" || activeSkill
-                    ? "border-border-strong bg-bg font-medium text-fg"
-                    : "border-border bg-surface/60 text-muted hover:border-border-strong hover:text-fg",
-                )}
-              >
-                <BookOpen className="size-3 shrink-0" aria-hidden />
-                <span>Playbooks</span>
-                <ChevronDown className="size-3 shrink-0 text-muted" aria-hidden />
-              </button>
-            )}
-
             {showBottom && (
               <button
                 ref={sourcesBtnRef}
@@ -767,7 +699,7 @@ export function AskCommandBar({
               >
                 <Database className="size-3 shrink-0" aria-hidden />
                 <span>
-                  Sources {state.sources.length}/{ALL_MCP_SOURCE_IDS.length}
+                  Sources {sourcesOnCount}/{SOURCE_CHOICES.length}
                 </span>
                 <ChevronDown className="size-3 text-muted" aria-hidden />
               </button>
@@ -842,34 +774,6 @@ export function AskCommandBar({
           )}
           <button
             type="button"
-            data-testid="slash-menu-trigger"
-            onClick={() => setMenu("slash")}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-fg transition-colors hover:bg-hover cursor-pointer"
-          >
-            <Slash className="size-3.5 shrink-0 text-muted" strokeWidth={2} aria-hidden />
-            <div className="min-w-0 flex-1">
-              <span className="block font-medium">Commands</span>
-              <span className="block text-[11px] text-muted">Type / for quick actions</span>
-            </div>
-            <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
-          </button>
-          <button
-            type="button"
-            data-testid="skills-menu-trigger"
-            onClick={() => setMenu("skills")}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-fg transition-colors hover:bg-hover cursor-pointer"
-          >
-            <BookOpen className="size-3.5 shrink-0 text-muted" strokeWidth={2} aria-hidden />
-            <div className="min-w-0 flex-1">
-              <span className="block font-medium">Playbooks</span>
-              <span className="block truncate text-[11px] text-muted">
-                {activeSkill ? activeSkill.title : "Department workflows"}
-              </span>
-            </div>
-            <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
-          </button>
-          <button
-            type="button"
             data-testid="mcp-sources-trigger"
             onClick={() => setMenu("sources")}
             className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-fg transition-colors hover:bg-hover cursor-pointer"
@@ -879,8 +783,8 @@ export function AskCommandBar({
               <span className="block font-medium">Sources</span>
               <span className="block text-[11px] text-muted">
                 {allSourcesOn
-                  ? `All ${ALL_MCP_SOURCE_IDS.length} connected`
-                  : `${state.sources.length} of ${ALL_MCP_SOURCE_IDS.length} active`}
+                  ? "All sources"
+                  : `${sourcesOnCount} of ${SOURCE_CHOICES.length} on`}
               </span>
             </div>
             <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
@@ -964,7 +868,7 @@ export function AskCommandBar({
           <p className="px-2.5 pt-1 pb-1.5 text-[11px] font-semibold tracking-[0.02em] text-faint">
             Response mode
           </p>
-          {ASK_MODES.map((mode) => {
+          {PICKABLE_ASK_MODES.map((mode) => {
             const active = state.mode === mode.id;
             return (
               <button
@@ -994,193 +898,6 @@ export function AskCommandBar({
               </button>
             );
           })}
-        </div>
-      )}
-
-      {/* Popover: `/` Slash Commands */}
-      {openMenu === "slash" && (
-        <div
-          role="dialog"
-          aria-label="Slash commands"
-          data-testid="slash-command-popover"
-          style={popoverAnchorStyle}
-          className={cn(
-            popSurface,
-            "w-[min(420px,calc(100vw-32px))] p-2",
-            shouldDropUp ? "bottom-full mb-2" : "top-full mt-2",
-          )}
-        >
-          {isCompactMode && !autoSlashRef.current && (
-            <button
-              type="button"
-              onClick={() => setMenu("tools")}
-              className="mb-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-            >
-              <ArrowLeft className="size-3" aria-hidden />
-              <span>Tools</span>
-            </button>
-          )}
-          <div className="mb-1.5 flex items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5">
-            <Slash className="size-3.5 text-muted" aria-hidden />
-            <input
-              type="text"
-              autoFocus={!autoSlashRef.current}
-              data-testid="slash-filter-input"
-              aria-label="Filter slash commands"
-              placeholder="Filter /brief, /excel, /po, /compare"
-              value={slashFilter}
-              onChange={(e) => {
-                setSlashFilter(e.target.value);
-                setActiveCmdIdx(0);
-              }}
-              onKeyDown={handleSlashKeyDown}
-              className="w-full bg-transparent text-[12.5px] text-fg placeholder:text-faint outline-none"
-            />
-          </div>
-          <ul role="listbox" aria-label="Available commands" className="max-h-72 space-y-0.5 overflow-y-auto">
-            {visibleCommands.length === 0 ? (
-              <li className="px-2.5 py-2 text-[12px] text-muted">No matching command.</li>
-            ) : (
-              visibleCommands.map((cmd, idx) => {
-                const selected = idx === activeCmdIdx;
-                return (
-                  <li key={cmd.id} role="option" aria-selected={selected}>
-                    <button
-                      type="button"
-                      data-testid={`slash-option-${cmd.id}`}
-                      onMouseEnter={() => setActiveCmdIdx(idx)}
-                      onClick={() => chooseCommand(cmd)}
-                      className={cn(
-                        "flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors motion-reduce:transition-none cursor-pointer",
-                        selected ? "bg-surface-2 text-fg" : "text-fg hover:bg-hover",
-                      )}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-[12px] font-semibold text-accent">
-                            {cmd.command}
-                          </span>
-                          <span className="truncate text-[12.5px] font-medium text-fg">
-                            {cmd.label}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 truncate text-[11.5px] text-muted">
-                          {cmd.description}
-                        </p>
-                      </div>
-                      <span className="shrink-0 rounded-sm border border-border bg-surface px-1.5 py-0.5 text-[10.5px] text-muted">
-                        {CATEGORY_LABEL[cmd.category]}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })
-            )}
-          </ul>
-          <div className="mt-1.5 flex items-center justify-between border-t border-border px-1.5 pt-1 text-[11px] text-faint">
-            <span>Up and Down to move, Enter or Tab to apply</span>
-            <span>Esc to close</span>
-          </div>
-        </div>
-      )}
-
-      {/* Popover: Departmental Skills & Playbooks */}
-      {openMenu === "skills" && (
-        <div
-          role="dialog"
-          aria-label="Playbooks and skills"
-          data-testid="skills-popover"
-          style={popoverAnchorStyle}
-          className={cn(
-            popSurface,
-            "w-[min(480px,calc(100vw-32px))] p-2.5",
-            shouldDropUp ? "bottom-full mb-2" : "top-full mt-2",
-          )}
-        >
-          {isCompactMode && (
-            <button
-              type="button"
-              onClick={() => setMenu("tools")}
-              className="mb-1.5 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-            >
-              <ArrowLeft className="size-3" aria-hidden />
-              <span>Tools</span>
-            </button>
-          )}
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex flex-1 items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5">
-              <Search className="size-3.5 text-muted" aria-hidden />
-              <input
-                type="text"
-                autoFocus
-                data-testid="skills-filter-input"
-                aria-label="Filter skills and playbooks"
-                placeholder="Search playbooks by task or workflow"
-                value={skillQuery}
-                onChange={(e) => setSkillQuery(e.target.value)}
-                className="w-full bg-transparent text-[12.5px] text-fg placeholder:text-faint outline-none"
-              />
-            </div>
-          </div>
-          <div role="tablist" aria-label="Departments" className="mb-2 flex flex-wrap gap-1">
-            {ASK_DEPARTMENTS.map((d) => {
-              const active = dept === d.id;
-              return (
-                <button
-                  key={d.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-testid={`skill-dept-${d.id}`}
-                  onClick={() => setDept(d.id)}
-                  className={cn(
-                    "h-6 rounded-md px-2 text-[11.5px] transition-colors motion-reduce:transition-none cursor-pointer",
-                    active
-                      ? "bg-accent font-medium text-accent-fg"
-                      : "border border-border bg-surface/60 text-muted hover:text-fg",
-                  )}
-                >
-                  {d.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="max-h-72 space-y-1 overflow-y-auto">
-            {visibleSkills.length === 0 ? (
-              <p className="px-2 py-3 text-[12px] text-muted">No matching playbooks for this filter.</p>
-            ) : (
-              visibleSkills.map((skill) => {
-                const chosen = state.skillId === skill.id;
-                return (
-                  <button
-                    key={skill.id}
-                    type="button"
-                    data-testid={`skill-option-${skill.id}`}
-                    onClick={() => chooseSkill(skill)}
-                    className={cn(
-                      "flex w-full items-start justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors motion-reduce:transition-none cursor-pointer",
-                      chosen
-                        ? "border-accent bg-accent/10 text-fg"
-                        : "border-transparent hover:border-border hover:bg-hover",
-                    )}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[12.5px] font-medium text-fg">
-                          {skill.title}
-                        </span>
-                        <span className="font-mono text-[11px] text-accent">{skill.command}</span>
-                      </div>
-                      <p className="mt-0.5 text-[11.5px] text-muted">{skill.description}</p>
-                    </div>
-                    <span className="shrink-0 rounded-sm border border-border bg-surface px-1.5 py-0.5 text-[10.5px] capitalize text-muted">
-                      {skill.department}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
         </div>
       )}
 
@@ -1220,23 +937,11 @@ export function AskCommandBar({
               >
                 All
               </button>
-              <button
-                type="button"
-                data-testid="sources-preset-analytics"
-                onClick={() => commit({ sources: ["erp", "portal", "genie_mcp"] })}
-                className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-fg cursor-pointer"
-              >
-                Core ERP
-              </button>
             </div>
           </div>
           <div className="max-h-72 space-y-1 overflow-y-auto">
-            {MCP_SOURCES.map((source) => {
-              const checked = state.sources.includes(source.id);
-              const cleanDesc = source.description
-                .replace(/^Reader-scoped\s+/i, "")
-                .replace(/\bMCP\b/g, "connected")
-                .replace(/^./, (c) => c.toUpperCase());
+            {SOURCE_CHOICES.map((source) => {
+              const checked = sourceChoiceOn(source, state.sources);
               return (
                 <button
                   key={source.id}
@@ -1244,7 +949,7 @@ export function AskCommandBar({
                   role="checkbox"
                   aria-checked={checked}
                   data-testid={`mcp-source-${source.id}`}
-                  onClick={() => toggleSource(source.id)}
+                  onClick={() => toggleSource(source)}
                   className={cn(
                     "flex w-full items-start gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors motion-reduce:transition-none cursor-pointer",
                     checked ? "bg-surface/70 text-fg" : "text-muted hover:bg-hover",
@@ -1262,11 +967,8 @@ export function AskCommandBar({
                     {checked && <Check className="size-3" />}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12.5px] font-medium text-fg">{source.label}</span>
-                      <span className="text-[10.5px] text-faint">{source.group}</span>
-                    </div>
-                    <p className="mt-0.5 text-[11.5px] text-muted">{cleanDesc}</p>
+                    <span className="text-[12.5px] font-medium text-fg">{source.label}</span>
+                    <p className="mt-0.5 text-[11.5px] text-muted">{source.description}</p>
                   </div>
                 </button>
               );

@@ -648,6 +648,7 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
     conn = st.connect(dsn)
     conn.read_only = True
     st.require_schema(conn)
+    conn.commit()   # never idle in a transaction across the Spark compute (role timeout 5 min)
     pg_proj: PgProjection | None = None
     try:
         pending_layers: list[str] = list(manifest["pending_layers"])

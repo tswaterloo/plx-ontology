@@ -305,13 +305,10 @@ function NoRecordNamed({ what }: { what: string }) {
   return (
     <div data-testid="no-record-named">
       <p className="text-row text-fg">This page shows one {what}, and this address names none.</p>
-      <p className="mt-0.5 text-meta text-muted">Search for it by name or number, or pick it from Records.</p>
+      <p className="mt-0.5 text-meta text-muted">Search for it by name or number, or by a file name.</p>
       <div className="mt-3 flex flex-wrap gap-2">
         <Button size="sm" type="button" onClick={open}>
           Search
-        </Button>
-        <Button size="sm" variant="secondary" asChild>
-          <Link href="/records?kind=orders">Open Orders</Link>
         </Button>
       </div>
     </div>
@@ -385,6 +382,7 @@ export function BizObjectPage({ allowed, fallbackTitle }: { allowed: readonly Bi
       doorError={problem ? problemText(problem) : null}
       onRetryDoor={retry}
       lazySections
+      filesFor={h || undefined}
     />
   );
 }

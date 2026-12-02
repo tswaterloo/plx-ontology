@@ -276,10 +276,11 @@ def _manifest_ok(raw: bytes) -> tuple[bool, str]:
                                           else "manifest checksum differs")
 
 
-def verify_tar(stream, separate_manifest: Optional[bytes]) -> dict[str, Any]:
-    """Hash every regular file of a tar stream and compare with the backup manifest."""
+def scan_tar(stream, prefix: str = "") -> dict[str, Any]:
+    """Hash every regular file of one tar stream. ``prefix`` is the path the tar's root has in
+    the backup manifest ("" for base.tar, ``pg_tblspc/<oid>/`` for a tablespace's tar)."""
     seen: dict[str, tuple[int, str]] = {}
-    manifest_raw = separate_manifest
+    manifest_raw = None
     label = None
     first = None
     with tarfile.open(fileobj=stream, mode="r|") as tar:
@@ -292,7 +293,7 @@ def verify_tar(stream, separate_manifest: Optional[bytes]) -> dict[str, Any]:
             fh = tar.extractfile(member)
             h = hashlib.sha256()
             n = 0
-            keep = name in ("backup_manifest", "backup_label")
+            keep = not prefix and name in ("backup_manifest", "backup_label")
             kept = bytearray()
             while fh is not None:
                 chunk = fh.read(CHUNK)
@@ -302,13 +303,26 @@ def verify_tar(stream, separate_manifest: Optional[bytes]) -> dict[str, Any]:
                 h.update(chunk)
                 if keep:
                     kept += chunk
-            if name == "backup_manifest":
-                if manifest_raw is None:
-                    manifest_raw = bytes(kept)
+            if keep and name == "backup_manifest":
+                manifest_raw = bytes(kept)
                 continue
-            if name == "backup_label":
+            if keep and name == "backup_label":
                 label = bytes(kept).decode(errors="replace")
-            seen[name] = (n, h.hexdigest())
+            seen[prefix + name] = (n, h.hexdigest())
+    return {"seen": seen, "manifest": manifest_raw, "label": label, "first": first}
+
+
+def verify_tar(stream, separate_manifest: Optional[bytes],
+               extra: Optional[list[tuple[str, Any]]] = None) -> dict[str, Any]:
+    """Hash every regular file of base.tar (a stream) and of each tablespace's tar
+    (``extra``: (prefix, stream) pairs) and compare with the backup manifest."""
+    scanned = scan_tar(stream)
+    seen = scanned["seen"]
+    for prefix, st in extra or []:
+        seen.update(scan_tar(st, prefix)["seen"])
+    manifest_raw = separate_manifest if separate_manifest is not None else scanned["manifest"]
+    label = scanned["label"]
+    first = scanned["first"]
     problems: list[str] = []
     if manifest_raw is None:
         return {"ok": False, "problems": ["no backup_manifest (in the tar or beside it)"]}
@@ -395,22 +409,32 @@ def verify(root: Path, name: str, wal_dirs: list[str], lz4: str) -> dict[str, An
         result = {"ok": False, "problems": ["no base.tar.zst (a sealed or partial base)"]}
     else:
         side = (d / "backup_manifest").read_bytes() if (d / "backup_manifest").is_file() else None
-        proc = _zstd_stream(tar_path)
+        # one tar per tablespace beside base.tar.zst: <oid>.tar.zst, rooted at that tablespace
+        extras = [(f"pg_tblspc/{t.name[:-len('.tar.zst')]}/", t) for t in sorted(d.glob("*.tar.zst"))
+                  if t.name != "base.tar.zst" and re.fullmatch(r"[0-9]{1,10}\.tar\.zst", t.name)]
+        procs = [_zstd_stream(tar_path)] + [_zstd_stream(t) for _, t in extras]
+        proc = procs[0]
         t0 = time.time()
         try:
-            result = verify_tar(proc.stdout, side)
+            result = verify_tar(proc.stdout, side,
+                                [(pre, pr.stdout) for (pre, _), pr in zip(extras, procs[1:])])
         except (tarfile.TarError, OSError, EOFError) as exc:
             result = {"ok": False, "problems": [f"tar unreadable: {type(exc).__name__}: {exc}"]}
         finally:
-            if proc.stdout:
-                proc.stdout.close()
-            err = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            rc = proc.wait()
-        if rc != 0:
+            errs = []
+            rcs = []
+            for pr in procs:
+                if pr.stdout:
+                    pr.stdout.close()
+                errs.append(pr.stderr.read().decode(errors="replace").strip() if pr.stderr else "")
+                if pr.stderr:
+                    pr.stderr.close()
+                rcs.append(pr.wait())
+        bad = [(i, rc) for i, rc in enumerate(rcs) if rc != 0]
+        if bad:
             result["ok"] = False
-            result.setdefault("problems", []).append(f"zstd exit {rc}: {err[:200]}")
+            result.setdefault("problems", []).append(
+                f"zstd exit {bad[0][1]} (tar {bad[0][0]}): {errs[bad[0][0]][:200]}")
         result["seconds"] = round(time.time() - t0)
         if result.get("start_wal"):
             chain = wal_chain(wal_dirs, result["start_wal"], lz4, test=True)
@@ -526,9 +550,25 @@ def prune(root: Path, plan: dict[str, Any], wal_dirs: list[str]) -> dict[str, An
     return {"ok": True, "done": done}
 
 
+def discard(root: Path, name: str) -> dict[str, Any]:
+    """Remove what a base that was never finished left (a failed transfer's empty or partial
+    files). A base with a ``done`` line is never touched here: only the policy removes those."""
+    if not BASE_RE.match(name):
+        return {"ok": False, "refused": "bad base name"}
+    d, log = root / name, root / f"{name}.log"
+    if log.exists() and base_state(read_log(root, name))["done"]:
+        return {"ok": False, "refused": f"{name} is finished"}
+    size = _size(d) if d.exists() else 0
+    if d.exists():
+        shutil.rmtree(d)
+    if log.exists():
+        log.unlink()
+    return {"ok": True, "removed": name, "bytes": size}
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="phys_remote")
-    ap.add_argument("command", choices=("inventory", "verify", "prune", "mark"))
+    ap.add_argument("command", choices=("inventory", "verify", "prune", "mark", "discard"))
     ap.add_argument("--root", default="~/plx-backup")
     ap.add_argument("--wal", action="append", default=[])
     ap.add_argument("--receiver", default="")
@@ -549,6 +589,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(json.dumps({"ok": False, "refused": "plan unreadable"}))
             return 2
         out = prune(root, plan, a.wal)
+    elif a.command == "discard":
+        out = discard(root, a.base)
     else:
         if not BASE_RE.match(a.base) or not (root / a.base).is_dir() or \
                 not re.fullmatch(r"(restore_ok|restore_failed) [ -~]{1,400}", a.line):

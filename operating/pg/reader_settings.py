@@ -15,6 +15,7 @@ import hashlib
 import logging
 import os
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Mapping
 
 SEP = "\x1f"
@@ -26,6 +27,13 @@ SHARED_SETS_READABLE = (
     "AND has_table_privilege('ontology.reader_key_sets', 'SELECT')")
 _asked: set[str] = set()   # digests this process asked to keep (asked once)
 _asked_lock = threading.Lock()
+# digests of lists this process has read once and not kept. A list is kept as a shared set
+# only when it comes back: 12-01, of 522,688 sets ever kept 1.5% were read again (the rest:
+# one statement's 50/500/5,001-key page batches), and keeping them cost ~3M inserted and
+# deleted rows an hour (ontology.reader_key_sets 54 -> 372 MB of heap in 72 min, its key
+# 2.9 GB of deleted pages). Remembered by digest only; the oldest forgotten past SEEN_MAX.
+SEEN_MAX = 16384
+_seen: "OrderedDict[str, None]" = OrderedDict()
 log = logging.getLogger(__name__)
 
 
@@ -94,7 +102,8 @@ def shared_sets(conn: Any, wanted: Mapping[str, int], *, idle: bool,
                 primary: bool) -> dict[str, str]:
     """Of ``wanted`` (a list's JSON text -> how many distinct members it holds), the lists
     the shared sets hold whole (their size written, and equal): text -> set name. A list
-    not held is asked for once a process, when ``conn`` is outside a transaction: on
+    not held is bound as an array the first time this process reads it (``_seen``); read
+    again, it is asked for once a process, when ``conn`` is outside a transaction: on
     ``conn`` itself on a primary (then read at once), else on the primary named by
     ``PLX_PG_KEYSET_DSN`` (read once replayed); the caller binds it as an array meanwhile.
     The put names a set from the text it reads, so what the reader trusts here is only
@@ -104,7 +113,17 @@ def shared_sets(conn: Any, wanted: Mapping[str, int], *, idle: bool,
     if not idle:
         return held
     with _asked_lock:
-        ask = [raw for raw in names if raw not in held and names[raw] not in _asked]
+        ask = []
+        for raw in names:
+            name = names[raw]
+            if raw in held or name in _asked:
+                continue
+            if name not in _seen:          # first read: the array (one statement's list)
+                _seen[name] = None
+                while len(_seen) > SEEN_MAX:
+                    _seen.popitem(last=False)
+                continue
+            ask.append(raw)                # read again: worth keeping
         _asked.update(names[raw] for raw in ask)
     if not ask:
         return held

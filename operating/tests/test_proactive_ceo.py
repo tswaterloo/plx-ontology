@@ -339,10 +339,19 @@ class CeoSignals(Engine):
         order(w, who, placed=day(63), required=(AS_OF + timedelta(days=5)).isoformat())
         once = customer(w, "SYNTH Once")
         order(w, once, placed=day(64), required=day(12))                  # one slip: no alert
+        # slips with no order due before them: nothing to compare with, said so (12-02
+        # live: "up from 0 of 0 in the 30 days before")
+        new = customer(w, "SYNTH New")
+        order(w, new, placed=day(60), required=day(20))
+        order(w, new, placed=day(60), required=day(16))
         summary = self.run_rules(w)
         self.assertEqual(summary["detectors"][ceo.SLIP], "complete")
-        (gap,) = self.kinds(ceo.SLIP)
-        self.assertEqual(gap["object_id"], who)
+        gaps = {g["object_id"]: g for g in self.kinds(ceo.SLIP)}
+        self.assertEqual(set(gaps), {who, new})
+        self.assertTrue(gaps[new]["summary"].endswith(
+            "with no order due in the 30 days before (SYNTH New)"), gaps[new]["summary"])
+        self.assertNotIn("of 0", gaps[new]["summary"])
+        gap = gaps[who]
         self.assertEqual(gap["summary"],
                          "2 of 3 orders due in the last 30 days missed their promised date "
                          "(1 still open, 1 shipped late; worst 18 days), up from 1 of 1 in "

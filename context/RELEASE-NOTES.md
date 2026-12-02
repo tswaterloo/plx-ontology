@@ -275,6 +275,20 @@ Changed:
 - Fix Meeting Brief CalendarEvent handle resolution, strip raw Ported Context from Ask titles/bubbles, and fix Mission Control gate_scope and refusal diagnostics
 - Ask exact-original Chain of Custody with Open-in-Source links, mail attachments in plx.open, exact record-link matching, and 1-click sidebar feedback
 
+## Update 2026-12-02
+Changed:
+- Ask: read_document short refs, workbook sheet index, near jump on files, image OCR hint, ERP/FX precedence
+- Assist detail shows answer options, warnings, held-back messages, to-dos and unread records
+- asks before leaving an edited draft
+- regex refine chips removed
+- checklist text clickable
+- Assist detail shows options/warnings/to-dos, unsaved-draft guard
+- Sources picker only real choices, no MCP/Genie in Ask menus, Fast hidden, no Verified labels before checks run
+- Hide unsolid (sources, Fast, Verified, MCP/Genie menus)
+- no internal text: refusals in words, no br in tables, no SQL filter text, lineage tables as words
+- Home: one decision count everywhere, pricing alerts own section, newest asks first, job tab focus, neutral placeholder, KPI change per currency with vs month
+- ask: multimodal image viewing, runaway read-loop guard, prompt tightening, prewarm fix
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

@@ -30,27 +30,43 @@ const securityHeaders = [
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
 ];
 
+const publicAssetCacheHeaders = [
+  { key: "Cache-Control", value: "public, max-age=604800, stale-while-revalidate=86400" },
+];
+
 const config: NextConfig = {
   env: { NEXT_PUBLIC_PLX_RELEASE: sourceDigest(path.join(process.cwd(), "src")) },
   reactStrictMode: true,
   devIndicators: false, // dev only: no floating badge over the page
   poweredByHeader: false,
-  // Caddy sits in front of Next.js with native Go `encode zstd gzip`; skipping Node gzip lets
-  // Caddy deliver 25-35% smaller zstd SSR HTML/RSC payloads with zero Node CPU compression overhead.
+  productionBrowserSourceMaps: false,
+  images: {
+    formats: ["image/avif", "image/webp"],
+  },
+  // Caddy sits in front of Next.js with native Go `encode { zstd better; gzip 6 }`; skipping
+  // Node gzip lets Caddy deliver smaller zstd SSR HTML/RSC payloads with zero Node CPU overhead.
   compress: false,
   // the dev rewrite's proxy gives up at 30 s by default; a record page takes up to ~2 min
   // to gather (production goes through Caddy, not this rewrite)
   experimental: {
     proxyTimeout: 300_000,
     optimizePackageImports: [
+      "@azure/msal-browser",
+      "@gsap/react",
       "@phosphor-icons/react",
-      "cmdk",
-      "lucide-react",
-      "radix-ui",
       "@radix-ui/react-dialog",
       "@radix-ui/react-dropdown-menu",
       "@radix-ui/react-hover-card",
+      "@radix-ui/react-slot",
       "@radix-ui/react-tooltip",
+      "class-variance-authority",
+      "cmdk",
+      "glisse",
+      "gsap",
+      "lucide-react",
+      "next-themes",
+      "radix-ui",
+      "tailwind-merge",
     ],
   },
   async rewrites() {
@@ -62,6 +78,12 @@ const config: NextConfig = {
   // a #fragment (/watching#data-health).
   async redirects() {
     return [
+      // The record list addresses (/records, /files, /projects, /po, /schedule, /orders ...) open Ask
+      // with search open: src/proxy.ts (it keeps only the search text; a redirect here would pass
+      // the whole query on, and Ask runs a ?q= as a question).
+      { source: "/qc", destination: "/quality", permanent: false },
+      // the sidebar's Admin is /ops; /admin was its working name and is still in notes and docs
+      { source: "/admin", destination: "/ops", permanent: false },
       { source: "/autopilot", has: [{ type: "query", key: "item" }], destination: "/assist", permanent: false },
       { source: "/autopilot", destination: "/assist?show=switches", permanent: false },
       { source: "/autopilot-log", destination: "/assist?tab=log", permanent: false },
@@ -69,13 +91,6 @@ const config: NextConfig = {
       { source: "/work-log", destination: "/assist?tab=log", permanent: false },
       { source: "/activity", destination: "/assist?tab=log", permanent: false },
       { source: "/trust", destination: "/data-health", permanent: false },
-      { source: "/orders", destination: "/records?kind=orders", permanent: false },
-      { source: "/customers", destination: "/records?kind=customers", permanent: false },
-      { source: "/suppliers", destination: "/records?kind=suppliers", permanent: false },
-      { source: "/products", destination: "/records?kind=products", permanent: false },
-      { source: "/more", destination: "/records?kind=lists", permanent: false },
-      { source: "/qc", destination: "/records?kind=production", permanent: false },
-      { source: "/rd-projects", destination: "/records?kind=products", permanent: false },
       { source: "/watching", destination: "/?show=alerts", permanent: false },
       { source: "/late", destination: "/?show=late", permanent: false },
       { source: "/my-work", destination: "/", permanent: false },
@@ -96,7 +111,14 @@ const config: NextConfig = {
     ];
   },
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      { source: "/icons/:path*", headers: publicAssetCacheHeaders },
+      { source: "/favicon.ico", headers: publicAssetCacheHeaders },
+      { source: "/manifest.webmanifest", headers: publicAssetCacheHeaders },
+      { source: "/apple-icon.png", headers: publicAssetCacheHeaders },
+      { source: "/icon.svg", headers: publicAssetCacheHeaders },
+    ];
   },
 };
 

@@ -21,7 +21,7 @@ class MeasureTiles(unittest.TestCase):
         for name, entry in catalogue.items():
             tile = tiles[f"{ins.MEASURE_TILE}{name}"]
             self.assertTrue(tile.about.startswith(str(entry["definition"])))
-            self.assertEqual(tile.sql, ms.statement(name, by=entry.get("tile_by") or ("month" if entry.get("date") else None), unchecked=True)[0])
+            self.assertEqual(tile.sql, ins.tile_statement(name, entry.get("tile_by") or ("month" if entry.get("date") else None), unchecked=True)[0])
             check(tile.sql)
             self.assertIn(str(entry.get("owner")), tile.group)
             self.assertEqual(tile.scope, "everyone")   # the reader's door decides the rows
@@ -133,3 +133,117 @@ class MeasureTiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WholeMonths(unittest.TestCase):
+    def test_a_dated_tile_by_month_starts_on_the_first_of_a_month_never_365_days_back(self):
+        """The numbers check of 12-01 found every dated tile's first month cut short (365 days
+        back from today, still labelled as the whole month): a month tile reads whole
+        calendar months, the 12 before this one and this one so far."""
+        for name, entry in ms.measures().items():
+            if not entry.get("date") or (entry.get("tile_by") or "month") != "month":
+                continue
+            sql, cite = ins.tile_statement(name, "month", unchecked=True)
+            self.assertIn("date_trunc('month'", sql, name)
+            self.assertNotIn("365", sql, name)
+            first = str(cite.get("period", "")).split("(", 1)[-1][:10]
+            self.assertTrue(first.endswith("-01"), (name, cite.get("period")))
+
+
+class Trusted(unittest.TestCase):
+    """``measure_checks``: Trusted only when the nightly number check is current and every
+    figure it compared for that measure matched; anything else is not verified, with why."""
+
+    NOW = __import__("datetime").datetime(2026, 12, 2, 12, 0, tzinfo=__import__("datetime").timezone.utc)
+
+    def state(self, results=None, **top):
+        import json
+        import tempfile
+        from pathlib import Path
+        d = Path(tempfile.mkdtemp())
+        (d / "numbers-check").mkdir()
+        body = {"checked_at": "2026-12-02T06:20:00Z", "ok": True, "partial": False,
+                "total": len(results or []), "results": results or [],
+                "measure_versions": {i: ms.version(e) for i, e in ms.measures().items()}, **top}
+        (d / "numbers-check" / "status.json").write_text(json.dumps(body))
+        return d
+
+    def r(self, id, route, status="match"):
+        return {"id": id, "route": route, "status": status, "detail": "page 2, database 1"}
+
+    def test_trusted_only_when_every_figure_of_the_measure_matched_in_a_current_run(self):
+        st = self.state([self.r("tile.revenue", "insights/measure_revenue"),
+                         self.r("home_card.revenue", "home, insights/measure_revenue"),
+                         self.r("tile.late_orders", "insights/measure_late_orders", "mismatch"),
+                         self.r("tile.batches_on_hold", "insights/measure_batches_on_hold",
+                                "unreadable")])
+        got = ins.measure_checks(st, ["revenue", "late_orders", "batches_on_hold", "payables_open"],
+                                 now=self.NOW)
+        self.assertEqual(got["revenue"].status, "trusted")
+        self.assertEqual(got["late_orders"].status, "not_verified")
+        self.assertIn("differed", got["late_orders"].why)
+        self.assertEqual(got["batches_on_hold"].status, "not_verified")
+        self.assertIn("could not be read", got["batches_on_hold"].why)
+        self.assertEqual(got["payables_open"].status, "not_verified")   # no check covers it
+        self.assertIn("No nightly check", got["payables_open"].why)
+        # the card's face says "differs from check" only for a real mismatch, never for a gap
+        self.assertIsNone(got["revenue"].result)
+        self.assertEqual(got["late_orders"].result, "differs")
+        self.assertEqual(got["batches_on_hold"].result, "not_checked")
+        self.assertEqual(got["payables_open"].result, "not_checked")
+
+    def test_a_definition_changed_since_the_check_is_not_trusted(self):
+        ok = [self.r("tile.revenue", "insights/measure_revenue")]
+        for versions in ({"revenue": "v00000000"}, {}):
+            st = self.state(ok, measure_versions=versions)
+            got = ins.measure_checks(st, ["revenue"], now=self.NOW)["revenue"]
+            self.assertEqual(got.status, "not_verified", versions)
+            self.assertIn("definition changed", got.why)
+
+    def test_no_run_an_old_run_or_a_failed_run_trusts_nothing(self):
+        import datetime as dt
+        import tempfile
+        from pathlib import Path
+        ok = [self.r("tile.revenue", "insights/measure_revenue")]
+        cases = {
+            "never": Path(tempfile.mkdtemp()),
+            "old": self.state(ok),
+            "failed": self.state(ok, ok=False, error="the app did not answer"),
+            "partial": self.state(ok, partial=True),
+            "no time": self.state(ok, checked_at="yesterday"),
+        }
+        for label, st in cases.items():
+            now = self.NOW + (dt.timedelta(hours=40) if label == "old" else dt.timedelta(0))
+            got = ins.measure_checks(st, ["revenue"], now=now)["revenue"]
+            self.assertEqual(got.status, "not_verified", label)
+            self.assertTrue(got.why, label)
+        self.assertEqual(ins.measure_checks(None, ["revenue"])["revenue"].status, "not_verified")
+
+    def test_the_measures_list_carries_each_measures_check_and_synonyms(self):
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        st = self.state([self.r("tile.revenue", "insights/measure_revenue")], checked_at=now)
+        listed = {m.id: m for m in ins.measure_list(st)}
+        self.assertEqual(listed["revenue"].checked.status, "trusted")
+        self.assertIn("sales", listed["revenue"].synonyms)
+        self.assertEqual(listed["late_orders"].checked.status, "not_verified")
+
+
+class BuilderFieldsHidden(unittest.TestCase):
+    """12-02 review: a reader who is not the owner or a Team reader is never sent a
+    measure's governed SQL or its source table (the page hides them, a hidden field travels)."""
+
+    def test_sql_and_source_are_not_sent_and_the_rest_is_unchanged(self):
+        listed = {"scope": "everyone", "items": [{"id": "a"}], "measures": [
+            {"id": "revenue", "name": "Revenue", "source": "sales_invoice_lines",
+             "sql": "SELECT 1 FROM biz.sales_invoice_lines", "checked": {"status": "trusted"}},
+            {"id": "x", "name": "X", "source": "v", "sql": None}]}
+        got = ins.hide_builder_fields(listed)
+        for mi in got["measures"]:
+            self.assertIsNone(mi["sql"])
+            self.assertEqual(mi["source"], "")
+        self.assertEqual(got["measures"][0]["checked"], {"status": "trusted"})
+        self.assertEqual(got["measures"][0]["name"], "Revenue")
+        self.assertEqual(got["items"], listed["items"])
+        self.assertEqual(listed["measures"][0]["source"], "sales_invoice_lines")   # input untouched
+        self.assertEqual(ins.hide_builder_fields({"items": []})["measures"], [])

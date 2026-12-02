@@ -141,6 +141,15 @@ class MineTest(unittest.TestCase):
         for s in ("Thanks, shipped it yesterday.", "I will check tomorrow", "We need 40 cases.", "ok?"):
             self.assertFalse(mine.is_question(s), s)
 
+    def test_an_amount_or_a_year_is_never_a_record_number(self):
+        # 12-02 watch: "$1539.35" and "coded 2024" became supplier invoices 1539 and 2024
+        self.assertEqual(mine.id_tokens("153170 shipping cost was $1539.35. What's the order for the $504.41?"),
+                         ["153170"])
+        self.assertEqual(mine.id_tokens("am I going with the last coded 2024 price or retail?"), [])
+        self.assertEqual(mine.id_tokens("a total of 1,539 on 12/05"), [])
+        self.assertEqual(mine.id_tokens("PO 4847 and OR1000117943, batch BC-26142I"),
+                         ["PO4847", "PO-4847", "4847", "OR1000117943", "BC-26142I"])
+
     def test_reply_fact_picks_the_field_never_the_reply_value(self):
         rec = {"status": "closed", "customer": "Northwind Traders", "order_date": dt.date(2026, 10, 2),
                "required_date": dt.date(2026, 10, 20), "value": 1250, "value_currency": "USD"}

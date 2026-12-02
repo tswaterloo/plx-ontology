@@ -389,6 +389,9 @@ def weekly(week: date | None = None, now: datetime | None = None) -> dict[str, A
         # builder marks them
         sec("cash", "Cash, AR and AP aging", [], state="finance_marked",
             note="Finance-marked: shown only to readers who hold finance."),
+        sec("mission_control", "Mission Control: approvals waiting and stuck work", [],
+            note="Decided in Mission Control. Approvals waiting first, then tasks with no "
+                 "update, each the longest waiting first."),
         sec("suppliers", "Supplier reliability", [
             _alert("Northwind Packaging Ltd: 3 of the last 5 POs late", "Average 6 days", d(4),
                    "Supplier:demo:northwind")]),

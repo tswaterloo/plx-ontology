@@ -639,23 +639,26 @@ def door_side(pg: Any, s: str, touched: Mapping[str, str] | None = None,
     the caller's transaction. ``tables``: per view, the table the rows are read from when it
     is not the served one (a build's own ``_new`` table, decided before the swap takes its
     locks)."""
-    from operating.pg import door
+    from operating.pg import door, lineage_apply
     for view, ids, read in (("records", "ARRAY[record_id]", "'{}'::text[]"),
                             ("record_links", "ARRAY[from_id, to_id]", "ev_ids")):
-        if touched is None:
-            pg.execute(f"DELETE FROM {s}.lineage WHERE view = %s", (view,))
-            only = ""
-        else:
-            pg.execute(f"DELETE FROM {s}.lineage WHERE view = %s AND handle IN "
-                       f"({touched[view]})", (view,))
-            only = f"WHERE handle IN ({touched[view]})"
+        only = touched[view] if touched is not None else None
+        where = f"WHERE handle IN ({only})" if only else ""
+        # the new lineage staged, then applied by difference (lineage_apply): a build
+        # rewrote both views' 36M rows whole, leaving the old copy dead and both in WAL
+        pg.execute("DROP TABLE IF EXISTS pg_temp.lineage_staged")
+        pg.execute(f"CREATE TEMP TABLE lineage_staged (LIKE {s}.lineage INCLUDING DEFAULTS) "
+                   "ON COMMIT DROP")
         # a link's evidence records are read ids: the exclusion drops it with any of them
-        pg.execute(f"INSERT INTO {s}.lineage (view, handle, object_ids, read_ids) SELECT %s, "
-                   f"handle, array_agg(DISTINCT x ORDER BY x), COALESCE(array_agg(DISTINCT y ORDER "
-                   "BY y) FILTER (WHERE y IS NOT NULL), '{}'::text[]) "
+        pg.execute("INSERT INTO pg_temp.lineage_staged (view, handle, object_ids, read_ids) "
+                   "SELECT %s, handle, array_agg(DISTINCT x ORDER BY x), COALESCE(array_agg("
+                   "DISTINCT y ORDER BY y) FILTER (WHERE y IS NOT NULL), '{}'::text[]) "
                    f"FROM {s}.{(tables or {}).get(view, view)} LEFT JOIN LATERAL "
-                   f"unnest({read}) y ON true, unnest({ids}) x {only} GROUP BY handle",
+                   f"unnest({read}) y ON true, unnest({ids}) x {where} GROUP BY handle",
                    (view,))
+        pg.execute("ANALYZE pg_temp.lineage_staged")
+        lineage_apply.apply(pg, s, view, "pg_temp.lineage_staged", only)
+        pg.execute("DROP TABLE pg_temp.lineage_staged")
         door.recount(pg, s, view, (tables or {}).get(view))
 
 

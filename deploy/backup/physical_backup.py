@@ -559,6 +559,10 @@ def cycle(env: Env, p: Policy, force: bool = False,
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
             lock_fh.close()
     if not ok:
+        try:   # a failed transfer leaves an empty or partial base that would block the next try
+            env.remote(env.backup_host, ["discard", "--root", env.root, "--base", name])
+        except Exception as exc:   # said in the failure, not hidden
+            err += f" (discard of {name} failed: {exc})"
         guard(env, p, apply=True)
         return done("failed", f"base {name} not taken: {err}", 1, name)
     res = verify_base(env, name, sleep)

@@ -23,6 +23,7 @@ from operating.answer_gate import _sentences
 from . import ask_progress, models as m, presentation, proposals
 from .actions import ActionsMixin
 from .brief_email import BriefEmailMixin
+from .quote_api import QuoteMixin
 from .autopilot_api import AutopilotMixin
 from .autopilot_area import AutopilotAreaMixin
 from .prepared_area import PreparedWritesMixin
@@ -592,7 +593,7 @@ _UNJUDGED = [("SalesOrder:demo:51007", "Sales order 51007"),
 class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMixin, AutopilotMixin, AutopilotAreaMixin,
                   AutopilotStudioMixin, InstructMixin, DocFillMixin, DocStyleMixin,
                   PreparedWritesMixin, AssistantToolsMixin, EntryCreateMixin, MockWatchMixin,
-                  AskDraftsMixin):
+                  AskDraftsMixin, QuoteMixin):
     data_label = LABEL
 
     # the demo's autopilot studio (``mock_studio.install``, ``serve --mock`` only)
@@ -1514,7 +1515,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
             not_found=page.not_found if section == "trail" and po else None,
             proposals=page.proposals if section == "trail" and po else None)
 
-    def source(self, reader: Reader, handle: str, text_offset: int) -> m.SourceView:
+    def source(self, reader: Reader, handle: str, text_offset: int,
+               advanced: bool = False, by_line: bool = False) -> m.SourceView:
         known = {s.handle: s for s in (PO_ROW, PO_LINE, MAIL, MAIL2, PORTAL, TEAMS, FILE,
                                          INV, ILE)}
         s = known.get(handle)

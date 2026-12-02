@@ -72,12 +72,16 @@ class World:
         self.n = 0
 
     def obj(self, object_type: str, values: dict, *, audience: str = "api:a",
-            markings: str = "[]", binding: str = "fx") -> str:
+            markings: str = "[]", binding: str = "fx", native: dict | None = None) -> str:
+        """``native``: the source key, made into an id the way the store makes one
+        (``Type:binding:{"key":"value"}``); without it a short synthetic id."""
         self.n += 1
-        oid = f"{object_type}:{binding}:{self.n}"
+        key = json.dumps(native if native is not None else {"id": self.n})
+        oid = (f"{object_type}:{binding}:{self.n}" if native is None else
+               f"{object_type}:{binding}:{json.dumps(native, separators=(',', ':'))}")
         self.rows["objects"].append({
             "object_id": oid, "object_type": object_type, "binding_id": binding,
-            "native_key": json.dumps({"id": self.n}), "audience_key": audience,
+            "native_key": key, "audience_key": audience,
             "first_recorded_at": T0})
         self.rows["object_versions"].append({
             "object_id": oid, "l1_handle": handle(self.n), "digest": f"d{self.n}",

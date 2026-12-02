@@ -679,12 +679,20 @@ def item_available(ctx: Any, items: Sequence[str], need: Decimal,
     nothing: ``ap.supply_flows``); ``None`` with the reason when the data does not say,
     or when the stock, the PO lines and the need are not in one stated unit."""
     from ontology.units import unit_token
+    from operating import canonical_truth as ct
     rows = ctx.read(items, ("quantity_on_hand",))
-    stated = [(d, autopilot_handlers._qty_unit(r, "quantity_on_hand")) for r in rows.values()
-              if (d := autopilot_records._decimal(autopilot_records._v(r, "quantity_on_hand"))) is not None]
+    stated = [
+        (ct.erp_rank(oid), d, autopilot_handlers._qty_unit(r, "quantity_on_hand"))
+        for oid, r in rows.items()
+        if (d := autopilot_records._decimal(autopilot_records._v(r, "quantity_on_hand"))) is not None
+    ]
     if not stated:
         return {"date": None, "basis": "not checked: no on-hand figure in the records"}
-    on_hand, stock_unit = max(stated, key=lambda s: s[0])
+    # Canonical ERP precedence: BC > Portal > Sage > FileMaker; within the same ERP tier,
+    # take the highest stated on-hand figure (matching prior single-tier behavior).
+    best_rank = min(s[0] for s in stated)
+    same_tier = [(d, u) for rank, d, u in stated if rank == best_rank]
+    on_hand, stock_unit = max(same_tier, key=lambda s: s[0])
     unit = unit_token(unit) if unit else None
     if unit is None or stock_unit != unit:
         return {"date": None, "basis": "not checked: the order's unit "

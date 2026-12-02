@@ -268,6 +268,34 @@ class ChainRead(Fixture, unittest.TestCase):
         for name in ("GONE-9", "Excluded task"):
             self.assertEqual(self.chain(name)["error"]["code"], "not_found")
 
+    def test_a_number_is_found_by_the_label_index_then_read_through_each_readers_door(self):
+        """12-02: a label match through the guarded records view (a security barrier; ILIKE is
+        not leakproof) scanned every record (30-41 s live). The start is now found by the
+        store's label index and read through the reader's door by handle with the same match:
+        the same rows, card and errors for every reader as the door-only read."""
+        seen = []
+        real = ts.SqlTool._label_handles
+
+        def spy(tool, *a, **k):
+            got = real(tool, *a, **k)
+            seen.append(got)
+            return got
+        for key in ("Task 10-9", "Twin Co", "nothing-by-this-name", "hub 10"):
+            for actor in (FULL, OPS, NOBODY):
+                with mock.patch.object(ts.SqlTool, "_label_handles", spy):
+                    got = self.call({"chain": key}, actor)
+                with mock.patch.object(ts.SqlTool, "_label_handles",
+                                       lambda *a, **k: None):   # the door-only read
+                    base = self.call({"chain": key}, actor)
+                if "error" in base:
+                    self.assertEqual(got.get("error", {}).get("code"), base["error"]["code"])
+                else:
+                    self.assertEqual(self.cells(got), self.cells(base), (key, actor))
+                    self.assertEqual(got["chain"]["ambiguous"], base["chain"]["ambiguous"])
+        # the index read ran (a list, never the fallback) and found the record numbers
+        self.assertTrue(seen and all(isinstance(h, list) for h in seen), seen)
+        self.assertTrue(any(h for h in seen))
+
     def test_unknown_and_malformed_input_fails_closed(self):
         for args in ({"chain": "IN-1", "sql": "SELECT 1"},
                      {"chain": "IN-1", "hops": 0}, {"chain": "IN-1", "hops": "2"},

@@ -183,13 +183,14 @@ lines from the thread{or_reads} that bear on it (never a line saying nothing was
 tap it, a few words: Yes / No, Monday>", "reply": "<the full reply {they} would send with \
 that answer, ready to send, in {their} voice, same rules as a reply: it says that answer and \
 nothing more, with no name, number, date, reason, apology, plan or promise the message, the \
-thread, the notes{or_reads} do not hold>"}}.
+thread, the notes{or_reads} do not hold>", "why": "<one line: the line of the message, thread or \
+notes this answer rests on>", "risk": "<one line: what could go wrong with it>"}}.
 - "none": no reply would help (a thank-you, a note for their records, a message answered \
 further down the thread, mail meant for someone else).
 
 Answer with JSON only: {{"kind": "reply" | "your_call" | "none", "reply": "<the reply \
 text when kind is reply>", "ask": "<when your_call>", "facts": ["<when your_call>"], \
-"options": [{{"label": "", "reply": ""}}], "why": "<when none: a few words why>", \
+"options": [{{"label": "", "reply": "", "why": "", "risk": ""}}], "why": "<when none: a few words why>", \
 "followed": [<the number N of each [pref N] line that changed what you wrote>]}}
 
 How {reader} writes{prefs_note}:
@@ -446,7 +447,7 @@ _HOLLOW = re.compile(r"^\W*(?:hi|hello|hey|dear)?[^.\n]*[,.\n]*\s*(?:thanks?|tha
 
 KINDS = ("reply", "your_call", "none")
 FACTS = 20
-OPTIONS = 3
+OPTIONS = 4
 # a facts line that only says nothing was found tells the person nothing (grade 11-18)
 _NOTHING_FOUND = re.compile(r"(?i)\b(?:no|none|not|nothing|couldn't|could not|unable)\b"
                             r"[^.;]*\b(?:found|find|located|records?|results?|match(?:es|ed)?|"
@@ -476,7 +477,9 @@ def parse(result: Any) -> Optional[dict[str, Any]]:
     if kind not in KINDS:
         return None
     options = [{"label": str(o.get("label") or "").strip()[:80],
-                "reply": str(o.get("reply") or "").strip()}
+                "reply": str(o.get("reply") or "").strip(),
+                "why": str(o.get("why") or "").strip()[:600] if isinstance(o.get("why"), str) else "",
+                "risk": str(o.get("risk") or "").strip()[:600] if isinstance(o.get("risk"), str) else ""}
                for o in got.get("options", []) if isinstance(o, dict)
                and isinstance(o.get("reply"), str) and o["reply"].strip()
                and isinstance(o.get("label", ""), str)][:OPTIONS]

@@ -305,6 +305,30 @@ class ReindexTests(unittest.TestCase):
             again = maintenance.reindex(conn, run="t2", min_mb="0", max_load="1000")
             self.assertEqual(again.slices, [])          # nothing bloated is left
 
+    def test_the_trains_tables_are_never_rebuilt(self):
+        # a churned key on search.chunks (a table the data-protection trains swap): left
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA search")
+            conn.execute("CREATE TABLE search.chunks AS SELECT * FROM ks")
+            conn.execute("ALTER TABLE search.chunks ADD PRIMARY KEY (digest, key)")
+            for round_ in range(8):
+                conn.execute("INSERT INTO search.chunks SELECT md5('c' || %s || g), md5(g::text)"
+                             " FROM generate_series(1, 5000) g", (str(round_),))
+                conn.execute("DELETE FROM search.chunks WHERE digest NOT IN (SELECT md5('c' || "
+                             "%s || g) FROM generate_series(1, 5000) g)", (str(round_),))
+            conn.execute("ANALYZE search.chunks")
+            job = maintenance.reindex(conn, run="t", min_mb="0", max_load="1000")
+            self.assertEqual([s.key for s in job.slices], ["public.ks_pkey"])
+            with self.assertRaises(ValueError):             # named: refused, not run
+                maintenance.reindex(conn, indexes="search.chunks_pkey")
+        skip = maintenance.default_skip()
+        for table in ("biz.emails", "biz.attachments", "biz.meeting_transcripts",
+                      "biz.comm_text", "ontology.text_fields", "ontology.text_chunks",
+                      "ontology.chunk_words", "search.chunks"):
+            self.assertTrue(maintenance._skipped(table, skip), table)
+        self.assertFalse(maintenance._skipped("ontology.reader_key_sets", skip))
+        self.assertEqual(maintenance._quoted('a.b"c'), '"a"."b""c"')
+
     def test_skips_names_and_bad_input(self):
         with chunked._connect(self.dsn, autocommit=True) as conn:
             self.assertEqual(maintenance.reindex(conn, min_mb="0", skip="public.ks").slices, [])

@@ -26,7 +26,6 @@ Environment=PGAPPNAME=%N
 UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET
 ExecStart=/data/venv/bin/python3 -m operating.autopilot_roster --store /data/plx-state/projection/ontology.sqlite \
   --source postgres --role all --days 91 --out /data/plx-state/work-graph/roles-derived.json
-StandardOutput=null
 Nice=10
 CPUWeight=20
 IOSchedulingClass=idle

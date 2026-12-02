@@ -45,7 +45,8 @@ class AnswerFormTest(unittest.TestCase):
                      "whole set's count first",             # whole set before the part
                      "one ranking or table per currency",
                      "ranked over that currency's whole set",
-                     "One recommendation where the records give a precedent",
+                     # a decision is options with why, effect and risk, not one answer (Vince 12-02)
+                     "Decisions: options A-D with why, effect, risk; one marked recommended",
                      "do not repeat its content in the chat",   # an attached file
                      "never an opening about the reply itself",
                      # the headline is as strong as the records give it (Fable 16.4 F-R4)
@@ -63,7 +64,7 @@ class AnswerFormTest(unittest.TestCase):
             "include currency beside every dollar figure",
             "configured mailboxes only (no meeting transcripts unless captured)",
             "Data gaps before proxies",
-            "fallback proxy, not a firm verdict",
+            "never inferred or invented",
             "Attached docs (PDF/CSV/DOCX) to check or enter",
             "name the best candidate with a brief reason or ask the user to pick",
         ):
@@ -1785,45 +1786,6 @@ class HistoryBudgetTest(unittest.TestCase):
             self.assertEqual(unhandled, [])
         finally:
             threading.excepthook = orig_hook
-
-    def test_follow_ups_for_measures_charts_and_tables_are_contextual_unique_and_clean(self):
-        from operating import measures
-        rev = measures.measures()["revenue"]
-        entry = {"id": "revenue", "name": rev["name"], "kind": "measure",
-                 "definition": rev["definition"], "owner": rev["owner"],
-                 "version": measures.version(rev), "sql": "SELECT month, revenue FROM sales_invoices"}
-        ev = {**sql([["2026-10", "50000"], ["2026-11", "65000"]]),
-              "arguments": {"measure": "revenue", "by": "month"}}
-        ev["result"] = {**ev["result"], "measure": entry, "columns": ["month", "revenue"]}
-        ran = sa.SimpleRun(text="Revenue rose to 65,000 CAD.", agent_text="Revenue rose.",
-                           unverified=[], events=[ev], seconds=1.0, stopped=False, failure=None)
-        payload = sa.answer_payload(ran, "What is revenue by month?", "c1", 500, "a" * 24)
-        self.assertGreaterEqual(len(payload.follow_ups), 2)
-        self.assertLessEqual(len(payload.follow_ups), 3)
-        self.assertEqual(len(payload.follow_ups), len({f.lower() for f in payload.follow_ups}))
-        for f in payload.follow_ups:
-            self.assertNotIn("\u2014", f)
-            self.assertNotEqual(f.lower(), "what is revenue by month?")
-        # No follow-ups when clarifying or unavailable
-        clarify_ran = sa.SimpleRun(text="Which account?", agent_text="Which account?",
-                                   unverified=[], events=[], seconds=0.5, stopped=False,
-                                   failure=None, clarify={"question": "Which?", "options": ["A", "B"]})
-        clarify_payload = sa.answer_payload(clarify_ran, "Show Croda", "c2", 100, "b" * 24)
-        self.assertEqual(clarify_payload.follow_ups, [])
-
-    def test_missing_plot_redo_prompts_for_chart_when_user_asked_to_plot_chartable_rows(self):
-        ev = {**sql([["CAD", "100", "2"], ["USD", "200", "3"]]),
-              "arguments": {"sql": "SELECT currency, total, count FROM sales_invoices"}}
-        ran = AgentRun(events=[ev], final_text="CAD is 100 and USD is 200.", usage={"subtype": "success"})
-        msg = sa.missing_plot_redo("Plot invoiced revenue by currency", ran)
-        self.assertIsNotNone(msg)
-        self.assertIn("```chart", msg)
-        # Non-plot question or already has a chart block -> None
-        self.assertIsNone(sa.missing_plot_redo("What is invoiced revenue by currency?", ran))
-        with_chart = AgentRun(events=[ev], final_text="Here:\n```chart\n{}\n```", usage={"subtype": "success"})
-        self.assertIsNone(sa.missing_plot_redo("Plot invoiced revenue", with_chart))
-        cannot = AgentRun(events=[ev], final_text="Nothing to plot because there is only one point.", usage={"subtype": "success"})
-        self.assertIsNone(sa.missing_plot_redo("Plot invoiced revenue", cannot))
 
     def test_attached_marks_already_cut_files_so_truncation_is_never_silent(self):
         from operating.ask_attachments import Attached

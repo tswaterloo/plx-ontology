@@ -36,6 +36,12 @@ if os.path.exists(os.path.join(root, host + ".down")):
 home = os.path.join(root, host)
 os.makedirs(home, exist_ok=True)
 env = dict(os.environ, HOME=home)
+if os.environ.get("FAKE_DISK_TOTAL"):  # a Spark disk of a set size: free = total - what plx-offbox holds
+    shim = os.path.join(root, "shim"); os.makedirs(shim, exist_ok=True)
+    with open(os.path.join(shim, "df"), "w") as fh:
+        fh.write("#!/bin/sh\necho Avail\necho $(( %s - $(du -sb $HOME/plx-offbox | cut -f1) ))\n" % os.environ["FAKE_DISK_TOTAL"])
+    os.chmod(os.path.join(shim, "df"), 0o755)
+    env["PATH"] = shim + ":" + env["PATH"]
 sys.exit(subprocess.run(["bash", "-c", cmd], cwd=home, env=env).returncode)
 '''
 
@@ -452,6 +458,29 @@ class OffboxCopyTest(unittest.TestCase):
         self.assertEqual(len(self.objects()), 2 * 4 + 1 + 62 + 62)
         code, out = self.run_it("restore-test")
         self.assertEqual(code, 0, out)
+
+    def test_a_full_spark_drops_the_copy_the_new_one_replaces_before_it_counts_the_floor(self) -> None:
+        env = {"PLX_OFFBOX_KEEP": "2"}
+        import time
+        for stamp in ("20261116T081500Z", "20261117T081500Z"):
+            self.assertEqual(self.run_it("copy", **env)[0], 0)
+            self.make_pg_set(stamp)
+            time.sleep(1.1)
+        used = sum(p.stat().st_size for p in self.remote().rglob("*") if p.is_file())
+        night = sum(int(i.stat().st_size) for i in self.objects()) // 4
+        floor = 1_000_000
+        # room for the floor and only half of one more night: the copy fits only once the oldest goes
+        full = {**env, "FAKE_DISK_TOTAL": str(used + floor + night // 2),
+                "PLX_OFFBOX_MIN_FREE_GB": str(floor / 1e9)}
+        code, out = self.run_it("copy", **full)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["pre_pruned"].get("records_removed"), out)
+        self.assertEqual(len(list((self.remote() / "copies").glob("*.json.gpg"))), 2)
+        # the floor itself is not lowered: with nothing left to drop, a short Spark still fails
+        self.make_pg_set("20261118T081500Z")
+        code, out = self.run_it("copy", **{**full, "FAKE_DISK_TOTAL": str(floor)})
+        self.assertEqual((code, out["status"]), (1, "failed"), out)
+        self.assertIn("spark_space", out["error"])
 
     def test_a_second_run_while_one_holds_the_lock_fails(self) -> None:
         import fcntl

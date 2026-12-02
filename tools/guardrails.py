@@ -372,6 +372,7 @@ PAUSE_LINES = [
 PAUSE_ALLOW = {
     "NEXT_TELEMETRY_DISABLED": "Next.js opts out of telemetry; not a hold of ours",
     "DISABLE_AUTOUPDATER": "the Claude CLI's own updater; not a hold of ours",
+    "QBANK_HOLDOUT": "the question bank's held-out split (the nightly eval unit reads it); not a hold",
 }
 EXPIRES = re.compile(r"^\s*[#;].*\b(?:expires|resume)\s*:", re.I | re.M)
 FLAG_NAME = re.compile(r"\.(?:hold|pause|paused|disabled|off|flag)$|^(?:hold|pause|paused|disabled)$", re.I)

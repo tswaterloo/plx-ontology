@@ -291,11 +291,10 @@ class TestBug6RecordsLinksAndTeamCleanup(unittest.TestCase):
             page = ps.account(object(), _fake_reader(), "customer", handle="c1")
         inv_sec = [s for s in page.sections if s.key == "invoices"][0]
         self.assertEqual(inv_sec.rows[0][3].href, "/order?kind=sales_order&h=so-h1")
-        self.assertEqual(inv_sec.rows[1][3].href, "/records?kind=orders&list=sales_orders&q=SO-CLOSED")
+        self.assertEqual(inv_sec.rows[1][3].href, "/ask?find=SO-CLOSED")
 
     def test_order_tightened_copy_for_undated_and_unpriced_pos(self) -> None:
-        with mock.patch.object(ps, "_purchase_order_bc_pilot_handles", return_value=set()), \
-                mock.patch.object(ps, "read", return_value=(
+        with mock.patch.object(ps, "read", return_value=(
                     {
                         "purchase_order": [{
                             "po_number": "PO-999",
@@ -320,12 +319,36 @@ class TestBug6RecordsLinksAndTeamCleanup(unittest.TestCase):
         self.assertEqual(facts["Total"], "No price on record")
         self.assertTrue(page.sources.startswith("Sources: "))
 
-    def test_find_url_supports_kind_and_list_view(self) -> None:
+    def test_a_closed_po_says_what_closed_it_and_what_each_copy_says(self) -> None:
+        """Walk 12-01 (PO100432): the page said Closed while BC said Draft and the Portal and
+        FileMaker headers B.Order, with nothing to say why (every line was received). The
+        page names what closed it and each copy's own word; a BC pilot order says so."""
+        def page(**row):
+            head = {"po_number": "PO100432", "supplier": "New Directions", "supplier_handle":
+                    "s1", "status": "closed", "total": 852.69, "total_currency": "CAD",
+                    "source_systems": "bc,filemaker,portal", "handle": "po-h2", **row}
+            with mock.patch.object(ps, "read", return_value=(
+                    {"purchase_order": [head], "purchase_order_lines": [], "views_as_of": []},
+                    {})):
+                got = ps.order(object(), _fake_reader(), "purchase_order", "po-h2")
+            return {f.label: f.value.text for f in got.facts}
+        facts = page(status_reason="received_in_full", copy_statuses=(
+            "BC PO100432 Draft; Portal PO100546 B.Order; FileMaker PO5623 B.Order"))
+        self.assertEqual(facts["Closed because"], "Every line received")
+        self.assertIn("BC PO100432 Draft", facts["Each system says"])
+        self.assertNotIn("Business Central pilot", facts)
+        pilot = page(status="open", pilot=True, copy_statuses=None, source_systems="bc")
+        self.assertIn("left out of late lists", pilot["Business Central pilot"])
+        self.assertNotIn("Closed because", pilot)
+
+    def test_find_url_opens_search_on_the_number(self) -> None:
         self.assertEqual(
             ps.find_url("SO-10042", kind="orders", list_view="sales_orders"),
-            "/records?kind=orders&list=sales_orders&q=SO-10042",
+            "/ask?find=SO-10042",
         )
-        self.assertEqual(ps.find_url("PO-106001"), "/records?q=PO-106001")
+        self.assertEqual(ps.find_url("PO-106001"), "/ask?find=PO-106001")
+        self.assertEqual(ps.find_url("A B&C"), "/ask?find=A%20B%26C")
+        self.assertIsNone(ps.find_url(""))
 
     def test_team_filters_non_human_ext_guests_functional_mailboxes_and_disambiguates_info(self) -> None:
         domains = ("petrasoap.com", "petralabx.com", "petrasoap.onmicrosoft.com")

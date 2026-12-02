@@ -71,8 +71,8 @@ CANONICAL_TO_ADAPTER_OP: Mapping[tuple[str, str], str] = {
     ("bc", "attach_sales_order"): "sales_order_attach",
     ("bc", "add_sales_invoice_charge"): "sales_invoice_charge_line",
     ("bc", "attach_sales_invoice"): "sales_invoice_attach",
-    ("bc", "create_quote"): "",
-    ("bc", "update_quote"): "",
+    ("bc", "create_quote"): "sales_quote_create",
+    ("bc", "update_quote"): "sales_quote_update",
     ("bc", "record_receipt"): "",
     ("bc", "update_inventory"): "",
     ("bc", "record_qc"): "",
@@ -478,6 +478,7 @@ _SENSITIVE_MARKINGS: frozenset[str] = frozenset({
 _REQUIRES_CURRENT_READ: frozenset[str] = frozenset({
     "purchase_order_update",
     "sales_order_update",
+    "sales_quote_update",
     "purchase_order_line_update",
     "sales_order_line_update",
     "purchase_order_delete",

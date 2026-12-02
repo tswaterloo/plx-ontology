@@ -51,7 +51,9 @@ class Pages(unittest.TestCase):
                 break
             except psycopg.errors.InternalError:
                 time.sleep(0.5 * (attempt + 1))
+        from operating.pg import alerts as pg_alerts
         with psycopg.connect(cls.dsn, autocommit=True) as c:
+            pg_alerts.ensure(c, bv.SCHEMA)   # the batch page reads its hold through the guarded alerts view
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
             c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
 
@@ -459,8 +461,21 @@ class Pages(unittest.TestCase):
         # aged: INV-1 is 47 days past due on the fixture's day
         cad = [r for r in self.section(page, "owed").rows if r[0].text == "CAD"][0]
         self.assertEqual(Decimal(cad[3].money.amount), Decimal("100.10"))   # 31-60
-        n_open = self.truth("SELECT count(*) FROM {biz}.sales_orders WHERE status = 'open' "
-                            "AND customer_handle = %s", (h,))[0][0]
+        # open as the catalogue counts open orders (``open_orders``: no quotes, copies or
+        # FileMaker order-entry forms), the one definition every page reads
+        from operating.measures import where_sql
+        n_open = self.truth("SELECT count(*) FROM {biz}.sales_orders WHERE "
+                            + where_sql("open_orders").replace("{", "{{").replace("}", "}}")
+                            + " AND customer_handle = %s", (h,))[0][0]
+        # every order of the account, not the open ones again (12-02 live: "Orders 8")
+        n_orders = self.truth("SELECT count(*) FROM {biz}.sales_orders WHERE "
+                              + where_sql("orders_booked") + " AND customer_handle = %s",
+                              (h,))[0][0]
+        got = pr.PageReads(self.base()).call({"reads": [{"name": "customer_order_count",
+                                                         "params": {"handle": h, "chain": ""}}]},
+                                             FULL)
+        self.assertEqual(got["reads"]["customer_order_count"]["rows"][0][
+            got["reads"]["customer_order_count"]["columns"].index("orders")], n_orders)
         self.assertEqual(self.section(page, "open_orders").total, n_open)
         inv = self.truth("SELECT invoice_number FROM {biz}.sales_invoices WHERE customer_handle "
                          "= %s AND NOT COALESCE(pilot, false) ORDER BY invoice_date DESC NULLS "
@@ -485,7 +500,7 @@ class Pages(unittest.TestCase):
         po = self.page("purchase_order", handle=self.handle("purchase_orders", "po_number", "PO-1"))
         for r in po.sections[0].rows:
             if r[0].text:
-                self.assertEqual(r[0].href, "/records?q=" + quote(r[0].text, safe=""))
+                self.assertEqual(r[0].href, "/ask?find=" + quote(r[0].text, safe=""))
             else:
                 self.assertIsNone(r[0].href)
         # a restricted reader's invoice cells link only to what its door returned
@@ -508,6 +523,30 @@ class Pages(unittest.TestCase):
         self.assertIn("BC-1A", [r[0].text for r in listed.rows])
         for r in listed.rows:
             self.assertTrue(r[0].href is None or r[0].href.startswith("/object/Batch/"), r[0])
+        # a batch that states no item code makes the item its schedule names as its bulk
+        # (12-02 live: CG-106 said "No batch on record makes this item" beside 30 schedules)
+        import psycopg
+        orphan = self.truth("SELECT handle, batch_code FROM {biz}.batches WHERE item_code IS "
+                            "NULL AND batch_code IS NOT NULL ORDER BY batch_code LIMIT 1")
+        self.assertTrue(orphan)
+        add = ("INSERT INTO {biz}.record_links (from_rid, link_type, to_rid, tier, from_id, "
+               "from_type, from_handle, to_id, to_type, to_handle, handle, access_class, "
+               "col_class, ai_ok, ver, biz) SELECT from_rid, %s, to_rid, tier, 'BatchSchedule:t', "
+               "'BatchSchedule', 'sched:t', to_id, to_type, %s, %s, access_class, col_class, "
+               "ai_ok, ver, biz FROM {biz}.record_links ORDER BY access_class LIMIT 1")
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(add.format(biz=bv.SCHEMA), ("BatchSchedule.for_bulk_product", h, "lk:t1"))
+            c.execute(add.format(biz=bv.SCHEMA), ("BatchSchedule.for_batch_record",
+                                                  orphan[0][0], "lk:t2"))
+        try:
+            again = self.section(ps.item(self.backend(FULL), None, h), "batches")
+            self.assertEqual(sorted(r[0].text for r in again.rows),
+                             sorted([b[0] for b in batches] + [orphan[0][1]]))
+            self.assertEqual(again.total, len(batches) + 1)
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"DELETE FROM {bv.SCHEMA}.record_links WHERE handle IN "
+                          "('lk:t1', 'lk:t2')")
         # no raw field text or JSON reaches a cell
         cells = [f.value for f in page.facts] + [c for r in listed.rows for c in r]
         self.assertFalse([c for c in cells if "{" in (c.text or "")])
@@ -680,16 +719,36 @@ class Pages(unittest.TestCase):
         self.assertEqual({k: v[0] for k, v in self.owed(page).items()}, truth)
         n_open, n_late = self.truth(
             "SELECT count(*), count(*) FILTER (WHERE verdict = 'late') FROM "
-            "{biz}.purchase_orders WHERE status = 'open' AND supplier_handle = %s", (h,))[0]
+            "{biz}.purchase_orders WHERE status = 'open' AND NOT pilot AND supplier_handle = %s",
+            (h,))[0]
         sec = self.section(page, "open_orders")
         self.assertEqual(sec.total, n_open)
         if n_late:
             self.assertIn(f"{n_late} late", sec.note)
+        # every PO of the account, counted over all of them, as each reader may read them
+        # (12-02 live: "POs on record 5", the links one page listed, of Croda's 109)
+        def po_count(actor):
+            got = pr.PageReads(self.base()).call({"reads": [{"name": "supplier_po_count",
+                                                             "params": {"handle": h}}]}, actor)
+            block = got["reads"]["supplier_po_count"]
+            return dict(zip(block["columns"], block["rows"][0]))
+        pilot = "coalesce(pilot, false)"   # the measure's stated exclusion, counted beside
+        placed, drafts, pilots, every = self.truth(
+            f"SELECT count(*) FILTER (WHERE status IS DISTINCT FROM 'draft' AND NOT {pilot}), "
+            f"count(*) FILTER (WHERE status = 'draft' AND NOT {pilot}), count(*) FILTER "
+            f"(WHERE {pilot}), count(*) FROM {{biz}}.purchase_orders WHERE supplier_handle = %s",
+            (h,))[0]
+        self.assertTrue(placed)
+        self.assertEqual(placed + drafts + pilots, every)   # no PO lost or counted twice
+        self.assertEqual((po_count(FULL)["placed"], po_count(FULL)["drafts"],
+                          po_count(FULL)["pilot"]), (placed, drafts, pilots))
+        self.assertEqual(po_count(OPS)["orders"], int(self.sql(
+            f"SELECT count(*) FROM purchase_orders WHERE supplier_handle = '{h}'", OPS)[0][0]))
         ops = self.page("supplier", OPS, handle=h)
         self.assertNotIn("PO-FIN", ops.model_dump_json())
         self.assertEqual(self.section(ops, "open_orders").total, int(self.sql(
-            "SELECT count(*) FROM purchase_orders WHERE status = 'open' AND supplier_handle = "
-            f"'{h}'", OPS)[0][0]))
+            "SELECT count(*) FROM purchase_orders WHERE status = 'open' AND NOT pilot AND "
+            f"supplier_handle = '{h}'", OPS)[0][0]))
 
     def test_a_supplier_page_lists_other_accounts_by_its_name_never_merged(self):
         """Served 11-18: BC's payment vendor "EZ CHEMICALS (EFT)" holds the balance while
@@ -702,7 +761,7 @@ class Pages(unittest.TestCase):
         self.assertIn("Payment vendor (EFT)", page.subtitle or "")
         same = self.section(page, "same_name")
         open_pos = self.truth("SELECT count(*) FROM {biz}.purchase_orders WHERE status = "
-                              "'open' AND supplier_handle = %s", (croda,))[0][0]
+                              "'open' AND NOT pilot AND supplier_handle = %s", (croda,))[0][0]
         self.assertGreater(open_pos, 0)
         self.assertEqual([(r[0].text, r[2].number) for r in same.rows],
                          [("Croda Canada", str(open_pos))])

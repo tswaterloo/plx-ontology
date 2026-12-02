@@ -1,19 +1,26 @@
-"""Which purchase orders are BC pilot orders: one rule, used by every late-PO check (the
-``po_late``/``po_due``/``po_undated`` alerts, the late list, the sidebar's late by supplier)
-and by the supplier lead-time tile, so none carries a second filter of its own."""
+"""Which purchase orders are BC pilot orders: one rule, the purchase order view's ``pilot``
+column (``business_views_supply.pilot_po``: held in Business Central and issued by no other
+system), read by every late-PO check (the ``po_late``/``po_due``/``po_undated`` alerts through
+the late_purchase_orders measure or this fragment, the late list, the sidebar's late by
+supplier), the supplier page and the supplier lead-time tile, so none carries a second
+filter of its own."""
 
 from __future__ import annotations
 
 SYSTEMS_OF_RECORD = ("sage", "filemaker")
+# what a pilot order is, said on its row wherever one is listed
+PILOT_WORDS = ("Business Central pilot order: held only in BC, which isn't the system of record "
+               "yet, so it is left out of late lists and counts.")
 
 
-def bc_pilot_po_sql(alias: str = "") -> str:
-    """SQL true for a purchase order only BC holds: a BC pilot PO. An order any other system
-    holds too (Portal, Sage, FileMaker) counts as an order: it is left out of nothing.
-    ``source_systems`` is the view's comma-joined list of the systems holding the order;
-    unknown holders: not a pilot order."""
-    col = f"{alias}." if alias else ""
-    return f"(coalesce({col}source_systems, '') = 'bc')"
+def bc_pilot_po_sql(alias: str = "purchase_orders") -> str:
+    """SQL true for a BC pilot purchase order: the view's ``pilot`` (an order another system
+    issued counts as an order and is left out of nothing); unknown: not a pilot order.
+    ``alias``: the row's alias in the FROM (the bare view name when it has none). Read
+    through the row's JSON, as the page reads read a column a table built before it lacks,
+    so a table from before the column (migration 0095 adds it on deploy) reads no pilot
+    rather than failing the page."""
+    return f"coalesce((to_jsonb({alias}) ->> 'pilot')::boolean, false)"
 
 
 def bc_pilot_record_sql(system_col: str) -> str:
@@ -32,8 +39,3 @@ def is_bc_pilot_object(object_id: str | None) -> bool:
     """The same rule for one object id (``bc_pilot_object_sql``)."""
     head, _, rest = (object_id or "").partition(":")
     return bool(head) and rest.startswith("bc.")
-
-
-def is_bc_pilot_po(source_systems: str | None) -> bool:
-    """The same rule for one order's ``source_systems`` (tests hold the two together)."""
-    return (source_systems or "") == "bc"

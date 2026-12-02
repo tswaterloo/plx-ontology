@@ -56,12 +56,12 @@ PROMPT_LINE = (
     "conversation nor the records settle it, ask it back instead of answering: one short "
     "line on why, then a ```clarify block holding {\"question\": \"...\", \"options\": "
     "[\"...\", \"...\"]} (2 to 4 short readings the person can pick). When no view, measure "
-    "or search source holds what is asked (the dictionary has no such data, or the values "
-    "you read show it is not filled in for these rows), say so plainly, never answer "
+    "or search source holds what is asked (no such data in the dictionary, or the values "
+    "you read show it is not filled in), say so plainly, never answer "
     "another question in its place, and end with a ```gap block holding {\"missing\": "
     "\"what is not recorded\", \"would_live\": \"where it would be kept\"}. Emit ```gap "
-    "only when the core question has no answer across any source; if you answer using "
-    "other fields or messages, state sparse-field coverage in prose without ```gap.")
+    "only when the core question has no answer in any source; if you answer from "
+    "other fields or messages, state the sparse coverage in prose without ```gap.")
 
 
 def _text(value: Any, most: int) -> Optional[str]:
@@ -124,9 +124,8 @@ ITEMS_LINE = (
     "handle a result showed for it>\", \"text\": \"one or two short lines: what is "
     "needed\"}]}]}. Groups by what the person must do (Decide, Reply, Follow up, Heads up), "
     "in that order; source: Mail, Teams, Planner, Mission Control, Business Central, "
-    "Calendar...; quotes short. For factual or historical questions (such as what happened "
-    "or what was promised), write the findings directly in prose or a markdown table in the "
-    "answer text rather than hiding them in an items block.")
+    "Calendar...; quotes short. For factual or historical questions (what happened, what "
+    "was promised), write the findings in prose or a table, not an items block.")
 
 SOURCE_LABELS = {"graph-mail": "Mail", "teams-chat": "Teams", "teams-channel": "Teams",
                  "calendar-event": "Calendar", "meeting-transcript": "Meeting",

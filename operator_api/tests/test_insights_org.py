@@ -200,7 +200,8 @@ class OrgTiles(unittest.TestCase):
         import re
         found = 0
         for s in ins.builtin():
-            for m in re.finditer(r"DISTINCT ON \((e\.)?mailbox, (e\.)?thread\)", s.sql or ""):
+            # per mailbox and thread, or per thread across every mailbox (customers_waiting)
+            for m in re.finditer(r"DISTINCT ON \((e\.)?(?:mailbox, (?:e\.)?)?thread\)", s.sql or ""):
                 end = s.sql.index(")", s.sql.index("ORDER BY", m.end()))
                 self.assertTrue(s.sql[:end].endswith("received_at DESC, "
                                                      f"{m.group(1) or ''}message_id DESC"), s.id)

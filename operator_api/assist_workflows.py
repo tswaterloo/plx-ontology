@@ -28,6 +28,34 @@ from .errors import UserFacing
 from .service_login import refuse_walk
 
 LOG = logging.getLogger(__name__)
+
+TRIGGER_TIMER = "plx-assist-workflows.timer"
+_TIMER_SEEN: dict[str, Any] = {}
+_TIMER_TTL_S = 60.0
+
+
+def trigger_timer_state(run: Callable[..., Any] | None = None, now: Callable[[], float] | None = None
+                        ) -> tuple[str, str]:
+    """Whether scheduled and event workflows fire on their own here: the trigger timer's own
+    state (``systemctl is-active``), read at most once a minute. ``on`` / ``off``; ``unknown``
+    with the reason when it could not be read (never taken for on). Walk 12-02: the timer was
+    installed but disabled and the page said nothing, so a routine looked armed and never ran."""
+    import subprocess
+    import time
+    clock = now or time.monotonic
+    kept = _TIMER_SEEN.get("v")
+    if kept is not None and clock() - kept[0] < _TIMER_TTL_S:
+        return kept[1]
+    try:
+        out = (run or subprocess.run)(["systemctl", "is-active", TRIGGER_TIMER], capture_output=True,
+                                      text=True, timeout=5)
+        state = str(getattr(out, "stdout", "") or "").strip()
+        got = ("on", "") if state == "active" else ("off", f"{TRIGGER_TIMER} is {state or 'not active'}")
+    except Exception as exc:  # noqa: BLE001 - said as unknown with the reason, logged
+        LOG.warning("assist workflows: trigger timer state unreadable (%s)", type(exc).__name__)
+        got = ("unknown", f"the trigger timer's state could not be read ({type(exc).__name__})")
+    _TIMER_SEEN["v"] = (clock(), got)
+    return got
 _ERR = {401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
         409: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}}
 
@@ -220,8 +248,10 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                 suggested_trigger=dict(built["trigger"]),
                 suggested_trigger_summary=aw.describe_trigger(built["trigger_kind"], built["trigger"]),
             ))
+        triggers, why = trigger_timer_state()
         return m.AssistWorkflows(
-            workflows=[shown(w, jobs) for w in wfs], routines=routines, templates=templates)
+            workflows=[shown(w, jobs) for w in wfs], routines=routines, templates=templates,
+            triggers=triggers, triggers_reason=why)
 
     @app.post("/api/assist/workflows/parse", response_model=m.AssistWorkflowParsed, tags=["actions"],
               responses=_ERR)

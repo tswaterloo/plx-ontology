@@ -303,6 +303,22 @@ def owner_open(session: Any) -> bool:
     return getattr(session, "access", None) == code
 
 
+def has_full_read_access(session: Any) -> bool:
+    """True when ``session`` carries a full-read grant across every source scope
+    (``FULL_READ_SCOPES``, regardless of ``mail_scope`` or ``view_as``). Used strictly for
+    read-only leadership visibility (e.g. Insights team scope and executive Home defaults),
+    never for owner admin/write/view-as powers (which always require ``owner_open``)."""
+    access = getattr(session, "access", None)
+    if not isinstance(access, str) or not access.startswith("full_read:"):
+        return False
+    try:
+        from operating.employee_permissions import FULL_READ_SCOPES
+        prefix = "full_read:" + "+".join(sorted(FULL_READ_SCOPES))
+    except Exception:  # noqa: BLE001
+        return False
+    return access == prefix or access.startswith(prefix + ":")
+
+
 def is_admin(reader: Any, environ: Mapping[str, str] | None = None) -> bool:
     """The owner or a configured feedback admin (``PLX_FEEDBACK_ADMINS``)."""
     session = reader.session

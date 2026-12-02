@@ -1155,6 +1155,70 @@ class PgSourceParityTests(unittest.TestCase):
         self.assertIsNone(got[3][1])
 
 
+class PgProjectionIdleTests(unittest.TestCase):
+    """A Spark run holds its Postgres connection through minutes of compute between
+    statements; the role kills a session idle IN A TRANSACTION (plx_eval: 5 min). So the
+    connection is never in a transaction while no statement's rows are being read."""
+
+    class _Cur:
+        description = [type("C", (), {"name": "a"})()]
+
+        def __init__(self, conn, rows):
+            self.conn, self.rows, self.itersize = conn, rows, 0
+            conn.open_cursors += 1
+            conn.in_txn = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.conn.open_cursors -= 1
+
+        def execute(self, sql, params=()):
+            return self
+
+        def __iter__(self):
+            return iter(self.rows)
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
+
+        def close(self):
+            self.conn.open_cursors -= 1
+
+    class _Conn:
+        read_only = False
+
+        def __init__(self):
+            self.open_cursors, self.in_txn, self.commits = 0, False, 0
+
+        def cursor(self, name=None):
+            return PgProjectionIdleTests._Cur(self, [(1,), (2,)])
+
+        def commit(self):
+            self.commits += 1
+            self.in_txn = False
+
+        def close(self):
+            pass
+
+    def test_no_transaction_is_left_open_between_statements(self):
+        from operating.chunking.pg_source import PgProjection
+        conn = self._Conn()
+        pg = PgProjection("x", connect=lambda dsn: conn)
+        self.assertFalse(conn.in_txn)   # the search_path set does not hold one
+        self.assertEqual([tuple(r) for r in pg.execute("SELECT 1 AS a")], [(1,), (2,)])
+        self.assertFalse(conn.in_txn)   # the compute between statements idles outside one
+        self.assertEqual(tuple(pg.execute("SELECT 1 AS a").fetchone()), (1,))
+        self.assertFalse(conn.in_txn)
+        first, second = pg.execute("SELECT 1 AS a"), pg.execute("SELECT 2 AS a")
+        list(first)
+        self.assertTrue(conn.in_txn)    # the second statement is still being read
+        list(second)
+        self.assertFalse(conn.in_txn)
+        pg.close()
+
+
 class FollowHistoryOnPostgresTests(unittest.TestCase):
     """With the SQLite generation retired and Postgres the only store, the follower's mail
     history reads the Postgres ontology, newest first, and resumes where it stopped."""

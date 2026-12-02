@@ -519,7 +519,9 @@ class OpsAlerts(Engine):
         self.assertEqual(len(gaps), 1)
         self.assertIn(gaps[0]["object_id"], (l1, l2))
         self.assertEqual(gaps[0]["follow_up"]["priority"], "high")
-        self.assertIn("120 kg on hand for R-200", gaps[0]["summary"])
+        # the quantity is the item's stock, said as the item's (12-02 live: "572731.37049 kg
+        # on hand for R-0027" read as a lot of 572 tonnes; BC states it for the item)
+        self.assertIn("its item R-200 has 120 kg on hand", gaps[0]["summary"])
         self.assertEqual(gaps[0]["event"]["on_hand"], "120")
         self.assertEqual(gaps[0]["event"]["item_code"], "R-200")
 

@@ -1810,8 +1810,19 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
                          f"split_part({a}.handle, '#attachment=', 1) AND "
                          + " AND ".join(rest_pm) + ")")
         else:
-            where.append(f"EXISTS (SELECT 1 FROM {dst}.emails pm WHERE pm.handle = "
-                         f"split_part({a}.handle, '#attachment=', 1))")
+            # the message's door conditions over the mail TABLE by its handle, the same
+            # ``_where`` the mail door is made of: through the mail VIEW the planner could not
+            # look the one message up by its handle and read the whole mail door once per
+            # attachment row (12-02 live: plx.open's attachment list ran 17+ min, IO-bound;
+            # the mail door alone takes over 120 s for a full reader)
+            from operating.pg import business_views as _bv
+            pm_where, pm_join = _where(_bv.VIEWS["emails"], src, dst, ai=ai, a="pm")
+            if pm_join:
+                raise ValueError("the mail door needs a join: the attachments rule cannot "
+                                 "read it by handle")
+            where.append(f"EXISTS (SELECT 1 FROM {src}.emails pm WHERE pm.handle = "
+                         f"split_part({a}.handle, '#attachment=', 1) AND "
+                         + " AND ".join(pm_where) + ")")
     if spec is None or spec.scope not in ("audience", "teams", "participants", "files"):
         where.append("false")   # an unknown rule: nothing (fail closed)
     elif spec.scope == "files":

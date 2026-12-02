@@ -1,8 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { AssistJob, PreparedItem } from "@/lib/api";
 import type { Answer, EvidenceItem, SourceView as SourceViewType } from "@/lib/types";
+import { itemTrail, jobTrail } from "@/app/_core/trail";
 import { EvidenceList } from "./evidence-list";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
+import { SimpleAnswer } from "./simple-answer";
 import { SourceDocument } from "./source-view";
 
 vi.mock("./source-chip", async (importOriginal) => {
@@ -140,5 +143,230 @@ describe("EvidenceList & Chain of Custody", () => {
     const link = screen.getByTestId("source-open-external");
     expect(link).toHaveTextContent("Open in SharePoint");
     expect(link).toHaveAttribute("href", "https://contoso.sharepoint.com/sites/Ops/Acme_BOL_Nov2025.pdf");
+  });
+
+  it("always renders Chain of Custody visibly on SimpleAnswer Brief view when evidence exists", () => {
+    const answer = {
+      answer_id: "a-vis",
+      question: "Where is PO100432?",
+      outcome: "answered",
+      direct_answer: "PO100432 is confirmed per email and BOL.",
+      facts: [],
+      not_found: [],
+      hidden: { count: 0, by_owner: [] },
+      conflicts: [],
+      freshness: { as_of: "2026-12-01T21:00:00Z", sources: [] },
+      subjects: [],
+      did_you_mean: [],
+      conversation_id: "c-vis",
+      latency_ms: 400,
+      definitions: [],
+      evidence: SAMPLE_EVIDENCE,
+      cited: [],
+    } as unknown as Answer;
+
+    render(<SimpleAnswer answer={answer} streamed="" busy={false} />);
+
+    // Chain of Custody is immediately visible (never collapsed away behind <details>)
+    const coc = screen.getByTestId("chain-of-custody");
+    expect(coc).toBeInTheDocument();
+    expect(coc).toHaveTextContent("Chain of custody");
+    expect(within(coc).getAllByTestId("evidence-item")).toHaveLength(3);
+    expect(within(coc).getAllByTestId("evidence-source-badge")[0]).toHaveTextContent("Outlook");
+    expect(within(coc).getAllByTestId("evidence-open-external")[0]).toHaveTextContent("Open in Outlook");
+    expect(within(coc).getAllByTestId("evidence-open-external")[1]).toHaveTextContent("Open in SharePoint");
+    expect(within(coc).getAllByTestId("evidence-open-external")[2]).toHaveTextContent("Open in Business Central");
+  });
+
+  it("renders Portal external link, in-app record route View link, and attachment SourceDocument label", () => {
+    const extraEvidence: EvidenceItem[] = [
+      {
+        handle: "portal://purchase-orders/PO100523",
+        system: "Portal",
+        kind: "Purchase order",
+        title: "Purchase order PO100523 · North Co",
+        who: "North Co",
+        when: "2026-11-12",
+        excerpt: null,
+        opened: false,
+        open_url: "/records?q=PO100523",
+        external_url: "https://portal.contoso.example/purchase-orders/PO100523",
+        external_label: "Open in Portal",
+      },
+    ];
+    render(<EvidenceList items={extraEvidence} />);
+    expect(screen.getByTestId("evidence-open-external")).toHaveTextContent("Open in Portal");
+    expect(screen.getByTestId("evidence-inspect-link")).toHaveAttribute("href", "/records?q=PO100523");
+
+    const attView: SourceViewType = {
+      handle: "graph-mail://mbx-1/MSG1@v1#attachment=A1&sha256=" + "a".repeat(64),
+      system: "Email",
+      label: "Email attachment",
+      kind: "text",
+      title: "Broker_Invoice.pdf",
+      text: "Customs duty $420 CAD",
+      text_offset: 0,
+      changed_since: false,
+      external_url: "https://outlook.office365.com/owa/?ItemID=MSG1",
+      external_label: "Open in Outlook",
+    };
+    render(<SourceDocument view={attView} text={attView.text ?? ""} />);
+    expect(screen.getByTestId("source-open-external")).toHaveTextContent("Open in Outlook");
+  });
+
+  it("surfaces opened tool_reads first in jobTrail and deduplicates links in itemTrail", () => {
+    const job = {
+      job_id: "j1",
+      requested_at: "2026-12-01T10:00:00Z",
+      text: "Check vendor quote",
+      found: "Found quote PDF.",
+      not_found: "",
+      pieces: [
+        {
+          n: 1,
+          title: "Read email and attachment",
+          status: "prepared",
+          planned_records: ["graph-mail://mbx-1/MSG2@v1"],
+          prepared_ids: {},
+          tool_reads: [
+            { tool: "plx.open", failed: false, arguments: { citation: "graph-mail://mbx-1/MSG1@v1" } },
+            { tool: "plx.read_document", failed: false, arguments: { citation: "graph-mail://r.aaaaaaaaaa" } },
+            { tool: "plx.read_web_link", failed: false, arguments: { url: "https://docs.contoso.example/spec" } },
+          ],
+        },
+      ],
+    } as unknown as AssistJob;
+
+    const jEntries = jobTrail(job);
+    const planned = jEntries.find((e) => e.kind === "planned");
+    expect(planned?.records).toEqual([
+      "graph-mail://mbx-1/MSG1@v1",
+      "https://docs.contoso.example/spec",
+      "graph-mail://mbx-1/MSG2@v1",
+    ]);
+
+    const item = {
+      item_id: "i1",
+      sender: "Ops Monitor",
+      channel: "system",
+      subject: "Late PO",
+      message: "PO late",
+      kind: "alert",
+      to: [],
+      cc: [],
+      body: "",
+      edited: false,
+      ask: "",
+      facts: [],
+      created_at: "2026-12-01T11:00:00Z",
+      links: [
+        { label: "Open in Outlook", href: "https://outlook.office365.com/owa/?ItemID=MSG1" },
+        { label: "Open in Outlook", href: "https://outlook.office365.com/owa/?ItemID=MSG1" },
+      ],
+    } as unknown as PreparedItem;
+
+    const iEntries = itemTrail(item);
+    expect(iEntries[0].detail).toContain("system event");
+    expect(iEntries.filter((e) => e.kind === "linked")).toHaveLength(1);
+  });
+
+  it("cleans Sage 300 AROBL SourceDocument title, formats money, tucks zero ERP columns, and shows on-prem actions", () => {
+    const sageView: SourceViewType = {
+      handle: "sage://AROBL/CUST01|IN00000366",
+      system: "Sage",
+      label: "Sage Open document",
+      kind: "record",
+      title: "Open document",
+      text: null,
+      text_offset: 0,
+      next_offset: null,
+      changed_since: false,
+      external_url: null,
+      external_label: null,
+      fields: {
+        Pk: "CUST01 | IN00000366",
+        Amtbase1hc: "56728.640",
+        Amtbase1tc: "56728.640",
+        Amtbase2hc: "0",
+        Amtbase2tc: "0",
+        Amtbase3hc: "0",
+        Amtbase4hc: "0",
+        Amtbase5hc: "0",
+        Amtdischc: "0",
+        Amtduehc: "64103.360",
+        Amtduetc: "64103.360",
+        Amtinvhc: "64103.360",
+        Amtinvtc: "64103.360",
+        Dateinvc: "20260415",
+        Audtuser: "ADMIN",
+      },
+    };
+
+    render(<SourceDocument view={sageView} text="" />);
+
+    expect(screen.getByTestId("source-title")).toHaveTextContent("Invoice IN00000366 · CUST01");
+    expect(screen.getByTestId("source-title")).not.toHaveTextContent("Open document");
+
+    const fieldsGrid = screen.getByTestId("source-fields");
+    expect(fieldsGrid).toHaveTextContent("Invoice #");
+    expect(fieldsGrid).toHaveTextContent("IN00000366");
+    expect(fieldsGrid).toHaveTextContent("$64,103.36");
+    expect(fieldsGrid).toHaveTextContent("$56,728.64");
+    expect(fieldsGrid).toHaveTextContent("2026-04-15");
+    expect(fieldsGrid).not.toHaveTextContent(/Amtbase2hc/i);
+    expect(fieldsGrid).not.toHaveTextContent(/Audtuser/i);
+
+    const rawDetails = screen.getByTestId("record-raw-fields");
+    expect(rawDetails).not.toHaveAttribute("open");
+    expect(rawDetails).toHaveTextContent(/All raw ERP fields/);
+
+    expect(screen.getByTestId("source-open-record")).toHaveAttribute("href", "/ask?find=IN00000366");
+    expect(screen.getByTestId("source-copy-ref")).toHaveTextContent("Copy ref");
+    expect(screen.getByTestId("source-onprem-badge")).toHaveTextContent("On-prem Sage 300 · Ref IN00000366");
+  });
+
+  it("deduplicates Chain of Custody rows, cleans generic Sage titles, and never dead-ends without open_url", () => {
+    const sageItems: EvidenceItem[] = [
+      {
+        handle: "sage://AROBL/CUST01|IN00000366",
+        system: "Sage",
+        kind: "Open document",
+        title: "Open document",
+        who: null,
+        when: "2026-04-15",
+        excerpt: null,
+        opened: false,
+        open_url: null,
+        external_url: null,
+        external_label: null,
+      },
+      {
+        handle: "sage://AROBL/CUST01|IN00000366",
+        system: "Sage",
+        kind: "Open document",
+        title: "Open document",
+        who: null,
+        when: "2026-04-15",
+        excerpt: null,
+        opened: true,
+        open_url: null,
+        external_url: null,
+        external_label: null,
+      },
+    ];
+
+    render(<EvidenceList items={sageItems} />);
+
+    // Deduplicated to 1 crisp row
+    expect(screen.getAllByTestId("evidence-item")).toHaveLength(1);
+    expect(screen.getByText("Invoice IN00000366 · CUST01")).toBeInTheDocument();
+    expect(screen.queryByText("Open document")).toBeNull();
+    expect(screen.getByTestId("evidence-source-badge")).toHaveTextContent("Sage 300");
+    expect(screen.getByTestId("evidence-onprem-badge")).toHaveTextContent("On-prem");
+
+    // 1-click Open record link + 1-click Inspect drawer (never dead-ends!)
+    expect(screen.getByTestId("evidence-open-record")).toHaveAttribute("href", "/ask?find=IN00000366");
+    fireEvent.click(screen.getByTestId("evidence-inspect"));
+    expect(screen.getByTestId("mock-evidence-drawer")).toHaveTextContent("Invoice IN00000366 · CUST01");
   });
 });

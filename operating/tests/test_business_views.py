@@ -505,6 +505,34 @@ def build():
         "po_number": "PO100-DR", "bc_status": "Draft", "bc_fully_received": "false",
         "currency": "CAD"}, markings='["finance"]')
     s.link("tw-pdr", "PurchaseOrder.same_record_as", pdr, bc_dr, "verified")
+    # Business Central pilot orders (served 12-01): BC PO100109, held only in BC and past its
+    # requested date (a developer test order), and BC 106001, whose only other copy is a
+    # never-sent Portal draft (the Portal's migration posted it): pilot, left out of every
+    # late list. A BC posting of an order the Portal completed states an inflated total of
+    # its own (BC PO100090 46.2M against the order's 19,662): the order's total stands
+    bc_pl = obj(s, "PurchaseOrder", "bc.purchase_orders", "ppl", {
+        "po_number": "PO100-PL", "bc_status": "Open", "bc_fully_received": "false",
+        "expected_date": "2026-10-01", "currency": "CAD", "total_cost": ("664210.00", "CAD")})
+    s.link("of-bc-ppl", "PurchaseOrder.ordered_from", bc_pl, sup, "verified")
+    pmg = purchase(s, "pmg", "PO2-MG", None, "2026-10-01", [], status="DRAFT")
+    bc_mg = obj(s, "PurchaseOrder", "bc.purchase_orders", "pmg", {
+        "po_number": "PO100-MG", "bc_status": "Open", "bc_fully_received": "false",
+        "expected_date": "2026-10-01", "currency": "CAD"})
+    s.link("posted-pmg", "PurchaseOrder.bc_posted_as", pmg, bc_mg, "verified")
+    for key, head in (("ppl", bc_pl), ("pmg", bc_mg)):
+        ln = obj(s, "PurchaseOrderLine", "bc.purchase_order_lines", f"{key}-0", {
+            "ordered_quantity": "2", "received_quantity": "1", "item_code": f"RM-{key}"})
+        s.link(f"bpl-{key}-0", "PurchaseOrderLine.line_of", ln, head, "verified")
+    pbt = purchase(s, "pbt", "PO-BT", sup, "2026-09-01", [("4", "4")], status="Complete",
+                   total=("120.00", "CAD"))
+    bc_bt = obj(s, "PurchaseOrder", "bc.purchase_orders", "pbt", {
+        "po_number": "PO100-BT", "bc_status": "Draft", "bc_fully_received": "true",
+        "currency": "CAD", "total_cost": ("46200000.00", "CAD")}, markings='["finance"]')
+    ln = obj(s, "PurchaseOrderLine", "bc.purchase_order_lines", "pbt-0", {
+        "ordered_quantity": "4", "received_quantity": "0", "item_code": "RM-BT"},
+        markings='["finance"]')
+    s.link("bpl-pbt-0", "PurchaseOrderLine.line_of", ln, bc_bt, "verified")
+    s.link("tw-pbt", "PurchaseOrder.same_record_as", pbt, bc_bt, "verified")
     for n, day in ((1, "2026-12-02"), (10, "2026-12-03"), (60, "2026-12-04")):
         purchase(s, f"pb{n}", f"PO-B{n}", None, day, [("1", "0")] * n)
     # Portal headers left at 0 until costed (served 11-18: 81 of 109 open POs): worth their
@@ -1383,9 +1411,10 @@ class BusinessViews(unittest.TestCase):
 
     def test_purchase_orders_once_with_the_late_verdict(self):
         rows = self.po_rows()
+        # BC pilot orders (PO100-PL, PO100-MG) are left out unless asked for
         self.assertEqual(sorted(rows), ["PO-1", "PO-2", "PO-3", "PO-B1", "PO-B10", "PO-B60",
                                         "PO-DUPA", "PO-DUPB", "PO-FIN", "PO-HL", "PO-LN",
-                                        "PO-NP", "PO100-DR", "PO100-RC"])
+                                        "PO-NP", "PO100-BT", "PO100-DR", "PO100-RC"])
 
         def got(n, *cols):
             return tuple(rows[n]["values"][c]["value"] for c in cols)
@@ -1405,8 +1434,9 @@ class BusinessViews(unittest.TestCase):
         self.assertNotIn("PO-FIN", json.dumps(self.po_rows(OPS)))
         out = self.call({"view": "purchase_orders",
                          "measures": [{"fn": "sum", "field": "total"}]})
-        # PO-LN worth its lines 112.50, PO-HL its own header 130
-        self.assertEqual(self.sums(out), {"CAD": "742.5", "USD": "70"})
+        # PO-LN worth its lines 112.50, PO-HL its own header 130, PO-BT its own 120 (never
+        # its BC posting's 46.2M); the pilot PO100-PL's 664,210 counts nowhere
+        self.assertEqual(self.sums(out), {"CAD": "862.5", "USD": "70"})
         lines = self.call({"view": "purchase_order_lines", "group_by": ["po_number"],
                            "measures": [{"fn": "count"}], "limit": 200})
         counts = {self.text(g["key"]["po_number"]): g["measures"][0]["value"]
@@ -1481,6 +1511,49 @@ class BusinessViews(unittest.TestCase):
         out = self.call({"view": "purchase_orders", "group_by": ["receipt_note"],
                          "measures": [{"fn": "count"}]}, OPS)
         self.assertNotIn("open lines", json.dumps(out))
+
+    def test_bc_pilot_orders_are_flagged_and_left_out_of_late_and_totals(self):
+        """Served 12-01: BC's developer test PO100109 was Home's second late PO and BC
+        106001 (posted from a 2016 FileMaker draft) its first. A BC order no other system
+        issued is pilot; the late measure every late list, alert and page reads leaves it
+        out. An order the Portal issued and completed is no pilot, and its BC posting's
+        inflated total and unreceived draft lines never speak for it."""
+        from operating import measures
+        cols = ["po_number", "pilot", "verdict", "status", "status_reason", "total",
+                "line_count"]
+        out = self.call({"view": "purchase_orders", "select": cols, "limit": 200, "where": [
+            {"field": "pilot", "op": "in", "value": [True, False]}]})
+        rows = {self.text(r["values"]["po_number"]["value"]): {
+            c: r["values"][c]["value"] for c in cols[1:]} for r in out["rows"]}
+        self.assertEqual({n: (rows[n]["pilot"], rows[n]["verdict"]) for n in (
+            "PO100-PL", "PO100-MG", "PO100-DR", "PO100-RC", "PO100-BT", "PO-1")},
+            {"PO100-PL": (True, "late"), "PO100-MG": (True, "late"),
+             "PO100-DR": (False, "neither"), "PO100-RC": (False, "neither"),
+             "PO100-BT": (False, "neither"), "PO-1": (False, "late")})
+        bt = rows["PO100-BT"]
+        self.assertEqual((bt["status"], bt["status_reason"], bt["total"], bt["line_count"]),
+                         ("closed", "received_in_full", "120", "1"))
+        self.assertEqual(rows["PO-1"]["status_reason"], None)   # open: no reason
+        # the finance-marked BC posting's own total reaches no reader: not the row, not a sum
+        for actor in (FULL, OPS):
+            for ask in ({"select": ["po_number", "total"], "limit": 200},
+                        {"measures": [{"fn": "sum", "field": "total"}]}):
+                got = self.call({"view": "purchase_orders", **ask}, actor)
+                self.assertNotIn("46200000", json.dumps(got), (actor, ask))
+        # asked without the pilot filter, the pilot orders are left out and said so
+        plain = self.call({"view": "purchase_orders", "select": ["po_number"], "limit": 200})
+        self.assertNotIn("PO100-PL", json.dumps(plain))
+        import psycopg
+        with psycopg.connect(self.dsn) as c:
+            late = c.execute("SELECT po_number FROM biz.purchase_orders WHERE "
+                             + measures.where_sql("late_purchase_orders")
+                             + " ORDER BY 1").fetchall()
+            pbt_lines = c.execute(
+                "SELECT received_quantity FROM biz.purchase_order_lines l JOIN "
+                "biz.purchase_orders p ON p.handle = l.po_handle WHERE p.po_number = "
+                "'PO100-BT'").fetchall()
+        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN"])
+        self.assertEqual([str(r[0]) for r in pbt_lines], ["4"])   # the Portal's lines
 
     def test_copies_stating_different_statuses_are_named_on_the_row(self):
         """Reproduced served case (BC 106093 Draft, joined with Portal PO100210 Complete):

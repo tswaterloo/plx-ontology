@@ -109,8 +109,8 @@ describe("OntologyAndMeasuresPanel", () => {
     expect(graph.nodes.some((n) => n.id.startsWith("surface:ask:"))).toBe(false);
     expect(graph.nodes.some((n) => /Ask agent/i.test(n.title))).toBe(false);
     expect(graph.edges.some((e) => e.from === "asset:biz.sales_invoices" && e.to === "measure:revenue_invoiced")).toBe(true);
-    expect(recordsHrefFor("biz.purchase_orders", "Purchasing")).toBe("/records?kind=orders");
-    expect(recordsHrefFor("biz.sales_invoices", "Finance")).toBe("/records?kind=documents");
+    expect(recordsHrefFor("biz.purchase_orders", "Purchasing")).toBe("/ask");
+    expect(recordsHrefFor("biz.sales_invoices", "Finance")).toBe("/ask");
   });
 
   it("renders side-by-side Split Explorer immediately with Measures catalog, dotted grid Lineage canvas, and docked SQL Inspector", async () => {
@@ -146,8 +146,8 @@ describe("OntologyAndMeasuresPanel", () => {
     fireEvent.click(screen.getByTestId("measure-inspect-lineage-revenue_invoiced"));
     expect(screen.getByTestId("dot-grid-canvas")).toBeTruthy();
     expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Revenue invoiced");
-    expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("biz.sales_invoices");
-    expect(screen.getByTestId("inspector-explore-data-btn").getAttribute("href")).toBe("/records?kind=documents");
+    expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Sales invoices");
+    expect(screen.getByTestId("inspector-explore-data-btn").getAttribute("href")).toBe("/ask");
     expect(screen.getByTestId("inspector-copy-sql")).toBeTruthy();
 
     await waitFor(() =>
@@ -171,14 +171,14 @@ describe("OntologyAndMeasuresPanel", () => {
     // Live instant search narrows graph & inspector immediately
     fireEvent.change(screen.getByTestId("ontology-search"), { target: { value: "purchase" } });
     expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Late purchase orders");
-    expect(screen.getByTestId("inspector-explore-data-btn").getAttribute("href")).toBe("/records?kind=orders");
+    expect(screen.getByTestId("inspector-explore-data-btn").getAttribute("href")).toBe("/ask");
 
     // Clear search and filter by Purchasing domain
     fireEvent.change(screen.getByTestId("ontology-search"), { target: { value: "" } });
     const filters = screen.getByTestId("ontology-domain-filters");
     fireEvent.click(within(filters).getByRole("button", { name: /Purchasing/ }));
     expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Late purchase orders");
-    expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("biz.purchase_orders");
+    expect(screen.getByTestId("ontology-inspector")).toHaveTextContent("Purchase orders");
   });
 
   it("paginates the Measures catalog at 12 rows per page and renders Proposed measures null-safely", async () => {

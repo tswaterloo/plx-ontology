@@ -198,7 +198,7 @@ describe("Assist Suggestions and Memory tabs", () => {
     const { container } = render(<AssistMemoryView />);
 
     await waitFor(() => expect(screen.getAllByTestId("assist-memory-row")).toHaveLength(2));
-    expect(screen.getByTestId("assist-memory-view")).toHaveTextContent("Persistent memory");
+    expect(screen.getByTestId("assist-memory-view")).toHaveTextContent("What Assist remembers");
 
     fireEvent.change(screen.getByTestId("assist-memory-input"), {
       target: { value: "Always cc buying@petrasoap.com" },

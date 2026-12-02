@@ -617,11 +617,24 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
         out["notes"] = notes
         out["host"] = remote.host
         out["incoming_removed"] = info.get("incoming_removed", 0)
-        index: dict[str, dict[str, Any]] = state.get("objects", {}) if state.get("host") == remote.host else {}
-        # an object the Spark no longer holds, or holds at another size, is sent again
-        index = {n: v for n, v in index.items() if info["objects"].get(n) == v.get("bytes")}
-        todo = [i for i in items if not (i.get("sha256") and crypto.object_name(i["sha256"]) in index)]
-        need = sum(int(i["bytes"]) for i in todo)
+        def plan() -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int]:
+            held: dict[str, dict[str, Any]] = (
+                state.get("objects", {}) if state.get("host") == remote.host else {})
+            # an object the Spark no longer holds, or holds at another size, is sent again
+            held = {n: v for n, v in held.items() if info["objects"].get(n) == v.get("bytes")}
+            send = [i for i in items
+                    if not (i.get("sha256") and crypto.object_name(i["sha256"]) in held)]
+            return held, send, sum(int(i["bytes"]) for i in send)
+
+        index, todo, need = plan()
+        if info["free"] - need < cfg.min_free:
+            # The copy about to be added replaces the oldest kept one: drop the copies that
+            # will fall out of the newest ``keep`` once this one is in (always keeping the newest
+            # green one), then count again. The floor itself is never lowered.
+            records = private_dir(state_dir / "records")
+            out["pre_pruned"] = prune(cfg, remote, records, False, keep=cfg.keep - 1)
+            info = remote.prepare()
+            index, todo, need = plan()
         out.update(spark_free_bytes=info["free"], to_send_bytes=need)
         if info["free"] - need < cfg.min_free:
             raise Fail(f"spark_space:{remote.host}:free={info['free']},need={need},floor={cfg.min_free}")
@@ -809,7 +822,8 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
         return (0 if green else 3), out
 
 
-def prune(cfg: Settings, remote: Remote, records: Path, this_green: bool) -> dict[str, Any]:
+def prune(cfg: Settings, remote: Remote, records: Path, this_green: bool,
+          keep: int | None = None) -> dict[str, Any]:
     """Keep the newest ``keep`` records (and the newest green one); remove objects no kept
     record names. Nothing is removed unless every kept record is in the local cache."""
     info = remote.prepare()
@@ -817,15 +831,15 @@ def prune(cfg: Settings, remote: Remote, records: Path, this_green: bool) -> dic
     stamps = sorted((_RECORD.match(n).group(1) for n in names), reverse=True)  # type: ignore[union-attr]
     local = {s: _read_json(records / f"{s}.json", None) for s in stamps}
     green = [s for s in stamps if local[s] and local[s].get("complete") and local[s].get("record_verified")]
-    keep = set(stamps[:cfg.keep]) | set(green[:1])
-    drop = [s for s in stamps if s not in keep]
-    if any(local[s] is None for s in keep):
+    kept = set(stamps[:max(0, cfg.keep if keep is None else keep)]) | set(green[:1])
+    drop = [s for s in stamps if s not in kept]
+    if any(local[s] is None for s in kept):
         return {"skipped": "kept_record_not_in_local_cache"}
     if not green:
         # no green copy yet (the seed): records are dropped but objects are kept
         remote.remove([f"{s}.json.gpg" for s in drop], "copies")
         return {"records_removed": len(drop), "objects_removed": 0, "objects": "kept_until_green"}
-    wanted = {f["object"] for s in keep for f in local[s]["files"]}
+    wanted = {f["object"] for s in kept for f in local[s]["files"]}
     gone = sorted(n for n in info["objects"] if n not in wanted)
     remote.remove([f"{s}.json.gpg" for s in drop], "copies")
     remote.remove([f"{n}.gpg" for n in gone], "objects")

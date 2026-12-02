@@ -166,6 +166,19 @@ def full_readers_from(value: Any) -> frozenset[str]:
 
 
 _GUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The full readers who read every mailbox: object ids or exact
+# addresses, as ``PLX_FULL_READERS``. Every other full reader keeps full record access but
+# reads only their own mail, their org-chart reports' and the shared mailboxes staff read
+# (``EmployeeEntitlement.full_mail``, ``operating.employee_mail_audience.mail_reach``).
+# Unset: the owner's grant alone reads every mailbox (fail closed).
+FULL_MAIL_READERS_ENV = "PLX_FULL_MAIL_READERS"
+
+
+def full_mail_readers(value: Any = None) -> frozenset[str]:
+    """``PLX_FULL_MAIL_READERS``'s entries (read from the environment when ``value`` is
+    None), parsed as ``full_readers_from``."""
+    return full_readers_from(os.environ.get(FULL_MAIL_READERS_ENV, "") if value is None
+                             else value)
 # What the app shows on everything it serves under a full-read grant.
 FULL_READ_LABEL = "Viewing with full-read access"
 # The item scheme -> the full-read scope that covers it. Mission Control and BC carry no
@@ -199,6 +212,7 @@ PORTAL_DEPARTMENT_CODES = {name.casefold(): code for name, code in (
     ("Maintenance", "MAINT"), ("Operations", "OPS"), ("Procurement", "PROC"),
     ("Product Development", "RND"), ("Production", "PROD"), ("Quality", "QUALITY"),
     ("Quality Assurance", "QA"), ("Quality Control", "QC"),
+    ("QA/QC", "QUALITY"), ("QA / QC", "QUALITY"),
     ("Sales & Business Development", "SALES"), ("Shipping", "SHIP"), ("Warehouse", "WH"))}
 # Additional real org-chart / Entra department names mapped for alert ROUTING only
 # (never widens file_clearance or qc_reader).
@@ -1329,6 +1343,22 @@ class EmployeeEntitlement:
         return self.actor is not None and self.full_read is not None \
             and self.full_read.unrestricted()
 
+    def full_mail(self) -> bool:
+        """Whether this employee reads every mailbox (the people exclusion aside): a
+        full-read grant covering mail with ``mail_scope`` ``all``, usable now, held by THE
+        owner or by a person ``PLX_FULL_MAIL_READERS`` names (object id or address, against
+        the identities the Portal and Entra confirm). Another full reader's mail is their
+        own, their reports' and the staff shared mailboxes."""
+        if self.actor is None or self.full_read is None \
+                or not self.full_read.covers("mail") or self.full_read.grant.mail_scope != "all":
+            return False
+        if self.owner():
+            return True
+        mine = {str(v).strip().lower() for v in self.source_identities
+                if isinstance(v, str) and not v.startswith("group:")}
+        mine.add(str(self.principal.object_id).strip().lower())
+        return bool(mine & full_mail_readers())
+
     def owner(self) -> bool:
         """THE owner-only reader: unrestricted now and holding
         the one declared full-read grant the policy marks ``owner`` (never a configured
@@ -1682,7 +1712,7 @@ class EmployeePermissionResolver:
 
         # The Portal's membership decides; the Entra department only narrows it. An
         # unconfirmed membership, no directory read or an unknown department: nothing.
-        code = None if department is None else PORTAL_DEPARTMENT_CODES.get(department.strip())
+        code = None if department is None else PORTAL_DEPARTMENT_CODES.get(department.strip().casefold())
         file_clearance = (clearance_from_department_codes([code] if code else [])
                           & clearance_from_department_codes(access.clearance_departments or ()))
         # QC documents: an admin under both modes (role and access level), else the same
@@ -2000,6 +2030,7 @@ def live_source_audience_document(base: Mapping[str, Any],
 
 
 __all__ = ["DIRECTORY_SOURCE", "EMPLOYEE_IDENTITY_REQUIRED", "EMPLOYEE_PREFIX",
+           "FULL_MAIL_READERS_ENV", "full_mail_readers",
            "FULL_READ_LABEL", "FULL_READ_MAIL_SCOPES", "FULL_READ_MARKINGS",
            "FULL_READ_SCOPES", "FullReadAccess", "FullReadGrant",
            "full_read_marking_grants", "reader_owner",

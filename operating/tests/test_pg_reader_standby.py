@@ -126,6 +126,7 @@ class SharedKeySetTests(unittest.TestCase):
         from operating.pg import reader_settings
         import psycopg
         reader_settings._asked.clear()
+        reader_settings._seen.clear()
         with psycopg.connect(self.dsn, autocommit=True) as pg:
             pg.execute("DELETE FROM ontology.reader_key_set_heads")
         self.sent: list[tuple[str, object]] = []
@@ -161,6 +162,11 @@ class SharedKeySetTests(unittest.TestCase):
         self.assertGreater(want, 1000)   # a's keys and the handle every list holds
         pg = self.reader()
         self.assertTrue(pg.stateless and pg.shared_sets)
+        # read once: an array, nothing kept (most lists are one statement's page batch)
+        self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
+        self.assertNotIn("reader_key_sets", self.sent[-1][0])
+        self.assertEqual(self.held(), {})
+        # read again: kept, and read from the shared set
         self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
         self.assertIn("ontology.reader_key_sets", self.sent[-1][0])
         # the set holds exactly the list's members, under the list's SHA-256
@@ -206,6 +212,37 @@ class SharedKeySetTests(unittest.TestCase):
         reader_settings._asked.add(reader_settings.digest(other))
         pg.execute(self.QUERY, {"aud": other}).fetchone()
         self.assertNotIn("reader_key_sets", self.sent[-1][0])
+
+    def test_one_off_lists_are_never_kept_and_rows_stay_right(self):
+        # 1, 10 and 60 distinct lists each read once (page batches): no shared set, the
+        # same counts as a temporary-table reader; each read a second time: kept
+        from operating.pg import reader_settings
+        full = self.reader(stateless=False)
+        pg = self.reader()
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                reader_settings._seen.clear()
+                with __import__("psycopg").connect(self.dsn, autocommit=True) as admin:
+                    admin.execute("DELETE FROM ontology.reader_key_set_heads")
+                lists = [self.keys(f"n{n}-{i}") for i in range(n)]
+                for aud in lists:
+                    self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0],
+                                     full.execute(self.QUERY, {"aud": aud}).fetchone()[0])
+                self.assertEqual(self.held(), {})
+                for aud in lists:
+                    pg.execute(self.QUERY, {"aud": aud}).fetchone()
+                self.assertEqual(len(self.held()), min(n, 256))
+
+    def test_the_seen_memory_is_bounded(self):
+        from operating.pg import reader_settings
+        with mock.patch.object(reader_settings, "SEEN_MAX", 5):
+            pg = self.reader()
+            for i in range(8):
+                pg.execute(self.QUERY, {"aud": self.keys(f"s{i}")}).fetchone()
+            self.assertEqual(len(reader_settings._seen), 5)
+            # the oldest was forgotten: read again it counts as a first read
+            pg.execute(self.QUERY, {"aud": self.keys("s0")}).fetchone()
+        self.assertEqual(self.held(), {})
 
     def test_put_names_the_set_from_the_text_it_reads(self):
         import psycopg

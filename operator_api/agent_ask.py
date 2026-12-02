@@ -248,6 +248,21 @@ class AgentAsk:
                                         extra_env=extra, agent=AGENT)
         return _Catalogued(host, (str(self.host_config), AGENT, claims["entraObjectId"]))
 
+    def agent_for(self, on_line: Callable[[str], None] = lambda line: None,
+                  seconds: float | None = None) -> Any:
+        """The reader's ``ClaudeCodeAgent`` (used by ``prewarm`` to start spare/warm hosts
+        with the same helper pool and deep-investigation budget)."""
+        if self._agent_for is not None:
+            return self._agent_for(on_line)
+        seconds = self.seconds if seconds is None else seconds
+        from operating import agent_session as runner
+        return runner.ClaudeCodeAgent(
+            binary=self.claude_bin, model=self.model,
+            timeout=int(seconds), max_turns=self.max_turns,
+            spawn=masked_spawn(runner.streaming_spawn(on_line)),
+            budget_seconds=seconds, max_steps=MAX_STEPS,
+            helpers=host_helpers())
+
     def prewarm(self, session: Any) -> bool:
         """Take the reader's first Ask's start-up off its path, in the background: list
         their tool catalog (``_Catalogued``, kept an hour) and start their spare host

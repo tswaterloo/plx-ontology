@@ -5,6 +5,7 @@
 // while typing), and the places to go. Shared by every direction; each draws its own bar.
 import { useEffect, useState } from "react";
 import { peekFresh, requestAssistJob, suggest } from "@/lib/api";
+import { searchTermOf } from "@/lib/format";
 import type { SuggestResponse } from "@/lib/types";
 import { say } from "./run";
 
@@ -16,7 +17,7 @@ export function useRecordSearch(q: string) {
   useEffect(() => {
     const term = q.trim();
     if (term.length < 2) { setHits(null); setSearching(false); return; }
-    const cached = peekFresh?.<SuggestResponse>(`/api/suggest?q=${encodeURIComponent(term.slice(0, 100))}&limit=8`);
+    const cached = peekFresh?.<SuggestResponse>(`/api/suggest?q=${encodeURIComponent(searchTermOf(term).slice(0, 100))}&limit=8`);
     if (cached) {
       setHits(cached.suggestions);
       setSearching(false);

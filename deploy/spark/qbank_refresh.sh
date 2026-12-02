@@ -30,7 +30,7 @@ if [ -n "$sha" ] && [ "${QBANK_FORCE_LOCAL:-0}" != 1 ]; then
     SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-40} \
     "$spark_run" --host "$host" --sha "$sha" --state none --pg standby \
     --name plx-qbank-refresh --out "$qdir" -- \
-    env QBANK_DIR="$qdir" QBANK_PG_CONNS="$conns" \
+    env QBANK_DIR="$qdir" QBANK_PG_CONNS="$conns" PLX_EVAL_HOME=/tmp/plx-eval-qbank \
     /data/venv/bin/python3 -m evals.qbank.bank refresh --workers "$workers"
   rc=$?
   if [ "$rc" -ne 95 ] && [ "$rc" -ne 96 ] && [ "$rc" -ne 97 ]; then
@@ -41,4 +41,5 @@ fi
 
 cd "$root" || exit 2
 exec env QBANK_DIR="$qdir" QBANK_PG_CONNS="$conns" \
+  PLX_EVAL_HOME="${PLX_EVAL_HOME:-$HOME/.cache/plx-eval/evals.qbank.bank}" \
   "$py" -m evals.qbank.bank refresh --workers "$workers"

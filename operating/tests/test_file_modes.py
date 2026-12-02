@@ -45,6 +45,22 @@ class KeepPrivate(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 keep_private(d, 0o700)                             # open to others: refused
 
+    def test_restrict_suid_sgid_falls_back_to_non_sgid_chmod(self) -> None:
+        d = self.tmp / "ask-queries"; d.mkdir(); os.chmod(d, 0o2700)
+        real_chmod = os.chmod
+        seen: list[int] = []
+
+        def fake_chmod(path: Path, mode: int) -> None:
+            seen.append(mode)
+            if mode & (stat.S_ISGID | stat.S_ISUID):
+                raise PermissionError(1, "Operation not permitted", str(path))
+            real_chmod(path, mode)
+
+        with mock.patch("os.chmod", side_effect=fake_chmod):
+            keep_private(d, 0o700)
+        self.assertEqual(seen, [0o2770, 0o770])
+        self.assertEqual(self.mode(d), 0o770)
+
 
 if __name__ == "__main__":
     unittest.main()

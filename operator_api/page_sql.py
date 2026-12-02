@@ -400,38 +400,9 @@ def _batches_released_handles(
         return set()
 
 
-def _purchase_order_bc_pilot_handles(backend: Any, handles: Sequence[Any]) -> set[str]:
-    """Batch-read ``biz.purchase_orders`` handles that are non-late BC-only pilot orders
-    (``source_systems = 'bc'`` AND ``verdict IS DISTINCT FROM 'late'``). Genuinely overdue
-    BC-only POs (e.g. PO100109) are real late orders and keep their live ``days_late``
-    consistently across Home, ``/late``, ``/records``, and ``/order``."""
-    clean = [str(h) for h in handles if isinstance(h, str) and h]
-    if not clean or backend is None or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
-        return set()
-    cache_key = (getattr(backend, "pg_dsn", ""), id(backend), "purchase_orders_bc_pilot", tuple(sorted(set(clean))))
-    now = time.monotonic()
-    with _PAGE_SQL_CACHE_LOCK:
-        hit = _HANDLE_SET_CACHE.get(cache_key)
-        if hit is not None and now - hit[0] < _HANDLE_SET_TTL_S:
-            return set(hit[1])
-    try:
-        from operating.pg import business_views as bv
-        from operating.po_pilot import bc_pilot_po_sql
-        with backend.pg().connection() as conn:
-            rows = conn.execute(
-                f"SELECT handle FROM {bv.SCHEMA}.purchase_orders "
-                f"WHERE handle = ANY(%s) AND {bc_pilot_po_sql()} "
-                "AND verdict IS DISTINCT FROM 'late'",
-                (clean,),
-            ).fetchall()
-        found = {str(r[0]) for r in rows if r and r[0]}
-        with _PAGE_SQL_CACHE_LOCK:
-            _HANDLE_SET_CACHE[cache_key] = (time.monotonic(), found)
-            if len(_HANDLE_SET_CACHE) > 256:
-                _HANDLE_SET_CACHE.pop(next(iter(_HANDLE_SET_CACHE)))
-        return set(found)
-    except Exception:  # guard-ok: best-effort pilot PO lookup; falls back to row fields
-        return set()
+# purchase_orders.status_reason of a closed order (business_views_supply.CLOSED_BY) in words:
+# the one definition (``unjudged_words.CLOSED_WORDS``) every list and page says
+from operating.unjudged_words import CLOSED_WORDS as _PO_CLOSED_BY  # noqa: E402
 
 
 def _sales_order_live_days_late(
@@ -474,8 +445,7 @@ def _purchase_order_live_days_late(
     as_of_day: Optional[date] = None,
 ) -> Optional[int]:
     """Live ``days_late`` for a purchase order row, or None when closed or verdict is not late.
-    Genuinely overdue BC-only POs (verdict = 'late', e.g. PO100109) keep their live days-late
-    count. Computes live elapsed days against today's business day from ``requested_date`` (or
+    Computes live elapsed days against today's business day from ``requested_date`` (or
     ages stored ``days_late`` from ``as_of_day``) so Home, /late, /records, and /po/{id} report
     the exact same days-late count."""
     from operating.pg import business_views as bv
@@ -1413,18 +1383,13 @@ def account_url(kind: str, handle: Optional[str] = None, chain: Optional[str] = 
 
 
 def find_url(text: Any, *, kind: Optional[str] = None, list_view: Optional[str] = None) -> Optional[str]:
-    """Records' search for a number or code a cell shows (an item, an order, a PO): the
-    records that carry it, from the one search, with the best match first."""
+    """The search (Ask, with search open on it) for a number or code a cell shows (an item, an
+    order, a PO): the records that carry it, best match first. ``kind`` and ``list_view`` are
+    kept for callers; there is no list page to narrow (owner 12-02)."""
     t = str(text).strip() if text is not None else ""
     if not t or len(t) > 80:
         return None
-    params = []
-    if kind:
-        params.append(f"kind={quote(kind, safe='')}")
-    if list_view:
-        params.append(f"list={quote(list_view, safe='')}")
-    params.append(f"q={quote(t, safe='')}")
-    return "/records?" + "&".join(params)
+    return f"/ask?find={quote(t, safe='')}"
 
 
 def _row_url(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]]) -> Optional[str]:
@@ -2047,12 +2012,11 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
             ))
     n, late, totals, unvalued = _open_totals(rows["supplier_open_totals"])
     listed = rows["supplier_open_pos"]
-    po_pilot = _purchase_order_bc_pilot_handles(backend, [p.get("handle") for p in listed])
     sections = [m.BizTable(key="open_orders", title="Open purchase orders", columns=[
         "PO", "Ordered", "Needed by", "Promised", "Days late", "Total"], rows=[[
             _t(p, "po_number", account_url("purchase_order", p.get("handle"))),
             _d(p, "order_date"), _d(p, "requested_date"), _d(p, "promised_date"),
-            m.BizCell(number=clean_number_text(d_late)) if (d_late := _purchase_order_live_days_late(p, po_pilot)) is not None else m.BizCell(),
+            m.BizCell(number=clean_number_text(d_late)) if (d_late := _purchase_order_live_days_late(p)) is not None else m.BizCell(),
             _m(p, "total")] for p in listed], total=n,
         note=_orders_note(n, late, totals, unvalued, len(listed)))]
     sections.append(_owed(rows["supplier_owed"], "What we owe them"))
@@ -2309,6 +2273,18 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         live_po_days = _purchase_order_live_days_late(h)
         if live_po_days is not None:
             facts.append(m.BizFact(label="Days late", value=m.BizCell(number=clean_number_text(live_po_days))))
+        closed_by = _PO_CLOSED_BY.get(h.get("status_reason") or "") \
+            if h.get("status") == "closed" else None
+        if closed_by is not None:
+            # a copy's header can still say B.Order (FileMaker leaves it stale) or Draft (BC's
+            # posting): the page says what closed the order beside the status
+            facts.append(m.BizFact(label="Closed because", value=m.BizCell(text=closed_by)))
+        if h.get("copy_statuses") is not None or _hidden(h, "copy_statuses"):
+            facts.append(m.BizFact(label="Each system says", value=_t(h, "copy_statuses")))
+        if h.get("pilot"):
+            facts.append(m.BizFact(label="Business Central pilot", value=m.BizCell(
+                text="Held in Business Central and issued by no other system: left out of "
+                     "late lists, alerts and purchase totals")))
     else:
         title = _numbered("SO", h.get("order_number"))
         party = _t(h, "customer", account_url("customer", h["customer_handle"])
@@ -2443,6 +2419,23 @@ def _cell(spec_col: Any, row: Mapping[str, Any], href: Optional[str]) -> m.BizCe
     return _t(row, name, href, enum_kind=_LIST_ENUM_COLS.get(name, ""))
 
 
+def _say_why(spec: Any, row: Mapping[str, Any], cells: list[m.BizCell]) -> None:
+    """The row's reasons in words on their cells (``ListSpec.reasons``: a status read with its
+    ``<column>_reason``), and a BC pilot row said on its status cell (``po_pilot.PILOT_WORDS``)."""
+    from operating.po_pilot import PILOT_WORDS
+    from operating.unjudged_words import reason_words
+    at = {c.name: i for i, c in enumerate(spec.columns)}
+    for col, reason_col in spec.reasons:
+        words = reason_words(row.get(reason_col))
+        if words and col in at and not cells[at[col]].hidden:
+            cells[at[col]].why = words
+    if spec.pilot and row.get("pilot") is True:
+        target = next((c for c in ("status", "verdict") if c in at), None)
+        if target is not None:
+            cell = cells[at[target]]
+            cell.why = PILOT_WORDS + (" " + cell.why if cell.why else "")
+
+
 def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mapping[str, str]] = None,
                 q: str = "", sort: str = "", direction: str = "", offset: int = 0,
                 limit: int = 25, with_filters: bool = True) -> m.RecordList:
@@ -2508,12 +2501,7 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
     raw_list = list(rows[rl.list_name(view, sort, direction)])
     non_live = (
         _sales_order_non_live_handles(backend, [r.get("handle") for r in raw_list])
-        if view == "sales_orders"
-        else (
-            _purchase_order_bc_pilot_handles(backend, [r.get("handle") for r in raw_list])
-            if view == "purchase_orders"
-            else set()
-        )
+        if view == "sales_orders" else set()
     )
     if view in ("sales_orders", "purchase_orders"):
         po_as_of_day = None
@@ -2577,7 +2565,9 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
                 (c.name for c in spec.columns if c.kind == "text" and clean_text(r.get(c.name))),
                 first,
             )
-        body.append([_cell(c, r, href if c.name == link_col else None) for c in spec.columns])
+        cells = [_cell(c, r, href if c.name == link_col else None) for c in spec.columns]
+        _say_why(spec, r, cells)
+        body.append(cells)
     offered: list[m.RecordFilter] = []
     if with_filters:
         by_col: dict[str, list[m.RecordFilterOption]] = {}
@@ -2653,7 +2643,10 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
             _t(b, "batch_code", _row_url(b, ids)),
             _t(b, "lot_number", find_url(b.get("lot_number"))), _t(b, "status", enum_kind="status"),
             _t(b, "quality_status", enum_kind="status"), _d(b, "scheduled_date"), _n(b, "planned_quantity"),
-            _n(b, "produced_quantity")] for b in batches], total=len(batches),
+            _n(b, "produced_quantity")] for b in batches],
+        # every batch that makes the item (``product_batches``: its code, or its schedule's
+        # bulk product), counted over all of them; the newest are listed
+        total=int(batches[0].get("batches") or len(batches)) if batches else 0,
         note=None if batches else "No batch on record makes this item.")]
     note = None if stock else "No source states a quantity on hand for this item."
     return m.BizPage(

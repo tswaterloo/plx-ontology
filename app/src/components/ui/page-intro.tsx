@@ -16,7 +16,6 @@ export const PAGE_INTROS = {
   "/team": "What people are working on and what waits on whom.",
   "/insights": "",
   "/artifacts": "",
-  "/records": "",
   "/orders": "Purchase orders, late first, and sales orders.",
   "/customers": "Every customer. The ones you opened lately and saved come first.",
   "/suppliers": "Every supplier. The ones you opened lately and saved come first.",

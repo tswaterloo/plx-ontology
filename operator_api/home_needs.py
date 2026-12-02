@@ -2,9 +2,13 @@
 order, alerts routed to them, and (for the owner only) new feedback and unresolved Ask/Genie
 gap alerts, merged server-side into one ranked list.
 
-Items strictly older than 90 days (by due date, or by last activity when undated) are folded into
-a separate ``older_items`` group so nothing is ever capped or dropped. Mission Control approvals
-are excluded because they are decided in Mission Control itself.
+Assist matters are placed by what the person actually does (``operating.needs_rank``, owner
+12-02): what to act on now, ranked by the learned share of asks they act on; waits only once a
+nudge is due; quiet, answered-on or handled items in ``older_items`` ("Older, maybe done");
+recurring Planner series and app or bulk notices in ``recurring_items``; not-due-yet items in
+``later_items``. Alerts and late orders fold by age (``split_older``), as does any matter that
+could not be placed (said on the work part). Nothing is capped or dropped. Mission Control
+approvals are excluded because they are decided in Mission Control itself.
 """
 from __future__ import annotations
 
@@ -47,7 +51,9 @@ SOURCE_WORDS = {
     "pos": "POs",
     "feedback": "Feedback",
     "gaps": "Gaps",
+    "pricing": "Pricing to review",
     "system": "System",
+    "projects": "Projects",
 }
 # guard-ok: display labels for typed kind values; no meaning is guessed from these words.
 KIND_WORDS = {
@@ -165,9 +171,6 @@ FINANCIALS_BADGES = {
     "negative_margin": "Negative margin",
     "margin_erosion": "Margin erosion",
 }
-_BELOW_COST_PCT_RE = re.compile(r"\bpaid\s+(\d+(?:\.\d+)?)\s*%\s+of\s+cost\b", re.IGNORECASE)
-COST_SUSPECT_PCT = 20.0   # >5x revenue (matches operating.pg.alerts.COST_WRONG_TIMES)
-COST_VERIFY_PCT = 50.0    # >2x revenue: flag unit cost check so staff are not misled
 DEMAND_DROP_MIN_BASELINE = Decimal("15000")   # annual baseline floor (matches operating.pg.alerts.DEMAND_MIN_BASELINE)
 DEMAND_DROP_MIN_AMOUNT = Decimal("2500")      # 90-day shortfall floor (matches operating.pg.alerts.DEMAND_MIN_DROP)
 _POSSESSIVE_SPACE_RE = re.compile(r"\s+(['\u2019]s)\b")
@@ -382,6 +385,9 @@ def _object_type_of(value: Any) -> str:
     return head if sep and rest else ""
 
 
+_MC_APPROVAL_NAMES = frozenset({MC_APPROVAL_EVENT, "job_approval", "approval_request"})
+
+
 def _mc_approval_matter(item: Mapping[str, Any]) -> bool:
     """True when typed facts identify a Mission Control approval. Mission Control approvals are
     decided in Mission Control and stay out of Workbench Home lists."""
@@ -391,7 +397,8 @@ def _mc_approval_matter(item: Mapping[str, Any]) -> bool:
         refs.extend(detail.get("records") or ())
     if any(_object_type_of(ref) == MC_APPROVAL_TYPE for ref in refs):
         return True
-    return MC_APPROVAL_EVENT in (
+    candidates = (
+        item.get("autopilot"),
         item.get("event_type"),
         item.get("alert_kind"),
         item.get("kind"),
@@ -399,13 +406,15 @@ def _mc_approval_matter(item: Mapping[str, Any]) -> bool:
         detail.get("alert_kind"),
         detail.get("autopilot"),
     )
+    return any(str(c or "").strip().lower() in _MC_APPROVAL_NAMES for c in candidates)
 
 
 def _mc_approval_alert(item: Any) -> bool:
     """The same typed exclusion for a briefing item."""
     return (
-        str(getattr(item, "event_type", "")) == MC_APPROVAL_EVENT
-        or str(getattr(item, "alert_kind", "")) == MC_APPROVAL_EVENT
+        str(getattr(item, "event_type", "") or "").strip().lower() in _MC_APPROVAL_NAMES
+        or str(getattr(item, "alert_kind", "") or "").strip().lower() in _MC_APPROVAL_NAMES
+        or str(getattr(item, "autopilot", "") or "").strip().lower() in _MC_APPROVAL_NAMES
         or str(getattr(item, "object_type", "")) == MC_APPROVAL_TYPE
         or _object_type_of(getattr(item, "object_id", "")) == MC_APPROVAL_TYPE
     )
@@ -458,6 +467,10 @@ def _matter_kind(item: Mapping[str, Any]) -> str:
         return "routine"
     if detail.get("alert"):
         return "alert"
+    if isinstance(detail.get("check"), Mapping):
+        # a record check (``operating.assist_record_checks``): its step is the check's own
+        # (Prepare update, Chase, Forward it), never a reply to a thread it has none of
+        return "task"
     if item.get("next_act") in REPLY_ACTS or item.get("body"):
         return "reply"
     return "task"
@@ -488,16 +501,6 @@ def _matter_action(item: Mapping[str, Any], kind: str) -> tuple[str, str]:
     if item.get("next_act") == "system_write":
         return "do", "Enter it"
     return "do", "Do it"
-
-
-def _below_cost_pct(text: str) -> Optional[float]:
-    m_pct = _BELOW_COST_PCT_RE.search(text or "")
-    if not m_pct:
-        return None
-    try:
-        return float(m_pct.group(1))
-    except ValueError:
-        return None
 
 
 def _item_section_and_badge(
@@ -964,9 +967,9 @@ def _clean_waiting_title_and_line(
         person = None
     m = _WAIT_TITLE_RE.match((title or "").strip())
     if not m:
-        extracted = _extract_waiting_counterpart(title) or _extract_waiting_counterpart(body)
-        if not person and extracted and not _is_reader_self(extracted, reader_tokens):
-            person = clean_person(extracted) or extracted
+        # a title that is not a wait's own ("Waiting for X") is a mail subject, and so may the line
+        # be: no person is read out of them ("Re: URGENT ..." read as a person "Re", 12-02); the
+        # person is the wait's counterpart or recipient from the data, else none
         if _is_reader_self(person, reader_tokens):
             person = None
         who = person or ""
@@ -1142,9 +1145,10 @@ def _matter_item(
                 to_person = cand
                 break
         hint_clean = person_hint if not _is_reader_self(person_hint, reader_tokens) else None
-        title_who = _extract_waiting_counterpart(
-            _WAIT_TITLE_RE.match(title).group(1) if _WAIT_TITLE_RE.match(title) else title
-        )
+        # the person waited on comes from the wait's own title ("Waiting for X: ..."), never from a
+        # mail subject shown as the title ("Re: URGENT ..." read as a person "Re", 12-02 measure)
+        own_wait = next((t for t in (title, str(item.get("summary") or "")) if _WAIT_TITLE_RE.match(t)), "")
+        title_who = _extract_waiting_counterpart(_WAIT_TITLE_RE.match(own_wait).group(1)) if own_wait else ""
         if _is_reader_self(title_who, reader_tokens):
             title_who = ""
         sender_fallback = (
@@ -1156,6 +1160,11 @@ def _matter_item(
         person = counterpart_clean or to_person or (clean_person(title_who) if title_who else None) or hint_clean or sender_fallback or None
     else:
         person = raw_person or person_hint or None
+        if _is_reader_self(person, reader_tokens):
+            # who asked is never the reader on their own list (12-02)
+            other = clean_person(item.get("counterpart")) or (
+                person_hint if not _is_reader_self(person_hint, reader_tokens) else None)
+            person = other or None
 
     is_hold = section == "holds" or bool(_HOLD_TITLE_PREFIX_RE.match(title))
     hold_impact: Optional[str] = None
@@ -1164,15 +1173,20 @@ def _matter_item(
 
     raw_due_at = item.get("due_at")
     effective_due_at = raw_due_at
-    if raw_due_at and (item.get("kind_of_matter") == "conversation" or kind in ("reply", "waiting")):
+    if raw_due_at:
         due_dt = _moment(raw_due_at)
         basis_dt = _moment(item.get("basis_at"))
         opened_dt = _moment(item.get("opened_at") or item.get("created_at"))
         ref_dt = max((t for t in (basis_dt, opened_dt) if t is not None), default=None)
-        if due_dt is not None and ref_dt is not None and (
-            due_dt.date() < ref_dt.date() or (ref_dt - due_dt) > timedelta(hours=12)
-        ):
-            effective_due_at = None
+        if due_dt is not None and ref_dt is not None:
+            if item.get("kind_of_matter") != "task" and due_dt < ref_dt - timedelta(days=1):
+                effective_due_at = None
+            elif (
+                (item.get("kind_of_matter") == "conversation" or kind in ("reply", "waiting"))
+                and (due_dt.date() < ref_dt.date() or (ref_dt - due_dt) > timedelta(hours=12))
+                and not (ref_dt - due_dt <= timedelta(days=1) and "overdue" in f"{title} {raw_summary}".lower())
+            ):
+                effective_due_at = None
 
     is_commitment = _is_commitment_matter(item)
     if is_commitment:
@@ -1328,27 +1342,6 @@ def _alert_item(item: m.BriefingItem) -> m.HomeNeedItem:
         explicit_section=str(item.section or "") or None,
     )
     state = "unverified" if item.carried else "open"
-    if event_type == "price_below_cost":
-        pct = _below_cost_pct(summary)
-        if pct is not None and pct < COST_SUSPECT_PCT:
-            amount = None
-            badge = "Verify unit cost"
-            if state == "open":
-                state = "uncertain"
-            sanity = (
-                "Booked cost is over 5x revenue; verify unit cost and unit of measure before "
-                "treating as margin loss."
-            )
-            ask = f"{sanity} {ask}" if ask else sanity
-        elif pct is not None and pct < COST_VERIFY_PCT:
-            badge = "Verify unit cost"
-            sanity = "Booked cost is over 2x revenue; verify unit cost before treating as margin loss."
-            if "unit cost" not in line.lower() and "unit cost" not in (ask or "").lower():
-                ask = f"{sanity} {ask}" if ask else sanity
-        elif item.amount_suspect:
-            badge = "Verify unit cost"
-            if state == "open":
-                state = "uncertain"
     alert_links: list[m.HomeNeedLink] = []
     if item.open_url:
         alert_links.append(
@@ -1566,7 +1559,7 @@ def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] =
     an automated Microsoft / Teams / Planner notification, an agent self-notification,
     an automated IT / system monitoring alert, an HR-withheld placeholder, or a stale legacy
     zombie task/wait."""
-    from operating.assist_readings import is_automated_system_alert
+    from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
     from operating.assist_waits import is_agent_notification
     from operating.pg.alerts import (
         REPLY_ALERT_NAMES,
@@ -1583,14 +1576,20 @@ def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] =
         message=item.get("message") or "",
     ):
         return True
+    has_actionable = bool(item.get("body") or item.get("options") or item.get("jobs"))
+    if not has_actionable:
+        raw_title = str(item.get("subject") or item.get("summary") or "").strip()
+        raw_note = str(item.get("note") or item.get("message") or "").strip()
+        if raw_title.lower() in ("prepared for you:", "prepared for you") or (not raw_title and not raw_note):
+            return True
+        if is_noop_model_summary(item.get("summary")) or is_noop_model_summary(item.get("note")):
+            return True
     if is_agent_notification(
         item.get("summary") or "",
         item.get("note") or "",
         item.get("message") or "",
         item.get("subject") or "",
     ):
-        return True
-    if _is_legacy_zombie_matter(item, now=now):
         return True
     detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
     alert_ref = str(detail.get("alert") or "")
@@ -1709,6 +1708,8 @@ def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
     from . import feedback as fb
     if fb.owner_open(getattr(reader, "session", None)):
         return "owner"
+    if fb.has_full_read_access(getattr(reader, "session", None)):
+        return "executive"
     matched = _matched_staff_rows(backend, reader)
     if not matched:
         return None
@@ -1773,7 +1774,7 @@ def _reader_broadcast_scopes(backend: Any, reader: Any) -> frozenset[str]:
     - Unmatched fixture readers (no staff row) keep all scopes so isolated tests stay intact."""
     from operating import autopilot_roster as roster
     from . import feedback as fb
-    if fb.owner_open(getattr(reader, "session", None)):
+    if fb.owner_open(getattr(reader, "session", None)) or fb.has_full_read_access(getattr(reader, "session", None)):
         return ALL_BROADCAST_SCOPES
     idents = _reader_identities(reader)
     if not idents:
@@ -1942,13 +1943,82 @@ def _matters(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNee
         )
         for i in raw
     ]
-    return rows, _part(
+    raw_status = str(got.get("status") or "failed")
+    raw_note = str(got.get("reason") or "")
+    if raw_status == "not_connected" or "plx." in raw_note.lower():
+        raw_note = "Open work is temporarily unavailable; please try again shortly."
+    horizon = None
+    if rows:
+        rows, unplaced, horizon = _place_matters(backend, raw, rows)
+        if unplaced:
+            raw_status = "partial" if raw_status == "ok" else raw_status
+            raw_note = "; ".join(x for x in (raw_note, unplaced) if x)
+    part = _part(
         "work",
-        str(got.get("status") or "failed"),
+        raw_status,
         total=len(rows),
-        note=str(got.get("reason") or ""),
+        note=raw_note,
         as_of=got.get("as_of"),
     )
+    if horizon is not None:
+        part = part.model_copy(update={"horizon_days": horizon[0], "horizon_basis": horizon[1]})
+    return rows, part
+
+
+def _place_matters(backend: Any, raw: list[Mapping[str, Any]], rows: list[m.HomeNeedItem]
+                   ) -> tuple[list[m.HomeNeedItem], str, Optional[tuple[Optional[float], str]]]:
+    """Each matter row placed by what its owner actually does, as the matters cycle placed it
+    (``operating.needs_rank.store`` into ``assist.matter_places``: the API's role may not read
+    the readings, actions and matters placement reads, 12-02 live: InsufficientPrivilege, every
+    row fell back to age). A matter newer than the last placement is "now", said in its reason.
+    When the placements cannot be read the rows come back unplaced and that is said (the age
+    fold then applies, as a fallback, ``split_older``). No pool: the store read the rows came
+    from needs the same pool, so live this is unreachable with rows; logged."""
+    from operating import needs_rank as nr
+    from . import assist_routes as routes
+    pool = routes._pool(backend)
+    if pool is None:
+        LOG.info("home needs: no Assist pool; %d matter rows ordered by age", len(rows))
+        return rows, "", None
+    owner_of = {str(i.get("item_id") or ""): str(i.get("owner") or "").strip().lower() for i in raw}
+    promise = {str(i.get("item_id") or "") for i in raw if _is_commitment_matter(i)}
+    try:
+        with pool.connection() as pg:
+            places, horizons = nr.read_places(pg, [r.matter_id for r in rows if r.matter_id],
+                                              sorted({o for o in owner_of.values() if o}))
+    except Exception as exc:  # noqa: BLE001 - said on the part; the rows stand, ordered by age
+        LOG.warning("home needs: matter placement unread (%s)", type(exc).__name__, exc_info=True)
+        return rows, "the ranking by your history could not be read now; listed by age instead", None
+    last = max((p.placed_at for p in places.values() if p.placed_at is not None), default=None)
+    out: list[m.HomeNeedItem] = []
+    missing = 0
+    for row in rows:
+        p = places.get(row.matter_id or "")
+        if p is None:
+            basis = _moment(row.basis_at)
+            if last is None or basis is None or basis <= last:
+                missing += 1                  # not placed and not new: ordered by age, said below
+                out.append(row)
+                continue
+            # made since the cycle last placed: new, so in front, and said
+            p = nr.StoredPlace("now", 0.0, "", ["new since the list was last ranked"], "", None)
+        upd: dict[str, Any] = {"group": p.group, "score": round(p.score, 6), "rank_reasons": p.reasons}
+        if not row.person and p.asker_name and row.kind != "waiting":
+            # who asked, from the asking message itself (its sender as staff or party, by name)
+            upd["person"] = clean_person(p.asker_name) or None
+        if p.step == "chase":
+            upd["action"], upd["action_label"] = "check", f"Chase {row.person}" if row.person else "Chase"
+        elif p.step in nr.STEP_WORDS and (row.matter_id or "") not in promise:
+            # the step the ask needs (needs_rank.step_of); a promise keeps its "Commitment" label
+            upd["action_label"] = nr.STEP_WORDS[p.step]
+        out.append(row.model_copy(update=upd))
+    counts: dict[str, int] = {}
+    for o in owner_of.values():
+        if o in horizons:
+            counts[o] = counts.get(o, 0) + 1
+    main_owner = max(counts, key=lambda o: counts[o]) if counts else ""   # the reader's own list
+    note = (f"{missing} of your items are not ranked by your history yet; listed by age" if missing else "")
+    return out, note, horizons.get(main_owner)
 
 
 def _late_all(backend: Any, reader: Any, *, stale: bool = False) -> list[m.LatePo]:
@@ -2156,12 +2226,17 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
     failures: list[str] = []
     now = _et_now()[0]
     scopes = _reader_broadcast_scopes(backend, reader)
-    SKIP_ALERT_EVENTS = frozenset({LATE_PO_EVENT, MC_APPROVAL_EVENT, "needs_my_reply", "reply_owed"})
+    # pricing findings are Insights alerts, not asks (owner 12-02): never part of Needs you
+    SKIP_ALERT_EVENTS = frozenset({LATE_PO_EVENT, MC_APPROVAL_EVENT, "needs_my_reply", "reply_owed"}) | PRICING_EVENTS
 
     def _allowed_alert(item: Any) -> bool:
         explicit = _explicitly_addressed_to_reader(item, reader)
         if not explicit and _demand_drop_below_floor(item):
             return False
+        if _item_section_and_badge(event_type=str(item.event_type or "") or None,
+                                   alert_kind=str(item.alert_kind or "") or None,
+                                   explicit_section=str(item.section or "") or None)[0] == "pricing":
+            return False   # a pricing finding is an Insights alert, not an ask (owner 12-02)
         scope = _alert_broadcast_scope(item)
         if not scope or scope in scopes:
             return True
@@ -2275,6 +2350,22 @@ def _feedback(backend: Any, reader: Any, store: Any) -> tuple[list[m.HomeNeedIte
         [_feedback_item(viewer.entry(r)) for r in rows],
         _part("feedback", "ok", total=len(rows)),
     )
+
+
+def _projects(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeedPart]:
+    """Projects someone passed to this reader that they have not taken up (``/projects``)."""
+    store = getattr(backend, "projects_store", None)
+    if store is None:
+        return [], _part("projects", "off", total=0, note="projects are not served here")
+    rows = []
+    for p in store.passed_to(backend, reader):
+        last = (p.get("handoff_log") or [{}])[-1]
+        rows.append(m.HomeNeedItem(
+            id=f"project:{p['id']}", kind="task", source="projects", source_label=SOURCE_WORDS["projects"],
+            title=p["title"], line=last.get("note") or "Passed to you: take it up or pass it on.",
+            person=clean_person(last.get("actor")), basis_at=_iso(last.get("at")), action="do",
+            action_label="Open project", href=f"/ask?find={quote(p['title'], safe='')}", rank=1))
+    return rows, _part("projects", "ok", total=len(rows))
 
 
 def _gaps(reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeedPart]:
@@ -2628,6 +2719,9 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
     def key(row: m.HomeNeedItem) -> tuple:
         due = _moment(row.due_at)
         basis = _moment(row.basis_at) or datetime.min.replace(tzinfo=timezone.utc)
+        if row.group in ("now", "waiting") and row.score is not None:
+            # an Assist matter: by the learned weight of what its owner acts on (needs_rank.place)
+            return (2, -row.score, 0.0, -basis.timestamp(), row.title.lower(), row.id)
         if _is_null_order_number_item(row):
             return (5, -basis.timestamp(), -float(impact(row)), -basis.timestamp(), row.title.lower(), row.id)
         due_day = due.date() if due else None
@@ -2676,7 +2770,7 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
 
     rows = sorted(rows, key=key)
     return [
-        row.model_copy(update={"rank": n, "rank_reasons": reasons(row)})
+        row.model_copy(update={"rank": n, "rank_reasons": row.rank_reasons if row.group else reasons(row)})
         for n, row in enumerate(rows, 1)
     ]
 
@@ -2948,6 +3042,7 @@ _PART_PREFIX = {
     "alerts": "alert:",
     "feedback": "feedback:",
     "gaps": "gap:",
+    "projects": "project:",
 }
 
 
@@ -2963,6 +3058,7 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
         ("alerts", lambda: _alerts(backend, reader)),
         ("feedback", lambda: _feedback(backend, reader, feedback_store)),
         ("gaps", lambda: _gaps(reader)),
+        ("projects", lambda: _projects(backend, reader)),
     )
     with ThreadPoolExecutor(max_workers=len(reads), thread_name_prefix="home-needs") as pool:
         running = {name: pool.submit(read) for name, read in reads}
@@ -3003,8 +3099,17 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
         ]
     else:
         deduped = all_deduped
-    current, older = split_older(deduped, now=now)
+    # Assist matters are placed by what the person does (``_place_matters``); the rest (alerts,
+    # late orders, pricing, and any matter that could not be placed, said on its part) by age
+    placed = [r for r in deduped if r.group]
+    current, older = split_older([r for r in deduped if not r.group], now=now)
+    current += [r for r in placed if r.group in ("now", "waiting")]
+    older += [r for r in placed if r.group == "older"]
+    recurring = sorted((r for r in placed if r.group == "recurring"),
+                       key=lambda r: (r.title.lower(), r.due_at or r.basis_at or ""))
+    later = sorted((r for r in placed if r.group == "later"), key=lambda r: (r.due_at or "", r.id))
     rows, older_rows = rank(current, now=now), rank(older, now=now)
+    work = next((p for p in parts if p.source == "work"), None)
 
     def facets(field: str, words: Mapping[str, str]) -> list[m.HomeNeedFacet]:
         counts: dict[str, int] = {}
@@ -3048,6 +3153,12 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
         older_total=len(older_rows),
         older_items=older_rows,
         older_after_days=STALE_ALERT_DAYS,
+        horizon_days=round(work.horizon_days, 2) if work and work.horizon_days is not None else None,
+        horizon_basis=work.horizon_basis if work else None,
+        recurring_total=len(recurring),
+        recurring_items=recurring,
+        later_total=len(later),
+        later_items=later,
         sources=facets("source", SOURCE_WORDS),
         kinds=facets("kind", KIND_WORDS),
         people=people,

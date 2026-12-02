@@ -17,64 +17,19 @@ describe("AskCommandBar", () => {
       }),
     );
 
-    await userEvent.click(screen.getByTestId("ask-mode-builder"));
-    expect(onChange).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        mode: "builder",
-      }),
-    );
+    // owner 12-02: Builder ran as Deep plus a wording line; Fast as Auto: neither is offered
+    expect(screen.queryByTestId("ask-mode-builder")).toBeNull();
+    expect(screen.queryByTestId("ask-mode-fast")).toBeNull();
+    await userEvent.click(screen.getByTestId("ask-mode-action"));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "action" }));
   });
 
-  it("opens slash popover, filters with fuzzy text, and selects command with keyboard", async () => {
-    const onChange = vi.fn();
-    const onSelectCommand = vi.fn();
-    render(
-      <AskCommandBar
-        value={DEFAULT_OPTIONALITY_STATE}
-        onChange={onChange}
-        onSelectCommand={onSelectCommand}
-      />,
-    );
-
-    await userEvent.click(screen.getByTestId("slash-menu-trigger"));
-    const filterInput = await screen.findByTestId("slash-filter-input");
-    await userEvent.type(filterInput, "excel{Enter}");
-
-    expect(onSelectCommand).toHaveBeenCalledWith(expect.objectContaining({ id: "excel" }));
-    expect(onChange).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mode: "builder",
-        format: "table",
-      }),
-    );
-  });
-
-  it("filters playbooks by department, applies a skill chip, and clears it", async () => {
-    let current: AskOptionalityState = { ...DEFAULT_OPTIONALITY_STATE };
-    const onSelectSkill = vi.fn();
-    const { rerender } = render(
-      <AskCommandBar
-        value={current}
-        onChange={(next) => {
-          current = next;
-        }}
-        onSelectSkill={onSelectSkill}
-      />,
-    );
-
-    await userEvent.click(screen.getByTestId("skills-menu-trigger"));
-    await userEvent.click(screen.getByTestId("skill-dept-quality"));
-    const qualityHoldBtn = await screen.findByTestId("skill-option-quality-hold-release");
-    await userEvent.click(qualityHoldBtn);
-
-    expect(onSelectSkill).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "quality-hold-release", department: "quality" }),
-    );
-
-    rerender(<AskCommandBar value={current} onChange={(next) => { current = next; }} />);
-    expect(screen.getByTestId("active-skill-chip")).toHaveTextContent(
-      DEPARTMENT_SKILLS.find((s) => s.id === "quality-hold-release")!.title,
-    );
+  it("offers no slash-command or Playbooks menu, even when the box starts with / (owner 12-02)", async () => {
+    render(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={vi.fn()} inputText="/ex" />);
+    expect(screen.queryByTestId("slash-menu-trigger")).toBeNull();
+    expect(screen.queryByTestId("skills-menu-trigger")).toBeNull();
+    expect(screen.queryByTestId("slash-command-popover")).toBeNull();
+    expect(screen.queryByTestId("skills-popover")).toBeNull();
   });
 
   it("toggles individual MCP sources and supports presets without allowing zero sources", async () => {
@@ -90,10 +45,14 @@ describe("AskCommandBar", () => {
     );
 
     await userEvent.click(screen.getByTestId("mcp-sources-trigger"));
-    expect(screen.getByTestId("mcp-sources-trigger")).toHaveTextContent("Sources 8/8");
+    expect(screen.getByTestId("mcp-sources-trigger")).toHaveTextContent("Sources 4/4");
+    expect(screen.queryByTestId("sources-preset-analytics")).toBeNull();
 
-    await userEvent.click(screen.getByTestId("sources-preset-analytics"));
-    expect(state.sources).toEqual(["erp", "portal", "genie_mcp"]);
+    // the records choice is one store on the server: unticking it drops every id that maps to it
+    await userEvent.click(screen.getByTestId("mcp-source-records"));
+    expect(state.sources).toEqual(["mail", "teams", "sharepoint"]);
+    await userEvent.click(screen.getByTestId("mcp-source-records"));
+    expect([...state.sources].sort()).toEqual(["erp", "genie_mcp", "mail", "meetings", "mission_control", "portal", "sharepoint", "teams"]);
 
     await userEvent.click(screen.getByTestId("format-menu-trigger"));
     await userEvent.click(screen.getByTestId("format-option-timeline"));
@@ -108,10 +67,12 @@ describe("AskCommandBar", () => {
     const onChange = vi.fn();
     render(<AskCommandBar value={customState} onChange={onChange} />);
 
-    await userEvent.click(screen.getByTestId("ask-mode-fast"));
+    // Fast ran exactly like Auto ("Instant lookup" took 217 s in the 12-01 walk): not offered
+    expect(screen.queryByTestId("ask-mode-fast")).toBeNull();
+    await userEvent.click(screen.getByTestId("ask-mode-deep"));
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        mode: "fast",
+        mode: "deep",
         sources: ["erp", "mail"],
       }),
     );
@@ -123,28 +84,6 @@ describe("AskCommandBar", () => {
         sources: ["erp", "mail"],
       }),
     );
-  });
-
-  it("auto-opens slash popover when composer begins with /, stays closed after Escape on further typing, and resets on fresh /", async () => {
-    const onChange = vi.fn();
-    const { rerender } = render(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={onChange} inputText="/ex" />);
-
-    expect(await screen.findByTestId("slash-command-popover")).toBeInTheDocument();
-    const options = screen.getAllByRole("option");
-    expect(options[0]).toHaveTextContent("/excel");
-
-    await userEvent.keyboard("{Escape}");
-    expect(screen.queryByTestId("slash-command-popover")).not.toBeInTheDocument();
-
-    // Continuing to type must NOT re-open the dismissed slash popover
-    rerender(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={onChange} inputText="/exc" />);
-    expect(screen.queryByTestId("slash-command-popover")).not.toBeInTheDocument();
-
-    // Clearing the box resets dismissal and clears stale filter text
-    rerender(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={onChange} inputText="" />);
-    rerender(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={onChange} inputText="/" />);
-    expect(await screen.findByTestId("slash-command-popover")).toBeInTheDocument();
-    expect(screen.getByTestId("slash-filter-input")).toHaveValue("");
   });
 
   it("raises open top-slot popover wrapper above bottom slot (z-50 vs z-10) and opens bottom-slot Brief popover upward", async () => {
@@ -160,11 +99,7 @@ describe("AskCommandBar", () => {
     const bottomBar = screen.getByTestId("ask-command-bar-bottom");
     expect(bottomBar.className).toContain("z-10");
 
-    // Opening Playbooks raises top bar to z-50 so bottom Brief pill cannot bleed through.
-    await userEvent.click(screen.getByTestId("skills-menu-trigger"));
-    expect(topBar.className).toContain("z-50");
-    expect(bottomBar.className).toContain("z-10");
-    expect(screen.getByTestId("skills-popover").className).toContain("z-50");
+    expect(topBar.className).not.toContain("z-50");
 
     // Opening Brief in bottom slot raises bottom bar to z-50 and opens upward (bottom-full).
     await userEvent.click(screen.getByTestId("format-menu-trigger"));
@@ -198,12 +133,12 @@ describe("AskCommandBar", () => {
     await userEvent.click(screen.getByTestId("tools-attach-btn"));
     expect(onAttach).toHaveBeenCalledTimes(1);
 
-    // Open Tools -> Sources -> Core ERP narrows sources and shows unobtrusive badge
+    // Open Tools -> Sources -> untick Mail narrows sources and shows unobtrusive badge
     await userEvent.click(screen.getByTestId("ask-tools-trigger"));
     await userEvent.click(screen.getByTestId("mcp-sources-trigger"));
-    await userEvent.click(screen.getByTestId("sources-preset-analytics"));
-    expect(state.sources).toEqual(["erp", "portal", "genie_mcp"]);
-    expect(screen.getByTestId("active-sources-badge")).toHaveTextContent("Sources 3/8");
+    await userEvent.click(screen.getByTestId("mcp-source-mail"));
+    expect(state.sources).not.toContain("mail");
+    expect(screen.getByTestId("active-sources-badge")).toHaveTextContent("Sources 3/4");
     expect(screen.getByTestId("ask-tools-active-dot")).toBeInTheDocument();
 
     // Go back to Tools -> Format -> Table shows unobtrusive format badge

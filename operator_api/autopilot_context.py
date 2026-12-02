@@ -511,11 +511,17 @@ class Lookup:
             # ``lead``: a prepared session's person block, appended to the system prompt (the
             # cached prefix: tools, then this, identical for all of the person's matters)
             extra_args=["--system-prompt", said + ("\n\n" + lead if lead else "")])
-        # the Ask's prompt asks for plx.legs and {{...}} references: the session gets the
-        # legs tool, its tools print references before they act, its text is printed
+        # the Ask's prompt asks for plx.legs, plx.read_document, and {{...}} references: the
+        # session gets the legs tool, ACL-gated plx.read_document (when reads=True), and its
+        # tools print references before they act, then its final text is printed
         given = session_tools(tools)
+        doc_read_extra = (
+            [_session_read_document_tool(self.state, host, owner)]
+            if reads and callable(getattr(host, "call", None))
+            else []
+        )
         session.local_tools = {**(getattr(session, "local_tools", None) or {}),
-                               **{t.spec["name"]: t for t in [*given, *extra_tools]}}
+                               **{t.spec["name"]: t for t in [*given, *doc_read_extra, *extra_tools]}}
         import time
         started = time.monotonic()
         try:
@@ -533,15 +539,35 @@ class Lookup:
         looked = [str(e.get("result")) for e in ran.events
                   if e.get("type") == "tool_call" and e.get("name") in simple_ask.TOOLS
                   and not e.get("is_error") and e.get("result") is not None]
-        # the cost the model reported and every tool call the session made, for the caller that
-        # began a trace (``operating.session_trace``: a prepared session's run row and its reads)
-        from operating import session_trace
-        session_trace.note(
-            (ran.usage or {}).get("cost_usd_estimate"),
-            [{"tool": e.get("name"), "arguments": e.get("arguments"),
-              "failed": bool(e.get("is_error"))}
-             for e in ran.events if e.get("type") == "tool_call"], ran.usage)
+        note_session(ran)
         return session_text(ran), looked
+
+
+def note_session(ran: Any) -> None:
+    """The cost the model reported and every tool call the session made, for the caller that
+    began a trace (``operating.session_trace``: a prepared session's run row and its reads).
+    The model writes the short refs its results showed (``open_refs``) and a ref means
+    something only inside its session, so the calls are kept with the full handles and the
+    refs go to the caller, which writes the handles into what it keeps."""
+    import json
+    from operating import open_refs, session_trace
+    refs: dict[str, str] = {}
+    for e in ran.events:
+        if e.get("type") == "tool_call" and e.get("result") is not None:
+            open_refs.handles_in(json.dumps(e["result"], default=str), refs)
+    # the gate's own map: it saw every result whole, where a long result's copy in the events
+    # may be cut by the client (live 12-01: 7 mail refs of one Assist job resolved to nothing
+    # and every load of it asked /api/source for them three times, 404 each)
+    gate_refs = (getattr(ran, "agent", None) or {}).get("refs")
+    if isinstance(gate_refs, dict):
+        for ref, handle in gate_refs.items():
+            if open_refs.is_ref(ref) and isinstance(handle, str) and open_refs.short(handle) == ref:
+                refs.setdefault(ref, handle)
+    session_trace.note(
+        (ran.usage or {}).get("cost_usd_estimate"),
+        [{"tool": e.get("name"), "arguments": open_refs.resolved(e.get("arguments"), refs),
+          "failed": bool(e.get("is_error"))}
+         for e in ran.events if e.get("type") == "tool_call"], ran.usage, refs)
 
 
 def session_tools(tools: Sequence[Any] = ()) -> list[Any]:
@@ -550,6 +576,66 @@ def session_tools(tools: Sequence[Any] = ()) -> list[Any]:
     (``ask_refs.rendering``): one prompt, one renderer."""
     from . import ask_refs, simple_ask
     return [simple_ask.legs_tool(), *(ask_refs.rendering(t) for t in tools)]
+
+
+class _SessionDocBackend:
+    """Minimal read-only backend adapter so Assist sessions get the exact same ACL-gated,
+    people-exclusion-gated ``plx.read_document`` tool as Ask without bypassing any door."""
+
+    def __init__(self, state: Path, host: Any) -> None:
+        self._state = Path(state)
+        self.sharepoint_capture_dir = self._state / "sharepoint-capture"
+        self.mail_capture_dir = self._state / "mail-capture"
+        self.prepared_doc_read = None
+        self.prepared_mail_attachment = None
+        self._host = host
+
+    def _host_opens(self, _reader: Any, citation: str) -> bool:
+        try:
+            got = self._host.call("plx.open", {"citation": citation})
+        except Exception:  # noqa: BLE001 - fail closed on any host error
+            return False
+        return isinstance(got, Mapping) and "error" not in got
+
+    def _pw_file(self, _reader: Any, _file_id: str) -> None:
+        return None
+
+    def _pw_doc_bytes(self, reader: Any, citation: str) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._pw_doc_bytes(self, reader, citation)  # type: ignore[arg-type]
+
+    def _pw_doc_text(self, reader: Any, citation: str) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._pw_doc_text(self, reader, citation)  # type: ignore[arg-type]
+
+    def _pw_mail_attachment(self, reader: Any, citation: str) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._pw_mail_attachment(self, reader, citation)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _pw_withheld(text: str, guard: Any) -> Optional[str]:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._pw_withheld(text, guard)
+
+    def _instruct_guard(self) -> Any:
+        try:
+            from integrations import people_exclusion as pe
+            guard = pe.PeopleExclusion.from_env(os.environ)
+            if hasattr(pe, "with_state_directory"):
+                guard = pe.with_state_directory(guard, self._state)
+        except Exception:  # noqa: BLE001 - fail closed when exclusion cannot load
+            return None
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
+        return guard
+
+
+def _session_read_document_tool(state: Path, host: Any, owner: str) -> Any:
+    """Bind ``plx.read_document`` for an Assist session using its own ACL-gated ``host``."""
+    from types import SimpleNamespace
+    from . import doc_read_tool
+    reader = SimpleNamespace(key=f"assist:{str(owner or '').lower()}", email=str(owner or ""))
+    return doc_read_tool.tool(_SessionDocBackend(state, host), reader)
 
 
 def session_text(ran: Any) -> str:

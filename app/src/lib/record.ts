@@ -329,25 +329,29 @@ function supplierHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   const blocked = isBlocked(get(f, "blocked"));
   const balance = get(f, "balance", "balance_due");
   const currency = get(f, "currency");
-  const pos = related(obj, /^PurchaseOrder$/);
+  const pos = supplierPos(obj);
   const lateRows = (obj.late_lines ?? []).filter((l) => l.days_late !== 0);
   const days = /Late by (\d+) days/i.exec(obj.status?.text ?? "")?.[1];
   const lateN = new Set(lateRows.map((l) => l.line)).size || (obj.status?.state === "late" ? 1 : 0);
   const owe = balance === undefined ? null : isZero(balance) ? `Nothing is owed to ${name}.` : `Owed to them: ${moneyText(balance, currency)}.`;
   const lead = [
     blocked ? `${name} is blocked in Business Central.` : null,
-    lateN > 0 ? `${plural(lateN, "purchase order")} ${lateN === 1 ? "is" : "are"} late${days ? `, by ${lateN === 1 ? "" : "up to "}${days} days` : ""}.` : pos.length ? `No late purchase orders. ${plural(pos.length, "order")} on record.` : null,
+    lateN > 0 ? `${plural(lateN, "purchase order")} ${lateN === 1 ? "is" : "are"} late${days ? `, by ${lateN === 1 ? "" : "up to "}${days} days` : ""}.` : pos.count ? `No late purchase orders. ${plural(pos.count, "order")} on record.` : null,
     owe,
   ]
     .filter(Boolean)
     .join(" ");
-  const lastMsg = latestMessage(obj);
+  const lastMsg = supplierLastMessage(obj);
   const stats: StatSpec[] = [
-    { label: "POs on record", value: String(pos.length) },
+    { label: "POs on record", value: pos.count === null ? "Not counted" : String(pos.count), caption: pos.caption },
     { label: "Late", value: String(lateN), status: lateN > 0 ? "late" : undefined, caption: days ? `up to ${days} days` : undefined },
   ];
   if (balance !== undefined) stats.push({ label: "Owed to supplier", value: moneyText(balance, currency) ?? balance });
-  stats.push({ label: "Last message", value: lastMsg ? formatDate(lastMsg.at, { short: true }) : "None found", caption: lastMsg?.label, source: lastMsg?.source });
+  stats.push(
+    lastMsg === "not_read"
+      ? { label: "Last message", value: "Not read", caption: "the account's mail could not be read" }
+      : { label: "Last message", value: lastMsg ? formatDate(lastMsg.at, { short: true }) : "None found", caption: lastMsg?.label, source: lastMsg?.source },
+  );
   return {
     title: name,
     subline: null,
@@ -362,6 +366,36 @@ function supplierHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
     ],
     askLabel: name,
   };
+}
+
+/**
+ * The supplier's purchase orders as its account summary counts them (`obj.supplier`: every PO
+ * placed with the account, drafts and Business Central pilot orders said beside, never the few
+ * the page lists); `count` null when the summary says they could not be counted. A page
+ * without the summary (an older page) counts the purchase orders it lists.
+ */
+export function supplierPos(obj: ObjectPage): { count: number | null; caption?: string } {
+  const s = obj.supplier;
+  if (!s) return { count: related(obj, /^PurchaseOrder$/).length };
+  if (typeof s.orders_total !== "number") return { count: null, caption: "could not be counted" };
+  const beside = [
+    s.drafts ? plural(s.drafts, "draft") : null,
+    s.pilot ? `${s.pilot} BC pilot` : null,
+  ].filter(Boolean);
+  return { count: s.orders_total, caption: beside.length ? `plus ${beside.join(" and ")}` : undefined };
+}
+
+/**
+ * The supplier's last message: the newest one the account summary finds (`obj.supplier`,
+ * every message tied to the account this reader may read), "not_read" when the summary says
+ * its mail could not be read; a page without the summary, the newest the page lists.
+ */
+export function supplierLastMessage(obj: ObjectPage): { at: string; label: string; source: Source } | "not_read" | null {
+  const s = obj.supplier;
+  if (!s) return latestMessage(obj);
+  const m = s.last_message;
+  if (m?.at && m.source) return { at: m.at, label: threadSubject(m.label), source: m.source };
+  return (s.not_established ?? []).some((n) => n.startsWith("Last message")) ? "not_read" : null;
 }
 
 function latestMessage(obj: ObjectPage): { at: string; label: string; source: Source } | null {

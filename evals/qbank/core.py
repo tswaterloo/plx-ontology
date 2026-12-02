@@ -34,6 +34,7 @@ class Family:
     grade: Callable[[list[dict[str, Any]], Mapping[str, Any]], dict[str, Any] | None]
     n: int = 45
     truth_source: str = "biz"   # biz (curated tables) or ontology (served records)
+    role: str = ""              # who asks it (evals.watch.core.ROLES); empty: the system's role
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:

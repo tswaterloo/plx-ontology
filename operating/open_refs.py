@@ -31,6 +31,7 @@ COLUMN = "handle"    # the plx.sql column whose handles get a ref
 _SHORT = re.compile(r"^([a-z][a-z-]{1,30})://r\.([a-z2-7]{10})$")
 
 
+_REF_IN_TEXT = re.compile(r"(?<![\w-])(?:%s)://r\.[a-z2-7]{10}(?![a-z2-7])" % "|".join(SCHEMES))
 _IN_TEXT = re.compile(r"(?:%s)://[A-Za-z0-9_.:/@+=!,#%%?&~-]+" % "|".join(SCHEMES))
 
 
@@ -59,6 +60,41 @@ def expand(arguments: Any, refs: Mapping[str, str]) -> Any:
         arguments = {**arguments, "citations": [refs[c] if is_ref(c) and c in refs else c
                                                 for c in many]}
     return arguments
+
+
+def handles_in(text: str, into: dict[str, str]) -> None:
+    """Every long handle ``text`` (a session's tool result) shows, under its ref, into
+    ``into`` (ref -> handle). A ref is the handle's hash (``short``), so this needs no ref
+    printed beside it: what the session saw is what its refs name."""
+    if "://" not in text:
+        return
+    for handle in set(_IN_TEXT.findall(text)):
+        if len(handle) >= MIN_CHARS and handle.split("://", 1)[0] in SCHEMES:
+            into.setdefault(short(handle), handle)
+
+
+def resolved(value: Any, refs: Mapping[str, str], unknown: list[str] | None = None) -> Any:
+    """``value`` (a session's output: a plan, a piece, its reads) with every ref it holds,
+    whole or inside a text, written as the full handle ``refs`` knows for it, so what is
+    kept opens after the session ends (a ref means something only inside its session).
+    A ref ``refs`` does not know is left as written and appended to ``unknown``."""
+    if isinstance(value, str):
+        if "://r." not in value:
+            return value
+
+        def one(match: re.Match) -> str:
+            full = refs.get(match.group(0))
+            if full is None:
+                if unknown is not None:
+                    unknown.append(match.group(0))
+                return match.group(0)
+            return full
+        return _REF_IN_TEXT.sub(one, value)
+    if isinstance(value, Mapping):
+        return {key: resolved(item, refs, unknown) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [resolved(item, refs, unknown) for item in value]
+    return value
 
 
 def short(handle: str) -> str:
@@ -150,4 +186,5 @@ class Refs:
         return result
 
 
-__all__ = ["COLUMN", "MIN_CHARS", "MOST", "Refs", "SCHEMES", "expand", "is_ref", "learn", "short"]
+__all__ = ["COLUMN", "MIN_CHARS", "MOST", "Refs", "SCHEMES", "expand", "handles_in", "is_ref",
+           "learn", "resolved", "short"]

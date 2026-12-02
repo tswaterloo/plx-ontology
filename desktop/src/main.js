@@ -193,6 +193,7 @@ function createWindow() {
       nodeIntegration: false,
       webSecurity: true,
       spellcheck: true,
+      plugins: true, // Chromium's PDF viewer: a file opened in the app (a COA, an SDS) shows in the page
       backgroundThrottling: false, // a hidden window keeps its page live: reopening is a show, not a load
       additionalArguments: [`--plx-desktop-version=${app.getVersion()}`],
     },

@@ -24,6 +24,23 @@ PY
 fi
 [ -n "$sha" ] || { echo "search_follow: empty sha" >&2; exit 2; }
 host=${SPARK_HOST:-s7d3d}
+# The Spark that runs it must hold a live, caught-up hot standby (else the run reads the box's
+# primary through a tunnel, a long read on production). SPARK_HOST is the preferred one; when its
+# standby guard fails (sb4ec's standby has been gone since 11-30) the other Spark's is tried,
+# said on stderr; if neither passes the preferred one runs and spark_run says it reads the box.
+ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
+if [ -z "${SEARCH_FOLLOW_NO_HOST_PICK:-}" ] && [ -f "$here/standby_guard.py" ]; then
+  why=$(mktemp)
+  other=s7d3d; [ "$host" = s7d3d ] && other=sb4ec
+  for cand in "$host" "$other"; do
+    if "${SEARCH_FOLLOW_SSH:-ssh}" -F "$ssh_cfg" -o BatchMode=yes -o ConnectTimeout=8 "$cand" python3 - < "$here/standby_guard.py" \
+        >/dev/null 2>"$why"; then
+      [ "$cand" = "$host" ] || echo "search_follow: $host has no usable standby, running on $cand ($(tail -1 "$why"))" >&2
+      host=$cand; break
+    fi
+  done
+  rm -f "$why"
+fi
 ship="$out/ship"
 back="$out/back"
 mkdir -p -m 700 "$out"

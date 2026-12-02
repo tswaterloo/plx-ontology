@@ -112,6 +112,19 @@ class MergeIdentities(unittest.TestCase):
         self.assertEqual(merged["V"]["days"]["2026-11-20"], {"mail_sent": 3})
         self.assertIn("W", merged)   # kept for lookups that name it, never shown
 
+    def test_a_hidden_person_is_hidden_with_every_account_of_theirs(self):
+        # 12-02 live: the owner hidden by his id, his second account (same person by these
+        # rules) stood alone as "Vince Alton" with 3 mails received and no team
+        live = {**PEOPLE, "W": {**PEOPLE["W"], "name": "Vince Alton", "name_from": "calendar"}}
+        # (hidden ids are kept lower-case, as directory object ids are)
+        for people in (PEOPLE, live):
+            self.assertEqual(tv.hidden_people([], ["V"], people, DOMAINS), {"v", "w"})
+        self.assertEqual(tv.hidden_people(["vince@1hourafter.com"], [], live, DOMAINS),
+                         {"v", "w"})
+        # nobody else is hidden with them; nothing hidden hides nobody
+        self.assertEqual(tv.hidden_people([], ["E"], live, DOMAINS), {"e"})
+        self.assertEqual(tv.hidden_people([], [], live, DOMAINS), frozenset())
+
     def test_the_live_snapshot_shape_conserves_activity(self):
         merged, _c, _m = self.merge()
         total = lambda P: sum(sum(c.values()) for p in P.values() for c in p["days"].values())

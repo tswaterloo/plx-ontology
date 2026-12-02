@@ -123,6 +123,27 @@ class OpenWork(unittest.TestCase):
         b = Backend(); b.memory.pool = None
         out = ow.call(b, Reader(), {})
         self.assertEqual(out["status"], "not_connected")
+        self.assertNotIn("plx.search", out["reason"])
+        self.assertNotIn("plx.", out["reason"])
+
+    def test_pool_falls_back_to_backend_pg_when_memory_unattached(self):
+        from operator_api import assist_routes as routes
+        fallback_pool = Pool()
+
+        class WarmBackend(Backend):
+            def __init__(self):
+                super().__init__()
+                self.memory = None
+                self.pg_dsn = "postgresql://unit-test/db"
+
+            def pg(self):
+                return fallback_pool
+
+        b = WarmBackend()
+        self.assertIs(routes._pool(b), fallback_pool)
+        out, _ = run(b, [matter(1)])
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["matters_total"], 1)
 
 
 if __name__ == "__main__":

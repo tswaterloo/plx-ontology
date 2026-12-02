@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -47,6 +48,12 @@ class FullReadGrantTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
+        # the named reader reads every mailbox (A full reader
+        # PLX_FULL_MAIL_READERS names; another's mail is their own and their reports')
+        from unittest import mock
+        listed = mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: VINCE})
+        listed.start()
+        self.addCleanup(listed.stop)
         out = self.tmp / "host"
         with contextlib.redirect_stdout(io.StringIO()):
             code = tool.main(["--out", str(out), "--reader-env", "PLX_EVAL_READER_VINCE",
@@ -77,7 +84,9 @@ class FullReadGrantTest(unittest.TestCase):
         runtime = SimpleNamespace(employee_gate=ep.EmployeeActorGate(resolver, "plx"),
                                   people_exclusion=resolver._exclusion)
         runtime._staff_item_allows = lambda *a: CaseRuntime._staff_item_allows(runtime, *a)
+        runtime._full_read_mailbox = lambda *a: CaseRuntime._full_read_mailbox(runtime, *a)
         runtime.staff_shared_mailboxes = frozenset
+        runtime.state_dir = self.tmp   # no org chart: no reports
         return CaseRuntime._employee_acl_denial(
             runtime, Actor("plx", frozenset({"employee:" + oid}), "restricted"), scheme, record)
 
@@ -225,14 +234,20 @@ class FullReadGrantTest(unittest.TestCase):
                 {k: v for k, v in self.policy_doc.items() if k != "full_read"}),
             ep.PortalAccessSnapshot(self.access), people_exclusion=PeopleExclusion([EXCLUDED]),
             full_readers=["other@example.com"])
-        for oid, resolver in ((VINCE, self.resolver()), (OTHER, listed)):
-            with self.subTest(oid=oid):
+        from unittest import mock
+        mail = {f"mail:{BOX}", f"mail-any:{BOX}+{OTHER}", f"meetings:calendar:{BOX}"}
+        for oid, resolver, full_mail in ((VINCE, self.resolver(), True), (OTHER, listed, True),
+                                         (OTHER, listed, False)):
+            with self.subTest(oid=oid, full_mail=full_mail), mock.patch.dict(
+                    os.environ, {ep.FULL_MAIL_READERS_ENV: oid if full_mail else ""}):
                 actor = Actor("plx", frozenset({"employee:" + oid}), "restricted")
                 policy = ontology_host.case_host_policy(runtime(resolver), actor, None,
                                                         audience_keys=keys)
                 self.assertTrue(policy.unrestricted)
+                # not among PLX_FULL_MAIL_READERS: every other
+                # unit still, but no other person's mailbox (own and reports' only)
                 self.assertEqual({k for k in keys if policy.may_read(actor, k)},
-                                 set(keys) - withheld)
+                                 set(keys) - withheld - (set() if full_mail else mail))
                 self.assertEqual(policy.held_markings(actor), frozenset(MARKINGS))
                 self.assertEqual(asked, [])   # not one audience read
         # a staff reader (not listed, no grant): every unit through the audiences
@@ -279,8 +294,14 @@ class FullReadGrantTest(unittest.TestCase):
         self.assertEqual(held(self.policy_doc, VINCE), ({f"mail:{BOX}"}, False))
         # a listed full reader (no declared grant) is never the owner
         unlisted = {k: v for k, v in marked.items() if k != "full_read"}
+        from unittest import mock
+        with mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: OTHER}):
+            self.assertEqual(held(unlisted, OTHER, full_readers=["other@example.com"]),
+                             ({f"mail:{BOX}"}, False))
+        # not among PLX_FULL_MAIL_READERS: another person's
+        # mailbox is not theirs (own and reports' mail only; no org chart here)
         self.assertEqual(held(unlisted, OTHER, full_readers=["other@example.com"]),
-                         ({f"mail:{BOX}"}, False))
+                         (set(), False))
         # a staff reader: neither
         self.assertEqual(held(marked, OTHER), (set(), False))
         # two grants marked owner: none is
@@ -376,6 +397,57 @@ class FullReadGrantTest(unittest.TestCase):
         # Any failure deciding the flag is no flag.
         self.assertFalse(ep.reader_unrestricted(
             SimpleNamespace(entitlement=lambda actor: 1 / 0), object()))
+
+    def test_full_mail_is_the_owner_and_the_listed_full_readers(self):
+        # Unset, the owner alone reads every mailbox; with the
+        # list naming the other two (Vince's and Rishi's kind), the owner and both
+        from unittest import mock
+        import copy
+        marked = copy.deepcopy(self.policy_doc)
+        marked["full_read"][0]["owner"] = True
+        owner_doc = copy.deepcopy(marked)
+        owner_doc["full_read"].append(dict(marked["full_read"][0], object_id=OTHER,
+                                           owner=False))          # a declared grant
+        rishi = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
+        access = json.loads(self.access.read_text("utf-8"))
+        access["users"].append(dict(access["users"][0], id="rishi",
+                                    email="rishi@example.com", entraObjectId=rishi))
+        resolver = lambda: ep.EmployeePermissionResolver(   # noqa: E731
+            ep.EmployeePermissionPolicy.from_json(owner_doc),
+            ep.PortalAccessSnapshot(self._write_access(access)),
+            people_exclusion=PeopleExclusion([EXCLUDED]), full_readers=[rishi])
+
+        def full(oid):
+            got = resolver().resolve(ep.EmployeePrincipal(TID, oid))
+            return got.unrestricted(), got.full_mail()
+
+        with mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: ""}):
+            self.assertEqual({o: full(o) for o in (VINCE, OTHER, rishi)},
+                             {VINCE: (True, True), OTHER: (True, False),
+                              rishi: (True, False)})
+        with mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: f"{OTHER},{rishi}"}):
+            self.assertEqual({o: full(o) for o in (VINCE, OTHER, rishi)},
+                             {VINCE: (True, True), OTHER: (True, True), rishi: (True, True)})
+
+    def _write_access(self, access):
+        path = self.tmp / "access-full-mail.json"
+        path.write_text(json.dumps(access), "utf-8")
+        return path
+
+    def test_a_grant_its_holder_is_not_listed_for_reads_own_mail_only(self):
+        # The same grant, its holder not in PLX_FULL_MAIL_READERS
+        # (Ricardo's kind): their own mailbox, not another person's
+        from unittest import mock
+        with mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: ""}):
+            resolver = self.resolver()
+            self.assertEqual(self.denial(resolver, VINCE, "graph-mail",
+                                         {"source_acl": mail_acl(BOX, "box@example.com")}),
+                             ep.MAILBOX_ACCESS_UNDETERMINED)
+            self.assertIsNone(self.denial(resolver, VINCE, "graph-mail",
+                                          {"source_acl": mail_acl(VINCE, "vince@example.com")}))
+            vince = resolver.resolve(ep.EmployeePrincipal(TID, VINCE))
+            self.assertTrue(vince.unrestricted())   # record access unchanged
+            self.assertFalse(vince.full_mail())
 
     def test_mail_scope_shared_only_reads_only_declared_shared_mailboxes(self):
         doc = json.loads(json.dumps(self.policy_doc))

@@ -146,8 +146,9 @@ class PageDoor(unittest.TestCase):
 
     def test_late_pos_page_without_loss_or_repeat_at_1_10_60(self):
         truth = [r[0] for r in self.truth(
-            "SELECT po_number FROM {biz}.purchase_orders WHERE verdict = 'late' "
-            "ORDER BY days_late DESC NULLS LAST, po_number, handle")]
+            "SELECT po_number FROM {biz}.purchase_orders WHERE "
+            + where_sql("late_purchase_orders")
+            + " ORDER BY days_late DESC NULLS LAST, po_number, handle")]
         for n in (1, 10, 60):
             with self.subTest(n=n):
                 self.assertEqual(self.late_list(FULL, n), truth[:n])
@@ -195,7 +196,7 @@ class PageDoor(unittest.TestCase):
         got = al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
         self.assertEqual(got[0]["status"], "ok", got)
         truth = {r[0] for r in self.truth("SELECT handle FROM {biz}.purchase_orders "
-                                          "WHERE verdict = 'late' AND days_late > 0")}
+                                          "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
         self.assertGreaterEqual(len(truth), MORE)
         for actor in (FULL, OPS, NOBODY):
             with self.subTest(actor=sorted(actor.principals)):
@@ -484,7 +485,7 @@ class PageDoor(unittest.TestCase):
     def test_home_and_late_list_numbers_are_the_truth_for_each_reader(self):
         from operator_api.serving import LATE_LIST_LIMIT
         late_all = self.truth("SELECT count(*) FROM {biz}.purchase_orders "
-                              "WHERE verdict = 'late'")[0][0]
+                              "WHERE " + where_sql("late_purchase_orders"))[0][0]
         marked = len(range(0, MORE, FINANCE_EVERY)) + 1
         with mock.patch.dict("os.environ", {"PLX_PAGES_DOOR": "1"}):
             for actor, total in ((FULL, late_all), (OPS, late_all - marked)):
@@ -718,7 +719,7 @@ class PageDoor(unittest.TestCase):
         self.assertEqual(got[0]["status"], "ok", got)
         late = {r[0]: r[1] for r in self.truth(
             "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE verdict = 'late' AND days_late > 0")}
+            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
         one = sorted(late)[0]
         with psycopg.connect(self.dsn, autocommit=True) as c:
             for rule, kind in (("lot_on_hold", "quality_hold"),
@@ -886,7 +887,7 @@ class PageDoor(unittest.TestCase):
                                owners={})[0]["status"], "ok")
         late = {r[0]: r[1] for r in self.truth(
             "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE verdict = 'late' AND days_late > 0")}
+            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
         one = sorted(late)[0]
         ago = f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - %s * interval '1 minute' " \
               "WHERE rule = 'po_late'"
@@ -1004,7 +1005,7 @@ class PageDoor(unittest.TestCase):
         al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
         late = {r[0]: r[1] for r in self.truth(
             "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE verdict = 'late' AND days_late > 0")}
+            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
         one = sorted(late)[0]
         full = self.alerts(FULL)[0]
         with psycopg.connect(self.dsn, autocommit=True) as c, \
@@ -1070,7 +1071,7 @@ class PageDoor(unittest.TestCase):
         self.assertEqual({g["status"] for g in got}, {"ok"}, got)
         late = {r[0]: r[1] for r in self.truth(
             "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE verdict = 'late' AND days_late > 0")}
+            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
         one = sorted(late)[0]
         with psycopg.connect(self.dsn, autocommit=True) as c, \
                 mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):

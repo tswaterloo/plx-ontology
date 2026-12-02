@@ -486,10 +486,13 @@ def promise_date_slip(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         trend = ("up from" if len(slips) > len(before) else
                  "down from" if len(slips) < len(before) else "the same as")
         worst = max(o[2] for o in slips)
+        # no order due before: nothing to compare with, said so (never "up from 0 of 0")
+        earlier = (f"{trend} {len(before)} of {len(prior)} in the {SLIP_DAYS} days before"
+                   if prior else f"with no order due in the {SLIP_DAYS} days before")
         summary = (f"{len(slips)} of {len(recent)} orders due in the last {SLIP_DAYS} days "
                    f"missed their promised date ({still_open} still open, "
                    f"{len(slips) - still_open} shipped late; worst {_plural(worst, 'day')}), "
-                   f"{trend} {len(before)} of {len(prior)} in the {SLIP_DAYS} days before")
+                   + earlier)
         name_row = names.get(customer)
         made = gap(
             SLIP, SLIP, customer, CUSTOMER, "promise",

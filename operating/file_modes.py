@@ -72,4 +72,14 @@ def keep_private(path: str | os.PathLike[str], mode: int) -> None:
         if current & 0o007:
             raise PermissionError(f"{p} grants others access and is not ours to change")
         return
-    os.chmod(p, want)
+    try:
+        os.chmod(p, want)
+    except PermissionError:
+        # Under systemd RestrictSUIDSGID=true, chmod() fails with EPERM whenever the
+        # mode carries S_ISGID/S_ISUID — even for a directory the process just created
+        # inside a setgid parent. Fall back to applying the owner/group/other bits
+        # without S_ISGID/S_ISUID so private stores never fail to open.
+        if is_dir and (want & (stat.S_ISGID | stat.S_ISUID)):
+            os.chmod(p, want & ~(stat.S_ISGID | stat.S_ISUID))
+        else:
+            raise

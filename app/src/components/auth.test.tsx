@@ -164,3 +164,27 @@ describe("Entra silent token failure never hangs signed-in loading", () => {
     vi.doUnmock("@/lib/msal");
   });
 });
+
+describe("a slow server is not a failed session (pagespeed 12-01)", () => {
+  it("keeps checking past the MSAL watchdog and signs in when /api/me answers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getAuthConfig.mockResolvedValue({ mode: "dev", dev_login: false });
+      let answer: (v: unknown) => void = () => undefined;
+      api.getMe.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+      function Probe() {
+        const { state } = useAuth();
+        return <span data-testid="st">{state.status}</span>;
+      }
+      render(<AuthProvider><Probe /></AuthProvider>);
+      await act(async () => {
+        vi.advanceTimersByTime(20_000);   // a stalled /api/me, well past the old 6.5 s
+      });
+      expect(screen.getByTestId("st").textContent).toBe("loading");
+      await act(async () => answer(me("ana")));
+      await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("signed-in"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -137,8 +137,7 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
     pool = routes._pool(backend)
     if pool is None:
         return {"status": "not_connected", "items": [],
-                "reason": "the Assist store is not connected here: read mail and Teams "
-                          "with plx.search"}
+                "reason": "Open work is temporarily unavailable; please try again shortly."}
     view_as = bool(getattr(getattr(reader, "session", None), "view_as", False))
     owner = False if view_as else bool(backend._apa_is_owner(reader))
     person = person.strip().lower()
@@ -177,7 +176,14 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
                 else:
                     leader = False
             if not leader:
-                flight.wait()
+                if not flight.wait(routes.FOLLOWER_WAIT_S):
+                    with _OPEN_WORK_LOCK:
+                        stale = _OPEN_WORK_CACHE.get(cache_key)
+                    if stale is not None and time.monotonic() - stale[0] < _OPEN_WORK_STALE_S:
+                        return {**stale[2], "status": "stale",
+                                "reason": "the Assist store is still being read; showing recent items"}
+                    return {"status": "unreadable", "items": [], "total": 0, "next": None, "older": 0,
+                            "reason": "the Assist store is still being read; please try again shortly"}
                 continue
             break
 
@@ -185,6 +191,7 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
     try:
         try:
             with pool.connection() as pg:
+                routes._list_read_limits(pg)
                 effective_shown = shown
                 # Operators with open assist.matter_items in Postgres see their own door-checked
                 # matters on Home Needs-you and plx.my_open_work even if they have not opted into
@@ -195,9 +202,10 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
                                      everyone=False, all_ages=True, door=routes._door(backend, reader),
                                      names_of=routes._names_of(backend))
         except Exception as exc:  # noqa: BLE001
-            if not _is_transient_pg_error(exc):
+            if not routes.list_read_failed(exc):
                 raise
-            LOG.warning("open work: matters read timed out or failed (%s)", type(exc).__name__)
+            LOG.warning("open work: matters read timed out or failed (%s)", type(exc).__name__,
+                        exc_info=not _is_transient_pg_error(exc))
             if cache_key is not None:
                 with _OPEN_WORK_LOCK:
                     stale = _OPEN_WORK_CACHE.get(cache_key)

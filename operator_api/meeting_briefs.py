@@ -30,7 +30,6 @@ from operating import briefs as br
 LOG = logging.getLogger(__name__)
 DIR = "meeting-briefs"
 REFRESH_AFTER = 30 * 60      # seconds a kept brief is served before it is prepared again
-AHEAD_EVERY = 20 * 60        # seconds between one reader's prepare-ahead passes
 
 
 def _name(text: str) -> str:

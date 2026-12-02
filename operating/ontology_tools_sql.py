@@ -226,6 +226,19 @@ def data_as_of(pg: Any) -> dict[str, Any]:
     return out
 
 
+def measure_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """``{"measure": "<id>", ...}``'s statement and catalogue entry, as the tool makes them
+    (``operating.measures.statement``): the one place a measure call's arguments become its
+    SELECT, so a kept answer names the statement its figures came from. ``ToolError`` for
+    arguments the entry does not take."""
+    from operating import measures
+    return measures.statement(args["measure"], args.get("by"), args.get("days"),
+                              args.get("compare", False), args.get("period"),
+                              args.get("against"), args.get("filter"),
+                              args.get("unusual", False), parameters=args.get("parameters"),
+                              why=args.get("why", False))
+
+
 class SqlTool:
     def __init__(self, base: Any) -> None:
         self.base = base
@@ -255,8 +268,24 @@ class SqlTool:
             # what a name names (``name_finder``): one statement over the reader's own views,
             # run as any other (same door, result id, profile and scope line)
             from operating import name_finder
+            from operating.call_phases import phase
             try:
-                found = self._call({"sql": name_finder.statement(args["names"])}, actor)
+                # each kind's matches found in its own table first (``_store_handles``),
+                # then read through the door among them: the same rows without a scan of
+                # every row behind the door (12-02: 17-18 s, 0.2 s by the tables)
+                name_finder.words(args["names"])   # refused before anything is read
+                among: Optional[dict[str, list[str]]] = {}
+                conn = self._reader(actor)[0]
+                with phase("names.candidates"):
+                    for entity in name_finder.ENTITIES:
+                        got = self._store_handles(conn, name_finder.candidates_sql(
+                            args["names"], entity[1], bv.SCHEMA), {})
+                        if got is None:
+                            among = None
+                            break
+                        among[entity[1]] = got
+                found = self._call({"sql": name_finder.statement(args["names"], among=among)},
+                                   actor)
             except name_finder.NamesInputError as exc:
                 raise ToolError("invalid_request", str(exc)) from None
             if "scope" in found:   # one statement per kind joined: the generic line would read as one filter
@@ -406,12 +435,7 @@ class SqlTool:
             made, entry = measures.forecast_statement(args["measure"], args["forecast"],
                                                       args.get("by"), args.get("filter"))
         else:
-            made, entry = measures.statement(args["measure"], args.get("by"),
-                                             args.get("days"), args.get("compare", False),
-                                             args.get("period"), args.get("against"),
-                                             args.get("filter"), args.get("unusual", False),
-                                             parameters=args.get("parameters"),
-                                             why=args.get("why", False))
+            made, entry = measure_statement(args)
         if entry.get("scope") == "full" and not self._full(actor):
             # Insights lists such a report only for the readers who see everyone
             raise ToolError("not_readable", f"{entry['id']} is for readers who see everyone")
@@ -1214,8 +1238,13 @@ class SqlTool:
         rank = {i: n for n, i in enumerate(ids, start=1)}
 
         def takable(row: Any) -> bool:
-            return row[1] not in seen and not (
-                row[0] in cs.SEARCH_ONLY and not self.base._item_allowed(actor, row[1]))
+            if row[1] in seen:
+                return False
+            if row[0] in cs.SEARCH_ONLY and not self.base._item_allowed(actor, row[1]):
+                with phase("comms.widen_file_refused"):   # counted: why a read widens again
+                    pass
+                return False
+            return True
 
         # The any-word read (no ranking) is a stream NEWEST FIRST that grows with the place
         # asked for: rows past ``room`` are a continuation (``rest``), never dropped, and the
@@ -1229,6 +1258,16 @@ class SqlTool:
                 with phase("comms.widen_sql"):
                     some, near, listed = self._comms_scoped(
                         conn, settings, lambda pg, k=k: work(pg, k), actor)
+            # the file rows' item decisions read ahead in one batch (as a page's are,
+            # ``_gated_files``), not one resolve per row in ``takable``
+            ahead = getattr(getattr(self.base, "item_gate", None), "prefetch", None)
+            files = [r[1] for r in [*some, *near] if r[0] in cs.SEARCH_ONLY and r[1] not in seen]
+            if files and callable(ahead):
+                try:
+                    with phase("comms.widen_file_prefetch"):
+                        ahead(actor, files)
+                except Exception:  # noqa: BLE001 - a read ahead decides nothing; takable asks
+                    pass
             found: dict[str, dict[str, Any]] = {}
             for at, row in enumerate(some):
                 if row[1] not in listed:   # one list on every page: a place means one row
@@ -1272,6 +1311,8 @@ class SqlTool:
                 rest["words_only"] = not ids
             if more_at is not None or exhausted or (rest is None and len(kept) >= room):
                 break
+            with phase("comms.widen_again"):   # counted: each read of the stream past the first
+                pass
             k *= 2   # the read was cut at k and nothing past the page is seen yet: read on
         return kept, how
 
@@ -1431,7 +1472,6 @@ class SqlTool:
         return out
 
     SHARED_FILES_MAX = 20
-    MAIL_ATTACHMENTS_MAX = 25
 
     def _mail_attachments(self, pg: Any, guarded: str, handle: str) -> tuple[list[dict[str, Any]], bool]:
         """The captured attachments on an email this reader may read, strictly through
@@ -1447,15 +1487,15 @@ class SqlTool:
         rows = pg.execute(
             f"SELECT handle, name, extension, content_type, size FROM {guarded}.attachments "
             "WHERE handle >= %(lo)s AND handle < %(hi)s "
-            "ORDER BY name, handle LIMIT %(n)s",
+            "ORDER BY name, handle",
             {
                 "lo": base + "#attachment=",
                 "hi": base + "#attachment>",
-                "n": self.MAIL_ATTACHMENTS_MAX + 1,
             },
         ).fetchall()
-        truncated = len(rows) > self.MAIL_ATTACHMENTS_MAX
-        rows = rows[:self.MAIL_ATTACHMENTS_MAX]
+        # every attachment of the message, no cut (owner 11-23: nothing Ask reads is cut;
+        # the 25-attachment cut went 12-02): ``truncated`` stays in the contract, False
+        truncated = False
         return ([
             {
                 "citation": ah,
@@ -1822,6 +1862,46 @@ class SqlTool:
                 "label candidates unavailable, reading every label: %s", (str(e).splitlines() or [""])[0])
             return None
 
+    def _label_handles(self, conn: Any, pattern: str, type_: Optional[str] = None
+                       ) -> "list[str] | None":
+        """The handles of every record whose label matches the ILIKE ``pattern`` (and of
+        ``type_``), read from the store's own records table by its label index
+        (``_store_handles``): the chain read then reads those records through the reader's
+        door by handle (12-02: a record card's start read 30-41 s of its 34-44 s scanning
+        every record through the door; 0.2 s by the index)."""
+        sql = (f"SELECT DISTINCT r.handle FROM {bv.SCHEMA}.records r WHERE r.label ILIKE %(p)s "
+               + ("AND r.type = %(t)s " if type_ else "") + "AND r.handle IS NOT NULL")
+        return self._store_handles(conn, sql, {"p": pattern, "t": type_})
+
+    def _store_handles(self, conn: Any, sql: str, params: Mapping[str, Any]
+                       ) -> "list[str] | None":
+        """The first column of ``sql`` read from the store's own tables (as the comms and
+        records searches read their indexes), in a read-only transaction of its own, never
+        returned to the caller: candidates a statement then reads THROUGH the reader's door
+        by handle. Why: a guarded view is a security barrier and ILIKE is not leakproof, so
+        a text match through it is never pushed to an index and scans every row. Every match
+        is read (no cap). None: the read failed (logged; the caller then reads through the
+        door alone, as before)."""
+        import psycopg
+        try:
+            with _lent(conn) as pg:
+                kept = (pg.isolation_level, pg.read_only)
+                try:
+                    pg.read_only = True
+                    with pg.transaction():
+                        pg.execute("SELECT set_config('statement_timeout', '0', true), "
+                                   "set_config('search_path', 'pg_catalog', true)")
+                        return [r[0] for r in pg.execute(sql, params)]
+                finally:
+                    if not pg.closed and pg.info.transaction_status == 0:
+                        pg.isolation_level, pg.read_only = kept
+        except (psycopg.Error, ToolError) as e:
+            import logging
+            logging.getLogger(__name__).warning(
+                "store candidates unavailable, reading through the door alone: %s",
+                (str(e).splitlines() or [""])[0])
+            return None
+
     # ------------------------------------------------------------------ query
 
     def _read(self, conn: Any, scope: Any, sql: str, actor: Any) -> dict[str, Any]:
@@ -1853,7 +1933,8 @@ class SqlTool:
                 # a view whose rows carry a mark it does not mask: no wait ends that
                 raise ToolError("not_ready", f"{', '.join(refused)} cannot be read here "
                                 "yet", "use plx.search")
-            (plan,) = pg.execute("EXPLAIN (FORMAT JSON) " + wrapped).fetchone()
+            with phase("sql.plan"):
+                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) " + wrapped).fetchone()
             plan = plan if isinstance(plan, list) else json.loads(plan)
             cost = float(plan[0]["Plan"]["Total Cost"])
             # every reader reads as an analyst at a psql prompt does (owner 11-22: the same
@@ -1862,13 +1943,17 @@ class SqlTool:
             # box's few slots for those (``_costly_slot``)
             if cost > MAX_COST:
                 _costly_slot(pg)
-            cols, rows, stopped, profile = _fetch(pg, sql)
-            return (cols, rows, stopped, _built(pg, views), _visible(pg, views, cols, rows),
-                    profile, data_as_of(pg))
+            with phase("sql.fetch"):
+                cols, rows, stopped, profile = _fetch(pg, sql)
+            with phase("sql.visible"):
+                seen = _visible(pg, views, cols, rows)
+            return (cols, rows, stopped, _built(pg, views), seen, profile, data_as_of(pg))
 
         def lineage(pg: Any, got: Any) -> list[dict[str, Any]]:
-            return _sources(pg, got[4])
+            with phase("sql.lineage"):
+                return _sources(pg, got[4])
 
+        from operating.call_phases import phase
         while True:
             try:
                 (cols, rows, stopped, built, _seen, profile, read_at), sources = self._scoped(
@@ -1876,7 +1961,8 @@ class SqlTool:
                 break
             except _NoSlot:
                 # the slot wait holds no pooled connection: the try's transaction ended
-                time.sleep(FULL_COSTLY_POLL_SECONDS)   # queued behind the box's slots, never refused
+                with phase("sql.slot_wait"):
+                    time.sleep(FULL_COSTLY_POLL_SECONDS)   # queued behind the box's slots, never refused
         # per view read, per column, how many rows the reader may read hold a value it
         # may not (they read NULL there), from ``class_counts`` when its door was decided
         withheld = {v: dict(door.decided["withheld"][v]) for v in views
@@ -1993,11 +2079,7 @@ class SqlTool:
     def _full(self, actor: Any) -> bool:
         """Whether ``actor`` is a full reader (``people_excluded.full_reader``): its door
         also holds the classes only a full reader holds (``access_classes.FULL_KEY``)."""
-        from operating.pg import people_excluded
-        try:
-            return bool(people_excluded.full_reader(self.base, actor))
-        except Exception:  # noqa: BLE001 - undecidable: not a full reader (fail closed)
-            return False
+        return full_record_reader(self.base, actor)
 
     def _described_only(self, what: Any) -> dict[str, Any]:
         """``describe`` under a read ceiling: the views' meanings, never a sample row or
@@ -2448,12 +2530,27 @@ def reader_door(base: Any, actor: Any) -> Door:
     """The door of what ``base`` (the host's ``OntologyTools``) grants ``actor`` under its
     policy now, decided in the reading transaction (``scoped_read``): the one place a
     reader's scope for the business views is computed (``plx.sql`` and ``plx.page``)."""
+    return Door(reader_grant(base._scope(actor, base.clock()),
+                             full=full_record_reader(base, actor)))
+
+
+def full_record_reader(base: Any, actor: Any) -> bool:
+    """Whether ``actor``'s door holds the full readers' classes (``access_classes.
+    FULL_KEY``: records of systems that are not business systems, links learned from their
+    evidence): a full reader whose item gate decides by the people-exclusion set
+    (``people_excluded.full_reader``), or one whose policy is unrestricted but whose mail
+    is scoped (Full record access, mail of their own and their
+    reports'), whose gate is the runtime's. Every such class also names the record's own
+    audience key, so a record read out of mail stays its mailbox's (the policy grants a
+    scoped reader no other person's ``mail:`` and no ``mail-any:`` key). Undecidable:
+    False (fail closed)."""
     from operating.pg import people_excluded
     try:
-        full = bool(people_excluded.full_reader(base, actor))
+        if people_excluded.full_reader(base, actor):
+            return True
+        return getattr(getattr(base, "policy", None), "unrestricted", False) is True
     except Exception:  # noqa: BLE001 - undecidable: not a full reader (fail closed)
-        full = False
-    return Door(reader_grant(base._scope(actor, base.clock()), full=full))
+        return False
 
 
 def _decide(pg: Any, grant: Grant) -> dict[str, Any]:
@@ -2630,6 +2727,7 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     the rows the reader's settings hold; a statement that set the role back is refused."""
     import psycopg
 
+    from operating.call_phases import phase
     from operating.crypto import comms
     from operating.pg import rls
     role = sql_views.PAGE_ROLE if person else sql_views.ROLE
@@ -2646,7 +2744,8 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
         with pg.transaction():
             settings: dict[str, str] = {}
             if door is not None:
-                door.decided = _decide(pg, door.grant)
+                with phase("door.decide"):   # the door's own time on the call's record
+                    door.decided = _decide(pg, door.grant)
                 settings.update(door.decided["settings"])
             settings.update(extra or {})
             settings.update(keyed)
@@ -2677,7 +2776,8 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                                (rls.UNITS_SETTING, units, reader))
                     settings[rls.UNITS_SETTING] = units
                     names.append(rls.UNITS_SETTING)
-            got = work(pg)
+            with phase("door.read"):
+                got = work(pg)
             row = pg.execute(
                 "SELECT current_user, current_setting('transaction_read_only'), "
                 + ", ".join("current_setting(%s, true)" for _ in names),

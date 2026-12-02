@@ -124,18 +124,76 @@ def visible_one(queue: Queue, item_id: str, *, reader: str, may_read: Callable[[
     return item if may_show(item, may_read=may_read, held=set(held), refused=refused, cited=cited) else None
 
 
+def audiences_readable(audiences: Iterable[Any], may_read: Callable[[str], bool]) -> bool:
+    """True when a reader satisfies an item's audience list (fail closed).
+
+    Non-mail audiences (Teams chats, Mission Control scopes, record audiences) are
+    conjunctive: every one must be readable. ``mail:*`` audiences on an email record
+    represent the set of participating mailboxes (any participant may read the email,
+    matching ``biz.emails.audience_keys`` overlap semantics), so at least one ``mail:*``
+    audience must be readable. Individual cited handles are still checked one-by-one by
+    ``decide(cited)`` in ``may_show`` so no unreadable mail handle can pass."""
+    mail_auds: list[str] = []
+    other_auds: list[str] = []
+    for a in audiences:
+        if isinstance(a, str) and a.startswith("mail:"):
+            mail_auds.append(a)
+        else:
+            other_auds.append(a)
+    if other_auds and not all(may_read(a) for a in other_auds):
+        return False
+    if mail_auds and not any(may_read(a) for a in mail_auds):
+        return False
+    return True
+
+
+def citations_readable(
+    cited: Sequence[str],
+    refused: Any,
+    *,
+    mail_handle_groups: Optional[Sequence[Sequence[str]]] = None,
+) -> bool:
+    """True when every cited source is readable by this reader (fail closed).
+
+    When ``mail_handle_groups`` is provided (one handle list per email reading, holding
+    each participating mailbox's Graph copy of that same message), a reader satisfies an
+    email reading if at least one of its mailbox copies is allowed (``refused[h] is None``).
+    Every reading group must have at least one allowed handle, and every cited handle
+    outside those email groups (Teams chats, ERP/BC/Portal records, legacy items) must
+    individually be allowed."""
+    if not cited:
+        return True
+    if not isinstance(refused, Mapping):
+        return False
+    groups = [
+        [str(h) for h in g if h]
+        for g in (mail_handle_groups or ())
+        if isinstance(g, (list, tuple)) and any(g)
+    ]
+    if not groups:
+        return all(h in refused and refused[h] is None for h in cited)
+    for grp in groups:
+        if not any(h in refused and refused[h] is None for h in grp):
+            return False
+    grouped = {h for grp in groups for h in grp}
+    return all(h in refused and refused[h] is None for h in cited if h not in grouped)
+
+
 def may_show(item: Mapping[str, Any], *, may_read: Callable[[str], bool], held: Iterable[str],
              refused: Any, cited: Sequence[str]) -> bool:
-    """The door for one item (a queue item or an Assist matter): every audience readable,
-    every marking held, and every cited handle decided readable (``refused`` maps each
+    """The door for one item (a queue item or an Assist matter): audiences readable,
+    every marking held, and every cited source decided readable (``refused`` maps each
     handle to None); anything else, or anything undecidable, is not shown (fail closed)."""
     try:
-        if not all(may_read(a) for a in item["audiences"]):
+        if not audiences_readable(item["audiences"], may_read):
             return False
         if not set(item["markings"]) <= set(held):
             return False
-        return not cited or (isinstance(refused, Mapping) and all(
-            h in refused and refused[h] is None for h in cited))
+        return citations_readable(
+            cited,
+            refused,
+            mail_handle_groups=item.get("mail_handle_groups"),
+        )
     except Exception:  # noqa: BLE001 - an undecidable item is not shown, said in the log
         LOG.warning("an item's door could not be decided: not shown", exc_info=True)
         return False

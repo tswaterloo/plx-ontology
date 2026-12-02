@@ -197,7 +197,7 @@ function SuggestionDraftStudio({
   const headline = suggestionHeadline(s).replace(/\s{2,}/g, " ").trim();
   const href =
     safeHref(s.subject?.open_url) ??
-    (s.subject?.type && s.subject?.object_id ? objectHref(s.subject.type, s.subject.object_id) : "/records");
+    (s.subject?.type && s.subject?.object_id ? objectHref(s.subject.type, s.subject.object_id) : "/assist");
   const eta = etaBadge(s.eta);
   const lateTag = extractDaysLate(headline);
   const evidence = evidenceBadgeOf(s);

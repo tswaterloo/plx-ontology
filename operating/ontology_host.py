@@ -660,6 +660,11 @@ def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
         if entitlement is None or entitlement.unrestricted() is not True:
             return None
         is_owner = entitlement.owner() is True   # the excluded people's units: its alone
+        # Mail: every mailbox for a full-mail reader; another full reader's own, their
+        # reports' and the staff shared ones (their record
+        # access is unchanged). None: no mailbox (the exclusion cannot decide).
+        from .employee_mail_audience import ALL, mail_reach
+        reach = mail_reach(runtime, entitlement)
     except Exception:  # noqa: BLE001 - undecidable: decided as for anyone
         return None
     guard = getattr(runtime, "people_exclusion", None)
@@ -668,12 +673,20 @@ def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
     # ``meetings:plan:*``, is never a pattern); every other family by its wildcard.
     families = ({k.partition(":")[0] for k in keys if ":" in k} | set(_FULL_READ_FAMILIES)) \
         - {_MEETINGS[:-1]}
+    if reach != ALL:
+        # a scoped full reader: mailbox by mailbox below; a record seen through several
+        # mailboxes (``mail-any:``) is granted to none of them (fail closed)
+        families -= {"mail", "mail-any"}
     grants: dict[str, frozenset[str]] = {f"{f}:*": principals for f in sorted(families) if f}
     from integrations.capture_meetings import EVENT_KIND, TASK_KIND, TRANSCRIPT_KIND
     kinds = {"calendar": EVENT_KIND, "plan": TASK_KIND, "organizer": TRANSCRIPT_KIND}
     for key in keys:
         if key.startswith("mail:"):
             owner = key[len("mail:"):]
+            if reach != ALL and not (isinstance(reach, frozenset)
+                                     and owner.strip().lower() in reach):
+                grants[key] = frozenset()
+                continue
         elif key.startswith(_MEETINGS):
             part, _, owner = key[len(_MEETINGS):].partition(":")
             kind = kinds.get(part)
@@ -688,6 +701,12 @@ def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
                 continue   # not a meetings unit: never granted
             if kind is TASK_KIND:
                 grants[key] = principals   # a plan: its item gate decides each task
+                continue
+            if reach != ALL and not (isinstance(reach, frozenset)
+                                     and owner.strip().lower() in reach):
+                # a calendar or an organizer's transcripts are their mailbox's: within a
+                # scoped full reader's mail reach only
+                grants[key] = frozenset()
                 continue
         else:
             continue

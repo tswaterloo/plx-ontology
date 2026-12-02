@@ -129,7 +129,8 @@ class Directory:
     list is dropped)."""
 
     def __init__(self, addresses: Mapping[str, str],
-                 aliases: Optional[Mapping[str, Mapping[str, str]]] = None) -> None:
+                 aliases: Optional[Mapping[str, Mapping[str, str]]] = None,
+                 domains: Optional[Iterable[str]] = None) -> None:
         self.addresses = {str(a).strip().lower(): str(o).lower()
                           for a, o in addresses.items() if _OID.match(str(o).lower())}
         self.oids = frozenset(self.addresses.values())
@@ -142,7 +143,12 @@ class Directory:
         for address, oid in self.addresses.items():
             local[_norm(address.split("@")[0])].add(oid)
         self._local = {k: next(iter(v)) for k, v in local.items() if len(v) == 1 and k}
-        self.domains = frozenset(a.rsplit("@", 1)[1] for a in self.addresses if "@" in a)
+        # our own domains: the ones colleagues' mailboxes are at (``domains``, from the
+        # capture's mailboxes), never a B2B guest's home domain the tenant listing also names
+        # (gmail.com, a customer's): a sender there is an outside party, not an undecidable
+        # colleague. Without the mailboxes' own, every listed address's domain (as before).
+        own = frozenset(str(d).strip().lower() for d in domains or () if str(d).strip())
+        self.domains = own or frozenset(a.rsplit("@", 1)[1] for a in self.addresses if "@" in a)
 
     def resolve(self, system: str, value: Any) -> tuple[Optional[str], str]:
         """(object id or None, basis): ``object_id``, ``address`` or ``alias`` when
@@ -288,10 +294,12 @@ def directory_from_state(state_dir: Path, aliases: Optional[Path] = None) -> Dir
     from integrations.capture_org import current_rows as org_current_rows
     from integrations.people_exclusion import mail_capture_directory, mail_capture_listing
     addresses: dict[str, str] = {}
+    mailbox_domains: set[str] = set()
     for oid, upn, identities in mail_capture_directory(state_dir) or ():
         for value in (upn, *identities):
             if isinstance(value, str) and "@" in value:
                 addresses[value.lower()] = oid
+                mailbox_domains.add(value.lower().rsplit("@", 1)[1])
     for address, oid, kind in mail_capture_listing(state_dir) or ():
         if kind == "user" and oid:
             addresses.setdefault(address.lower(), oid)
@@ -310,7 +318,7 @@ def directory_from_state(state_dir: Path, aliases: Optional[Path] = None) -> Dir
         merged.setdefault("portal", {}).update(portal_ids)
     for system, table in load_aliases(aliases).items():
         merged.setdefault(system, {}).update(table)
-    return Directory(addresses, merged)
+    return Directory(addresses, merged, mailbox_domains)
 
 
 # --------------------------------------------------------------------------- folding

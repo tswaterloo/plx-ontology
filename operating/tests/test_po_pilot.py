@@ -1,7 +1,7 @@
 """One definition of a BC pilot purchase order and one cost-sanity rule: every late-PO check,
-the late list, the sidebar's late by supplier and the supplier lead-time tile use the same
-SQL fragment (never a filter of their own), and the price alerts' cost guard is the one
-the margin measures use."""
+the late list, the sidebar's late by supplier, the supplier page and the supplier lead-time
+tile read the view's pilot column through the late measure or the one SQL fragment (never a
+filter of their own), and the price alerts' cost guard is the one the margin measures use."""
 from __future__ import annotations
 
 import json
@@ -11,49 +11,56 @@ from pathlib import Path
 
 from operating import page_reads as pr
 from operating.pg import alerts
-from operating.po_pilot import bc_pilot_po_sql, is_bc_pilot_po
+from operating.measures import where_sql
+from operating.po_pilot import bc_pilot_po_sql
 
 ROOT = Path(__file__).resolve().parents[2]
-SYSTEMS = ["bc", "portal", "filemaker", "sage"]
-
-
-def holders():
-    out = [None, ""]
-    for mask in range(1, 16):
-        out.append(",".join(s for i, s in enumerate(SYSTEMS) if mask >> i & 1))
-    return out
-
-
 class PilotPurchaseOrder(unittest.TestCase):
-    def test_the_rule_in_words(self):
-        """Only a BC-only order is a pilot one; any other system holding it makes it count
-        (PO 106001, held by BC and the Portal, is a late PO the PO view shows)."""
-        for held, pilot in (("bc", True), ("bc,portal", False), ("portal", False),
-                            ("sage", False), ("filemaker,portal", False),
-                            ("bc,filemaker,portal", False), ("bc,sage", False), (None, False),
-                            ("", False)):
-            self.assertIs(is_bc_pilot_po(held), pilot, held)
+    def test_the_rule_is_the_view_column(self):
+        """One definition: the purchase order view's pilot column (``pilot_po``); every SQL
+        reader asks it through the one fragment."""
+        self.assertEqual(bc_pilot_po_sql("p"), "coalesce((to_jsonb(p) ->> 'pilot')::boolean, false)")
+        self.assertEqual(bc_pilot_po_sql(),
+                         "coalesce((to_jsonb(purchase_orders) ->> 'pilot')::boolean, false)")
 
-    def test_the_sql_agrees_with_the_python_rule_for_every_set_of_holders(self):
-        sql = bc_pilot_po_sql("p")
-        self.assertEqual(sql, "(coalesce(p.source_systems, '') = 'bc')")
-        for held in holders():
-            self.assertIs((held or "") == "bc", is_bc_pilot_po(held), held)
-
-    def test_every_late_po_check_and_the_lead_time_tile_use_the_one_fragment(self):
+    def test_every_late_po_read_leaves_pilot_orders_out(self):
+        """Served 12-01: BC's test PO100109 and BC 106001 were Home's late POs and drew a
+        chase draft to the real supplier. The late measure leaves pilot orders out by default,
+        and every late read (the po_late alert, Home's and the review's late lists, the
+        supplier page) counts with it or the fragment."""
+        measures = json.loads((ROOT / "operating/measures.json").read_text())["measures"]
+        by = {m["id"]: m for m in measures}
+        for mid in ("late_purchase_orders", "purchases_ordered", "purchase_orders_placed"):
+            params = {p["id"]: p for p in by[mid].get("parameters") or ()}
+            self.assertEqual((params["bc_pilot"]["excludes_where"], params["bc_pilot"]["default"]),
+                             ("pilot", False), mid)
+        for mid in ("po_count_and_value_by_supplier", "open_alerts_by_person"):
+            self.assertIn("NOT coalesce(pilot, false)", by[mid]["sql"], mid)
+            self.assertNotIn("source_systems", by[mid]["sql"].split("late_po AS")[-1], mid)
+        late = where_sql("late_purchase_orders")
+        self.assertIn("NOT (pilot)", late)
+        self.assertIn(late, alerts.RULES["po_late"].select)
         for rule in ("po_due", "po_undated"):
-            self.assertIn(bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)
-        # Genuinely overdue BC-only POs (e.g. PO100109) are INCLUDED in po_late and late PO reads
-        self.assertNotIn("NOT " + bc_pilot_po_sql(), alerts.RULES["po_late"].select)
-        for name in ("late_po_count", "late_po_list", "late_po_suppliers"):
-            self.assertNotIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
-        for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
-            self.assertNotIn("NOT " + bc_pilot_po_sql("p"), pr.QUERIES[name].sql, name)
-            self.assertIn(bc_pilot_po_sql("p"), pr.QUERIES[name].sql, name)
+            self.assertIn("NOT " + bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)
+        for name in ("late_po_count", "late_po_list", "late_po_suppliers",
+                     "alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
+            self.assertIn(late, pr.QUERIES[name].sql, name)
+        for name in ("supplier_open_pos", "supplier_open_totals"):
+            self.assertIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
+        self.assertIn(where_sql("purchases_ordered"), pr.QUERIES["supplier_buys_years"].sql)
+
+    def test_the_lead_time_tile_reads_every_linked_receipt(self):
+        """The tile read Receipt.receives links, which FileMaker receipts' POs never matched
+        (its note: "FileMaker receipts carry no PO link yet"): it reads the receipts view's
+        po_handle, pilot POs and receipts left out."""
         tiles = json.loads((ROOT / "operator_api/insights_builtin.json").read_text())["insights"]
-        lead = next(t for t in tiles if t["id"] == "supplier_lead_time")["sql"]
-        self.assertIn(bc_pilot_po_sql("p"), lead)
-        self.assertNotIn("source_systems IS DISTINCT FROM", lead)
+        lead = next(t for t in tiles if t["id"] == "supplier_lead_time")
+        self.assertIn("FROM receipts r JOIN purchase_orders p ON p.handle = r.po_handle",
+                      lead["sql"])
+        self.assertIn("NOT " + bc_pilot_po_sql("p"), lead["sql"])
+        self.assertIn("NOT coalesce(r.pilot, false)", lead["sql"])
+        self.assertNotIn("record_links", lead["sql"])
+        self.assertNotIn("no PO link", lead["about"])
 
 
 class CostSanity(unittest.TestCase):
@@ -84,3 +91,52 @@ class CostSanity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PilotColumnBeforeTheViewsRebuild(unittest.TestCase):
+    """Review 12-02: deploys apply migrations but never rebuild the views, and every late
+    list, alert and PO measure reads purchase_orders.pilot. Migration 0095 makes the column
+    exist on the served tables and in the door's guarded views (as built before it, without
+    pilot), backfilled by the earlier rule, so nothing errors between deploy and rebuild."""
+
+    def test_the_migration_adds_pilot_to_the_tables_and_the_door_views(self):
+        import dataclasses
+        import re as re_
+        import psycopg
+        from operating.pg import business_views as bv
+        from operating.pg import door
+        from operating.tests import pg_testdb
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(open(bv.MIGRATION, encoding="utf-8").read())
+            c.execute("CREATE SCHEMA IF NOT EXISTS biz_sql")
+            for table in ("purchase_orders", "purchase_order_lines"):
+                old = bv.VIEWS[table]
+                old = dataclasses.replace(old, cols=[x for x in old.cols if x.name != "pilot"])
+                cols = ", ".join(f'"{n}" {k}' for n, k in bv.columns(old))
+                c.execute(f"CREATE TABLE biz.{table} ({cols})")
+                c.execute(door.view_ddl(c, old, "biz", "biz_sql"))
+            for h, held in (("a", "bc"), ("b", "bc,portal"), ("c", None)):
+                c.execute("INSERT INTO biz.purchase_orders (handle, source_systems, access_class,"
+                          " col_class, ai_ok) VALUES (%s, %s, 0, 0, true)", (h, held))
+                c.execute("INSERT INTO biz.purchase_order_lines (handle, po_handle, access_class,"
+                          " col_class, ai_ok) VALUES (%s, %s, 0, 0, true)", ("l" + h, h))
+            path = ROOT / "operating/pg/migrations/0095_purchase_orders_pilot.sql"
+            for _ in range(2):   # applied twice: the second run changes nothing
+                c.execute(path.read_text(encoding="utf-8"))
+            got = dict(c.execute("SELECT handle, pilot FROM biz.purchase_orders").fetchall())
+            self.assertEqual(got, {"a": True, "b": False, "c": False})
+            lines = dict(c.execute("SELECT po_handle, pilot FROM biz.purchase_order_lines").fetchall())
+            self.assertEqual(lines, got)
+            for table in ("purchase_orders", "purchase_order_lines"):
+                cols = [r[0] for r in c.execute(
+                    "SELECT attname FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0 "
+                    "AND NOT attisdropped ORDER BY attnum", (f"biz_sql.{table}",))]
+                self.assertEqual(cols.count("pilot"), 1, (table, cols))
+                opts = c.execute("SELECT reloptions FROM pg_class WHERE oid = %s::regclass",
+                                 (f"biz_sql.{table}",)).fetchone()[0]
+                self.assertIn("security_barrier=true", opts)
+                # the guarded view still filters by class (its WHERE kept)
+                self.assertTrue(re_.search(r"access_class", c.execute(
+                    "SELECT pg_get_viewdef(%s::regclass)", (f"biz_sql.{table}",)).fetchone()[0]))

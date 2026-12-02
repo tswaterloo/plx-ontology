@@ -303,6 +303,9 @@ def _drop_dependents(write: Any, name: str, schema: str | None) -> None:
         _drop_attachments(write, schema)
     if name in comms_findings.SOURCES:
         comms_findings.drop_view(write, schema)
+    if name == "emails":   # a PO's lifecycle steps are shown only where their mail is
+        from operating import purchasing_events
+        purchasing_events.drop_view(write, schema)
     if name in teams_file_links.SOURCES:
         teams_file_links.drop_view(write, schema)
 
@@ -327,6 +330,12 @@ def _findings(write: Any, schema: str | None) -> None:
             comms_findings.create_view(write, schema)
     except Exception as exc:  # noqa: BLE001 - no findings view; the swap goes on
         print(f"comms findings view not made: {type(exc).__name__}", file=sys.stderr)
+    from operating import purchasing_events
+    try:   # the PO lifecycle steps read from mail: the same rule, the same fail-closed
+        with write.transaction():
+            purchasing_events.create_view(write, schema)
+    except Exception as exc:  # noqa: BLE001 - no events view (none is read); the swap goes on
+        print(f"po events view not made: {type(exc).__name__}", file=sys.stderr)
 
 
 def ensure(write: Any, schema: str | None = None) -> None:

@@ -136,12 +136,16 @@ export function JobCard({
   const card = useProblemSlot();
   const parsedNote = noteParts(item.note ?? "");
   const [subjectLine, summary, message, noteText] = saidOnce([item.subject ?? "", item.summary ?? "", item.message ?? "", parsedNote.text]);
-  const headline = summary || subjectLine;
-  const subHeader = summary && subjectLine ? subjectLine : "";
+  const firstTodo = item.todos?.find((t) => (t.what ?? "").trim())?.what ?? "";
+  const happenedSubject = (item as { happened?: { subject?: string | null } }).happened?.subject ?? "";
+  const cleanSummary = cleanHeadline(summary);
+  const cleanSubj = cleanHeadline(subjectLine);
+  const headline = cleanSummary || cleanSubj || cleanHeadline(firstTodo) || cleanHeadline(happenedSubject);
+  const subHeader = cleanSummary && cleanSubj && cleanSummary !== cleanSubj ? cleanSubj : "";
 
   if (detail) {
     const senderInfo = formatSender(item.sender);
-    const title = cleanHeadline(headline || item.subject || senderInfo.name || "Prepared change");
+    const title = headline || cleanHeadline(item.subject) || senderInfo.name || "Prepared change";
     const hasJobs = (item.jobs ?? []).length > 0;
     return (
       <li

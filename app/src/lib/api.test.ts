@@ -795,16 +795,17 @@ describe("round-2 fetch deduplication and early-read preservation", () => {
         return json({ views: [], rows: [], total: 0, facets: {} });
       }),
     );
-    prefetchRouteData("/records");
+    prefetchRouteData("/quality");
     await settle();
     expect(seen.map((s) => s.url)).toEqual(
-      expect.arrayContaining([
-        "/api/records/views",
-        "/api/records/list?view=purchase_orders&q=&offset=0&facets=true",
-      ]),
+      expect.arrayContaining(["/api/records/list?view=batches&q=&offset=0&facets=true&sort=realized_date&direction=desc"]),
     );
     expect(seen.every((s) => s.ahead === "1")).toBe(true);
-    expect(peekSessionFresh("/api/records/views")).toBeDefined();
+    // the Records list pages are gone (owner 12-02): their address reads nothing ahead
+    seen.length = 0;
+    prefetchRouteData("/records");
+    await settle();
+    expect(seen).toHaveLength(0);
 
     // Respect Save-Data browser signal
     const origConn = (navigator as unknown as { connection?: unknown }).connection;

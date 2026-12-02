@@ -1639,7 +1639,7 @@ class BriefsMixin:
                 getattr(reader.session, "principals", ()) or ()))))
         snap = snapshot(self._team_file()) if hasattr(self, "_team_file") else None
         hidden = hidden_people(_listed(HIDDEN_ENV), _learned_owners(owners_file),
-                               (snap or {}).get("people"))
+                               (snap or {}).get("people"), (snap or {}).get("domains") or ())
 
         def excluded(oid: str) -> bool:   # the owner is counted in no people view
             return oid in hidden or guard(oid)
@@ -1946,41 +1946,6 @@ class BriefsMixin:
                 for oid in todo:
                     inflight.discard((reader.key, oid))
 
-    def prepare_day_ahead(self, reader: Reader, model: m.UpcomingMeetings) -> None:
-        """After the reader's upcoming meetings were read: prepare the briefs of today's and
-        tomorrow's, at most one pass per reader every ``AHEAD_EVERY`` seconds.
-
-        When the fast Postgres door (``self.doors``) is active, ``meeting_brief()`` serves
-        directly through ``operating.meeting_brief_door`` and never reads the old-engine
-        ``meeting-briefs/`` files — skip the heavy old-engine link walk completely."""
-        if getattr(self, "doors", None) is not None:
-            return
-        import time
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        from operating.time_window import BUSINESS_TZ
-        from . import meeting_briefs as mb
-        lock = self.__dict__.get("_brief_ahead_lock")
-        if lock is None:
-            lock = threading.Lock()
-            self.__dict__["_brief_ahead_lock"] = lock
-        with lock:
-            passes = self.__dict__.setdefault("_ahead_passes", {})
-            if time.monotonic() - passes.get(reader.key, -1e9) < mb.AHEAD_EVERY:
-                return
-            passes[reader.key] = time.monotonic()
-        today = datetime.now(ZoneInfo(BUSINESS_TZ)).date()
-        ids = []
-        for e in model.meetings:
-            try:
-                day = datetime.fromisoformat(str(e.start)).astimezone(ZoneInfo(BUSINESS_TZ)).date()
-            except (TypeError, ValueError):
-                continue    # no readable start: prepared when opened
-            if 0 <= (day - today).days <= 1 and e.object is not None and not e.private:
-                ids.append(e.object.object_id)
-        if ids:
-            self._prepare_ahead(reader, ids)
-
     def _weekly_archive(self) -> Any:
         data_dir = getattr(self, "data_dir", None)
         return br.WeeklyArchive(data_dir / WEEKLY_FILE) if data_dir is not None else None
@@ -2204,7 +2169,6 @@ class BriefsMixin:
                 lock, cache = self._upcoming_cache_store()
                 with lock:
                     cache[cache_key] = (time.monotonic(), stamp, fast.model_copy(deep=True))
-            self.prepare_day_ahead(reader, fast)
             return fast
 
         try:
@@ -2214,7 +2178,6 @@ class BriefsMixin:
                 lock, cache = self._upcoming_cache_store()
                 with lock:
                     cache[cache_key] = (time.monotonic(), stamp, got.model_copy(deep=True))
-            self.prepare_day_ahead(reader, got)   # the day's briefs, kept before they are opened
             return got
         except (br.CalendarNotRead, TimeoutError):
             if stale_fallback is not None:

@@ -178,6 +178,9 @@ describe("Mail & Teams message sanitizer (clean-message + readableBody)", () => 
       next_offset: null,
       changed_since: false,
       access_label: null,
+      // the server's link through the reader's own copy (a stored link alone is never shown)
+      external_url: "https://outlook.office.com/mail/id/AAk123",
+      external_label: "Open in Outlook",
     };
 
     render(<SourceDocument view={emailView} text={emailView.text!} />);

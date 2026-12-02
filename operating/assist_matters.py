@@ -59,11 +59,28 @@ _PG_STAFF_INFLIGHT: dict[Any, threading.Event] = {}
 _PG_STAFF_CACHE: dict[Any, tuple[float, Any]] = {}
 
 
+def _staff_table_stamp(pg: Any) -> Any:
+    """Cheap ``pg_class`` catalog stamp ``(oid, relnatts)`` for ``biz.staff`` so the cache
+    invalidates automatically whenever ``biz.staff`` is rebuilt, swapped, or altered."""
+    try:
+        row = pg.execute(
+            "SELECT c.oid, c.relnatts FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'biz' AND c.relname = 'staff'"
+        ).fetchone()
+        return (int(row[0]), int(row[1])) if row else None
+    except Exception:  # noqa: BLE001 - non-standard pg double: bypass cache safely
+        return object()
+
+
 def _pg_staff_cached(pg: Any, kind: str, loader: Callable[[], Any], copy_fn: Callable[[Any], Any]) -> Any:
     dsn = getattr(getattr(pg, "info", None), "dsn", None)
     if not isinstance(dsn, str) or not dsn:
         return loader()
-    key = (kind, dsn)
+    stamp = _staff_table_stamp(pg)
+    if type(stamp) is object:
+        return loader()
+    key = (kind, dsn, stamp)
     while True:
         now = time.monotonic()
         with _PG_STAFF_LOCK:
@@ -202,12 +219,16 @@ SELECT r.source, r.message_key, {_rd('r', 'summary')}, {_rd('r', 'act')}, {_rd('
        e_info.sender, e_info.subject, t_info.sender, t_info.subject
 FROM {SCHEMA}.readings r
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject FROM {_comms_rel('emails')} e
-    WHERE r.source = 'emails' AND e.handle = ANY(r.handles) LIMIT 1
+    SELECT e.sender, e.subject
+    FROM unnest(r.handles) AS u(h)
+    JOIN {_comms_rel('emails')} e ON e.handle = u.h
+    WHERE r.source = 'emails' LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
-    WHERE r.source = 'teams_messages' AND t.handle = ANY(r.handles) LIMIT 1
+    SELECT t.sender, t.subject
+    FROM unnest(r.handles) AS u(h)
+    JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
+    WHERE r.source = 'teams_messages' LIMIT 1
 ) t_info ON true
 WHERE r.status = 'ok' AND r.needs_act AND r.actor_person IS NOT NULL"""
 
@@ -222,12 +243,16 @@ LEFT JOIN {SCHEMA}.readings b
  AND b.source = m.sources->'readings'->-1->>0
  AND b.message_key = m.sources->'readings'->-1->>1
 LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject FROM {_comms_rel('emails')} e
-    WHERE b.source = 'emails' AND e.handle = ANY(b.handles) LIMIT 1
+    SELECT e.sender, e.subject
+    FROM unnest(b.handles) AS u(h)
+    JOIN {_comms_rel('emails')} e ON e.handle = u.h
+    WHERE b.source = 'emails' LIMIT 1
 ) e_info ON true
 LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject FROM {_comms_rel('teams_messages')} t
-    WHERE b.source = 'teams_messages' AND t.handle = ANY(b.handles) LIMIT 1
+    SELECT t.sender, t.subject
+    FROM unnest(b.handles) AS u(h)
+    JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
+    WHERE b.source = 'teams_messages' LIMIT 1
 ) t_info ON true
 WHERE m.state IN ('open', 'unverified')"""
 
@@ -251,6 +276,25 @@ def _system_noise_reading_keys(pg: Any) -> list[str]:
         ):
             noise.append(f"{source}|{message_key}")
     return noise
+
+
+def clear_unstated_conversation_dues(pg: Any) -> int:
+    """Take off a conversation matter a due date no reading of it states. Only a stated date
+    (``readings.due``, due by the end of that business day) is a due date; the rows made before
+    12-02 hold ``said_at + 1 day`` (or that, left behind when a later message moved the basis),
+    which read as "Overdue" on asks that named no date. A due kept is exactly one a reading of
+    the matter states; idempotent; the count is the rows cleared."""
+    cur = pg.execute(f"""
+UPDATE {SCHEMA}.matters m SET due_at = NULL
+WHERE m.kind = 'conversation' AND m.due_at IS NOT NULL AND m.state IN ('open', 'unverified')
+  AND jsonb_typeof(m.sources->'readings') = 'array'
+  AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(m.sources->'readings') s
+    JOIN {SCHEMA}.readings r ON r.source = s->>0 AND r.message_key = s->>1
+    WHERE r.due IS NOT NULL AND ((r.due + 1)::timestamp AT TIME ZONE %(tz)s) = m.due_at
+      AND ((r.due + 1)::timestamp AT TIME ZONE %(tz)s) >= r.said_at - interval '1 day')""",
+                     {"tz": _tz()})
+    return cur.rowcount or 0
 
 
 def retire_system_noise_matters(pg: Any) -> dict[str, int]:
@@ -286,11 +330,14 @@ def _readings_sql() -> str:
     act = app_seal.opened_sql("r.act", "assist.readings", "act", "r", alias="act")
     return f"""
 WITH r AS MATERIALIZED (
-  SELECT r.source, r.message_key, r.handles, r.said_at, r.actor_person AS owner,
+  -- one row per person the message asks (the actor and everyone ``also_persons`` names: a mail
+  -- asking two people is on both their lists, 12-02)
+  SELECT r.source, r.message_key, r.handles, r.said_at, o.owner,
          coalesce(r.thread_key, r.message_key) AS tk, {summary}, {act}, r.act_class, r.due,
          r.counterpart, r.counterpart_party, r.records
   FROM {SCHEMA}.readings r
-  WHERE r.status = 'ok' AND r.needs_act AND r.actor_person IS NOT NULL
+  CROSS JOIN LATERAL unnest(array_prepend(r.actor_person, r.also_persons)) AS o(owner)
+  WHERE r.status = 'ok' AND r.needs_act AND o.owner IS NOT NULL
     AND NOT ((r.source || '|' || r.message_key) = ANY(%(noise_keys)s::text[]))
     ),
 b AS (SELECT DISTINCT ON (owner, tk) * FROM r ORDER BY owner, tk, said_at DESC, message_key DESC),
@@ -317,8 +364,13 @@ up AS (
       b.said_at, {_mseal('b.summary', 'title', row)}, {_mseal('b.act', 'detail', row)},
       CASE WHEN b.act_class = 'do' THEN CASE WHEN cardinality(b.records) > 0
            THEN 'system_write' ELSE 'ask_person' END ELSE CASE b.act_class {acts} END END,
-      -- a stated due date is due by the end of that business day
-      coalesce(((b.due + 1)::timestamp AT TIME ZONE %(tz)s), b.said_at + interval '1 day'),
+      -- a stated due date is due by the end of that business day; a date earlier than the
+      -- message itself (a day of grace for the time zone) is history, not a due date; none
+      -- stated, none stored (12-02 walk: a stored "said_at + 1 day" read "Overdue 6 d" on an
+      -- ask that named no date)
+      CASE WHEN b.due IS NOT NULL
+            AND ((b.due + 1)::timestamp AT TIME ZONE %(tz)s) >= b.said_at - interval '1 day'
+           THEN ((b.due + 1)::timestamp AT TIME ZONE %(tz)s) END,
       b.counterpart, b.counterpart_party, coalesce(d1.aud, '[]'), coalesce(d2.marks, '[]')
   FROM b JOIN s USING (owner, tk) LEFT JOIN rec USING (owner, tk)
   LEFT JOIN d1 USING (owner, tk) LEFT JOIN d2 USING (owner, tk)
@@ -369,8 +421,8 @@ LEFT JOIN LATERAL (
            coalesce(to_jsonb(tm)->'member_ids', '[]'::jsonb) AS member_ids,
            coalesce(to_jsonb(tm)->'addresses', '[]'::jsonb) AS addresses,
            to_jsonb(tm)->>'said' AS said
-    FROM {_comms_rel('teams_messages')} tm
-    WHERE tm.handle = ANY(r.handles)
+    FROM unnest(r.handles) AS u(h)
+    JOIN {_comms_rel('teams_messages')} tm ON tm.handle = u.h
     LIMIT 1
 ) t ON true
 WHERE r.source = 'teams_messages' AND r.status = 'ok' AND r.needs_act
@@ -471,8 +523,8 @@ def open_from_readings(pg: Any, *, now: dt.datetime) -> dict[str, int]:
     noise_keys = _system_noise_reading_keys(pg)
     if app_seal.mode() == "on":   # the owners' keys before the statement that seals
         prepare_keys(pg, [r[0] for r in pg.execute(
-            f"SELECT DISTINCT actor_person FROM {SCHEMA}.readings WHERE status = 'ok' AND "
-            "needs_act AND actor_person IS NOT NULL").fetchall()])
+            f"SELECT DISTINCT o FROM {SCHEMA}.readings, unnest(array_prepend(actor_person, "
+            "also_persons)) o WHERE status = 'ok' AND needs_act AND o IS NOT NULL").fetchall()])
     row = pg.execute(_readings_sql(), {"tz": _tz(), "noise_keys": noise_keys}).fetchone()
     out = dict(zip(("changed", "opened", "basis_moved", "actor_unresolved"),
                    (int(v or 0) for v in row)))
@@ -495,7 +547,12 @@ up AS (
       basis_at, title, detail, next_act, due_at, audiences, markings, legacy_item_id)
   SELECT {_ID_SQL.format(o="x.owner", k="x.kind", s="x.subject")}, x.owner, x.kind,
       x.subject, {_mseal('x.sources', 'sources', row)}, x.basis_at, {_mseal('x.title', 'title', row)}, {_mseal("coalesce(x.detail, '')", 'detail', row)}, x.next_act,
-      coalesce(x.due_at, x.basis_at + interval '1 day'), coalesce(x.audiences, '[]'),
+      coalesce(
+          CASE WHEN x.due_at IS NOT NULL
+                AND (x.kind = 'task' OR x.due_at >= x.basis_at - interval '1 day')
+               THEN x.due_at END,
+          x.basis_at + interval '1 day'
+      ), coalesce(x.audiences, '[]'),
       coalesce(x.markings, '[]'), x.legacy
   FROM x
   ON CONFLICT (owner_person, kind, subject_key) DO UPDATE SET
@@ -1083,20 +1140,51 @@ def _conversations_sql() -> str:
     return f"""
 WITH m AS MATERIALIZED (
   SELECT m.matter_id, m.owner_person, m.subject_key, m.basis_at, m.state,
-         m.sources->'readings'->-1->>0 AS src, m.sources->'readings'->-1->>1 AS mkey
+         m.sources->'readings'->-1->>0 AS src, m.sources->'readings'->-1->>1 AS mkey,
+         CASE WHEN jsonb_typeof(m.sources->'readings') = 'array' THEN m.sources->'readings'
+              ELSE '[]'::jsonb END AS readings
   FROM {SCHEMA}.matters m
   WHERE m.kind = 'conversation' AND m.state IN ('open', 'unverified')),
 j AS (
   SELECT m.*, br.handles,
+    -- any of its messages still asks the owner (a merged promise adds the owner's own)
+    EXISTS (SELECT 1 FROM jsonb_array_elements(m.readings) x JOIN {SCHEMA}.readings r
+            ON r.source = x->>0 AND r.message_key = x->>1
+            WHERE r.status = 'ok' AND r.needs_act AND (r.actor_person = m.owner_person
+                  OR m.owner_person = ANY(r.also_persons))) AS asked,
+    -- a later message of the thread, not the owner's, read as answering or closing what was
+    -- asked earlier and itself asking nobody anything (12-02: done later in the thread stayed
+    -- open: DHL's thanks for the HS code, Crown's thanks for the fill update; the 12-02 pilot
+    -- read 3 messages that answer one thing and ask another as answering: those never close)
+    EXISTS (SELECT 1 FROM {SCHEMA}.readings o WHERE o.source = m.src AND o.thread_key = m.subject_key
+            AND o.said_at > m.basis_at AND o.status = 'ok' AND o.answers_earlier
+            AND NOT coalesce(o.needs_act, true)
+            AND o.sender_person IS DISTINCT FROM m.owner_person) AS answered_later,
+    -- when a reading of its messages last landed, and when one first said it asks nothing
+    (SELECT max(r.read_at) FROM jsonb_array_elements(m.readings) x JOIN {SCHEMA}.readings r
+            ON r.source = x->>0 AND r.message_key = x->>1) AS last_read,
+    -- (a mark a later reading cleared, ``asked_again``, no longer counts)
+    (SELECT max(l.at) FROM {SCHEMA}.matter_log l WHERE l.matter_id = m.matter_id
+            AND l.what = 'verified' AND l.detail->>'reason' = 'not_asked_once'
+            AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.matter_log l2 WHERE l2.matter_id = l.matter_id
+                            AND l2.what = 'verified' AND l2.detail->>'reason' = 'asked_again'
+                            AND l2.at >= l.at)) AS once_at,
+    -- any of its messages waiting to be read again (``assist_readings.reread``)
+    EXISTS (SELECT 1 FROM jsonb_array_elements(m.readings) x JOIN {SCHEMA}.readings r
+            ON r.source = x->>0 AND r.message_key = x->>1
+            WHERE r.read_ver < %(read_ver)s OR r.status = 'failed') AS pending,
     CASE WHEN m.mkey IS NULL THEN 'its message has not been read yet'
          WHEN br.message_key IS NULL THEN 'the reading of its message is gone'
-         WHEN m.src = 'emails' AND NOT EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
-              WHERE e.handle = ANY(br.handles)) THEN 'its message is no longer in the mail store'
+         WHEN m.src = 'emails' AND NOT EXISTS (
+              SELECT 1 FROM unnest(br.handles) AS u(h)
+              JOIN {_comms_rel('emails')} e ON e.handle = u.h
+         ) THEN 'its message is no longer in the mail store'
          WHEN m.src = 'teams_messages' AND NOT EXISTS (SELECT 1 FROM {_comms_rel('teams_messages')} t
               WHERE t.handle = br.handles[1]) THEN 'its message is no longer in the Teams store'
     END AS missing,
-    (SELECT lower(e.sender) FROM {_comms_rel('emails')} e WHERE m.src = 'emails'
-       AND e.handle = ANY(br.handles) LIMIT 1) AS asker,
+    (SELECT lower(e.sender) FROM unnest(br.handles) AS u(h)
+       JOIN {_comms_rel('emails')} e ON e.handle = u.h
+       WHERE m.src = 'emails' LIMIT 1) AS asker,
     coalesce((SELECT o.addrs FROM biz.mailbox_owners o WHERE o.mailbox = m.owner_person),
              '{{}}') AS mine
   FROM m LEFT JOIN {SCHEMA}.readings br ON br.source = m.src AND br.message_key = m.mkey),
@@ -1131,17 +1219,42 @@ v AS (
                 AND j.asker IN (SELECT lower(x) FROM unnest(coalesce(e.to_addresses, '{{}}')
                                 || coalesce(e.cc_addresses, '{{}}')) x))
            THEN 'done:answered_in_thread'
-         ELSE 'open' END AS verdict, j.missing
+         WHEN j.answered_later THEN 'done:answered_later'
+         -- none of its messages asks the owner any more (12-02: the rubric leaves out cold
+         -- pitches, invitations and personal mail): closed only when TWO readings agree, a
+         -- second one made after the first said so (one model reading can name another
+         -- person or miss an ask: 12-02, 10 of 44 genuine asks on one re-read); the first
+         -- time it stays open, logged, and its messages are read again
+         WHEN NOT j.pending AND NOT j.asked AND j.once_at IS NOT NULL
+              AND j.last_read > j.once_at THEN 'done:not_asked_on_two_readings'
+         WHEN NOT j.pending AND NOT j.asked THEN 'open:not_asked_once'
+         ELSE 'open' END AS verdict, j.missing, j.readings, j.asked, j.once_at
   FROM j),
 upd AS (
   UPDATE {SCHEMA}.matters mm SET
       state = split_part(v.verdict, ':', 1),
       done_reason = CASE WHEN v.verdict LIKE 'done:%%' THEN split_part(v.verdict, ':', 2) END,
       done_at = CASE WHEN v.verdict LIKE 'done:%%' THEN now() END,
-      verified_at = CASE WHEN v.verdict = 'open' THEN now() ELSE mm.verified_at END,
+      verified_at = CASE WHEN v.verdict LIKE 'open%%' THEN now() ELSE mm.verified_at END,
       verify_note = {_mseal("coalesce(v.missing, '')", 'verify_note', 'mm')}
   FROM v WHERE mm.matter_id = v.matter_id
   RETURNING mm.matter_id, v.was, v.verdict, v.missing),
+cleared AS (
+  -- a reading since the mark says it asks again: the mark is cleared, so a later single
+  -- "asks nothing" needs a second agreeing reading again
+  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
+  SELECT matter_id, 'verified', jsonb_build_object('reason', 'asked_again')
+  FROM v WHERE v.asked AND v.once_at IS NOT NULL RETURNING 1),
+once AS (
+  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
+  SELECT matter_id, 'verified', jsonb_build_object('reason', 'not_asked_once')
+  FROM v WHERE verdict = 'open:not_asked_once' RETURNING 1),
+again AS (
+  UPDATE {SCHEMA}.readings r SET read_ver = %(read_ver)s - 1
+  FROM v, jsonb_array_elements(v.readings) x
+  WHERE v.verdict = 'open:not_asked_once' AND r.source = x->>0 AND r.message_key = x->>1
+    AND r.read_ver >= %(read_ver)s
+  RETURNING 1),
 lg AS (
   INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
   SELECT matter_id, CASE WHEN verdict LIKE 'done:%%' THEN 'closed' WHEN verdict = 'unverified'
@@ -1155,8 +1268,9 @@ def reverify_conversations(pg: Any) -> dict[str, int]:
     """Every open or unverified conversation matter re-checked in one statement (module
     text), queue-made ones too (their message's reading, once read, is their source)."""
     prepare_keys(pg)
+    from operating.assist_readings import READ_VER
     return {("verified" if v == "open" else v): int(n)
-            for v, n in pg.execute(_conversations_sql()).fetchall()}
+            for v, n in pg.execute(_conversations_sql(), {"read_ver": READ_VER}).fetchall()}
 
 
 _TOPIC_STOPWORDS = frozenset({
@@ -1607,6 +1721,14 @@ def _items_view_sql(biz: bool, extra: int = 0) -> str:
             "m.matter_id AND l.what = 'requested') AS requested_at") if extra else ""
     if extra and int(extra) >= 2:      # 0076 appends the matter's last activity ("still open?")
         more += ", m.touched_at"
+    if extra and int(extra) >= 3:      # 0098 appends per-email-reading handle groups for own-mail door checks
+        more += (
+            ", coalesce((SELECT jsonb_agg(to_jsonb(r.handles)) FROM jsonb_array_elements("
+            "CASE WHEN jsonb_typeof(m.sources->'readings') = 'array' THEN m.sources->'readings' "
+            f"ELSE '[]'::jsonb END) s JOIN {SCHEMA}.readings r ON r.source = s->>0 AND "
+            "r.message_key = s->>1 WHERE r.source = 'emails' AND cardinality(r.handles) > 0), "
+            "'[]'::jsonb) AS mail_handle_groups"
+        )
     senders = ("e.sender, e.subject, t.sender AS tsender" if biz else
                "NULL::text AS sender, NULL::text AS subject, NULL::text AS tsender")
     joins = (f"LEFT JOIN LATERAL (SELECT x.sender, x.subject FROM {_comms_rel('emails')} x WHERE b.source = "
@@ -1653,12 +1775,30 @@ def items_view_ddl(extra: int = 0) -> list[str]:
 def ensure_items_view(pg: Any) -> str:
     """The full list view once the business communications views exist (a view made before
     them has no sender or subject); 'full', 'no_biz' (not there yet) or 'failed:<class>'
-    (logged: the list keeps the view it has). The grants of the view stay."""
+    (logged: the list keeps the view it has). The grants of the view stay.
+
+    Skips ``CREATE OR REPLACE VIEW`` when the full view is already installed so steady-state
+    cycles never acquire an ``AccessExclusiveLock`` on ``assist.matter_items``."""
     try:
         if not pg.execute("SELECT " + _BIZ_THERE).fetchone()[0]:
             return "no_biz"
+        row = pg.execute(
+            f"SELECT CASE WHEN to_regclass('{ITEMS_VIEW}') IS NULL THEN NULL "
+            f"ELSE pg_get_viewdef('{ITEMS_VIEW}'::regclass, false) END"
+        ).fetchone()
+        viewdef = str(row[0] or "") if row else ""
+        if (
+            viewdef
+            and "biz.emails" in viewdef
+            and "biz.teams_messages" in viewdef
+            and "touched_at" in viewdef
+            and "requested_at" in viewdef
+            and "mail_handle_groups" in viewdef
+        ):
+            return "full"
         with pg.transaction():
-            pg.execute(_items_view_sql(True, 2))
+            pg.execute("SET LOCAL lock_timeout = '2s'")
+            pg.execute(_items_view_sql(True, 3))
         return "full"
     except Exception as exc:  # noqa: BLE001 - said in the cycle's counts and the log
         LOG.warning("assist list view not refreshed: %s", type(exc).__name__, exc_info=True)
@@ -2092,6 +2232,27 @@ def _sender(row: Mapping[str, Any], names: Optional[Mapping[str, str]] = None) -
     return person_name(raw)
 
 
+_ONE_ON_ONE = re.compile(r"^teams-chat://19(?:%3A|:)([0-9a-f-]{36})_([0-9a-f-]{36})(?:%40|@)unq\.gbl\.spaces/",
+                         re.IGNORECASE)
+
+
+def _chat_counterpart(row: Mapping[str, Any], names: Optional[Mapping[str, str]]) -> str:
+    """The other person of a one-to-one Teams chat the matter is in: a one-to-one chat's id is the two
+    participants' ids (typed by Teams), so the one that is not the owner is who the matter is with.
+    "" when the matter is not in one one-to-one chat, or the directory does not name that person."""
+    from operating.autopilot_engine import person_name
+    owner = str(row.get("owner_person") or "").strip().lower()
+    others: set[str] = set()
+    for h in row.get("handles") or ():
+        got = _ONE_ON_ONE.match(str(h))
+        if not got:
+            return ""                       # any other kind of chat: not one person
+        others |= {g.lower() for g in got.groups()} - {owner}
+    if len(others) != 1 or not names:
+        return ""
+    return person_name(names.get(next(iter(others)))) or ""
+
+
 def person_label(owner: str, names: Optional[Mapping[str, str]] = None) -> str:
     """How a matter's owner reads on a card that is not the reader's: their display name
     from the staff directory (``names``), a role pool's name (``pool:quality`` ->
@@ -2120,8 +2281,81 @@ def person_label(owner: str, names: Optional[Mapping[str, str]] = None) -> str:
     return name_from_token(raw.rsplit(":", 1)[-1]) or UNKNOWN_OWNER
 
 
+def _staff_addresses(pg: Any) -> dict[str, frozenset[str]]:
+    """Lower-case staff address -> the lower-case staff ids it belongs to (``assist_readings.staff_of``)."""
+    def _load() -> dict[str, frozenset[str]]:
+        from operating import assist_readings as ar
+        staff = ar.staff_of(pg, "biz")
+        return {addr.strip().lower(): frozenset(p.strip().lower() for p in pids)
+                for addr, pids in staff.by_address.items()}
+
+    return _pg_staff_cached(pg, "staff_addresses", _load, dict)
+
+
+def _written_by_owner(row: Mapping[str, Any], addresses: Optional[Mapping[str, frozenset[str]]]) -> Optional[bool]:
+    """Whether the matter's quoted message was written by its owner: the Teams sender's id is the owner's,
+    or the mail sender's address is one only the owner holds in the staff directory. None: not known (no
+    sender, or an address the directory does not tie to one person)."""
+    owner = str(row.get("owner_person") or "").strip().lower()
+    if not owner or not row.get("quote"):
+        return None
+    if row.get("source") == "teams_messages":
+        try:
+            got = json.loads(row.get("tsender") or "{}")
+        except ValueError:
+            return None
+        sid = str(got.get("id") or "").strip().lower() if isinstance(got, Mapping) else ""
+        return (sid == owner) if sid else None
+    address = str(row.get("sender") or "").strip().lower()
+    if "@" not in address or addresses is None:
+        return None
+    holders = addresses.get(address)
+    if not holders:
+        return False if address else None     # an address no staff member holds: not the owner's
+    return owner in holders if len(holders) == 1 else (None if owner in holders else False)
+
+
+def _with_turns(pg: Any, rows: list[dict[str, Any]]) -> None:
+    """Each matter's Teams messages with the rest of their sender's turn (``message_turn``: the messages
+    they wrote just before and after, nobody else between), so its evidence holds what a message like
+    "kindly go through these" points at. A turn that cannot be read is logged and the matter keeps the
+    messages it has (they are still its whole evidence as read)."""
+    from operating import message_turn
+    teams = [h for r in rows for h in (r.get("handles") or ()) if str(h).startswith("teams-")]
+    if not teams:
+        return
+    try:
+        got = message_turn.turns(pg, _comms_rel("teams_messages"), teams)
+    except Exception as exc:  # noqa: BLE001 - said in the log; the matters keep their own messages
+        LOG.warning("assist list: message turns unread (%s: %s)", type(exc).__name__, exc)
+        return
+    for r in rows:
+        extra = [t["handle"] for h in (r.get("handles") or ()) for t in got.get(h, ())]
+        if extra:
+            r["handles"] = list(dict.fromkeys([*(r.get("handles") or ()), *extra]))
+
+
+def clamp_due_at(due_at: Any, basis_at: Any, *, kind: Optional[str] = None) -> Any:
+    """Reject impossible historical due dates (strictly more than 1 day earlier than
+    ``basis_at``) so an old invoice or reference date mentioned inside a message thread
+    can never make a recent item read decades or weeks overdue. Returns ``None`` when
+    clamped, else ``due_at`` unchanged."""
+    if due_at is None or basis_at is None:
+        return due_at
+    if kind == "task":
+        return due_at
+    due_dt = _instant(due_at)
+    basis_dt = _instant(basis_at)
+    if due_dt is None or basis_dt is None:
+        return due_at
+    if due_dt < basis_dt - dt.timedelta(days=1):
+        return None
+    return due_at
+
+
 def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool = False,
             names: Optional[Mapping[str, str]] = None,
+            addresses: Optional[Mapping[str, frozenset[str]]] = None,
             now: Optional[dt.datetime] = None) -> dict[str, Any]:
     """A matter in the shape ``/api/autopilot/drafts`` lists (``m.AutopilotPrepared``), with
     its ``state``, ``verified_at``, ``plan_status`` and ``plan_reason``, and the door's
@@ -2161,9 +2395,10 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         note = "Draft on request."
     now = now or dt.datetime.now(dt.timezone.utc)
     from operating import assist_activity
-    silent = assist_activity.still_open(row["due_at"], row.get("touched_at"), row["basis_at"], now)
-    if silent and not drafting:   # nothing since it was due (a draft just asked for is the person acting)
-        lead = f"Still open? Nothing has happened on it since it was due {row['due_at']:%Y-%m-%d}."
+    effective_due = clamp_due_at(row["due_at"], row["basis_at"], kind=row.get("kind"))
+    silent = assist_activity.still_open(effective_due, row.get("touched_at"), row["basis_at"], now)
+    if silent and not drafting and effective_due is not None:   # nothing since it was due (a draft just asked for is the person acting)
+        lead = f"Still open? Nothing has happened on it since it was due {effective_due:%Y-%m-%d}."
         note = f"{lead} {note}" if note else lead
     # the card's own words first; what only the owner's reading adds goes on its own line, so
     # it never runs into the sentence before it
@@ -2183,7 +2418,9 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
     ask = clean_user_text(call.get("ask") or "") if isinstance(call, Mapping) else ""
     raw_options = (call.get("options") or []) if isinstance(call, Mapping) else []
     options = [
-        {"label": clean_user_text(o.get("label") or ""), "reply": clean_user_text(o.get("reply") or "", strip_opener=True)}
+        {"label": clean_user_text(o.get("label") or ""), "reply": clean_user_text(o.get("reply") or "", strip_opener=True),
+         "why": clean_user_text(o.get("why") or ""), "risk": clean_user_text(o.get("risk") or ""),
+         "recommended": o.get("recommended") is True}
         for o in raw_options
         if isinstance(o, Mapping) and str(o.get("reply") or "").strip()
     ]
@@ -2197,7 +2434,16 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         elif not prepared_todos and row["plan_status"] in ("planned", "drafted", "needs_you"):
             _, planned_todos, _ = _planned_details(plan, names)
     todos = prepared_todos or planned_todos
+    from operating.assist_plan import decisions_of
+    decisions = decisions_of(plan, clean=clean_user_text) if isinstance(plan, Mapping) and not ask else []
     sender = _sender(row, names)
+    # who wrote the quoted message: a wait's (or any matter's) basis may be the owner's own message,
+    # which is never shown as the other person's words (walk 12-01)
+    message_from, message_mine = sender, _written_by_owner(row, addresses)
+    if message_mine is True and row["kind"] not in ("wait", "promise"):
+        # the quoted message is the owner's own: the person on the row is who it is with, never the
+        # owner
+        sender = clean_user_text(row.get("counterpart") or "") or _chat_counterpart(row, names)
     if row["kind"] in ("wait", "promise"):
         cp = clean_user_text(row.get("counterpart") or "")
         if cp:
@@ -2214,26 +2460,40 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         "sender": sender, "channel": _channel(row["source"]),
         "subject": clean_user_text(row["subject"] or raw_title or ""),
         "message": clean_user_text(row["quote"] or ""),
+        "message_from": message_from, "message_mine": message_mine,
         "kind": ("your_call" if ask else "todo") if row["kind"] == "task" else (
             "reply" if body else "your_call" if ask else "todo"),
         "ask": ask, "summary": raw_title,
         "next_act": str(row["next_act"] or ""),
         "note": note, "body": body, "still_open": silent,
         "to": to_list,
-        "facts": planned_facts,
+        # a record check's own facts (the PO's steps, what a batch holds) when no plan adds any
+        "facts": planned_facts or [clean_user_text(r) for r in (
+            (row["sources"] or {}).get("reasons") or ()) if isinstance(r, str) and r.strip()],
+        # the app pages a record check opens on (the PO's lifecycle with its Prepare, the batch)
+        "links": [{"label": clean_user_text(lk.get("label") or ""), "href": str(lk["href"])}
+                  for lk in ((row["sources"] or {}).get("links") or ())
+                  if isinstance(lk, Mapping) and str(lk.get("href") or "").startswith("/")],
         "todos": todos,
         "prepared_writes": _prepared_writes_list(plan, prepared),
         "prepared_documents": _prepared_documents_list(plan, prepared),
         "options": options,
+        "decisions": decisions,
+        "why": clean_user_text(plan.get("why") or "") if isinstance(plan, Mapping) else "",
         "redo": bool(body),
         # a matter made from a queue item is listed as that item's own card
         "queue_card": bool(row["legacy_item_id"]),
         "state": row["state"], "verified_at": row["verified_at"],
         "plan_status": "working" if drafting else row["plan_status"],
         "plan_reason": row["plan_reason"], "plan_at": row.get("plan_at"),
-        "requested_at": row.get("requested_at"), "basis_at": row["basis_at"], "due_at": row["due_at"],
+        "requested_at": row.get("requested_at"), "basis_at": row["basis_at"], "due_at": effective_due,
         "sources_detail": dict(row["sources"] or {}),
         "audiences": list(row["audiences"] or []), "markings": list(row["markings"] or []),
+        "mail_handle_groups": [
+            [str(h) for h in g if h]
+            for g in (row.get("mail_handle_groups") or ())
+            if isinstance(g, (list, tuple)) and any(g)
+        ],
         "citations": sorted(set(row["handles"] or [])
                             | {str(h) for h in (row["sources"] or {}).get("records") or ()
                                if str(h).count("://")}),
@@ -2269,8 +2529,10 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
     for r in rows:   # the sealed columns opened in the statement, back under their names
         for k in [k for k in r if k.endswith(_SUFFIX)]:
             r[k[:-len(_SUFFIX)]] = r.pop(k)
+    _with_turns(pg, rows)
     mine = {str(o).strip().lower() for o in owner_list}
     names = _staff_names(pg) if rows else {}
+    addresses = _staff_addresses(pg) if rows else {}
     if names_of is not None and rows:
         missing = _unresolved_ids(rows, mine=mine, owner_view=owner_view, names=names)
         if missing:
@@ -2280,7 +2542,7 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
                     names[kl] = str(v)
     candidates = [item_of(r, mark_unshown=owner_view and not shown,
                           theirs=owner_view and str(r["owner_person"] or "").strip().lower() not in mine,
-                          names=names, now=now)
+                          names=names, addresses=addresses, now=now)
                   for r in rows]
     allowed = door(candidates) if candidates else set()
     since = now - dt.timedelta(days=LIST_DAYS)
@@ -2310,11 +2572,15 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
     (``matter_log`` what = 'verified', matter ``_cycle``, the counts)."""
     env = os.environ if environ is None else environ
     now = now or dt.datetime.now(dt.timezone.utc)
+    # Refresh the view (if needed) in its own brief transaction BEFORE opening the long
+    # cycle transaction so CREATE OR REPLACE VIEW never holds AccessExclusiveLock across
+    # minutes of cycle work and starves live /api/autopilot/drafts readers.
+    items_view_status = ensure_items_view(pg)
     with pg.transaction():
         if not pg.execute("SELECT pg_try_advisory_xact_lock(%s)", (LOCK,)).fetchone()[0]:
             return {"status": "skipped", "reason": "another matters cycle holds the lock"}
         out: dict[str, Any] = {"status": "ok"}
-        out["items_view"] = ensure_items_view(pg)
+        out["items_view"] = items_view_status
         out["readings"] = open_from_readings(pg, now=now)
         people = people_of(pg)
         opened, verdicts = approvals(pg, people)
@@ -2335,10 +2601,14 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
             out["queue"] = upsert(pg, from_queue(pg, items))
             out["queue"].update(settle_queue(pg, queue))
         out["qc_reroute"] = reroute_qc_hold_matters(pg)
+        from operating import assist_record_checks
+        # a PO's mail ahead of its records, a batch held in QC: each the work of one person
+        out["record_checks"] = assist_record_checks.cycle(pg, people)
         from operating import assist_waits
         out["waits"] = assist_waits.open_from_readings(pg, _tz())
         out["waits_deduped"] = assist_waits.reconcile_duplicate_promises(pg)
         out["system_noise"] = retire_system_noise_matters(pg)
+        out["unstated_dues_cleared"] = clear_unstated_conversation_dues(pg)
         from operating import assist_routines
         out["routines"] = {**assist_routines.open_from_routines(pg, now), **assist_routines.reverify(pg)}
         out["persons"] = apply_persons(pg)
@@ -2350,6 +2620,28 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
         out["still_true"] = reverify_still_true(pg)
         pg.execute(f"INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail) VALUES "
                    "('_cycle', 'verified', %s)", (json.dumps({"cycle": out}, default=str),))
+    # where each open matter sits on its owner's Needs you, kept for the API (which may not read
+    # what placement reads); after the cycle's transaction, so its locks are not held for it
+    from operating import needs_rank
+    if pg.execute("SELECT to_regclass('assist.matter_places') IS NOT NULL").fetchone()[0]:
+        try:
+            out["places"] = needs_rank.store(pg, now=now)
+        except Exception as exc:  # noqa: BLE001 - said in the cycle's result; Home says it too
+            LOG.warning("matters cycle: placements not stored (%s)", type(exc).__name__, exc_info=True)
+            out["places"] = {"status": "failed", "reason": type(exc).__name__}
+    else:
+        out["places"] = {"status": "not_run", "reason": "assist.matter_places not migrated yet (0101)"}
+    # each person's work by record type, kept for Home's starting cards (the API may not read
+    # the actions it is counted from)
+    from operating import person_work
+    if pg.execute("SELECT to_regclass('assist.person_work') IS NOT NULL").fetchone()[0]:
+        try:
+            out["person_work"] = person_work.store(pg)
+        except Exception as exc:  # noqa: BLE001 - said in the cycle's result; Home says it too
+            LOG.warning("matters cycle: person work not stored (%s)", type(exc).__name__, exc_info=True)
+            out["person_work"] = {"status": "failed", "reason": type(exc).__name__}
+    else:
+        out["person_work"] = {"status": "not_run", "reason": "assist.person_work not migrated yet (0102)"}
     return out
 
 

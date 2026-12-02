@@ -466,6 +466,11 @@ class SessionIdentity:
     access: str | None = None
     # A service session (``SERVICE_CANARY``), from its ticket's id; None: a person's own.
     service: str | None = None
+    # Whether the employee read every mailbox when this identity was resolved
+    # (``EmployeeEntitlement.full_mail``: the owner, or a full reader PLX_FULL_MAIL_READERS
+    # names). Decides view-as (``operator_api.app``); False for
+    # anyone else and any session not resolved from an entitlement.
+    full_mail: bool = False
 
     def __post_init__(self) -> None:
         if self.channel not in CHANNEL_AUTHOR:
@@ -491,6 +496,9 @@ class SessionIdentity:
                 raise ValueError("employee_session_principal_must_be_the_employee")
         if (self.proof in _EXPIRING) != (self.expires_at is not None):
             raise ValueError("session_expiry_only_for_tickets")
+        if not isinstance(self.full_mail, bool) or self.full_mail and (
+                self.employee is None or self.access is None):
+            raise ValueError("session_full_mail_invalid")
         if self.access is not None and (self.employee is None or not isinstance(
                 self.access, str) or not _ACCESS_CODE.fullmatch(self.access)):
             raise ValueError("session_access_invalid")
@@ -660,7 +668,7 @@ def employee_session(resolver: EmployeePermissionResolver, *, channel: str,
         else client,
         session_ref=None if claims is None
         else hashlib.sha256(claims["jti"].encode("utf-8")).hexdigest(),
-        access=entitlement.full_read_code(),
+        access=entitlement.full_read_code(), full_mail=entitlement.full_mail(),
         service=None if claims is None else _service_of(claims["jti"]),
         identities=frozenset(
             {i for i in entitlement.source_identities
@@ -690,7 +698,7 @@ def warm_session(resolver: Any, object_id: str, *, expires_at: int,
         tenant=resolver.policy.tenant, channel=CHANNEL_CONSOLE, author_kind=AUTHOR_HUMAN,
         proof=PROOF_WARM, employee=principal, principals=frozenset({principal.principal}),
         expires_at=int(expires_at), client="plx-workbench-app-warm",
-        access=entitlement.full_read_code(),
+        access=entitlement.full_read_code(), full_mail=entitlement.full_mail(),
         identities=frozenset({i for i in entitlement.source_identities
                               if isinstance(i, str) and i.strip()
                               and not i.startswith("group:")} | {principal.object_id}))
@@ -717,7 +725,7 @@ def view_as_session(resolver: Any, object_id: str, *, expires_at: int,
         tenant=resolver.policy.tenant, channel=CHANNEL_CONSOLE, author_kind=AUTHOR_HUMAN,
         proof=PROOF_VIEW_AS, employee=principal, principals=frozenset({principal.principal}),
         expires_at=int(expires_at), client="plx-workbench-app-view-as",
-        access=entitlement.full_read_code(),
+        access=entitlement.full_read_code(), full_mail=entitlement.full_mail(),
         identities=frozenset({i for i in entitlement.source_identities
                               if isinstance(i, str) and i.strip()
                               and not i.startswith("group:")} | {principal.object_id}))

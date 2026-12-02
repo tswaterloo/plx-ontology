@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Answer } from "@/lib/types";
-import { AskDisplaySwitcher } from "./ask-display-switcher";
+import { AskDisplaySwitcher, deriveChart, extractTable } from "./ask-display-switcher";
 
 const SAMPLE_ANSWER = {
   answer_id: "ans-1",
@@ -165,5 +165,33 @@ describe("AskDisplaySwitcher", () => {
     expect(panel).toHaveTextContent("Feb 2026");
     expect(panel).not.toHaveTextContent("1 Jan 2026");
     expect(panel).toHaveTextContent("522,285.50");
+  });
+});
+
+describe("Chart and Table tabs show what the answer is about (walk 12-01)", () => {
+  const drops = {
+    title: "Biggest drops",
+    columns: ["rk", "currency", "customer_code", "customer", "oct", "nov", "drop"],
+    rows: [
+      [1, "CAD", "NIUB01", "Three Ships", 400, 100, -300],
+      [2, "CAD", "ALPH02", "Alpha Co", 300, 100, -200],
+      [1, "USD", "DIVE01", "Diversified", 500, 100, -400],
+      [2, "USD", "SOAP01", "Soapbox", 200, 100, -100],
+    ] as (string | number | null)[][],
+  };
+  it("plots a figure, never the rank, and names bars by customer, not currency or code", () => {
+    const c = deriveChart(drops, "bar");
+    expect(c?.series[0].name).not.toMatch(/^rk$/i);
+    expect(c?.series[0].values).toEqual([400, 300, 500, 200]);
+    expect(c?.labels).toEqual(["Three Ships", "Alpha Co", "Diversified", "Soapbox"]);
+  });
+  it("tabulates the table the answer wrote before rows of a lookup it cited", () => {
+    const answer = {
+      direct_answer: "Four open POs.\n\n| PO | Status |\n|---|---|\n| PO100109 | Open |\n| PO100585 | Open |",
+      cited: [{ columns: ["kind", "status", "kind_total"], rows: [["PurchaseOrder", "open", "109"]], about: "names", query: "", as_of: null }],
+    } as unknown as Answer;
+    const t = extractTable(answer, undefined, undefined, undefined);
+    expect(t?.columns).toEqual(["PO", "Status"]);
+    expect(t?.rows).toHaveLength(2);
   });
 });

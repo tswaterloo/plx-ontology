@@ -35,6 +35,9 @@ export interface AskModeSpec {
   defaultSources: readonly McpSourceId[];
   supportsWrites: boolean;
   builder: boolean;
+  /** Not offered in the pickers: it runs exactly like another mode (kept so links and commands that
+   * name it still resolve). */
+  hidden?: boolean;
 }
 
 export interface AskDisplayFormatSpec {
@@ -137,11 +140,13 @@ export const ASK_MODES: readonly AskModeSpec[] = [
     id: "fast",
     label: "Fast",
     shortLabel: "Fast",
-    description: "Instant lookup",
-    latencyHint: "Snappy",
+    description: "Runs the same as Auto.",
+    latencyHint: "Adaptive",
     defaultSources: ["erp", "portal", "genie_mcp"],
     supportsWrites: false,
     builder: false,
+    // Fast only set the same effort Auto runs at ("Instant lookup" took 217 s)
+    hidden: true,
   },
   {
     id: "deep",
@@ -162,6 +167,10 @@ export const ASK_MODES: readonly AskModeSpec[] = [
     defaultSources: ["erp", "portal", "sharepoint", "genie_mcp"],
     supportsWrites: false,
     builder: true,
+    // owner 12-02: Builder runs as Deep (AskRequest.deep) plus one wording line; the real outputs are the
+    // finished answer's Excel / document / email actions. Deep (deeper method + effort) and Action (the
+    // instruct path that stages writes) change what the server does and stay.
+    hidden: true,
   },
   {
     id: "action",
@@ -174,6 +183,9 @@ export const ASK_MODES: readonly AskModeSpec[] = [
     builder: false,
   },
 ];
+
+/** The modes offered in the pickers (a hidden mode still resolves when a link or command names it). */
+export const PICKABLE_ASK_MODES: readonly AskModeSpec[] = ASK_MODES.filter((m) => !m.hidden);
 
 export const DISPLAY_FORMATS: readonly AskDisplayFormatSpec[] = [
   {
@@ -237,7 +249,7 @@ export const MCP_SOURCES: readonly McpSourceSpec[] = [
   },
   {
     id: "portal",
-    label: "Workbench Portal",
+    label: "Customer Portal",
     shortLabel: "Portal",
     group: "Core systems",
     description: "Receiving logs, QC inspection state, and portal workflows.",
@@ -280,22 +292,56 @@ export const MCP_SOURCES: readonly McpSourceSpec[] = [
     label: "Meetings & Notes",
     shortLabel: "Meetings",
     group: "Docs",
-    description: "Transcripts, action commitments, and follow-up summaries from attended calls.",
+    description: "Calendar meetings and their follow-ups.",
     defaultEnabled: true,
     readOnly: true,
     tools: ["plx.search", "plx.timeline"],
   },
   {
     id: "genie_mcp",
-    label: "Databricks Genie MCP",
-    shortLabel: "Genie MCP",
+    label: "Measures",
+    shortLabel: "Measures",
     group: "Analytics",
-    description: "Governed measures, business views, variance drivers, and forecasts.",
+    description: "Business measures such as revenue, margin and receivables, with their definitions.",
     defaultEnabled: true,
     readOnly: true,
     tools: ["genie_list_measures", "genie_run_measure", "genie_list_views", "genie_space_context"],
   },
 ];
+
+/** What the Sources picker offers: one row per kind of source the search can actually keep apart.
+ * ERP, Mission Control, the Customer Portal, meetings and measures are one store on the server
+ * (operator_api.ask_optionality._SEARCH_SOURCE_MAP maps them all to `records`), so unticking only one
+ * of them restricted nothing: they are one choice here. */
+export interface SourceChoice {
+  id: string;
+  label: string;
+  description: string;
+  ids: readonly McpSourceId[];
+}
+
+export const SOURCE_CHOICES: readonly SourceChoice[] = [
+  {
+    id: "records",
+    label: "Business records",
+    description: "Orders, invoices, receipts, items, batches and tasks from Business Central, Sage, Mission Control and the Customer Portal, plus measures.",
+    ids: ["erp", "mission_control", "portal", "meetings", "genie_mcp"],
+  },
+  { id: "mail", label: "Outlook mail", description: "Email threads and their attachments.", ids: ["mail"] },
+  { id: "teams", label: "Microsoft Teams", description: "Team chats and channel messages.", ids: ["teams"] },
+  { id: "sharepoint", label: "SharePoint files", description: "Documents and files in SharePoint.", ids: ["sharepoint"] },
+];
+
+/** True when the search may read `choice`: any of its source ids is in `sources` (the server lets
+ * one id open the whole store). */
+export function sourceChoiceOn(choice: SourceChoice, sources: readonly McpSourceId[]): boolean {
+  return choice.ids.some((id) => sources.includes(id));
+}
+
+/** The labels of the source choices the search may read under `sources`. */
+export function sourceChoiceLabels(sources: readonly McpSourceId[]): string[] {
+  return SOURCE_CHOICES.filter((c) => sourceChoiceOn(c, sources)).map((c) => c.label);
+}
 
 export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
   {
@@ -427,28 +473,28 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
   {
     id: "switch",
     command: "/switch",
-    label: "Propose Record Switch",
-    description: "Stage a governed field update proposal with preview before commit.",
+    label: "Propose a Record Change",
+    description: "Prepare a field change for review. Nothing changes until you confirm it.",
     category: "action",
     mode: "action",
     defaultFormat: "evidence",
     recommendedSources: ["erp", "portal", "mission_control"],
     usage: "/switch <record and proposed update>",
-    promptPrefix: "Prepare a governed field change proposal (preview only, no auto-commit) for",
+    promptPrefix: "Prepare a field change proposal (preview only, no auto-commit) for",
     requiresArg: true,
     aliases: ["/update"],
   },
   {
     id: "sql",
     command: "/sql",
-    label: "Query Views / Measures",
-    description: "Run a read-only query against governed views or Genie measures.",
+    label: "Query Records and Measures",
+    description: "Run a read-only query against business records and measures.",
     category: "lookup",
     mode: "fast",
     defaultFormat: "table",
     recommendedSources: ["erp", "genie_mcp"],
     usage: "/sql <metric, question, or breakdown>",
-    promptPrefix: "Query the governed business views and return the cited rows and SQL statement for",
+    promptPrefix: "Query the business records and return the cited rows and SQL statement for",
     requiresArg: true,
     aliases: ["/query", "/measure"],
   },
@@ -493,20 +539,6 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
     promptPrefix: "Run the operational playbook workflow with cited findings and next actions for",
     requiresArg: false,
     aliases: ["/skill"],
-  },
-  {
-    id: "mcp",
-    command: "/mcp",
-    label: "Inspect MCP Scope",
-    description: "Show connected MCP tools, Genie space context, and active source scope.",
-    category: "control",
-    mode: "fast",
-    defaultFormat: "evidence",
-    recommendedSources: ["genie_mcp", "erp", "portal"],
-    usage: "/mcp [source or capability filter]",
-    promptPrefix: "Inspect available governed MCP tools, measures, business views, and active sources for",
-    requiresArg: false,
-    aliases: ["/sources", "/tools"],
   },
 ];
 
@@ -885,10 +917,7 @@ export function resolveAskExecution(
   // Preserve custom source scope / output hints only when deliberately narrowed below all sources.
   const tags: string[] = [];
   if (sources.length > 0 && sources.length < ALL_MCP_SOURCE_IDS.length) {
-    const labels = sources.map(
-      (id) => MCP_SOURCES.find((s) => s.id === id)?.shortLabel ?? id,
-    );
-    tags.push(`Sources: ${labels.join(", ")}`);
+    tags.push(`Sources: ${sourceChoiceLabels(sources).join(", ")}`);
   }
   if (mode === "builder" && format !== "brief") {
     tags.push(`Output view: ${format}`);

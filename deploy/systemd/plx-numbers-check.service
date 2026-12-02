@@ -1,0 +1,30 @@
+# The number check (operating.numbers_check): every figure people are shown (Home cards, late
+# POs, supplier and customer panels, people's mail counts, Insights tiles, the Weekly review,
+# invoice pages) read through the app's own API as the owner reader (the page measure's
+# service session: sudo -n plx-mint-link --measure; GET reads only, nothing written) and set
+# against an independent SQL query over biz.* on the standby (PLX_NUMBERS_DSN, default the
+# box's own standby socket), so the primary carries none of the query load. Nightly. Writes
+# <state>/numbers-check/status.json, which the reliability alarms read (numbers_check, high:
+# a number that differs, one that cannot be read, or a night missed) and the daily ops mail
+# summarises. Exit 1 = some number differs or could not be read: a result, not a unit failure.
+[Unit]
+Description=PLX number check (what people are shown against the database)
+After=plx-api.service postgresql.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/ingest.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+ExecStart=/data/venv/bin/python3 -m operating.numbers_check run --state-dir ${PLX_INGEST_STATE}
+SuccessExitStatus=1
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=1G
+TimeoutStartSec=90min
+UMask=0077

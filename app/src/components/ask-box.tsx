@@ -4,7 +4,8 @@ import { ArrowUp, Box, Brain, Building2, Clock, CornerDownRight, ExternalLink, F
 import { useRouter } from "next/navigation";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { suggest as fetchSuggest, warmAsk } from "@/lib/api";
-import { ACCEPT, addFiles, dropFile, sizeWords, type Attachment } from "@/lib/attachments";
+import { ACCEPT, ATTACHMENT_ONLY_WIRE_PROMPT, addFiles, dropFile, type Attachment } from "@/lib/attachments";
+import { AttachmentTiles, fromAttachments } from "./attachment-tiles";
 import { cn } from "@/lib/cn";
 import { forget, recall, remember } from "@/lib/tab-memory";
 import { plural, recordLabel, safeHref, typeLabel } from "@/lib/format";
@@ -215,7 +216,7 @@ export function AskBox({
   onSteer,
   onDraftChange,
   size = "lg",
-  placeholder = "Ask a question, @ for customers, POs, or orders, / for skills...",
+  placeholder = "Ask a question, @ for customers, POs or orders",
   autoFocus,
   disabled,
   busy,
@@ -383,30 +384,9 @@ export function AskBox({
         setOpen(false);
         setActive(-1);
         setItems([]);
-        if (!(optionality && onOptionalityChange)) {
-          const sl = slashAt(text, caret);
-          if (sl) {
-            const matched = ASK_SKILLS.filter(
-              (s) =>
-                !sl.query ||
-                s.id.includes(sl.query) ||
-                s.command.toLowerCase().includes(sl.query) ||
-                s.label.toLowerCase().includes(sl.query) ||
-                s.description.toLowerCase().includes(sl.query),
-            );
-            place();
-            setSlashFrag(sl);
-            setSlashItems(matched);
-            setSlashOpen(matched.length > 0);
-            setSlashActive(0);
-          } else {
-            setSlashOpen(false);
-            setSlashItems([]);
-          }
-        } else {
-          setSlashOpen(false);
-          setSlashItems([]);
-        }
+        // owner 12-02: no "/" skills menu (prompt prefixes over the same Ask, clipped, internal words)
+        setSlashOpen(false);
+        setSlashItems([]);
         return;
       }
       setSlashOpen(false);
@@ -565,8 +545,9 @@ export function AskBox({
   const effectiveDeep = hasCommandBar ? optionality!.mode === "deep" : deep;
 
   function submit(intent: "auto" | "queue" | "steer" = "auto") {
-    // a question with only files asks what they show
-    const q = value.trim() || (files.length ? "What does this show?" : "");
+    // When files are attached with no typed question, send the neutral wire prompt
+    // and let the turn UI show only the file preview tiles instead of a canned question.
+    const q = value.trim() || (files.length ? ATTACHMENT_ONLY_WIRE_PROMPT : "");
     if (!q || disabled || reading > 0) return;
     const live = pins.filter((p) => q.includes(p.label));
     const useDeep = deepable && effectiveDeep;
@@ -792,26 +773,16 @@ export function AskBox({
         )}
       >
         {attachable && files.length > 0 && (
-          <ul className="flex flex-wrap gap-1.5 px-1 pt-0.5 pb-1.5" aria-label="Attachments" data-testid="attachments">
-            {files.map((f) => (
-              <li key={f.id} className="inline-flex h-6 items-center gap-1.5 rounded-lg border border-border bg-bg/80 pl-2 text-[12px] text-fg dark:bg-surface-2/80">
-                <span className="max-w-48 truncate">{f.name}</span>
-                <span className="text-muted">{sizeWords(f.size)}</span>
-                <button
-                  type="button"
-                  aria-label={`Remove ${f.name}`}
-                  onClick={() => {
-                    dropFile(f);
-                    filesRef.current = filesRef.current.filter((x) => x.id !== f.id);
-                    setFiles((cur) => cur.filter((x) => x.id !== f.id));
-                  }}
-                  className="flex size-6 items-center justify-center rounded-md text-muted transition-colors duration-150 hover:text-fg active:scale-[0.95] cursor-pointer"
-                >
-                  <X className="size-3" aria-hidden />
-                </button>
-              </li>
-            ))}
-          </ul>
+          <AttachmentTiles
+            items={fromAttachments(files)}
+            className="px-1 pt-0.5 pb-2"
+            onRemove={(id) => {
+              const victim = filesRef.current.find((x) => x.id === id);
+              if (victim) dropFile(victim);
+              filesRef.current = filesRef.current.filter((x) => x.id !== id);
+              setFiles((cur) => cur.filter((x) => x.id !== id));
+            }}
+          />
         )}
         {pins.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-1 pt-0.5 pb-1.5" aria-label="Picked items">
@@ -958,29 +929,6 @@ export function AskBox({
                     aria-label="Deep research"
                   />
                 </label>
-              )}
-              {!hasCommandBar && (
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    openSkillsPicker();
-                  }}
-                  disabled={disabled}
-                  aria-expanded={slashOpen}
-                  aria-label="Browse workflow skills"
-                  title="Workflow skills (/)"
-                  data-testid="skills-menu-btn"
-                  className={cn(
-                    "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[12px] font-medium transition-all duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-50",
-                    slashOpen
-                      ? "border-border-strong bg-surface-2 text-fg"
-                      : "border-transparent text-muted hover:border-border hover:bg-surface-2 hover:text-fg",
-                  )}
-                >
-                  <Slash className="size-3.5" strokeWidth={2} aria-hidden />
-                  <span>Skills</span>
-                </button>
               )}
               {hasCommandBar && (
                 <div className="min-w-0 flex-1" data-testid="ask-command-bar-slot">

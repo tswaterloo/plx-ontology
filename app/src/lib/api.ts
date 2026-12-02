@@ -4,13 +4,14 @@
 // the HttpOnly session cookie that /api/auth/dev-login sets in dev/mock mode.
 
 import { ApiError, apiErrorFrom, incidentOf } from "./errors";
+import { searchTermOf } from "./format";
 import { quiet, quietly } from "./quiet";
 import { readAhead, registerFreshPeeker, rereadActive, writeEpoch } from "./use-read";
 import { DOOR_HEADER, forgetAnswer, isSettledAnswer, noteAnswerHeaders, noteOwnWrite, rememberAnswer } from "./read-store";
 import { onSessionReset } from "./session-cache";
 import { SseParser } from "./sse";
 import { ownPath, setViewingAs, VIEW_AS_HEADER, viewingAs } from "./view-as";
-import type { AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, RecordList, DocList, RecordViews, Explore, LabourPage, LateList, PoClosure, RecordAsOf, RecordHistory,
+import type { CardEvidence, AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, RecordList, DocList, RecordViews, Explore, LabourPage, LateList, PoClosure, RecordAsOf, RecordHistory,
   AskObserved, EmailDraftPrepared, EmailDraftRequest, ExportXlsxRequest, FilterEdit, GapList, MeasureCandidate, MeasureCandidateApprove, MeasureCandidateDismiss, MeasureCandidateList, MeasureCandidatePropose, MeasureCandidateStatus, StatementRead, InsightInfo, InsightList, InsightNewsList, InsightResult, InsightSave, InsightSchedule, MemoryItem, MemoryItems, MemoryPeople, MemorySave, Template, TemplateDocType, TemplateFilled, TemplateList, TemplateProposal, TemplateSave, TemplateSuggestions,
   WriteApprove, WriteExecute, WriteIntentList, WriteIntentView, WritePreview,
   ActionConfirm,
@@ -89,6 +90,7 @@ import type { AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, Rec
   ObjectSection,
   SectionName,
   SourceView,
+  FileList,
   SourceRecords,
   SuggestResponse,
   BizKind,
@@ -110,6 +112,8 @@ import type { AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, Rec
   InstructFill,
   ViewAsPeople,
   LearnedTemplates,
+  CurrencyAuditResponse,
+  LearningHealthResponse,
 } from "./types";
 
 type TokenProvider = () => Promise<string | null>;
@@ -1654,6 +1658,8 @@ onSessionReset(() => (autopilotLast = null));
 
 /** One thing prepared for you: who wrote, what they wrote, and the reply or the question. */
 export type PreparedItem = {
+  /** Who wrote the quoted message, and whether it was the reader (the row never shows the reader as the other person). */
+  message_from?: string | null; message_mine?: boolean | null;
   item_id: string; sender: string; channel: "mail" | "teams" | "system"; subject: string; message: string;
   kind: "reply" | "your_call" | "job" | "todo" | "alert"; to: string[]; cc: string[]; body: string; edited: boolean;
   /** On an alert: the alert kind whose items it is the same hold as (Home lists both in one section). */
@@ -1675,7 +1681,11 @@ export type PreparedItem = {
   todos?: TodoStep[];
   /** The switch it falls under, and whether your replay score earned Auto for it ("always do this"). */
   category?: string; category_label?: string; always_ok?: boolean;
-  ask: string; facts: string[]; options?: { label: string; reply: string }[]; created_at: string;
+  ask: string; facts: string[]; options?: DecisionOption[]; created_at: string;
+  /** Why it was prepared this way, as the preparer recorded it. */
+  why?: string | null;
+  /** Decisions the plan leaves to you (no reply written yet): choosing one drafts from it. */
+  decisions?: { question: string; options: DecisionOption[] }[];
   /** On a draft you edited: what the edit changed, as it is learned for your next drafts. */
   learned?: string[];
   /** Your preferences and memory the draft applied (DraftUse). */
@@ -1686,7 +1696,32 @@ export type PreparedItem = {
   prepared_writes?: { prepared_id?: string | null; system?: string | null; operation?: string | null; summary?: string | null; status?: string | null; dry_run?: boolean | null }[];
   /** Proactively prepared research reports, spreadsheets, or draft documents ready to download. */
   prepared_documents?: { file_id?: string | null; name?: string | null; kind?: string | null; download_url?: string | null; summary?: string | null }[];
+  /** On an Assist matter: when it is due, and its kind (wait: you are waiting on someone; promise: you said you would). */
+  due_at?: string | null; matter_kind?: string | null;
+  /** The conversation it belongs to (one row per conversation in a list); a key, never shown. */
+  thread?: string | null;
 };
+
+/** One choice on a decision: why it fits, the reply it sends (when written) and its risk. */
+export type DecisionOption = { label: string; reply: string; why?: string | null; risk?: string | null; recommended?: boolean };
+
+/** Why and evidence for one card on your list, each source opened as you (``card_evidence``). */
+export type { CardEvidence } from "./types";
+
+export function cardEvidencePath(itemId: string): string {
+  return `/api/autopilot/items/${encodeURIComponent(itemId)}/evidence`;
+}
+
+/** The sources a card stands on, most depended on first, each with its line and original link. */
+export function getCardEvidence(itemId: string, signal?: AbortSignal): Promise<CardEvidence> {
+  return getFresh<CardEvidence>(cardEvidencePath(itemId), 60_000, signal);
+}
+
+/** The same evidence for one piece of your own job (each source's who, when, exact line and link). */
+export function getPieceEvidence(jobId: string, n: number, signal?: AbortSignal): Promise<CardEvidence> {
+  return getFresh<CardEvidence>(
+    `/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/evidence`, 60_000, signal);
+}
 
 /** Something to do by hand: which system, which record, what to do (nothing is written). */
 export type TodoStep = { system: string; record: string; what: string };
@@ -1705,8 +1740,16 @@ export async function prepareAutopilotJob(itemId: string, index: number): Promis
 
 /** A whole job handed to Assist (``/api/assist/jobs``): its plan, progress and prepared pieces. Nothing is
  * sent or written until a change is confirmed on its own card. */
+/** A piece or item re-checked against the records it cites (operating/premise.py):
+ * holds, changed (then the piece is ``outdated``) or unchecked (``reason``; never taken for holds). */
+export type AssistPremise = {
+  status: "holds" | "changed" | "unchecked"; checked_at?: string; reason?: string;
+  changed?: { record_id: string; type?: string; label?: string; changed_at?: string | null;
+    fields?: { name: string; before?: string | null; after?: string | null; shown?: boolean }[] }[];
+};
 export type AssistPiece = {
-  n: number; title: string; instruction: string; status: "prepared" | "nothing" | "failed" | "screened" | "stopped";
+  n: number; title: string; instruction: string; status: "prepared" | "outdated" | "nothing" | "failed" | "screened" | "stopped";
+  premise?: AssistPremise | null; prepared_missing?: string[];
   why: string; message: string; summary: string; reply: string;
   ask: { question?: string; options?: { label: string; reply: string }[] } | null;
   proposals: { tool: string; arguments: { system?: string; operation?: string; reason?: string; target?: Record<string, unknown>; change?: Record<string, unknown> } }[];
@@ -1722,6 +1765,8 @@ export type AssistJob = {
   reason: string; message: string; progress: string; requested_at: string; summary: string;
   checklist: { text: string; piece?: number | null }[]; found: string; not_found: string; nothing: string; planned: number;
   unread: string[]; fallbacks: string[]; plan_reads: string[]; unread_reads: { why?: string }[]; pieces: AssistPiece[]; usd?: number | null;
+  /** The card (matter) the job was started from: the list shows the job on that card, not as a second row. */
+  from_item?: string | null;
 };
 export type AssistJobs = { jobs: AssistJob[]; status: "ok" | "not_run"; reason: string };
 
@@ -1766,8 +1811,16 @@ export function getAssistJobs(signal?: AbortSignal, fresh = false): Promise<Assi
   if (fresh) return getJson<AssistJobs>("/api/assist/jobs", signal);
   return getSessionFresh<AssistJobs>("/api/assist/jobs", 30_000, signal);
 }
-export async function requestAssistJob(text: string): Promise<AssistJob> {
-  const res = (await (await call("/api/assist/jobs", { method: "POST", json: { text } })).json()) as AssistJob;
+/** What a one-click hand-off to Assist asks before it starts the paid job (one sentence everywhere). */
+export const ASSIST_JOB_CONFIRM = "Start an Assist job on this? It runs the AI model, which is billed, and prepares work for you to approve. Nothing is sent.";
+
+/** Starts a paid Assist job. Callers send it only on a person's explicit request (a typed job, or a
+ * confirm after a one-click hand-off); the server refuses a job without ``confirmed`` (428). */
+export async function requestAssistJob(text: string, fromItem?: string | null): Promise<AssistJob> {
+  const res = (await (await call("/api/assist/jobs", {
+    method: "POST",
+    json: { text, confirmed: true, ...(fromItem ? { from_item: fromItem } : {}) },
+  })).json()) as AssistJob;
   invalidateAssistCaches();
   return res;
 }
@@ -1776,10 +1829,54 @@ export async function stopAssistJob(jobId: string): Promise<AssistJob> {
   invalidateAssistCaches();
   return res;
 }
+export type AssistRefineRequest = {
+  instruction: string;
+  body?: string;
+  subject?: string;
+  to?: string[];
+  cc?: string[];
+  kind?: "draft" | "piece" | "item" | "suggestion";
+  title?: string;
+  context_summary?: string;
+  facts?: string[];
+  lines?: Record<string, unknown>[];
+  fx_rate?: number | null;
+  fx_source?: string;
+  fx_date?: string;
+};
+
+export type AssistRefineChange = {
+  field: string;
+  summary: string;
+};
+
+export type AssistRefineResponse = {
+  item_id: string;
+  body: string;
+  subject: string;
+  to: string[];
+  cc: string[];
+  lines: Record<string, unknown>[];
+  fx_rate?: number | null;
+  fx_source: string;
+  fx_date: string;
+  changes: AssistRefineChange[];
+  engine: string;
+  note: string;
+};
+
+/** Refine an Assist draft, reply, or structured Quote/PO payload in-place without leaving Assist.
+ *  Never sends messages or writes to external systems; returns a Before/After preview. */
+export async function refineAssistItem(itemId: string, body: AssistRefineRequest): Promise<AssistRefineResponse> {
+  return (
+    await (await call(`/api/assist/items/${encodeURIComponent(itemId)}/refine`, { method: "POST", json: body })).json()
+  ) as AssistRefineResponse;
+}
+
 export async function decideAssistPiece(
   jobId: string,
   n: number,
-  body: { decision: "approved" | "dismissed" | "edited"; text?: string; edits?: Record<string, Record<string, string | string[]>> },
+  body: { decision: "approved" | "dismissed" | "edited"; text?: string; edits?: Record<string, Record<string, unknown>> },
 ): Promise<AssistJob> {
   const res = (await (await call(`/api/assist/jobs/${encodeURIComponent(jobId)}/pieces/${n}/decision`, { method: "POST", json: body })).json()) as AssistJob;
   invalidateAssistCaches();
@@ -1826,6 +1923,8 @@ export type AssistMinedRoutine = {
 export type AssistWorkflows = {
   workflows: AssistWorkflow[]; routines: AssistMinedRoutine[]; templates: AssistWorkflowTemplate[];
   status: "ok" | "not_run"; reason: string;
+  /** Whether scheduled and event workflows fire by themselves on this server (the trigger timer's own state). */
+  triggers?: "on" | "off" | "unknown"; triggers_reason?: string;
 };
 export type AssistWorkflowParsed = {
   name: string; instruction: string; trigger_kind: AssistWorkflowTriggerKind;
@@ -2094,6 +2193,33 @@ export function getTeam(signal?: AbortSignal): Promise<TeamView> {
   return getSessionFresh<TeamView>("/api/team", 30_000, signal);
 }
 
+/** Monthly and YTD dual-currency revenue audit (USD | CAD | Functional CAD). */
+export function getCurrencyAudit(
+  opts?: { year?: number; since?: string; until?: string; customerHandle?: string },
+  signal?: AbortSignal,
+): Promise<CurrencyAuditResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.year !== undefined) qs.set("year", String(opts.year));
+  if (opts?.since) qs.set("since", opts.since);
+  if (opts?.until) qs.set("until", opts.until);
+  if (opts?.customerHandle) qs.set("customer_handle", opts.customerHandle);
+  const suffix = qs.toString();
+  const path = suffix ? `/api/finance/currency-audit?${suffix}` : "/api/finance/currency-audit";
+  return getFresh<CurrencyAuditResponse>(path, 30_000, signal);
+}
+
+/** Live Assist learning & anticipation health (caller's own by default; company for full-access). */
+export function getLearningHealth(
+  scope: "me" | "company" = "me",
+  signal?: AbortSignal,
+): Promise<LearningHealthResponse> {
+  const path =
+    scope === "company"
+      ? "/api/assist/learning-health?scope=company"
+      : "/api/assist/learning-health";
+  return getFresh<LearningHealthResponse>(path, 30_000, signal);
+}
+
 /** Open threads awaiting reply, tasks and alerts per team; per person your own and the teams the owner granted you. */
 export function getWorkload(signal?: AbortSignal): Promise<Workload> {
   return getSessionFresh<Workload>("/api/workload", 30_000, signal);
@@ -2144,7 +2270,7 @@ export function getActionsLog(signal?: AbortSignal, ahead = false): Promise<Acti
 
 export function suggest(q: string, signal?: AbortSignal, limit = 8): Promise<SuggestResponse> {
   const n = Math.max(1, Math.min(20, Math.floor(limit)));
-  const path = `/api/suggest?q=${encodeURIComponent(q.slice(0, 100))}&limit=${n}`;
+  const path = `/api/suggest?q=${encodeURIComponent(searchTermOf(q).slice(0, 100))}&limit=${n}`;
   const hit = peekFresh<SuggestResponse>(path);
   if (hit !== undefined) return Promise.resolve(hit);
   if (signal) {
@@ -2392,14 +2518,42 @@ export function mergeSection(page: ObjectPage, s: ObjectSection): ObjectPage {
   return page;
 }
 
-export function sourceReadPath(handle: string, textOffset = 0): string {
+/** `lines`: a calculation's records one per line (default: one per document, with its line count). */
+export function sourceReadPath(handle: string, textOffset = 0, lines = false): string {
   const off = Number.isSafeInteger(textOffset) && textOffset > 0 ? `&text_offset=${textOffset}` : "";
-  return `/api/source?handle=${encodeURIComponent(handle)}${off}`;
+  return `/api/source?handle=${encodeURIComponent(handle)}${off}${lines ? "&lines=true" : ""}`;
 }
 
-export function getSource(handle: string, textOffset = 0, signal?: AbortSignal, ahead = false): Promise<SourceView> {
+export function getSource(handle: string, textOffset = 0, signal?: AbortSignal, ahead = false, lines = false): Promise<SourceView> {
   if (!handle || handle.length < 3 || handle.length > 2000) return Promise.reject(new ApiError(404, "not_found"));
-  return getFresh<SourceView>(sourceReadPath(handle, textOffset), 60_000, signal, ahead);
+  return getFresh<SourceView>(sourceReadPath(handle, textOffset, lines), 60_000, signal, ahead);
+}
+
+/** Files you may open (mail attachments and SharePoint files) whose name or folder holds every word of `q`, newest copy first. */
+export function searchFiles(q: string, cursor = "", limit = 25, signal?: AbortSignal): Promise<FileList> {
+  const qs = new URLSearchParams({ q: q.slice(0, 200), limit: String(limit) });
+  if (cursor) qs.set("cursor", cursor);
+  return getFresh<FileList>(`/api/files?${qs.toString()}`, 30_000, signal);
+}
+
+/** Files you may open that are linked to one record (its handle). */
+export function recordFiles(record: string, cursor = "", limit = 25, signal?: AbortSignal): Promise<FileList> {
+  const qs = new URLSearchParams({ record, limit: String(limit) });
+  if (cursor) qs.set("cursor", cursor);
+  return getFresh<FileList>(`/api/files?${qs.toString()}`, 30_000, signal);
+}
+
+/** The files one record went out or came in as (mail attachments whose text holds its number), as you may open them, first the ones that also name its customer or PO. */
+export function documentFiles(record: string, cursor = "", limit = 25, signal?: AbortSignal): Promise<FileList> {
+  const qs = new URLSearchParams({ carrying: record, limit: String(limit) });
+  if (cursor) qs.set("cursor", cursor);
+  return getFresh<FileList>(`/api/files?${qs.toString()}`, 30_000, signal);
+}
+
+/** The original file behind a mail attachment or SharePoint handle, as you may open it (404: not yours to open; 410: only its text was kept). */
+export async function fileOriginal(handle: string, signal?: AbortSignal): Promise<Blob> {
+  const res = await call(`/api/files/original?handle=${encodeURIComponent(handle)}`, { signal });
+  return res.blob();
 }
 
 /** The records citing a source, as this reader may read them (404 when the source isn't theirs to open). */
@@ -3721,10 +3875,6 @@ export function prefetchRouteData(href: string): void {
       warmSessionJson("/api/sharepoint/folders", 300_000);
       warmSessionJson("/api/insights", 60_000);
       break;
-    case "/records":
-      warmSessionJson("/api/records/views", 120_000);
-      warmSessionJson("/api/records/list?view=purchase_orders&q=&offset=0&facets=true", 20_000);
-      break;
     case "/quality":
       warmSessionJson("/api/records/list?view=batches&q=&offset=0&facets=true&sort=realized_date&direction=desc", 20_000);
       break;
@@ -3745,4 +3895,12 @@ export function prefetchRouteData(href: string): void {
     default:
       break;
   }
+}
+
+/** Prepare the record updates a PO's mail supports (by key, as `/api/po/mine` or `/api/po/lifecycle`
+ * listed them): each becomes a prepared change you confirm on its card. Nothing is written here. */
+export async function preparePoUpdates(keys: string[]): Promise<{ results: { key: string; prepared_id?: string | null; error?: string | null }[] }> {
+  return (await (await call("/api/po/updates/prepare", { method: "POST", json: { keys } })).json()) as {
+    results: { key: string; prepared_id?: string | null; error?: string | null }[];
+  };
 }

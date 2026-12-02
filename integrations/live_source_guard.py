@@ -1992,8 +1992,8 @@ _W_DRIVE = r"[A-Za-z0-9!_-]{1,200}"
 _W_NAME = r"(?:[A-Za-z0-9._()-]|%20){1,200}"
 _W_GUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _W_BC_ROOT = (rf"/v2\.0/{_W_GUID}/[A-Za-z0-9_-]{{1,50}}/api/v2\.0/companies\({_W_GUID}\)")
-_W_BC_DOC = r"(?:salesOrders|purchaseOrders)"
-_W_BC_LINES = r"(?:salesOrderLines|purchaseOrderLines)"
+_W_BC_DOC = r"(?:salesOrders|purchaseOrders|salesQuotes)"
+_W_BC_LINES = r"(?:salesOrderLines|purchaseOrderLines|salesQuoteLines)"
 UPLOAD_QUERY = "@microsoft.graph.conflictBehavior=fail"
 # (system, method, host, path, query allowed)
 WRITE_SHAPES = (

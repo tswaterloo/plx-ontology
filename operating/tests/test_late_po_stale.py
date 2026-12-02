@@ -15,7 +15,7 @@ SETUP = """
 CREATE TABLE purchase_orders (handle text, po_number text, supplier text, days_late int,
   promised_date date, requested_date date, order_date date, status text, total numeric,
   total_currency text, purchaser text, line_count int, withheld boolean, source_systems text,
-  verdict text);
+  verdict text, pilot boolean);
 CREATE TABLE record_links (link_type text, to_handle text);
 CREATE TABLE alerts (rule text, state text, handle text);
 CREATE TABLE records (handle text, record_id text, changed_at text, first_seen text);
@@ -25,7 +25,7 @@ D = "2026-01-01"
 
 def po(h, late, supplier="S", status="open", ordered="2025-12-01", requested=D, verdict="late"):
     return (h, h.upper(), supplier, late, None, requested, ordered, status, None, None, None, 1,
-            False, "bc,portal", verdict)
+            False, "bc,portal", verdict, False)
 
 
 class Stale(unittest.TestCase):
@@ -40,7 +40,7 @@ class Stale(unittest.TestCase):
     def add(self, *pos):
         for row in pos:
             self.c.execute("INSERT INTO purchase_orders VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                           "%s,%s,%s,%s)", row)
+                           "%s,%s,%s,%s,%s)", row)
 
     def q(self, name, **params):
         params.setdefault("closed", "")

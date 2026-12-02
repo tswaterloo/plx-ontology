@@ -274,14 +274,13 @@ class HygieneSwapTest(HostTree):
         self.write("/data2/swapfile", "x" * 4096, 0o600)
         self.write("/proc/meminfo", "MemTotal: 64000000 kB\nMemAvailable: 9000000 kB\n"
                                     "SwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")
-        runner = FakeRunner([(["dmsetup", "table"], "0 8 crypt aes-xts-plain64 :64:logon 0 7:0 0\n", 0),
-                             (["swapon", "--show=NAME"], os.path.realpath("/dev/mapper/plx-swap") + "\n", 0)])
+        runner = FakeRunner([(["swapon", "--show=NAME"], "/data2/swapfile\n/dev/zram0\n", 0)])
         host = self.host(runner)
         code, out = run_cli(["swap", "apply", "--yes"], host)
         self.assertEqual(code, 1)
         self.assertIn("MemAvailable", out)                         # 9 GB < 4 GB used + 8 GB
-        self.write("/proc/meminfo", "MemAvailable: 32000000 kB\nSwapTotal: 16000000 kB\n"
-                                    "SwapFree: 12000000 kB\n")
+        self.write("/proc/meminfo", "MemTotal: 64000000 kB\nMemAvailable: 32000000 kB\n"
+                                    "SwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")
         before = tree_bytes(self.root)
         code, out = run_cli(["swap", "apply", "--yes"], host)
         self.assertEqual(code, 0, out)
@@ -290,14 +289,36 @@ class HygieneSwapTest(HostTree):
         self.assertIn("LABEL=root / ext4 defaults 0 1\n", new)
         order = [c[0] for c in runner.calls]
         self.assertLess(order.index("systemctl"), order.index("swapoff"))   # new swap first
-        self.assertIn(["fallocate", "-l", "4096", "/data2/swapfile-crypt"], runner.calls)
-        unit = (self.root / "etc/systemd/system/plx-crypt-swap.service").read_text()
-        self.assertIn("--key-file /dev/urandom /data2/swapfile-crypt plx-swap", unit)
+        self.assertFalse([c for c in runner.calls if c[0] == "fallocate"])   # nothing on a volume
+        unit = (self.root / "etc/systemd/system/plx-zram-swap.service").read_text()
+        self.assertIn("echo zstd > /sys/block/zram0/comp_algorithm && echo 4096 > "
+                      f"/sys/block/zram0/disksize && echo {8 * 2**30} > /sys/block/zram0/mem_limit", unit)
+        self.assertIn("swapon --priority 100 /dev/zram0", unit)
         code, out = run_cli(["swap", "undo", "--yes"], host)
         self.assertEqual(code, 0, out)
         self.assertEqual(tree_bytes(self.root), before)
         self.assertLess(runner.calls.index(["swapon", "/data2/swapfile"]),
-                        runner.calls.index(["systemctl", "disable", "--now", "plx-crypt-swap.service"]))
+                        runner.calls.index(["systemctl", "disable", "--now", "plx-zram-swap.service"]))
+
+    def test_swap_stops_before_the_old_file_when_zram_does_not_come_up(self):
+        self.write("/etc/fstab", "/data2/swapfile none swap sw 0 0\n")
+        self.write("/data2/swapfile", "x" * 4096, 0o600)
+        self.write("/proc/meminfo", "MemTotal: 64000000 kB\nMemAvailable: 32000000 kB\n"
+                                    "SwapTotal: 16000000 kB\nSwapFree: 12000000 kB\n")
+        runner = FakeRunner([(["swapon", "--show=NAME"], "/data2/swapfile\n", 0)])
+        code, out = run_cli(["swap", "apply", "--yes"], self.host(runner))
+        self.assertNotEqual(code, 0)
+        self.assertIn("did not come up", out)
+        self.assertNotIn("swapoff", [c[0] for c in runner.calls])
+        self.assertIn("/data2/swapfile none swap sw 0 0", (self.root / "etc/fstab").read_text())
+
+    def test_swap_refuses_a_zram_device_already_set_up(self):
+        self.write("/etc/fstab", "/data2/swapfile none swap sw 0 0\n")
+        self.write("/sys/block/zram0/disksize", "4294967296\n")
+        self.write("/proc/meminfo", "MemTotal: 64000000 kB\nMemAvailable: 64000000 kB\n")
+        code, out = run_cli(["swap", "plan"], self.host(FakeRunner()))
+        self.assertEqual(code, 1)
+        self.assertIn("already set up", out)
 
     def test_swap_refuses_an_fstab_it_does_not_understand(self):
         self.write("/etc/fstab", "/data2/swapfile none swap sw 0 0\n/data2/swapfile none swap sw 0 0\n")

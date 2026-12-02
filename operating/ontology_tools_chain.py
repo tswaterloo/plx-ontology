@@ -52,9 +52,14 @@ def _ids(ids: Sequence[str]) -> str:
     return "ARRAY[" + ", ".join(_literal(i) for i in ids) + "]::text[]"
 
 
-def _like(text: str) -> str:
+def _pattern(text: str) -> str:
     """``text`` as an ILIKE pattern that matches only itself (no wildcard)."""
-    return _literal(text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like(text: str) -> str:
+    """``_pattern(text)`` as a literal."""
+    return _literal(_pattern(text))
 
 
 def _batches(ids: Sequence[str]) -> list[list[str]]:
@@ -69,9 +74,11 @@ class _Walk:
         self.tool, self.conn, self.scope, self.actor = tool, conn, scope, actor
         self.reads: list[dict[str, Any]] = []
 
-    def read(self, sql: str) -> list[dict[str, Any]]:
-        got = self.tool._read(self.conn, self.scope, self.tool._statement(self.conn, sql),
-                              self.actor)
+    def read(self, sql: str, step: str = "chain.read") -> list[dict[str, Any]]:
+        from operating.call_phases import phase
+        with phase(step):   # which read of the walk took the call's time (``call_phases``)
+            got = self.tool._read(self.conn, self.scope, self.tool._statement(self.conn, sql),
+                                  self.actor)
         self.reads.append(got)
         cols = got["cols"]
         return [dict(zip(cols, r)) for r in got["rows"]]
@@ -88,18 +95,36 @@ class _Walk:
         if "://" in key:
             found = self.read(
                 "SELECT record_id, type, handle, label, record_date, system, fields FROM records "
-                f"WHERE handle = {_literal(key)}{kind}")
+                f"WHERE handle = {_literal(key)}{kind}", "chain.starts")
         else:
-            found = self.read(
-                "SELECT record_id, type, handle, label, record_date, system, fields FROM records "
-                f"WHERE label ILIKE {_like(key)}{kind}")
+            # the labels matching, found by the store's label index (``_label_handles``),
+            # then read through the reader's door by handle with the same label match: the
+            # same rows as the label match through the door, without a scan of every record
+            handles = None
+            label = getattr(self.tool, "_label_handles", None)
+            if callable(label):
+                from operating.call_phases import phase
+                with phase("chain.label_index"):
+                    handles = label(self.conn, _pattern(key), type_)
+            if handles is None:
+                found = self.read(
+                    "SELECT record_id, type, handle, label, record_date, system, fields FROM "
+                    f"records WHERE label ILIKE {_like(key)}{kind}", "chain.starts")
+            else:
+                found = []
+                for chunk in _batches(handles):
+                    found += self.read(
+                        "SELECT record_id, type, handle, label, record_date, system, fields "
+                        f"FROM records WHERE handle = ANY({_ids(chunk)}) AND label ILIKE "
+                        f"{_like(key)}{kind}", "chain.starts")
         if found:
             return found
         out: dict[str, dict[str, Any]] = {}
         for side in ("from", "to"):
             for r in self.read(
                     f"SELECT {side}_id AS record_id, {side}_type AS type, {side}_handle AS "
-                    f"handle FROM record_links WHERE {side}_handle = {_literal(key)}"):
+                    f"handle FROM record_links WHERE {side}_handle = {_literal(key)}",
+                    "chain.starts_links"):
                 out.setdefault(r["record_id"], {**r, "label": None, "record_date": None,
                                                 "system": None, "fields": None})
         return [r for r in out.values() if not type_ or r["type"] == type_]
@@ -122,7 +147,7 @@ class _Walk:
         for chunk in _batches(ids):
             for r in self.read(
                     "SELECT record_id, type, handle, label, record_date, system, fields "
-                    f"FROM records WHERE record_id = ANY({_ids(chunk)})"):
+                    f"FROM records WHERE record_id = ANY({_ids(chunk)})", "chain.details"):
                 out[r["record_id"]] = r
         return out
 
@@ -130,7 +155,7 @@ class _Walk:
         if not types:
             return {}
         rows = self.read("SELECT type, fields, kinds FROM record_types WHERE type = ANY("
-                         f"{_ids(sorted(types))})")
+                         f"{_ids(sorted(types))})", "chain.catalog")
         return {r["type"]: r for r in rows}
 
 

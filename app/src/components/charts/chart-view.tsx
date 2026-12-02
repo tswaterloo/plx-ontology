@@ -162,7 +162,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const spec = chart.spec ?? undefined;
   const kind = chart.kind;
   const stacked = !!spec?.stacked;
-  const horizontal = !!spec?.horizontal;
+  const horizontal = !!spec?.horizontal && kind !== "line" && kind !== "area" && kind !== "combo" && kind !== "waterfall";
   const left = series.filter((s) => s.axis !== "right");
   const right = series.filter((s) => s.axis === "right");
   const refLine = resolveReference(chart, left, stacked, reference, threshold);
@@ -173,7 +173,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const lo0 = refLine ? Math.min(rawLo, refLine.value) : rawLo;
   const hi0 = refLine ? Math.max(rawHi, refLine.value) : rawHi;
   const hasVerticalBarLabels = !horizontal && !compact && !steps && !stacked && kind !== "line" && kind !== "area" && left.length === 1 && n <= 16;
-  const hasHorizontalBarLabels = horizontal && !compact && !steps && !stacked && kind !== "line" && kind !== "area" && left.length === 1 && n <= 16;
+  const hasHorizontalBarLabels = horizontal && !compact && !steps && !stacked && left.length === 1 && n <= 16;
   const maxHorizontalLabelChars = hasHorizontalBarLabels
     ? Math.max(
         3,
@@ -201,7 +201,17 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const maxHPadL = Math.max(compact ? 104 : 138, Math.min(Math.floor(width * 0.46), width - padR - 130));
   let padL = horizontal ? Math.min(rawHPadL, maxHPadL) : minPadL;
   const hLabelChars = horizontal ? Math.max(10, Math.floor((padL - 24) / hCharPx)) : 24;
-  const rotate = !horizontal && (n > 8 || longest * n * 6.4 > Math.max(160, width - padL - padR - 12));
+  // month axes ("May 2026") read flat as "May '26", thinned to fit; slanting 12 of them in a half-width
+  // tile left ~7 px crowded labels (12-01 walk)
+  const monthAxis = n > 1 && names.every((l) => /^[A-Z][a-z]{2}\s+20\d{2}$/.test(l ?? ""));
+  // a period still in progress (the server's open_period) or started before the window (first_period)
+  // holds part of a period, so it reads lower than a whole one: drawn apart (dashed, hollow, faded)
+  // rather than as a fall
+  const partial = new Set<number>();
+  const partialSaid = [chart.open_period, chart.first_period]
+    .filter((x): x is string => typeof x === "string" && x !== "").map((x) => dateLabel(x));
+  if (partialSaid.length > 0 && n > 1) given0.forEach((l, i) => { if (partialSaid.includes(dateLabel(l))) partial.add(i); });
+  const rotate = !horizontal && !monthAxis && (n > 8 || longest * n * 6.4 > Math.max(160, width - padL - padR - 12));
   // a slanted label reads whole up to tilt chars (supplier/person names without clipping); bottom
   // and left margins are cleanly bounded so dense 25-row vertical bar charts never blow up height
   // or trigger scrollbar/ResizeObserver feedback loops.
@@ -235,7 +245,9 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const compactTickChars = Math.min(longest, compact ? 10 : 18);
   const every = Math.max(
     1,
-    rotate
+    monthAxis && !horizontal
+      ? Math.ceil((7 * (compact ? 6.2 : 6.8) + 10) / Math.max(1, band))
+      : rotate
       ? Math.ceil((compact ? 15 : 18) / Math.max(1, band))
       : horizontal
         ? Math.ceil(13 / Math.max(1, band))
@@ -256,7 +268,9 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
     // crisp 4px radius on plain bars; stacked and histogram stay square
     const square = stacked || kind === "histogram";
     const active = hoverIdx === i;
-    const fillOpacity = hoverIdx !== null && !active ? 0.42 : 1;
+    const isPartial = !steps && partial.has(i);
+    const fillOpacity = hoverIdx !== null && !active ? 0.42 : isPartial ? 0.4 : 1;
+    const partialLine = isPartial ? { stroke: fill, strokeWidth: 1.5, strokeDasharray: "4 3" } : {};
     const delay = staggerStyle(i + slot * 0.5, 20, 340);
     return horizontal ? (
       <rect
@@ -272,6 +286,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
         height={Math.max(t - (slots > 1 ? 1 : 0), 2)}
         fill={fill}
         fillOpacity={fillOpacity}
+        {...partialLine}
       />
     ) : (
       <rect
@@ -287,6 +302,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
         height={Math.max(q - p, 0.5)}
         fill={fill}
         fillOpacity={fillOpacity}
+        {...partialLine}
       />
     );
   };
@@ -306,14 +322,52 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
     const base = new Array(names.length).fill(0);
     left.forEach((s, si) => {
       const c = colour(si, theme);
-      const pts = s.values.map((v, i) => {
-        if (v === null || v === undefined) return null;
+      type LinePt = { i: number; x: number; y: number; y0: number; v: number };
+      const segments: LinePt[][] = [];
+      let currentSeg: LinePt[] = [];
+      const allPts: LinePt[] = [];
+      const limit = Math.min(s.values.length, names.length);
+      for (let i = 0; i < limit; i++) {
+        const v = s.values[i];
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          if (currentSeg.length > 0) {
+            segments.push(currentSeg);
+            currentSeg = [];
+          }
+          continue;
+        }
         const top = stacked ? base[i] + v : v;
         const bottom = stacked ? base[i] : Math.min(Math.max(0, lo), hi);
         if (stacked) base[i] += v;
-        return { x: padL + band * (i + 0.5), y: padT + ph - pos(top), y0: padT + ph - pos(bottom) };
-      }).filter((p): p is { x: number; y: number; y0: number } => p !== null);
-      if (pts.length > 1) {
+        const pt: LinePt = { i, x: padL + band * (i + 0.5), y: padT + ph - pos(top), y0: padT + ph - pos(bottom), v };
+        currentSeg.push(pt);
+        allPts.push(pt);
+      }
+      if (currentSeg.length > 0) segments.push(currentSeg);
+
+      // edges that touch a partial period are drawn dashed and carry no fill; the rest as before
+      const dashedEdges: [LinePt, LinePt][] = [];
+      const solidRuns: LinePt[][] = [];
+      for (const seg of segments) {
+        let run: LinePt[] = [];
+        for (let k = 0; k < seg.length; k++) {
+          const p = seg[k];
+          if (partial.has(p.i)) {
+            if (k > 0) dashedEdges.push([seg[k - 1], p]);
+            if (k + 1 < seg.length && !partial.has(seg[k + 1].i)) dashedEdges.push([p, seg[k + 1]]);
+            if (run.length > 0) { solidRuns.push(run); run = []; }
+          } else run.push(p);
+        }
+        if (run.length > 0) solidRuns.push(run);
+      }
+      dashedEdges.forEach(([p, q], k) => {
+        marks.push(
+          <line key={`ld${si}-${k}`} className="chart-area chart-partial" x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={c}
+            strokeWidth={compact ? 1.6 : 2} strokeDasharray="4 4" strokeLinecap="round" />,
+        );
+      });
+      const drawableSegments = solidRuns.filter((seg) => seg.length >= 2);
+      if (drawableSegments.length > 0) {
         const gradId = `${uid}-area-${si}`;
         defs.push(
           <linearGradient key={gradId} id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -321,20 +375,70 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
             <stop offset="100%" stopColor={c} stopOpacity={stacked ? 0.08 : 0} />
           </linearGradient>,
         );
-        const d = `M${pts.map((p) => `${p.x},${p.y}`).join("L")}L${[...pts].reverse().map((p) => `${p.x},${p.y0}`).join("L")}Z`;
-        marks.push(<path key={`a${si}`} d={d} fill={`url(#${gradId})`} stroke="none" className="chart-area pointer-events-none" />);
+        drawableSegments.forEach((seg, segIdx) => {
+          const d = `M${seg.map((p) => `${p.x},${p.y}`).join("L")}L${[...seg].reverse().map((p) => `${p.x},${p.y0}`).join("L")}Z`;
+          marks.push(<path key={`a${si}-${segIdx}`} d={d} fill={`url(#${gradId})`} stroke="none" className="chart-area pointer-events-none" />);
+          marks.push(
+            <polyline
+              key={`l${si}-${segIdx}`}
+              className="chart-line"
+              style={staggerStyle(si + segIdx * 0.5, 75, 280)}
+              pathLength={1}
+              fill="none"
+              stroke={c}
+              strokeWidth={compact ? 1.8 : 2.5}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              points={seg.map((p) => `${p.x},${p.y}`).join(" ")}
+            />,
+          );
+        });
+      } else if (allPts.length >= 2 && dashedEdges.length === 0) {
+        // Sparse series where every valid point is separated by nulls: connect with a subtle dashed guide
+        marks.push(
+          <polyline
+            key={`ls${si}`}
+            className="chart-area"
+            fill="none"
+            stroke={c}
+            strokeWidth={compact ? 1.6 : 2}
+            strokeDasharray="4 4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={allPts.map((p) => `${p.x},${p.y}`).join(" ")}
+          />,
+        );
       }
-      marks.push(<polyline key={`l${si}`} className="chart-line" style={staggerStyle(si, 75, 280)} pathLength={1} fill="none" stroke={c} strokeWidth={compact ? 1.8 : 2.5} strokeLinecap="round" strokeLinejoin="round" points={pts.map((p) => `${p.x},${p.y}`).join(" ")} />);
-      if (pts.length <= 40) pts.forEach((p, i) => marks.push(<circle key={`p${si}-${i}`} className="chart-value transition-opacity duration-150" style={staggerStyle(i, 16, 280)} cx={p.x} cy={p.y} r={compact ? 2 : (i === pts.length - 1 ? 4.5 : 3)} fill={c} fillOpacity={hoverIdx !== null ? 0.55 : 1} stroke={!compact ? ink.ground : undefined} strokeWidth={!compact ? 1.5 : undefined} />));
+      const isolatedIndices = new Set(segments.filter((seg) => seg.length === 1).map((seg) => seg[0].i));
+      if (allPts.length <= 40 || isolatedIndices.size > 0) {
+        const dotPts = allPts.length <= 40 ? allPts : allPts.filter((p) => isolatedIndices.has(p.i));
+        dotPts.forEach((p, idx) => {
+          const isLastOrSolo = idx === dotPts.length - 1 || isolatedIndices.has(p.i);
+          marks.push(
+            <circle
+              key={`p${si}-${p.i}`}
+              className="chart-value transition-opacity duration-150"
+              style={staggerStyle(idx, 16, 280)}
+              cx={p.x}
+              cy={p.y}
+              r={compact ? (isLastOrSolo ? 2.5 : 2) : isLastOrSolo ? 4.5 : 3}
+              fill={partial.has(p.i) ? ink.ground : c}
+              fillOpacity={hoverIdx !== null ? 0.55 : 1}
+              stroke={partial.has(p.i) ? c : !compact ? ink.ground : undefined}
+              strokeWidth={partial.has(p.i) ? 1.8 : !compact ? 1.5 : undefined}
+            />,
+          );
+        });
+      }
       if (hoverIdx !== null) {
         const hv = s.values[hoverIdx];
-        if (hv !== null && hv !== undefined && Number.isFinite(hv)) {
+        if (typeof hv === "number" && Number.isFinite(hv)) {
           let top = hv;
           if (stacked) {
             top = 0;
             for (let k = 0; k <= si; k++) {
               const kv = left[k]?.values[hoverIdx];
-              if (kv !== null && kv !== undefined && Number.isFinite(kv)) top += kv;
+              if (typeof kv === "number" && Number.isFinite(kv)) top += kv;
             }
           }
           const hx = padL + band * (hoverIdx + 0.5);
@@ -367,10 +471,9 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
         }
       }
       // the latest point is marked larger, with its value, on a single-series line
-      const last = pts[pts.length - 1];
-      const lastV = [...s.values].reverse().find((v) => v !== null && v !== undefined);
-      if (!compact && !stacked && left.length === 1 && last && lastV !== undefined && lastV !== null && last.y > padT + 14) {
-        marks.push(<text key={`lv${si}`} className="chart-value" x={Math.min(last.x, padL + pw - 14)} y={last.y - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill={ink.text}>{short(lastV)}</text>);
+      const last = allPts[allPts.length - 1];
+      if (!compact && !stacked && left.length === 1 && last && last.y > padT + 14) {
+        marks.push(<text key={`lv${si}`} className="chart-value" x={Math.min(last.x, padL + pw - 14)} y={last.y - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill={ink.text}>{short(last.v)}{partial.has(last.i) ? " so far" : ""}</text>);
       }
     });
   } else {
@@ -379,8 +482,8 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
     const useSemantic = Boolean(refLine?.semantic && !stacked && left.length === 1);
     left.forEach((s, si) => {
       const seriesColor = colour(si, theme);
-      s.values.forEach((v, i) => {
-        if (v === null || v === undefined) return;
+      s.values.slice(0, names.length).forEach((v, i) => {
+        if (typeof v !== "number" || !Number.isFinite(v)) return;
         const c = useSemantic && refLine ? thresholdColour(v, refLine.value, theme) : seriesColor;
         if (stacked) {
           const base = v >= 0 ? pos0 : neg0;
@@ -426,12 +529,57 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   }
   right.forEach((s, k) => {
     const c = colour(left.length + k, theme);
-    const pts = s.values.map((v, i) => (v === null || v === undefined ? null : `${padL + band * (i + 0.5)},${padT + ph - rpos(v)}`)).filter(Boolean);
-    marks.push(<polyline key={`r${k}`} className="chart-line" style={staggerStyle(k + 1, 75, 280)} pathLength={1} fill="none" stroke={c} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" points={pts.join(" ")} />);
-    s.values.forEach((v, i) => v !== null && v !== undefined && marks.push(<circle key={`rp${k}-${i}`} className="chart-value transition-opacity duration-150" style={staggerStyle(i, 16, 280)} cx={padL + band * (i + 0.5)} cy={padT + ph - rpos(v)} r={3.2} fill={ink.ground} stroke={c} strokeWidth={2} />));
+    const rSegments: { x: number; y: number; i: number }[][] = [];
+    let rCur: { x: number; y: number; i: number }[] = [];
+    const rLimit = Math.min(s.values.length, names.length);
+    for (let i = 0; i < rLimit; i++) {
+      const v = s.values[i];
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        if (rCur.length > 0) {
+          rSegments.push(rCur);
+          rCur = [];
+        }
+        continue;
+      }
+      rCur.push({ i, x: padL + band * (i + 0.5), y: padT + ph - rpos(v) });
+    }
+    if (rCur.length > 0) rSegments.push(rCur);
+    rSegments
+      .filter((seg) => seg.length >= 2)
+      .forEach((seg, segIdx) => {
+        marks.push(
+          <polyline
+            key={`r${k}-${segIdx}`}
+            className="chart-line"
+            style={staggerStyle(k + 1 + segIdx * 0.5, 75, 280)}
+            pathLength={1}
+            fill="none"
+            stroke={c}
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={seg.map((p) => `${p.x},${p.y}`).join(" ")}
+          />,
+        );
+      });
+    rSegments.flat().forEach((p, idx) =>
+      marks.push(
+        <circle
+          key={`rp${k}-${p.i}`}
+          className="chart-value transition-opacity duration-150"
+          style={staggerStyle(idx, 16, 280)}
+          cx={p.x}
+          cy={p.y}
+          r={3.2}
+          fill={ink.ground}
+          stroke={c}
+          strokeWidth={2}
+        />,
+      ),
+    );
     if (hoverIdx !== null) {
       const hv = s.values[hoverIdx];
-      if (hv !== null && hv !== undefined && Number.isFinite(hv)) {
+      if (typeof hv === "number" && Number.isFinite(hv)) {
         const hx = padL + band * (hoverIdx + 0.5);
         const hy = padT + ph - rpos(hv);
         marks.push(
@@ -575,7 +723,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
           );
         }
         // Compact month ticks ("May 2026" -> "May '26") on tighter bands so adjacent months never touch
-        const mTick = !rotate && band < 72 ? /^([A-Z][a-z]{2})\s+20(\d{2})$/.exec(l) : null;
+        const mTick = !rotate && (band < 72 || monthAxis) ? /^([A-Z][a-z]{2})\s+20(\d{2})$/.exec(l) : null;
         const maxFlatChars = Math.max(compact ? 10 : 16, Math.floor((band * every - 8) / 6.8));
         const shownTick = mTick ? `${mTick[1]} '${mTick[2]}` : clip(l, rotate ? tilt : maxFlatChars);
         return (
@@ -998,8 +1146,8 @@ function Scatter({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskCha
           </g>
         );
       }))}
-      {trend && (
-        <line className="chart-line" pathLength={1} x1={X(xa[0])} x2={X(xa[xa.length - 1])} y1={Y(trend.slope * xa[0] + trend.intercept)} y2={Y(trend.slope * xa[xa.length - 1] + trend.intercept)}
+      {trend && Number.isFinite(trend.slope) && Number.isFinite(trend.intercept) && (
+        <line className="chart-area" x1={X(xa[0])} x2={X(xa[xa.length - 1])} y1={Y(trend.slope * xa[0] + trend.intercept)} y2={Y(trend.slope * xa[xa.length - 1] + trend.intercept)}
           stroke={ink.text} strokeOpacity={0.65} strokeWidth={1.75} strokeDasharray="5 4" />
       )}
     </Svg>
@@ -1223,6 +1371,25 @@ function Legend({ chart, theme }: { chart: AskChart; theme: Theme }) {
   const { items, caption } = chartKey(chart, theme);
   if (caption) return <div className="text-[12px] text-muted" data-testid="axis-caption">{caption}</div>;
   if (!items.length) return null;
+  if (items.length > 12) {
+    return (
+      <details className="text-[12px] text-muted" data-testid="chart-legend-collapsed">
+        <summary className="cursor-pointer select-none hover:text-fg">
+          Legend ({items.length} series)
+        </summary>
+        <div className="mt-1.5 flex max-h-28 flex-wrap gap-x-3 gap-y-1 overflow-y-auto">
+          {items.map((s) => (
+            <span key={s.name} className="inline-flex items-center gap-1.5">
+              <svg width={10} height={10} className="shrink-0" aria-hidden>
+                <rect width={10} height={10} rx={2} fill={s.colour} />
+              </svg>
+              {s.name}
+            </span>
+          ))}
+        </div>
+      </details>
+    );
+  }
   return (
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-muted">
       {items.map((s) => (

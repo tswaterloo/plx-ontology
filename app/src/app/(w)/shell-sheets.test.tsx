@@ -1,7 +1,7 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { SuggestResponse } from "@/lib/types";
+import type { SourceView, SuggestResponse } from "@/lib/types";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -84,6 +84,67 @@ const FIXTURES: Record<string, SuggestResponse["suggestions"]> = {
   ],
 };
 
+const SOURCE_FIXTURES: Record<string, SourceView> = {
+  "sage://AROBL/CUST01|IN00000366": {
+    handle: "sage://AROBL/CUST01|IN00000366",
+    system: "Sage",
+    label: "Sage Open document",
+    kind: "record",
+    title: "Open document",
+    text: null,
+    text_offset: 0,
+    next_offset: null,
+    changed_since: false,
+    external_url: null,
+    external_label: null,
+    fields: {
+      Pk: "CUST01 | IN00000366",
+      Amtbase1hc: "56728.640",
+      Amtbase1tc: "56728.640",
+      Amtbase2hc: "0",
+      Amtbase2tc: "0",
+      Amtbase3hc: "0",
+      Amtbase3tc: "0",
+      Amtbase4hc: "0",
+      Amtbase4tc: "0",
+      Amtbase5hc: "0",
+      Amtbase5tc: "0",
+      Amtdischc: "0",
+      Amtdisctc: "0",
+      Amtduehc: "64103.360",
+      Amtduetc: "64103.360",
+      Amtinvhc: "64103.360",
+      Amtinvtc: "64103.360",
+      Amttax1hc: "7374.720",
+      Amttax1tc: "7374.720",
+      Dateinvc: "20260415",
+      Datedue: "20260515",
+      Codecurn: "CAD",
+      Swpaid: "0",
+      Audtuser: "ADMIN",
+      Cntbtch: "142",
+      Swjob: "0",
+      version_id: "9",
+    },
+  },
+  "sharepoint://drv-1/DOC99": {
+    handle: "sharepoint://drv-1/DOC99",
+    system: "File",
+    label: "SharePoint file",
+    kind: "text",
+    title: "Q2_Shipment_Summary.pdf",
+    text: "Summary of inbound cartons.",
+    text_offset: 0,
+    next_offset: null,
+    changed_since: false,
+    external_url: "https://contoso.sharepoint.com/sites/Ops/Q2_Shipment_Summary.pdf",
+    external_label: "Open in SharePoint",
+    fields: {
+      ponumber: "PO100432",
+    },
+  },
+};
+
 vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof import("@/lib/api")>()),
   suggest: async (q: string): Promise<SuggestResponse> => {
@@ -95,9 +156,19 @@ vi.mock("@/lib/api", async (orig) => ({
       suggestions: FIXTURES[key] ?? [],
     };
   },
+  getSource: async (handle: string): Promise<SourceView> => {
+    const hit = SOURCE_FIXTURES[handle];
+    if (!hit) throw new Error(`Missing fixture for ${handle}`);
+    return hit;
+  },
+  peekFresh: () => null,
+  searchFiles: async (q: string) =>
+    q.trim().toLowerCase() === "coa"
+      ? { items: [{ handle: "sharepoint://x/1", name: "COA glycerin.pdf", kind: "sharepoint_file", folder: "Quality", open_url: "/source?handle=sharepoint%3A%2F%2Fx%2F1", original: "file", can_open: true }], total: 12, more: true, next: "n", status: "ok", why: null }
+      : { items: [], total: 0, more: false, next: null, status: "ok", why: null },
 }));
 
-import { SearchSheet } from "./shell-sheets";
+import { pageHrefFromHandle, RecordSheet, SearchSheet, splitSummaryAndRawFields } from "./shell-sheets";
 
 const DummyIcon = () => <span aria-hidden />;
 const NAV = [
@@ -180,35 +251,139 @@ describe("SearchSheet Cmd+K re-query stability & duplicate order subtitles", () 
     expect(navPush).not.toHaveBeenCalledWith(expect.stringContaining("/ask?q="));
   });
 
-  it("shows Browse all records and quick table jumps in the empty default state and navigates on click", async () => {
-    const onOpen = vi.fn();
-    const onRecord = vi.fn();
-    const tell = vi.fn();
-
-    render(
-      <SearchSheet open onOpen={onOpen} onRecord={onRecord} tell={tell} nav={NAV} />,
-    );
-
+  it("offers no record list to browse (owner 12-02): search finds records, files and people", async () => {
+    render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
     await screen.findByRole("combobox", { name: "Search or ask" });
+    for (const gone of ["Browse all records", "Browse records", "Orders", "Customers", "Suppliers", "Products", "Files", "Projects"]) {
+      expect(screen.queryByText(gone), gone).toBeNull();
+    }
+  });
 
-    expect(screen.getByText("Browse records")).toBeInTheDocument();
-    expect(screen.getByText("Browse all records")).toBeInTheDocument();
-    expect(screen.getByText("Orders")).toBeInTheDocument();
-    expect(screen.getByText("Customers")).toBeInTheDocument();
-    expect(screen.getByText("Suppliers")).toBeInTheDocument();
-    expect(screen.getByText("Products")).toBeInTheDocument();
-    expect(screen.getByText("Files & Documents")).toBeInTheDocument();
+  it("opens with the search text an old list address carried", async () => {
+    render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} initialQuery="COA" />);
+    const input = await screen.findByRole("combobox", { name: "Search or ask" });
+    expect((input as HTMLInputElement).value).toBe("COA");
+  });
+});
 
-    await userEvent.click(screen.getByText("Browse all records"));
-    expect(onOpen).toHaveBeenCalledWith(false);
-    expect(navPush).toHaveBeenCalledWith("/records");
+describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links", () => {
+  it("renders a real executive title, plain-English formatted fields, collapsed raw ERP noise, and 1-click actions for Sage 300 AROBL", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
 
-    navPush.mockClear();
-    await userEvent.click(screen.getByText("Suppliers"));
-    expect(navPush).toHaveBeenCalledWith("/records?kind=suppliers");
+    render(<RecordSheet handle="sage://AROBL/CUST01|IN00000366" onClose={vi.fn()} />);
 
-    navPush.mockClear();
-    await userEvent.click(screen.getByText("Files & Documents"));
-    expect(navPush).toHaveBeenCalledWith("/records?kind=documents");
+    // 1. Real executive title (NEVER "Open document")
+    const title = await screen.findByTestId("record-sheet-title");
+    await waitFor(() => {
+      expect(title).toHaveTextContent("Invoice IN00000366 · CUST01");
+    });
+    expect(title).not.toHaveTextContent("Open document");
+
+    // 2. Primary summary fields show plain-English labels, formatted currency, and ISO dates at top
+    const summary = await screen.findByTestId("record-summary-fields");
+    expect(summary).toHaveTextContent("Invoice #");
+    expect(summary).toHaveTextContent("IN00000366");
+    expect(summary).toHaveTextContent("Customer code");
+    expect(summary).toHaveTextContent("CUST01");
+    expect(summary).toHaveTextContent("Invoice total");
+    expect(summary).toHaveTextContent("Amount due");
+    expect(summary).toHaveTextContent("Subtotal");
+    expect(summary).toHaveTextContent("Tax");
+    expect(summary).toHaveTextContent("$64,103.36");
+    expect(summary).toHaveTextContent("$56,728.64");
+    expect(summary).toHaveTextContent("$7,374.72");
+    expect(summary).toHaveTextContent("2026-04-15");
+    expect(summary).toHaveTextContent("2026-05-15");
+    expect(summary).toHaveTextContent("Paid");
+    expect(summary).toHaveTextContent("No");
+
+    // Record key (Pk) is demoted below human fields, never #1
+    const labels = Array.from(summary.querySelectorAll("dt")).map((el) => el.textContent);
+    expect(labels[0]).toBe("Invoice #");
+    expect(labels.indexOf("Record key")).toBeGreaterThan(labels.indexOf("Invoice total"));
+
+    // 3. Zero-value secondary buckets (Amtbase2..5, Amtdisc) & internal audit/flag columns are hidden by default
+    expect(summary).not.toHaveTextContent(/Amtbase2hc/i);
+    expect(summary).not.toHaveTextContent(/Amtbase5tc/i);
+    expect(summary).not.toHaveTextContent(/Amtdischc/i);
+    expect(summary).not.toHaveTextContent(/Audtuser/i);
+    expect(summary).not.toHaveTextContent(/Cntbtch/i);
+    expect(summary).not.toHaveTextContent(/Swjob/i);
+
+    const rawDetails = screen.getByTestId("record-raw-fields");
+    expect(rawDetails).not.toHaveAttribute("open");
+    expect(rawDetails).toHaveTextContent(/All raw ERP fields \(\d+\)/);
+    expect(screen.queryByText("Amtbase2hc")).toBeNull();
+
+    // Expanding All raw ERP fields reveals the suppressed columns cleanly
+    await userEvent.click(within(rawDetails).getByText(/All raw ERP fields/i));
+    expect(rawDetails).toHaveAttribute("open");
+    expect(within(rawDetails).getByText("Amtbase2hc")).toBeInTheDocument();
+    expect(within(rawDetails).getByText("Audtuser")).toBeInTheDocument();
+
+    // 4. Always-clickable action bar: Open full record + Copy ref + On-prem Sage 300 badge
+    const openFull = screen.getByTestId("record-open-full");
+    expect(openFull).toHaveTextContent("Open full record");
+    expect(openFull).toHaveAttribute("href", "/ask?find=IN00000366");
+
+    const onPremBadge = screen.getByTestId("record-onprem-badge");
+    expect(onPremBadge).toHaveTextContent("On-prem Sage 300 · Ref IN00000366");
+    expect(screen.queryByTestId("record-open-external")).toBeNull();
+
+    const copyBtn = screen.getByTestId("record-copy-ref");
+    expect(copyBtn).toHaveTextContent("Copy ref");
+    await userEvent.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith("IN00000366");
+    expect(copyBtn).toHaveTextContent("Copied!");
+  });
+
+  it("renders primary Open in <System> external link alongside Open full record when external_url exists", async () => {
+    render(<RecordSheet handle="sharepoint://drv-1/DOC99" onClose={vi.fn()} />);
+
+    const ext = await screen.findByTestId("record-open-external");
+    expect(ext).toHaveTextContent("Open in SharePoint");
+    expect(ext).toHaveAttribute("href", "https://contoso.sharepoint.com/sites/Ops/Q2_Shipment_Summary.pdf");
+
+    const openFull = screen.getByTestId("record-open-full");
+    expect(openFull).toHaveAttribute("href", "/po/PO100432");
+    expect(screen.queryByTestId("record-onprem-badge")).toBeNull();
+  });
+
+  it("keeps distinct HC/TC rows when currencies differ and resolves exact routes for every handle type", () => {
+    const split = splitSummaryAndRawFields([
+      ["Idinvc", "IN00009911"],
+      ["Namcust", "Northline Labs"],
+      ["Codecurn", "USD"],
+      ["Amtinvhc", "13650.000"],
+      ["Amtinvtc", "10000.000"],
+      ["Amtbase2hc", "0.000"],
+      ["Swpaid", "1"],
+    ]);
+
+    expect(split.summary).toContainEqual(["Invoice #", "IN00009911"]);
+    expect(split.summary).toContainEqual(["Customer", "Northline Labs"]);
+    expect(split.summary).toContainEqual(["Paid", "Yes"]);
+    expect(split.summary).toContainEqual(["Invoice total (CAD / functional)", "CAD $13,650.00"]);
+    expect(split.summary).toContainEqual(["Invoice total (doc currency)", "USD $10,000.00"]);
+    expect(split.raw).toContainEqual(["Amtbase2hc", "0.000"]);
+
+    expect(pageHrefFromHandle("sage://AROBL/CUST01|IN00000366")).toBe("/ask?find=IN00000366");
+    expect(pageHrefFromHandle("filemaker://orders/PO100109")).toBe("/po/PO100109");
+    expect(pageHrefFromHandle("api://sage.oe_order_header/OR1000152752")).toBe("/ask?find=OR1000152752");
+    expect(pageHrefFromHandle("sage://AROBL/opaque-row-7")).toBe("/source?handle=sage%3A%2F%2FAROBL%2Fopaque-row-7");
+  });
+
+  it("lists matching files beside records, each opening on its own, with no All-files list page", async () => {
+    render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
+    const input = await screen.findByRole("combobox", { name: "Search or ask" });
+    await userEvent.type(input, "COA");
+    expect(await screen.findByText("COA glycerin.pdf")).toBeInTheDocument();
+    expect(screen.getByText("SharePoint Quality")).toBeInTheDocument();
+    expect(screen.queryByText(/All files/)).toBeNull();
+    expect(screen.queryByText(/named like/)).toBeNull();
   });
 });

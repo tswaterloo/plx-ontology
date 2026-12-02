@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from operating import assist_readings as ar
@@ -107,6 +108,77 @@ class ReadingsThroughTheDoor(unittest.TestCase):
         self.assertNotIn("@", said)
         self.assertNotIn("graph-mail://", said)
         self.assertEqual(len(seen), len(self.model.seen))   # read once over both runs
+
+    def test_an_outside_sender_reaches_the_model_with_its_history_with_us(self):
+        """12-02: cold pitches were read as asks of the CEO. Each outside mail sender reaches
+        the model with whether any of our people wrote to that address before the message
+        (read from the mail itself, checked here against the store) and whether the message is
+        a customer's or supplier's; our own people and Teams senders carry none."""
+        pg = self.pg()
+        ours = [d.lower() for d in ar.staff_of(pg, bv.SCHEMA).domains]
+        checked = 0
+        for m in self.model.seen:
+            sender = [p for p in m.get("people") or () if p["role"] == "sender"]
+            if m["view"] != "emails" or not sender or sender[0]["side"] != "outside" \
+                    or m.get("from") == "us":
+                for p in sender:
+                    self.assertNotIn("history", p)
+                continue
+            wrote = pg.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {bv.SCHEMA}.emails o WHERE %s = ANY(o.addresses) AND "
+                "lower(o.sender_domain) = ANY(%s) AND o.received_at < %s)",
+                (str(m["sender"]).lower(), ours, m["said"])).fetchone()[0]
+            self.assertEqual(sender[0]["history"], ar.HISTORY_WORDS[wrote], m["key"])
+            checked += 1
+        self.assertGreater(checked, 0)
+        self.assertIn("first contact", ar.system_prompt())
+
+    def test_sender_history_counts_only_mail_the_door_lets_through(self):
+        """12-02 review: an excluded person's mail (or mail not ai_ok, or excluded) never
+        makes a sender "known": the history read passes the same reader-independent door as
+        the messages read (``_rule``), and a lookup past its time is said, never a first
+        contact."""
+        pg = self.pg()
+        ours = ["probe-ours.example"]            # our domain for this test's own outbound mail
+        tag = ar._covered(pg, tmp.EXCLUDED_B)
+        from operating.pg import people_excluded as pe
+        known = next(m for m in self.model.seen if m["view"] == "emails"
+                     and any(p["role"] == "sender" and p["side"] == "outside"
+                             for p in m.get("people") or ()))
+        probe = {**known, "key": "probe", "from": "outside"}
+        sender = str(known["sender"]).lower()
+        self.assertEqual(ar.relationships(pg, bv.SCHEMA, [probe], ours, tag)["probe"][0], False)
+        # one of ours wrote to them a day before, through the door: now known
+        pg.execute(
+            f"CREATE TEMP TABLE probe_rows AS SELECT * FROM {bv.SCHEMA}.emails e WHERE e.ai_ok "
+            f"AND e.excluded IS FALSE AND e.ver <= %s AND NOT EXISTS (SELECT 1 FROM {pe.TABLE} p "
+            "WHERE p.object_id = e.object_ids[1]) LIMIT 1", (tag,))
+        pg.execute("UPDATE probe_rows SET handle = 'probe://out', sender = %s, sender_domain = %s, "
+                   "addresses = ARRAY[%s, %s], received_at = %s",
+                   (f"someone@{ours[0]}", ours[0], f"someone@{ours[0]}", sender,
+                    known["said"] - dt.timedelta(days=1)))
+        pg.execute(f"INSERT INTO {bv.SCHEMA}.emails SELECT * FROM probe_rows")
+        self.addCleanup(lambda: self.pg().execute(
+            f"DELETE FROM {bv.SCHEMA}.emails WHERE handle = 'probe://out'"))
+        self.assertEqual(ar.relationships(pg, bv.SCHEMA, [probe], ours, tag)["probe"][0], True)
+        where = (f"FROM {bv.SCHEMA}.emails WHERE %s = ANY(addresses) AND "
+                 "lower(sender_domain) = ANY(%s)")
+        was = pg.execute(f"SELECT handle, excluded {where}", (sender, ours)).fetchall()
+        pg.execute(f"UPDATE {bv.SCHEMA}.emails SET excluded = true WHERE handle IN (SELECT handle "
+                   f"{where})", (sender, ours))
+        try:
+            self.assertEqual(ar.relationships(pg, bv.SCHEMA, [probe], ours, tag)["probe"][0],
+                             False)
+        finally:
+            for h, ex in was:
+                pg.execute(f"UPDATE {bv.SCHEMA}.emails SET excluded = %s WHERE handle = %s",
+                           (ex, h))
+        cache = {}
+        with mock.patch.object(ar, "relationship_sql", return_value="SELECT pg_sleep(1)"), \
+                mock.patch.object(ar, "HISTORY_TIMEOUT", "10ms"):
+            self.assertIsNone(ar.relationships(pg, bv.SCHEMA, [probe], ours, tag, cache)["probe"][0])
+        self.assertEqual(cache, {})          # an unread lookup is never kept as "never"
+        self.assertEqual(pg.execute("SHOW statement_timeout").fetchone()[0], "0")
 
     def test_every_message_due_has_a_typed_row_or_is_counted_withheld(self):
         keys = {r[0] for r in self.pg().execute(
@@ -351,6 +423,8 @@ class ReadingsThroughTheDoor(unittest.TestCase):
         work = (MIGRATIONS_DIR / "0063_assist_work.sql").read_text(encoding="utf-8")
         self.assertTrue(all(stmt in text for stmt in ar.ddl("assist")))
         self.assertTrue(all(stmt in work for stmt in ar.deltas("assist")))
+        several = (MIGRATIONS_DIR / "0100_assist_readings_several.sql").read_text(encoding="utf-8")
+        self.assertTrue(all(stmt in several for stmt in ar.several("assist")))
         from operating.pg import comms_findings as cf
         # the API's role reads the findings feed only: its grant comes after the revokes
         self.assertTrue(all(stmt in work for stmt in cf.feed_ddl()))
@@ -482,6 +556,21 @@ class Parse(unittest.TestCase):
         self.assertEqual(self.read(actor="OUT")["actor"], "outside")
         self.assertIsNone(ar.reading_of({"needs_act": False, "act_class": "reply"},
                                         self.MSG)["act_class"])
+
+    def test_everyone_a_message_asks_is_named_and_an_answer_to_an_earlier_ask_is_said(self):
+        msg = {**self.MSG, "people": [*self.MSG["people"],
+               {"label": "P4", "ident": "cy@x.example", "role": "cc", "persons": ["s-cy"], "basis": "address"},
+               {"label": "P5", "ident": "di@x.example", "role": "to", "persons": ["s-di"], "basis": "address"}]}
+        r = ar.reading_of({"needs_act": True, "actor": "P4", "also": ["P5", "P4", "P1", "P9", "OUT"],
+                           "answers_earlier": True}, msg)
+        # the actor and the sender are never repeated; an unknown label is said, OUT is no person
+        self.assertEqual((r["actor_person"], r["also_persons"], r["answers_earlier"]), ("s-cy", ["s-di"], True))
+        self.assertIn("an also label not a participant", r["reason"])
+        # a message asking nobody names nobody; a verdict that is not a yes/no is not stored as one
+        r = ar.reading_of({"needs_act": False, "also": ["P5"], "answers_earlier": "yes"}, msg)
+        self.assertEqual((r["also_persons"], r["answers_earlier"]), ([], None))
+        self.assertIn('"also": []', ar.system_prompt())
+        self.assertIn('"answers_earlier": false', ar.system_prompt())
 
     def test_the_actor_and_sender_are_staff_ids_only_on_exactly_one_match(self):
         r = self.read(actor="P1")

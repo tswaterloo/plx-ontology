@@ -15,6 +15,7 @@ import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types
 import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
 import { ProfitabilityView } from "./cost-breakdown";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
+import { EvidenceList } from "./evidence-list";
 import { Feedback } from "./feedback";
 import { EmailDraftButton } from "./email-draft-button";
 import { ExcelExportButton } from "./excel-export-button";
@@ -1164,6 +1165,12 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             </div>
           )}
           <SourcesList sources={cited} owners={owners} />
+          {(a.evidence ?? []).length > 0 && (
+            <section aria-label="Evidence" data-testid="answer-evidence">
+              <SectionTitle>Evidence, most relied on first</SectionTitle>
+              <EvidenceList items={a.evidence ?? []} />
+            </section>
+          )}
           <section data-testid="what-checked">
             <SectionTitle>Systems used</SectionTitle>
             <CheckedList freshness={a.freshness} facts={a.facts} />

@@ -112,7 +112,7 @@ function batchHoldsFromList(list: RecordList | null | undefined): {
     const row: BatchHoldRow = {
       id: `batch-hold-${objectId}-${idx}`,
       objectId,
-      href: href || `/records?kind=production&q=${encodeURIComponent(code)}`,
+      href: href || `/ask?find=${encodeURIComponent(code)}`,
       code,
       product,
       qty,
@@ -199,10 +199,10 @@ export function Holds({ liveHoldCount }: { liveHoldCount?: number } = {}) {
       if (suggestCtlRef.current !== ctl) return;
       const hit = r.suggestions.find((s) => s.match === "exact") ?? r.suggestions[0];
       if (hit) openRecord(hit.object_id, hit.open_url);
-      else openRecord(i.title, `/records?kind=production&q=${encodeURIComponent(query)}`);
+      else openRecord(i.title, `/ask?find=${encodeURIComponent(query)}`);
     } catch {
       if (suggestCtlRef.current !== ctl) return;
-      openRecord(i.title, `/records?kind=production&q=${encodeURIComponent(query)}`);
+      openRecord(i.title, `/ask?find=${encodeURIComponent(query)}`);
     } finally {
       clearTimeout(timer);
       if (suggestCtlRef.current === ctl) {

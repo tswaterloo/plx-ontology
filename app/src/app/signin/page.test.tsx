@@ -37,4 +37,24 @@ describe("sign-in page", () => {
     expect(screen.getByRole("button", { name: "Continue with demo sign-in" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Use an access link" })).toBeInTheDocument();
   });
+
+  it("offers a way to pick another account and asks for the picker only then", async () => {
+    const signIn = vi.fn(async () => undefined);
+    vi.doMock("@/lib/msal", () => ({ entraSignIn: signIn }));
+    auth.state = signedOut({ mode: "entra", dev_login: false });
+    render(<SignInPage />);
+    const { fireEvent, waitFor } = await import("@testing-library/react");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with Microsoft" }));
+    await waitFor(() => expect(signIn).toHaveBeenCalledWith("/", false));
+  });
+
+  it("the different-account button asks for the picker", async () => {
+    const signIn = vi.fn(async () => undefined);
+    vi.doMock("@/lib/msal", () => ({ entraSignIn: signIn }));
+    auth.state = signedOut({ mode: "entra", dev_login: false });
+    render(<SignInPage />);
+    const { fireEvent, waitFor } = await import("@testing-library/react");
+    fireEvent.click(screen.getByRole("button", { name: "Use a different account" }));
+    await waitFor(() => expect(signIn).toHaveBeenCalledWith("/", true));
+  });
 });

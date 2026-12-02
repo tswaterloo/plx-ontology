@@ -1309,8 +1309,8 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     replaced = {}
             hands, mine_ids = self._apa_handed(state, replaced=replaced), self._apa_me(reader)
             from operating.assist_matters import mc_approval_workflows
-            from operating.assist_readings import is_automated_system_alert
-            no_mc = mc_approval_workflows()    # decided in Mission Control, never listed here
+            from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
+            no_mc = mc_approval_workflows() | frozenset({"job_approval", "approval_request", "mc_approval_pending"})
             # every queue trigger's own cards stay here until L1 deletes the triggers (ASSIST specs 5;
             # open-assist3-l1-draft-executor): a draft already prepared is never taken off the list.
             # A matter made from a queue item is listed as that item (``assist_routes``)
@@ -1318,13 +1318,33 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 body = qitem.get("body") if isinstance(qitem.get("body"), Mapping) else {}
                 happened = body.get("happened") if isinstance(body.get("happened"), Mapping) else {}
                 prepared = body.get("prepared") if isinstance(body.get("prepared"), Mapping) else {}
-                return is_automated_system_alert(
+                todos_text = " ".join(
+                    str(t.get("what") or "") for t in (prepared.get("todos") or ()) if isinstance(t, Mapping)
+                )
+                if is_automated_system_alert(
                     sender=happened.get("sender") or "",
                     subject=happened.get("subject") or qitem.get("title") or "",
                     summary=prepared.get("summary") or "",
                     note=prepared.get("note") or prepared.get("warning") or "",
-                    message=happened.get("snippet") or "",
+                    message=" ".join(p for p in (str(happened.get("snippet") or ""), todos_text) if p),
+                ):
+                    return True
+                has_actionable = bool(
+                    prepared.get("jobs")
+                    or prepared.get("draft")
+                    or prepared.get("teams_draft")
+                    or prepared.get("your_call")
+                    or prepared.get("write")
+                    or prepared.get("writes")
                 )
+                if not has_actionable:
+                    title_clean = str(qitem.get("title") or "").strip()
+                    summary_clean = str(prepared.get("summary") or "").strip()
+                    if not summary_clean and (not title_clean or title_clean.endswith(":")):
+                        return True
+                    if is_noop_model_summary(summary_clean) or is_noop_model_summary(prepared.get("note")):
+                        return True
+                return False
             _qc_autopilots = frozenset({"qc_hold", "lot_on_hold", "quality_hold", "batch_hold"})
             _qc_role_re = re.compile(r"\b(?:qa\s*/\s*qc|qa|qc|quality|lab(?:oratory)?|regulatory)\b", re.I)  # guard-ok: org-chart QA/QC/lab/regulatory role check for QC hold routing
 
@@ -1494,7 +1514,10 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     facts=[str(f) for f in (card or {}).get("facts") or ()]
                     if isinstance(card, Mapping) else [],
                     options=[m.AutopilotOption(label=str(o.get("label") or ""),
-                                               reply=str(o["reply"]))
+                                               reply=str(o["reply"]),
+                                               why=str(o.get("why") or "") or None,
+                                               risk=str(o.get("risk") or "") or None,
+                                               recommended=o.get("recommended") is True)
                              for o in (card or {}).get("options") or ()
                              if isinstance(o, Mapping) and isinstance(o.get("reply"), str)
                              and o["reply"].strip()] if isinstance(card, Mapping) else [],

@@ -260,3 +260,120 @@ describe("Piece inline draft editing, refine-in-place, and dead-end prevention",
     expect(screen.queryByTestId("piece-refine-chips")).toBeNull();
   });
 });
+
+describe("Piece shows everything the job prepared (walk 12-01 P0-1)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("renders the model's answer options and puts the chosen one in the draft", async () => {
+    const piece = makePiece({
+      title: "Answer Ricardo on the BC sync changes",
+      summary: "Two ways to answer.",
+      reply: "",
+      proposals: [],
+      ask: {
+        question: "How should we answer Ricardo?",
+        options: [
+          { label: "Answer now", reply: "Answer Ricardo now: 1A and 2A are fine." },
+          { label: "Check with Vince first", reply: "Let me check with Vince and come back today." },
+        ],
+      },
+    });
+    const job = makeJob([piece]);
+    mocks.decideAssistPiece.mockResolvedValue(makeJob([{ ...piece, decision: "edited" }]));
+    render(<Piece job={job} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+
+    expect(screen.getByText("How should we answer Ricardo?")).toBeInTheDocument();
+    expect(screen.getAllByTestId("piece-ask-option")).toHaveLength(2);
+    expect(screen.getByText("Answer Ricardo now: 1A and 2A are fine.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Use this reply" })[1]);
+    const body = screen.getByTestId("piece-body-input") as HTMLTextAreaElement;
+    expect(body.value).toBe("Let me check with Vince and come back today.");
+
+    fireEvent.click(screen.getByTestId("piece-approve-btn"));
+    await waitFor(() =>
+      expect(mocks.decideAssistPiece).toHaveBeenCalledWith("job-1", 1, {
+        decision: "edited",
+        text: "Let me check with Vince and come back today.",
+      }),
+    );
+  });
+
+  it("renders warning, held-back messages, to-dos and records the plan named but never read", () => {
+    const piece = makePiece({
+      warning: "The batches may already be released.",
+      held_back: [{ to: ["ar@threeships.example"], why: "it names another party's record" }],
+      todos: [{ system: "BC", record: "PO100109", what: "Ask whether this PO is test data" }],
+      records_unread: ["BC-26323F"],
+    });
+    render(<Piece job={makeJob([piece])} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+    expect(screen.getByTestId("piece-warning")).toHaveTextContent("The batches may already be released.");
+    expect(screen.getByTestId("piece-held-back")).toHaveTextContent("ar@threeships.example");
+    expect(screen.getByTestId("piece-todos")).toHaveTextContent("Ask whether this PO is test data");
+    expect(screen.getByTestId("piece-records-unread")).toHaveTextContent("BC-26323F");
+  });
+
+  it("offers no text-rewriting chips that guess at meaning", () => {
+    const piece = makePiece();
+    render(<Piece job={makeJob([piece])} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+    for (const label of ["Shorter", "More direct", "Bullet points"]) {
+      expect(screen.queryByRole("button", { name: label })).toBeNull();
+    }
+  });
+
+  it("asks before an edited draft is left, and lets it go once the person agrees", async () => {
+    const { hasUnsavedDraft, leaveDraftOk } = await import("@/lib/unsaved-draft");
+    const piece = makePiece();
+    render(<Piece job={makeJob([piece])} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+    expect(hasUnsavedDraft()).toBe(false);
+    expect(leaveDraftOk(() => { throw new Error("must not ask when nothing is edited"); })).toBe(true);
+
+    fireEvent.change(screen.getByTestId("piece-body-input"), { target: { value: "My own words." } });
+    expect(hasUnsavedDraft()).toBe(true);
+    const ask = vi.fn(() => false);
+    expect(leaveDraftOk(ask)).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(hasUnsavedDraft()).toBe(true);
+    expect(leaveDraftOk(() => true)).toBe(true);
+    expect(hasUnsavedDraft()).toBe(false);
+  });
+});
+
+describe("Assist lane fields (12-02): outdated pieces, prepared_missing, attribution", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("an outdated piece says what changed, offers Not needed, and cannot be approved", () => {
+    const piece = makePiece({
+      status: "outdated",
+      premise: { status: "changed", changed: [{ record_id: "Batch:x", label: "BC-26323F", fields: [{ name: "Quality status", before: "On hold", after: "Released" }] }] },
+    });
+    render(<Piece job={makeJob([piece])} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+    expect(screen.getByTestId("piece-outdated")).toHaveTextContent("BC-26323F");
+    expect(screen.getByTestId("piece-outdated")).toHaveTextContent("Quality status On hold to Released");
+    expect(screen.queryByTestId("piece-approve-btn")).toBeNull();
+    expect(screen.getByTestId("piece-dismiss-btn")).toBeInTheDocument();
+  });
+
+  it("says when the prepared change is no longer on the server", () => {
+    const piece = makePiece({ prepared_missing: ["pw_c844"] });
+    render(<Piece job={makeJob([piece])} piece={piece} onJob={vi.fn()} onStep={vi.fn()} />);
+    expect(screen.getByTestId("piece-prepared-missing")).toBeInTheDocument();
+  });
+
+  it("your own quoted words read as yours, a named writer by name", async () => {
+    const { messageHeading } = await import("./parts");
+    const base = { message: "whats the address of your place?" } as unknown as import("@/lib/api").PreparedItem;
+    expect(messageHeading({ ...base, message_mine: true } as never)).toBe("What you wrote");
+    expect(messageHeading({ ...base, message_from: "Stephen" } as never)).toBe("What Stephen wrote");
+    expect(messageHeading({ ...base, message_from: "alex@company.example", person: "Alex" } as never)).toBe("What Alex wrote");
+    expect(messageHeading({ ...base, message_from: "sam.lee@company.example" } as never)).toBe("What Sam Lee wrote");
+    expect(messageHeading(base)).toBe("What they wrote");
+    expect(messageHeading({ ...base, message: "" } as never)).toBe("What it asks");
+  });
+});

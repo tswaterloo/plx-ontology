@@ -401,7 +401,7 @@ def supplier_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
 PO_PROPS = ("po_number", "fm_po_number", "sage_po_number", "order_date", "expected_date",
             "vendor_number", "vendor_name", "currency", "total_cost", "purchaser_code",
             "requisitioner", "incoterms", "tracking_number", "status", "fm_status",
-            "bc_status", "sage_is_complete")
+            "bc_status", "sage_is_complete", "fm_created_at")
 PO_LINE_PROPS = ("ordered_quantity", "received_quantity", "invoiced_quantity", "unit_price",
                  "line_total", "bc_direct_unit_cost", "bc_amount_excluding_tax", "fm_item_cost",
                  "uom", "description", "item_code", "bc_expected_receipt_date", "line_type")
@@ -421,6 +421,8 @@ class Purchase:
     # in mail or SharePoint: its own column class, never the whole row's)
     cols: dict[str, "Sources"]
     note: str | None = None          # receipt_note: where the order's copies disagree
+    carrier: str | None = None       # the copy whose lines ``lines`` are (record_first)
+    pilot: bool = False              # pilot_po
 
 
 @dataclass
@@ -503,7 +505,9 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
         marks = {m for po in found for m in (*po.marks, *po.identity_marks) if m}
         marks |= {r.get("markings") or "[]" for po in found for r in po.evidence
                   if isinstance(r, Mapping) and isinstance(r.get("markings"), str)}
-        carrier = next((m for m in members if src.lines_of.get(m)), None)
+        pilot = pilot_po(thing)
+        carrier = next((m.object_id for m in record_first(thing, pilot)
+                        if src.lines_of.get(m.object_id)), None)
         reads, promised = Sources(), Sources()
         for po in found:
             reads.add([*po.evidence, *(m for m in (*po.members, *po.date_twins)
@@ -527,7 +531,7 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
             cols["receipt_note"] = noted
         out[top] = Purchase(thing, chosen, verdict, reason, days, marks,
                             sorted(src.lines_of.get(carrier, ())) if carrier else [],
-                            reads, cols, note)
+                            reads, cols, note, carrier, pilot)
     return {"orders": out}
 
 
@@ -536,16 +540,21 @@ def _stated_order_date(row: Row, thing: Thing) -> None:
     is none). A copy made by an import or a posting is never earlier than the order it copies
     (the Portal's migration day on a FileMaker order, a BC posting a few days after the Portal
     order), so the earliest is the order's own day; no share or threshold is read from the
-    data. The cell it is read from is the row's citation for the column (its handle and
-    system in the row's lineage)."""
+    data. Each copy's day is ``po_status.order_day`` (its order date, else FileMaker's own
+    creation day of the order: FileMaker left the order date blank from April 2026, and the
+    Portal's copy then dated 404 orders by its 2026-09-30 load). The cell it is read from is
+    the row's citation for the column (its handle and system in the row's lineage)."""
+    from operating import po_status
     from operating.source_defaults import placeholder_day
     best = None
     for rec in thing.members:
-        cell = rec.cell("order_date")
-        if cell is None or cell.value in (None, ""):
+        found = po_status.order_day(rec.rows(po_status.ORDER_DAY_PROPS))
+        if found is None:
             continue
-        day = to_date(cell.value)
-        if day is None or placeholder_day(day):
+        day, rows = found
+        cell = next((c for c in rec.cells.get(rows[0]["property"], ())
+                     if c.handle == rows[0]["l1_handle"]), None)
+        if cell is None or placeholder_day(day):
             continue
         if best is None or day < best[0]:
             best = (day, cell, rec)
@@ -556,6 +565,11 @@ def _stated_order_date(row: Row, thing: Thing) -> None:
 
 
 RECEIPT_FIELDS = ("receipt_state", "received_quantity")
+# why a closed order is closed (``po_status`` code -> status_reason): the copies' header
+# words can still say B.Order or Draft (FileMaker leaves a header stale, BC holds the
+# Portal's Draft posting), so the page says what closed it
+CLOSED_BY = {"RECEIVED": "received_in_full", "COMPLETE": "completed_short",
+             "CANCELLED": "cancelled", "HISTORICAL_SAGE": "complete_in_sage"}
 
 
 SYSTEM_WORDS = {"bc": "BC", "portal": "Portal", "filemaker": "FileMaker", "sage": "Sage"}
@@ -578,16 +592,11 @@ def _copy_state(system: str, raw: Any) -> str | None:
     return "issued" if kind == po_status.ISSUED else None
 
 
-def copy_statuses(row: Row, thing: Thing) -> str | None:
-    """Where the order's own copies state different header statuses (a BC copy still a
-    Draft, never released to the supplier, of an order the Portal marks Complete), each
-    copy's system, number and status word as that system states it; None when the copies
-    agree or only one states a status. Its own column class: every copy it was read from
-    (audience key, version markings, id) and every cell's markings."""
+def _copy_states(thing: Thing) -> list[tuple[Rec, str, Cell, str | None]]:
+    """Each copy's own header status as its system states it: (record, system, cell,
+    ``_copy_state``), copies stating no word left out."""
     from operating import po_status
-    shown: list[str] = []
-    states: set[str] = set()
-    cells: list[tuple[Cell, Rec]] = []
+    out = []
     for rec in thing.members:
         system = po_status.system_name(rec.object_id)
         prop = {"bc": "bc_status", "filemaker": "fm_status", "sage": "sage_is_complete"
@@ -595,7 +604,44 @@ def copy_statuses(row: Row, thing: Thing) -> str | None:
         cell = rec.cell(prop) or (rec.cell("fm_status") if system == "portal" else None)
         if cell is None or cell.value in (None, ""):
             continue
-        state = _copy_state(system, cell.value)
+        out.append((rec, system, cell, _copy_state(system, cell.value)))
+    return out
+
+
+def pilot_po(thing: Thing) -> bool:
+    """A Business Central pilot order: BC holds it and no other system ever issued it, the
+    rule ``sales_invoices.pilot`` states (every copy BC's) read over the copies that are
+    orders: a copy whose own header is a draft (FileMaker/Portal DRAFT, never sent) holds
+    no order, so a BC order whose only other copy is a draft is BC's alone (106001: BC Open,
+    posted by the Portal's 2026-03-28 migration from a 2016 FileMaker draft). A copy that
+    states no status word counts as an order (never guessed away)."""
+    if not any(pilot_binding(r.binding) for r in thing.members):
+        return False
+    stated = {rec.object_id: state for rec, _s, _c, state in _copy_states(thing)}
+    return all(stated.get(r.object_id) == "draft" for r in thing.members
+               if not pilot_binding(r.binding))
+
+
+def record_first(thing: Thing, pilot: bool) -> list[Rec]:
+    """The order's copies, the order of record's first: a BC copy of an order another
+    system issued is a posting of it (the Portal posts FileMaker's orders to BC as Draft),
+    so its header total and lines (0 received on a draft) never speak before the issuing
+    system's; a pilot order is BC's own, BC first. Otherwise ``binding_rank`` order."""
+    if pilot:
+        return list(thing.members)
+    return sorted(thing.members, key=lambda r: pilot_binding(r.binding))
+
+
+def copy_statuses(row: Row, thing: Thing) -> str | None:
+    """Where the order's own copies state different header statuses (a BC copy still a
+    Draft, never released to the supplier, of an order the Portal marks Complete), each
+    copy's system, number and status word as that system states it; None when the copies
+    agree or only one states a status. Its own column class: every copy it was read from
+    (audience key, version markings, id) and every cell's markings."""
+    shown: list[str] = []
+    states: set[str] = set()
+    cells: list[tuple[Cell, Rec]] = []
+    for rec, system, cell, state in _copy_states(thing):
         if state is None:
             continue
         states.add(state)
@@ -688,7 +734,10 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "Open = released, with a line quantity still to receive), closed (Complete, Cancel, "
         "received in full, Sage iscomplete 1), draft (Portal/FileMaker DRAFT, BC Draft: "
         "not released) or unknown (status_reason; copies that disagree are unknown)"),
-       ("status_reason", "text", "why the status is unknown"),
+       ("status_reason", "text", "why the status is unknown; for a closed order what "
+        "closed it: received_in_full (every line received in a copy that records receipts, "
+        "whatever a stale B.Order header or BC's Draft posting still says), completed_short "
+        "(closed Complete with a remainder never received), cancelled, complete_in_sage"),
        ("copy_statuses", "text", "set only when the order's own copies state different "
         "statuses: each copy's system, number and status as that system states it (e.g. "
         "a BC copy still Draft, never released to the supplier, of an order the Portal "
@@ -716,12 +765,17 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "purchase_order_lines shows), when every line states one in one currency; it may "
         "differ from a header total (tax, freight). COLUMN CLASS: read from the lines"),
        ("purchaser", "text", "purchaser code"),
-       ("line_count", "integer", "PO lines (of the copy that holds them)"),
+       ("line_count", "integer", "PO lines (of the copy that holds them: the issuing "
+        "system's, a BC posting's only when no other copy holds lines)"),
        ("as_of", "date", "the day the verdict was computed"),
+       ("pilot", "boolean", "true: a Business Central pilot order, held in BC and issued by "
+        "no other system (every other copy, if any, a never-sent draft): BC's test and "
+        "migration orders. Left out of late lists, alerts and purchase measures unless "
+        "asked for (filter on pilot)"),
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
              "Supplier"),
-      memos=("suppliers", "purchase_orders"), version=2)
+      memos=("suppliers", "purchase_orders"), version=3)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -746,8 +800,9 @@ def _shown_lines(po: Purchase, lines: Mapping[str, Rec], held: Counter
 
 
 def _carrier(po: Purchase, lines: Mapping[str, Rec]) -> Rec:
-    return next((m for m in po.thing.members if any(ln in lines for ln, _ in po.lines)),
-                po.thing.rep)
+    """The copy whose lines the order shows (``record_first``), else the order's first."""
+    return next((m for m in po.thing.members if m.object_id == po.carrier),
+                record_first(po.thing, po.pilot)[0])
 
 
 def _lines_total(row: Row, po: Purchase, lines: Mapping[str, Rec], held: Counter) -> None:
@@ -811,7 +866,9 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     row.values["requested_date"] = (need.hi or need.lo) if need is not None else None
     row.values["promised_date"] = read.promise.latest if read.promise is not None else None
     row.values["status"] = read.status.cls
-    row.values["status_reason"] = read.status.reason
+    row.values["status_reason"] = read.status.reason or CLOSED_BY.get(read.status.code or "") \
+        if read.status.cls == "closed" else read.status.reason
+    row.values["pilot"] = po.pilot
     row.values["copy_statuses"] = copy_statuses(row, thing)
     row.values["receipt_note"] = po.note
     row.values["verdict"], row.values["verdict_reason"] = po.verdict, po.verdict_reason
@@ -829,8 +886,9 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     # fall back to another member's currency or lines_total when the header omits currency or
     # states 0 while every line is priced.
     _lines_total(row, po, lines, held)
-    fallback_cur = pick(thing, "currency")
-    for rec in thing.members:
+    ordered = Thing(record_first(thing, po.pilot))
+    fallback_cur = pick(ordered, "currency")
+    for rec in ordered.members:
         cell = rec.cell("total_cost")
         amount = to_decimal(cell.num if cell and cell.num is not None else
                             cell.value if cell else None)
@@ -840,7 +898,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
             if row.values.get("total") is not None:
                 break
     else:
-        money_of(row, thing, "total", "total_cost")
+        money_of(row, ordered, "total", "total_cost")
     if (row.values.get("total") is None or row.values.get("total") == 0) and row.values.get("lines_total"):
         # no copy states a priced non-zero total (the Portal leaves a header at 0 until it is
         # costed, or omits currency on the header copy): the order is worth its lines, said as such
@@ -873,13 +931,14 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        ("uom", "text", "unit of measure"),
        ("unit_price", "money", "unit price"), ("line_total", "money", "line total"),
        ("expected_date", "date", "expected receipt date (BC)"),
+       ("pilot", "boolean", "the PO's pilot (purchase_orders.pilot)"),
        ("po_handle", "text", "the purchase_orders row it is a line of (join "
         "purchase_orders on handle)"),
        handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product"),
-      memos=("suppliers", "purchase_orders", "products"), version=2)
+      memos=("suppliers", "purchase_orders", "products"), version=3)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -902,7 +961,7 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.add_thing(po.thing)
             row.inherit(head, (("po_number", "po_number"), ("supplier", "supplier"),
                                ("po_status", "status"), ("verdict", "verdict"),
-                               ("supplier_handle", "supplier_handle")))
+                               ("pilot", "pilot"), ("supplier_handle", "supplier_handle")))
             row.marks.add(link_marks or "[]")
             row.values["po_handle"] = head.handle
             if fill(row, lthing, "item_code", "item_code") is None:

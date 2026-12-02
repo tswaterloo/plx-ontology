@@ -279,6 +279,7 @@ export const SYSTEM_LABEL: Record<SourceSystem, string> = {
   MC: "Mission Control",
   Calendar: "Calendar",
   Planner: "Planner",
+  Query: "Calculation",
 };
 
 const TYPE_LABELS: Record<string, string> = {
@@ -638,6 +639,12 @@ export function recordLabel(type: string | null | undefined, label: string): str
     if (/^Batch$|^batch$/.test(type ?? "")) return `Batch ${l}`;
   }
   return l.replace(/^(PO|SO) (?=\1[- ]?\d)/i, "").replace(/^AO (AO-)/, "$1").replace(/^MO (AO-)/, "MO $1");
+}
+
+/** A number typed the way recordLabel shows it ("PO 100109", "SO 154555") as the record holds it
+ *  ("PO100109"), so search finds what the app displays (12-01 walk: "PO 100109" found nothing). */
+export function searchTermOf(q: string): string {
+  return q.trim().replace(/^(PO|SO)\s+(?=\d)/i, (_m, p: string) => p.toUpperCase());
 }
 
 /** "9680 USD" / "14,611.33 CAD" in prose -> "$9,680.00 USD": an amount that names its currency reads as money. */

@@ -10,7 +10,7 @@ import { Bot, ChevronRight, Clock3, Filter, Loader2, Pause, Play, Plus, ShieldCh
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AssistWorkflowsView } from "@/components/autopilot/assist-workflows";
-import { createAssistWorkflow, deleteAssistWorkflow, getAssistWorkflows, parseAssistWorkflow, pauseAssistWorkflow, peekFresh, peekSessionFresh, resumeAssistWorkflow, runAssistWorkflow, stopAssistWorkflow, updateAssistWorkflow, type AssistWorkflow, type AssistWorkflowTriggerKind, type AssistWorkflows } from "@/lib/api";
+import { createAssistWorkflow, deleteAssistWorkflow, getAssistWorkflows, parseAssistWorkflow, pauseAssistWorkflow, peekFresh, peekSessionFresh, resumeAssistWorkflow, runAssistWorkflow, stopAssistWorkflow, updateAssistWorkflow, type AssistWorkflow, type AssistWorkflowActiveWindow, type AssistWorkflowAutonomyMode, type AssistWorkflowTriggerKind, type AssistWorkflows } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { ago, at, useLoad } from "../../(main)/live";
 import { GlassSelect, SlideSeg } from "../glass";
@@ -19,7 +19,7 @@ import { pinToHome } from "@/lib/home-pins";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { useW } from "../shell";
 
-type Draft = { id: string | null; name: string; instruction: string; kind: AssistWorkflowTriggerKind; trigger: Record<string, unknown>; summary: string; source: { template_id?: string; routine_id?: string; plain_text?: string } };
+type Draft = { id: string | null; name: string; instruction: string; kind: AssistWorkflowTriggerKind; trigger: Record<string, unknown>; summary: string; source: { template_id?: string; routine_id?: string; plain_text?: string }; mode?: AssistWorkflowAutonomyMode };
 type Step = "trigger" | "scope" | "action" | "approval";
 const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 const EVENTS: [string, string][] = [
@@ -45,7 +45,26 @@ const CUSTOM_CHECK_CADENCE: [string, string][] = [
   ["12", "Check twice a day"],
   ["24", "Check once a day"],
 ];
+const COOLDOWNS: [string, string][] = [
+  ["0", "No limit"],
+  ["60", "At most once an hour"],
+  ["240", "At most once every 4 hours"],
+  ["720", "At most once every 12 hours"],
+  ["1440", "At most once a day"],
+];
+const WINDOW_HOURS = Array.from({ length: 24 }, (_, h) => [`${String(h).padStart(2, "0")}:00`, `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`] as const);
 const str = (v: unknown) => (typeof v === "string" ? v : "");
+/** Off, Confirm or Auto as the workflow holds it (paused or stopped reads Off), Confirm when unset. */
+export function modeOf(w: Pick<AssistWorkflow, "status" | "autonomy_mode"> | null | undefined, draftMode?: AssistWorkflowAutonomyMode): AssistWorkflowAutonomyMode {
+  if (!w) return draftMode ?? "confirm";
+  if (w.status !== "active" || w.autonomy_mode === "off") return "off";
+  return w.autonomy_mode === "auto" ? "auto" : "confirm";
+}
+const APPROVAL: Record<AssistWorkflowAutonomyMode, { title: string; body: string }> = {
+  confirm: { title: "You confirm every change", body: "Each email and system write waits for your confirmation." },
+  auto: { title: "Auto: goes out without your click", body: "Within your limits; money and anything unclear still wait for you." },
+  off: { title: "Off", body: "It does not run until you turn it back on." },
+};
 const hourLabel = (h: number) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"} ET`;
 
 /** The trigger in words, from its fields (the server's own summary is used when it has one). */
@@ -95,7 +114,7 @@ function scopeWords(d: Draft): string {
   if (t.event === "metric_threshold") return "Metric threshold across live records";
   return "What the instruction names, among records you may open";
 }
-const fromWf = (w: AssistWorkflow): Draft => ({ id: w.workflow_id, name: w.name, instruction: w.instruction, kind: w.trigger_kind, trigger: { ...(w.trigger ?? {}) }, summary: w.trigger_summary, source: {} });
+const fromWf = (w: AssistWorkflow): Draft => ({ id: w.workflow_id, name: w.name, instruction: w.instruction, kind: w.trigger_kind, trigger: { ...(w.trigger ?? {}) }, summary: w.trigger_summary, source: {}, mode: modeOf(w) });
 
 export function WorkflowStudio() {
   const { tell } = useW();
@@ -150,14 +169,36 @@ export function WorkflowStudio() {
   });
   const save = () => run("save", async () => {
     if (!draft) return;
+    // the trigger is sent whole (cooldown and active hours ride in it); Off/Confirm/Auto is set on its own control, never reset by a save
     const body = { name: draft.name.trim() || "Untitled workflow", instruction: draft.instruction.trim(), trigger_kind: draft.kind, trigger: draft.trigger };
-    const w = draft.id ? await updateAssistWorkflow(draft.id, body) : await createAssistWorkflow({ ...draft.source, ...body });
+    const w = draft.id ? await updateAssistWorkflow(draft.id, body) : await createAssistWorkflow({ ...draft.source, ...body, autonomy_mode: draft.mode ?? "confirm" });
     put(w); setSel(w.workflow_id); setDraft(fromWf(w)); tell({ text: draft.id ? "Workflow saved" : "Workflow created. It runs on its trigger and every change waits for you." });
   });
   const test = () => run("test", async () => {
     if (!draft?.id) return;
     const r = await runAssistWorkflow(draft.id); put(r.workflow);
     tell({ text: "Running on live records now. Its work lands in Assist for you to approve; nothing is sent." });
+  });
+  /** Off / Confirm / Auto: an existing workflow changes at once (Off pauses it, on again resumes it). */
+  const setMode = (next: AssistWorkflowAutonomyMode) => {
+    if (!draft) return;
+    if (!draft.id) { patch({ mode: next }); return; }
+    void run("mode", async () => {
+      let w = await updateAssistWorkflow(draft.id!, { autonomy_mode: next });
+      if (next === "off" && w.status === "active") w = await pauseAssistWorkflow(draft.id!);
+      else if (next !== "off" && w.status === "paused") w = await resumeAssistWorkflow(draft.id!);
+      w = { ...w, autonomy_mode: next };
+      put(w); setDraft((d) => (d ? { ...d, mode: next } : d));
+    });
+  };
+  const mode = modeOf(current, draft?.mode);
+  const win = (draft?.trigger.active_window && typeof draft.trigger.active_window === "object" ? draft.trigger.active_window : null) as AssistWorkflowActiveWindow | null;
+  const setWin = (w: AssistWorkflowActiveWindow | null) => setDraft((d) => {
+    if (!d) return d;
+    const t = { ...d.trigger };
+    if (w) t.active_window = { ...w, start_hour: Number((w.start ?? "08:00").slice(0, 2)), end_hour: Number((w.end ?? "17:00").slice(0, 2)) };
+    else delete t.active_window;
+    return { ...d, trigger: t };
   });
   const life = (what: "pause" | "resume" | "stop" | "delete") => run(what, async () => {
     if (!draft?.id) return;
@@ -177,11 +218,19 @@ export function WorkflowStudio() {
     { id: "trigger", icon: draft.kind === "event" ? Zap : draft.kind === "schedule" ? Clock3 : Play, kind: "When it runs", title: whenWords(draft), body: draft.kind === "event" ? "Listens for the event as it happens." : draft.kind === "schedule" ? "Runs on its schedule, in Eastern time." : "Runs each time you press Run.", tone: "assist" },
     { id: "scope", icon: Filter, kind: "Records in scope", title: scopeWords(draft), body: "Only records your account may open.", tone: "assist" },
     { id: "action", icon: Bot, kind: "What Assist prepares", title: draft.instruction.trim() ? draft.instruction.trim().split(/(?<=[.!?])\s/)[0] : "Say what Assist should prepare", body: "Drafts, checks and changes, from the records it read.", tone: "assist" },
-    { id: "approval", icon: ShieldCheck, kind: "Who approves", title: "You confirm every change", body: "Each email and system write waits for your confirmation.", tone: "assist" },
+    { id: "approval", icon: ShieldCheck, kind: "Who approves", title: APPROVAL[mode].title, body: APPROVAL[mode].body, tone: "assist" },
   ] : [];
 
+  const triggersOff = list?.triggers === "off";
   return (
     <div className="studio">
+      {list && list.triggers !== "on" && (
+        <p className="col-span-full mb-2 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-ink-2)]" role="status" data-testid="workflow-triggers-off">
+          {triggersOff
+            ? "Scheduled and event workflows are switched off on this server, so they don't run by themselves yet. Run now still works, and a run only prepares work for you to approve."
+            : `Couldn't tell whether workflows run by themselves here${list.triggers_reason ? `: ${list.triggers_reason}` : ""}. Run now still works.`}
+        </p>
+      )}
       <aside className="studio-side max-xl:!static max-xl:!max-h-[240px] max-xl:overflow-y-auto max-xl:rounded-[14px] max-xl:border max-xl:border-[var(--w-line)] max-xl:bg-[var(--w-canvas)] max-xl:p-3">
         <SlideSeg small label="Show" value={side} onChange={setSide} options={[["mine", `Yours ${flows.length}`], ["templates", `Templates ${list?.templates?.length ?? 0}`], ["routines", `Mined ${list?.routines?.length ?? 0}`]] as const} />
         <div className="mt-3 flex items-center justify-between"><h2 className="t-sec">{side === "mine" ? "Your workflows" : side === "templates" ? "Templates" : "Mined routines"}</h2><button type="button" className="btn btn-sm" onClick={() => { setSel(null); setDraft({ id: null, name: "", instruction: "", kind: "manual", trigger: {}, summary: "", source: {} }); setStep("action"); }}><Plus className="size-4" />New</button></div>
@@ -190,7 +239,7 @@ export function WorkflowStudio() {
         {side === "mine" && <ul className="mt-3 space-y-1">
           {flows.map((w) => (
             <li key={w.workflow_id}><button type="button" aria-current={sel === w.workflow_id ? "true" : undefined} className="studio-item" onClick={() => { setSel(w.workflow_id); setDraft(fromWf(w)); setStep("trigger"); }}>
-              <span className={`studio-dot s-${w.status}`} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-semibold">{w.name || "Untitled workflow"}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{w.status === "active" ? (w.next_run_at ? `Next ${at(w.next_run_at)}` : w.trigger_summary) : w.status === "paused" ? "Paused" : "Stopped"}{w.runs?.length ? `, ${w.runs.length} runs` : ""}</span></span>
+              <span className={`studio-dot s-${w.status}`} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-semibold">{w.name || "Untitled workflow"}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{w.status === "active" ? (triggersOff && w.trigger_kind !== "manual" ? "Won't run by itself yet (switched off here)" : w.next_run_at ? `Next ${at(w.next_run_at)}` : w.trigger_summary) : w.status === "paused" ? "Paused" : "Stopped"}{w.runs?.length ? `, ${w.runs.length} runs` : ""}</span></span>
             </button></li>
           ))}
           {!data.loading && flows.length === 0 && <li className="px-1 text-[14px] text-[var(--w-ink-2)]">No workflows yet. Describe one, or start from a template or a mined routine.</li>}
@@ -346,6 +395,35 @@ export function WorkflowStudio() {
                         )}
                       </div>
                     )}
+                    {draft.kind !== "manual" && (
+                      <div className="space-y-3 border-t border-[var(--w-line)] pt-3" data-testid="studio-limits">
+                        {draft.kind === "event" && (
+                          <GlassSelect
+                            label="How often at most"
+                            disabled={readOnly}
+                            value={String(draft.trigger.cooldown_minutes ?? 0)}
+                            onChange={(v) => { const n = Number(v); setDraft((d) => { if (!d) return d; const t = { ...d.trigger }; if (n > 0) t.cooldown_minutes = n; else delete t.cooldown_minutes; return { ...d, trigger: t }; }); }}
+                            options={COOLDOWNS}
+                          />
+                        )}
+                        <label className="flex items-center gap-2 text-[14px]">
+                          <input type="checkbox" disabled={readOnly} checked={!!win} onChange={(e) => setWin(e.target.checked ? { days: WEEKDAYS.slice(0, 5), start: "08:00", end: "17:00" } : null)} data-testid="studio-window-toggle" />
+                          Only during set hours
+                        </label>
+                        {win && (
+                          <div className="flex flex-wrap items-center gap-2" data-testid="studio-window">
+                            <GlassSelect label="From" disabled={readOnly} value={win.start ?? "08:00"} onChange={(v) => setWin({ ...win, start: v })} options={WINDOW_HOURS} />
+                            <GlassSelect label="Until" disabled={readOnly} value={win.end ?? "17:00"} onChange={(v) => setWin({ ...win, end: v })} options={WINDOW_HOURS} />
+                            <span className="flex flex-wrap gap-1" role="group" aria-label="Days">
+                              {WEEKDAYS.map((d) => {
+                                const on = (win.days ?? []).includes(d);
+                                return <button key={d} type="button" disabled={readOnly} aria-pressed={on} onClick={() => setWin({ ...win, days: on ? (win.days ?? []).filter((x) => x !== d) : [...(win.days ?? []), d] })} className={`rounded-md border px-2 py-0.5 text-[12px] ${on ? "border-[var(--w-accent)] font-semibold" : "border-[var(--w-line)] text-[var(--w-ink-3)]"}`}>{d.slice(0, 3)}</button>;
+                              })}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <p className="text-[14px] text-[var(--w-ink-2)]">{whenWords(draft)}.</p>
                   </div>
                 )}
@@ -373,8 +451,9 @@ export function WorkflowStudio() {
                 {step === "approval" && (
                   <div className="space-y-3">
                     <h3 className="t-sec">Who approves</h3>
-                    <p className="t-read">Every email and every change to a system waits for your confirmation in Assist. Nothing goes out on its own.</p>
-                    <p className="text-[14px] text-[var(--w-ink-3)]">Standing permission to act without asking is set per kind of work under <Link href="/assist?tab=switches" className="font-semibold text-[var(--w-accent)] hover:underline">Switches</Link>, never per workflow; money and anything unclear always wait.</p>
+                    <SlideSeg label="Off, Confirm or Auto" value={mode} onChange={(m) => { if (!readOnly) setMode(m); }} options={[["off", "Off"], ["confirm", "Confirm"], ["auto", "Auto"]] as const} />
+                    <p className="t-read" data-testid="studio-approval">{APPROVAL[mode].title}. {APPROVAL[mode].body}</p>
+                    <p className="text-[14px] text-[var(--w-ink-3)]">Confirm: every email and system change waits for you in Assist. Auto: it goes out without your click; money and anything unclear always wait.</p>
                   </div>
                 )}
               </section>

@@ -63,7 +63,7 @@ export function noteParts(note: string): { text: string; labels: string[] } {
 }
 
 const REPLY_PREFIX = /^(?:(?:re|fw|fwd)\s*:\s*)+/i;
-const ROBOTIC_LEAD = /^(?:you said|you promised|follow up on|reminder)\s*:\s*/i;
+const ROBOTIC_LEAD = /^(?:prepared for you|you said|you promised|follow up on|reminder)\s*:\s*/i;
 const WAITING_PREFIX = /^no answer yet(?:\s+from\s+[^:·\n]+)?\s*(?:[:·-]\s*)?/i;
 
 /** Strip noisy email thread prefixes (RE:, Fwd:) and robotic auto-generated lead-ins so a

@@ -35,9 +35,11 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import datetime as dt
+import logging
 
 from operating.ontology_tools_identity import ToolError
 
+log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 CATALOGUE = HERE / "measures.json"
 REPORTS = HERE.parent / "operator_api" / "insights_builtin.json"
@@ -86,10 +88,25 @@ def effective_where(m: Mapping[str, Any], on: Mapping[str, Any] = {},
 _WHERE_REF = re.compile(r"\{where:([a-z_]+)\}")
 
 
+_NOT_AUTOMATED_REF = re.compile(r"\{not_automated:([a-z_][a-z0-9_]*)\}")
+
+
+def not_automated_sql(alias: str) -> str:
+    """The mail row ``alias`` is a person's mail, not an automated notice or bulk mail: the
+    readings' screen (``is_bulk``, ``bulk_sender``) and the reply rule's automated-notice test
+    (``alerts.OWED_TESTS``: no-reply, notification senders, system subjects), one definition."""
+    from operating.pg.alerts import OWED_TESTS
+    notice = re.sub(r"(?<![\w\\])e\.", f"{alias}.", dict(OWED_TESTS)["automated notice"])
+    return (f"({alias}.is_bulk IS FALSE AND coalesce({alias}.bulk_sender, false) IS FALSE "
+            f"AND {notice})")
+
+
 def fill(sql: str) -> str:
     """A tile's statement with its placeholders filled: the company's time zone
-    (``{business_tz}``) and a measure's own row definition (``{where:<measure>}``)."""
+    (``{business_tz}``), a measure's own row definition (``{where:<measure>}``) and the
+    person's-mail screen of a mail row (``{not_automated:<alias>}``)."""
     from operating.pg.business_views import BUSINESS_TZ
+    sql = _NOT_AUTOMATED_REF.sub(lambda m: not_automated_sql(m.group(1)), sql)
     return _WHERE_REF.sub(lambda m: where_sql(m.group(1)), sql.replace("{business_tz}", BUSINESS_TZ))
 
 
@@ -128,7 +145,75 @@ def _validate_entry(m: Mapping[str, Any]) -> dict[str, Any]:
     for param in parameters_of(entry):
         if param.get("excludes_where"):
             check_where(param["excludes_where"], check_view)
+    if entry.get("reconcile") is not None:
+        entry["reconcile"] = _validate_reconcile(entry)
     return entry
+
+
+# A measure's second path (``reconcile``): the same figure read from another view of the same
+# business facts (an invoice's lines against its header's subtotal), declared in the catalogue
+# beside the measure. It is the measure's own check, never a second definition an answer uses:
+# Ask's check (``operator_api.ask_inspect``) reads it with the same period, filter and
+# parameters as the measure call and says whether the two agree.
+RECONCILE_FIELDS = ("view", "value", "per", "date", "where", "dimensions")
+
+
+def _validate_reconcile(m: Mapping[str, Any]) -> dict[str, Any]:
+    from operating.ontology_tools_sql_check import check_where
+    r = m["reconcile"]
+    if not isinstance(r, Mapping) or set(r) - set(RECONCILE_FIELDS) \
+            or not {"view", "value"} <= set(r):
+        raise ValueError(f"measure {m['id']}: reconcile names view and value "
+                         f"(and only {', '.join(RECONCILE_FIELDS)})")
+    if m.get("sql") or m.get("source") or is_rate(m):
+        raise ValueError(f"measure {m['id']}: only a plain view measure has a reconcile")
+    out = {"view": r["view"], "value": r["value"], "per": r.get("per") or "",
+           "date": r.get("date") or "", "where": r.get("where") or "",
+           "dimensions": list(r.get("dimensions") or ())}
+    for field in ("view", "per", "date"):
+        if out[field] and not _NAME.match(out[field]):
+            raise ValueError(f"measure {m['id']}: reconcile {field} is not a column name")
+    if bool(out["per"]) != bool(m["per"]) or bool(out["date"]) != bool(m["date"]):
+        raise ValueError(f"measure {m['id']}: reconcile splits and dates like the measure")
+    if not _VALUE.match(out["value"]) or not all(_NAME.match(d) and d in m["dimensions"]
+                                                 for d in out["dimensions"]):
+        raise ValueError(f"measure {m['id']}: reconcile value or dimensions are not plain "
+                         "(its dimensions are some of the measure's)")
+    if out["where"]:
+        out["where"] = check_where(out["where"], out["view"])
+    for param in parameters_of(m):
+        if param.get("excludes_where"):
+            check_where(param["excludes_where"], out["view"])
+    return out
+
+
+def reconcile_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The statement of a measure call's second path (``reconcile``): the call's own period,
+    days, breakdown, filter and parameters over the reconcile view, made by ``statement``
+    itself (one period and exclusion logic). ``ToolError`` ``not_reconciled`` when the
+    measure declares none or the call asks what the second path cannot say (a comparison,
+    an unusual scan, a forecast, a breakdown by a dimension the other view lacks)."""
+    m = measures().get(args.get("measure")) if isinstance(args.get("measure"), str) else None
+    r = (m or {}).get("reconcile")
+    if not r:
+        raise _bad("this measure declares no second path", code="not_reconciled")
+    asked = [k for k in ("compare", "against", "unusual", "why", "forecast") if args.get(k)]
+    if asked:
+        raise _bad(f"the second path reads one period, not {', '.join(asked)}",
+                   code="not_reconciled")
+    by = args.get("by")
+    for b in (by if isinstance(by, (list, tuple)) else [by]):
+        if b is not None and b not in r["dimensions"] and b not in TIME_DIMENSIONS:
+            raise _bad(f"the second path has no {b}", code="not_reconciled")
+    if isinstance(args.get("filter"), Mapping) and set(args["filter"]) - set(r["dimensions"]):
+        raise _bad("the second path cannot filter on " + ", ".join(
+            sorted(set(args["filter"]) - set(r["dimensions"]))), code="not_reconciled")
+    second = {**m, "view": r["view"], "value": r["value"], "per": r["per"],
+              "date": r["date"], "where": r["where"], "dimensions": r["dimensions"],
+              "requires": []}
+    return statement(m["id"], by, args.get("days"), False, args.get("period"), None,
+                     args.get("filter"), False, parameters=args.get("parameters"),
+                     unchecked=True, entry=second)
 
 
 @lru_cache(maxsize=1)
@@ -139,7 +224,32 @@ def base_measures() -> dict[str, dict[str, Any]]:
     for m in data:
         entry = _validate_entry(m)
         out[entry["id"]] = entry
+    _check_synonyms(out)
     return out
+
+
+def synonyms_of(m: Mapping[str, Any]) -> list[str]:
+    """The words people use for the measure's figure (``synonyms``: "sales" and "invoiced"
+    are revenue), as the catalogue states them; none when it states none."""
+    return [str(w) for w in m.get("synonyms") or () if isinstance(w, str) and w.strip()]
+
+
+def _check_synonyms(entries: Mapping[str, Mapping[str, Any]]) -> None:
+    """One word means one measure: a synonym that is another measure's name or synonym (or
+    is not plain short text) is refused, so a question in that word is never two figures."""
+    owner: dict[str, str] = {str(m["name"]).lower(): mid for mid, m in entries.items()}
+    for mid, m in entries.items():
+        raw = m.get("synonyms")
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or not all(
+                isinstance(w, str) and 0 < len(w.strip()) <= 40 and not _UNSAFE.search(w)
+                for w in raw):
+            raise ValueError(f"measure {mid}: synonyms are a list of short plain words")
+        for w in raw:
+            key = w.strip().lower()
+            if owner.setdefault(key, mid) != mid:
+                raise ValueError(f"measure {mid}: synonym {w!r} already means {owner[key]}")
 
 
 def overlay_stamp() -> tuple[str, int, int]:
@@ -160,6 +270,12 @@ def _measures_at(_stamp: tuple[str, int, int]) -> dict[str, dict[str, Any]]:
             entry = _validate_entry(raw)
         except (ValueError, KeyError, ToolError):
             continue
+        if entry.get("synonyms") is not None:
+            try:
+                _check_synonyms({**out, entry["id"]: entry})
+            except ValueError as exc:   # said in the log; the measure stands without its words
+                log.warning("governed measure %s keeps no synonyms: %s", entry["id"], exc)
+                entry = {k: v for k, v in entry.items() if k != "synonyms"}
         out[entry["id"]] = entry
     return out
 
@@ -238,6 +354,7 @@ def listing(full: bool = False) -> dict[str, Any]:
     reports for full readers only when ``full``."""
     return {
         "measures": [{"id": m["id"], "name": m["name"], "definition": m["definition"],
+                      **({"synonyms": synonyms_of(m)} if synonyms_of(m) else {}),
                       "owner": m["owner"], "unit": m["unit"], "source": m["view"],
                       "dimensions": list(m["dimensions"])
                       + (list(TIME_DIMENSIONS) if m["date"] else []),
@@ -275,7 +392,8 @@ def lines(full: bool = False) -> list[str]:
         by_part = f"; by {dims}" if dims else ""
         denom_part = f" Denominator: {m['denominator']}." if m.get("denominator") else ""
         src = m["view"] or "sql"
-        out.append(f"- {m['id']} ({m['owner']}, {src}, {when}): {m['name']}{by_part}. "
+        also = f" (also: {', '.join(synonyms_of(m))})" if synonyms_of(m) else ""
+        out.append(f"- {m['id']} ({m['owner']}, {src}, {when}): {m['name']}{also}{by_part}. "
                    f"Means: {m['definition']}{denom_part}")
     for r in reports().values():
         if not full and r.get("scope") != "everyone":
@@ -561,6 +679,10 @@ def _edges(p: Period, view: str, column: str) -> tuple[str, str]:
 
 def _said(p: Period) -> str:
     last = p[1] - dt.timedelta(days=1)
+    if p[4] is not None and last == business_today():
+        # a period that runs to today ("since:..."): its end is today, said so, not a date
+        # a reader takes for a cut-off
+        return f"{p[0].isoformat()} through today ({last.isoformat()}); it moves with the date"
     return (f"{p[0].isoformat()} to {last.isoformat()}"
             + ("" if p[4] is None else " as of today; it moves with the date"))
 
@@ -830,7 +952,8 @@ def statement(name: Any, by: Any = None, days: Any = None,
               against: Any = None, filter: Any = None,
               unusual: Any = False, without: Any = (), parameters: Any = None,
               excluded: Optional[str] = None, why: Any = False,
-              unchecked: bool = False) -> tuple[str, dict[str, Any]]:
+              unchecked: bool = False, entry: Optional[Mapping[str, Any]] = None
+              ) -> tuple[str, dict[str, Any]]:
     """(the SELECT for one catalogue entry, what to cite with it). Refuses (``ToolError``)
     a name, dimension, filter or period the entry does not hold.
 
@@ -880,7 +1003,8 @@ def statement(name: Any, by: Any = None, days: Any = None,
         if compare or unusual:
             raise _bad("two breakdowns at once read one period: no compare or unusual with it")
         by, second = by[0], by[1]
-    m = measures().get(name)
+    # ``entry``: a measure's second path (``reconcile_statement``), read in place of its entry
+    m = measures().get(name) if entry is None else entry
     if m is None:
         r = reports().get(name)
         if r is None:

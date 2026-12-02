@@ -106,6 +106,13 @@ def _model_agent(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
     if not text.strip() and event.get("channel") == "teams":
         from . import autopilot_chat as _chat_text
         text = _chat_text.message_text(queue.path.parent.parent, event)
+    from .assist_readings import is_automated_system_alert, is_noop_model_summary
+    if is_automated_system_alert(
+        sender=event.get("sender") or "",
+        subject=event.get("subject") or "",
+        message=text,
+    ):
+        return out, "system_noise"
     mine = sorted(addresses_of.get(owner) or ())
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}
     person = next((a for a in mine if a in sent_to), mine[0] if mine else owner)
@@ -129,7 +136,27 @@ def _model_agent(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
         out["held_back"] = held_back
     if got.empty:
         return out, why
-    out.update({"summary": got.summary, "drafted_by": "model"})
+    if not got.ask and not got.reply and not got.proposals:
+        if is_noop_model_summary(got.summary) or is_noop_model_summary(got.note):
+            return out, "nothing_to_do"
+        if is_automated_system_alert(
+            sender=event.get("sender") or "",
+            subject=event.get("subject") or "",
+            summary=got.summary,
+            note=got.note,
+            message=" ".join(str(t.get("what") or "") for t in (got.todos or ()) if isinstance(t, Mapping)),
+        ):
+            return out, "system_noise"
+    summary_text = str(got.summary or "").strip()
+    if not summary_text:
+        todo_what = next(
+            (str(t.get("what") or "").strip() for t in (got.todos or ()) if isinstance(t, Mapping) and str(t.get("what") or "").strip()),
+            "",
+        )
+        summary_text = todo_what or str(got.note or "").strip() or str(event.get("subject") or "").strip()
+    if not summary_text and not got.ask and not got.reply and not got.proposals:
+        return out, "nothing_to_do"
+    out.update({"summary": summary_text, "drafted_by": "model"})
     if got.note:
         out["note"] = got.note
     if getattr(got, "warning", ""):

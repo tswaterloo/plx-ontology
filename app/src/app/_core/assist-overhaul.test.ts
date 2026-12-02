@@ -200,8 +200,24 @@ describe("Assist core helpers: snooze payload, clean jobTitle, and queue dedupli
 
     expect(q.readyJobs.map((j) => j.job_id)).toEqual(["job-100"]);
     // Duplicate PO100109 item and suggestion are suppressed
-    expect(q.readyItems.map((i) => i.item_id)).toEqual(["ready-2"]);
+    // Needs you is one list: the undrafted to-do sits beside the drafted reply (walk 12-02)
+    expect(q.readyItems.map((i) => i.item_id)).toEqual(["ready-2", "todo-1"]);
     expect(q.readySuggestions.map((s) => s.id)).toEqual(["sug-unique"]);
-    expect(q.inboxItems.map((i) => i.item_id)).toEqual(["todo-1"]);
+    expect(q.waitingItems).toEqual([]);
+  });
+  it("shows a job started from a card on that card's row, never as a second Needs-you row", () => {
+    const card = sampleItem({ item_id: "matter-1", ask: "Choose the key model", subject: "Key model", body: "" });
+    const other = sampleItem({ item_id: "matter-2", ask: "Renew the Portal key", subject: "Portal key", body: "" });
+    const ready = sampleJob({ job_id: "job-a", text: "Do it: Choose the key model", from_item: "matter-1" });
+    const unrelated = sampleJob({ job_id: "job-b", text: "Look at open invoices", from_item: null });
+    const q = dedupeAssistQueues({ jobs: [ready, unrelated], items: [card, other] });
+    // the card stays (its words match the job's, but the job names it); the job is not a second row
+    expect(q.readyItems.map((i) => i.item_id)).toEqual(["matter-1", "matter-2"]);
+    expect(q.readyJobs.map((j) => j.job_id)).toEqual(["job-b"]);
+    expect(q.jobByItem.get("matter-1")?.job_id).toBe("job-a");
+    expect(q.jobByItem.has("matter-2")).toBe(false);
+    // a job that names a card that is not listed has no card to ride on: it keeps its own row
+    const orphan = sampleJob({ job_id: "job-c", from_item: "gone" });
+    expect(dedupeAssistQueues({ jobs: [orphan], items: [card] }).readyJobs.map((j) => j.job_id)).toEqual(["job-c"]);
   });
 });

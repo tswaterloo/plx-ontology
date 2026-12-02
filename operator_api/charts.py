@@ -218,9 +218,11 @@ def _plain_title(title: str) -> str:
 
 def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
           title: str = "", as_of: Any = None, sql: Optional[str] = None,
-          truncated: bool = False) -> dict[str, Any]:
+          truncated: bool = False, additive: Optional[bool] = None) -> dict[str, Any]:
     """``draw``, raising ``NotDrawn`` with the reason instead of returning None.
-    ``truncated``: the result holds only the first rows of its statement's."""
+    ``truncated``: the result holds only the first rows of its statement's.
+    ``additive``: the value is a sum or a count (a measure's catalogue entry says so): a
+    month or day with no row is then 0; otherwise (None, an average, a rate) it is a gap."""
     spec = spec if isinstance(spec, Mapping) and spec.get("kind") in KINDS \
         and "y2" in spec else _parse(spec)
     columns = [str(c) for c in columns]
@@ -276,7 +278,11 @@ def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
     if kind == "scatter" and all(v is None for v in out.get("xs") or ()):
         raise NotDrawn("The label column of a scatter holds no numbers.")
     if kind in TIME_SERIES_KINDS:
+        _order_time_series(out, bool(additive))
+        said = out.pop("aggregation", None)
         _aggregate_time_series(out)
+        if said:
+            out["aggregation"] = said + (f"; {out['aggregation']}" if out.get("aggregation") else "")
     if kind in PERIODIC:
         labels = out["labels"] or [x for p in out.get("panels") or () for x in p["labels"]]
         out["open_period"] = open_period(labels, out["as_of"])
@@ -325,6 +331,60 @@ def _bucket_series(labels: Sequence[str], series: Sequence[Mapping[str, Any]],
         entry = {**s, "values": agg_vals}
         new_series.append(entry)
     return new_labels, new_series
+
+
+MAX_FILL_POINTS = 600      # a month span longer than this is ordered but not filled
+
+
+def _order_and_fill(labels: list[str], series: list[dict[str, Any]], additive: bool
+                    ) -> tuple[list[str], list[dict[str, Any]], int]:
+    """One time series in time order with every month (or day) between its first and last
+    present: a missing one is 0 for a sum or count (``additive``), else a gap (None, never
+    a made-up number). Labels that are not all ISO months or all ISO days, or that repeat,
+    are left as they are; days are ordered, not filled (a weekly series has no daily gaps).
+    Returns (labels, series, periods added)."""
+    if len(labels) < 2 or len(set(labels)) != len(labels):
+        return labels, series, 0
+    months = [_parse_iso_month(str(x).strip()) for x in labels]
+    if all(m is not None for m in months):
+        keys: list[Any] = [m[0] * 12 + m[1] - 1 for m in months]       # type: ignore[index]
+        name = lambda k: f"{k // 12:04d}-{k % 12 + 1:02d}"             # noqa: E731
+    elif all(_parse_iso_day(str(x).strip()) is not None for x in labels):
+        # days (or weeks, whose step is the data's own, not ours to guess): ordered only
+        keys = [_parse_iso_day(str(x).strip()).toordinal() for x in labels]    # type: ignore[union-attr]
+        name = None
+    else:
+        return labels, series, 0
+    order = sorted(range(len(keys)), key=lambda i: keys[i])
+    by_key = {keys[i]: i for i in order}
+    if len(by_key) != len(keys):          # two spellings of one period: leave them
+        return labels, series, 0
+    lo, hi = keys[order[0]], keys[order[-1]]
+    fill = name is not None and hi - lo + 1 <= MAX_FILL_POINTS
+    span = range(lo, hi + 1) if fill else [keys[i] for i in order]
+    new_labels = [labels[by_key[k]] if k in by_key else name(k) for k in span]
+    gap: Optional[float] = 0.0 if additive else None
+    new_series = []
+    for s in series:
+        vals = s.get("values") or []
+        new_series.append({**s, "values": [
+            (vals[by_key[k]] if by_key[k] < len(vals) else None) if k in by_key else gap
+            for k in span]})
+    return new_labels, new_series, len(new_labels) - len(labels)
+
+
+def _order_time_series(out: dict[str, Any], additive: bool) -> None:
+    """Every line, area, bar or combo over months or days is drawn in time order with its
+    missing periods filled (``_order_and_fill``), per panel, so the x axis is spaced by
+    time. ``out["aggregation"]`` says how many periods were added and as what."""
+    added = 0
+    for part in out.get("panels") or [out]:
+        part["labels"], part["series"], n = _order_and_fill(part["labels"], part["series"],
+                                                            additive)
+        added += n
+    if added:
+        out["aggregation"] = (f"{added} period{'s' if added != 1 else ''} with no rows "
+                              f"shown as {'zero' if additive else 'no data'}")
 
 
 def _aggregate_one(labels: list[str], series: list[dict[str, Any]]
@@ -945,9 +1005,10 @@ def _each(text: str, events: Sequence[Mapping[str, Any]], raw: bool = False) -> 
                                    "(\"result\": \"sql://...\").")
                 rows = [r.get("cells", []) for r in got.get("rows") or ()
                         if isinstance(r, Mapping)]
+                additive = _additive(got.get("measure"))
                 chart = build(spec, got["columns"], rows, title=str(spec_raw.get("title") or ""),
                               as_of=got.get("as_of"), sql=sql,
-                              truncated=bool(got.get("truncated")))
+                              truncated=bool(got.get("truncated")), additive=additive)
                 said = _measure_said(got.get("measure"))
                 if said:
                     chart["measure"] = said
@@ -978,6 +1039,20 @@ def _measure_of(args: Any) -> Optional[dict[str, Any]]:
         return dict(entry)
     except (ToolError, TypeError, ValueError):
         return None
+
+
+def _additive(entry: Any) -> bool:
+    """True when a measure result's value is a sum or a count (its catalogue definition),
+    so a period with no rows is 0; an average, a rate or anything unnamed is not."""
+    if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str):
+        return False
+    try:
+        from operating import measures
+        m = measures.measures().get(entry["id"])
+    except Exception:       # catalogue unreadable: say "no data", never invent a zero
+        return False
+    return bool(m) and not measures.is_rate(m) \
+        and bool(re.match(r"^(sum|count)\(", str(m.get("value") or "")))
 
 
 def _measure_said(entry: Any) -> Optional[dict[str, str]]:

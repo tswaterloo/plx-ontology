@@ -2,7 +2,7 @@
 
 import { PartyPulse } from "./record/party-pulse";
 import { DocumentsSection } from "@/components/record/documents";
-import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, FolderOpen, Loader2, Mail } from "@/lib/icons";
+import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, Ellipsis, FolderOpen, Loader2, Mail } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -13,6 +13,7 @@ import { hoverPrefetchProps } from "@/lib/prefetch";
 import { portToAsk, recordPortPayload } from "@/lib/ask-port";
 import { useStaleRefreshOnReturn } from "@/lib/stale-refresh";
 import { custodyOf } from "@/lib/custody";
+import { custodyExtra, poNumberOf } from "@/lib/po-lifecycle";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural, readable, recordLabel, safeHref, SYSTEM_LABEL, typeLabel } from "@/lib/format";
 import { activityTitle, emptyFactValue, extractMessageRecord, factMap, fixBrokenSingular, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, resolveLinkedDate, technicalFactsOf, type MessageRecordView, type RecordHead, type Thread } from "@/lib/record";
@@ -23,6 +24,7 @@ import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, Custome
 import { conflictSentence, ConflictCard, HiddenNotice, missingText, SourceLine } from "./answer-parts";
 import { CostBreakdown, MarginHeadline, NoMargin, ProfitabilityView, SageMargin } from "./cost-breakdown";
 import { CustodyRail } from "./custody-rail";
+import { PoLifecycleCard, usePoLifecycle } from "./po/po-lifecycle";
 import { EtaCard } from "./eta-confirmed";
 import { History } from "./history";
 import { LinkedActivity } from "./linked-activity";
@@ -56,6 +58,12 @@ import { ShowMore } from "./ui/show-more";
 import { RECORD_LIMIT_MS, StillReading } from "./ui/skeleton";
 import { STATUS_INK, StatusBadge, StatusWord } from "./ui/status-badge";
 import { ShowAll } from "@/components/show-all";
+import { RecordFiles } from "@/components/files";
+import { SafeBoundary } from "@/components/ui/safe-boundary";
+
+// the records a Files card is shown on without a business page beside them (one with a page
+// always has it): the ones files are linked to by record (email attachments and SharePoint files)
+const FILE_TYPES: readonly string[] = ["PurchaseOrder", "SalesOrder", "Product", "Batch", "Lot", "Supplier", "Customer", "SupplierInvoice", "SalesInvoice", "Receipt", "Shipment"];
 
 /** Status words the API uses, mapped to a tone (kept for callers outside the record page). */
 export function toneOf(state: string): Tone {
@@ -82,6 +90,40 @@ function useElapsed(on: boolean, restart: unknown = 0): number {
 const INSPECTOR = "bg-bg-subtle/60";
 
 /** The page's frame: the toolbar over a main column and the inspector beside it (under it below xl). */
+/** The record toolbar's More menu: actions used now and then, out of the main row. */
+function RecordMore({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: MouseEvent) => {
+      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", down);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", down);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  return (
+    <div ref={wrap} className="relative ml-1 inline-flex">
+      <ToolbarButton aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen((v) => !v)} title="More" data-testid="record-more">
+        <Ellipsis strokeWidth={2} aria-hidden />
+        <span className="max-sm:sr-only">More</span>
+      </ToolbarButton>
+      {open && (
+        <div role="menu" className="absolute right-0 top-full z-40 mt-1.5 w-[min(360px,calc(100vw-24px))] space-y-0.5 rounded-lg border border-border-strong bg-raised p-1.5 shadow-pop" data-testid="record-more-menu">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Frame({ crumb, actions, pin, main, inspector }: { crumb: ReactNode; actions?: ReactNode; pin?: string | false; main: ReactNode; inspector?: ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page">
@@ -101,37 +143,9 @@ function Frame({ crumb, actions, pin, main, inspector }: { crumb: ReactNode; act
   );
 }
 
+/** Where Back goes when there is no history (a record opened in a new tab): Home, or the team page for a person. */
 function listHrefForType(type: string): string {
-  switch (type) {
-    case "PurchaseOrder":
-      return "/records?kind=orders&list=purchase_orders";
-    case "SalesOrder":
-      return "/records?kind=orders&list=sales_orders";
-    case "Customer":
-    case "Chain":
-      return "/records?kind=customers";
-    case "Supplier":
-    case "Vendor":
-      return "/records?kind=suppliers";
-    case "Product":
-    case "Item":
-    case "FgItem":
-    case "Lot":
-      return "/records?kind=products";
-    case "Batch":
-      return "/records?kind=production";
-    case "SalesInvoice":
-    case "SupplierInvoice":
-    case "PurchaseInvoice":
-    case "Shipment":
-    case "Receipt":
-    case "SalesCreditMemo":
-      return "/records?kind=documents";
-    case "Person":
-      return "/team";
-    default:
-      return "/records";
-  }
+  return type === "Person" ? "/team" : "/";
 }
 
 /** "← Purchase order › PO 106001", in the toolbar's quiet size. */
@@ -156,9 +170,9 @@ function Crumb({ type, title, typeName }: { type: string; title?: string | null;
       >
         <ArrowLeft className="size-3.5" strokeWidth={2} aria-hidden />
       </button>
-      <Link href={listHref} className={cn("shrink-0 text-muted transition-colors hover:text-fg hover:underline", title && "max-sm:hidden")}>
+      <span className={cn("shrink-0 text-muted", title && "max-sm:hidden")}>
         {typeName || typeLabel(type)}
-      </Link>
+      </span>
       {title && (
         <>
           <span className="px-0.5 text-faint max-sm:hidden" aria-hidden>
@@ -1906,6 +1920,7 @@ export function ObjectView({
   doorError,
   onRetryDoor,
   lazySections = false,
+  filesFor,
 }: {
   type: string;
   id: string;
@@ -1914,10 +1929,15 @@ export function ObjectView({
   doorError?: string | null;
   onRetryDoor?: () => void;
   lazySections?: boolean;
+  /** the business row's handle the record page was opened by: its files are those of every record the row was read from */
+  filesFor?: string;
 }) {
   const params = useSearchParams();
   const routeLabel = params?.get("label");
   const [obj, setObj] = useState<ObjectPage | null>(null);
+  // a PO's steps its mail states (sent, acknowledged, the supplier's date, shipped, delivered,
+  // invoiced) are drawn on the custody line and listed in the lifecycle card
+  const lifecycle = usePoLifecycle(obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -2395,8 +2415,10 @@ export function ObjectView({
   const invoiceDoor = door?.kind === "supplier_invoice" ? door : null;
   const head = withDoor(invoiceDoor ? { ...recordHead(obj), title: invoiceDoor.title } : recordHead(obj), door);
   // an order's life drawn as one line (PO, sales order, assembly); none for a customer or supplier
-  const custody = /^(PurchaseOrder|SalesOrder|AssemblyOrder|ManufacturingOrder)$/.test(obj.type) ? custodyOf(obj) : null;
   const isPo = obj.type === "PurchaseOrder";
+  const custody = /^(PurchaseOrder|SalesOrder|AssemblyOrder|ManufacturingOrder)$/.test(obj.type)
+    ? custodyOf(obj, undefined, isPo && lifecycle.data ? custodyExtra(lifecycle.data.items) : undefined)
+    : null;
   const isCustomer = obj.type === "Customer";
   const isSalesOrder = obj.type === "SalesOrder";
   const isSupplier = obj.type === "Supplier" || obj.type === "Vendor";
@@ -2531,21 +2553,27 @@ export function ObjectView({
           <span className="max-sm:sr-only">Prep</span>
         </Link>
       )}
-      {PACK_TYPES.includes(type) && (
-        <Link
-          href="#documents"
-          className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
-          title="Gather the documents a customer or supplier asks for, with a drafted reply"
-          data-testid="record-pack-jump"
-        >
-          <FolderOpen strokeWidth={2} aria-hidden />
-          <span className="max-sm:sr-only">Documents</span>
-        </Link>
-      )}
-      {isPo && (
-        <span className="ml-1 inline-flex items-center" data-testid="po-close-bar">
-          <CloseControl order={{ object_id: obj.object_id }} popover />
-        </span>
+      {(PACK_TYPES.includes(type) || isPo) && (
+        // 12-01 walk: "Close this order" sat in the main toolbar and pushed it past a 390 px screen;
+        // rarely used actions live in More, and closing still asks (its form is the confirm)
+        <RecordMore>
+          {PACK_TYPES.includes(type) && (
+            <Link
+              href="#documents"
+              className="flex h-8 items-center gap-2 rounded-md px-2.5 text-[13px] text-fg hover:bg-hover [&_svg]:size-[14px]"
+              title="Gather the documents a customer or supplier asks for, with a drafted reply"
+              data-testid="record-pack-jump"
+            >
+              <FolderOpen strokeWidth={2} aria-hidden />
+              Documents
+            </Link>
+          )}
+          {isPo && (
+            <div className="px-1 py-1" data-testid="po-close-bar">
+              <CloseControl order={{ object_id: obj.object_id }} />
+            </div>
+          )}
+        </RecordMore>
       )}
     </>
   );
@@ -2919,6 +2947,11 @@ export function ObjectView({
           <CustodyRail custody={custody} />
         </div>
       )}
+      {isPo && (
+        <div className={mainCard}>
+          <PoLifecycleCard state={lifecycle} />
+        </div>
+      )}
       {lazySections && isPo && obj.complete === false && !openedLazy.has("landed_cost") && !obj.landed_cost ? (
         <div className={mainCard}>
           <LazySectionGate
@@ -3020,6 +3053,13 @@ export function ObjectView({
             {PACK_TYPES.includes(obj.type) && (
               <div className={mainCard}>
                 <DocumentsSection type={obj.type} id={obj.object_id} />
+              </div>
+            )}
+            {(given || FILE_TYPES.includes(obj.type)) && (
+              <div className={mainCard}>
+                <SafeBoundary label="Files">
+                  <RecordFiles record={filesFor || obj.object_id} findName={given?.title ?? obj.label} />
+                </SafeBoundary>
               </div>
             )}
             <div className={mainCard}>

@@ -227,6 +227,40 @@ describe("a supplier's last message", () => {
     expect(last?.value).toMatch(/^10 Nov/);
     expect(last?.caption).toBe("Eucarol inquiry");
   });
+
+  it("is the account summary's newest message, never an older one the page happens to list", () => {
+    const src = { system: "Email", handle: "graph-mail://b/new@c", label: "Email", open_url: "/source?h=new" };
+    const old = { system: "Email", handle: "graph-mail://b/old@c", label: "Email", open_url: "/source?h=old" };
+    const sup = { object_id: "Supplier:x:2", type: "Supplier", label: "Azelis", summary: "", status: null, facts: [], freshness: {},
+      linked: [{ kind: "email", label: "RE: 2021 quote", at: "2021-05-11T10:00:00Z", source: old }],
+      related: [{ object_id: "p", type: "PurchaseOrder", label: "106001", open_url: "/p" }],
+      supplier: { orders_total: 326, drafts: 12, pilot: 12, last_message: { kind: "email", label: "RE: COA for lot 558", at: "2026-12-01T14:00:00Z", source: src }, not_established: [] } } as unknown as ObjectPage;
+    const h = recordHead(sup);
+    const last = h.stats.find((x) => x.label === "Last message");
+    expect(last?.value).toMatch(/^1 Dec/);
+    expect(last?.source?.handle).toBe("graph-mail://b/new@c");
+    const pos = h.stats.find((x) => x.label === "POs on record");
+    expect(pos?.value).toBe("326");
+    expect(pos?.caption).toBe("plus 12 drafts and 12 BC pilot");
+    expect(h.lead).toContain("326 orders on record");
+  });
+
+  it("says what the summary could not read, never 0 or None found", () => {
+    const sup = { object_id: "Supplier:x:3", type: "Supplier", label: "Farbe", summary: "", status: null, facts: [], freshness: {},
+      related: [{ object_id: "p", type: "PurchaseOrder", label: "1", open_url: "/p" }],
+      supplier: { orders_total: null, last_message: null, not_established: ["Purchase orders: could not be counted", "Last message: could not be read (timeout)"] } } as unknown as ObjectPage;
+    const h = recordHead(sup);
+    expect(h.stats.find((x) => x.label === "POs on record")?.value).toBe("Not counted");
+    expect(h.stats.find((x) => x.label === "Last message")?.value).toBe("Not read");
+  });
+
+  it("says None found when the account summary read the mail and found none", () => {
+    const sup = { object_id: "Supplier:x:4", type: "Supplier", label: "Quiet Co", summary: "", status: null, facts: [], freshness: {},
+      supplier: { orders_total: 0, last_message: null, not_established: [] } } as unknown as ObjectPage;
+    const h = recordHead(sup);
+    expect(h.stats.find((x) => x.label === "Last message")?.value).toBe("None found");
+    expect(h.stats.find((x) => x.label === "POs on record")?.value).toBe("0");
+  });
 });
 
 describe("a record without a page design of its own", () => {

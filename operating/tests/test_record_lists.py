@@ -29,7 +29,8 @@ class RecordListSpecs(unittest.TestCase):
             self.assertIn(spec.sort, names)
             self.assertIn(spec.direction, ("asc", "desc"))
             for f in spec.filters:
-                self.assertIn(f.name, names)
+                # the BC pilot flag is read with the row and offered as a filter, never a column
+                self.assertIn(f.name, names + ([rl.PILOT] if spec.pilot else []))
 
     def test_a_list_leaves_out_the_pilot_flag_a_repeated_total_and_the_columns_blank_in_the_data(self):
         every = {c.name for spec in rl.specs().values() for c in spec.columns}

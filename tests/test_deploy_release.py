@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1403,6 +1404,36 @@ class SearchFollowRunnerTest(unittest.TestCase):
                                      env=env, capture_output=True, text=True)
                 self.assertEqual(got.returncode, 2, (idx, got.stderr))
                 self.assertIn("sha", got.stderr)
+
+    def test_runs_on_the_spark_whose_standby_guard_passes(self) -> None:
+        """SPARK_HOST is only the preferred Spark: when its standby guard fails (sb4ec's
+        standby is gone) the other Spark's passing guard is used, not a long read on the box."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            (tmp_p / "ssh-stub").write_text(
+                '#!/bin/bash\n'
+                'for a in "$@"; do h=$a; done\n'
+                'for a in "$@"; do case "$a" in sb4ec|s7d3d) h=$a;; esac; done\n'
+                'cat >/dev/null\n'
+                '[ "$h" = "$STANDBY_OK_ON" ] && { echo "standby: 0 s behind" >&2; exit 0; }\n'
+                'echo "box: could not read the standby" >&2; exit 3\n')
+            (tmp_p / "ssh-stub").chmod(0o755)
+            for preferred, ok_on, want in (("sb4ec", "s7d3d", "s7d3d"), ("sb4ec", "sb4ec", "sb4ec"),
+                                           ("s7d3d", "none", "s7d3d")):
+                runner, calls, py_stub, spark_stub = self._setup(
+                    tmp_p / f"r-{preferred}-{ok_on}", json.dumps({"sha": "a" * 40}))
+                shutil.copy(ROOT / "deploy/spark/standby_guard.py", runner.parent)
+                env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
+                       "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SPARK_HOST": preferred,
+                       "SEARCH_FOLLOW_SSH": str(tmp_p / "ssh-stub"), "STANDBY_OK_ON": ok_on,
+                       "SEARCH_FOLLOW_APPLY": "0"}
+                got = subprocess.run(["bash", str(runner), str(tmp_p / "state"),
+                                      str(tmp_p / f"out-{preferred}-{ok_on}")],
+                                     env=env, capture_output=True, text=True)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertIn(f"--host {want} ", calls.read_text(), (preferred, ok_on))
+                if want != preferred:
+                    self.assertIn("has no usable standby", got.stderr)
 
     def test_idle_prepare_skips_spark_and_cleans_ship(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

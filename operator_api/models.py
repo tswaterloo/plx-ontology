@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 API_VERSION = "1.0.0"
 
 System = Literal["BC", "Portal", "Sage", "FileMaker", "Email", "Teams", "File", "MC", "Calendar",
-                 "Planner"]
+                 "Planner", "Query"]
 AuthMode = Literal["entra", "dev", "mock"]
 SignIn = Literal["microsoft", "access_link", "demo"]
 Intent = Literal["status", "why", "who", "how_much", "compare", "find_document", "policy",
@@ -128,6 +128,10 @@ class Me(_Model):
                              description="The reader's own work roles from the team snapshot "
                                          "(purchasing, customer_service, quality, rnd, ...): "
                                          "the app's per-role defaults. Empty when unknown.")
+    team_leader: bool = Field(False, json_schema_extra=_optional,
+                              description="The owner-open reader or a reader PLX_TEAM_LEADERS "
+                                          "names: opens the Team page (every Team read is 403 "
+                                          "for anyone else).")
     ops_reader: bool = Field(False, json_schema_extra=_optional,
                              description="The owner or a named Team reader "
                                          "(PLX_TEAM_VIEW_READERS): sees the reliability "
@@ -642,6 +646,9 @@ class MeasureCited(_Model):
     version: str
     defined_on: Optional[str] = Field(None, json_schema_extra=_optional, description="The "
                                       "day this version of the definition was set (ISO).")
+    period: Optional[str] = Field(None, json_schema_extra=_optional, description="The time "
+                                  "window the answer's run of it read, in words (a period "
+                                  "and the date column it is read on, or 'now').")
 
 
 class QueryFilter(_Model):
@@ -711,6 +718,9 @@ class CitedTable(_Model):
     records: int = Field(ge=0, description="The rows or hits the result held (``rows`` may "
                                            "show fewer).")
     as_of: Optional[str] = None
+    result: Optional[str] = Field(None, json_schema_extra=_optional, description="The "
+                                  "result's own source handle (``sql://<id>``), which opens "
+                                  "as how it was worked out.")
     query: Optional[str] = Field(None, json_schema_extra=_optional, description="The "
                                  "statement the session ran for these rows (a named "
                                  "measure's: the one the catalogue made).")
@@ -745,6 +755,27 @@ class EvidenceItem(_Model):
                                         description="Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.")
     external_label: Optional[str] = Field(None, json_schema_extra=_optional,
                                           description="Action label for external_url (e.g. 'Open in SharePoint').")
+    why: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="Why it is evidence: what the claim shares with it, or its role "
+                                           "(the message a card is about, named in the answer).")
+    no_link: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="When there is no external_url: why no link into the "
+                                               "original system exists (it still opens in the app).")
+
+
+class CardEvidence(_Model):
+    """Why and evidence for one card on the reader's list (``operator_api.card_evidence``):
+    the sources it stands on, most depended on first, each opened as the reader."""
+    item_id: str
+    why: Optional[str] = Field(None, description="The preparer's recorded reasoning.")
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    cited: int = Field(0, ge=0, description="Sources the card cites.")
+    not_used: int = Field(0, ge=0, description="Cited sources sharing too little with the "
+                                               "card's words to rest on (not listed).")
+    repeated: int = Field(0, ge=0, description="Cited sources repeating a passage already listed: "
+                                               "a copy in another mailbox, or a reply quoting it.")
+    not_opened: int = Field(0, ge=0, description="Cited sources that could not be opened for "
+                                                 "you now (never named).")
 
 
 
@@ -787,6 +818,27 @@ class AnswerCheck(_Model):
     why: Optional[str] = Field(None, description="Why it was not checked.")
     disagrees: list[str] = Field(default_factory=list, description="Each claim it still "
                                  "disagrees with, with what the records show.")
+
+
+class AnswerInspect(_Model):
+    """The answer's figures read again with no model call (``ask_inspect``, as Genie's
+    Inspect): each named measure re-derived a second way from another view of the same facts
+    and compared to the cent, its rows, period and currencies, and the printed figures tied
+    to the rows read. ``plain`` is the one "Checked: ..." line every reader sees; ``detail``
+    each check with its figures (for an Advanced reader)."""
+    status: Literal["agrees", "disagrees", "partial", "not_checked"]
+    plain: str
+    detail: list[str] = Field(default_factory=list)
+    seconds: float = Field(0, ge=0)
+
+
+class AnswerStateCard(_Model):
+    """A live card the answer's Cards view shows, read again as the person when opened: a
+    purchase order's lifecycle (``ref``: the number the answer read) or a production section
+    (``section``: runs, qc_holds, orders_at_risk, inbound) the answer's session read."""
+    kind: Literal["po_lifecycle", "production"]
+    ref: Optional[str] = None
+    section: Optional[Literal["runs", "qc_holds", "orders_at_risk", "inbound"]] = None
 
 
 class AnswerPayload(_Model):
@@ -879,12 +931,21 @@ class AnswerPayload(_Model):
     check: Optional["AnswerCheck"] = Field(
         None, json_schema_extra=_optional,
         description="The second check of the answer against the database (Ask plan A4).")
+    inspect: Optional[AnswerInspect] = Field(
+        None, json_schema_extra=_optional,
+        description="The figures read again with no model call: second path, rows, period, "
+                    "currency and figure trace (``ask_inspect``).")
     clarify: Optional[Clarify] = Field(
         None, json_schema_extra=_optional,
         description="One question asked back because the answer turns on a choice the "
                     "question leaves open; nothing else is answered until it is picked.")
     cited_more: int = Field(0, ge=0, json_schema_extra=_optional, description="Results the "
                             "answer read past the ones listed in ``cited`` (counted, not listed).")
+    state_cards: list[AnswerStateCard] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The purchase orders' lifecycles and production sections the answer read "
+                    "(plx.po_lifecycle, plx.production), shown as their own cards in the "
+                    "Cards view.")
     cited: Optional[list[CitedTable]] = Field(
         None, json_schema_extra=_optional,
         description="The simple Ask's sources: every result its session read. Present "
@@ -1020,6 +1081,11 @@ class AskRequest(_Model):
     skill: Optional[str] = Field(
         None, max_length=120, json_schema_extra=_optional,
         description="Optional playbook or skill id shaping how the question is researched.")
+    focus: Optional[str] = Field(
+        None, max_length=400, json_schema_extra=_optional,
+        description="The department focus the person asked in (\"Focus on Finance (general "
+                    "ledger, margins ...)\"): their own direction on where to look, given to the "
+                    "model as an instruction. Page context goes in ``ported`` (data).")
     sources: Optional[list[str]] = Field(
         None, max_length=16, json_schema_extra=_optional,
         description="Optional list of MCP source scopes selected for this Ask.")
@@ -1297,7 +1363,7 @@ class HomeNeedItem(_Model):
     kind: Literal["reply", "approve", "question", "task", "waiting", "alert", "late_po",
                   "routine", "feedback", "gap"]
     source: Literal["mail", "teams", "mc", "planner", "alerts", "pos", "feedback", "gaps",
-                    "system"]
+                    "system", "projects"]
     source_label: str
     title: str
     line: str = Field(description="What needs doing next, in plain words.")
@@ -1346,6 +1412,14 @@ class HomeNeedItem(_Model):
         description="Canonical record links (/object/<Type>/<id>) associated with this item.")
     rank: int = Field(ge=1, description="Its place in the unified list, 1 first.")
     rank_reasons: list[str] = Field(default_factory=list, description="Why it is there, in words.")
+    group: Optional[Literal["now", "waiting", "later", "older", "recurring"]] = Field(
+        None, json_schema_extra=_optional,
+        description="Where an Assist matter sits (operating.needs_rank): now, waiting (a nudge is "
+                    "due), later (not due yet), older (maybe done) or recurring (recurring tasks "
+                    "and notices); none for other sources.")
+    score: Optional[float] = Field(
+        None, json_schema_extra=_optional,
+        description="The learned weight a matter in 'now' is ranked by (needs_rank.place).")
 
 
 class HomeNeedFacet(_Model):
@@ -1364,6 +1438,10 @@ class HomeNeedPart(_Model):
     note: Optional[str] = None
     total: Optional[int] = Field(None, ge=0)
     as_of: Optional[str] = None
+    horizon_days: Optional[float] = Field(
+        None, json_schema_extra=_optional,
+        description="Work part only: the reader's learned horizon (needs_rank.profile).")
+    horizon_basis: Optional[str] = Field(None, json_schema_extra=_optional)
 
 
 class HomeNeeds(_Model):
@@ -1379,7 +1457,28 @@ class HomeNeeds(_Model):
         default_factory=list,
         description="Items older than older_after_days, folded away rather than dropped.",
     )
-    older_after_days: int = Field(ge=1, description="Age threshold in days for the older fold.")
+    older_after_days: int = Field(ge=1, description="Age threshold in days for the older fold of "
+                                                     "alerts and late orders (matters fold by the "
+                                                     "person's own horizon_days).")
+    horizon_days: Optional[float] = Field(
+        None, json_schema_extra=_optional,
+        description="The time within which this person does 90% of what they act on, learned from "
+                    "their own replies (needs_rank.profile); a matter quiet for longer folds into "
+                    "older_items as maybe done.")
+    horizon_basis: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="own: learned from the person's acted asks; everyone: too few of their own, "
+                    "measured over everyone's; none: no horizon on record.")
+    recurring_total: int = Field(0, ge=0, description="Count of recurring task items.")
+    recurring_items: list[HomeNeedItem] = Field(
+        default_factory=list,
+        description="Recurring tasks (a title repeating on different dates) and notices (an ask "
+                    "sent by an app or as bulk mail), kept out of the main list, never dropped.")
+    later_total: int = Field(
+        0, ge=0, description="Waits whose nudge is not due yet and tasks due beyond the horizon.")
+    later_items: list[HomeNeedItem] = Field(
+        default_factory=list, description="Not due yet: waits before their nudge, tasks and "
+                                          "promises due further ahead than the horizon; soonest first.")
     sources: list[HomeNeedFacet] = Field(default_factory=list)
     kinds: list[HomeNeedFacet] = Field(default_factory=list)
     people: list[HomeNeedFacet] = Field(default_factory=list)
@@ -1464,6 +1563,8 @@ class BizCell(_Model):
     money: Optional[Money] = None
     href: Optional[str] = None
     hidden: bool = False
+    why: Optional[str] = Field(None, description="Why the value reads as it does, in words (a "
+                                                 "status's reason, a pilot order).")
 
 
 class BizFact(_Model):
@@ -1818,6 +1919,24 @@ class CustomerSummary(_Model):
     not_established: list[str] = Field(default_factory=list)
 
 
+class SupplierSummary(_Model):
+    """A supplier account's own counts, read over every row of it as the reader reads it
+    (never the few records its page happens to list): its purchase orders and the newest
+    message the mail view ties to it. What could not be read is named."""
+    orders_total: Optional[int] = Field(None, description="Purchase orders placed with the "
+                                        "account (measure purchase_orders_placed: drafts "
+                                        "apart), counted over the whole set.")
+    drafts: Optional[int] = Field(None, description="Draft purchase orders of the account.")
+    pilot: Optional[int] = Field(None, description="Business Central pilot purchase orders of "
+                                 "the account (test and migration orders), left out of "
+                                 "orders_total and drafts and said here.")
+    last_order: Optional[str] = Field(None, description="The newest order date of its POs.")
+    last_message: Optional[LinkedItem] = Field(
+        None, description="The newest message the mail view names this supplier in "
+                          "(emails.suppliers) that this reader may read.")
+    not_established: list[str] = Field(default_factory=list)
+
+
 # ---- proposals (drafts and proposed updates; nothing is ever sent or written) -----------
 
 ProposalKind = Literal["vendor_chase", "customer_heads_up", "record_update"]
@@ -2079,6 +2198,9 @@ class ObjectPage(_Model):
     customer: Optional[CustomerSummary] = Field(
         None, json_schema_extra=_optional,
         description="A customer's revenue, orders and contacts (customers only).")
+    supplier: Optional[SupplierSummary] = Field(
+        None, json_schema_extra=_optional,
+        description="A supplier's purchase order counts and newest message (suppliers only).")
     profitability: Optional[Profitability] = Field(
         None, json_schema_extra=_optional,
         description="A BC customer's or sales order's margin and why (the margin section).")
@@ -2343,6 +2465,119 @@ class ObjectSection(_Model):
 
 # ---- source view -----------------------------------------------------------------------
 
+class SourceTurnMessage(_Model):
+    handle: str
+    at: str = ""
+    text: str = ""
+
+
+class FileHit(_Model):
+    """One file a reader may open (``/api/files``): a captured mail attachment or a SharePoint
+    file. ``open_url``: the app's page for it (its text, the records read from it, the file);
+    ``file_url``: the original itself (``/api/files/original``), shown inline when
+    ``viewable`` (a PDF or an image), else downloaded."""
+    handle: str
+    name: str
+    kind: Literal["mail_attachment", "sharepoint_file"]
+    system: str
+    at: Optional[str] = None
+    size: Optional[int] = None
+    content_type: Optional[str] = None
+    folder: Optional[str] = Field(None, description="A SharePoint file's folder path.")
+    subject: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="Parent email subject for a mail attachment, when available.")
+    sender: Optional[str] = Field(None, json_schema_extra=_optional,
+                                  description="Parent email sender for a mail attachment, when available.")
+    context: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="Distinguishing context label (parent email subject/sender, SharePoint folder, or linked record).")
+    to: list[str] = Field(default_factory=list, json_schema_extra=_optional,
+                          description="Parent email recipients for a mail attachment, when read.")
+    external_url: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="The parent email in Outlook, through the reader's own copy of it only.")
+    external_label: Optional[str] = Field(None, json_schema_extra=_optional)
+    viewable: bool = False
+    original: Literal["held", "text_only", "unknown"] = Field(
+        "unknown", description="held: the file itself opens; text_only: only the text read from "
+                               "it was kept (its page shows it); unknown: not looked up.")
+    open_url: str
+    file_url: str
+
+
+class FileList(_Model):
+    """A page of files a reader may open, newest first. ``more``/``next``: the next page's cursor
+    (every file the reader may open is reached by paging). ``total``: how many in all, said only
+    once every file was decided. ``status``: ok; partial (some files could not be checked and
+    are left out, ``why`` says so); invalid (the search needs a longer word, ``why``)."""
+    items: list[FileHit]
+    total: Optional[int] = None
+    more: bool = False
+    next: Optional[str] = None
+    status: Literal["ok", "partial", "invalid"] = "ok"
+    why: Optional[str] = None
+    searched_for: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="A record's documents (``carrying``): the record's own number the files' text holds.")
+    as_of: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="A record's documents: when the copy of the record read here was last built.")
+
+
+class SourceQueryRecord(_Model):
+    """One record a query read (a row of the view it reads, as the reader may read it now),
+    opening as a source of its own: in the app (``open_url``) and, where one is known, in
+    its original system (``external_url``)."""
+    handle: str
+    label: str = Field(description="The record's own number or name, as the view states it.")
+    cells: list[Optional[str]] = Field(description="Its values in ``records_columns`` order.")
+    open_url: str
+    external_url: Optional[str] = Field(None, json_schema_extra=_optional)
+    external_label: Optional[str] = Field(None, json_schema_extra=_optional)
+
+
+class SourceQuery(_Model):
+    """How a figure an answer cites (a ``sql://`` result) was worked out, for a business
+    reader: what was read and kept, in words; the result; and the records behind it, each
+    opening in its own system. ``statement`` is the SQL itself (the app shows it to
+    Advanced readers only, as Insights does)."""
+    about: str = Field(description="What the answer read, in plain words.")
+    reads: list[str] = Field(description="The business records it reads, in words.")
+    conditions: list[str] = Field(description="Each condition it keeps rows by, in words.")
+    grouped_by: list[str] = Field(default_factory=list)
+    measure: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="The agreed measure it uses and its definition.")
+    systems: list[str] = Field(default_factory=list, description="The systems the records "
+                               "behind it are held in (their source_systems), read now.")
+    statement: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "The SQL itself: only for an Advanced reader (as Insights shows it); others read "
+        "``conditions``."))
+    answered_at: str = Field(description="When the answer read it.")
+    rows_from: Literal["answer", "now"] = Field(
+        description="answer: the rows as the answer read them; now: read again for this "
+                    "reader (their access changed since, or the answer kept only some rows).")
+    rows_note: Optional[str] = Field(None, json_schema_extra=_optional)
+    columns: list[str]
+    rows: list[list[Optional[str]]]
+    row_count: int = Field(ge=0)
+    records_columns: list[str] = Field(default_factory=list)
+    records: list[SourceQueryRecord] = Field(default_factory=list)
+    records_total: Optional[int] = Field(None, json_schema_extra=_optional,
+                                         description="How many records the statement read.")
+    records_offset: int = Field(0, ge=0)
+    records_next: Optional[int] = Field(None, json_schema_extra=_optional,
+                                        description="The offset of the next page of records "
+                                                    "(``text_offset``); None at the last.")
+    records_note: Optional[str] = Field(None, json_schema_extra=_optional,
+                                        description="Why the records are not listed, when not.")
+    records_group: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "What the records' lines belong to (``invoice``), when they are lines of documents: "
+        "the records are then one per document (``records_by_line`` false) with their line "
+        "count, or one per line (true)."))
+    records_by_line: bool = Field(False, json_schema_extra=_optional, description="The records are lines, not documents.")
+    records_lines: Optional[int] = Field(None, json_schema_extra=_optional, description=(
+        "How many lines the records hold in all (documents or not)."))
+
+
 class SourceView(_Model):
     """One cited source opened for this reader (``open_url`` of a Source is the app page
     ``/source?handle=<handle>``, which reads this). Not found reads the same as no access."""
@@ -2366,6 +2601,19 @@ class SourceView(_Model):
     access_label: Optional[str] = Field(
         None, description="'Viewing with full-read access' when served under the reader's "
                           "declared full-read grant.")
+    copy_note: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="A message in another person's mailbox the reader holds no copy of: it is shown "
+                    "as the copy captured from that mailbox, and when (no Outlook link is offered).")
+    query: Optional[SourceQuery] = Field(
+        None, json_schema_extra=_optional,
+        description="A query result an answer cites (``sql://``): how it was worked out and "
+                    "the records behind it; ``text_offset`` pages its records.")
+    turn: list[SourceTurnMessage] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="A Teams message the sender wrote as one of several in a row (their messages just "
+                    "before and after it, nobody else between): each of them in time order, ``text`` "
+                    "holding them all. Empty for a message on its own.")
 
 
 class SourceRecord(_Model):
@@ -2374,6 +2622,14 @@ class SourceRecord(_Model):
     record: ObjectRef
     how: Literal["from", "linked"]
     link: Optional[str] = None
+    type_label: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "The record type in business words, when it is a system table (``AR open document``)."))
+    system_link: bool = Field(False, json_schema_extra=_optional, description=(
+        "A row of the same document in another of the system's own tables (it names the "
+        "document the source was read into): shown under 'More system links', never as a "
+        "record of its own."))
+    repeats: int = Field(1, ge=1, json_schema_extra=_optional, description="How many records of this type, name and link "
+                                               "this row stands for (identical ones are one).")
 
 
 class SourceRecords(_Model):
@@ -3006,8 +3262,8 @@ class WatchRef(_Model):
 
 
 class WatchFollowRequest(_Model):
-    object_id: str = Field(min_length=1, max_length=400, description="The record's id, as "
-                           "its page states it.")
+    object_id: str = Field(min_length=1, max_length=2000, description="The record's id, "
+                           "as its page states it.")
 
 
 class WatchFollow(_Model):
@@ -3647,9 +3903,28 @@ class TeamPerson(_Model):
                              "the last 28 days, oldest first.")
     hours: list[int] = Field(default_factory=list, description="Messages sent per hour of the "
                              "day (US Eastern), last 28 days.")
+    standing: Optional["TeamStanding"] = Field(None, json_schema_extra=_optional, description=(
+        "Their standing in their role by contribution and need (leadership's Team page)."))
     weeks: list["TeamTrackerWeek"] = Field(default_factory=list, description="The weekly "
                                            "tracker: the last four Monday weeks, the current "
                                            "one last.")
+
+
+class TeamStanding(_Model):
+    """Where a person stands among the people of their role (``operator_api.team_rank``), last
+    28 days, by contribution and by need, never by message counts; ``why`` says it in words."""
+    role: str
+    compared_with: str
+    of: int
+    output_rank: int = Field(description="1 = most closed and handled in the role.")
+    need_rank: int = Field(description="1 = most waiting on them and slowest to reply in the role.")
+    closed: int
+    replies: int
+    handled: int = Field(description="Records created or changed in BC, Portal, Sage, FileMaker, "
+                                     "SharePoint, Planner and Mission Control.")
+    reply_minutes: Optional[int] = None
+    waiting: int
+    why: str
 
 
 class TeamTrackerWeek(_Model):
@@ -4568,9 +4843,24 @@ class AutopilotLink(_Model):
 
 
 class AutopilotOption(_Model):
-    """One choice on a "your call" card and the reply written for it."""
+    """One choice on a decision card: what it is, why it fits, what choosing it does (the
+    reply written for it, when one was written) and its risk. A choice with no reply is
+    carried forward by drafting from it (``reply-from-line``)."""
     label: str = ""
-    reply: str
+    reply: str = Field(description="The reply this choice sends; empty when none is written yet.")
+    why: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="One line: why this choice fits, naming the record or message it rests on.")
+    risk: Optional[str] = Field(None, json_schema_extra=_optional,
+                                description="One line: what could go wrong with this choice.")
+    recommended: bool = Field(False, json_schema_extra=_optional,
+                              description="The choice the preparer recommends.")
+
+
+class AutopilotDecisionPoint(_Model):
+    """One decision a card leaves to you: the question and its choices (A, B, C...). Choosing
+    one drafts the reply or change from it, for you to confirm."""
+    question: str
+    options: list[AutopilotOption] = Field(default_factory=list)
 
 
 class AutopilotJob(_Model):
@@ -4608,6 +4898,12 @@ class AutopilotPrepared(_Model):
     channel: Literal["mail", "teams", "system"]
     subject: str = ""
     message: str = Field("", description="What they wrote, as far as the item keeps it.")
+    message_from: Optional[str] = Field(None, json_schema_extra=_optional, description="Who "
+                                        "wrote ``message`` (it may differ from ``sender``: a wait "
+                                        "quotes your own message to the person you wait on).")
+    message_mine: Optional[bool] = Field(None, json_schema_extra=_optional, description="True: "
+                                         "``message`` is your own words, never shown as theirs; "
+                                         "None: not known.")
     kind: Literal["reply", "your_call", "job", "todo", "alert"]
     summary: str = Field("", description="On a job, a to-do or an alert: what the event asks "
                          "to be done, or what happened.")
@@ -4645,9 +4941,14 @@ class AutopilotPrepared(_Model):
                        "again from one line of what you want to say (reply-from-line).")
     ask: str = ""
     facts: list[str] = Field(default_factory=list)
+    why: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="Why this was prepared this way, as the preparer recorded it.")
+    decisions: list[AutopilotDecisionPoint] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Decisions the plan leaves to you, each with its choices (no reply written yet).")
     options: list[AutopilotOption] = Field(
-        default_factory=list, description="On a \"your call\" card: the replies written for "
-        "each choice you could make; pick one to edit and confirm.")
+        default_factory=list, description="On a decision: the choices (A, B, C...), each with "
+        "why, what it does and its risk; pick one to carry it forward to a draft to confirm.")
     used_for_draft: Optional[AutopilotDraftUse] = Field(
         None, description="Your preferences and memory the draft applied (and those read "
         "but not applied), and its template.")
@@ -4656,9 +4957,10 @@ class AutopilotPrepared(_Model):
         "as the Workbench learns it for your next drafts (greeting, sign-off, length, a "
         "sentence you add or take out).")
     created_at: str
-    state: Optional[Literal["open", "unverified"]] = Field(
-        None, json_schema_extra=_optional, description="An Assist item: open, or unverified "
-        "(its source could not be re-checked: ``note`` says which; never counted as true).")
+    state: Optional[Literal["open", "unverified", "outdated"]] = Field(
+        None, json_schema_extra=_optional, description="An Assist item: open, unverified "
+        "(its source could not be re-checked: ``note`` says which; never counted as true) or "
+        "outdated (a record it cites changed after it was prepared: ``premise`` says what).")
     verified_at: Optional[str] = Field(None, json_schema_extra=_optional, description="When "
                                        "the item was last re-checked against its source.")
     plan_status: Optional[str] = Field(
@@ -4681,6 +4983,19 @@ class AutopilotPrepared(_Model):
         default_factory=list, json_schema_extra=_optional,
         description="Proactively prepared reports, spreadsheets, or draft documents "
         "(file_id, name, kind, download_url, summary).")
+    premise: Optional["AssistPremise"] = Field(None, json_schema_extra=_optional)
+    due_at: Optional[str] = Field(None, json_schema_extra=_optional, description="An Assist "
+                                  "matter: when it is due (from its reading or its record); "
+                                  "none when nothing says.")
+    matter_kind: Optional[str] = Field(
+        None, json_schema_extra=_optional, description="An Assist matter's kind: conversation, "
+        "approval, task, record, routine, meeting, promise (you said you would) or wait (you "
+        "are waiting on someone). None on a queue card.")
+    thread: Optional[str] = Field(
+        None, json_schema_extra=_optional, description="The conversation this item belongs to: "
+        "items sharing a thread/message handle, a mail conversation id, or the same sender and "
+        "subject (reply/forward prefixes aside) carry the same key, so a list shows one row per "
+        "conversation. Same for every reader; a key, never shown.")
 
 
 class AutopilotDrafts(_Model):
@@ -4699,13 +5014,46 @@ class AutopilotDrafts(_Model):
 
 
 class AssistJobRequest(_Model):
-    """A whole job handed to Assist, in the person's own words."""
+    """A whole job handed to Assist, in the person's own words. A job runs the model at a cost, so it
+    starts only when the person said so (``confirmed``): a button that only names a next step never
+    starts one by itself."""
     text: str = Field(min_length=1, max_length=20000, description="The job, as typed.")
+    confirmed: bool = Field(False, description="True only when the person confirmed starting this job "
+                            "(it runs the model at a cost); else the job is refused, nothing is logged.")
+    from_item: Optional[str] = Field(None, description="The Assist card (matter) the job was started from: "
+                                     "it must be on the reader's own list (else 404); the list then shows the "
+                                     "job's progress on that card and not as a second row.")
 
 
 class AssistJobChecklistItem(_Model):
     text: str
     piece: Optional[int] = Field(None, json_schema_extra=_optional, description="The piece it belongs to.")
+
+
+class AssistPremiseField(_Model):
+    name: str
+    before: Optional[str] = Field(None, json_schema_extra=_optional)
+    after: Optional[str] = Field(None, json_schema_extra=_optional)
+    shown: bool = Field(True, description="False: the value carries a marking the reader does not hold; only "
+                        "that it changed is said.")
+
+
+class AssistPremiseChange(_Model):
+    record_id: str
+    type: str = ""
+    label: str = ""
+    changed_at: Optional[str] = Field(None, json_schema_extra=_optional)
+    fields: list[AssistPremiseField] = Field(default_factory=list)
+
+
+class AssistPremise(_Model):
+    """The piece re-checked against the records it cites, each time it is listed or opened: ``holds``,
+    ``changed`` (the piece is then ``outdated``: what moved under it is listed) or ``unchecked`` (the check
+    could not run; ``reason`` says why; never taken for ``holds``)."""
+    status: Literal["holds", "changed", "unchecked"]
+    checked_at: str = ""
+    reason: str = ""
+    changed: list[AssistPremiseChange] = Field(default_factory=list)
 
 
 class AssistJobPiece(_Model):
@@ -4716,7 +5064,8 @@ class AssistJobPiece(_Model):
     n: int
     title: str
     instruction: str = ""
-    status: Literal["prepared", "nothing", "failed", "screened", "stopped"]
+    status: Literal["prepared", "outdated", "nothing", "failed", "screened", "stopped"] = Field(
+        description="outdated: a record the piece cites changed after it was prepared (``premise``); not ready.")
     why: str = ""
     message: str = ""
     summary: str = ""
@@ -4739,9 +5088,13 @@ class AssistJobPiece(_Model):
     edited_text: str = ""
     prepared_ids: dict[str, str] = Field(default_factory=dict, description="Change index -> the prepared "
                                          "write it became (its card takes the confirm).")
+    prepared_missing: list[str] = Field(default_factory=list, json_schema_extra=_optional, description=(
+        "Prepared ids the log names that your desk does not hold (no card): the change is prepared "
+        "again when you review it."))
     changes_over_limit: int = Field(0, description="How many proposed changes on this piece exceed the desk's "
                                     "per-piece limit; all changes stay shown.")
     usd: Optional[str] = Field(None, json_schema_extra=_optional)
+    premise: Optional[AssistPremise] = Field(None, json_schema_extra=_optional)
 
 
 class AssistJob(_Model):
@@ -4767,6 +5120,8 @@ class AssistJob(_Model):
                                                "kept from use (each says why); the plan stands on the others.")
     pieces: list[AssistJobPiece] = Field(default_factory=list)
     usd: Optional[float] = Field(None, json_schema_extra=_optional)
+    from_item: Optional[str] = Field(None, json_schema_extra=_optional, description="The card the job was "
+                                     "started from, when it was started from one.")
 
 
 class AssistJobs(_Model):
@@ -4915,6 +5270,11 @@ class AssistWorkflows(_Model):
     templates: list[AssistWorkflowTemplate] = Field(default_factory=list)
     status: Literal["ok", "not_run"] = "ok"
     reason: str = ""
+    triggers: Literal["on", "off", "unknown"] = Field(
+        "unknown", json_schema_extra=_optional, description="Whether scheduled and event "
+        "workflows fire on their own on this server (the trigger timer's own state): off -> "
+        "only Run now starts one; unknown -> it could not be read (``triggers_reason``).")
+    triggers_reason: str = Field("", json_schema_extra=_optional)
 
 
 class AssistWorkflowRunResult(_Model):
@@ -6057,6 +6417,50 @@ class MeasureInfo(_Model):
                                       description="The day that version was set (ISO).")
     sql: Optional[str] = Field(None, json_schema_extra=_optional,
                                description="The governed SQL statement that computes this measure.")
+    synonyms: list[str] = Field(default_factory=list, json_schema_extra=_optional,
+                                description="The words people use for the same figure "
+                                "(\"sales\" and \"invoiced\" are revenue).")
+    checked: Optional["MeasureChecked"] = Field(None, json_schema_extra=_optional,
+                                                description="What the nightly number check "
+                                                "says of it now (absent: not asked).")
+
+
+class MeasureChecked(_Model):
+    """The nightly number check's word on one measure (``operating.numbers_check``): trusted
+    only when its last run is current and every figure it compared for this measure matched
+    the database; anything else is not verified, with why."""
+    status: Literal["trusted", "not_verified"]
+    why: str = Field(description="In words: what the check found, or why there is no check.")
+    checked_at: Optional[str] = Field(None, description="When that check ran (ISO, UTC).")
+    result: Optional[Literal["differs", "not_checked"]] = Field(
+        None, json_schema_extra=_optional,
+        description="For a measure that is not trusted: differs (a figure of this version "
+        "differed from the database) or not_checked (no run, an old run, no check of this "
+        "version, or a figure that could not be read).")
+
+
+class HomeWork(_Model):
+    """One kind of record a person worked on (Home's start is picked from these)."""
+    type: str = Field(description="The record type.")
+    name: str = Field(description="Its name in words.")
+    records: int = Field(description="Distinct records of it they acted on in the window.")
+    share: float = Field(description="That count's share of all the records they acted on.")
+
+
+class HomeFit(_Model):
+    """How Home starts for you, learned from what you work on (``operator_api.home_fit``):
+    your own Customize choices always win over it."""
+    basis: Literal["company", "work", "none", "unread"] = Field(
+        description="company: the company view (owner, full reader, company-wide leader); work: "
+        "cards picked from the records you acted on; none: no measured work, the standard start; "
+        "unread: your work could not be read now, the standard start.")
+    measures: list[str] = Field(default_factory=list, description="Measure tile ids for the "
+                                "cards, in card order (basis work).")
+    work: list[HomeWork] = Field(default_factory=list, description="The kinds of record you "
+                                 "acted on that a measure is over, weightiest first.")
+    window_days: int = Field(description="The window the work is read over, in days.")
+    counted_at: Optional[str] = Field(None, json_schema_extra=_optional,
+                                      description="When that work was last counted (ISO).")
 
 
 class InsightList(_Model):
@@ -6075,6 +6479,8 @@ class InsightList(_Model):
     layout_problem: Optional[str] = Field(None, json_schema_extra=_optional,
                                           description="Your own arrangement could not be read: "
                                           "the standard one is shown, and this says so.")
+    home: Optional[HomeFit] = Field(None, json_schema_extra=_optional,
+                                    description="How your Home starts, from what you work on.")
 
 
 class InsightLayout(_Model):
@@ -6529,6 +6935,7 @@ class UploadApprove(_Model):
 AskDraft.model_rebuild()
 AutopilotDraftChoice.model_rebuild()
 AutopilotCountdown.model_rebuild()
+AutopilotPrepared.model_rebuild()
 AnswerPayload.model_rebuild()
 ChartsEvent.model_rebuild()
 AskRequest.model_rebuild()
@@ -6604,3 +7011,4 @@ class AskWarmStatus(_Model):
     """Whether a warm Ask session is ready or starting for this reader (Ask spec 19 S3)."""
     ready: bool
     warming: bool
+MeasureInfo.model_rebuild()

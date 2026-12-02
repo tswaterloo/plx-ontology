@@ -74,6 +74,70 @@ class Found(unittest.TestCase):
             clock = [c for c in ar.candidates(rows, START, END) if c["trigger"]["relation"] == "clock"]
             self.assertEqual(sorted(c["scope"] for c in clock), sorted(f"p{i}" for i in range(n)))
 
+    def test_sliding_window_chains_bounded_memory_and_precomputed_validation(self):
+        # Dense record spanning 60 days: pairs outside HORIZON are skipped by sliding window
+        rows = []
+        for day in range(60):
+            t = START + dt.timedelta(days=day, hours=1, minutes=day % 59)
+            rows.append(act("q", "receipt_posted", t, "HOT-REC"))
+            rows.append(act("p", "invoice_entry", t + dt.timedelta(hours=4), "HOT-REC"))
+        cut = ar.split_at(START, END)
+        early = [r for r in rows if r[2] < cut]
+        late = [r for r in rows if r[2] >= cut]
+        cands = ar.candidates(early, START, cut)
+        chain_cands = [c for c in cands if c["trigger"]["relation"] == "chain" and c["scope"] == "p"]
+        self.assertTrue(chain_cands)
+        idx = ar._build_validation_index(late)
+        for c in chain_cands:
+            direct = ar.validation(late, c, cut, END)
+            indexed = ar.validation(late, c, cut, END, _index=idx)
+            self.assertEqual(direct, indexed)
+        # Ensure lag storage never exceeds MAX_LAGS_PER_SLOT
+        chains_map = ar._chains(rows, ar._date_only(rows))
+        for slot in chains_map.values():
+            self.assertLessEqual(len(slot["lags"]), ar.MAX_LAGS_PER_SLOT)
+
+    def test_mine_streams_batches_and_upserts_in_chunks(self):
+        class StreamingCursor:
+            def __init__(self, rows):
+                self._rows = list(rows)
+                self._pos = 0
+                self.fetchmany_calls = 0
+
+            def fetchmany(self, size):
+                self.fetchmany_calls += 1
+                chunk = self._rows[self._pos : self._pos + size]
+                self._pos += size
+                return chunk
+
+        class FakePG:
+            def __init__(self, rows):
+                self.rows = rows
+                self.upserts = []
+                self.cursor = None
+
+            def execute(self, sql, params=None):
+                if "FROM" in sql and "actions" in sql:
+                    self.cursor = StreamingCursor(self.rows)
+                    return self.cursor
+                if "INSERT INTO" in sql and "routines" in sql:
+                    self.upserts.append(json.loads(params["v"]))
+                    return None
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+        # 250 distinct people -> 250 clock candidates -> split across 2 upsert batches (200 + 50)
+        rows = [
+            act(f"person{i}@example.com", "planner_created", START + dt.timedelta(days=1, minutes=i % 60), f"R{i}")
+            for i in range(250)
+        ]
+        pg = FakePG(rows)
+        out = ar.mine(pg, START, END)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["acts"], 250)
+        self.assertEqual(out["candidates"], 250)
+        self.assertGreaterEqual(pg.cursor.fetchmany_calls, 2)
+        self.assertEqual([len(batch) for batch in pg.upserts], [200, 50])
+
 
 class Stored(unittest.TestCase):
     setUpClass = classmethod(base.Matters.setUpClass.__func__)

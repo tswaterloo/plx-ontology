@@ -2261,6 +2261,24 @@ class LiveIdCeilingTests(unittest.TestCase):
         self.assertTrue(sets.live_id(f"{last}:0", readers[last]))
         self.assertTrue(sets.live_id(f"{last}:{ot.MAX_SET_OBJECTS - 1}", readers[last]))
 
+    def test_expired_and_overflowing_sets_go_oldest_first(self):
+        """new() drops from the front (12-01: no scan of every set per call): the same sets
+        expire and overflow as a scan by expiry would choose."""
+        clock = {"t": 0.0}
+        sets = ot.SetRegistry(monotonic=lambda: clock["t"], ttl=1000.0)
+        handles = []
+        for i in range(ot.MAX_SETS + 10):
+            clock["t"] = float(i)
+            handles.append(sets.new(FULL, [f"o:{i}"], live=False, complete=True))
+        self.assertEqual(len(sets._sets), ot.MAX_SETS)
+        kept = [h for h in handles if sets.resolve(h, FULL) is not None]
+        self.assertEqual(kept, handles[10:])          # the 10 oldest overflowed
+        clock["t"] = 1000.0 + 137.5                  # every set made before t=137.5 expired
+        later = sets.new(FULL, ["o:late"], live=False, complete=True)
+        alive = [i for i, h in enumerate(handles) if h in sets._sets]
+        self.assertEqual(alive, list(range(138, len(handles))))
+        self.assertIn(later, sets._sets)
+
     def test_evicting_a_set_drops_the_live_ids_only_it_held(self):
         sets = self.registry()
         first = sets.new(SALES, ["only-first", "shared"], live=True)

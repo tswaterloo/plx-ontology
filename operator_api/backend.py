@@ -80,6 +80,7 @@ from .autopilot_studio import AutopilotStudioMixin
 from .doc_fill_api import DocFillMixin
 from .entry_create_api import EntryCreateMixin
 from .doc_style_api import DocStyleMixin
+from .quote_api import QuoteMixin
 from .instruct_api import InstructMixin
 from .templates_api import TemplatesMixin
 from .ask_drafts import AskDraftsMixin, draft_models
@@ -168,7 +169,7 @@ from .page_parts import (  # noqa: F401 - re-exported
     inbox_state, INBOX_VISIT_TABLES, _INBOX_CONTENT, _INBOX_CONTENT_LOCK, inbox_content,
     identity_of, last_visit_of, _search_marked, merged, IMPACT_MODES, impact_change_words,
     SECTION_PLANS, PLAN_SECTIONS, POOL_SECTIONS, TRAIL_TYPES, plans_before, CUSTOMER_SUMS,
-    CUSTOMER_DAYS, CUSTOMER_ROWS, _cited, page_knows, page_formula, FORMULA_TYPES, _refusal, customer_summary,
+    CUSTOMER_DAYS, CUSTOMER_ROWS, _cited, page_knows, page_formula, FORMULA_TYPES, _refusal, customer_summary, supplier_summary,
     label_timeline, page_handles, shown_handles, PAGE_PLANS, _PLANS_RUN, plans_once, _entries, money_of,
     shown_objects,
     entry_sources, landed_cost_of, people_of, page_hidden, late_of, STAGE_WORDS,
@@ -243,7 +244,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                        WriteIntentsMixin,
                        AutopilotMixin,
                        AutopilotAreaMixin, AutopilotStudioMixin, InstructMixin, DocFillMixin,
-                       PreparedWritesMixin, AssistantToolsMixin, DocStyleMixin, EntryCreateMixin,
+                       PreparedWritesMixin, AssistantToolsMixin, DocStyleMixin, QuoteMixin, EntryCreateMixin,
                        WatchMixin, RecurringMixin,
                        AskDraftsMixin, CorePageMixin):
     """``objects_for``: the read worker's workspace factory (the owner thread's runtime).
@@ -1712,8 +1713,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             owners = Path(self.data_dir) / tv.OWNER_IDS_FILE if self.data_dir else None
 
             def team_state() -> tuple:
+                snap = tv.snapshot(self._team_file()) or {}
                 hidden = tv.hidden_people(tv._listed(tv.HIDDEN_ENV), tv._learned_owners(owners),
-                                          (tv.snapshot(self._team_file()) or {}).get("people"))
+                                          snap.get("people"), snap.get("domains") or ())
                 return ("team", os.environ.get(tv.READERS_ENV),
                         hashlib.sha256(",".join(sorted(hidden)).encode()).hexdigest(),
                         files_stamp([owners, self._grants_file()]))
@@ -2509,11 +2511,15 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             with view._request():
                 oid = page_oid(self, view, object_type, object_id)
                 key = reader_key(view, ("explore", oid), watcher=False)
+                spread = PAGE_SPREAD.get()
+
+                def walk() -> m.Explore:
+                    return explorer.explore(view, oid, open_url=object_url, spread=spread)
                 cache = getattr(self, "page_cache", None)
                 if cache is not None and not getattr(getattr(reader, "session", None), "view_as", False):
-                    return cache.once(key, lambda: explorer.explore(view, oid, open_url=object_url))
-                return explorer.explore(view, oid, open_url=object_url)
-        return self.reads.run(reader, read, timeout=READ_TIMEOUT_SECONDS)
+                    return cache.once(key, walk)
+                return walk()
+        return self.reads.run(reader, self._spread(reader, read), timeout=READ_TIMEOUT_SECONDS)
 
     def record_history(self, reader: Reader, object_type: str, object_id: str,
                        cursor: Optional[str] = None) -> m.RecordHistory:
@@ -3602,6 +3608,8 @@ def read_page(backend: WorkspaceBackend, view: Any, oid: str) -> m.ObjectPage:
             if kind == "Customer":
                 model.customer, orders, status = customer_summary(backend, view, oid)
                 labels.update(orders)
+            elif kind in ("Supplier", "Vendor"):
+                model.supplier = supplier_summary(backend, view, oid)
             label_timeline(view, model, labels, status,
                            ((page.get("timeline") or {}).get("events") or [])[:50])
             model.hidden = page_hidden(backend, view, oid)
@@ -4789,9 +4797,31 @@ def _batch_and_ao_enrich(
     return out_facts, out_timeline
 
 
+_TOTAL_FIELDS = ("total_amount", "total")
+
+
+def _total_first(facts: list[m.Fact]) -> list[m.Fact]:
+    """The invoice's total (tax included) as its first figure: a page heads with its first
+    money fact, and an invoice's headline is what it bills, never its tax or subtotal. The
+    total is the fact read from the invoice's own total field."""
+    def is_total(f: m.Fact) -> bool:
+        fields = (f.sources[0].fields or {}) if f.sources else {}
+        return any(k in _TOTAL_FIELDS for k in fields)
+    at = next((i for i, f in enumerate(facts) if is_total(f)), None)
+    return facts if not at else [facts[at], *facts[:at], *facts[at + 1:]]
+
+
 def _sales_invoice_status_facts(backend: WorkspaceBackend, view: Any, oid: str,
                                 page: Mapping[str, Any], values: Sequence[Mapping[str, Any]],
                                 facts: list[m.Fact], currency: Optional[str]) -> list[m.Fact]:
+    """The invoice's facts with its total first (``_total_first``), enriched as below."""
+    return _total_first(_sales_invoice_status_enriched(backend, view, oid, page, values,
+                                                       facts, currency))
+
+
+def _sales_invoice_status_enriched(backend: WorkspaceBackend, view: Any, oid: str,
+                                   page: Mapping[str, Any], values: Sequence[Mapping[str, Any]],
+                                   facts: list[m.Fact], currency: Optional[str]) -> list[m.Fact]:
     """Enrich a SalesInvoice page with due date, balance due, payment status, and tax from
     door-scoped ``sales_invoices`` / ``receivable_documents`` first (~5 ms, ACL-enforced),
     falling back to linked AR open documents / aged receivables / payments via ``plx.object``."""

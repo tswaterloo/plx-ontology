@@ -37,6 +37,12 @@ ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock
 # the tables and the guarded findings view exist before anything reads (idempotent: a no-op once made)
 ExecStartPre=/data/venv/bin/python3 -m operating.assist_readings install
 ExecStart=/data/venv/bin/python3 -m operating.assist_readings run --seconds 600
+# then the PO lifecycle steps of the mail that links to a purchase order (operating/
+# purchasing_events.py: sent, acknowledged, the supplier's date, shipped, delivered, invoiced,
+# each quoted from its message), read after the readings it matches PO numbers from; writes
+# only assist.po_events, assist.po_event_runs and the guarded view biz_sql.po_events.
+# PLX_PO_EVENTS_MODEL=off reads nothing.
+ExecStart=/data/venv/bin/python3 -m operating.purchasing_events run --seconds 300
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
@@ -46,6 +52,6 @@ IOWeight=30
 MemoryHigh=1500M
 MemoryMax=2G
 MemorySwapMax=512M
-TimeoutStartSec=20min
+TimeoutStartSec=27min
 TimeoutStopSec=1min
 UMask=0077

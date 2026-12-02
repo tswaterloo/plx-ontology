@@ -26,6 +26,7 @@ import { splitTables } from "@/lib/markdown";
 import { RecordCell, cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn } from "./answer-format";
 import { SourceChip } from "./source-chip";
 import { EvidenceList } from "./evidence-list";
+import { AnswerStateCards } from "./answer-state-cards";
 import { ChartView, type AskChart } from "./charts/chart-view";
 import { chartToTable, fileName, toCsv } from "./charts/export";
 
@@ -44,7 +45,7 @@ export interface AskDisplaySwitcherProps {
   className?: string;
 }
 
-interface NormalizedTable {
+export interface NormalizedTable {
   title: string;
   columns: string[];
   rows: (string | number | null)[][];
@@ -156,7 +157,7 @@ function compareCells(
   return strA.localeCompare(strB, undefined, { numeric: true, sensitivity: "base" });
 }
 
-function extractTable(
+export function extractTable(
   answer: Answer | undefined,
   propTitle: string | undefined,
   propCols: string[] | undefined,
@@ -164,6 +165,19 @@ function extractTable(
 ): NormalizedTable | null {
   if (propCols && propCols.length > 0 && propRows) {
     const clean = stripHiddenColumns(propCols, propRows);
+    return {
+      title: propTitle || "Results",
+      columns: clean.columns,
+      rows: clean.rows,
+    };
+  }
+  // the table the answer itself wrote is what it is about; rows it cited may be a lookup it made on the
+  // way (12-01 walk: a "Kind / Status / Kind total" name lookup showed instead of the 4 Croda POs)
+  const mdTable = answer?.direct_answer
+    ? splitTables(answer.direct_answer).find((b) => b.kind === "table" && b.head.length > 0 && b.rows.length > 0)
+    : undefined;
+  if (mdTable && mdTable.kind === "table") {
+    const clean = stripHiddenColumns(mdTable.head, mdTable.rows);
     return {
       title: propTitle || "Results",
       columns: clean.columns,
@@ -195,17 +209,6 @@ function extractTable(
       };
     }
   }
-  const mdTable = answer?.direct_answer
-    ? splitTables(answer.direct_answer).find((b) => b.kind === "table" && b.head.length > 0 && b.rows.length > 0)
-    : undefined;
-  if (mdTable && mdTable.kind === "table") {
-    const clean = stripHiddenColumns(mdTable.head, mdTable.rows);
-    return {
-      title: propTitle || "Results",
-      columns: clean.columns,
-      rows: clean.rows,
-    };
-  }
   return null;
 }
 
@@ -233,7 +236,25 @@ function selectCardColumns(table: NormalizedTable): number[] {
   return [...new Set([...keepOthers, ...keepMetrics])].sort((a, b) => a - b).slice(0, 6);
 }
 
-function deriveChart(
+/** True when a column only numbers the rows (1, 2, 3 ... in row order, or back down): an ordinal says
+ *  where a row sits, not how much of anything it holds, so it is never the default figure to plot. */
+export function isRowOrdinal(table: NormalizedTable, col: number): boolean {
+  const vals = table.rows.map((r) => parseNumeric(r[col]));
+  if (vals.length < 2 || vals.some((v) => v == null)) return false;
+  const n = vals.length;
+  const up = vals.every((v, i) => v === i + 1);
+  const down = vals.every((v, i) => v === n - i);
+  // ranks restarting per group (1..5, 1..5) number rows too
+  const restarts = vals.every((v, i) => v === 1 ? true : v === (vals[i - 1] ?? 0) + 1);
+  return up || down || (restarts && vals[0] === 1 && Math.max(...(vals as number[])) > 1);
+}
+
+/** The figure a chart of these rows shows by default: the first numeric column that is not a row ordinal. */
+export function defaultMetricColumn(table: NormalizedTable, numericIndices: number[]): number {
+  return numericIndices.find((c) => !isRowOrdinal(table, c)) ?? numericIndices[0];
+}
+
+export function deriveChart(
   table: NormalizedTable | null,
   kind: "bar" | "line" | "pie",
   metricColIndex?: number | null,
@@ -241,14 +262,19 @@ function deriveChart(
   if (!table || table.columns.length < 2 || table.rows.length === 0) return null;
   const numericIndices = getChartableNumericColumns(table);
   if (numericIndices.length === 0) return null;
-  let labelIdx = table.columns.findIndex((_, i) => !numericIndices.includes(i));
+  const textCols = table.columns.map((_, i) => i).filter((i) => !numericIndices.includes(i));
+  // name the bars by a column with one value per row (a customer), not one that repeats (a currency)
+  const distinct = (i: number) => new Set(table.rows.map((r) => String(r[i] ?? "").trim())).size === table.rows.length;
+  // and by a name before a code (12-01: bars read "NIUB01" where the rows also held "Three Ships")
+  const codeHead = (i: number) => isIdColumn(table.columns[i]) || /\b(?:code|id|no\.?|number|#)$/i.test(colLabel(table.columns[i]).trim());
+  let labelIdx = textCols.find((i) => distinct(i) && !codeHead(i)) ?? textCols.find(distinct) ?? textCols[0] ?? -1;
   if (labelIdx === -1) labelIdx = 0;
 
   // Plot one chosen numeric metric so incompatible Y-axis scales (e.g. Days late vs Total $) never share a Y-axis.
   const chosenIdx =
     metricColIndex != null && numericIndices.includes(metricColIndex)
       ? metricColIndex
-      : numericIndices[0];
+      : defaultMetricColumn(table, numericIndices);
   const seriesIndices = [chosenIdx];
   const sliced = table.rows.slice(0, 20);
   const labels = sliced.map((r, i) => String(cellText(r[labelIdx] == null ? `Row ${i + 1}` : String(r[labelIdx])) || `Row ${i + 1}`));
@@ -410,7 +436,9 @@ export function AskDisplaySwitcher({
   const activeMetricCol =
     chartMetricCol != null && chartMetricCols.includes(chartMetricCol)
       ? chartMetricCol
-      : (chartMetricCols[0] ?? null);
+      : table && chartMetricCols.length > 0
+        ? defaultMetricColumn(table, chartMetricCols)
+        : null;
   const cardColumns = React.useMemo(() => (table ? selectCardColumns(table) : []), [table]);
 
   const filteredAndSortedRows = React.useMemo(() => {
@@ -514,7 +542,7 @@ export function AskDisplaySwitcher({
 
   const counts: Partial<Record<AskDisplayFormatId, number>> = {
     table: table?.rows.length,
-    cards: table?.rows.length ?? answer?.subjects?.length,
+    cards: (answer?.state_cards?.length ?? 0) + (table?.rows.length ?? answer?.subjects?.length ?? 0),
     timeline: timelineItems.length,
     evidence: evidence.length > 0 ? evidence.length : (facts.length + citedTables.length),
   };
@@ -813,6 +841,7 @@ export function AskDisplaySwitcher({
 
         {resolvedView === "cards" && (
           <div className="space-y-3">
+            <AnswerStateCards cards={answer?.state_cards} />
             {table && table.rows.length > 0 ? (
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {filteredAndSortedRows.slice(0, 24).map((row, idx) => (
@@ -866,7 +895,7 @@ export function AskDisplaySwitcher({
                   </Link>
                 ))}
               </div>
-            ) : (
+            ) : (answer?.state_cards?.length ?? 0) > 0 ? null : (
               <p className="text-[12.5px] text-muted">No card items extracted from this answer.</p>
             )}
           </div>
@@ -979,7 +1008,7 @@ export function AskDisplaySwitcher({
             {dataQueryTables.length > 0 && (
               <div className="space-y-2">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
-                  Verified data reads
+                  Data reads
                 </div>
                 {dataQueryTables.map((ct, idx) => (
                   <div

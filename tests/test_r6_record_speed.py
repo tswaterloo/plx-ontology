@@ -392,6 +392,19 @@ class TestPgOntologyReaderFastPaths(unittest.TestCase):
         self.assertIn("evidence_id IS NOT NULL", sql)
         self.assertIn("evidence_handles IS NOT NULL", sql)
 
+    def test_owned_link_slice_reads_only_its_links_skeletons(self) -> None:
+        """12-01: a delta layer's objects' link summary merge-joined every skeleton (500
+        objects 25-28 s live); the owned read joins only the skeletons its links name. The
+        whole-table slice (the kept facts' digest input) is unchanged."""
+        only = "FROM ontology.link_skeletons WHERE id IN (SELECT evidence_id FROM lr)"
+        owned = self.pg_or.link_slice_sql(owned=True)
+        self.assertEqual(owned.count(only), 3)
+        self.assertNotIn("FROM ontology.link_skeletons)", owned)
+        for other in (self.pg_or.LINK_SLICE_SQL, self.pg_or.link_slice_sql(ranged=True),
+                      self.pg_or.link_slice_sql(typed=True)):
+            self.assertNotIn(only, other)
+            self.assertEqual(other.count("FROM ontology.link_skeletons)"), 3)
+
     def test_migrate_chunks_refreshes_and_stales_link_marks(self) -> None:
         from operating.pg import change_feed, migrate_chunks
 
@@ -805,6 +818,63 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
             empty_res = self.assist_routes.matters_list(backend, r_a, include_queue=False)
         self.assertEqual(empty_res.status, "stale")
         self.assertEqual(empty_res.items, [])
+
+    def test_a_failed_open_matters_check_is_unreadable_never_not_opted_in(self) -> None:
+        """12-02: the check timed out under load and was answered False, so four pilot users
+        who had not opted in but held hundreds of open matters were told "not_opted_in" and
+        saw no asks on Home. A failed read is raised and said as unreadable."""
+        import psycopg
+        backend = self._make_assist_backend(self._make_pool_conn(psycopg.errors.QueryCanceled("timeout")),
+                                            lambda r: "")
+        reader = SimpleNamespace(key="employee:x", session=SimpleNamespace(view_as=True))
+        with self.assertRaises(psycopg.errors.QueryCanceled):
+            self.assist_routes._has_open_matters(self._make_pool_conn(psycopg.errors.QueryCanceled("t")).connection().__enter__(), {"x"})
+        with (
+            mock.patch("operating.assist_matters.shown_to", return_value=False),
+            mock.patch("operating.autopilot_engine.load_draft", return_value=()),
+        ):
+            out = self.open_work.store(backend, reader)
+        self.assertEqual(out["status"], "unreadable")
+        self.assertNotEqual(out.get("reason"), "not_opted_in")
+        # any database error (not only a timeout) is said, never a 500
+        backend = self._make_assist_backend(
+            self._make_pool_conn(psycopg.errors.InsufficientPrivilege("no")), lambda r: "")
+        with (
+            mock.patch("operating.assist_matters.shown_to", return_value=False),
+            mock.patch("operating.autopilot_engine.load_draft", return_value=()),
+        ):
+            self.assertEqual(self.open_work.store(backend, reader)["status"], "unreadable")
+
+    def test_a_second_reader_of_a_list_being_read_waits_a_bounded_time(self) -> None:
+        """A slow list read (up to LIST_STATEMENT_TIMEOUT) never holds the other requests for
+        the same list: they wait FOLLOWER_WAIT_S, then are told it is still being read."""
+        import threading
+        reader = SimpleNamespace(key="employee:x", session=SimpleNamespace(view_as=False))
+        backend = self._make_assist_backend(self._make_pool_conn(), lambda r: "dm-x")
+        started, release = threading.Event(), threading.Event()
+
+        def slow_as_items(pg, owners, **kw):
+            started.set()
+            release.wait(5)
+            return {"status": "ok", "items": [], "total": 0, "next": None, "older": 0}
+        with (
+            mock.patch.object(self.assist_routes, "FOLLOWER_WAIT_S", 0.05),
+            mock.patch("operating.assist_matters.as_items", side_effect=slow_as_items),
+            mock.patch("operating.assist_matters.shown_to", return_value=True),
+            mock.patch("operating.autopilot_engine.load_draft", return_value=()),
+        ):
+            self.open_work._OPEN_WORK_CACHE.clear()
+            leader = threading.Thread(target=self.open_work.store, args=(backend, reader))
+            leader.start()
+            self.assertTrue(started.wait(5))
+            t0 = time.monotonic()
+            out = self.open_work.store(backend, reader)
+            waited = time.monotonic() - t0
+            release.set()
+            leader.join(5)
+        self.assertEqual(out["status"], "unreadable")
+        self.assertIn("still being read", out["reason"])
+        self.assertLess(waited, 2.0)
 
     def test_open_work_store_handles_query_canceled_and_never_caches_empty_door_mark(self) -> None:
         r_a = SimpleNamespace(key="user:a", session=SimpleNamespace(view_as=False))

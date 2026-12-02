@@ -24,21 +24,20 @@ from operator_api import trust
 
 
 class Bug1LateBcOnlyPoTests(unittest.TestCase):
-    def test_late_purchase_orders_measure_and_alerts_include_bc_only_overdue_pos(self) -> None:
-        # PO100109 (Croda, $664,210 CAD, BC-only, 133+ days late) must NOT be excluded by default.
+    def test_late_purchase_orders_leave_bc_pilot_orders_out_unless_asked(self) -> None:
+        # Reversed 12-02 on evidence: PO100109 (Croda, $664,210 CAD, BC only) is BC test data
+        # (its BC purchase invoice is INVOICETEST2, Portal dev scripts probe it; every one of
+        # BC's 26 purchase invoices is TEST/DEMO/UAT). It must not head Home's late list.
         where = measures.where_sql("late_purchase_orders")
         self.assertIn("verdict = 'late'", where)
-        self.assertNotIn("NOT (coalesce(source_systems, '') = 'bc')", where)
-        # Explicit opt-out parameter still works if requested.
-        opt_out_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_only": False})
-        self.assertIn("NOT (coalesce(source_systems, '') = 'bc')", opt_out_sql)
-        # po_late rule and Home alerts_late_po reads include BC-only overdue POs.
-        self.assertNotIn("NOT (coalesce(source_systems, '') = 'bc')", alerts.RULES["po_late"].select)
+        self.assertIn("NOT (pilot)", where)
+        # asked for, the pilot orders count in (the parameter is said beside the figure)
+        opt_in_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": True})
+        self.assertNotIn("NOT (pilot)", opt_in_sql)
+        self.assertIn(where, alerts.RULES["po_late"].select)
         for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
-            sql = pr.QUERIES[name].sql
-            self.assertNotIn("NOT (coalesce(p.source_systems, '') = 'bc')", sql, name)
-            self.assertIn("(coalesce(p.source_systems, '') = 'bc')", sql, name)
-        # Live days_late keeps BC-only overdue POs visible on /records and /order.
+            self.assertIn(where, pr.QUERIES[name].sql, name)
+        # a late order's live days_late is the view's (the list decides which orders show)
         self.assertEqual(
             ps._purchase_order_live_days_late({
                 "status": "open", "verdict": "late", "source_systems": "bc", "days_late": 138,

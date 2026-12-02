@@ -139,7 +139,7 @@ class CardReadingsPostgresTest(unittest.TestCase):
         with psycopg.connect(cls.dsn, autocommit=True) as pg:
             # Apply 0062, 0063, and 0085 on the real test database
             for name in ("0062_assist_readings.sql", "0063_assist_work.sql",
-                         "0085_card_readings_feed.sql"):
+                         "0085_card_readings_feed.sql", "0100_assist_readings_several.sql"):
                 pg.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
             # Ensure roles exist for grant verification
             for role in ("plx_api", "plx_sql_reader", "plx_eval"):

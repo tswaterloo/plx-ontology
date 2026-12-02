@@ -342,6 +342,25 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual((total, [e["title"] for e in events]), (1, ["Where is PO 2"]))
         self.assertEqual(store.events(reader=None, record="PurchaseOrder:1")[1], 0)
 
+    def test_a_walk_sessions_ask_is_kept_and_marked_as_the_services(self):
+        # 12-02: the quality walk (a service session that is not the canary) is logged as
+        # before, its detail carrying its service, so people's own ask times leave it out
+        from operating.session_identity import SERVICE_WALK
+        store = wl.WorkLog(None, guard=lambda: Guard())
+        walk = SimpleNamespace(key="plx:staff:ana", display_name="Ana", email="ana@plx.example",
+                               session=SimpleNamespace(canary=False, service=SERVICE_WALK))
+        own = SimpleNamespace(key="plx:staff:ana", display_name="Ana", email="ana@plx.example",
+                              session=SimpleNamespace(canary=False))
+        for who, sid in ((walk, "w1"), (own, "o1")):
+            self.assertIsNotNone(store.record(who, kind="ask", verb="asked", title="Where is PO 2",
+                                              thread="ask:x" + sid, source="ask", source_id=sid,
+                                              detail={"latency_ms": 5000}))
+        events, _ = store.events(reader=None)
+        detail = (lambda e: e["detail"] if isinstance(e.get("detail"), dict)   # noqa: E731
+                  else json.loads(e.get("detail") or "{}"))
+        marks = {e["source_id"]: detail(e).get("service") for e in events}
+        self.assertEqual(marks, {"w1": SERVICE_WALK, "o1": None})
+
     def test_the_exclusion_fails_closed_when_writing_and_reading(self):
         ask(self.ana, "where is PO 90412, is it late")
         self.guard = Guard(unavailable=True)

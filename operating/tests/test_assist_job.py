@@ -171,6 +171,118 @@ class Failures(JobCase):
         self.assertEqual(aj.unverified(["calendar-event://x/AAA%3D%3D@1"], [], [], ["event calendar-event://x/AAA==@1"]), [])
 
 
+class RefRepair(JobCase):
+    def test_a_job_kept_with_short_refs_is_restated_with_handles_and_its_cost_counted_once(self):
+        from operating import open_refs
+        handle = ShortRefsAreKeptAsHandles.HANDLE
+        ref = open_refs.short(handle)
+        self.pg.execute("DROP SCHEMA IF EXISTS biz CASCADE; CREATE SCHEMA biz; "
+                        "CREATE TABLE biz.teams_messages (handle text)")
+        self.pg.execute("INSERT INTO biz.teams_messages SELECT 'teams-chat://19%3Aother' || g || '%40thread.v2/1' "
+                        "FROM generate_series(1, 60) g")
+        self.pg.execute("INSERT INTO biz.teams_messages VALUES (%s)", (handle,))
+        jid = aj.request(self.pg, ANN, "answer Ricardo")
+        aj.append(self.pg, jid, ANN, "planned", {"pieces": 1, "usd": "0.5", "plan_reads": [ref]})
+        aj.append(self.pg, jid, ANN, "piece", {"n": 1, "status": "prepared", "usd": "0.25",
+                                               "planned_records": [ref, "teams-chat://r.aaaaaaaaaa"],
+                                               "reads": [], "records_unread": [ref, "teams-chat://r.aaaaaaaaaa"],
+                                               "tool_reads": [{"tool": "plx.open", "arguments": {"citation": ref}}]})
+        aj.append(self.pg, jid, ANN, "finished", {"pieces": 1})
+        dry = aj.repair_refs(self.pg)
+        self.assertEqual((dry["resolved"], dry["unresolved"], dry["rows_restated"]),
+                         (1, ["teams-chat://r.aaaaaaaaaa"], 2))
+        self.assertEqual(len(aj.rows_of(self.pg, jid)), 4)          # a dry run appends nothing
+        aj.repair_refs(self.pg, apply=True)
+        job = aj.fold(aj.rows_of(self.pg, jid))
+        self.assertEqual(job["plan_reads"], [handle])
+        piece = job["pieces"][0]
+        self.assertEqual(piece["planned_records"], [handle, "teams-chat://r.aaaaaaaaaa"])
+        self.assertEqual(piece["records_unread"], ["teams-chat://r.aaaaaaaaaa"])   # the handle was opened
+        self.assertEqual(piece["refs_unresolved"], ["teams-chat://r.aaaaaaaaaa"])
+        self.assertEqual(job["usd"], 0.75)
+        first = [r for r in aj.rows_of(self.pg, jid) if r["what"] == "piece"][0]
+        self.assertEqual(str(piece["at"]), first["at"].isoformat())   # still the time it was prepared
+        self.assertEqual(aj.repair_refs(self.pg, apply=True)["rows_restated"], 0)   # once only
+
+
+class PremiseRecheck(JobCase):
+    """Walk 12-01: a piece prepared 25 Nov still offered to ask QC to release two batches QC released on
+    26 and 27 Nov. Each prepared piece is re-checked against the records it cites (``operating.premise``),
+    the same way for every kind of record: a cited record with a newer version whose values differ is a
+    change; a write stamp alone is not; a check that cannot run is ``unchecked``, never ``holds``."""
+    PREPARED = "2026-11-25T17:40:10+00:00"
+
+    def setUp(self):
+        super().setUp()
+        self.pg.execute("DROP SCHEMA IF EXISTS ontology CASCADE; CREATE SCHEMA ontology; "
+                        "DROP SCHEMA IF EXISTS biz CASCADE; CREATE SCHEMA biz; "
+                        "CREATE TABLE ontology.object_versions (object_id text, l1_handle text, recorded_at text, "
+                        "  superseded_at text); "
+                        "CREATE TABLE ontology.object_values (object_id text, property text, value text, "
+                        "  markings text, l1_handle text); "
+                        "CREATE TABLE biz.records (record_id text, type text, label text)")
+
+    def batch(self, i, *, released_on=None, restamped=False):
+        """A batch on hold when the piece was prepared; released (or only restamped) on ``released_on``.
+        Returns the handle the piece cited (an earlier capture of the same row)."""
+        oid, base = f'Batch:portal.app_batch_record:{{"id":"b{i}"}}', f"api://public.app_batch_record/b{i}"
+        self.pg.execute("INSERT INTO biz.records VALUES (%s, 'Batch', %s)", (oid, f"BC-{i:05d}F"))
+        old, new = f"{base}@5a1c29f59e06162d-100", f"{base}@5a1c29f59e06162d-200"
+        end = f"{released_on}T13:55:52Z" if released_on else None
+        self.pg.execute("INSERT INTO ontology.object_versions VALUES (%s, %s, '2026-11-18T18:42:18Z', %s)",
+                        (oid, old, end))
+        values = [("quality_status", "On-Hold", '["quality_controlled"]'), ("batch_code", f"BC-{i:05d}F", "[]"),
+                  ("portal_updated_at", "2026-11-18", "[]")]
+        for prop, value, marks in values:
+            self.pg.execute("INSERT INTO ontology.object_values VALUES (%s, %s, %s, %s, %s)", (oid, prop, value, marks, old))
+        if released_on:
+            self.pg.execute("INSERT INTO ontology.object_versions VALUES (%s, %s, %s, NULL)", (oid, new, end))
+            for prop, value, marks in values:
+                if prop == "quality_status" and not restamped:
+                    value = "Released"
+                if prop == "portal_updated_at":
+                    value = released_on
+                self.pg.execute("INSERT INTO ontology.object_values VALUES (%s, %s, %s, %s, %s)",
+                                (oid, prop, value, marks, new))
+        return f"{base}@5a1c29f59e06162d-95142"
+
+    def test_a_record_released_after_the_piece_makes_it_changed_and_only_that(self):
+        from operating import premise
+        released = self.batch(1, released_on="2026-11-27")
+        restamped = self.batch(2, released_on="2026-11-26", restamped=True)
+        held = self.batch(3)
+        cites = premise.cited_records([[released, "teams-chat://19%3Ax/1"],
+                                       {"todos": [{"record": restamped}]}, {"citations": [held]}])
+        self.assertEqual(cites, [released, restamped, held])
+        got = premise.check(self.pg, {"piece": (cites, self.PREPARED), "other": ([held], self.PREPARED)},
+                            held=lambda: frozenset({"quality_controlled"}))
+        self.assertEqual(got["other"]["status"], "holds")
+        self.assertEqual(got["piece"]["status"], "changed")
+        [moved] = got["piece"]["changed"]
+        self.assertEqual((moved["label"], moved["changed_at"][:10]), ("BC-00001F", "2026-11-27"))
+        self.assertEqual(moved["fields"], [{"name": "quality_status", "before": "On-Hold", "after": "Released",
+                                            "shown": True}])
+        # a reader without the marking is told the property changed, never its values
+        blind = premise.check(self.pg, {"piece": (cites, self.PREPARED)}, held=lambda: frozenset())
+        self.assertEqual(blind["piece"]["changed"][0]["fields"],
+                         [{"name": "quality_status", "before": None, "after": None, "shown": False}])
+        # prepared after the release: it already stood on the new version
+        self.assertEqual(premise.check(self.pg, {"p": ([released], "2026-11-28T00:00:00Z")})["p"]["status"], "holds")
+
+    def test_no_item_is_lost_at_1_10_and_60_and_an_unreadable_store_is_unchecked(self):
+        from operating import premise
+        cites = [self.batch(i, released_on="2026-11-27" if i % 2 else None) for i in range(60)]
+        for n in (1, 10, 60):
+            got = premise.check(self.pg, {i: ([cites[i]], self.PREPARED) for i in range(n)},
+                                held=lambda: frozenset({"quality_controlled"}))
+            self.assertEqual(sorted(got), list(range(n)))
+            self.assertEqual([i for i in range(n) if got[i]["status"] == "changed"], [i for i in range(n) if i % 2])
+        self.pg.execute("DROP TABLE ontology.object_values")
+        got = premise.check(self.pg, {"a": (cites[:2], self.PREPARED), "b": ([], self.PREPARED)})
+        self.assertEqual({k: v["status"] for k, v in got.items()}, {"a": "unchecked", "b": "unchecked"})
+        self.assertTrue(got["a"]["reason"])
+
+
 class Stopping(JobCase):
     def test_stop_before_any_session_logs_stopped_and_starts_none(self):
         jid = aj.request(self.pg, ANN, "job")
@@ -418,6 +530,115 @@ class WebLinkAndAccessTests(unittest.TestCase):
         )
         self.assertEqual(reads, [web_entry["url"]])
 
+
+class ShortRefsAreKeptAsHandles(unittest.TestCase):
+    """Walk 12-01: every Teams source in an Assist chain of custody was "Unavailable" (``/api/source``
+    404) and a piece could not open what its plan named ("no result of this session showed it"): the
+    job kept the short refs (``teams-chat://r.xxxx``) the session's model wrote, which mean something
+    only inside that session. What the job keeps names the full handles; a ref no result showed is
+    kept as written and said (``refs_unresolved``), never dropped."""
+    HANDLE = ("teams-chat://19%3A2fa886e4-3afa-47bc-8b5e-f8b9764281d5_bdc76b9a-c264-41dd-97e0-"
+              "710034ed760d%40unq.gbl.spaces/1764000000000")
+    NEVER_SHOWN = "teams-chat://r.aaaaaaaaaa"
+
+    def _sessions(self, answer, cut=False):
+        import types
+        from operating import open_refs
+        from operator_api import autopilot_context as ac
+        ref = open_refs.short(self.HANDLE)
+
+        def session():   # what the claude stream gives: the model's arguments, the results it saw
+            if cut:
+                # a long result the client saved aside: the events hold its preview only, no
+                # handle; the gate saw it whole and its map rides on the run (``agent["refs"]``)
+                ac.note_session(types.SimpleNamespace(usage={}, agent={"refs": {
+                    ref: self.HANDLE, "teams-chat://r.bbbbbbbbbb": "teams-chat://not-its-hash"}},
+                    events=[{"type": "tool_call", "name": "plx.search",
+                             "arguments": {"query": "QC release"},
+                             "result": "Output too large; saved to a file. Preview: ...",
+                             "is_error": False}]))
+                return
+            ac.note_session(types.SimpleNamespace(usage={}, events=[
+                {"type": "tool_call", "name": "plx.search", "arguments": {"query": "QC release"},
+                 "result": {"documents": [{"citation": self.HANDLE, "ref": ref}]}, "is_error": False},
+                {"type": "tool_call", "name": "plx.open", "arguments": {"citation": ref},
+                 "result": {"citation": self.HANDLE, "text": "Can you release it?"}, "is_error": False}]))
+
+        class Lookup:
+            def run(self, *_a, **_k):
+                session()
+                return answer(ref), []
+
+        class Assistant:
+            lookup = Lookup()
+
+            def _usable_reads(self, reads):
+                return list(reads), []
+
+            def run(self, *_a, **_k):
+                session()
+                return answer(ref), ""
+
+        class People:
+            directory: dict = {}
+
+            class guard:
+                @staticmethod
+                def is_excluded(_oid):
+                    return False
+
+            @staticmethod
+            def identity_clear(_who):
+                return True
+
+        sess = object.__new__(aj.Sessions)
+        sess.person, sess.people, sess.assistant, sess.notes_of = "alex", People(), Assistant(), None
+        sess.maps = ({}, {"alex": ["alex@plx.example"]}, set())
+        sess._lead, sess._lock = ("", None, [], [], []), threading.Lock()
+        sess.local = threading.local()
+        return sess, ref
+
+    def test_the_plan_and_a_piece_keep_full_handles(self):
+        plan_json = lambda ref: json.dumps({  # noqa: E731
+            "summary": f"Ricardo asked in {ref}", "found": "", "not_found": "", "nothing": "",
+            "checklist": [{"text": f"answer {ref}", "piece": 1}],
+            "pieces": [{"title": "Answer Ricardo", "instruction": f"reply to {ref}",
+                        "records": [ref, self.NEVER_SHOWN]}]})
+        sess, ref = self._sessions(plan_json)
+        why, planned, meta = sess.plan("answer Ricardo")
+        self.assertEqual(why, "")
+        piece = planned["pieces"][0]
+        self.assertEqual(piece["records"], [self.HANDLE, self.NEVER_SHOWN])
+        self.assertEqual(piece["instruction"], f"reply to {self.HANDLE}")
+        self.assertIn(self.HANDLE, meta["reads_list"])
+        self.assertNotIn(ref, json.dumps([planned, meta["calls"], meta["reads_list"]]))
+        self.assertEqual(meta["refs_unresolved"], [self.NEVER_SHOWN])
+
+        from operating.autopilot_agent import Decision
+        sess, ref = self._sessions(lambda r: Decision(summary=f"Ricardo asked in {r}", reply="Yes, released.",
+                                                      todos=[{"system": "teams", "record": r, "what": "reply"}]))
+        got = sess.piece(1, 1, {"title": "Answer Ricardo", "instruction": f"reply to {self.HANDLE}",
+                                "records": [self.HANDLE]}, "answer Ricardo")
+        self.assertEqual(got["status"], "prepared", got)
+        self.assertEqual(got["todos"][0]["record"], self.HANDLE)
+        self.assertIn(self.HANDLE, got["reads"])
+        self.assertEqual(got["records_unread"], [])     # the plan's handle is the one the piece opened
+        self.assertNotIn(ref, json.dumps(got, default=str))
+        self.assertNotIn("refs_unresolved", got)
+
+    def test_refs_the_gate_saw_resolve_when_the_client_cut_the_result(self):
+        """Live 12-01: an Assist plan kept 7 mail refs (``graph-mail://r.jb4ipvs4uy``...) that a
+        30-hit search showed; the client's copy of that long result held no handle, so every
+        load of the job asked ``/api/source`` for them and got 404 three times."""
+        plan_json = lambda ref: json.dumps({  # noqa: E731
+            "summary": f"Ricardo asked in {ref}", "found": "", "not_found": "", "nothing": "",
+            "checklist": [], "pieces": [{"title": "Answer", "instruction": f"reply to {ref}",
+                                         "records": [ref, "teams-chat://r.bbbbbbbbbb"]}]})
+        sess, ref = self._sessions(plan_json, cut=True)
+        _why, planned, meta = sess.plan("answer Ricardo")
+        # the gate's ref resolves; one whose handle is not its hash is never taken
+        self.assertEqual(planned["pieces"][0]["records"], [self.HANDLE, "teams-chat://r.bbbbbbbbbb"])
+        self.assertEqual(meta["refs_unresolved"], ["teams-chat://r.bbbbbbbbbb"])
 
 if __name__ == "__main__":
     unittest.main()

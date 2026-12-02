@@ -201,6 +201,45 @@ function Hours({ hours, tall }: { hours: number[] | undefined; tall?: boolean })
   );
 }
 
+/** A person's place in their role as a share (0 first .. 1 last), for ordering across roles. */
+function standingShare(p: TeamPerson, which: "output" | "need"): number {
+  const s = p.standing;
+  if (!s || s.of <= 1) return 1;
+  return ((which === "output" ? s.output_rank : s.need_rank) - 1) / (s.of - 1);
+}
+
+/** Everyone, in the order given, each with their place in their role and why (team_rank). */
+function StandingList({ people, which, onOpen, testId }: { people: TeamPerson[]; which: "output" | "need"; onOpen: (key: string) => void; testId: string }) {
+  if (people.length === 0) return <p className="py-4 text-[12.5px] text-muted">Nothing counted yet.</p>;
+  return (
+    <ul className="max-h-[420px] divide-y divide-border/60 overflow-y-auto" data-testid={testId}>
+      {people.map((p) => {
+        const s = p.standing!;
+        const place = which === "output" ? s.output_rank : s.need_rank;
+        return (
+          <li key={p.key}>
+            <button
+              type="button"
+              onClick={() => onOpen(p.key)}
+              onPointerEnter={() => readAhead(p.key)}
+              onPointerLeave={readAheadStop}
+              className="group block w-full px-1.5 py-2 text-left transition-colors duration-150 hover:bg-row-on cursor-pointer"
+            >
+              <span className="flex items-baseline gap-2">
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg group-hover:underline">{displayName(p.name)}</span>
+                <span className="num shrink-0 text-[11.5px] text-muted">
+                  {place} of {s.of} in {s.compared_with}
+                </span>
+              </span>
+              <span className="mt-0.5 block text-[11.5px] leading-4 text-faint" data-testid="team-standing-why">{s.why}</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function Select({ label, value, onChange, options, testId }: { label: string; value: string; onChange: (v: string) => void; options: [string, string][]; testId: string }) {
   return (
     <label className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-muted">
@@ -312,7 +351,8 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
   const [role, setRole] = useState("");
   const [system, setSystem] = useState("");
   const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "total", desc: true });
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
+  // owner 12-02: the activity stays, but the page opens by name: never a ranking by message count
   const [open, setOpen] = useState<string | null>(null);
   const handledPerson = useRef<string>("");
 
@@ -415,27 +455,21 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
 
   const topActive = useMemo(
     () =>
+      // most output within their role (closed, replied, handled in the systems), never message counts
       [...rows]
-        .filter((p) => total(p, period) > 0)
-        .sort((a, b) => total(b, period) - total(a, period) || (a.name ?? "").localeCompare(b.name ?? ""))
-        .slice(0, 6),
-    [rows, period],
+        .filter((p) => p.standing)
+        .sort((a, b) => standingShare(a, "output") - standingShare(b, "output") || (a.name ?? "").localeCompare(b.name ?? "")),
+    [rows],
   );
-  const topActiveMax = Math.max(1, ...topActive.map((p) => outputMix(p, period).sum));
+
 
   const watchlist = useMemo(
     () =>
+      // needs support within their role: most waiting on them and slowest to reply first
       [...rows]
-        .filter((p) => p.awaiting_reply > 0 || p.alerts + p.tasks > 0)
-        .sort(
-          (a, b) =>
-            b.awaiting_reply - a.awaiting_reply ||
-            (b.alerts + b.tasks) - (a.alerts + a.tasks) ||
-            (replyOf(b, period) ?? -1) - (replyOf(a, period) ?? -1) ||
-            (a.name ?? "").localeCompare(b.name ?? ""),
-        )
-        .slice(0, 5),
-    [rows, period],
+        .filter((p) => p.standing)
+        .sort((a, b) => standingShare(a, "need") - standingShare(b, "need") || (a.name ?? "").localeCompare(b.name ?? "")),
+    [rows],
   );
 
   const head = (key: SortKey, label: string, title: string, className?: string) => (
@@ -645,10 +679,10 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Top output and channel mix
+                    Most output in their role
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Last {period} days across active contributors
+                    Asks closed, replies and records handled in the systems, last 28 days; each compared with their own role, never by messages sent
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted" data-testid="team-channel-legend">
@@ -681,50 +715,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                   )}
                 </div>
               ) : (
-                <ul className="space-y-2" data-testid="team-top-output">
-                  {topActive.map((p) => {
-                    const val = total(p, period);
-                    const mix = outputMix(p, period);
-                    const dept = cleanCsv(p.team);
-                    return (
-                      <li key={p.key}>
-                        <button
-                          type="button"
-                          onClick={() => setOpen(p.key)}
-                          onPointerEnter={() => readAhead(p.key)}
-                          onPointerLeave={readAheadStop}
-                          className="group flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left transition-colors duration-150 hover:bg-row-on cursor-pointer"
-                        >
-                          <span
-                            className={cn(
-                              "inline-flex size-6 shrink-0 items-center justify-center rounded-[999px] text-[10.5px] font-semibold tracking-tight",
-                              AVATAR_MONO,
-                            )}
-                            aria-hidden
-                          >
-                            {initialsOf(p.name)}
-                          </span>
-                          <div className="w-36 shrink-0 min-w-0">
-                            <span className="block truncate text-[12.5px] font-medium text-fg group-hover:underline">
-                              {displayName(p.name)}
-                            </span>
-                            {dept && (
-                              <span className="block truncate text-[11px] text-faint">
-                                {dept}
-                              </span>
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <OutputBar mix={mix} maxTotal={topActiveMax} thick />
-                          </div>
-                          <span className="num w-12 shrink-0 text-right text-[13px] font-semibold text-fg">
-                            {val.toLocaleString("en-US")}
-                          </span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <StandingList people={topActive} which="output" onOpen={setOpen} testId="team-top-output" />
               )}
             </div>
           </div>
@@ -735,10 +726,10 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Workload and attention
+                    Needs support
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Reply speed and open load needing support
+                    Most waiting on them and slowest to reply, each compared with their own role
                   </p>
                 </div>
               </div>
@@ -757,9 +748,9 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                   </dd>
                 </div>
                 <div className="pl-3">
-                  <dt className="text-[11.5px] text-faint">Needs support</dt>
+                  <dt className="text-[11.5px] text-faint">People with work waiting</dt>
                   <dd className="mt-0.5 text-[16px] font-semibold text-fg">
-                    {watchlist.length.toLocaleString("en-US")}
+                    {rows.filter((p) => p.awaiting_reply + p.alerts + p.tasks > 0).length.toLocaleString("en-US")}
                   </dd>
                 </div>
               </dl>
@@ -771,57 +762,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     : "No open replies or alerts need support in this view."}
                 </div>
               ) : (
-                <ul className="divide-y divide-border/60" data-testid="team-watchlist">
-                  {watchlist.map((p) => {
-                    const replyMins = replyOf(p, period);
-                    const openAlerts = p.alerts + p.tasks;
-                    const plannerTasks = tasksOf(p);
-                    const queueParts: string[] = [];
-                    if (plannerTasks > 0) queueParts.push(`${plannerTasks} ${plannerTasks === 1 ? "task" : "tasks"}`);
-                    if (openAlerts > 0) queueParts.push(`${openAlerts} ${openAlerts === 1 ? "alert" : "alerts"}`);
-                    return (
-                      <li key={p.key}>
-                        <button
-                          type="button"
-                          onClick={() => setOpen(p.key)}
-                          onPointerEnter={() => readAhead(p.key)}
-                          onPointerLeave={readAheadStop}
-                          className="group flex w-full items-center gap-2.5 px-1.5 py-2 text-left transition-colors duration-150 hover:bg-row-on cursor-pointer"
-                        >
-                          <span
-                            className={cn(
-                              "inline-flex size-6 shrink-0 items-center justify-center rounded-[999px] text-[10.5px] font-semibold tracking-tight",
-                              AVATAR_MONO,
-                            )}
-                            aria-hidden
-                          >
-                            {initialsOf(p.name)}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg group-hover:underline">
-                            {displayName(p.name)}
-                          </span>
-                          <span className="num shrink-0 text-[12px] text-muted">
-                            {p.awaiting_reply > 0 ? (
-                              <span className={cn(p.awaiting_reply > 5 ? "font-semibold text-risk" : "font-medium text-fg")}>
-                                {p.awaiting_reply} {p.awaiting_reply === 1 ? "reply" : "replies"}
-                              </span>
-                            ) : (
-                              <span className="text-muted" aria-label="none">-</span>
-                            )}
-                          </span>
-                          {queueParts.length > 0 && (
-                            <span className="num shrink-0 text-[12px] text-muted">
-                              {queueParts.join(" · ")}
-                            </span>
-                          )}
-                          <span className="num w-14 shrink-0 text-right text-[12px] text-muted">
-                            {minutes(replyMins) || <span className="text-muted" aria-label="none">-</span>}
-                          </span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <StandingList people={watchlist} which="need" onOpen={setOpen} testId="team-watchlist" />
               )}
             </div>
           </div>
@@ -925,7 +866,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     </div>
                   </td>
                   {teams.length > 0 && (
-                    <td className="max-w-[112px] truncate whitespace-nowrap px-1.5 py-2 text-[12px] text-muted" title={cleanCsv(p.team) || undefined}>
+                    <td className="max-w-[168px] truncate whitespace-nowrap px-1.5 py-2 text-[12px] text-muted" title={cleanCsv(p.team) || undefined}>
                       {cleanCsv(p.team) || <span className="text-muted" aria-label="none">-</span>}
                     </td>
                   )}

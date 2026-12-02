@@ -68,7 +68,8 @@ class Seen(MockBackend):
         self.readers = []
 
     def _is_owner(self, reader):
-        return "staff:owner" in reader.key
+        from operator_api.feedback import owner_open
+        return owner_open(reader.session)
 
     def home(self, reader):
         self.readers.append(reader)
@@ -88,8 +89,34 @@ class ViewAsApi(unittest.TestCase):
                                 ("not-an-id", "x@plx.example")],
             excluded=lambda: (lambda oid: oid == GONE), identity=view_session,
             audit=va.Audit(self.state))
-        self.owner = self.client("staff:owner", "owner@plx.example", OWNER)
+        self.owner = self.employee_client(OWNER, "owner@plx.example", full_mail=True)
         self.ana = self.client("staff:ana", "ana@plx.example", None)
+
+    def employee_client(self, oid, email, *, full_mail):
+        """An owner-open employee session (a declared full-read grant over every source
+        and mailbox) whose ``full_mail`` is as resolved."""
+        principal = ep.EmployeePrincipal(TID, oid)
+        session = si.SessionIdentity(
+            tenant="plx", channel=si.CHANNEL_CONSOLE, author_kind=si.AUTHOR_HUMAN,
+            proof=si.PROOF_CONFIGURED, employee=principal,
+            principals=frozenset({principal.principal}),
+            access="full_read:" + "+".join(sorted(ep.FULL_READ_SCOPES)) + ":mail_all",
+            full_mail=full_mail, identities=frozenset({oid, email}))
+        client = TestClient(create_app(self.backend, DevAuth(lambda: session, mode="mock"),
+                                       secure_cookie=False))
+        self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
+        return client
+
+    def test_an_owner_open_reader_whose_mail_is_scoped_views_as_nobody(self):
+        # owner-open (a declared grant) but not reading every mailbox: a view would show
+        # another person's own mail, so it is refused, the list included
+        scoped = self.employee_client(VINCE, "vince@plx.example", full_mail=False)
+        self.assertEqual(scoped.get("/api/view-as/people").status_code, 403)
+        got = scoped.get("/api/home", headers={va.HEADER: va.key_of(OWNER)})
+        self.assertEqual(got.status_code, 403)
+        self.assertEqual(scoped.post("/api/view-as/start",
+                                     json={"key": va.key_of(OWNER)}).status_code, 403)
+        self.assertEqual(self.backend.readers, [])
 
     def client(self, principal, email, oid):
         session = si.fixture_session("plx", [principal], channel=si.CHANNEL_CONSOLE,
@@ -159,7 +186,7 @@ class ViewAsApi(unittest.TestCase):
         rows = self.audit()
         self.assertEqual(len(rows), 2 + 6 + 7 + 3 + 2)   # + the bundle, read-only routes, refusals and sidebar
         self.assertEqual({r["viewed"] for r in rows}, {vince})
-        self.assertEqual({r["viewer"] for r in rows}, {viewer_for("staff:owner")})
+        self.assertEqual({r["viewer"] for r in rows}, {viewer_for(f"employee:{OWNER}")})
         # a person who may not view anyone gets nothing from the bundle either
         self.assertEqual(self.ana.get("/api/home/bundle", headers=as_vince).status_code, 403)
         self.assertEqual([r["status"] for r in rows[:2]], [200, 200])
@@ -191,7 +218,7 @@ class ViewAsApi(unittest.TestCase):
                                  excluded=broken, identity=view_session),
                        va.ViewAs()):
             self.backend.view_as = viewer
-            owner = self.client("staff:owner", "owner@plx.example", OWNER)
+            owner = self.employee_client(OWNER, "owner@plx.example", full_mail=True)
             self.assertEqual(owner.get("/api/view-as/people").json()["people"], [])
             self.assertEqual(owner.get("/api/home", headers={va.HEADER: va.key_of(VINCE)})
                              .status_code, 404)
@@ -247,7 +274,7 @@ class ViewAsApi(unittest.TestCase):
             candidates=lambda: [(VINCE, "vince@plx.example")],
             excluded=lambda: (lambda oid: oid in gone), identity=view_session,
             audit=va.Audit(self.state))
-        owner = self.client("staff:owner", "owner@plx.example", OWNER)
+        owner = self.employee_client(OWNER, "owner@plx.example", full_mail=True)
         self.assertEqual(len(owner.get("/api/view-as/people").json()["people"]), 1)  # cached
         gone.add(VINCE)
         # SEC-011: the kept list is re-asked of the exclusion: no longer named
@@ -274,6 +301,34 @@ class ViewAsApi(unittest.TestCase):
                 people = viewer.people({OWNER})
                 self.assertEqual(len(people), n)
                 self.assertEqual(len({p["key"] for p in people}), n)
+
+    def test_read_only_workspace_routes_allowed_in_view_as_while_team_and_writes_stay_refused(self):
+        allowed_paths = (
+            "/api/po/pipeline",
+            "/api/projects",
+            "/api/projects/ledger",
+            "/api/projects/people",
+            "/api/projects/proj-123",
+            "/api/files",
+            "/api/files/original",
+            "/api/schedule/overview",
+            "/api/finance/currency-audit",
+        )
+        for path in allowed_paths:
+            with self.subTest(allowed=path):
+                self.assertTrue(va.route_allowed(path), path)
+        for refused in ("/api/team", "/api/team/abc", "/api/me", "/api/ops/status", "/api/feedback"):
+            with self.subTest(refused=refused):
+                self.assertFalse(va.route_allowed(refused), refused)
+        # Write methods on newly allowed paths remain strictly refused in View-As
+        target_key = va.key_of(VINCE)
+        as_target = {va.HEADER: target_key}
+        r_post = self.owner.post("/api/projects", json={"title": "Test"}, headers=as_target)
+        self.assertEqual(r_post.status_code, 403)
+        self.assertEqual(r_post.json()["error"]["code"], "view_as_refused")
+        r_team = self.owner.get("/api/team", headers=as_target)
+        self.assertEqual(r_team.status_code, 403)
+        self.assertEqual(r_team.json()["error"]["code"], "view_as_refused")
 
 
 class ViewAsSession(unittest.TestCase):

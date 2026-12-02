@@ -105,7 +105,9 @@ export function formatSourceLabel(source?: string | null): string {
       .trim();
     return rawType ? `${rawType} records` : "Records";
   }
-  return clean;
+  // a business view's table name reads as words ("biz.sales_invoice_lines" -> "Sales invoice lines")
+  const words = clean.replace(/^[a-z_]+\./i, "").replace(/_/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : clean;
 }
 
 /** Reorder a list so the item matching `isTarget` sits at the vertical center index (for clean DotGridCanvas framing). */
@@ -121,26 +123,10 @@ function centerItemInColumn<T>(items: readonly T[], isTarget: (item: T) => boole
   return next;
 }
 
-/** Pure: map a source table or domain to the real live table in /records. */
-export function recordsHrefFor(source: string | undefined, domain: string): string {
-  const s = (source ?? "").toLowerCase().replace(/^biz\./, "");
-  if (s.includes("purchase_order") || s.includes("po_")) return "/records?kind=orders";
-  if (s.includes("sales_order") || s.includes("so_")) return "/records?kind=orders&list=sales_orders";
-  if (s.includes("customer") || s.includes("chain")) return "/records?kind=customers";
-  if (s.includes("supplier")) return "/records?kind=suppliers";
-  if (s.includes("product") || s.includes("item") || s.includes("inventory")) return "/records?kind=products";
-  if (s.includes("batch") || s.includes("production") || s.includes("lot")) return "/records?kind=production";
-  if (s.includes("invoice") || s.includes("shipment") || s.includes("receipt") || s.includes("credit")) {
-    return "/records?kind=documents";
-  }
-
-  const d = domain.toLowerCase();
-  if (d.includes("purchasing")) return "/records?kind=orders";
-  if (d.includes("sales")) return "/records?kind=orders&list=sales_orders";
-  if (d.includes("finance")) return "/records?kind=documents";
-  if (d.includes("customer")) return "/records?kind=customers";
-  if (d.includes("quality") || d.includes("operations")) return "/records?kind=production";
-  return "/records?kind=lists";
+/** Pure: where a source table's link goes. There is no record list to open (owner 12-02); the source
+ *  is read through Ask, which knows every governed view. */
+export function recordsHrefFor(_source: string | undefined, _domain: string): string {
+  return "/ask";
 }
 
 function measureSqlPreview(m: NormalizedMeasure): string {
@@ -213,7 +199,7 @@ function humanizeUnit(unit?: string | null): string {
   if (u === "count") return "Count";
   if (u === "rate" || u === "percent" || u === "pct") return "Percentage";
   if (u === "days" || u === "day") return "Days";
-  if (u === "governed") return "Verified metric";
+  if (u === "governed") return "Defined measure";
   return u[0].toUpperCase() + u.slice(1);
 }
 
@@ -409,7 +395,7 @@ export function buildOntologyGraph(
       description: `Governed business view supplying ${linkedMeasures.length} ${linkedMeasures.length === 1 ? "measure" : "measures"} under per-reader row permissions.`,
       source: displaySource,
       sql: isRecordSource
-        ? `-- Governed record source: ${displaySource}\n-- Open Records to explore individual entries.`
+        ? `-- Governed record source: ${displaySource}\n-- Ask about individual entries.`
         : `SELECT *\nFROM ${source}\nLIMIT 50;`,
       askQuestion: `Summarize recent activity from ${displaySource}`,
       recordsHref: recordsHrefFor(source, primaryDomain),
@@ -1215,7 +1201,7 @@ export function OntologyAndMeasuresPanel({
                           {activeInspector.source && (
                             <div className="col-span-2 sm:col-span-1">
                               <dt className="text-[11px] text-faint">Source table</dt>
-                              <dd className="font-mono text-[11.5px] text-fg">{activeInspector.source}</dd>
+                              <dd className="text-fg">{activeInspector.source}</dd>
                             </div>
                           )}
                           {activeInspector.period && (
@@ -1380,7 +1366,11 @@ export function OntologyAndMeasuresPanel({
                         data-testid="inspector-explore-data-btn"
                         className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-bg px-2.5 text-[12px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-hover hover:text-fg"
                       >
-                        Explore data
+                        {/* the records page lists the whole table, not the measure's rows: say so (12-01 walk:
+                            "Explore data" from Revenue opened all 81,965 invoices unfiltered) */}
+                        {activeInspector.kind === "measure" && activeInspector.source
+                          ? `All ${activeInspector.source.toLowerCase()}`
+                          : "Explore data"}
                         <ExternalLink className="size-3" strokeWidth={2} aria-hidden />
                       </Link>
                       {activeInspector.tile && (

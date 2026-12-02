@@ -126,7 +126,7 @@ class CanonicalSystemWriteTests(unittest.TestCase):
                 "",
                 "bc",
                 "create_quote",
-                "",
+                "sales_quote_create",
                 {},
             ),
             (

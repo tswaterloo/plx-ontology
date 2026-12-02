@@ -52,7 +52,12 @@ ROUTES = frozenset({
     "/api/home", "/api/home/bundle", "/api/home/needs", "/api/late", "/api/sidebar",
     "/api/briefing", "/api/briefing/items", "/api/briefing/pages", "/api/briefing/unjudged",
     "/api/suggestions", "/api/replies", "/api/actions/state", "/api/my-work",
-    "/api/purchase-orders/closure", "/api/data-health",
+    "/api/purchase-orders/closure", "/api/po/pipeline", "/api/po/mine", "/api/po/lifecycle", "/api/data-health",
+    # Projects, Schedule & Finance (read-only; writes stay strictly refused)
+    "/api/projects", "/api/projects/ledger", "/api/projects/people",
+    "/api/schedule/overview", "/api/finance/currency-audit",
+    # Files (read-only through the viewed person's host item gate)
+    "/api/files", "/api/files/original",
     # Assist / Autopilot / Memory / Work Log / Switches
     "/api/autopilot", "/api/autopilot/drafts", "/api/autopilot/schedules", "/api/autopilot/audit",
     "/api/autopilot/catalog", "/api/autopilot/colleagues",
@@ -101,6 +106,7 @@ ROUTE_PREFIXES = (
     "/api/prepared/",
     "/api/work-log/threads/",
     "/api/my-work/",
+    "/api/projects/",
 )
 READ_ONLY = "Viewing as someone is read only: nothing can be sent, approved or logged as them."
 

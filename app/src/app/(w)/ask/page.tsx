@@ -26,7 +26,8 @@ import {
   type AskSkillSpec,
   type McpSourceId,
 } from "@/lib/ask-commands";
-import type { Attachment } from "@/lib/attachments";
+import { isAttachmentOnlyFallback, type Attachment } from "@/lib/attachments";
+import { AttachmentTiles, fromAttachments } from "@/components/attachment-tiles";
 import {
   askPortKindLabel,
   clearAskPort,
@@ -571,7 +572,9 @@ function Ask() {
   const handledPortRef = useRef<string | null>(null);
   const activeSpace = spaceById(spaceId);
   const portedPrefix = ported ? formatPortedContextForAsk(ported) : "";
-  const combinedPrefix = [activeSpace.promptPrefix, portedPrefix].filter(Boolean).join("\n\n");
+  // the department focus is an instruction (`focus`); only the page's context goes as data (`ported`)
+  const spaceFocus = activeSpace.promptPrefix || undefined;
+  const combinedPrefix = portedPrefix;
   const combinedLabel =
     activeSpace.id !== "all"
       ? activeSpace.label
@@ -579,8 +582,8 @@ function Ask() {
         ? `${askPortKindLabel(ported.kind)}: ${ported.title}`
         : undefined;
   const spaceOpts =
-    combinedPrefix || combinedLabel
-      ? { promptPrefix: combinedPrefix || undefined, spaceLabel: combinedLabel }
+    combinedPrefix || combinedLabel || spaceFocus
+      ? { promptPrefix: combinedPrefix || undefined, spaceLabel: combinedLabel, ...(spaceFocus ? { focus: spaceFocus } : {}) }
       : undefined;
 
   const q = params.get("q");
@@ -624,7 +627,7 @@ function Ask() {
     if (!q && loaded.prefillPrompt) {
       if (loaded.autoSubmit) {
         const submitted = resolveAskSubmission(loaded.prefillPrompt, optionality, optionalitySkills);
-        const portPrefix = [activeSpace.promptPrefix, formatPortedContextForAsk(loaded)].filter(Boolean).join("\n\n");
+        const portPrefix = formatPortedContextForAsk(loaded);
         const portLabel = activeSpace.id !== "all" ? activeSpace.label : `${askPortKindLabel(loaded.kind)}: ${loaded.title}`;
         void run(
           submitted.wireQuestion,
@@ -638,6 +641,7 @@ function Ask() {
           {
             promptPrefix: portPrefix || undefined,
             spaceLabel: portLabel,
+            ...(activeSpace.promptPrefix ? { focus: activeSpace.promptPrefix } : {}),
             ...(submitted.displayQuestion !== submitted.wireQuestion ? { displayQuestion: submitted.displayQuestion } : {}),
           },
         );
@@ -687,12 +691,7 @@ function Ask() {
       const activePort = loadedPort ?? (portParam ? ported : null);
       const urlOptionality = parseOptionalityParams(params);
       const submitted = resolveAskSubmission(q, urlOptionality, optionalitySkills);
-      const initialPrefix = [
-        activeSpace.promptPrefix,
-        activePort ? formatPortedContextForAsk(activePort) : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+      const initialPrefix = activePort ? formatPortedContextForAsk(activePort) : "";
       const initialLabel =
         activeSpace.id !== "all"
           ? activeSpace.label
@@ -700,10 +699,11 @@ function Ask() {
             ? `${askPortKindLabel(activePort.kind)}: ${activePort.title}`
             : undefined;
       const initialOpts =
-        initialPrefix || initialLabel || submitted.displayQuestion !== submitted.wireQuestion
+        initialPrefix || initialLabel || activeSpace.promptPrefix || submitted.displayQuestion !== submitted.wireQuestion
           ? {
               promptPrefix: initialPrefix || undefined,
               spaceLabel: initialLabel,
+              ...(activeSpace.promptPrefix ? { focus: activeSpace.promptPrefix } : {}),
               ...(submitted.displayQuestion !== submitted.wireQuestion
                 ? { displayQuestion: submitted.displayQuestion }
                 : {}),
@@ -1238,6 +1238,8 @@ function Ask() {
                   const stripped = stripFocusPrefix(portStripped.cleanQuestion);
                   const displayQ = stripped.text || portStripped.cleanQuestion || t.question;
                   const spaceBadge = t.spaceLabel || portStripped.portedBadge || stripped.space;
+                  const turnFiles = t.request?.files?.length ? fromAttachments(t.request.files) : [];
+                  const showQuestionHeading = !(turnFiles.length > 0 && isAttachmentOnlyFallback(displayQ));
                   return (
                   <section
                     key={t.id}
@@ -1257,12 +1259,22 @@ function Ask() {
                           {spaceBadge}
                         </span>
                       )}
-                      <h2
-                        className="ask-q max-w-[85%] break-words"
-                        data-testid="user-question"
-                      >
-                        {displayQ}
-                      </h2>
+                      {turnFiles.length > 0 && (
+                        <AttachmentTiles
+                          items={turnFiles}
+                          align="end"
+                          testId="turn-attachments"
+                          className={showQuestionHeading ? "mb-2" : undefined}
+                        />
+                      )}
+                      {showQuestionHeading && (
+                        <h2
+                          className="ask-q max-w-[85%] break-words"
+                          data-testid="user-question"
+                        >
+                          {displayQ}
+                        </h2>
+                      )}
                     </div>
                     <SafeBoundary label="Answer" resetKey={t.id}>
                       <AnswerCard

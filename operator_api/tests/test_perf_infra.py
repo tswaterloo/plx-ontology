@@ -95,6 +95,7 @@ class SidebarCachedCountsTests(unittest.TestCase):
             SimpleNamespace(kind="reply", object_type=None),
             SimpleNamespace(kind="task", object_type=None),
             SimpleNamespace(kind="alert", object_type="Batch"),
+            SimpleNamespace(kind="alert", object_type="Customer", alert_kind="price_below_typical"),
             SimpleNamespace(kind="waiting", object_type="PurchaseOrder"),
         ])
         drafts = SimpleNamespace(items=[
@@ -121,8 +122,21 @@ class SidebarCachedCountsTests(unittest.TestCase):
 
         reader = SimpleNamespace(key="r1", mode="dev")
         home_dec, assist_rdy = _FakeScreens()._cached_sidebar_counts(reader)
-        self.assertEqual(home_dec, 3)
-        self.assertEqual(assist_rdy, 1)  # 1 prepared undecided job
+        # one rule with the app (isDecision): replies and tasks; holds and pricing alerts are their own sections
+        self.assertEqual(home_dec, 2)
+        # 1 prepared undecided job + the reply and your-call items in the inbox (the app's Assist badge)
+        self.assertEqual(assist_rdy, 3)
+
+    def test_assist_count_unknown_until_the_inbox_is_warm(self) -> None:
+        class _ColdInbox(ScreensMixin):
+            def _held_good(self, key: tuple):
+                return None if key[2] == ("assist_drafts", False) else ("ts", SimpleNamespace(items=[]))
+
+            def assist_jobs(self, _reader):
+                return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}
+
+        _home, assist_rdy = _ColdInbox()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
+        self.assertIsNone(assist_rdy)
 
 
 class ETagAndHotReadCacheTests(unittest.TestCase):
@@ -391,6 +405,21 @@ class ColdSpeedSwrAndInvalidationTests(unittest.TestCase):
         self.assertEqual(list(worker.cache.keys()), ["a", "c"])
         # Smoke test allocator trim helper
         serving.trim_allocator()
+
+    def test_periodic_trim_never_forces_a_full_collection(self) -> None:
+        """The API main process's minute pass froze every request thread ~1.1-1.7 s with a
+        full gc.collect() (12-01); it returns arena pages only, and only past its floor."""
+        from unittest import mock
+        from operator_api import serving
+
+        trims: list[int] = []
+        with mock.patch.object(serving.gc, "collect", side_effect=AssertionError("full collect")), \
+                mock.patch.object(serving, "_LIBC_TRIM", lambda pad: trims.append(pad) or 1):
+            self.assertFalse(serving.periodic_trim(lambda: serving.TRIM_FLOOR_MB - 1))
+            self.assertFalse(serving.periodic_trim(lambda: None))
+            self.assertEqual(trims, [])
+            self.assertTrue(serving.periodic_trim(lambda: serving.TRIM_FLOOR_MB))
+        self.assertEqual(trims, [0])
 
     def test_ask_warm_is_non_blocking_when_session_prepare_is_slow(self) -> None:
         import threading

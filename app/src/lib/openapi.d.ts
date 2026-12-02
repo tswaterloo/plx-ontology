@@ -426,6 +426,28 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/assist/items/{item_id}/refine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Assist Item Refine
+         * @description Refine an Assist draft, reply, or Quote/PO payload in-place inside the card.
+         *     Returns a preview with structured change notes for Before/After comparison; never
+         *     sends emails or writes to external systems.
+         */
+        post: operations["assist_item_refine_api_assist_items__item_id__refine_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/assist/jobs": {
         parameters: {
             query?: never;
@@ -491,6 +513,27 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/assist/jobs/{job_id}/pieces/{n}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Piece Evidence
+         * @description Why and evidence for one piece of your own job: each source it stands on, opened as you,
+         *     with the line that bears on it and a link into the original (the card evidence of an item).
+         */
+        get: operations["piece_evidence_api_assist_jobs__job_id__pieces__n__evidence_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/assist/jobs/{job_id}/stop": {
         parameters: {
             query?: never;
@@ -505,6 +548,26 @@ export type paths = {
          * @description Stop a job: no more sessions start; the pieces already prepared stay.
          */
         post: operations["job_stop_api_assist_jobs__job_id__stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assist/learning-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Assist Learning Health
+         * @description Live Assist learning & anticipation health from nightly-score.json and assist.routines.
+         */
+        get: operations["assist_learning_health_api_assist_learning_health_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -993,6 +1056,28 @@ export type paths = {
          * @description Draft this item now (it goes to the front of the drafting queue).
          */
         post: operations["assist_draft_api_autopilot_items__item_id__draft_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/autopilot/items/{item_id}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Assist Item Evidence
+         * @description Why and evidence for one card on your list: each source it stands on, opened as
+         *     you, most depended on first, with the line that bears on it and a link into its
+         *     original system (or why there is none). Nothing is written.
+         */
+        get: operations["assist_item_evidence_api_autopilot_items__item_id__evidence_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1899,6 +1984,75 @@ export type paths = {
          *     signed-in reader; unit state only, never a record.
          */
         get: operations["feed_states_api_feeds_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Files
+         * @description Files you may open (captured mail attachments and SharePoint files), newest first:
+         *     those whose name or folder holds every word of ``q``, those linked to the record
+         *     ``record`` (its handle), or the ones the record ``carrying`` (its handle) went out or
+         *     came in as: mail attachments whose text holds its number, the record read through
+         *     your door first. Each was checked for you by your own access before it is listed;
+         *     ``next`` reads on (``operator_api.file_finder``).
+         */
+        get: operations["files_api_files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/original": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Original
+         * @description The original of a mail attachment or SharePoint file your access opens now (the
+         *     bytes as captured). Not one you may open reads as not found; one you may open whose
+         *     original was not kept (only its text) is 410 ``original_not_held``. A PDF or image is
+         *     shown inline unless ``download``; anything else is only ever a download.
+         */
+        get: operations["file_original_api_files_original_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/finance/currency-audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finance Currency Audit
+         * @description Monthly and YTD sales revenue totals in USD, CAD, and Sage Functional CAD
+         *     (strictly non-pilot, door-guarded, stating the exact weighted FX rate applied).
+         */
+        get: operations["finance_currency_audit_api_finance_currency_audit_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2903,6 +3057,93 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/po/lifecycle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Po Lifecycle
+         * @description Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage
+         *     number): each step recorded, found in its mail (the exact words, opening the
+         *     original) or missing, and the changes the mail supports.
+         */
+        get: operations["po_lifecycle_api_po_lifecycle_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/po/mine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Po Mine
+         * @description Your POs (their mail is in your mailbox; ``all``: every PO you can see) still to
+         *     follow: past the supplier's date, awaiting acknowledgement, delivered with no
+         *     receipt, invoiced with no receipt, and the review list of record updates.
+         */
+        get: operations["po_mine_api_po_mine_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/po/pipeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Po Pipeline
+         * @description Return the authenticated reader's 6-stage purchasing pipeline and actionable exceptions.
+         */
+        get: operations["po_pipeline_api_po_pipeline_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/po/updates/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Po Updates Prepare
+         * @description Prepare the record updates you picked (by key) for your two-step confirm: each is
+         *     rebuilt from what you can see now (never from what the page sent), read from its
+         *     system as you and checked like any prepared change. Nothing is written here; a flag
+         *     (receipt, AP) is never prepared.
+         */
+        post: operations["po_updates_prepare_api_po_updates_prepare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/prepared": {
         parameters: {
             query?: never;
@@ -3029,6 +3270,215 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Projects List
+         * @description Every project the reader's door returns: MC projects, Planner plans, Workbench items.
+         */
+        get: operations["projects_list_api_projects_get"];
+        put?: never;
+        /**
+         * Projects Create
+         * @description A Workbench item of your own (it has no progress measure: nothing counts its work).
+         */
+        post: operations["projects_create_api_projects_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Projects Ledger
+         * @description Agent work: every Assist job handed a project you can see, with its real status.
+         */
+        get: operations["projects_ledger_api_projects_ledger_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Projects People
+         * @description The staff directory, to pass a project to one person.
+         */
+        get: operations["projects_people_api_projects_people_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Projects Detail
+         * @description One project with every open task (overdue first) and the tasks done in the last 7 days.
+         */
+        get: operations["projects_detail_api_projects__project_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Projects Update
+         * @description Edit a Workbench item, or the Workbench notes on a system's project.
+         */
+        patch: operations["projects_update_api_projects__project_id__patch"];
+        trace?: never;
+    };
+    "/api/projects/{project_id}/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Claim
+         * @description Take the ball yourself, or release it to the shared pool.
+         */
+        post: operations["projects_claim_api_projects__project_id__claim_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Comment
+         * @description Post a comment on a project.
+         */
+        post: operations["projects_comment_api_projects__project_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Handoff
+         * @description Pass the ball to one person; it is on their plate and in their Needs-you until they take it up.
+         */
+        post: operations["projects_handoff_api_projects__project_id__handoff_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/lease-agent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Lease Agent
+         * @description Hand the project to Assist as one job planned from its own context; its status is read
+         *     back from the job log on every list.
+         */
+        post: operations["projects_lease_agent_api_projects__project_id__lease_agent_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/take-up": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Take Up
+         * @description Say you have the ball someone passed you.
+         */
+        post: operations["projects_take_up_api_projects__project_id__take_up_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Projects Thread
+         * @description Link an email you opened to a project (or unlink one you linked).
+         */
+        post: operations["projects_thread_api_projects__project_id__threads_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/purchase-orders/close": {
         parameters: {
             query?: never;
@@ -3086,6 +3536,91 @@ export type paths = {
          * @description Undo a close: the order is back in the late lists if it is still late.
          */
         post: operations["po_reopen_api_purchase_orders_reopen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/quotes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Quotes List
+         * @description Your draft quotes, newest first.
+         */
+        get: operations["quotes_list_api_quotes_get"];
+        put?: never;
+        /**
+         * Quotes Start
+         * @description Start a draft quote: every cost read now as you may read it.
+         */
+        post: operations["quotes_start_api_quotes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/quotes/{draft_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Quotes Get
+         * @description One of your draft quotes with its figures now.
+         */
+        get: operations["quotes_get_api_quotes__draft_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/quotes/{draft_id}/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Quotes Change
+         * @description Change a draft quote; the answer says what moved and the margin before and after.
+         */
+        post: operations["quotes_change_api_quotes__draft_id__changes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/quotes/{draft_id}/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Quotes Finish
+         * @description Make the customer's document, prepare the email and the BC quote for your confirm,
+         *     and list the Sage lines. Nothing is sent or written.
+         */
+        post: operations["quotes_finish_api_quotes__draft_id__finish_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3181,6 +3716,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/schedule/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Schedule Overview
+         * @description Return measured 7-day throughput, ranked blockers by age, per-area productivity, and open backlog.
+         */
+        get: operations["schedule_overview_api_schedule_overview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sidebar": {
         parameters: {
             query?: never;
@@ -3213,6 +3768,7 @@ export type paths = {
         /**
          * Source
          * @description A cited source as this reader may open it (a Source's open_url page reads it).
+         *     ``lines``: a cited calculation's records one per line, not one per document.
          */
         get: operations["source_api_source_get"];
         put?: never;
@@ -3322,7 +3878,8 @@ export type paths = {
          * @description Per person: activity in every captured system over 7 and 28 days, open work,
          *     median reply time, a daily trend and busiest hours. The owner and the named Team
          *     readers see everyone; every other reader only their own row. Each row carries a
-         *     weekly tracker (done, received, closed, reply time, time saved).
+         *     weekly tracker (done, received, closed, reply time, time saved). Leadership only
+         *     (``team_access``): 403 for anyone else.
          */
         get: operations["team_view_api_team_get"];
         put?: never;
@@ -3344,7 +3901,7 @@ export type paths = {
          * Team Person
          * @description One person's drill-down: each day of the last 28 across systems, who they work
          *     with most and their open items (marked items you cannot open stay withheld). 404 for
-         *     a person you may not open.
+         *     a person you may not open. Leadership only (``team_access``): 403 for anyone else.
          */
         get: operations["team_person_api_team__key__get"];
         put?: never;
@@ -3888,7 +4445,8 @@ export type paths = {
         /**
          * Workload
          * @description Open threads awaiting reply, open tasks and alerts per team; per person only
-         *     your own and the teams the owner granted you. Counts only.
+         *     your own and the teams the owner granted you. Counts only. Leadership only
+         *     (``team_access``): 403 for anyone else.
          */
         get: operations["workload_api_workload_get"];
         put?: never;
@@ -4297,6 +4855,55 @@ export type components = {
             /** Rows */
             rows?: components["schemas"]["ActionLogRow"][];
         };
+        /** AgentLease */
+        AgentLease: {
+            /** At */
+            at?: string | null;
+            /**
+             * By
+             * @default
+             */
+            by: string;
+            /**
+             * Inspect Url
+             * @description Opens the job in Assist; only for its own person.
+             */
+            inspect_url?: string | null;
+            /** Job Id */
+            job_id?: string | null;
+            /**
+             * Mine
+             * @default false
+             */
+            mine: boolean;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Objective
+             * @default
+             */
+            objective: string;
+            /**
+             * Progress
+             * @default
+             */
+            progress: string;
+            /**
+             * Status
+             * @default none
+             * @enum {string}
+             */
+            status: "none" | "queued" | "running" | "stopping" | "stopped" | "finished" | "failed" | "missing";
+            /**
+             * Summary
+             * @description The job's plan summary; only for the person whose job it is.
+             * @default
+             */
+            summary: string;
+        };
         /** AlertKind */
         AlertKind: {
             /** Kind */
@@ -4455,6 +5062,30 @@ export type components = {
             why: string | null;
         };
         /**
+         * AnswerInspect
+         * @description The answer's figures read again with no model call (``ask_inspect``, as Genie's
+         *     Inspect): each named measure re-derived a second way from another view of the same facts
+         *     and compared to the cent, its rows, period and currencies, and the printed figures tied
+         *     to the rows read. ``plain`` is the one "Checked: ..." line every reader sees; ``detail``
+         *     each check with its figures (for an Advanced reader).
+         */
+        AnswerInspect: {
+            /** Detail */
+            detail?: string[];
+            /** Plain */
+            plain: string;
+            /**
+             * Seconds
+             * @default 0
+             */
+            seconds: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "agrees" | "disagrees" | "partial" | "not_checked";
+        };
+        /**
          * AnswerPart
          * @description One part of the question (``plx.legs``): what it asks, the sources it needs, its
          *     period, and how many reads touched those sources and what they found.
@@ -4564,6 +5195,8 @@ export type components = {
             follow_ups?: string[];
             freshness: components["schemas"]["Freshness"];
             hidden: components["schemas"]["Hidden"];
+            /** @description The figures read again with no model call: second path, rows, period, currency and figure trace (``ask_inspect``). */
+            inspect?: components["schemas"]["AnswerInspect"] | null;
             /** @description When the box was told to do something: its question, exact writes, documents or proposed workflow (the drafts are in ``drafts``). */
             instruction?: components["schemas"]["InstructPart"] | null;
             /** Latency Ms */
@@ -4595,6 +5228,11 @@ export type components = {
             /** Question */
             question: string;
             /**
+             * State Cards
+             * @description The purchase orders' lifecycles and production sections the answer read (plx.po_lifecycle, plx.production), shown as their own cards in the Cards view.
+             */
+            state_cards?: components["schemas"]["AnswerStateCard"][];
+            /**
              * Subjects
              * @description Records the answer is about.
              */
@@ -4616,6 +5254,29 @@ export type components = {
              * @description Each figure the host computed for the answer, as 'expression = value, from <the result>', so it can be checked by hand (Ask plan 16 M6).
              */
             working?: string[];
+        };
+        /**
+         * AnswerStateCard
+         * @description A live card the answer's Cards view shows, read again as the person when opened: a
+         *     purchase order's lifecycle (``ref``: the number the answer read) or a production section
+         *     (``section``: runs, qc_holds, orders_at_risk, inbound) the answer's session read.
+         */
+        AnswerStateCard: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "po_lifecycle" | "production";
+            /**
+             * Ref
+             * @default null
+             */
+            ref: string | null;
+            /**
+             * Section
+             * @default null
+             */
+            section: ("runs" | "qc_holds" | "orders_at_risk" | "inbound") | null;
         };
         /** ApprovalGroup */
         ApprovalGroup: {
@@ -5320,6 +5981,11 @@ export type components = {
              * @description Preferred answer layout (brief, table, chart, cards, timeline, evidence).
              */
             display_format?: ("brief" | "table" | "chart" | "cards" | "timeline" | "evidence") | null;
+            /**
+             * Focus
+             * @description The department focus the person asked in ("Focus on Finance (general ledger, margins ...)"): their own direction on where to look, given to the model as an instruction. Page context goes in ``ported`` (data).
+             */
+            focus?: string | null;
             /** History */
             history?: components["schemas"]["HistoryTurn"][];
             /** @description An answer to the question an instruction asked, or the meetings to use: continues that instruction. */
@@ -5406,6 +6072,11 @@ export type components = {
              * @default
              */
             found: string;
+            /**
+             * From Item
+             * @description The card the job was started from, when it was started from one.
+             */
+            from_item?: string | null;
             /** Job Id */
             job_id: string;
             /**
@@ -5480,7 +6151,8 @@ export type components = {
         };
         /**
          * AssistJobDecisionBody
-         * @description Decision on one piece; message edits allow ``to``, ``cc``, ``subject``, and ``body``.
+         * @description Decision on one piece; edits allow message fields (``to``, ``cc``, ``subject``, ``body``)
+         *     and structured Quote/PO/Sales Order draft line & FX fields.
          */
         AssistJobDecisionBody: {
             /**
@@ -5490,11 +6162,11 @@ export type components = {
             decision: "approved" | "dismissed" | "edited";
             /**
              * Edits
-             * @description Change index -> field -> the person's value (to, cc, subject, body).
+             * @description Change index -> field -> the person's value (to, cc, subject, body, lines, fx_rate, fx_source, fx_date, currencyCode).
              */
             edits?: {
                 [key: string]: {
-                    [key: string]: string | string[];
+                    [key: string]: unknown;
                 };
             };
             /**
@@ -5565,6 +6237,7 @@ export type components = {
             nothing: string;
             /** Planned Records */
             planned_records?: string[];
+            premise?: components["schemas"]["AssistPremise"] | null;
             /**
              * Prepared Ids
              * @description Change index -> the prepared write it became (its card takes the confirm).
@@ -5572,6 +6245,11 @@ export type components = {
             prepared_ids?: {
                 [key: string]: string;
             };
+            /**
+             * Prepared Missing
+             * @description Prepared ids the log names that your desk does not hold (no card): the change is prepared again when you review it.
+             */
+            prepared_missing?: string[];
             /** Proposals */
             proposals?: {
                 [key: string]: unknown;
@@ -5592,9 +6270,10 @@ export type components = {
             reply: string;
             /**
              * Status
+             * @description outdated: a record the piece cites changed after it was prepared (``premise``); not ready.
              * @enum {string}
              */
-            status: "prepared" | "nothing" | "failed" | "screened" | "stopped";
+            status: "prepared" | "outdated" | "nothing" | "failed" | "screened" | "stopped";
             /**
              * Summary
              * @default
@@ -5632,6 +6311,17 @@ export type components = {
          * @description A whole job handed to Assist, optionally carrying structured ``options``.
          */
         AssistJobRequestBody: {
+            /**
+             * Confirmed
+             * @description True only when the person confirmed starting this job (it runs the model at a cost); else the job is refused, nothing is logged.
+             * @default false
+             */
+            confirmed: boolean;
+            /**
+             * From Item
+             * @description The Assist card (matter) the job was started from: it must be on the reader's own list (else 404); the list then shows the job's progress on that card and not as a second row.
+             */
+            from_item?: string | null;
             /**
              * Options
              * @description Optional structured job options (e.g. prepare_writes, tone, scope).
@@ -5712,6 +6402,202 @@ export type components = {
             validated?: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * AssistPremise
+         * @description The piece re-checked against the records it cites, each time it is listed or opened: ``holds``,
+         *     ``changed`` (the piece is then ``outdated``: what moved under it is listed) or ``unchecked`` (the check
+         *     could not run; ``reason`` says why; never taken for ``holds``).
+         */
+        AssistPremise: {
+            /** Changed */
+            changed?: components["schemas"]["AssistPremiseChange"][];
+            /**
+             * Checked At
+             * @default
+             */
+            checked_at: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "holds" | "changed" | "unchecked";
+        };
+        /** AssistPremiseChange */
+        AssistPremiseChange: {
+            /** Changed At */
+            changed_at?: string | null;
+            /** Fields */
+            fields?: components["schemas"]["AssistPremiseField"][];
+            /**
+             * Label
+             * @default
+             */
+            label: string;
+            /** Record Id */
+            record_id: string;
+            /**
+             * Type
+             * @default
+             */
+            type: string;
+        };
+        /** AssistPremiseField */
+        AssistPremiseField: {
+            /** After */
+            after?: string | null;
+            /** Before */
+            before?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Shown
+             * @description False: the value carries a marking the reader does not hold; only that it changed is said.
+             * @default true
+             */
+            shown: boolean;
+        };
+        /**
+         * AssistRefineChange
+         * @description One concrete change made by an in-place refine pass.
+         */
+        AssistRefineChange: {
+            /** Field */
+            field: string;
+            /** Summary */
+            summary: string;
+        };
+        /**
+         * AssistRefineRequest
+         * @description In-place refinement request for an Assist draft, piece, or suggestion.
+         */
+        AssistRefineRequest: {
+            /**
+             * Body
+             * @description Current draft body text.
+             * @default
+             */
+            body: string;
+            /**
+             * Cc
+             * @description Current CC recipients.
+             */
+            cc?: string[];
+            /**
+             * Context Summary
+             * @description Context summary.
+             * @default
+             */
+            context_summary: string;
+            /**
+             * Facts
+             * @description Verified facts on the card.
+             */
+            facts?: string[];
+            /**
+             * Fx Date
+             * @description FX rate date.
+             * @default
+             */
+            fx_date: string;
+            /**
+             * Fx Rate
+             * @description Current FX rate (CAD per 1 USD).
+             */
+            fx_rate?: number | null;
+            /**
+             * Fx Source
+             * @description FX rate source attribution.
+             * @default
+             */
+            fx_source: string;
+            /**
+             * Instruction
+             * @description How to adjust the draft or quote.
+             */
+            instruction: string;
+            /**
+             * Kind
+             * @description draft, piece, item, or suggestion.
+             * @default draft
+             */
+            kind: string;
+            /**
+             * Lines
+             * @description Structured Quote/PO/SO line items.
+             */
+            lines?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Subject
+             * @description Current draft subject.
+             * @default
+             */
+            subject: string;
+            /**
+             * Title
+             * @description Card title for context.
+             * @default
+             */
+            title: string;
+            /**
+             * To
+             * @description Current To recipients.
+             */
+            to?: string[];
+        };
+        /**
+         * AssistRefineResponse
+         * @description Refined draft preview returned to the Assist card for Before/After review. Never sends or writes.
+         */
+        AssistRefineResponse: {
+            /** Body */
+            body: string;
+            /** Cc */
+            cc?: string[];
+            /** Changes */
+            changes?: components["schemas"]["AssistRefineChange"][];
+            /**
+             * Engine
+             * @default structured
+             */
+            engine: string;
+            /**
+             * Fx Date
+             * @default
+             */
+            fx_date: string;
+            /** Fx Rate */
+            fx_rate?: number | null;
+            /**
+             * Fx Source
+             * @default
+             */
+            fx_source: string;
+            /** Item Id */
+            item_id: string;
+            /** Lines */
+            lines?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Subject
+             * @default
+             */
+            subject: string;
+            /** To */
+            to?: string[];
         };
         /**
          * AssistWorkflow
@@ -6003,6 +6889,14 @@ export type components = {
             status: "ok" | "not_run";
             /** Templates */
             templates?: components["schemas"]["AssistWorkflowTemplate"][];
+            /**
+             * Triggers
+             * @description Whether scheduled and event workflows fire on their own on this server (the trigger timer's own state): off -> only Run now starts one; unknown -> it could not be read (``triggers_reason``).
+             * @enum {string}
+             */
+            triggers?: "on" | "off" | "unknown";
+            /** Triggers Reason */
+            triggers_reason?: string;
             /** Workflows */
             workflows?: components["schemas"]["AssistWorkflow"][];
         };
@@ -6387,6 +7281,17 @@ export type components = {
             text?: string | null;
             /** Until */
             until?: string | null;
+        };
+        /**
+         * AutopilotDecisionPoint
+         * @description One decision a card leaves to you: the question and its choices (A, B, C...). Choosing
+         *     one drafts the reply or change from it, for you to confirm.
+         */
+        AutopilotDecisionPoint: {
+            /** Options */
+            options?: components["schemas"]["AutopilotOption"][];
+            /** Question */
+            question: string;
         };
         /** AutopilotDecisionRequest */
         AutopilotDecisionRequest: {
@@ -6889,7 +7794,9 @@ export type components = {
         };
         /**
          * AutopilotOption
-         * @description One choice on a "your call" card and the reply written for it.
+         * @description One choice on a decision card: what it is, why it fits, what choosing it does (the
+         *     reply written for it, when one was written) and its risk. A choice with no reply is
+         *     carried forward by drafting from it (``reply-from-line``).
          */
         AutopilotOption: {
             /**
@@ -6897,8 +7804,26 @@ export type components = {
              * @default
              */
             label: string;
-            /** Reply */
+            /**
+             * Recommended
+             * @description The choice the preparer recommends.
+             */
+            recommended?: boolean;
+            /**
+             * Reply
+             * @description The reply this choice sends; empty when none is written yet.
+             */
             reply: string;
+            /**
+             * Risk
+             * @description One line: what could go wrong with this choice.
+             */
+            risk?: string | null;
+            /**
+             * Why
+             * @description One line: why this choice fits, naming the record or message it rests on.
+             */
+            why?: string | null;
         };
         /**
          * AutopilotOutcomeCounts
@@ -7038,6 +7963,16 @@ export type components = {
             /** Created At */
             created_at: string;
             /**
+             * Decisions
+             * @description Decisions the plan leaves to you, each with its choices (no reply written yet).
+             */
+            decisions?: components["schemas"]["AutopilotDecisionPoint"][];
+            /**
+             * Due At
+             * @description An Assist matter: when it is due (from its reading or its record); none when nothing says.
+             */
+            due_at?: string | null;
+            /**
              * Edited
              * @default false
              */
@@ -7076,11 +8011,26 @@ export type components = {
              */
             links?: components["schemas"]["AutopilotLink"][];
             /**
+             * Matter Kind
+             * @description An Assist matter's kind: conversation, approval, task, record, routine, meeting, promise (you said you would) or wait (you are waiting on someone). None on a queue card.
+             */
+            matter_kind?: string | null;
+            /**
              * Message
              * @description What they wrote, as far as the item keeps it.
              * @default
              */
             message: string;
+            /**
+             * Message From
+             * @description Who wrote ``message`` (it may differ from ``sender``: a wait quotes your own message to the person you wait on).
+             */
+            message_from?: string | null;
+            /**
+             * Message Mine
+             * @description True: ``message`` is your own words, never shown as theirs; None: not known.
+             */
+            message_mine?: boolean | null;
             /**
              * Next Act
              * @description Planned next operational act (reply, forward, new_message, attach, prepare_document, system_write, ask_person, nothing).
@@ -7094,7 +8044,7 @@ export type components = {
             note: string;
             /**
              * Options
-             * @description On a "your call" card: the replies written for each choice you could make; pick one to edit and confirm.
+             * @description On a decision: the choices (A, B, C...), each with why, what it does and its risk; pick one to carry it forward to a draft to confirm.
              */
             options?: components["schemas"]["AutopilotOption"][];
             /**
@@ -7115,6 +8065,7 @@ export type components = {
              * @default
              */
             pooled: string;
+            premise?: components["schemas"]["AssistPremise"] | null;
             /**
              * Prepared Documents
              * @description Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary).
@@ -7144,9 +8095,9 @@ export type components = {
             sender: string;
             /**
              * State
-             * @description An Assist item: open, or unverified (its source could not be re-checked: ``note`` says which; never counted as true).
+             * @description An Assist item: open, unverified (its source could not be re-checked: ``note`` says which; never counted as true) or outdated (a record it cites changed after it was prepared: ``premise`` says what).
              */
-            state?: ("open" | "unverified") | null;
+            state?: ("open" | "unverified" | "outdated") | null;
             /**
              * Subject
              * @default
@@ -7158,6 +8109,11 @@ export type components = {
              * @default
              */
             summary: string;
+            /**
+             * Thread
+             * @description The conversation this item belongs to: items sharing a thread/message handle, a mail conversation id, or the same sender and subject (reply/forward prefixes aside) carry the same key, so a list shows one row per conversation. Same for every reader; a key, never shown.
+             */
+            thread?: string | null;
             /** To */
             to?: string[];
             /**
@@ -7172,6 +8128,11 @@ export type components = {
              * @description When the item was last re-checked against its source.
              */
             verified_at?: string | null;
+            /**
+             * Why
+             * @description Why this was prepared this way, as the preparer recorded it.
+             */
+            why?: string | null;
         };
         /**
          * AutopilotReplay
@@ -7606,6 +8567,11 @@ export type components = {
             number?: string | null;
             /** Text */
             text?: string | null;
+            /**
+             * Why
+             * @description Why the value reads as it does, in words (a status's reason, a pilot order).
+             */
+            why?: string | null;
         };
         /** BizFact */
         BizFact: {
@@ -8403,6 +9369,46 @@ export type components = {
             outbound: boolean;
         };
         /**
+         * CardEvidence
+         * @description Why and evidence for one card on the reader's list (``operator_api.card_evidence``):
+         *     the sources it stands on, most depended on first, each opened as the reader.
+         */
+        CardEvidence: {
+            /**
+             * Cited
+             * @description Sources the card cites.
+             * @default 0
+             */
+            cited: number;
+            /** Evidence */
+            evidence?: components["schemas"]["EvidenceItem"][];
+            /** Item Id */
+            item_id: string;
+            /**
+             * Not Opened
+             * @description Cited sources that could not be opened for you now (never named).
+             * @default 0
+             */
+            not_opened: number;
+            /**
+             * Not Used
+             * @description Cited sources sharing too little with the card's words to rest on (not listed).
+             * @default 0
+             */
+            not_used: number;
+            /**
+             * Repeated
+             * @description Cited sources repeating a passage already listed: a copy in another mailbox, or a reply quoting it.
+             * @default 0
+             */
+            repeated: number;
+            /**
+             * Why
+             * @description The preparer's recorded reasoning.
+             */
+            why?: string | null;
+        };
+        /**
          * ChartFile
          * @description A chart you were shown, to download as a file.
          */
@@ -8547,6 +9553,11 @@ export type components = {
              * @description The rows or hits the result held (``rows`` may show fewer).
              */
             records: number;
+            /**
+             * Result
+             * @description The result's own source handle (``sql://<id>``), which opens as how it was worked out.
+             */
+            result?: string | null;
             /** Rows */
             rows: (string | null)[][];
             /** @description The views the query reads and the filters it applies. */
@@ -8721,6 +9732,109 @@ export type components = {
             sources?: components["schemas"]["Source"][];
         };
         /**
+         * CurrencyAuditBucketModel
+         * @description Exact USD, CAD, and Functional CAD totals for one period.
+         */
+        CurrencyAuditBucketModel: {
+            /**
+             * Cad Amount
+             * @default 0
+             */
+            cad_amount: number;
+            /** Exchange Rate Applied */
+            exchange_rate_applied?: number | null;
+            /**
+             * Functional Cad
+             * @default 0
+             */
+            functional_cad: number;
+            /**
+             * Hidden Line Count
+             * @default 0
+             */
+            hidden_line_count: number;
+            /**
+             * Invoice Count
+             * @default 0
+             */
+            invoice_count: number;
+            /**
+             * Line Count
+             * @default 0
+             */
+            line_count: number;
+            /**
+             * Margin Cad
+             * @default 0
+             */
+            margin_cad: number;
+            /**
+             * Margin Functional Cad
+             * @default 0
+             */
+            margin_functional_cad: number;
+            /**
+             * Margin Missing Rate Usd
+             * @default 0
+             */
+            margin_missing_rate_usd: number;
+            /**
+             * Margin Usd
+             * @default 0
+             */
+            margin_usd: number;
+            /**
+             * Missing Rate Count
+             * @default 0
+             */
+            missing_rate_count: number;
+            /**
+             * Missing Rate Usd
+             * @default 0
+             */
+            missing_rate_usd: number;
+            /** Other Currency Totals */
+            other_currency_totals?: {
+                [key: string]: number;
+            };
+            /** Period */
+            period: string;
+            /**
+             * Rate Source
+             * @default not_applicable
+             */
+            rate_source: string;
+            /**
+             * Usd Amount
+             * @default 0
+             */
+            usd_amount: number;
+        };
+        /**
+         * CurrencyAuditResponse
+         * @description Response for ``GET /api/finance/currency-audit``.
+         */
+        CurrencyAuditResponse: {
+            /** As Of */
+            as_of: string;
+            /** Display Order */
+            display_order?: string[];
+            /** Months */
+            months?: components["schemas"]["CurrencyAuditBucketModel"][];
+            /**
+             * Pilot Excluded
+             * @default true
+             */
+            pilot_excluded: boolean;
+            /** Since */
+            since: string;
+            /** Until */
+            until: string;
+            /** Year */
+            year: number;
+            ytd: components["schemas"]["CurrencyAuditBucketModel"];
+        };
+        /**
          * CustomerAmount
          * @description A customer's total over a period, in one currency, from its own cited records.
          */
@@ -8747,7 +9861,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
         };
         /**
          * CustomerSummary
@@ -9441,6 +10555,11 @@ export type components = {
              */
             kind: string;
             /**
+             * No Link
+             * @description When there is no external_url: why no link into the original system exists (it still opens in the app).
+             */
+            no_link?: string | null;
+            /**
              * Open Url
              * @description In-app URL (/source?handle=...) to inspect the full original.
              */
@@ -9454,7 +10573,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
             /**
              * Title
              * @description Exact original subject, file name, record number/title, or page title.
@@ -9470,6 +10589,11 @@ export type components = {
              * @description Sender, author, organizer, vendor, or customer on the original item.
              */
             who?: string | null;
+            /**
+             * Why
+             * @description Why it is evidence: what the claim shares with it, or its role (the message a card is about, named in the answer).
+             */
+            why?: string | null;
         };
         /**
          * EvidenceTrail
@@ -9866,6 +10990,118 @@ export type components = {
             status: "new" | "accepted" | "fixed" | "wont_fix";
         };
         /**
+         * FileHit
+         * @description One file a reader may open (``/api/files``): a captured mail attachment or a SharePoint
+         *     file. ``open_url``: the app's page for it (its text, the records read from it, the file);
+         *     ``file_url``: the original itself (``/api/files/original``), shown inline when
+         *     ``viewable`` (a PDF or an image), else downloaded.
+         */
+        FileHit: {
+            /** At */
+            at?: string | null;
+            /** Content Type */
+            content_type?: string | null;
+            /**
+             * Context
+             * @description Distinguishing context label (parent email subject/sender, SharePoint folder, or linked record).
+             */
+            context?: string | null;
+            /** External Label */
+            external_label?: string | null;
+            /**
+             * External Url
+             * @description The parent email in Outlook, through the reader's own copy of it only.
+             */
+            external_url?: string | null;
+            /** File Url */
+            file_url: string;
+            /**
+             * Folder
+             * @description A SharePoint file's folder path.
+             */
+            folder?: string | null;
+            /** Handle */
+            handle: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "mail_attachment" | "sharepoint_file";
+            /** Name */
+            name: string;
+            /** Open Url */
+            open_url: string;
+            /**
+             * Original
+             * @description held: the file itself opens; text_only: only the text read from it was kept (its page shows it); unknown: not looked up.
+             * @default unknown
+             * @enum {string}
+             */
+            original: "held" | "text_only" | "unknown";
+            /**
+             * Sender
+             * @description Parent email sender for a mail attachment, when available.
+             */
+            sender?: string | null;
+            /** Size */
+            size?: number | null;
+            /**
+             * Subject
+             * @description Parent email subject for a mail attachment, when available.
+             */
+            subject?: string | null;
+            /** System */
+            system: string;
+            /**
+             * To
+             * @description Parent email recipients for a mail attachment, when read.
+             */
+            to?: string[];
+            /**
+             * Viewable
+             * @default false
+             */
+            viewable: boolean;
+        };
+        /**
+         * FileList
+         * @description A page of files a reader may open, newest first. ``more``/``next``: the next page's cursor
+         *     (every file the reader may open is reached by paging). ``total``: how many in all, said only
+         *     once every file was decided. ``status``: ok; partial (some files could not be checked and
+         *     are left out, ``why`` says so); invalid (the search needs a longer word, ``why``).
+         */
+        FileList: {
+            /**
+             * As Of
+             * @description A record's documents: when the copy of the record read here was last built.
+             */
+            as_of?: string | null;
+            /** Items */
+            items: components["schemas"]["FileHit"][];
+            /**
+             * More
+             * @default false
+             */
+            more: boolean;
+            /** Next */
+            next?: string | null;
+            /**
+             * Searched For
+             * @description A record's documents (``carrying``): the record's own number the files' text holds.
+             */
+            searched_for?: string | null;
+            /**
+             * Status
+             * @default ok
+             * @enum {string}
+             */
+            status: "ok" | "partial" | "invalid";
+            /** Total */
+            total?: number | null;
+            /** Why */
+            why?: string | null;
+        };
+        /**
          * FillCitation
          * @description Where a filled value was read: the record, its property and the source it came
          *     from (``open_url`` opens that source as you may read it).
@@ -10094,7 +11330,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
         };
         /**
          * GapList
@@ -10295,6 +11531,39 @@ export type components = {
             stale_since?: string | null;
         };
         /**
+         * HomeFit
+         * @description How Home starts for you, learned from what you work on (``operator_api.home_fit``):
+         *     your own Customize choices always win over it.
+         */
+        HomeFit: {
+            /**
+             * Basis
+             * @description company: the company view (owner, full reader, company-wide leader); work: cards picked from the records you acted on; none: no measured work, the standard start; unread: your work could not be read now, the standard start.
+             * @enum {string}
+             */
+            basis: "company" | "work" | "none" | "unread";
+            /**
+             * Counted At
+             * @description When that work was last counted (ISO).
+             */
+            counted_at?: string | null;
+            /**
+             * Measures
+             * @description Measure tile ids for the cards, in card order (basis work).
+             */
+            measures?: string[];
+            /**
+             * Window Days
+             * @description The window the work is read over, in days.
+             */
+            window_days: number;
+            /**
+             * Work
+             * @description The kinds of record you acted on that a measure is over, weightiest first.
+             */
+            work?: components["schemas"]["HomeWork"][];
+        };
+        /**
          * HomeItemStateRequest
          * @description Universal per-reader Home item state update (close/dismiss, snooze, or restore).
          */
@@ -10410,6 +11679,11 @@ export type components = {
              */
             facts?: string[];
             /**
+             * Group
+             * @description Where an Assist matter sits (operating.needs_rank): now, waiting (a nudge is due), later (not due yet), older (maybe done) or recurring (recurring tasks and notices); none for other sources.
+             */
+            group?: ("now" | "waiting" | "later" | "older" | "recurring") | null;
+            /**
              * Href
              * @description Where the item opens in the app.
              */
@@ -10468,6 +11742,11 @@ export type components = {
              */
             rank_reasons?: string[];
             /**
+             * Score
+             * @description The learned weight a matter in 'now' is ranked by (needs_rank.place).
+             */
+            score?: number | null;
+            /**
              * Section
              * @description Compact Home section this item groups into (financials or holds), if any.
              */
@@ -10476,7 +11755,7 @@ export type components = {
              * Source
              * @enum {string}
              */
-            source: "mail" | "teams" | "mc" | "planner" | "alerts" | "pos" | "feedback" | "gaps" | "system";
+            source: "mail" | "teams" | "mc" | "planner" | "alerts" | "pos" | "feedback" | "gaps" | "system" | "projects";
             /** Source Label */
             source_label: string;
             /**
@@ -10519,6 +11798,13 @@ export type components = {
         HomeNeedPart: {
             /** As Of */
             as_of?: string | null;
+            /** Horizon Basis */
+            horizon_basis?: string | null;
+            /**
+             * Horizon Days
+             * @description Work part only: the reader's learned horizon (needs_rank.profile).
+             */
+            horizon_days?: number | null;
             /** Label */
             label: string;
             /** Note */
@@ -10543,6 +11829,16 @@ export type components = {
             /** As Of */
             as_of?: string | null;
             /**
+             * Horizon Basis
+             * @description own: learned from the person's acted asks; everyone: too few of their own, measured over everyone's; none: no horizon on record.
+             */
+            horizon_basis?: string | null;
+            /**
+             * Horizon Days
+             * @description The time within which this person does 90% of what they act on, learned from their own replies (needs_rank.profile); a matter quiet for longer folds into older_items as maybe done.
+             */
+            horizon_days?: number | null;
+            /**
              * Items
              * @description The current main list.
              */
@@ -10550,8 +11846,19 @@ export type components = {
             /** Kinds */
             kinds?: components["schemas"]["HomeNeedFacet"][];
             /**
+             * Later Items
+             * @description Not due yet: waits before their nudge, tasks and promises due further ahead than the horizon; soonest first.
+             */
+            later_items?: components["schemas"]["HomeNeedItem"][];
+            /**
+             * Later Total
+             * @description Waits whose nudge is not due yet and tasks due beyond the horizon.
+             * @default 0
+             */
+            later_total: number;
+            /**
              * Older After Days
-             * @description Age threshold in days for the older fold.
+             * @description Age threshold in days for the older fold of alerts and late orders (matters fold by the person's own horizon_days).
              */
             older_after_days: number;
             /**
@@ -10573,6 +11880,17 @@ export type components = {
              * @description True when this screen's first read for this reader is still going on: nothing of it is shown yet (its lists are empty and its counts zero, never a finding); ask again shortly for the page.
              */
             reading?: boolean;
+            /**
+             * Recurring Items
+             * @description Recurring tasks (a title repeating on different dates) and notices (an ask sent by an app or as bulk mail), kept out of the main list, never dropped.
+             */
+            recurring_items?: components["schemas"]["HomeNeedItem"][];
+            /**
+             * Recurring Total
+             * @description Count of recurring task items.
+             * @default 0
+             */
+            recurring_total: number;
             /** Sources */
             sources?: components["schemas"]["HomeNeedFacet"][];
             /**
@@ -10595,6 +11913,32 @@ export type components = {
              * @description Why the status is not ok, in plain words.
              */
             why?: string | null;
+        };
+        /**
+         * HomeWork
+         * @description One kind of record a person worked on (Home's start is picked from these).
+         */
+        HomeWork: {
+            /**
+             * Name
+             * @description Its name in words.
+             */
+            name: string;
+            /**
+             * Records
+             * @description Distinct records of it they acted on in the window.
+             */
+            records: number;
+            /**
+             * Share
+             * @description That count's share of all the records they acted on.
+             */
+            share: number;
+            /**
+             * Type
+             * @description The record type.
+             */
+            type: string;
         };
         /**
          * ImpactCause
@@ -10934,6 +12278,8 @@ export type components = {
              * @description Charts you may be shown that you took off your dashboard (add one back from here).
              */
             hidden?: components["schemas"]["InsightInfo"][];
+            /** @description How your Home starts, from what you work on. */
+            home?: components["schemas"]["HomeFit"] | null;
             /** Items */
             items: components["schemas"]["InsightInfo"][];
             /**
@@ -11942,6 +13288,214 @@ export type components = {
             /** Templates */
             templates?: components["schemas"]["LearnedTemplate"][];
         };
+        /**
+         * LearningHealthResponse
+         * @description Response for ``GET /api/assist/learning-health``.
+         */
+        LearningHealthResponse: {
+            /** As Of */
+            as_of?: string | null;
+            /**
+             * Can View Company
+             * @default false
+             */
+            can_view_company: boolean;
+            metrics?: components["schemas"]["LearningScoreBucket"];
+            /** Not Measured Reasons */
+            not_measured_reasons?: string[];
+            /**
+             * People Measured
+             * @description Count of measured people (populated for company scope only).
+             */
+            people_measured?: number | null;
+            promotion_gate?: components["schemas"]["PromotionGateModel"];
+            routines?: components["schemas"]["RoutineHealthSummary"];
+            /** Schema Version */
+            schema_version?: string | null;
+            /**
+             * Scope
+             * @default me
+             * @enum {string}
+             */
+            scope: "me" | "company";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "not_measured";
+            /**
+             * Unmatched Real Acts
+             * @description Count of real acts not preceded by a prepared matter (company scope only).
+             */
+            unmatched_real_acts?: number | null;
+            /** Window Days */
+            window_days?: number | null;
+        };
+        /**
+         * LearningScoreBucket
+         * @description Measured action, recipient, anticipation, and judgement counts.
+         */
+        LearningScoreBucket: {
+            /** Accept Unchanged Rate */
+            accept_unchanged_rate?: number | null;
+            /**
+             * Accepted Unchanged
+             * @default 0
+             */
+            accepted_unchanged: number;
+            /**
+             * Anticipated Acts
+             * @default 0
+             */
+            anticipated_acts: number;
+            /** Anticipation Rate */
+            anticipation_rate?: number | null;
+            /**
+             * Anticipation Score
+             * @default 0 of 0
+             */
+            anticipation_score: string;
+            /**
+             * Edited
+             * @default 0
+             */
+            edited: number;
+            /**
+             * Judged Total
+             * @default 0
+             */
+            judged_total: number;
+            /**
+             * Kind Matched
+             * @default 0
+             */
+            kind_matched: number;
+            /**
+             * Kind Score
+             * @default 0 of 0
+             */
+            kind_score: string;
+            /**
+             * Kind Total
+             * @default 0
+             */
+            kind_total: number;
+            /**
+             * No Real Act Yet
+             * @default 0
+             */
+            no_real_act_yet: number;
+            /**
+             * Promotion Eligible
+             * @default false
+             */
+            promotion_eligible: boolean;
+            /**
+             * Real Acts
+             * @default 0
+             */
+            real_acts: number;
+            /**
+             * Recipient Matched
+             * @default 0
+             */
+            recipient_matched: number;
+            /**
+             * Recipient Score
+             * @default 0 of 0
+             */
+            recipient_score: string;
+            /**
+             * Recipient Total
+             * @default 0
+             */
+            recipient_total: number;
+            /**
+             * Rejected
+             * @default 0
+             */
+            rejected: number;
+        };
+        /** LifecyclePo */
+        LifecyclePo: {
+            /** Eta Date */
+            eta_date?: string | null;
+            /**
+             * Mine
+             * @default false
+             */
+            mine: boolean;
+            /** Open Url */
+            open_url: string;
+            /** Order Date */
+            order_date?: string | null;
+            /** Po Handle */
+            po_handle: string;
+            /** Po Number */
+            po_number: string;
+            /** Stage */
+            stage: string;
+            /** Status */
+            status: string;
+            /** Steps */
+            steps?: components["schemas"]["LifecycleStepView"][];
+            /** Supplier */
+            supplier: string;
+            /** Supplier Po Number */
+            supplier_po_number?: string | null;
+            /** Updates */
+            updates?: components["schemas"]["LifecycleUpdateView"][];
+        };
+        /** LifecycleStepView */
+        LifecycleStepView: {
+            /** Citations */
+            citations?: components["schemas"]["PurchasingEvidenceCitation"][];
+            /** Confidence */
+            confidence?: string | null;
+            /** Date */
+            date?: string | null;
+            /** Detail */
+            detail: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "recorded" | "found" | "missing";
+            /** Step */
+            step: string;
+        };
+        /** LifecycleUpdateView */
+        LifecycleUpdateView: {
+            /** Change */
+            change?: {
+                [key: string]: unknown;
+            };
+            /** Citations */
+            citations?: components["schemas"]["PurchasingEvidenceCitation"][];
+            /** Confidence */
+            confidence: string;
+            /** Flag */
+            flag?: string | null;
+            /** Key */
+            key: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "portal_po_update" | "bc_po_comment" | "flag";
+            /** Operation */
+            operation?: string | null;
+            /** Po Number */
+            po_number: string;
+            /** Reason */
+            reason: string;
+            /** Supplier */
+            supplier: string;
+            /** System */
+            system?: string | null;
+            /** Title */
+            title: string;
+        };
         /** LinkGroup */
         LinkGroup: {
             /**
@@ -12141,6 +13695,11 @@ export type components = {
              * @enum {string}
              */
             sign_in?: "microsoft" | "access_link" | "demo";
+            /**
+             * Team Leader
+             * @description The owner-open reader or a reader PLX_TEAM_LEADERS names: opens the Team page (every Team read is 403 for anyone else).
+             */
+            team_leader?: boolean;
             /** Tenant */
             tenant: string;
         };
@@ -12328,6 +13887,34 @@ export type components = {
             title?: string | null;
         };
         /**
+         * MeasureChecked
+         * @description The nightly number check's word on one measure (``operating.numbers_check``): trusted
+         *     only when its last run is current and every figure it compared for this measure matched
+         *     the database; anything else is not verified, with why.
+         */
+        MeasureChecked: {
+            /**
+             * Checked At
+             * @description When that check ran (ISO, UTC).
+             */
+            checked_at?: string | null;
+            /**
+             * Result
+             * @description For a measure that is not trusted: differs (a figure of this version differed from the database) or not_checked (no run, an old run, no check of this version, or a figure that could not be read).
+             */
+            result?: ("differs" | "not_checked") | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "trusted" | "not_verified";
+            /**
+             * Why
+             * @description In words: what the check found, or why there is no check.
+             */
+            why: string;
+        };
+        /**
          * MeasureCited
          * @description A named measure of the catalogue (``operating/measures.json``) an answer's figures
          *     rest on: what it counts, the team that owns the definition and its version (changes
@@ -12347,6 +13934,11 @@ export type components = {
             name: string;
             /** Owner */
             owner: string;
+            /**
+             * Period
+             * @description The time window the answer's run of it read, in words (a period and the date column it is read on, or 'now').
+             */
+            period?: string | null;
             /** Version */
             version: string;
         };
@@ -12361,6 +13953,8 @@ export type components = {
              * @description A question it answers, to try in Ask.
              */
             ask?: string | null;
+            /** @description What the nightly number check says of it now (absent: not asked). */
+            checked?: components["schemas"]["MeasureChecked"] | null;
             /**
              * Defined On
              * @description The day that version was set (ISO).
@@ -12402,6 +13996,11 @@ export type components = {
              * @description The governed SQL statement that computes this measure.
              */
             sql?: string | null;
+            /**
+             * Synonyms
+             * @description The words people use for the same figure ("sales" and "invoiced" are revenue).
+             */
+            synonyms?: string[];
             /**
              * Unit
              * @description money, count, quantity or percent.
@@ -12656,6 +14255,30 @@ export type components = {
              * @description Set when the server serves the last page it read for this same reader instead of reading it now: when that page was read (ISO). It is read again in the background.
              */
             stale_since?: string | null;
+        };
+        /** MyPosResponse */
+        MyPosResponse: {
+            /** As Of */
+            as_of: string;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Evaluated */
+            evaluated: number;
+            /** Events Status */
+            events_status: string;
+            /** Groups */
+            groups: {
+                [key: string]: components["schemas"]["LifecyclePo"][];
+            };
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "mine" | "all";
+            /** Updates */
+            updates: components["schemas"]["LifecycleUpdateView"][];
         };
         /**
          * MyWork
@@ -13039,6 +14662,8 @@ export type components = {
             status: components["schemas"]["ObjectStatus"];
             /** Summary */
             summary: string;
+            /** @description A supplier's purchase order counts and newest message (suppliers only). */
+            supplier?: components["schemas"]["SupplierSummary"] | null;
             /** Timeline */
             timeline?: components["schemas"]["TimelineEvent"][];
             /** @description A purchase order's lateness trail (how we know). */
@@ -13369,6 +14994,15 @@ export type components = {
             /** Reason */
             reason?: string | null;
         };
+        /** PoLifecycleResponse */
+        PoLifecycleResponse: {
+            /** As Of */
+            as_of: string;
+            /** Events Status */
+            events_status: string;
+            /** Items */
+            items: components["schemas"]["LifecyclePo"][];
+        };
         /** PoTrail */
         PoTrail: {
             /** Days Late */
@@ -13406,6 +15040,16 @@ export type components = {
              * @description The verdict and its rule in one sentence.
              */
             verdict?: string | null;
+        };
+        /** PrepareUpdatesRequest */
+        PrepareUpdatesRequest: {
+            /** Keys */
+            keys: string[];
+        };
+        /** PrepareUpdatesResponse */
+        PrepareUpdatesResponse: {
+            /** Results */
+            results: components["schemas"]["PreparedUpdateResult"][];
         };
         /**
          * PreparedAttachment
@@ -13497,6 +15141,15 @@ export type components = {
             system?: string | null;
             /** Target */
             target?: unknown;
+        };
+        /** PreparedUpdateResult */
+        PreparedUpdateResult: {
+            /** Error */
+            error?: string | null;
+            /** Key */
+            key: string;
+            /** Prepared Id */
+            prepared_id?: string | null;
         };
         /**
          * PreparedWrite
@@ -13797,6 +15450,804 @@ export type components = {
              */
             withheld_orders: number;
         };
+        /** ProjectBlocker */
+        ProjectBlocker: {
+            /** Count */
+            count: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "overdue" | "gate";
+            /** Label */
+            label: string;
+            /** Oldest Days */
+            oldest_days?: number | null;
+        };
+        /** ProjectClaimRequest */
+        ProjectClaimRequest: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Unclaim
+             * @default false
+             */
+            unclaim: boolean;
+        };
+        /** ProjectCommentEntry */
+        ProjectCommentEntry: {
+            /**
+             * At
+             * @default
+             */
+            at: string;
+            /**
+             * Author
+             * @default
+             */
+            author: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /**
+             * Id
+             * @default
+             */
+            id: string;
+            /** Mentions */
+            mentions?: string[];
+        };
+        /** ProjectCommentRequest */
+        ProjectCommentRequest: {
+            /** Body */
+            body: string;
+            /** Mentions */
+            mentions?: string[];
+        };
+        /** ProjectCreateRequest */
+        ProjectCreateRequest: {
+            /** Collaborators */
+            collaborators?: string[];
+            /** Due Date */
+            due_date?: string | null;
+            /** Linked Records */
+            linked_records?: components["schemas"]["ProjectLinkedRecord"][];
+            negotiation?: components["schemas"]["ProjectNegotiation"] | null;
+            /**
+             * Notes
+             * @default
+             */
+            notes: string;
+            /** Owner */
+            owner?: string | null;
+            /**
+             * Priority
+             * @default normal
+             * @enum {string}
+             */
+            priority: "high" | "normal" | "low";
+            /**
+             * Scope
+             * @default cross_team
+             * @enum {string}
+             */
+            scope: "company" | "cross_team" | "team_pool" | "personal";
+            /**
+             * Stage
+             * @default active
+             * @enum {string}
+             */
+            stage: "scoping" | "active" | "waiting" | "blocked" | "ready_to_ship" | "done";
+            /** Title */
+            title: string;
+            /** Value Cad */
+            value_cad?: number | null;
+            /** Value Usd */
+            value_usd?: number | null;
+            /**
+             * Waiting On
+             * @default
+             */
+            waiting_on: string;
+        };
+        /** ProjectDetail */
+        ProjectDetail: {
+            /** Done 7D */
+            done_7d?: components["schemas"]["ProjectTask"][];
+            /** Open Tasks */
+            open_tasks?: components["schemas"]["ProjectTask"][];
+            project: components["schemas"]["ProjectItem"];
+            /** Recurring */
+            recurring?: components["schemas"]["RecurringSeries"][];
+        };
+        /** ProjectHandoffEntry */
+        ProjectHandoffEntry: {
+            /**
+             * Actor
+             * @default
+             */
+            actor: string;
+            /**
+             * At
+             * @default
+             */
+            at: string;
+            /**
+             * From Owner
+             * @default
+             */
+            from_owner: string;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * To Owner
+             * @default
+             */
+            to_owner: string;
+        };
+        /** ProjectHandoffRequest */
+        ProjectHandoffRequest: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** To Email */
+            to_email: string;
+        };
+        /** ProjectItem */
+        ProjectItem: {
+            agent_lease?: components["schemas"]["AgentLease"];
+            /**
+             * Ball In Court
+             * @default
+             */
+            ball_in_court: string;
+            /**
+             * Ball Mine
+             * @default false
+             */
+            ball_mine: boolean;
+            /** Blockers */
+            blockers?: components["schemas"]["ProjectBlocker"][];
+            /** Collaborators */
+            collaborators?: string[];
+            /** Comments */
+            comments?: components["schemas"]["ProjectCommentEntry"][];
+            /** Due Date */
+            due_date?: string | null;
+            /** Handoff Log */
+            handoff_log?: components["schemas"]["ProjectHandoffEntry"][];
+            /** Health */
+            health?: string | null;
+            /** Id */
+            id: string;
+            /** Last Activity */
+            last_activity?: string | null;
+            /** Linked Records */
+            linked_records?: components["schemas"]["ProjectLinkedRecord"][];
+            measure?: components["schemas"]["ProjectMeasure"] | null;
+            /**
+             * Measure Note
+             * @default
+             */
+            measure_note: string;
+            /**
+             * Mine
+             * @description On this reader's plate (owner, assignee, ball, or their own item).
+             * @default false
+             */
+            mine: boolean;
+            negotiation?: components["schemas"]["ProjectNegotiation"] | null;
+            /**
+             * Notes
+             * @default
+             */
+            notes: string;
+            /**
+             * Open Label
+             * @default
+             */
+            open_label: string;
+            /** Open Url */
+            open_url?: string | null;
+            /**
+             * Owner
+             * @default
+             */
+            owner: string;
+            /**
+             * Passed To Me
+             * @description Passed to this reader and not yet taken up.
+             * @default false
+             */
+            passed_to_me: boolean;
+            /**
+             * Pool Status
+             * @default claimed
+             * @enum {string}
+             */
+            pool_status: "unclaimed" | "claimed";
+            /**
+             * Priority
+             * @default normal
+             * @enum {string}
+             */
+            priority: "high" | "normal" | "low";
+            /**
+             * Progress Pct
+             * @description Done over all tasks; None: no measure.
+             */
+            progress_pct?: number | null;
+            /**
+             * Scope
+             * @default cross_team
+             * @enum {string}
+             */
+            scope: "company" | "cross_team" | "team_pool" | "personal";
+            /**
+             * Source
+             * @default user
+             * @enum {string}
+             */
+            source: "mc" | "planner" | "user";
+            /**
+             * Stage
+             * @default active
+             * @enum {string}
+             */
+            stage: "scoping" | "active" | "waiting" | "blocked" | "ready_to_ship" | "done";
+            /** Threads */
+            threads?: components["schemas"]["ProjectThread"][];
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * @default
+             */
+            updated_at: string;
+            /** Value Cad */
+            value_cad?: number | null;
+            /** Value Usd */
+            value_usd?: number | null;
+            /**
+             * Waiting On
+             * @default
+             */
+            waiting_on: string;
+            /**
+             * Workbench Notes
+             * @default
+             */
+            workbench_notes: string;
+        };
+        /** ProjectLateIn */
+        ProjectLateIn: {
+            /** Count */
+            count: number;
+            /** Project */
+            project: string;
+        };
+        /** ProjectLeaseRequest */
+        ProjectLeaseRequest: {
+            /**
+             * Confirmed
+             * @description The person confirmed: an Assist job runs the model at a cost.
+             * @default false
+             */
+            confirmed: boolean;
+            /**
+             * Objective
+             * @default
+             */
+            objective: string;
+        };
+        /** ProjectLedger */
+        ProjectLedger: {
+            /** Jobs */
+            jobs?: components["schemas"]["ProjectLedgerRow"][];
+        };
+        /** ProjectLedgerRow */
+        ProjectLedgerRow: {
+            /** At */
+            at?: string | null;
+            /**
+             * By
+             * @default
+             */
+            by: string;
+            /** Inspect Url */
+            inspect_url?: string | null;
+            /**
+             * Mine
+             * @default false
+             */
+            mine: boolean;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Objective
+             * @default
+             */
+            objective: string;
+            /**
+             * Progress
+             * @default
+             */
+            progress: string;
+            /** Project Id */
+            project_id: string;
+            /** Project Title */
+            project_title: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "mc" | "planner" | "user";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "none" | "queued" | "running" | "stopping" | "stopped" | "finished" | "failed" | "missing";
+        };
+        /** ProjectLinkedRecord */
+        ProjectLinkedRecord: {
+            /**
+             * Handle
+             * @default
+             */
+            handle: string;
+            /**
+             * Label
+             * @default
+             */
+            label: string;
+            /**
+             * Object Id
+             * @default
+             */
+            object_id: string;
+            /**
+             * Object Type
+             * @default
+             */
+            object_type: string;
+            /**
+             * Open Url
+             * @default
+             */
+            open_url: string;
+            /**
+             * System
+             * @default
+             */
+            system: string;
+        };
+        /**
+         * ProjectMeasure
+         * @description Counted from the project's tasks in its system.
+         */
+        ProjectMeasure: {
+            /**
+             * Cancelled
+             * @default 0
+             */
+            cancelled: number;
+            /**
+             * Closed 7D
+             * @default 0
+             */
+            closed_7d: number;
+            /**
+             * Done
+             * @default 0
+             */
+            done: number;
+            /**
+             * Gated Tasks
+             * @default 0
+             */
+            gated_tasks: number;
+            /**
+             * Gates Pending
+             * @default 0
+             */
+            gates_pending: number;
+            /** Oldest Overdue Days */
+            oldest_overdue_days?: number | null;
+            /**
+             * Open
+             * @default 0
+             */
+            open: number;
+            /**
+             * Opened 7D
+             * @description None where the system records no creation time.
+             */
+            opened_7d?: number | null;
+            /**
+             * Overdue
+             * @default 0
+             */
+            overdue: number;
+            /** Progress Pct */
+            progress_pct?: number | null;
+            /**
+             * Recurring Series
+             * @description Repeating schedules, left out of every count above.
+             * @default 0
+             */
+            recurring_series: number;
+            /**
+             * Total
+             * @description Tasks not cancelled.
+             * @default 0
+             */
+            total: number;
+            /**
+             * Unknown State
+             * @description Tasks whose state the system gave no known value for.
+             * @default 0
+             */
+            unknown_state: number;
+        };
+        /** ProjectNegotiation */
+        ProjectNegotiation: {
+            /**
+             * Counterparty
+             * @default
+             */
+            counterparty: string;
+            /** Currency */
+            currency?: ("USD" | "CAD") | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Last Offer */
+            last_offer?: number | null;
+            /** Target Value */
+            target_value?: number | null;
+        };
+        /** ProjectOverdueAges */
+        ProjectOverdueAges: {
+            /**
+             * D7 30
+             * @default 0
+             */
+            d7_30: number;
+            /**
+             * Over 30D
+             * @default 0
+             */
+            over_30d: number;
+            /**
+             * Under 7D
+             * @default 0
+             */
+            under_7d: number;
+        };
+        /** ProjectPeople */
+        ProjectPeople: {
+            /** People */
+            people?: components["schemas"]["ProjectPerson"][];
+        };
+        /** ProjectPerson */
+        ProjectPerson: {
+            /** Email */
+            email: string;
+            /** Name */
+            name: string;
+        };
+        /** ProjectPersonLoad */
+        ProjectPersonLoad: {
+            /**
+             * Closed 7D
+             * @default 0
+             */
+            closed_7d: number;
+            /**
+             * Late In
+             * @description Where their past-due tasks are.
+             */
+            late_in?: components["schemas"]["ProjectLateIn"][];
+            /** Name */
+            name: string;
+            /**
+             * Open
+             * @default 0
+             */
+            open: number;
+            /**
+             * Overdue
+             * @default 0
+             */
+            overdue: number;
+        };
+        /** ProjectRecurringSeries */
+        ProjectRecurringSeries: {
+            /**
+             * Behind
+             * @description Occurrences past due that nobody closed.
+             * @default 0
+             */
+            behind: number;
+            /**
+             * Cadence
+             * @default
+             */
+            cadence: string;
+            /** Last Done */
+            last_done?: string | null;
+            /** Next Due */
+            next_due?: string | null;
+            /**
+             * Occurrences
+             * @default 0
+             */
+            occurrences: number;
+            /** Open Url */
+            open_url?: string | null;
+            /** People */
+            people?: string[];
+            /** Project */
+            project: string;
+            /** Project Id */
+            project_id: string;
+            /** Title */
+            title: string;
+        };
+        /** ProjectRoadmapResponse */
+        ProjectRoadmapResponse: {
+            /**
+             * As Of
+             * @default
+             */
+            as_of: string;
+            counts?: components["schemas"]["ProjectScopeCounts"];
+            /** Items */
+            items?: components["schemas"]["ProjectItem"][];
+            /** Parts */
+            parts?: components["schemas"]["ProjectSourcePart"][];
+            /** Source Counts */
+            source_counts?: {
+                [key: string]: number;
+            };
+            summary?: components["schemas"]["ProjectRoadmapSummary"];
+        };
+        /** ProjectRoadmapSummary */
+        ProjectRoadmapSummary: {
+            /**
+             * Active Projects
+             * @default 0
+             */
+            active_projects: number;
+            /**
+             * Blocked
+             * @default 0
+             */
+            blocked: number;
+            /**
+             * Gates Pending
+             * @default 0
+             */
+            gates_pending: number;
+            overdue_by_age?: components["schemas"]["ProjectOverdueAges"];
+            /**
+             * Passed To Me
+             * @default 0
+             */
+            passed_to_me: number;
+            /** People */
+            people?: components["schemas"]["ProjectPersonLoad"][];
+            /**
+             * Projects
+             * @default 0
+             */
+            projects: number;
+            /** Recurring */
+            recurring?: components["schemas"]["ProjectRecurringSeries"][];
+            /**
+             * Tasks Closed 7D
+             * @default 0
+             */
+            tasks_closed_7d: number;
+            /**
+             * Tasks Open
+             * @default 0
+             */
+            tasks_open: number;
+            /** Tasks Opened 7D */
+            tasks_opened_7d?: number | null;
+            /**
+             * Tasks Opened 7D Note
+             * @default
+             */
+            tasks_opened_7d_note: string;
+            /**
+             * With Agent Job
+             * @default 0
+             */
+            with_agent_job: number;
+        };
+        /** ProjectScopeCounts */
+        ProjectScopeCounts: {
+            /**
+             * All
+             * @default 0
+             */
+            all: number;
+            /**
+             * Company
+             * @default 0
+             */
+            company: number;
+            /**
+             * Cross Team
+             * @default 0
+             */
+            cross_team: number;
+            /**
+             * Personal
+             * @default 0
+             */
+            personal: number;
+            /**
+             * Team Pool
+             * @default 0
+             */
+            team_pool: number;
+            /**
+             * Unclaimed Pool
+             * @default 0
+             */
+            unclaimed_pool: number;
+        };
+        /** ProjectSourcePart */
+        ProjectSourcePart: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Projects
+             * @default 0
+             */
+            projects: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "mc" | "planner";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "failed" | "off";
+            /**
+             * Tasks
+             * @default 0
+             */
+            tasks: number;
+            /**
+             * Unplaced Tasks
+             * @default 0
+             */
+            unplaced_tasks: number;
+        };
+        /** ProjectTask */
+        ProjectTask: {
+            /** Assignee */
+            assignee?: string | null;
+            /** Bucket */
+            bucket?: string | null;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Due */
+            due?: string | null;
+            /**
+             * Gates Pending
+             * @default 0
+             */
+            gates_pending: number;
+            /** Id */
+            id: string;
+            /** Open */
+            open: boolean;
+            /** Open Url */
+            open_url?: string | null;
+            /**
+             * Overdue
+             * @default false
+             */
+            overdue: boolean;
+            /** State */
+            state: string;
+            /** Title */
+            title: string;
+        };
+        /** ProjectThread */
+        ProjectThread: {
+            /**
+             * Added By
+             * @default
+             */
+            added_by: string;
+            /** At */
+            at?: string | null;
+            /**
+             * Handle
+             * @description Shown only to the person who linked it.
+             * @default
+             */
+            handle: string;
+            /**
+             * Mine
+             * @default false
+             */
+            mine: boolean;
+            /**
+             * Subject
+             * @description Shown only to the person who linked it.
+             * @default
+             */
+            subject: string;
+        };
+        /** ProjectThreadRequest */
+        ProjectThreadRequest: {
+            /** Handle */
+            handle: string;
+            /**
+             * Subject
+             * @default
+             */
+            subject: string;
+            /**
+             * Unlink
+             * @default false
+             */
+            unlink: boolean;
+        };
+        /** ProjectUpdateRequest */
+        ProjectUpdateRequest: {
+            /** Collaborators */
+            collaborators?: string[] | null;
+            /** Due Date */
+            due_date?: string | null;
+            /** Linked Records */
+            linked_records?: components["schemas"]["ProjectLinkedRecord"][] | null;
+            negotiation?: components["schemas"]["ProjectNegotiation"] | null;
+            /** Notes */
+            notes?: string | null;
+            /** Owner */
+            owner?: string | null;
+            /** Pool Status */
+            pool_status?: ("unclaimed" | "claimed") | null;
+            /** Priority */
+            priority?: ("high" | "normal" | "low") | null;
+            /** Scope */
+            scope?: ("company" | "cross_team" | "team_pool" | "personal") | null;
+            /** Stage */
+            stage?: ("scoping" | "active" | "waiting" | "blocked" | "ready_to_ship" | "done") | null;
+            /** Title */
+            title?: string | null;
+            /** Value Cad */
+            value_cad?: number | null;
+            /** Value Usd */
+            value_usd?: number | null;
+            /** Waiting On */
+            waiting_on?: string | null;
+        };
         /**
          * PromiseLine
          * @description One order line the supplier promised its own date, matched on firm evidence (the
@@ -13824,6 +16275,40 @@ export type components = {
              * @enum {string}
              */
             state: "late" | "on_time" | "not_due" | "received" | "undetermined" | "not_judged";
+        };
+        /**
+         * PromotionGateModel
+         * @description Honest promotion gate progress (>= 15 judged & >= 90% accept-unchanged).
+         */
+        PromotionGateModel: {
+            /** Accept Unchanged Rate */
+            accept_unchanged_rate?: number | null;
+            /**
+             * Eligible
+             * @default false
+             */
+            eligible: boolean;
+            /**
+             * Judged Total
+             * @default 0
+             */
+            judged_total: number;
+            /**
+             * Min Accept Rate
+             * @default 0.9
+             */
+            min_accept_rate: number;
+            /**
+             * Min Judged
+             * @default 15
+             */
+            min_judged: number;
+            /**
+             * Mode
+             * @default shadow
+             * @enum {string}
+             */
+            mode: "shadow" | "evaluating" | "eligible";
         };
         /**
          * Proposal
@@ -13903,9 +16388,161 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
             /** Why */
             why: string;
+        };
+        /** PurchasingActionDraft */
+        PurchasingActionDraft: {
+            /** Action Kind */
+            action_kind: string;
+            /** Editable Fields */
+            editable_fields?: {
+                [key: string]: unknown;
+            };
+            /** Missing Fields */
+            missing_fields?: string[];
+            /** Recommended Step */
+            recommended_step: string;
+            /**
+             * Requires Confirmation
+             * @default true
+             */
+            requires_confirmation: boolean;
+            /** Template Id */
+            template_id?: string | null;
+        };
+        /** PurchasingEvidenceCitation */
+        PurchasingEvidenceCitation: {
+            /** Date */
+            date?: string | null;
+            /** Handle */
+            handle: string;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label: string;
+            /** Open Url */
+            open_url: string;
+            /** Snippet */
+            snippet?: string | null;
+            /** System */
+            system?: string | null;
+        };
+        /** PurchasingPipelineException */
+        PurchasingPipelineException: {
+            /** Citations */
+            citations?: components["schemas"]["PurchasingEvidenceCitation"][];
+            draft: components["schemas"]["PurchasingActionDraft"];
+            /** Exception Kind */
+            exception_kind: string;
+            /** Recommended Next Step */
+            recommended_next_step: string;
+            /** Severity */
+            severity: string;
+            /** Why */
+            why: string;
+        };
+        /** PurchasingPipelineItem */
+        PurchasingPipelineItem: {
+            /** Bol Number */
+            bol_number?: string | null;
+            /** Carrier */
+            carrier?: string | null;
+            /** Citations */
+            citations?: components["schemas"]["PurchasingEvidenceCitation"][];
+            /** Days Overdue */
+            days_overdue?: number | null;
+            draft_followup?: components["schemas"]["PurchasingActionDraft"] | null;
+            /** Eta Date */
+            eta_date?: string | null;
+            /** Eta Source */
+            eta_source?: string | null;
+            /** Exception Details */
+            exception_details?: components["schemas"]["PurchasingPipelineException"][];
+            /** Exceptions */
+            exceptions?: string[];
+            /** Invoice Numbers */
+            invoice_numbers?: string[];
+            /** Open Url */
+            open_url: string;
+            /** Order Date */
+            order_date?: string | null;
+            /** Ordered Qty */
+            ordered_qty?: string | null;
+            /** Po Handle */
+            po_handle: string;
+            /** Po Number */
+            po_number: string;
+            /**
+             * Pod Status
+             * @enum {string}
+             */
+            pod_status: "received" | "missing" | "pending";
+            /** Receipt Gap Qty */
+            receipt_gap_qty?: string | null;
+            /** Receipt Numbers */
+            receipt_numbers?: string[];
+            /**
+             * Receipt Status
+             * @enum {string}
+             */
+            receipt_status: "posted" | "short" | "missing" | "pending";
+            /** Received Qty */
+            received_qty?: string | null;
+            /** Recommended Next Step */
+            recommended_next_step?: string | null;
+            /** Requested Date */
+            requested_date?: string | null;
+            /** Stage */
+            stage: string;
+            /** Stage Index */
+            stage_index: number;
+            /** Stage Timestamps */
+            stage_timestamps?: {
+                [key: string]: string | null;
+            };
+            /** Status */
+            status: string;
+            /** Supplier */
+            supplier: string;
+            /** Supplier Handle */
+            supplier_handle?: string | null;
+            /** Supplier Po Number */
+            supplier_po_number?: string | null;
+            /** Tracking Number */
+            tracking_number?: string | null;
+            /** Why */
+            why?: string | null;
+        };
+        /** PurchasingPipelineResponse */
+        PurchasingPipelineResponse: {
+            /** Has More */
+            has_more: boolean;
+            /** Items */
+            items: components["schemas"]["PurchasingPipelineItem"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            summary: components["schemas"]["PurchasingPipelineSummary"];
+            /** Total */
+            total: number;
+        };
+        /** PurchasingPipelineSummary */
+        PurchasingPipelineSummary: {
+            /** As Of */
+            as_of: string;
+            /** Exceptions */
+            exceptions: {
+                [key: string]: number;
+            };
+            /** Stages */
+            stages: {
+                [key: string]: number;
+            };
+            /** Total Evaluated */
+            total_evaluated: number;
         };
         /** QueryFilter */
         QueryFilter: {
@@ -13942,6 +16579,43 @@ export type components = {
              * @description The business views it reads.
              */
             views: string[];
+        };
+        /** QuoteChangeBody */
+        QuoteChangeBody: {
+            /** Changes */
+            changes: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** QuoteFinishBody */
+        QuoteFinishBody: {
+            /**
+             * Bc Customer
+             * @default
+             */
+            bc_customer: string;
+            /** To */
+            to?: string[];
+        };
+        /** QuoteStartBody */
+        QuoteStartBody: {
+            /** Currency */
+            currency?: string | null;
+            /** Customer */
+            customer: string;
+            /** Options */
+            options?: string[];
+            /** Product */
+            product: string;
+            /** Quantity */
+            quantity?: number | null;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+            /** Tiers */
+            tiers?: number[];
         };
         /** RecentQuestion */
         RecentQuestion: {
@@ -14330,6 +17004,38 @@ export type components = {
             text: string;
         };
         /**
+         * RecurringSeries
+         * @description One repeating schedule (the same title on different dates), not a count of late tasks.
+         */
+        RecurringSeries: {
+            /**
+             * Behind
+             * @description Occurrences past due that nobody closed.
+             * @default 0
+             */
+            behind: number;
+            /**
+             * Cadence
+             * @default
+             */
+            cadence: string;
+            /** Last Done */
+            last_done?: string | null;
+            /** Next Due */
+            next_due?: string | null;
+            /**
+             * Occurrences
+             * @default 0
+             */
+            occurrences: number;
+            /** Open Url */
+            open_url?: string | null;
+            /** People */
+            people?: string[];
+            /** Title */
+            title: string;
+        };
+        /**
          * ReleaseEvent
          * @description The API code serving this stream; a page from another release reloads itself.
          */
@@ -14456,6 +17162,629 @@ export type components = {
             writes: 0;
         };
         /**
+         * RoutineHealthSummary
+         * @description Read-only summary of mined routines from ``assist.routines``.
+         */
+        RoutineHealthSummary: {
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /**
+             * Chain Count
+             * @default 0
+             */
+            chain_count: number;
+            /**
+             * Clock Count
+             * @default 0
+             */
+            clock_count: number;
+            /**
+             * Promoted Count
+             * @default 0
+             */
+            promoted_count: number;
+            /**
+             * Total Candidates
+             * @default 0
+             */
+            total_candidates: number;
+        };
+        /** ScheduleAreaSummary */
+        ScheduleAreaSummary: {
+            /** Area Id */
+            area_id: string;
+            /**
+             * Area Kind
+             * @enum {string}
+             */
+            area_kind: "department" | "planner_plan" | "mc_project";
+            /** Area Name */
+            area_name: string;
+            /** Closed 7D */
+            closed_7d?: number | null;
+            /** Median Wait Days */
+            median_wait_days?: number | null;
+            /** Note */
+            note?: string | null;
+            /** Oldest Blocker Days */
+            oldest_blocker_days?: number | null;
+            /** Open Blockers */
+            open_blockers: number;
+            /** Open Url */
+            open_url?: string | null;
+            /** Opened 7D */
+            opened_7d?: number | null;
+        };
+        /** ScheduleBlockerItem */
+        ScheduleBlockerItem: {
+            /** Age Days */
+            age_days?: number | null;
+            /** Area */
+            area?: string | null;
+            /** Blocker Id */
+            blocker_id: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "qc_hold" | "late_order" | "material_po" | "waiting_on_people" | "overdue_task";
+            /** Currency */
+            currency?: string | null;
+            /** Due Date */
+            due_date?: string | null;
+            /** External Label */
+            external_label?: string | null;
+            /** External Url */
+            external_url?: string | null;
+            /** Handle */
+            handle?: string | null;
+            /** Impact */
+            impact?: string | null;
+            /** Kind */
+            kind?: string | null;
+            /** Last Activity */
+            last_activity?: string | null;
+            /** Open Url */
+            open_url: string;
+            /** Owner Department */
+            owner_department?: string | null;
+            /** Owner Name */
+            owner_name?: string | null;
+            /**
+             * Production
+             * @default false
+             */
+            production: boolean;
+            /** Record Label */
+            record_label: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "critical" | "high" | "medium";
+            /**
+             * Stale
+             * @default false
+             */
+            stale: boolean;
+            /** State */
+            state?: string | null;
+            /** System */
+            system: string;
+            /** Title */
+            title: string;
+            /** Value */
+            value?: string | null;
+            /** Why */
+            why: string;
+        };
+        /** ScheduleBlockerSummary */
+        ScheduleBlockerSummary: {
+            /** By Category */
+            by_category?: {
+                [key: string]: number;
+            };
+            /**
+             * Matters Measured
+             * @default true
+             */
+            matters_measured: boolean;
+            /** Matters Note */
+            matters_note?: string | null;
+            /** Median Wait Days */
+            median_wait_days?: number | null;
+            /** Oldest Blocker Days */
+            oldest_blocker_days?: number | null;
+            /**
+             * Production Blockers
+             * @default 0
+             */
+            production_blockers: number;
+            /** Production Departments */
+            production_departments?: string[];
+            /**
+             * Stale After Days
+             * @default 60
+             */
+            stale_after_days: number;
+            /**
+             * Stale Blockers
+             * @default 0
+             */
+            stale_blockers: number;
+            /** Stale By Category */
+            stale_by_category?: {
+                [key: string]: number;
+            };
+            /** Total Blockers */
+            total_blockers: number;
+        };
+        /** ScheduleInbound */
+        ScheduleInbound: {
+            /** Due In Window */
+            due_in_window: number;
+            /** Late */
+            late: number;
+            /** No Date */
+            no_date: number;
+            /** No Date Active */
+            no_date_active: number;
+            /** Note */
+            note?: string | null;
+            /** Open Pos */
+            open_pos: number;
+            /** Pos */
+            pos?: components["schemas"]["ScheduleInboundPo"][];
+            /** Receipts */
+            receipts?: components["schemas"]["ScheduleInboundReceipt"][];
+            /** Received 7D */
+            received_7d: number;
+        };
+        /** ScheduleInboundPo */
+        ScheduleInboundPo: {
+            /** Currency */
+            currency?: string | null;
+            /** Days To Expected */
+            days_to_expected?: number | null;
+            /** Expected Basis */
+            expected_basis?: string | null;
+            /** Expected Date */
+            expected_date?: string | null;
+            /** Handle */
+            handle?: string | null;
+            /** Late */
+            late: boolean;
+            /** Open Url */
+            open_url: string;
+            /** Order Date */
+            order_date?: string | null;
+            /** Po Number */
+            po_number: string;
+            /** Purchaser */
+            purchaser?: string | null;
+            /** Stale */
+            stale: boolean;
+            /** Supplier */
+            supplier: string;
+            /** Value */
+            value?: string | null;
+        };
+        /** ScheduleInboundReceipt */
+        ScheduleInboundReceipt: {
+            /** Handle */
+            handle?: string | null;
+            /** Open Url */
+            open_url: string;
+            /** Po Number */
+            po_number?: string | null;
+            /** Receipt Number */
+            receipt_number: string;
+            /** Received Date */
+            received_date?: string | null;
+            /** Supplier */
+            supplier?: string | null;
+            /** System */
+            system: string;
+        };
+        /** ScheduleLateLeftOut */
+        ScheduleLateLeftOut: {
+            /** N */
+            n?: number | null;
+            /** Parameter */
+            parameter: string;
+            /** Says */
+            says: string;
+        };
+        /** ScheduleOpenBacklog */
+        ScheduleOpenBacklog: {
+            /**
+             * Active Count
+             * @default 0
+             */
+            active_count: number;
+            /** Applied Usd To Cad Rate */
+            applied_usd_to_cad_rate?: string | null;
+            /** Cad Amount */
+            cad_amount?: string | null;
+            /** Cad Order Count */
+            cad_order_count: number;
+            /**
+             * Due Soon Count
+             * @default 0
+             */
+            due_soon_count: number;
+            /** Functional Cad Amount */
+            functional_cad_amount?: string | null;
+            /**
+             * Functional Currency
+             * @default CAD
+             */
+            functional_currency: string;
+            /** Fx Rate As Of */
+            fx_rate_as_of?: string | null;
+            /** Fx Rate Source */
+            fx_rate_source?: string | null;
+            /**
+             * Late Active Count
+             * @description Late sales orders: the catalogue measure late_orders, the figure Home and Insights show (None: it could not be read now).
+             */
+            late_active_count?: number | null;
+            /** Late Definition */
+            late_definition?: string | null;
+            /**
+             * Late Left Out
+             * @description What that measure leaves out, each in its own words with its count (n None: not counted).
+             */
+            late_left_out?: components["schemas"]["ScheduleLateLeftOut"][];
+            /** Live Orders Count */
+            live_orders_count: number;
+            /** Missing Fx Rate Order Count */
+            missing_fx_rate_order_count: number;
+            /** Missing Required Date Count */
+            missing_required_date_count: number;
+            /** Missing Value Or Currency Count */
+            missing_value_or_currency_count: number;
+            /** Note */
+            note?: string | null;
+            /** Nothing Outstanding Count */
+            nothing_outstanding_count: number;
+            /** Open Orders Count */
+            open_orders_count: number;
+            /** Other Currency Order Count */
+            other_currency_order_count: number;
+            /** Past Required Date Count */
+            past_required_date_count: number;
+            /** Stale Orders Count */
+            stale_orders_count: number;
+            /**
+             * To Ship Count
+             * @default 0
+             */
+            to_ship_count: number;
+            /**
+             * Undated Active Count
+             * @default 0
+             */
+            undated_active_count: number;
+            /** Undated Reason */
+            undated_reason?: string | null;
+            /** Usd Amount */
+            usd_amount?: string | null;
+            /** Usd Order Count */
+            usd_order_count: number;
+        };
+        /** ScheduleOrderAtRisk */
+        ScheduleOrderAtRisk: {
+            /** Currency */
+            currency?: string | null;
+            /** Customer */
+            customer: string;
+            /** Days */
+            days?: number | null;
+            /** External Url */
+            external_url?: string | null;
+            /** Handle */
+            handle?: string | null;
+            /** Last Activity */
+            last_activity?: string | null;
+            /** Open Url */
+            open_url: string;
+            /** Order Date */
+            order_date?: string | null;
+            /** Order Number */
+            order_number: string;
+            /** Required Date */
+            required_date?: string | null;
+            /**
+             * Risk
+             * @enum {string}
+             */
+            risk: "late" | "due_soon" | "undated";
+            /** Salesperson */
+            salesperson?: string | null;
+            /** Stale */
+            stale: boolean;
+            /** Value */
+            value?: string | null;
+            /** Why */
+            why: string;
+        };
+        /** ScheduleOverviewResponse */
+        ScheduleOverviewResponse: {
+            /** Areas */
+            areas?: components["schemas"]["ScheduleAreaSummary"][];
+            /** As Of */
+            as_of: string;
+            blocker_summary: components["schemas"]["ScheduleBlockerSummary"];
+            /** Blockers */
+            blockers?: components["schemas"]["ScheduleBlockerItem"][];
+            /** Data Notes */
+            data_notes?: string[];
+            /**
+             * Group
+             * @default active
+             * @enum {string}
+             */
+            group: "active" | "stale";
+            /** Has More */
+            has_more: boolean;
+            inbound?: components["schemas"]["ScheduleInbound"] | null;
+            /** Limit */
+            limit: number;
+            /** Mc Goals Url */
+            mc_goals_url: string;
+            /** Offset */
+            offset: number;
+            open_backlog: components["schemas"]["ScheduleOpenBacklog"];
+            /** Orders */
+            orders?: components["schemas"]["ScheduleOrderAtRisk"][];
+            /**
+             * Orders Total
+             * @default 0
+             */
+            orders_total: number;
+            /** Qc Holds */
+            qc_holds?: components["schemas"]["ScheduleQcHold"][];
+            run_summary?: components["schemas"]["ScheduleRunSummary"] | null;
+            /** Runs */
+            runs?: components["schemas"]["ScheduleRun"][];
+            throughput: components["schemas"]["ScheduleThroughput"];
+            /** Total */
+            total: number;
+        };
+        /** ScheduleProductionProgress */
+        ScheduleProductionProgress: {
+            /** Batches Made 7D */
+            batches_made_7d?: number | null;
+            /** Batches Made Prior 7D */
+            batches_made_prior_7d?: number | null;
+            /** Note */
+            note?: string | null;
+            /** Orders Shipped 7D */
+            orders_shipped_7d?: number | null;
+            /** Orders Shipped Prior 7D */
+            orders_shipped_prior_7d?: number | null;
+            /** Receipts 7D */
+            receipts_7d?: number | null;
+            /** Receipts Prior 7D */
+            receipts_prior_7d?: number | null;
+            /** Runs Done 7D */
+            runs_done_7d?: number | null;
+            /** Runs Done Prior 7D */
+            runs_done_prior_7d?: number | null;
+            /** Shipments 7D */
+            shipments_7d?: number | null;
+            /** Shipments Prior 7D */
+            shipments_prior_7d?: number | null;
+        };
+        /** ScheduleProductionSnapshot */
+        ScheduleProductionSnapshot: {
+            /** Active Holds */
+            active_holds?: number | null;
+            /** By Status */
+            by_status?: {
+                [key: string]: number;
+            };
+            /** Note */
+            note?: string | null;
+            /** Older Holds */
+            older_holds?: number | null;
+            /** Open Batches */
+            open_batches?: number | null;
+            /** Stale Unmade Batches */
+            stale_unmade_batches?: number | null;
+        };
+        /** ScheduleQcHold */
+        ScheduleQcHold: {
+            /** Batch Code */
+            batch_code: string;
+            /** Blocked Orders */
+            blocked_orders?: string[];
+            /** Checked By */
+            checked_by?: string | null;
+            /** Days Waiting */
+            days_waiting?: number | null;
+            /** Handle */
+            handle?: string | null;
+            /** Made Date */
+            made_date?: string | null;
+            /** Open Url */
+            open_url: string;
+            /** Order Ref */
+            order_ref?: string | null;
+            /** Product */
+            product?: string | null;
+            /** Stale */
+            stale: boolean;
+            /** Tested By */
+            tested_by?: string | null;
+            /** Waiting Runs */
+            waiting_runs?: string[];
+        };
+        /** ScheduleRun */
+        ScheduleRun: {
+            /** Batch Code */
+            batch_code?: string | null;
+            /** Checks */
+            checks?: components["schemas"]["ScheduleRunCheck"][];
+            /** Code */
+            code: string;
+            /** Days Behind */
+            days_behind?: number | null;
+            /** Handle */
+            handle?: string | null;
+            /** Item Code */
+            item_code?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "fill_pack" | "bulk";
+            /** Made */
+            made: boolean;
+            /** Made Date */
+            made_date?: string | null;
+            /** Open Url */
+            open_url: string;
+            /** Order Ref */
+            order_ref?: string | null;
+            /** Product */
+            product?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Scheduled Date */
+            scheduled_date: string;
+            /** Status */
+            status: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "done" | "ready" | "waiting" | "blocked" | "unchecked";
+            /** Verdict Label */
+            verdict_label: string;
+            /** Waiting Runs */
+            waiting_runs?: string[];
+            /**
+             * Week
+             * @enum {string}
+             */
+            week: "behind" | "this" | "next";
+        };
+        /** ScheduleRunCheck */
+        ScheduleRunCheck: {
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "bulk" | "qc" | "materials";
+            /** Label */
+            label: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "wait" | "blocked" | "unknown";
+        };
+        /** ScheduleRunSummary */
+        ScheduleRunSummary: {
+            /** Behind */
+            behind: number;
+            /** Materials Recorded */
+            materials_recorded: number;
+            /** Materials Runs */
+            materials_runs: number;
+            /** Next Week */
+            next_week: number;
+            /** Next Week End */
+            next_week_end: string;
+            /** Note */
+            note?: string | null;
+            /**
+             * Older Unmade
+             * @default 0
+             */
+            older_unmade: number;
+            /**
+             * Replanned
+             * @default 0
+             */
+            replanned: number;
+            /** This Week */
+            this_week: number;
+            /** This Week Blocked */
+            this_week_blocked: number;
+            /** This Week Done */
+            this_week_done: number;
+            /** This Week Ready */
+            this_week_ready: number;
+            /** This Week Unchecked */
+            this_week_unchecked: number;
+            /** This Week Waiting */
+            this_week_waiting: number;
+            /** Week End */
+            week_end: string;
+            /** Week Start */
+            week_start: string;
+        };
+        /** ScheduleSalesOrderThroughput */
+        ScheduleSalesOrderThroughput: {
+            /** Closed 7D */
+            closed_7d?: number | null;
+            /** Closed Prior 7D */
+            closed_prior_7d?: number | null;
+            /** Note */
+            note?: string | null;
+            /** Opened 7D */
+            opened_7d?: number | null;
+            /** Opened Prior 7D */
+            opened_prior_7d?: number | null;
+        };
+        /** ScheduleTaskThroughput */
+        ScheduleTaskThroughput: {
+            /** Closed 7D */
+            closed_7d?: number | null;
+            /** Closed Prior 7D */
+            closed_prior_7d?: number | null;
+            /** Mc Closed 7D */
+            mc_closed_7d?: number | null;
+            /** Mc Closed Prior 7D */
+            mc_closed_prior_7d?: number | null;
+            /** Mc Opened 7D */
+            mc_opened_7d?: number | null;
+            /** Mc Opened Prior 7D */
+            mc_opened_prior_7d?: number | null;
+            /** Note */
+            note?: string | null;
+            /** Opened 7D */
+            opened_7d?: number | null;
+            /** Opened Prior 7D */
+            opened_prior_7d?: number | null;
+            /** Planner Closed 7D */
+            planner_closed_7d?: number | null;
+            /** Planner Closed Prior 7D */
+            planner_closed_prior_7d?: number | null;
+            /** Planner Opened 7D */
+            planner_opened_7d?: number | null;
+            /** Planner Opened Prior 7D */
+            planner_opened_prior_7d?: number | null;
+        };
+        /** ScheduleThroughput */
+        ScheduleThroughput: {
+            production: components["schemas"]["ScheduleProductionSnapshot"];
+            progress?: components["schemas"]["ScheduleProductionProgress"];
+            sales_orders: components["schemas"]["ScheduleSalesOrderThroughput"];
+            tasks: components["schemas"]["ScheduleTaskThroughput"];
+            /**
+             * Window Days
+             * @default 7
+             */
+            window_days: number;
+        };
+        /**
          * Sidebar
          * @description The sidebar's numbers on every page, small and kept per reader (never Home's lists):
          *     how many late purchase orders this reader may see and the suppliers with the most.
@@ -14545,7 +17874,132 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+        };
+        /**
+         * SourceQuery
+         * @description How a figure an answer cites (a ``sql://`` result) was worked out, for a business
+         *     reader: what was read and kept, in words; the result; and the records behind it, each
+         *     opening in its own system. ``statement`` is the SQL itself (the app shows it to
+         *     Advanced readers only, as Insights does).
+         */
+        SourceQuery: {
+            /**
+             * About
+             * @description What the answer read, in plain words.
+             */
+            about: string;
+            /**
+             * Answered At
+             * @description When the answer read it.
+             */
+            answered_at: string;
+            /** Columns */
+            columns: string[];
+            /**
+             * Conditions
+             * @description Each condition it keeps rows by, in words.
+             */
+            conditions: string[];
+            /** Grouped By */
+            grouped_by?: string[];
+            /**
+             * Measure
+             * @description The agreed measure it uses and its definition.
+             */
+            measure?: string | null;
+            /**
+             * Reads
+             * @description The business records it reads, in words.
+             */
+            reads: string[];
+            /** Records */
+            records?: components["schemas"]["SourceQueryRecord"][];
+            /**
+             * Records By Line
+             * @description The records are lines, not documents.
+             */
+            records_by_line?: boolean;
+            /** Records Columns */
+            records_columns?: string[];
+            /**
+             * Records Group
+             * @description What the records' lines belong to (``invoice``), when they are lines of documents: the records are then one per document (``records_by_line`` false) with their line count, or one per line (true).
+             */
+            records_group?: string | null;
+            /**
+             * Records Lines
+             * @description How many lines the records hold in all (documents or not).
+             */
+            records_lines?: number | null;
+            /**
+             * Records Next
+             * @description The offset of the next page of records (``text_offset``); None at the last.
+             */
+            records_next?: number | null;
+            /**
+             * Records Note
+             * @description Why the records are not listed, when not.
+             */
+            records_note?: string | null;
+            /**
+             * Records Offset
+             * @default 0
+             */
+            records_offset: number;
+            /**
+             * Records Total
+             * @description How many records the statement read.
+             */
+            records_total?: number | null;
+            /** Row Count */
+            row_count: number;
+            /** Rows */
+            rows: (string | null)[][];
+            /**
+             * Rows From
+             * @description answer: the rows as the answer read them; now: read again for this reader (their access changed since, or the answer kept only some rows).
+             * @enum {string}
+             */
+            rows_from: "answer" | "now";
+            /** Rows Note */
+            rows_note?: string | null;
+            /**
+             * Statement
+             * @description The SQL itself: only for an Advanced reader (as Insights shows it); others read ``conditions``.
+             */
+            statement?: string | null;
+            /**
+             * Systems
+             * @description The systems the records behind it are held in (their source_systems), read now.
+             */
+            systems?: string[];
+        };
+        /**
+         * SourceQueryRecord
+         * @description One record a query read (a row of the view it reads, as the reader may read it now),
+         *     opening as a source of its own: in the app (``open_url``) and, where one is known, in
+         *     its original system (``external_url``).
+         */
+        SourceQueryRecord: {
+            /**
+             * Cells
+             * @description Its values in ``records_columns`` order.
+             */
+            cells: (string | null)[];
+            /** External Label */
+            external_label?: string | null;
+            /** External Url */
+            external_url?: string | null;
+            /** Handle */
+            handle: string;
+            /**
+             * Label
+             * @description The record's own number or name, as the view states it.
+             */
+            label: string;
+            /** Open Url */
+            open_url: string;
         };
         /**
          * SourceRecord
@@ -14561,6 +18015,21 @@ export type components = {
             /** Link */
             link?: string | null;
             record: components["schemas"]["ObjectRef"];
+            /**
+             * Repeats
+             * @description How many records of this type, name and link this row stands for (identical ones are one).
+             */
+            repeats?: number;
+            /**
+             * System Link
+             * @description A row of the same document in another of the system's own tables (it names the document the source was read into): shown under 'More system links', never as a record of its own.
+             */
+            system_link?: boolean;
+            /**
+             * Type Label
+             * @description The record type in business words, when it is a system table (``AR open document``).
+             */
+            type_label?: string | null;
         };
         /**
          * SourceRecords
@@ -14589,6 +18058,21 @@ export type components = {
              */
             truncated: boolean;
         };
+        /** SourceTurnMessage */
+        SourceTurnMessage: {
+            /**
+             * At
+             * @default
+             */
+            at: string;
+            /** Handle */
+            handle: string;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
         /**
          * SourceView
          * @description One cited source opened for this reader (``open_url`` of a Source is the app page
@@ -14607,6 +18091,11 @@ export type components = {
              * @default false
              */
             changed_since: boolean;
+            /**
+             * Copy Note
+             * @description A message in another person's mailbox the reader holds no copy of: it is shown as the copy captured from that mailbox, and when (no Outlook link is offered).
+             */
+            copy_note?: string | null;
             /**
              * External Label
              * @description Action label for external_url (e.g. 'Open in SharePoint').
@@ -14632,11 +18121,13 @@ export type components = {
             label: string;
             /** Next Offset */
             next_offset?: number | null;
+            /** @description A query result an answer cites (``sql://``): how it was worked out and the records behind it; ``text_offset`` pages its records. */
+            query?: components["schemas"]["SourceQuery"] | null;
             /**
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
             /** Text */
             text?: string | null;
             /**
@@ -14646,6 +18137,11 @@ export type components = {
             text_offset: number;
             /** Title */
             title?: string | null;
+            /**
+             * Turn
+             * @description A Teams message the sender wrote as one of several in a row (their messages just before and after it, nobody else between): each of them in time order, ``text`` holding them all. Empty for a message on its own.
+             */
+            turn?: components["schemas"]["SourceTurnMessage"][];
         };
         /** SourcesEvent */
         SourcesEvent: {
@@ -14921,6 +18417,38 @@ export type components = {
             /** Supplier */
             supplier: string;
         };
+        /**
+         * SupplierSummary
+         * @description A supplier account's own counts, read over every row of it as the reader reads it
+         *     (never the few records its page happens to list): its purchase orders and the newest
+         *     message the mail view ties to it. What could not be read is named.
+         */
+        SupplierSummary: {
+            /**
+             * Drafts
+             * @description Draft purchase orders of the account.
+             */
+            drafts?: number | null;
+            /** @description The newest message the mail view names this supplier in (emails.suppliers) that this reader may read. */
+            last_message?: components["schemas"]["LinkedItem"] | null;
+            /**
+             * Last Order
+             * @description The newest order date of its POs.
+             */
+            last_order?: string | null;
+            /** Not Established */
+            not_established?: string[];
+            /**
+             * Orders Total
+             * @description Purchase orders placed with the account (measure purchase_orders_placed: drafts apart), counted over the whole set.
+             */
+            orders_total?: number | null;
+            /**
+             * Pilot
+             * @description Business Central pilot purchase orders of the account (test and migration orders), left out of orders_total and drafts and said here.
+             */
+            pilot?: number | null;
+        };
         /** SystemCoverage */
         SystemCoverage: {
             /** Actions */
@@ -15057,6 +18585,8 @@ export type components = {
              * @description A shared mailbox or an account with no one on record behind it (``team_accounts``): listed apart from the people, out of their count and rankings.
              */
             shared?: boolean;
+            /** @description Their standing in their role by contribution and need (leadership's Team page). */
+            standing?: components["schemas"]["TeamStanding"] | null;
             /**
              * Tasks
              * @default 0
@@ -15104,6 +18634,44 @@ export type components = {
              * @default 0
              */
             withheld: number;
+        };
+        /**
+         * TeamStanding
+         * @description Where a person stands among the people of their role (``operator_api.team_rank``), last
+         *     28 days, by contribution and by need, never by message counts; ``why`` says it in words.
+         */
+        TeamStanding: {
+            /** Closed */
+            closed: number;
+            /** Compared With */
+            compared_with: string;
+            /**
+             * Handled
+             * @description Records created or changed in BC, Portal, Sage, FileMaker, SharePoint, Planner and Mission Control.
+             */
+            handled: number;
+            /**
+             * Need Rank
+             * @description 1 = most waiting on them and slowest to reply in the role.
+             */
+            need_rank: number;
+            /** Of */
+            of: number;
+            /**
+             * Output Rank
+             * @description 1 = most closed and handled in the role.
+             */
+            output_rank: number;
+            /** Replies */
+            replies: number;
+            /** Reply Minutes */
+            reply_minutes?: number | null;
+            /** Role */
+            role: string;
+            /** Waiting */
+            waiting: number;
+            /** Why */
+            why: string;
         };
         /**
          * TeamTrackerWeek
@@ -15588,7 +19156,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
             /** Title */
             title: string;
         };
@@ -15755,7 +19323,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
         };
         /**
          * TrustGate
@@ -17837,6 +21405,77 @@ export interface operations {
             };
         };
     };
+    assist_item_refine_api_assist_items__item_id__refine_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssistRefineRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistRefineResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     jobs_list_api_assist_jobs_get: {
         parameters: {
             query?: never;
@@ -17924,6 +21563,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     piece_prepare_api_assist_jobs__job_id__pieces__n__changes__index__prepare_post: {
@@ -17977,6 +21625,15 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -18047,6 +21704,83 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    piece_evidence_api_assist_jobs__job_id__pieces__n__evidence_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                n: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardEvidence"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     job_stop_api_assist_jobs__job_id__stop_post: {
@@ -18103,6 +21837,65 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    assist_learning_health_api_assist_learning_health_get: {
+        parameters: {
+            query?: {
+                /** @description Caller's own learning metrics ('me', default) or company totals ('company', full-access readers only). */
+                scope?: "me" | "company";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LearningHealthResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -19401,6 +23194,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AssistWorking"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    assist_item_evidence_api_autopilot_items__item_id__evidence_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardEvidence"];
                 };
             };
             /** @description Unauthorized */
@@ -21752,6 +25603,168 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    files_api_files_get: {
+        parameters: {
+            query?: {
+                q?: string;
+                record?: string;
+                carrying?: string;
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileList"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    file_original_api_files_original_get: {
+        parameters: {
+            query: {
+                handle: string;
+                download?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Gone */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    finance_currency_audit_api_finance_currency_audit_get: {
+        parameters: {
+            query?: {
+                year?: number | null;
+                since?: string | null;
+                until?: string | null;
+                customer_handle?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrencyAuditResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -24570,6 +28583,187 @@ export interface operations {
             };
         };
     };
+    po_lifecycle_api_po_lifecycle_get: {
+        parameters: {
+            query: {
+                po: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PoLifecycleResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    po_mine_api_po_mine_get: {
+        parameters: {
+            query?: {
+                scope?: "mine" | "all";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPosResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    po_pipeline_api_po_pipeline_get: {
+        parameters: {
+            query?: {
+                /** @description Filter by lifecycle stage: created, sent, eta_confirmed, shipped_bol, pod_received, receipt_posted */
+                stage?: string | null;
+                /** @description Filter by exception kind: missing_eta, overdue_eta, shipped_no_pod, pod_missing_erp_receipt, receipt_missing_invoice */
+                exception?: string | null;
+                /** @description Case-insensitive filter on supplier name or PO number */
+                supplier?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurchasingPipelineResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    po_updates_prepare_api_po_updates_prepare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrepareUpdatesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrepareUpdatesResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     prepared_list_api_prepared_get: {
         parameters: {
             query?: never;
@@ -24893,6 +29087,655 @@ export interface operations {
             };
         };
     };
+    projects_list_api_projects_get: {
+        parameters: {
+            query?: {
+                scope?: "all" | "company" | "cross_team" | "team_pool" | "personal";
+                stage?: ("scoping" | "active" | "waiting" | "blocked" | "ready_to_ship" | "done") | null;
+                source?: ("mc" | "planner" | "user") | null;
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectRoadmapResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    projects_create_api_projects_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_ledger_api_projects_ledger_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectLedger"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_people_api_projects_people_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectPeople"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_detail_api_projects__project_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectDetail"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_update_api_projects__project_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_claim_api_projects__project_id__claim_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectClaimRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_comment_api_projects__project_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectCommentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_handoff_api_projects__project_id__handoff_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectHandoffRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_lease_agent_api_projects__project_id__lease_agent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectLeaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_take_up_api_projects__project_id__take_up_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    projects_thread_api_projects__project_id__threads_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectThreadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectItem"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Precondition Required */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     po_close_api_purchase_orders_close_post: {
         parameters: {
             query?: never;
@@ -25032,6 +29875,170 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quotes_list_api_quotes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    quotes_start_api_quotes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuoteStartBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quotes_get_api_quotes__draft_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quotes_change_api_quotes__draft_id__changes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuoteChangeBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    quotes_finish_api_quotes__draft_id__finish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuoteFinishBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -25218,6 +30225,56 @@ export interface operations {
             };
         };
     };
+    schedule_overview_api_schedule_overview_get: {
+        parameters: {
+            query?: {
+                /** @description Filter blockers by category: qc_hold, late_order, material_po, waiting_on_people, overdue_task */
+                category?: string | null;
+                /** @description Case-insensitive filter on area, department, person, or record label */
+                area?: string | null;
+                limit?: number;
+                offset?: number;
+                /** @description Blocker group: active (default) or stale (no activity in 60+ days) */
+                group?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleOverviewResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     sidebar_api_sidebar_get: {
         parameters: {
             query?: never;
@@ -25252,6 +30309,7 @@ export interface operations {
             query: {
                 handle: string;
                 text_offset?: number;
+                lines?: boolean;
             };
             header?: never;
             path?: never;
@@ -25521,6 +30579,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     team_person_api_team__key__get: {
@@ -25545,6 +30612,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -27048,6 +32124,15 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

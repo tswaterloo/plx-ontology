@@ -283,7 +283,7 @@ def reads_every_item(view: Any) -> bool:
         entitlement = access.runtime.employee_gate.entitlement(access.actor)
         return entitlement is not None and all(
             entitlement.full_read_covers(scope) for scope in FULL_READ_ITEM_SCOPES) \
-            and entitlement.full_read.grant.mail_scope == "all"
+            and entitlement.full_read.grant.mail_scope == "all" and entitlement.full_mail()
     except Exception as exc:  # noqa: BLE001 - no grant read: the caveat stays, said in the log
         LOG.warning("trail: the reader's grant could not be read (%s): the caveat stays",
                     type(exc).__name__)

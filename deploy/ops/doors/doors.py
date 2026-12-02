@@ -9,7 +9,8 @@ ITEMS (docs/data-protection-doors.md)
     imds      only root and the API's user reach the instance metadata credentials (nftables)
     hygiene   no core dumps on the host; key holders (API, Postgres, sealed search) never dump,
               Postgres and sealed search never swap (systemd drop-ins + one sysctl file)
-    swap      swap encrypted with a key made at each boot (a new swap file beside the old one)
+    swap      swap in compressed memory (zram) instead of the plain swap file: no page reaches a
+              volume, and a swap-in is not an EBS read
     pglog     the Postgres log privacy settings (zzz-plx-log-privacy.conf) installed + reloaded
     handover  the coding-agent user loses passwordless sudo, root-equivalent groups, Postgres
               superuser, plx_rls_full, its Postgres peer maps and the operator door
@@ -48,8 +49,8 @@ IMDS_V4, IMDS_V6 = "169.254.169.254", "fd00:ec2::254"
 IMDS_TABLE = ("inet", "plx_imds")
 NFT_FILE = "/etc/plx/doors/imds-guard.nft"
 IMDS_UNIT = "plx-imds-guard.service"
-SWAP_UNIT = "plx-crypt-swap.service"
-SWAP_NAME = "plx-swap"
+SWAP_UNIT = "plx-zram-swap.service"
+SWAP_DEV = "zram0"
 SYSCTL_FILE = "/etc/sysctl.d/60-plx-no-core.conf"
 PG_CONF_D = "/etc/postgresql/17/main/conf.d"
 PG_IDENT = "/etc/postgresql/17/main/pg_ident.conf"
@@ -472,7 +473,7 @@ def fstab_without_swap(text: str, swapfile: str) -> tuple[str, int]:
         fields = line.split()
         if fields and not fields[0].startswith("#") and fields[0] == swapfile and \
                 len(fields) >= 3 and fields[2] == "swap":
-            out.append(f"# plx-doors swap: replaced by {SWAP_UNIT} (encrypted)\n# {line}")
+            out.append(f"# plx-doors swap: replaced by {SWAP_UNIT} (zram)\n# {line}")
             n += 1
         else:
             out.append(line)
@@ -480,55 +481,68 @@ def fstab_without_swap(text: str, swapfile: str) -> tuple[str, int]:
 
 
 class Swap:
-    """Item 2 (swap): a new swap file encrypted with a per-boot key takes over from the plain one."""
+    """Item 2 (swap): swap in compressed memory (zram) takes over from the plain swap file.
+
+    zram rather than an encrypted file (decided 12-01): a page never reaches a
+    volume, so there is no key to make and nothing on disk or in a snapshot, and a swap-in is a
+    decompression instead of a read on the IOPS-capped /data2 EBS volume (measured 12-01: the
+    volume at its 3,000 r/s cap, 23 ms per read, the API's swapped heap stalling requests 5-14 s).
+    ``mem_limit`` caps the RAM the compressed pages may take."""
     name = "swap"
     MARGIN = 8 * 2**30
+
+    @staticmethod
+    def _dev() -> str:
+        return f"/dev/{SWAP_DEV}"
 
     def check(self, host: Host, args) -> list[str]:
         blockers = []
         fstab = _read(host, "/etc/fstab") or ""
         if fstab_without_swap(fstab, args.old)[1] != 1:
             blockers.append(f"/etc/fstab has no single active swap line for {args.old}")
-        if host.p(args.new).exists():
-            blockers.append(f"{args.new} already exists")
+        size = (_read(host, f"/sys/block/{SWAP_DEV}/disksize") or "0").strip()
+        if size not in ("", "0") and host.run(["systemctl", "is-active", SWAP_UNIT],
+                                              ok=(0, 3, 4)).stdout.strip() != "active":
+            # ours (the unit is up, e.g. turned on ahead of a quiet hour's swapoff) is fine
+            blockers.append(f"{self._dev()} is already set up (disksize {size}): not ours to take")
         mem = _meminfo(_read(host, "/proc/meminfo") or "")
         used = mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)
         if mem.get("MemAvailable", 0) < used + self.MARGIN:
             blockers.append(f"MemAvailable {mem.get('MemAvailable', 0) >> 20} MiB is under swap in "
                             f"use {used >> 20} MiB + {self.MARGIN >> 30} GiB: run in a quiet hour")
-        if not shutil.which("cryptsetup") and host.live:
-            blockers.append("cryptsetup is not installed")
+        if host.live and host.run(["modinfo", "zram"], ok=(0, 1)).returncode != 0:
+            blockers.append("the zram kernel module is not available")
+        if args.zram_ram <= 0 or args.zram_ram > mem.get("MemTotal", 0) // 2:
+            blockers.append(f"--zram-ram {args.zram_ram >> 20} MiB is not between 1 byte and half "
+                            f"of the RAM ({mem.get('MemTotal', 0) >> 21} MiB)")
         return blockers
 
-    def _unit(self, args) -> str:
-        return _render((FILES / "plx-crypt-swap.service.in").read_text(),
-                       {"FILE": args.new, "NAME": SWAP_NAME})
-
-    def apply(self, host: Host, args) -> list[Act]:
+    def _unit(self, host: Host, args) -> str:
         size = host.p(args.old).stat().st_size if host.p(args.old).exists() else 0
         if size <= 0:
             raise Refused(f"{args.old} is missing or empty")
+        return _render((FILES / "plx-zram-swap.service.in").read_text(),
+                       {"DEV": self._dev(), "NAME": SWAP_DEV, "SIZE": str(size),
+                        "RAM": str(args.zram_ram)})
+
+    def apply(self, host: Host, args) -> list[Act]:
+        unit = self._unit(host, args)
         fstab, _ = fstab_without_swap(_read(host, "/etc/fstab") or "", args.old)
-        acts = [Act("room for the encrypted swap (same size as the old)",
-                    argv=["fallocate", "-l", str(size), args.new]),
-                Act("only root reads it", argv=["chmod", "600", args.new]),
-                Act("the unit that opens it with a fresh key at each boot",
-                    path=f"{SYSTEMD}/{SWAP_UNIT}", text=self._unit(args))]
+        acts = [Act("the unit that sets up the compressed swap at each boot",
+                    path=f"{SYSTEMD}/{SWAP_UNIT}", text=unit)]
         if args.host_d:
             acts.append(Act("its host.d copy (install.py keeps it)",
-                            path=f"{args.host_d}/system/{SWAP_UNIT}", text=self._unit(args)))
+                            path=f"{args.host_d}/system/{SWAP_UNIT}", text=unit))
+        dev = self._dev()
         return acts + [
             Act("pick up the unit", argv=["systemctl", "daemon-reload"]),
-            Act("encrypted swap on (priority 10, so it is used before the old file)",
+            Act("compressed swap on (priority 100, so it is used before the old file)",
                 argv=["systemctl", "enable", "--now", SWAP_UNIT]),
-            Act("the device is aes-xts dm-crypt", argv=["dmsetup", "table", SWAP_NAME],
-                expect=lambda out: None if " crypt aes-xts-plain64 " in f" {out} " else
-                f"{SWAP_NAME} is not an aes-xts dm-crypt device"),
-            Act("the encrypted swap is in use",
+            Act("the compressed swap is in use",
                 argv=["swapon", "--show=NAME", "--noheadings", "--raw"],
-                expect=lambda out: None if os.path.realpath(f"/dev/mapper/{SWAP_NAME}")
-                in out.split() else "the encrypted swap did not come up"),
-            Act("move the old file's pages into memory or the encrypted swap (may take minutes)",
+                expect=lambda out: None if dev in out.split() else
+                "the compressed swap did not come up"),
+            Act("move the old file's pages into memory or the compressed swap (may take minutes)",
                 argv=["swapoff", args.old]),
             Act("the plain swap file stops at boot", path="/etc/fstab", text=fstab),
             Act("fstab still parses", argv=["findmnt", "--verify", "--tab-file", "/etc/fstab"])]
@@ -538,11 +552,10 @@ class Swap:
         shown = host.run(["swapon", "--show=NAME", "--noheadings", "--raw"]).stdout.split()
         if args.old in shown:
             problems.append(f"the plain swap file {args.old} is still in use")
-        table = host.run(["dmsetup", "table", SWAP_NAME], ok=(0, 1))
-        if table.returncode != 0 or " crypt aes-xts-plain64 " not in f" {table.stdout} ":
-            problems.append(f"{SWAP_NAME} is not an aes-xts dm-crypt device")
+        if self._dev() not in shown:
+            problems.append(f"the compressed swap {self._dev()} is not in use")
         if host.run(["systemctl", "is-enabled", SWAP_UNIT], ok=(0, 1)).stdout.strip() != "enabled":
-            problems.append(f"{SWAP_UNIT} is not enabled (no encrypted swap after reboot)")
+            problems.append(f"{SWAP_UNIT} is not enabled (no compressed swap after reboot)")
         if host.p(args.old).exists():
             problems.append(f"{args.old} still holds the pages swapped before the change: after "
                             f"the owner's approval, rm {args.old} && fstrim -v "
@@ -552,17 +565,15 @@ class Swap:
     def undo(self, host: Host, args) -> list[Act]:
         acts = []
         if not host.p(args.old).exists():
-            size = host.p(args.new).stat().st_size if host.p(args.new).exists() else 16 * 2**30
-            acts += [Act("a plain swap file again", argv=["fallocate", "-l", str(size), args.old]),
+            acts += [Act("a plain swap file again", argv=["fallocate", "-l", str(16 * 2**30), args.old]),
                      Act("only root reads it", argv=["chmod", "600", args.old]),
                      Act("format it", argv=["mkswap", args.old])]
         return acts + [
             Act("the plain swap file back on", argv=["swapon", args.old], ok_codes=(0, 255)),
-            Act("encrypted swap off (its pages move back)",
+            Act("compressed swap off (its pages move back)",
                 argv=["systemctl", "disable", "--now", SWAP_UNIT]),
             Act("fstab and the unit as they were", restore=True),
-            Act("forget the unit", argv=["systemctl", "daemon-reload"]),
-            Act("the encrypted file (its key is gone)", argv=["rm", "-f", args.new])]
+            Act("forget the unit", argv=["systemctl", "daemon-reload"])]
 
 
 # ----------------------------------------------------------------------------------- pglog
@@ -848,7 +859,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--probe-refused", action="append", default=[],
                     help="imds verify: a user whose probe must be refused (the agent user)")
     ap.add_argument("--old", default="/data2/swapfile", help="swap: the plain swap file")
-    ap.add_argument("--new", default="/data2/swapfile-crypt", help="swap: the encrypted one")
+    ap.add_argument("--zram-ram", type=int, default=8 * 2**30,
+                    help="swap: the most RAM (bytes) the compressed pages may take (zram mem_limit)")
     ap.add_argument("--conf-d", default=PG_CONF_D, help="pglog: the cluster's conf.d")
     ap.add_argument("--agent-user", help="handover: the coding agents' OS user")
     ap.add_argument("--agent-role", help="handover: its Postgres role (default: same name)")

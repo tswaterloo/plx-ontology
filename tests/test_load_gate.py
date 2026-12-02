@@ -32,17 +32,38 @@ class LoadGate(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.load = self.dir / "loadavg"
 
-    def run_gate(self, load, *extra):
+    def run_gate(self, load, *extra, io_full=1.5):
         if load is None:
             self.load.write_text("garbage\n")
         else:
             self.load.write_text(f"{load} 1.0 1.0 2/300 999\n")
+        psi = self.dir / "io"
+        psi.write_text("garbage\n" if io_full is None else
+                       f"some avg10=40.00 avg60=40.00 avg300=40.00 total=1\n"
+                       f"full avg10=0.00 avg60={io_full:.2f} avg300=0.00 total=1\n")
         out = io.StringIO()
         with redirect_stdout(out):
             code = self.gate.main(["--unit", "plx-business-views", "--max-load", "12",
                                    "--run-after", "45", "--state-dir", str(self.dir / "s"),
-                                   "--loadavg", str(self.load), *extra])
+                                   "--loadavg", str(self.load), "--pressure", str(psi), *extra])
         return code, out.getvalue()
+
+    def test_disk_pressure_is_load_under_the_same_bound(self):
+        """12-01: /data2 at its IOPS cap, IO full avg60 23-36%, load only 13-14."""
+        self.assertEqual(self.run_gate(3.0, io_full=31.0)[0], 0)    # nothing on record: runs
+        code, said = self.run_gate(3.0, io_full=31.0)
+        self.assertEqual(code, 1)
+        self.assertIn("skipped: IO stalled 31% of the last minute > 10%; last run 0 min ago", said)
+        code, said = self.run_gate(14.0, io_full=31.0)
+        self.assertIn("load 14.0 > 12, IO stalled 31%", said)
+        self.assertEqual(self.run_gate(3.0, "--max-io-full", "40", io_full=31.0)[0], 0)
+        self.age(45)
+        code, said = self.run_gate(3.0, io_full=31.0)               # the bound holds for IO too
+        self.assertEqual(code, 0)
+        self.assertIn("run anyway: IO stalled 31%", said)
+        code, said = self.run_gate(3.0, io_full=None)               # unreadable: said, runs
+        self.assertEqual(code, 0)
+        self.assertIn("IO pressure unreadable", said)
 
     def age(self, minutes):
         stamp = self.dir / "s" / "plx-business-views"

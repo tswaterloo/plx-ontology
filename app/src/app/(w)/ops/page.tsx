@@ -9,7 +9,9 @@ import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
 import { StoredAge } from "@/components/ui/stored-age";
 import { LoadProblem } from "@/components/ui/notice";
-import { getOpsAlarms, type OpsAlarms, type OpsCheck, type OpsIncident, type OpsQueue } from "@/lib/api";
+import { LearningHealthCard } from "@/components/ui/learning-health-card";
+import { getLearningHealth, getOpsAlarms, type OpsAlarms, type OpsCheck, type OpsIncident, type OpsQueue } from "@/lib/api";
+import type { LearningHealthResponse } from "@/lib/types";
 import { useRead } from "@/lib/use-read";
 import { cn } from "@/lib/cn";
 import { humanizeIsoTimestamps, problemParts } from "@/lib/format";
@@ -248,6 +250,15 @@ function CheckStateTag({ state }: { state: OpsCheck["state"] }) {
 
 export default function OpsPage() {
   const { data: alarms, error, retry, at } = useRead<OpsAlarms>("/api/ops/status", (signal) => getOpsAlarms(signal));
+  const [learningScope, setLearningScope] = useState<"me" | "company">("company");
+  const {
+    data: learningHealth,
+    error: learningError,
+    retry: retryLearning,
+  } = useRead<LearningHealthResponse>(
+    learningScope === "company" ? "/api/assist/learning-health?scope=company" : "/api/assist/learning-health",
+    (signal) => getLearningHealth(learningScope, signal),
+  );
   const checks = alarms?.checks ?? [];
   const count = (s: OpsCheck["state"]) => checks.filter((c) => c.state === s).length;
   const [detail, setDetail] = useState(false);
@@ -260,6 +271,7 @@ export default function OpsPage() {
   const triggerRefresh = () => {
     setRefreshing(true);
     retry();
+    retryLearning();
   };
 
   return (
@@ -526,6 +538,12 @@ export default function OpsPage() {
                   </ul>
                 </div>
               )}
+
+              <LearningHealthCard
+                data={learningHealth}
+                loading={!learningHealth && !learningError}
+                onScopeChange={setLearningScope}
+              />
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button

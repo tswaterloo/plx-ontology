@@ -1135,9 +1135,12 @@ def side_receipt(records: Sequence[str],
     2026-10-30) states none: its zero lines are no receipt record, and a draft is not
     applicable to lateness (decision open-demo-a-bc-draft-states-no-receipt). A Draft
     whose lines record a receipt (released, received, then reopened for edit) keeps its
-    lines' receipt state, conflicts and all; so does one whose lines are unreadable. Any
-    other side by the one definition's status. A missing, unparseable or disputed flag
-    and BC records that disagree state none, never a guess."""
+    lines' receipt state, conflicts and all. A Draft's ``fullyReceived`` flag is never a
+    receipt record: BC sets it on drafts nothing was received against (352 of the 416
+    captured BC drafts, 2026-12-01, PO100432 among them with 0 received on both lines), so
+    a Draft whose lines are unreadable states none. Any other side by the one definition's
+    status. A missing, unparseable or disputed flag and BC records that disagree state
+    none, never a guess."""
     bc_records = [r for r in records if system_of(r) == POSTED_COPY]
     if not bc_records:
         return receipt_state(status)
@@ -1150,6 +1153,8 @@ def side_receipt(records: Sequence[str],
             states.add(OPEN_LINES if any(line_open(want, got) for want, got, _ in triples)
                        else FULLY_RECEIVED)
             continue
+        if bc_draft(reads[record_id][0]):
+            return None   # a draft's flag is no receipt record (docstring)
         flags = {_flag(v) for v in reads[record_id][0].get("bc_fully_received") or ()}
         if len(flags) != 1 or None in flags:
             return None
@@ -1488,16 +1493,39 @@ def _labelled_due(source: Any, stated: "Promise", records: Sequence[str],
 LEAD_TIME = "lead_time_days"
 
 
+# A record's order day: its stated order date, else FileMaker's own creation time of the
+# order (``fm_created_at``). FileMaker stopped filling ``dategenerated_c`` (the order date)
+# in April 2026 (0 of the 600 orders created May-Nov 2026); on every order that states both
+# (396, Oct 2025-Apr 2026) the creation day IS the order date. The one rule the PO view's
+# order date and the lead-time due date read.
+ORDER_DAY_PROPS = ("order_date", "fm_created_at")
+
+
+def order_day(props: Mapping[str, Sequence[Mapping[str, Any]]]
+              ) -> tuple[date, list] | None:
+    """The record's order day (``ORDER_DAY_PROPS``, the first property holding one readable
+    value, the America/New_York day) and its rows; None when the first property holding a
+    value holds none readable or two days."""
+    for prop in ORDER_DAY_PROPS:
+        rows = [r for r in props.get(prop, ()) if r.get("value") not in (None, "")]
+        if not rows:
+            continue
+        days = {day_of(r["value"]) for r in rows}
+        if len(days) != 1 or None in days:
+            return None
+        return next(iter(days)), rows
+    return None
+
+
 def _lead_time(props: Mapping[str, Sequence[Mapping[str, Any]]]
                ) -> tuple[date, Decimal, list] | None:
     days = {_number(r["value"]) for r in props.get(LEAD_TIME, ()) if r.get("value") not in
             (None, "")}
-    starts = {day_of(r["value"]) for r in props.get("order_date", ())
-              if r.get("value") not in (None, "")}
-    if len(days) != 1 or len(starts) != 1 or None in days or None in starts:
+    start = order_day(props)
+    if len(days) != 1 or None in days or start is None:
         return None
-    rows = [*props.get("order_date", ()), *props.get(LEAD_TIME, ())]
-    return next(iter(starts)), next(iter(days)), [r for r in rows if r.get("value")]
+    rows = [*start[1], *props.get(LEAD_TIME, ())]
+    return start[0], next(iter(days)), [r for r in rows if r.get("value")]
 
 
 def _join_marks(*texts: Any) -> str:

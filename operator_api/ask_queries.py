@@ -1,0 +1,877 @@
+"""The query results an Ask answer cites (``sql://<id>``), kept as long as the answer is and
+opened as a page a business reader can follow: how the figure was worked out, the result,
+and the records behind it, each opening in its own system.
+
+``plx.sql`` holds a result's rows only in the reading session's own host (``RESULTS``, in
+memory, the last few reads of that session): once the answer is given, nothing served its
+``sql://`` handle, so every cited query result read as not found (12-02 quality watch: all
+three revenue answers, a PO's open state, a batch's realized date). Here the answer's own
+record of each result it read (its ``cited`` tables: the statement, the columns and the rows
+the session got) is kept under the result's id when the answer is kept (``keep``), beside
+the work log and as durable as it.
+
+Opening one (``open_source``) is decided as a kept answer turn is (``kept_turns``):
+- only the reader the answer was given to opens it; anyone else reads it as not found
+  (no existence oracle);
+- the rows are shown as the answer read them only while the reader's permission door is
+  the one it was read under (``door_mark``); after any change, or when the answer kept only
+  some of the rows, the statement is read again as the reader now (``insights.read_sql``:
+  their door, every row), and the page says so;
+- the records behind it are read as the reader now, through the same door, a page at a time
+  with every page reachable (``text_offset``): a record they may not read is never listed.
+
+The statement itself is always in the payload: the app shows it to Advanced readers only, as
+Insights does; everyone else reads it in words (``conditions``)."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+from . import models as m
+from .errors import RecordNotFound
+
+LOG = logging.getLogger("operator_api.ask_queries")
+
+RECORDS_PAGE = 200      # records shown per page; ``records_next`` reaches every one
+_RID = re.compile(r"^sql://([0-9a-f]{20})$")
+_LOCK = threading.Lock()
+_STORES: dict[str, "QueryStore"] = {}
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def rid_of(handle: Any) -> Optional[str]:
+    """The result id of a kept-able ``sql://`` handle (``plx.sql``'s 20 hex digits); None
+    for anything else (a row reference, a made-up handle)."""
+    got = _RID.match(str(handle or ""))
+    return got.group(1) if got else None
+
+
+class QueryStore:
+    """``<state>/ask-queries/queries.sqlite`` (0600 in a 0700 folder), one row per result."""
+
+    def __init__(self, directory: Path) -> None:
+        from operating import declared_schema
+        from operating.declared_schema import ask_queries as schema
+        from operating.file_modes import keep_private, make_absent
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        keep_private(directory, 0o700)
+        self.path = directory / "queries.sqlite"
+        make_absent(self.path, 0o600)
+        keep_private(self.path, 0o600)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.path), timeout=30, check_same_thread=False,
+                                     isolation_level=None)
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.row_factory = sqlite3.Row
+        declared_schema.apply(self._conn, schema)
+
+    def put(self, row: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO query (rid, at, reader, door_mark, answer_id, about, "
+                "statement, columns, rows, records, as_of, measure) VALUES (?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?)",
+                (row["rid"], row["at"], row["reader"], row.get("door_mark"),
+                 row.get("answer_id"), row["about"], row["statement"],
+                 json.dumps(row["columns"]), json.dumps(row["rows"]), int(row["records"]),
+                 row.get("as_of"), json.dumps(row["measure"]) if row.get("measure") else None))
+
+    def get(self, rid: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            got = self._conn.execute("SELECT * FROM query WHERE rid = ?", (rid,)).fetchone()
+        if got is None:
+            return None
+        out = dict(got)
+        out["columns"] = json.loads(out["columns"])
+        out["rows"] = json.loads(out["rows"])
+        out["measure"] = json.loads(out["measure"]) if out.get("measure") else None
+        return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+def store_for(backend: Any) -> Optional[QueryStore]:
+    """The store under the backend's state directory (one per directory); None without one."""
+    state = getattr(backend, "state_dir", None) or getattr(
+        getattr(backend, "agent_ask", None), "state_dir", None)
+    if not state:
+        return None
+    directory = Path(state) / "ask-queries"
+    with _LOCK:
+        got = _STORES.get(str(directory))
+        if got is None:
+            got = _STORES[str(directory)] = QueryStore(directory)
+        return got
+
+
+# ---------------------------------------------------------------------------- keeping
+
+def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
+         ) -> dict[str, dict[str, Any]]:
+    """Keep every query result the answer cites a table of (``CitedTable.result``) for its
+    reader; returns ``{handle: {"systems", "words"}}`` for each one kept: the systems its
+    records are held in (read as the reader, ``view_systems``; None when not known) and the
+    figure's working in plain words (``describe``). A failure is logged and leaves that
+    handle out (``finish`` says it does not open), never fails the answer."""
+    data = answer.model_dump(mode="json") if hasattr(answer, "model_dump") else dict(answer)
+    tables = [t for t in data.get("cited") or () if isinstance(t, Mapping)
+              and rid_of(t.get("result")) and isinstance(t.get("query"), str)]
+    if not tables:
+        return {}
+    try:
+        store = store_for(backend)
+    except (OSError, sqlite3.Error) as error:
+        LOG.error("ask queries: the store could not be opened (%s: %s); the answer's query "
+                  "results will not open", type(error).__name__, error)
+        return {}
+    if store is None:
+        LOG.warning("ask queries: no state directory; the answer's query results will not open")
+        return {}
+    kept: dict[str, dict[str, Any]] = {}
+    for t in tables:
+        try:
+            store.put({"rid": rid_of(t["result"]), "at": _iso_now(), "reader": reader.key,
+                       "door_mark": door_mark, "answer_id": data.get("answer_id"),
+                       "about": str(t.get("about") or ""), "statement": t["query"],
+                       "columns": list(t.get("columns") or []),
+                       "rows": list(t.get("rows") or []),
+                       "records": int(t.get("records") or len(t.get("rows") or [])),
+                       "as_of": t.get("as_of"), "measure": t.get("measure")})
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            LOG.error("ask queries: %s not kept (%s: %s)", t.get("result"),
+                      type(error).__name__, error)
+            continue
+        tally = view_systems(backend, reader, t["query"])
+        systems = ordered_systems(tally) if tally else None
+        kept[t["result"]] = {"systems": systems, "system": system_of_tally(tally or {}),
+                             "words": describe(t["query"], list(t.get("columns") or []),
+                                               systems)}
+    return kept
+
+
+NOT_KEPT = ("This result was not kept with the answer (its statement could not be kept or is "
+            "not known), so it does not open.")
+
+
+def finish(answer: Any, kept: Mapping[str, Mapping[str, Any]], advanced: bool) -> Any:
+    """The answer's cited query results as its reader sees them: one kept opens (its link
+    stays), its system is the systems its records are held in (never a view's guess: one
+    system, that one; several, the one holding most of them, the rest named in its words; a
+    tie or not known, ``Query``), and a reader who is not Advanced
+    reads what it covers in plain words, never the statement's text; one not kept has no
+    link and says why."""
+    items = getattr(answer, "evidence", None)
+    if not items:
+        return answer
+    changed = False
+    out = []
+    for it in items:
+        h = getattr(it, "handle", "")
+        if not h.startswith("sql://"):
+            out.append(it)
+            continue
+        got = kept.get(h)
+        update: dict[str, Any] = {}
+        if got is None:
+            if getattr(it, "open_url", None):
+                update.update(open_url=None, no_link=NOT_KEPT)
+            if it.system != "Query":
+                update["system"] = "Query"
+            if not advanced:
+                update["excerpt"] = None
+        else:
+            update["system"] = got.get("system") or "Query"
+            if not advanced:
+                update["excerpt"] = got.get("words")
+        if update:
+            it = it.model_copy(update=update)
+            changed = True
+        out.append(it)
+    return answer.model_copy(update={"evidence": out}) if changed else answer
+
+
+def mark_unkept(answer: Any, kept: Any) -> Any:
+    """``finish`` for an Advanced reader (the statement's own words kept)."""
+    return finish(answer, {h: {} for h in kept} if not isinstance(kept, Mapping) else kept,
+                  True)
+
+
+SYSTEM_WORDS = {"Sage": "Sage 300", "BC": "BC", "FileMaker": "FileMaker", "Portal": "Portal"}
+
+
+SYSTEMS_SEP = " | "
+
+
+def systems_tally(text: Any) -> dict[str, int]:
+    """``{system: records}`` from the ``<source_systems>:<n>`` groups ``systems_select`` reads
+    (one record held in two systems counts for both). Empty when nothing was read."""
+    out: dict[str, int] = {}
+    for part in str(text or "").split(SYSTEMS_SEP):
+        value, _, n = part.rpartition(":")
+        if not n.strip().isdigit():
+            continue
+        for name in _systems_in(value):
+            out[name] = out.get(name, 0) + int(n)
+    return out
+
+
+def _systems_in(value: Any) -> list[str]:
+    from .ask_evidence import _systems_of
+    return list(dict.fromkeys(_systems_of(value)))
+
+
+def systems_select(base: str) -> str:
+    """The scalar sub-select that reads, in the statement already reading ``base`` (a CTE of
+    the records with their ``source_systems``), how many records each system holds."""
+    return (f"(SELECT string_agg(s.v, '{SYSTEMS_SEP}') FROM (SELECT concat(source_systems, "
+            f"':', count(*)) AS v FROM {base} GROUP BY source_systems) s)")
+
+
+def ordered_systems(tally: Mapping[str, int]) -> list[str]:
+    return sorted(tally, key=lambda x: list(SYSTEM_WORDS).index(x) if x in SYSTEM_WORDS else 9)
+
+
+def system_of_tally(tally: Mapping[str, int]) -> str:
+    """The one system a result's chip names: the only system holding its records, else the
+    system holding the most of them (the others are named in its words), else ``Query``
+    (none known, or two holding the same number)."""
+    if not tally:
+        return "Query"
+    top = sorted(tally.values(), reverse=True)
+    if len(top) > 1 and top[0] == top[1]:
+        return "Query"
+    return next(k for k, v in tally.items() if v == top[0])
+
+
+def view_systems(backend: Any, reader: Any, sql: str) -> Optional[dict[str, int]]:
+    """``{system: records}`` the records behind a traced statement are held in (their
+    ``source_systems``), read as the reader through their door; None when the statement is
+    not traced to one view, the view has no systems column, or the read fails (logged)."""
+    from operating.pg import business_views as bv
+    from . import insights
+    from .errors import UserFacing
+    trace = traced(sql, tuple(bv.VIEWS))
+    if trace is None or "source_systems" not in {c.name for c in bv.VIEWS[trace["view"]].cols}:
+        return None
+    where = f" WHERE {trace['where']}" if trace.get("where") else ""
+    try:
+        got = insights.read_sql(
+            backend, reader, f"SELECT source_systems, count(*) AS records FROM "
+                             f"{trace['from']}{where} GROUP BY source_systems")
+    except (UserFacing, LookupError, ValueError, TimeoutError) as error:
+        LOG.warning("ask queries: the systems behind a result were not read (%s: %s)",
+                    type(error).__name__, getattr(error, "message", error))
+        return None
+    tally: dict[str, int] = {}
+    for r in _rows_of(got):
+        n = int(r[1] or 0) if len(r) > 1 and str(r[1] or "0").isdigit() else 0
+        for name in _systems_in(r[0] if r else None):
+            tally[name] = tally.get(name, 0) + n
+    return tally
+
+
+# ---------------------------------------------------------------------------- the words
+
+_OPS = {"=": "is", "<>": "is not", "!=": "is not"}
+_DATE_OPS = {">=": "is on or after", ">": "is after", "<": "is before", "<=": "is on or before"}
+_NUM_OPS = {">=": "is at least", ">": "is more than", "<": "is less than", "<=": "is at most"}
+_DATE_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def words_of(name: str) -> str:
+    """A column or view name as words (``invoice_date`` -> ``invoice date``)."""
+    return str(name).rsplit(".", 1)[-1].strip('"').replace("_", " ").strip()
+
+
+def _literal(tok: Any) -> Optional[str]:
+    if tok.kind == "string":
+        return tok.text[1:-1].replace("''", "'")
+    if tok.kind == "number":
+        return tok.text
+    if tok.kind == "word" and tok.text.lower() in ("true", "false"):
+        return "yes" if tok.text.lower() == "true" else "no"
+    return None
+
+
+def _ident(toks: Sequence[Any]) -> Optional[str]:
+    """A column named alone (``col``, ``t.col``, ``"col"``) as words; None for anything else."""
+    parts = [t for t in toks if not (t.kind == "punct" and t.text == ".")]
+    if not parts or len(parts) > 2 or any(t.kind not in ("word", "qident") for t in parts):
+        return None
+    if len(toks) != 2 * len(parts) - 1:
+        return None
+    return words_of(parts[-1].text)
+
+
+def _op_at(toks: Sequence[Any], i: int) -> Optional[tuple[str, int]]:
+    """The comparison operator starting at token ``i`` (``=``, ``<>``, ``!=``, ``<``, ``<=``,
+    ``>``, ``>=``; a two-character one is two touching tokens) and its length in tokens."""
+    t = toks[i]
+    if t.kind != "punct" or t.text not in "=<>!":
+        return None
+    nxt = toks[i + 1] if i + 1 < len(toks) else None
+    if nxt is not None and nxt.kind == "punct" and nxt.start == t.end and \
+            t.text + nxt.text in ("<=", ">=", "<>", "!="):
+        return t.text + nxt.text, 2
+    return (t.text, 1) if t.text in "=<>" else None
+
+
+def condition_words(text: str) -> str:
+    """One condition of a WHERE clause (``sql_work.filters``) in words, when it is one of the
+    plain shapes (a column compared with a value, in a list, empty or not, between two
+    values, matching a pattern, a yes/no column); otherwise which columns it looks at and
+    that the exact rule is in the statement."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    neg = False
+    while toks:   # outer brackets and NOTs, in any nesting: (NOT (pilot))
+        if len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and \
+                _balanced(toks[1:-1]):
+            toks = toks[1:-1]
+        elif toks[0].kind == "word" and toks[0].text.lower() == "not":
+            neg, toks = not neg, toks[1:]
+        else:
+            break
+    low = [t.text.lower() if t.kind == "word" else t.text for t in toks]
+    said = _plain(toks, low)
+    if said is None:
+        col = _ident(toks)
+        if col:
+            said, neg = (f"{col} is no", False) if neg else (f"{col} is yes", neg)
+    if said is None:
+        cols: list[str] = []
+        for k, t in enumerate(toks):
+            if t.kind in ("word", "qident") and t.text.lower() not in _SQL_WORDS and \
+                    not (k + 1 < len(toks) and toks[k + 1].text == "("):
+                w = words_of(t.text)
+                if w and w not in cols:
+                    cols.append(w)
+        return ("a further condition" + (" on " + ", ".join(cols) if cols else "")
+                + " (the exact rule is in the statement)")
+    return f"not ({said})" if neg else said
+
+
+def _plain(toks: Sequence[Any], low: Sequence[str]) -> Optional[str]:
+    for i in range(1, len(toks)):
+        got = _op_at(toks, i)
+        if got is None:
+            continue
+        op, size = got
+        col, rest = _ident(toks[:i]), toks[i + size:]
+        value = _literal(rest[0]) if len(rest) == 1 else None
+        if not col or value is None:
+            return None
+        if op in _OPS:
+            return f"{col} {_OPS[op]} {value}"
+        return f"{col} {(_DATE_OPS if _DATE_TEXT.match(value) else _NUM_OPS)[op]} {value}"
+    if len(low) >= 3 and list(low[-2:]) == ["is", "null"] and low[-3] != "not":
+        col = _ident(toks[:-2])
+        return f"{col} is empty" if col else None
+    if len(low) >= 4 and list(low[-3:]) == ["is", "not", "null"]:
+        col = _ident(toks[:-3])
+        return f"{col} is filled in" if col else None
+    for k, w in enumerate(low):
+        if k == 0 or w not in ("between", "in", "like", "ilike"):
+            continue
+        negated = low[k - 1] == "not"
+        col = _ident(toks[:k - 1] if negated else toks[:k])
+        tail = toks[k + 1:]
+        if not col:
+            return None
+        if w == "between" and len(tail) == 3 and tail[1].text.lower() == "and":
+            a, b = _literal(tail[0]), _literal(tail[2])
+            if a is not None and b is not None:
+                return f"{col} is {'not ' if negated else ''}from {a} to {b}"
+        if w == "in" and len(tail) >= 3 and tail[0].text == "(" and tail[-1].text == ")":
+            values = [_literal(t) for t in tail[1:-1] if t.text != ","]
+            if values and None not in values:
+                return f"{col} is {'not ' if negated else ''}one of " + ", ".join(
+                    str(v) for v in values)
+        if w in ("like", "ilike") and len(tail) == 1 and _literal(tail[0]) is not None:
+            pattern = str(_literal(tail[0]))
+            inner = pattern[1:-1]
+            if len(pattern) > 2 and pattern[0] == pattern[-1] == "%" and not set("%_") & set(inner):
+                return f"{col} {'does not contain' if negated else 'contains'} {inner}"
+            return f"{col} {'does not match' if negated else 'matches'} {pattern}"
+        return None
+    return None
+
+
+_SQL_WORDS = frozenset("""and or not in is null like ilike between any all array true false
+case when then else end as select from where exists distinct cast interval date timestamp
+current_date now coalesce lower upper trim""".split())
+
+
+def _balanced(toks: Sequence[Any]) -> bool:
+    depth = 0
+    for t in toks:
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+        elif t.kind == "punct" and t.text == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+# ---------------------------------------------------------------------------- the records
+
+_CLAUSE_END = frozenset({"group", "order", "limit", "offset", "having", "window", "union",
+                         "intersect", "except", "fetch", "for"})
+_UNTRACEABLE = frozenset({"having", "limit", "offset", "fetch", "union", "intersect", "except"})
+
+
+def traced(sql: str, known: Iterable[str]) -> Optional[dict[str, Any]]:
+    """The one business view a statement reads its rows from and the WHERE that keeps them,
+    when the statement is one SELECT over one view (any columns, sums or groups of it):
+    then the records behind its result are exactly that view's rows the WHERE keeps.
+    ``{"view", "from", "where", "grouped_by"}`` as spans of its text; None for anything else
+    (a join, a subquery or CTE as the source, a set operation, a HAVING, LIMIT or OFFSET that
+    keeps only some groups or rows): its records cannot be listed one by one."""
+    from operating import sql_work
+    text = sql.strip().rstrip(";").strip()
+    toks = sql_work.tokens(text)
+    if not toks or toks[0].kind != "word" or toks[0].text.lower() != "select":
+        return None
+    depth_at, depth = [], 0
+    for t in toks:
+        if t.kind == "punct" and t.text == ")":
+            depth -= 1
+        depth_at.append(depth)
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+    top = [(k, t.text.lower() if t.kind == "word" else t.text) for k, t in enumerate(toks)
+           if depth_at[k] == 0]
+    if any(w in _UNTRACEABLE for _k, w in top):
+        return None
+    froms = [k for k, w in top if w == "from"]
+    if len(froms) != 1:
+        return None
+    k = froms[0] + 1
+    names = {v.lower(): v for v in known}
+    # the view: name, schema.name, or "name"; then an optional alias
+    if k >= len(toks) or toks[k].kind not in ("word", "qident"):
+        return None
+    j = k
+    if j + 2 < len(toks) and toks[j + 1].text == "." and toks[j + 2].kind in ("word", "qident"):
+        j += 2
+    view = toks[j].text.strip('"').lower()
+    if view not in names:
+        return None
+    end = j + 1
+    if end < len(toks) and toks[end].kind == "word" and toks[end].text.lower() == "as":
+        end += 1
+    if end < len(toks) and toks[end].kind in ("word", "qident") and \
+            toks[end].text.lower() not in ({"where"} | _CLAUSE_END):
+        end += 1
+    rest = toks[end:]
+    if rest and not (rest[0].kind == "word" and rest[0].text.lower() in ({"where"} | _CLAUSE_END)):
+        return None     # a comma, JOIN, TABLESAMPLE or anything else after the one view
+    from_text = text[toks[k].start:toks[end - 1].end]
+    where = None
+    if rest and rest[0].text.lower() == "where":
+        w0 = end + 1
+        stop = next((q for q in range(w0, len(toks)) if depth_at[q] == 0
+                     and toks[q].kind == "word" and toks[q].text.lower() in _CLAUSE_END),
+                    len(toks))
+        if stop <= w0:
+            return None
+        where = text[toks[w0].start:toks[stop - 1].end]
+    grouped: list[str] = []
+    for q, w in top:
+        if w == "group" and q + 1 < len(toks) and toks[q + 1].text.lower() == "by":
+            stop = next((r for r in range(q + 2, len(toks)) if depth_at[r] == 0
+                         and toks[r].kind == "word" and toks[r].text.lower() in _CLAUSE_END),
+                        len(toks))
+            grouped = [s.strip() for s in text[toks[q + 2].start:toks[stop - 1].end].split(",")
+                       if s.strip()] if stop > q + 2 else []
+    return {"view": names[view], "from": from_text, "where": where, "grouped_by": grouped}
+
+
+def _named_columns(sql: str, view_cols: Sequence[str]) -> list[str]:
+    """The view's columns the statement names, in the view's order."""
+    from operating import sql_work
+    named = {t.text.strip('"').lower() for t in (sql_work.tokens(sql) or ())
+             if t.kind in ("word", "qident")}
+    return [c for c in view_cols if c.lower() in named]
+
+
+def _cell(value: Any) -> Optional[str]:
+    from .simple_ask import _cell_text
+    return _cell_text(value)
+
+
+def _rows_of(out: Mapping[str, Any]) -> list[list[Optional[str]]]:
+    return [[_cell(c) for c in (r.get("cells") or [])] for r in out.get("rows") or ()
+            if isinstance(r, Mapping)]
+
+
+def _doc_word(number_column: str) -> str:
+    """'invoice' for ``invoice_number``: what a line's document is called."""
+    return words_of(number_column[:-len("_number")] if number_column.endswith("_number")
+                    else number_column)
+
+
+def _truthy(value: Any) -> bool:
+    return str(value or "").strip().lower() in ("true", "t", "1")
+
+
+def _records(backend: Any, reader: Any, trace: Mapping[str, Any], sql: str, offset: int,
+             by_line: bool = False) -> dict[str, Any]:
+    """One page of the records behind a traced statement, read as the reader now, with how
+    many there are and where they are held, in ONE read (each read of the reader's door costs
+    about a second, so the page, its count and its systems are never three).
+
+    A view whose first column is a document's number paired with that document's handle
+    (``ask_evidence.paired_handle``: the lines of an invoice) lists one row per document: its
+    number, the header columns every one of its lines agrees on (the leading ones of the
+    view: the date and customer), the sum of each money column the statement names in its own
+    currency, and its line count; each opens the document. The sums are the statement's own
+    ``sum`` grouped by document, so they add up to its figure. ``by_line``: one row per line
+    instead, each opening its document. A view without such a pairing lists its own rows.
+    ``systems`` is ``{system: records}`` (popped by the caller)."""
+    from operating.pg import business_views as bv
+    from . import insights
+    from .ask_evidence import paired_handle
+    from .serving import open_url
+    from .source_links import resolve_external_links_batch
+    view = bv.VIEWS[trace["view"]]
+    cols = [c.name for c in view.cols]
+    kinds = {c.name: c.kind for c in view.cols}
+    pair = paired_handle(cols[0], cols)
+    systems = "source_systems" in cols
+    where = f" WHERE {trace['where']}" if trace.get("where") else ""
+    grouped = pair is not None and not by_line
+    head = f"{trace['from']}{where}"
+    sys_col = ["source_systems"] if systems else []
+    sys_out = f", {systems_select('k')} AS plx_systems" if systems else ", NULL AS plx_systems"
+    named = _named_columns(sql, cols)
+    if grouped:
+        num = cols[0]
+        lead: list[str] = []
+        for c in cols[1:]:
+            if kinds[c] not in ("text", "date") or c == "handle" or c.endswith("_handle") \
+                    or c == "source_systems":
+                break
+            lead.append(c)
+        money = [c for c in named if kinds.get(c) == "money"]
+        cur = list(dict.fromkeys(f"{c}_currency" for c in money if f"{c}_currency" in cols))
+        inner = ", ".join(dict.fromkeys(["handle", f"{pair} AS opens", f"{num} AS num", *lead,
+                                         *money, *cur, *sys_col]))
+        oks = [f"(count(DISTINCT {c}) <= 1) AS plx_ok{i}" for i, c in enumerate(lead)]
+        mins = [f"min(CAST({c} AS text)) AS {c}" for c in lead]
+        sums = [f"sum({c}) AS {c}" for c in money]
+        keys = ", ".join(["opens", "num", *cur])
+        pick = ", ".join([*mins, *oks, *sums, *cur, "min(handle) AS handle", "count(*) AS plx_lines"])
+        flags = "".join(f", (SELECT bool_and(plx_ok{i}) FROM d) AS plx_all{i}"
+                        for i in range(len(lead)))
+        page_sql = (
+            f"WITH k AS (SELECT {inner} FROM {head}), "
+            f"d AS (SELECT opens, num, {pick} FROM k GROUP BY {keys}) "
+            f"SELECT p.*, (SELECT count(*) FROM d) AS plx_total, "
+            f"(SELECT sum(plx_lines) FROM d) AS plx_nlines{flags}{sys_out} "
+            f"FROM (SELECT * FROM d ORDER BY {keys} LIMIT {RECORDS_PAGE} OFFSET {int(offset)}) p")
+    else:
+        shown = [c for c in dict.fromkeys([cols[0], *named])
+                 if c != "handle" and not c.endswith("_handle")]
+        inner = ", ".join(dict.fromkeys(["handle", f"{pair or 'handle'} AS opens", *shown,
+                                         *sys_col]))
+        page_sql = (
+            f"WITH k AS (SELECT {inner} FROM {head}) "
+            f"SELECT p.*, (SELECT count(*) FROM k) AS plx_total{sys_out} "
+            f"FROM (SELECT * FROM k ORDER BY {cols[0]}, handle LIMIT {RECORDS_PAGE} "
+            f"OFFSET {int(offset)}) p")
+    got = insights.read_sql(backend, reader, page_sql)
+    names = [str(c) for c in got.get("columns") or []]
+    at = {n: i for i, n in enumerate(names)}
+    rows = _rows_of(got)
+    first = rows[0] if rows else None
+
+    def cell(row: Sequence[Any], name: str) -> Optional[str]:
+        return row[at[name]] if name in at and at[name] < len(row) else None
+
+    total_n = int(cell(first, "plx_total") or 0) if first else (0 if offset == 0 else None)
+    tally = systems_tally(cell(first, "plx_systems")) if first else {}
+    if grouped:
+        shown_head = [num, *(c for i, c in enumerate(lead) if all(
+            _truthy(cell(first, f"plx_all{j}")) for j in range(i + 1)))] if first else [num]
+        columns = [*shown_head, *(c for m_ in money for c in (m_, f"{m_}_currency")
+                                  if c == m_ or c in cur), "lines"]
+        feed = {num: "num", "lines": "plx_lines"}
+    else:
+        columns, feed = shown, {}
+    handles = [(cell(r, "opens") or cell(r, "handle")) for r in rows]
+    links = resolve_external_links_batch(
+        [{"handle": h} for h in handles if h], state_dir=getattr(backend, "state_dir", None))
+    records = []
+    for r, target in zip(rows, handles):
+        if not target:
+            continue
+        ext = links.get(target) or (None, None)
+        cells = [cell(r, feed.get(c, c)) for c in columns]
+        records.append(m.SourceQueryRecord(
+            handle=target, label=str(cells[0] or target)[:200], cells=cells,
+            open_url=open_url(target),
+            external_url=ext[0] or None, external_label=ext[1] or None))
+    nxt = offset + len(rows)
+    lines_n = (int(cell(first, "plx_nlines") or 0) if grouped and first
+               else total_n if not grouped else None)
+    return {"records_columns": columns, "records": records, "records_total": total_n,
+            "records_offset": offset,
+            "records_next": nxt if total_n is not None and nxt < total_n and rows else None,
+            "records_group": _doc_word(cols[0]) if pair else None,
+            "records_by_line": bool(pair) and not grouped,
+            "records_lines": lines_n, "systems": tally}
+
+
+# ---------------------------------------------------------------------------- opening
+
+def kept_for(backend: Any, reader: Any, handle: str) -> dict[str, Any]:
+    """The kept result ``handle`` when it was kept for this reader; else ``RecordNotFound``
+    (another reader's, unknown and never kept read the same)."""
+    rid = rid_of(handle)
+    store = store_for(backend) if rid else None
+    kept = store.get(rid) if store is not None and rid else None
+    if kept is None or kept.get("reader") != getattr(reader, "key", None):
+        raise RecordNotFound("citation_unresolvable_for_actor")
+    return kept
+
+
+def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
+                advanced: bool = False, by_line: bool = False) -> m.SourceView:
+    """The kept query result ``handle`` as this reader may open it (module docstring);
+    ``RecordNotFound`` when it is not one kept for them. ``advanced``: the statement itself
+    is in the page (an Advanced reader's, as Insights shows it); else only its words.
+    ``by_line``: the records of a document's lines one per line, not grouped by document."""
+    from operating.pg import business_views as bv
+    from operating import sql_work
+    from . import insights
+    from .errors import UserFacing
+    kept = kept_for(backend, reader, handle)
+    sql = kept["statement"]
+    known = tuple(bv.VIEWS)
+    work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
+    trace = traced(sql, known)
+    reads, conditions, grouped = worded(sql, kept["columns"])
+    measure = kept.get("measure") if isinstance(kept.get("measure"), Mapping) else None
+    door_fn = getattr(backend, "_ask_door_mark", None)
+    door_now = door_fn(reader) if callable(door_fn) else None
+    same_door = bool(kept.get("door_mark")) and door_now == kept.get("door_mark")
+    columns, rows = kept["columns"], kept["rows"]
+    rows_from, note = "answer", None
+    whole = len(rows) >= int(kept.get("records") or 0)
+    if text_offset == 0 and not (same_door and whole):
+        try:
+            again = insights.read_sql(backend, reader, sql)
+            columns = [str(c) for c in again.get("columns") or []]
+            rows, rows_from = _rows_of(again), "now"
+            note = ("Read again now with your access" + (
+                ", which has changed since the answer was given." if not same_door else
+                f": the answer kept {len(kept['rows'])} of its {kept['records']} rows."))
+        except UserFacing as error:
+            if not same_door:
+                raise RecordNotFound("citation_unresolvable_for_actor") from None
+            note = (f"Only the {len(rows)} rows the answer kept are shown; reading the rest "
+                    f"again failed: {error.message}")
+    systems: Optional[list[str]] = None
+    records: dict[str, Any] = {}
+    records_note = None
+    if trace is None:
+        records_note = ("This figure combines several reads (a join, a sub-query, or "
+                        "a cut to some groups or rows), so its records cannot be "
+                        "listed one by one here; the rows above are the result itself.")
+    else:
+        # one read for the page of records, how many there are and where they are held
+        try:
+            records = _records(backend, reader, trace, sql, text_offset, by_line)
+        except UserFacing as error:
+            records_note = f"The records behind it could not be read: {error.message}"
+    tally = records.pop("systems", None) or {}
+    systems = ordered_systems(tally) or None
+    if systems:
+        reads = [f"{systems_words(systems)} {r}" for r in reads]
+    query: dict[str, Any] = {
+        "about": kept.get("about") or "business records", "reads": reads,
+        "conditions": conditions,
+        "grouped_by": grouped, "systems": list(systems or []),
+        "measure": (f"{measure.get('name')}: {measure.get('definition')}"
+                    if measure and measure.get("name") else None),
+        "statement": sql if advanced else None, "answered_at": kept["at"], "rows_from": rows_from,
+        "rows_note": note, "columns": columns, "rows": rows, "row_count": len(rows)}
+    query.update(records)
+    if records_note:
+        query["records_note"] = records_note
+    q = m.SourceQuery(**query)
+    return m.SourceView(handle=handle, system=system_of_tally(tally), label="How this figure was worked out",
+                        kind="text", title=q.about, text=summary(q),
+                        as_of=kept.get("as_of") or kept["at"], text_offset=text_offset,
+                        next_offset=None, query=q)
+
+
+def _day(value: str) -> Optional["date"]:
+    """The day a date literal names, when it is a whole day (a date, or midnight of one in
+    any zone: '2026-10-01 00:00 America/New_York'); None otherwise."""
+    from datetime import date
+    got = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T]00:00(?::00)?(?:\s+\S+)?)?$", value.strip())
+    if not got:
+        return None
+    try:
+        return date(int(got.group(1)), int(got.group(2)), int(got.group(3)))
+    except ValueError:
+        return None
+
+
+def _day_words(d: Any) -> str:
+    return f"{d.day} {d.strftime('%b')} {d.year}"
+
+
+def _compare(text: str) -> Optional[tuple[str, str, str]]:
+    """``(column, operator, value)`` for a condition that is one column compared with one
+    value (``invoice_date >= '2026-10-01'``); None for anything else."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    for i in range(1, len(toks)):
+        got = _op_at(toks, i)
+        if got is None:
+            continue
+        op, size = got
+        parts = [t for t in toks[:i] if not (t.kind == "punct" and t.text == ".")]
+        rest = toks[i + size:]
+        if parts and len(parts) <= 2 and all(t.kind in ("word", "qident") for t in parts) \
+                and len(rest) == 1 and _literal(rest[0]) is not None:
+            return parts[-1].text.strip('"').lower(), op, str(_literal(rest[0]))
+        return None
+    return None
+
+
+def _flag(text: str) -> Optional[tuple[str, bool]]:
+    """``(column, kept_value)`` for a yes/no column condition (``pilot``, ``NOT (pilot)``)."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    want = True
+    while toks:
+        if len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and _balanced(toks[1:-1]):
+            toks = toks[1:-1]
+        elif toks[0].kind == "word" and toks[0].text.lower() == "not":
+            want, toks = not want, toks[1:]
+        else:
+            break
+    parts = [t for t in toks if not (t.kind == "punct" and t.text == ".")]
+    if parts and len(parts) <= 2 and len(toks) == 2 * len(parts) - 1 and \
+            all(t.kind in ("word", "qident") for t in parts):
+        return parts[-1].text.strip('"').lower(), want
+    return None
+
+
+def _col_doc(view: Optional[str], col: str) -> Optional[str]:
+    """A column's own documentation (``business_views``), its first clause: what a true
+    value of a yes/no column means ('a Business Central record')."""
+    from operating.pg import business_views as bv
+    if not view or view not in bv.VIEWS:
+        return None
+    doc = next((c.doc for c in bv.VIEWS[view].cols if c.name == col), None)
+    if not doc:
+        return None
+    doc = re.sub(r"^true:\s*", "", doc.strip(), flags=re.I)
+    doc = re.split(r"\s\(|;", doc, maxsplit=1)[0].strip()
+    doc = re.sub(r"^(a|an|the)\s+", "", doc, flags=re.I)
+    return re.sub(r"\s+(record|row)s?$", "", doc, flags=re.I).strip() or None
+
+
+def worded(sql: str, columns: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
+    """``(reads, conditions, grouped_by)`` of a statement in plain words: the records it
+    reads; each condition (a day range on one column as one range, a yes/no column by what
+    its documentation says it means, any other plain shape by ``condition_words``); what it
+    totals by. Never the statement's own text."""
+    from operating.pg import business_views as bv
+    from operating import sql_work
+    from datetime import timedelta
+    known = tuple(bv.VIEWS)
+    work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
+    trace = traced(sql, known)
+    view = (trace or {}).get("view") or (work["views"][0] if len(work["views"]) == 1 else None)
+    reads = [words_of(v) for v in work["views"]] or ["the business records"]
+    said: list[str] = []
+    lows: dict[str, Any] = {}
+    highs: dict[str, Any] = {}
+    rest: list[str] = []
+    for f in work["filters"]:
+        cmp_ = _compare(f["text"])
+        day = _day(cmp_[2]) if cmp_ else None
+        if cmp_ and day is not None and cmp_[1] in (">=", ">") and cmp_[0] not in lows:
+            lows[cmp_[0]] = day + timedelta(days=1) if cmp_[1] == ">" else day
+            continue
+        if cmp_ and day is not None and cmp_[1] in ("<", "<=") and cmp_[0] not in highs:
+            highs[cmp_[0]] = day - timedelta(days=1) if cmp_[1] == "<" else day
+            continue
+        flag = _flag(f["text"])
+        doc = _col_doc(view, flag[0]) if flag else None
+        if flag and doc:
+            rest.append((f"{doc} records left out" if not flag[1] else f"only {doc} records")
+                        + f" ({words_of(flag[0])})")
+            continue
+        rest.append(condition_words(f["text"]))
+    for col in dict.fromkeys([*lows, *highs]):
+        a, b = lows.get(col), highs.get(col)
+        if a and b:
+            said.append(f"{words_of(col)} from {_day_words(a)} to {_day_words(b)}")
+        elif a:
+            said.append(f"{words_of(col)} on or after {_day_words(a)}")
+        else:
+            said.append(f"{words_of(col)} up to {_day_words(b)}")
+    said += rest
+    if work.get("more_filters"):
+        said.append(f"{work['more_filters']} more conditions")
+    grouped = [words_of(_grouped(g, columns)) for g in (trace or {}).get("grouped_by", [])]
+    return reads, said, grouped
+
+
+def systems_words(systems: Optional[Sequence[str]]) -> str:
+    return " + ".join(SYSTEM_WORDS.get(x, x) for x in systems or ())
+
+
+def describe(sql: str, columns: Sequence[str], systems: Optional[Sequence[str]]) -> str:
+    """A statement's working in one plain sentence (``worded``), led by the systems its
+    records are held in: 'Sage 300 sales invoice lines, invoice date from 1 Oct 2026 to 31
+    Oct 2026, Business Central records left out (pilot), totalled by revenue currency.'"""
+    reads, said, grouped = worded(sql, columns)
+    held = systems_words(systems)
+    line = (held + " " if held else "") + ", ".join(reads)
+    if said:
+        line += ", " + ", ".join(said)
+    if grouped:
+        line += ", totalled by " + ", ".join(grouped)
+    return line[:1].upper() + line[1:] + "."
+
+
+def _grouped(term: str, columns: Sequence[str]) -> str:
+    """A GROUP BY term as the result names it: a position (``GROUP BY 1``) is that column."""
+    if term.isdigit() and 1 <= int(term) <= len(columns):
+        return str(columns[int(term) - 1])
+    return term
+
+
+def summary(q: "m.SourceQuery") -> str:
+    """The page in a few sentences, for any reader of the source as text."""
+    parts = [f"Read {', '.join(q.reads)}"]
+    if q.conditions:
+        parts.append("kept where " + "; ".join(q.conditions))
+    if q.grouped_by:
+        parts.append("grouped by " + ", ".join(q.grouped_by))
+    line = ", ".join(parts) + "."
+    if q.measure:
+        line += f" Measure: {q.measure}."
+    if q.records_total is not None:
+        line += f" {q.records_total:,} records behind it."
+    return line

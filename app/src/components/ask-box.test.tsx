@@ -374,45 +374,20 @@ describe("AskBox autocomplete", () => {
     expect(form.className).toContain("focus-within:border-fg/30");
     expect(form.className).not.toContain("border-accent");
     expect(screen.queryByTestId("composer-space-badge")).toBeNull();
-    expect(screen.getByRole("combobox")).toHaveAttribute("placeholder", "Ask a question, @ for customers, POs, or orders, / for skills...");
+    expect(screen.getByRole("combobox")).toHaveAttribute("placeholder", "Ask a question, @ for customers, POs or orders");
     expect(screen.getByTestId("composer-shortcut-hint")).toHaveTextContent("Enter to send");
 
     rerender(<AskBox onSubmit={vi.fn()} attachable deepable spaceLabel="Finance" busy onStop={vi.fn()} />);
     expect(screen.getByTestId("composer-shortcut-hint")).toHaveTextContent(/(?:Cmd\+Enter|⌘\s*↵|Ctrl\s*↵) to steer/);
   });
 
-  it("opens the interactive / skills menu, filters by query, supports keyboard navigation, and inserts clean prompt text", () => {
-    expect(slashAt("/qc", 3)).toEqual({ start: 0, end: 3, query: "qc" });
-    expect(slashAt("check /late-pos", 15)).toEqual({ start: 6, end: 15, query: "late-pos" });
-    expect(slashAt("https://example.com/a", 21)).toBeNull();
-
+  it("opens no / skills menu when / is typed (owner 12-02: prompt prefixes over the same Ask)", () => {
     render(<AskBox onSubmit={vi.fn()} attachable deepable />);
     const box = screen.getByRole("combobox") as HTMLTextAreaElement;
-
-    // Typing "/" shows all 8 curated Petra operational skills
-    type(box, "/");
-    const menu = screen.getByTestId("skills-menu");
-    expect(menu).not.toHaveAttribute("hidden");
-    expect(box).toHaveAttribute("aria-expanded", "true");
-    for (const skill of ASK_SKILLS) {
-      expect(screen.getByTestId(`skill-option-${skill.id}`)).toHaveTextContent(skill.command);
-    }
-
-    // Filtering narrows the list and Enter inserts the selected skill prompt
     type(box, "/qc");
-    expect(screen.getByTestId("skill-option-qc-holds")).toBeInTheDocument();
-    expect(screen.queryByTestId("skill-option-late-pos")).toBeNull();
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(box.value).toBe("Show all open quality holds, affected batches, and impacted customer orders.");
-    expect(menu).toHaveAttribute("hidden");
-
-    // Clicking the toolbar Skills button opens the menu and ArrowDown + click selects
-    type(box, "");
-    fireEvent.mouseDown(screen.getByTestId("skills-menu-btn"));
-    expect(menu).not.toHaveAttribute("hidden");
-    fireEvent.keyDown(box, { key: "ArrowDown" });
-    fireEvent.mouseDown(screen.getByTestId("skill-option-margin-check"));
-    expect(box.value).toContain("low or negative gross margin");
+    expect(screen.getByTestId("skills-menu")).toHaveAttribute("hidden");
+    expect(screen.queryByTestId("skills-menu-btn")).toBeNull();
+    expect(box.value).toBe("/qc");
   });
 
   it("wires de-bloated AskCommandBar cleanly into AskBox when optionality props are supplied", () => {
@@ -463,12 +438,8 @@ describe("AskBox autocomplete", () => {
 
     const box = screen.getByRole("combobox") as HTMLTextAreaElement;
     type(box, "/br");
-    expect(screen.getByTestId("slash-command-popover")).toBeInTheDocument();
+    expect(screen.queryByTestId("slash-command-popover")).toBeNull();
     expect(screen.getByTestId("skills-menu")).toHaveAttribute("hidden");
-
-    fireEvent.click(screen.getByTestId("slash-option-brief"));
-    expect(box.value).toBe("/brief ");
-    expect(states[states.length - 1]?.mode).toBe("deep");
 
     // Redundant bottom Deep research switch is hidden when AskCommandBar owns modes
     expect(screen.queryByTestId("deep-toggle")).toBeNull();

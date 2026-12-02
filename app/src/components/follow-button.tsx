@@ -42,7 +42,9 @@ export function FollowButton({ objectId }: { objectId: string }) {
     }
   };
   const Icon = on ? BellRing : Bell;
+  // 12-01 walk: Follow failed (422) with only a red tint and a tooltip; the reason is said where it was clicked
   return (
+    <span className="relative inline-flex">
     <ToolbarButton
       aria-pressed={on}
       aria-busy={busy || undefined}
@@ -54,5 +56,12 @@ export function FollowButton({ objectId }: { objectId: string }) {
       {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Icon className={cn(on && "fill-current")} strokeWidth={2} aria-hidden />}
       <span className="max-sm:sr-only">{busy ? (on ? "Updating" : "Following") : on ? "Following" : "Follow"}</span>
     </ToolbarButton>
+    {problem && (
+      <span role="alert" data-testid="follow-problem" className="absolute right-0 top-full z-40 mt-1.5 w-[min(300px,calc(100vw-24px))] rounded-lg border border-border-strong bg-raised px-3 py-2 text-[12.5px] leading-5 text-late shadow-pop">
+        Not followed: {problem}
+        <button type="button" className="ml-2 font-medium text-muted hover:text-fg" onClick={() => setProblem(null)}>Close</button>
+      </span>
+    )}
+    </span>
   );
 }

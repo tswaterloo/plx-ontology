@@ -491,7 +491,16 @@ describe("R4 secondary and record page audit", () => {
 
     apiMocks.getTeam.mockRejectedValue(new ApiError(403, "forbidden"));
     apiMocks.getLabour.mockRejectedValue(new ApiError(403, "forbidden"));
+    // not leadership (owner 12-02): the page says so and never asks for the people
+    apiMocks.getTeam.mockClear();
+    const { unmount } = render(<TeamPage />);
+    expect(await screen.findByTestId("team-leadership-only")).toHaveTextContent(/leadership only/i);
+    expect(apiMocks.getTeam).not.toHaveBeenCalled();
+    unmount();
+    // a leader the server still refuses: said, never an empty page
+    (authState.me as Record<string, unknown>).team_leader = true;
     render(<TeamPage />);
     expect(await screen.findByTestId("team-refused")).toHaveTextContent(/don't have access/i);
+    delete (authState.me as Record<string, unknown>).team_leader;
   });
 });

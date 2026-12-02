@@ -247,6 +247,169 @@ class AssistScoreTests(unittest.TestCase):
         self.assertEqual(res["totals"]["kind_score"], "1 of 1")
         self.assertEqual(res["totals"]["recipient_score"], "1 of 1")
 
+    def test_offline_mail_capture_listing_decides_owners_without_exclusion_unavailable(self):
+        import os
+        import sqlite3
+        from unittest import mock
+
+        cleared_oid = "22222222-2222-2222-2222-222222222222"
+        excluded_oid = "11111111-1111-1111-1111-111111111111"
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_dir = Path(tmp) / "mail-capture"
+            cap_dir.mkdir(parents=True)
+            db_path = cap_dir / "capture.db"
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE tenant_listing (address TEXT, object_id TEXT, kind TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('tenant_listing_at', ?)", (now_iso,))
+            conn.execute(
+                "INSERT INTO tenant_listing VALUES ('alice@example.com', ?, 'user')",
+                (cleared_oid,),
+            )
+            conn.commit()
+            conn.close()
+
+            with mock.patch.dict(
+                os.environ,
+                {"PLX_EXCLUDED_PEOPLE_OIDS": excluded_oid},
+                clear=False,
+            ):
+                guard, reason = sc._load_excluded_guard(state_dir=tmp)
+            self.assertIsNone(reason)
+            self.assertIsNotNone(guard)
+            self.assertTrue(guard.directory_loaded)
+
+            matters = [
+                {
+                    "matter_id": "m_ok",
+                    "owner_person": "alice@example.com",
+                    "kind": "conversation",
+                    "subject_key": "t1",
+                    "sources": {"records": []},
+                    "basis_at": _ts(0),
+                    "ready_at": _ts(0),
+                    "next_act": "reply",
+                },
+                {
+                    "matter_id": "m_excluded_oid",
+                    "owner_person": excluded_oid,
+                    "kind": "conversation",
+                    "subject_key": "t2",
+                    "sources": {"records": []},
+                    "basis_at": _ts(0),
+                    "next_act": "reply",
+                },
+                {
+                    "matter_id": "m_non_email_undecidable",
+                    "owner_person": "pool:operations",
+                    "kind": "conversation",
+                    "subject_key": "t3",
+                    "sources": {"records": []},
+                    "basis_at": _ts(0),
+                    "next_act": "reply",
+                },
+            ]
+            actions = [
+                {
+                    "action_key": "a1",
+                    "person": "alice@example.com",
+                    "at": _ts(1),
+                    "system": "mail",
+                    "kind": "mail_sent",
+                    "thread_key": "t1",
+                    "recipients": ["buyer@supplier.example"],
+                    "not_human": "",
+                }
+            ]
+            res = sc.score_matters(matters, actions, exclusion_guard=guard)
+            self.assertIn("alice@example.com", res["by_person"])
+            self.assertNotIn(excluded_oid, res["by_person"])
+            self.assertNotIn("pool:operations", res["by_person"])
+            self.assertEqual(res["by_person"]["alice@example.com"]["kind_score"], "1 of 1")
+            self.assertEqual(res["by_person"]["alice@example.com"]["anticipation_score"], "1 of 1")
+            self.assertEqual(res["by_person"]["alice@example.com"]["anticipation_rate"], 1.0)
+            self.assertIn("excluded_people_omitted:2", res["not_measured"])
+
+    def test_anticipation_rate_and_accept_edit_reject_promotion_gate(self):
+        matters = [
+            {
+                "matter_id": "m1",
+                "owner_person": "alice@example.com",
+                "kind": "conversation",
+                "subject_key": "t1",
+                "sources": {"records": []},
+                "basis_at": _ts(0),
+                "ready_at": _ts(1),
+                "next_act": "reply",
+            },
+            {
+                "matter_id": "m2_late_prep",
+                "owner_person": "alice@example.com",
+                "kind": "conversation",
+                "subject_key": "t2",
+                "sources": {"records": []},
+                "basis_at": _ts(0),
+                "ready_at": _ts(5),  # prepared AFTER alice already acted at _ts(2)
+                "next_act": "reply",
+            },
+        ]
+        actions = [
+            {
+                "action_key": "a1",
+                "person": "alice@example.com",
+                "at": _ts(2),
+                "system": "mail",
+                "kind": "mail_sent",
+                "thread_key": "t1",
+                "not_human": "",
+            },
+            {
+                "action_key": "a2",
+                "person": "alice@example.com",
+                "at": _ts(2),
+                "system": "mail",
+                "kind": "mail_sent",
+                "thread_key": "t2",
+                "not_human": "",
+            },
+            {
+                "action_key": "a3_unanticipated",
+                "person": "alice@example.com",
+                "at": _ts(3),
+                "system": "mail",
+                "kind": "mail_sent",
+                "thread_key": "t3",
+                "not_human": "",
+            },
+        ]
+        # 14 accepted_unchanged + 1 edited = 15 judged, 14/15 = 93.33% >= 90% -> eligible
+        decisions = [
+            {"person": "alice@example.com", "kind": "reply", "outcome": "accepted_unchanged"}
+            for _ in range(14)
+        ] + [
+            {"person": "alice@example.com", "kind": "reply", "outcome": "edited"},
+            {"person": "bob@example.com", "kind": "reply", "event": "confirmed"},
+            {"person": "bob@example.com", "kind": "reply", "event": "dismissed"},
+        ]
+        res = sc.score_matters(matters, actions, decisions=decisions)
+        alice = res["by_person"]["alice@example.com"]
+        self.assertEqual(alice["real_acts"], 3)
+        self.assertEqual(alice["anticipated_acts"], 1)
+        self.assertEqual(alice["anticipation_score"], "1 of 3")
+        self.assertAlmostEqual(alice["anticipation_rate"], round(1 / 3, 4))
+        self.assertEqual(alice["accepted_unchanged"], 14)
+        self.assertEqual(alice["edited"], 1)
+        self.assertEqual(alice["rejected"], 0)
+        self.assertEqual(alice["judged_total"], 15)
+        self.assertTrue(alice["promotion_eligible"])
+
+        bob = res["by_person"]["bob@example.com"]
+        self.assertEqual(bob["accepted_unchanged"], 1)
+        self.assertEqual(bob["rejected"], 1)
+        self.assertEqual(bob["judged_total"], 2)
+        self.assertFalse(bob["promotion_eligible"])
+
 
 if __name__ == "__main__":
     unittest.main()

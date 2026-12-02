@@ -213,7 +213,10 @@ class Classes(Base):
         mig_dir = ROOT / "operating/pg/migrations"
         combined = "\n".join(
             (mig_dir / name).read_text("utf-8")
-            for name in ("0067_write_classes_seed.sql", "0088_write_classes_sharepoint_studio.sql")
+            for name in ("0067_write_classes_seed.sql",
+                         "0088_write_classes_sharepoint_studio.sql",
+                         "0093_write_classes_bc_sales_quote.sql",
+                         "0094_write_classes_bc_sales_quote_update.sql")
         )
         for line in wc.migration_sql().splitlines():
             stripped = line.strip().rstrip(",;")
@@ -231,9 +234,12 @@ class Journal(unittest.TestCase):
         from operating.pg.migrate import MIGRATIONS_DIR
         cls.pg = psycopg.connect(cls.dsn, autocommit=True)
         cls.addClassCleanup(cls.pg.close)
-        for stmt in ar.ddl():
+        for stmt in ar.ddl() + ar.several():
             cls.pg.execute(stmt)
-        for name in ("0063_assist_work.sql", "0067_write_classes_seed.sql", "0088_write_classes_sharepoint_studio.sql"):
+        for name in ("0063_assist_work.sql", "0067_write_classes_seed.sql",
+                     "0088_write_classes_sharepoint_studio.sql",
+                     "0093_write_classes_bc_sales_quote.sql",
+                     "0094_write_classes_bc_sales_quote_update.sql"):
             cls.pg.execute((MIGRATIONS_DIR / name).read_text("utf-8"))
 
     def row(self, **over) -> None:

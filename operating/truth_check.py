@@ -1332,6 +1332,12 @@ def run(state_dir: Path, *, out_dir: Path | None = None, pg_dsn: str | None = No
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    if args_in[:1] == ["numbers"]:
+        # the number check (what people are shown against the database) runs under this
+        # name too: ``python3 -m operating.truth_check numbers [run|list] ...``
+        from . import numbers_check
+        return numbers_check.main(args_in[1:])
     parser = argparse.ArgumentParser(prog="python3 -m operating.truth_check")
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="check every open claim against every system")

@@ -27,9 +27,12 @@ owner's full-read grant) is never withheld anything and costs no read.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from typing import Any, Iterable
@@ -43,14 +46,97 @@ FILE_TYPES = frozenset({"SharePointFile", "Attachment", "ContainerMember"})
 RECORD_KINDS = ("record_text", "bc_text", "record_words")
 # The marked documents are re-read in the background once this old (a re-mark shows within
 # about this long); an unreadable store is retried after ``RETRY_S``.
-REFRESH_S = 120.0
+REFRESH_S = 300.0
 RETRY_S = 30.0
 LIMIT_WAIT_S = 2.0   # a per-call login at the role's limit waits this long, then fails closed
 _PAGE = re.compile(r"[#&]page=[0-9]+$")
 # The marked documents, read from the partial index on marked chunks (migration 0015,
 # ``chunks_marked``): its predicate is this read's, so it never scans every chunk.
-MARKED_SQL = ("SELECT object_id, source_handle, markings FROM search.chunks "
+# DISTINCT collapses multi-chunk documents in Postgres instead of streaming 220k+ rows.
+MARKED_SQL = ("SELECT DISTINCT object_id, source_handle, markings FROM search.chunks "
               "WHERE kind <> ALL(%s) AND markings <> '{}'")
+
+
+def _cache_file(dsn: str) -> Path | None:
+    """Process-shared atomic snapshot file for ``_Marked`` so newly spawned MCP hosts
+    load the marked set in ~15 ms instead of re-querying Postgres for 8-9 s each.
+    Disabled when ``PLX_DOC_MARKS_CACHE=0``."""
+    if os.environ.get("PLX_DOC_MARKS_CACHE", "1").strip() == "0":
+        return None
+    root = Path(os.environ.get("PLX_DOC_MARKS_CACHE_DIR") or tempfile.gettempdir())
+    digest = hashlib.sha256(dsn.encode("utf-8")).hexdigest()[:16]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return root / f"plx-doc-marks-{uid}-{digest}.json"
+
+
+def _read_disk_cache(dsn: str) -> tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]] | None:
+    path = _cache_file(dsn)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        if time.time() - st.st_mtime >= REFRESH_S:
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("v") != 1:
+            return None
+        ids = {str(k): frozenset(v) for k, v in (raw.get("ids") or {}).items()}
+        handles = {str(k): frozenset(v) for k, v in (raw.get("handles") or {}).items()}
+        return ids, handles
+    except Exception:  # noqa: BLE001 - miss or corrupt: fall through to Postgres
+        return None
+
+
+def _write_disk_cache(
+    dsn: str,
+    got: tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]],
+) -> None:
+    path = _cache_file(dsn)
+    if path is None:
+        return
+    try:
+        ids, handles = got
+        payload = json.dumps(
+            {
+                "v": 1,
+                "ids": {k: sorted(v) for k, v in ids.items()},
+                "handles": {k: sorted(v) for k, v in handles.items()},
+            },
+            separators=(",", ":"),
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".plx-dm-", suffix=".tmp", dir=str(path.parent))
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:  # noqa: BLE001 - cache write failure never breaks reads
+        pass
+
+
+def _drop_disk_cache(dsn: str | None = None) -> None:
+    if dsn is not None:
+        path = _cache_file(dsn)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
+    root = Path(os.environ.get("PLX_DOC_MARKS_CACHE_DIR") or tempfile.gettempdir())
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    for p in root.glob(f"plx-doc-marks-{uid}-*.json"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _every_marking() -> frozenset[str]:
@@ -144,9 +230,21 @@ class _Marked:
         return ({k: frozenset(v) for k, v in ids.items()},
                 {k: frozenset(v) for k, v in handles.items()})
 
-    def _load(self, dsn: str) -> Any:
+    def _load(self, dsn: str, *, allow_disk_cache: bool = True) -> Any:
+        # Respect unit tests that monkeypatch ``_Marked._read`` by bypassing the disk cache
+        # whenever ``self._read`` is not the class's original function.
+        using_default_reader = self._read is _Marked._read
+        if allow_disk_cache and using_default_reader:
+            cached = _read_disk_cache(dsn)
+            if cached is not None:
+                with self.lock:
+                    self.kept[dsn] = (time.monotonic(), cached)
+                    self.refreshing.discard(dsn)
+                return cached
         try:
             got = self._read(dsn)
+            if got is not None and using_default_reader:
+                _write_disk_cache(dsn, got)
         except Exception:  # noqa: BLE001 - unreadable: undecidable (fail closed)
             got = None
         with self.lock:
@@ -166,7 +264,8 @@ class _Marked:
                     return None
                 if hit[1] is not None and age >= REFRESH_S and dsn not in self.refreshing:
                     self.refreshing.add(dsn)
-                    threading.Thread(target=self._load, args=(dsn,), daemon=True,
+                    threading.Thread(target=self._load, args=(dsn,),
+                                     kwargs={"allow_disk_cache": False}, daemon=True,
                                      name="plx-document-marks").start()
                 if hit[1] is not None:
                     return hit[1]
@@ -201,6 +300,7 @@ class _Marked:
         with self.lock:
             self.kept.clear()
             self.split_of, self.splits = None, {}
+        _drop_disk_cache()
 
 
 _MARKED = _Marked()

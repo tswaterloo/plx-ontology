@@ -20,6 +20,7 @@ from operating import briefs as op_briefs
 from operating import employee_permissions as ep
 from operating import session_identity as si
 from operating.pg import alerts as pg_alerts
+from operator_api import feedback as fb
 from operator_api import assist_routes as api_assist
 from operator_api import assist_workflows as api_wf
 from operator_api import briefs as api_briefs
@@ -380,7 +381,7 @@ class MultiPersonaViewAsTests(unittest.TestCase):
         # Live TestClient sweep across 6 diverse non-owner personas
         with tempfile.TemporaryDirectory() as tmp:
             backend = MockBackend()
-            backend._is_owner = lambda r: "staff:owner" in r.key
+            backend._is_owner = lambda r: fb.owner_open(r.session)   # the declared full-read employee session
             backend.work_log = wl.WorkLog(None, guard=lambda: SimpleNamespace(
                 unavailable=None, is_excluded=lambda _v: False, decides=lambda _a: True,
                 known_domains=lambda: {"petrasoap.com"}))
@@ -406,8 +407,15 @@ class MultiPersonaViewAsTests(unittest.TestCase):
                 identity=make_view_session,
                 audit=va.Audit(Path(tmp)),
             )
-            owner_session = si.fixture_session("plx", ["staff:owner"], channel=si.CHANNEL_CONSOLE,
-                                               subject_email="alex@example.com", subject_oid=owner_oid)
+            # viewing as someone needs an employee owner who also reads every mailbox (owner
+            # decision 2026-12-02): a declared full-read employee session with full_mail
+            owner_p = ep.EmployeePrincipal(TID, owner_oid)
+            owner_session = si.SessionIdentity(
+                tenant="plx", channel=si.CHANNEL_CONSOLE, author_kind=si.AUTHOR_HUMAN,
+                proof=si.PROOF_CONFIGURED, employee=owner_p,
+                principals=frozenset({owner_p.principal}),
+                access="full_read:" + "+".join(sorted(ep.FULL_READ_SCOPES)) + ":mail_all",
+                full_mail=True, identities=frozenset({owner_oid, "alex@example.com"}))
             client = TestClient(create_app(backend, DevAuth(lambda: owner_session, mode="mock"), secure_cookie=False))
             self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
 

@@ -387,12 +387,23 @@ def _line_slips(st: Any, several: Mapping[str, Sequence[tuple[str, str]]],
 
 # --------------------------------------------------------------------------- lots
 
+def _qty_words(qty: Any) -> str:
+    """A stock quantity in words: thousands grouped, at most two decimals (the event keeps
+    the quantity as stated)."""
+    from decimal import ROUND_HALF_EVEN, Decimal
+    q = Decimal(str(qty))
+    if q == q.to_integral_value():
+        return f"{q:,.0f}"
+    return f"{q.quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN):,}".rstrip("0").rstrip(".") \
+        if abs(q) >= 1 else format(q.normalize(), "f")
+
+
 def lot_attention(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                   result: Callable) -> dict[str, Any]:
     gaps: list = []
     skipped: Counter = Counter()
     _lots_near_expiry(st, as_of, gaps, skipped, gap=gap, cites=cites)
-    _batches_on_hold(st, gaps, skipped, gap=gap, cites=cites)
+    _batches_on_hold(st, gaps, skipped, gap=gap, cites=cites, as_of=as_of)
     return result(gaps, not_evaluated=skipped)
 
 
@@ -458,11 +469,13 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
                 if dedupe in seen_lots:
                     continue
                 seen_lots.add(dedupe)
-            qty_text = f"{pb._text(held['qty'])} {held['unit'] or 'units'}"
-            item_part = f" for {held['code']}" if held["code"] else ""
+            qty_text = f"{_qty_words(held['qty'])} {held['unit'] or 'units'}"
+            # the quantity is the ITEM's stock on hand (the lot's own is not stated): said as
+            # the item's, never as what this lot holds
+            item = f"its item {held['code']}" if held["code"] else "its item"
             gaps.append(gap(
                 "lot_near_expiry", "lot_attention", oid, "Lot", f"expiry|{day}",
-                summary=f"Expires on {day}, {when} ({qty_text} on hand{item_part})",
+                summary=f"Expires on {day}, {when} ({item} has {qty_text} on hand)",
                 missing="Confirm whether this lot is used in production, retested for "
                         "extension, or quarantined/written off before it expires",
                 why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, "
@@ -491,12 +504,15 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
 
 
 def _batches_on_hold(st: Any, gaps: list, skipped: Counter, *, gap: Callable,
-                     cites: Callable) -> None:
+                     cites: Callable, as_of: date | None = None) -> None:
     """A batch really on quality hold (``stock_state.batch_hold``: a hold word that is not
     its lifecycle state's default over every batch of its own system); a copy of a batch
     (``stock_state.BATCH_TWIN_LINK``) is decided by its origin and counted once, on it,
-    the copy's values cited beside it."""
-    batches = st.values(["Batch"], ("quality_status", "status", "lot_number"))
+    the copy's values cited beside it. A batch made more than ``stock_state.HELD_OVER_DAYS``
+    before ``as_of`` and still held is a hold never cleared, not a live one: counted in
+    ``held_over_a_year`` (the measure ``batches_on_hold`` leaves it out the same way)."""
+    batches = st.values(["Batch"], ("quality_status", "status", "lot_number",
+                                    "realized_date"))
     read: dict[str, tuple] = {}
     for oid, entry in batches.items():
         props = entry["props"]
@@ -541,6 +557,12 @@ def _batches_on_hold(st: Any, gaps: list, skipped: Counter, *, gap: Callable,
         if verdict != stock_state.HOLD:
             continue
         made = stock_state.made(status["value"])
+        realized = _one(batches[oid]["props"].get("realized_date")) if oid in batches else None
+        day = _day(realized["value"]) if realized is not None else None
+        if made and as_of is not None and day is not None \
+                and (as_of - day).days > stock_state.HELD_OVER_DAYS:
+            skipped["held_over_a_year"] += 1
+            continue
         twins = sorted(copies.get(oid, ()))
         gaps.append(gap(
             "lot_on_hold", "lot_attention", oid, "Batch", "hold",

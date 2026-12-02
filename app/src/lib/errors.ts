@@ -133,6 +133,17 @@ export function plainError(err: unknown): string {
   return GENERIC_ERROR;
 }
 
+/** The sentence to show a person for a failed action: the plain sentence for a known code, else the
+ * server's own sentence for a refusal it explains (4xx with a message), else the generic one. Never the
+ * raw code (12-01 walk: "Server: ops_walk_outside_refused" was shown as text). */
+export function userMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (BY_CODE[err.code]) return BY_CODE[err.code];
+    if (err.status >= 400 && err.status < 500 && err.detail?.trim()) return err.detail.trim();
+  }
+  return plainError(err);
+}
+
 /** One plain sentence for a dashboard tile that could not be read: what the server said was
  * missing, else the plain sentence for its code, never the "rephrase it" one (a tile is a
  * statement the reader did not type). */

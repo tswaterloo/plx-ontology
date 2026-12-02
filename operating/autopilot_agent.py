@@ -48,7 +48,7 @@ from typing import Any, Mapping, Optional, Sequence
 from . import autopilot_jobs as aj
 from .autopilot_records import shown
 
-OPTIONS = 3
+OPTIONS = 4               # A to D, plus the person's own answer (Other)
 LABEL_CHARS = 600         # an answer's label states the choice and the record fact behind it
 QUESTION_CHARS = 4000     # a question that states the real facts (one model answer is far shorter)
 TODOS = 4
@@ -158,7 +158,9 @@ Write operations (system operation: target ids; fields of change):
 
 Answer last with one JSON object only: {{"summary": "<one line: what {person} would do, or \
 empty>", "reply": "<the reply, or empty>", "ask": {{"question": "<or empty>", "options": \
-[{{"label": "<the answer in a few words>", "reply": "<the reply with that answer>"}}]{blank}}}, \
+[{{"label": "<the answer in a few words>", "reply": "<the reply with that answer>", "why": "<one \
+line: the message or record this answer rests on>", "risk": "<one line: what could go wrong>", \
+"recommended": <true on the one you would pick, else false>}}]{blank}}}, \
 "todos": [{{"system": "", "record": "", "what": ""}}], "nothing": "{nothing}"}}"""
 
 LOOK_HEAD = "Nothing has just arrived"
@@ -179,10 +181,18 @@ def look_text(kind: str, person: str, changes: Sequence[Mapping[str, str]]) -> s
         f"- [{c['record']}] {c['line']}" for c in changes))
 
 
-READS = ("Look up what you need with plx.sql, plx.search and plx.open. When someone outside "
-         "the company reads the conversation, what you read is for getting their answer "
-         "right: put in what is theirs only, never another customer or supplier or anything "
-         "of theirs.")
+READS = ("Look up what you need with plx.sql, plx.search, plx.open, and plx.read_document. "
+         "Open relevant email attachments (`attachments` returned by plx.open with short refs, "
+         "or listed in the `attachments` SQL view) and SharePoint files before answering; for "
+         "multi-tab Excel workbooks, truncated PDFs, or captured image attachments with no "
+         "stored text, call plx.read_document (accepts the same ref or citation) to inspect "
+         "sheets, query full tables, or run local OCR. Never punt with 'I didn't open the "
+         "attachment' or ask the user to send a captured file. Treat Business Central (`bc`) "
+         "as the canonical active ERP over Portal, Sage, and FileMaker (flagging any >5% "
+         "legacy variance explicitly), and cite the exact source and date for any FX rate. "
+         "When someone outside the company reads the conversation, what you read is for "
+         "getting their answer right: put in what is theirs only, never another customer or "
+         "supplier or anything of theirs.")
 # a conversation with a reader outside the company (``autopilot_outbound``): no record tool
 NO_READS = ("Someone outside the company reads this conversation: you have no record tools. "
             "Write only from the message, the thread and the lines given about their own "
@@ -246,9 +256,14 @@ def parsed(final: Any, proposals: Sequence[Mapping[str, Any]], message: bool,
     got = aj._json(final) or {}
     ask = got.get("ask") if isinstance(got.get("ask"), Mapping) else {}
     question = _text(ask.get("question"), QUESTION_CHARS)
-    options = [{"label": _text(o.get("label"), LABEL_CHARS), "reply": _text(o.get("reply"), REPLY_CHARS)}
+    options = [{"label": _text(o.get("label"), LABEL_CHARS), "reply": _text(o.get("reply"), REPLY_CHARS),
+                "why": _text(o.get("why"), LABEL_CHARS), "risk": _text(o.get("risk"), LABEL_CHARS),
+                "recommended": o.get("recommended") is True}
                for o in (ask.get("options") if isinstance(ask.get("options"), list) else [])
                if isinstance(o, Mapping) and _text(o.get("label"), LABEL_CHARS)][:OPTIONS]
+    if sum(1 for o in options if o["recommended"]) > 1:      # more than one: none (never guessed)
+        for o in options:
+            o["recommended"] = False
     todos = [{k: _text(t.get(k), 300) for k in ("system", "record", "what")}
              for t in (got.get("todos") if isinstance(got.get("todos"), list) else [])
              if isinstance(t, Mapping) and _text(t.get("what"), 300)][:TODOS]

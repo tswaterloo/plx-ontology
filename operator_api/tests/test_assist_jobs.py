@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from operating import assist_job as aj
 from operator_api import models as m
@@ -93,7 +94,11 @@ class Jobs(unittest.TestCase):
         return jid
 
     def test_a_request_appends_one_requested_row_masks_a_card_and_writes_nothing_else(self):
-        got = self.client(OWNER).post("/api/assist/jobs", json={"text": "chase DSM, card 4111 1111 1111 1111"})
+        unconfirmed = self.client(OWNER).post("/api/assist/jobs", json={"text": "chase DSM"})
+        self.assertEqual((unconfirmed.status_code, unconfirmed.json()["error"]["code"]), (428, "confirm_required"))
+        self.assertEqual(self.log.rows, [])          # a job nobody confirmed starts nothing and logs nothing
+        got = self.client(OWNER).post("/api/assist/jobs", json={"text": "chase DSM, card 4111 1111 1111 1111",
+                                                                "confirmed": True})
         self.assertEqual(got.status_code, 200, got.text)
         body = got.json()
         self.assertEqual((body["status"], body["pieces"]), ("queued", []))
@@ -103,9 +108,70 @@ class Jobs(unittest.TestCase):
         self.assertGreaterEqual(self.log.committed, 1)
         self.assertEqual(self.bc.calls, [])
 
+    # ---- 12-02 walk: a job started from a card is that card's progress; its pieces show real evidence
+
+    def _listed(self, *ids):
+        return mock.patch("operator_api.assist_routes.matters_list",
+                          return_value=m.AutopilotDrafts(items=[], never_senders=[]) if not ids else
+                          type("L", (), {"items": [type("I", (), {"item_id": i})() for i in ids]})())
+
+    def test_a_job_started_from_a_listed_card_carries_it_and_an_unlisted_card_is_a_404_that_logs_nothing(self):
+        with self._listed("matter1"):
+            got = self.client(OWNER).post("/api/assist/jobs", json={"text": "do it", "confirmed": True,
+                                                                    "from_item": "matter1"})
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertEqual(got.json()["from_item"], "matter1")
+        self.assertEqual(self.log.rows[-1]["detail"]["from_item"], "matter1")
+        listed = self.client(OWNER).get("/api/assist/jobs").json()["jobs"]
+        self.assertEqual([j["from_item"] for j in listed], ["matter1"])
+        before = len(self.log.rows)
+        with self._listed("matter1"):       # a colleague's card (or one that does not exist) is not on the list
+            refused = self.client(OWNER).post("/api/assist/jobs", json={"text": "do it", "confirmed": True,
+                                                                        "from_item": "someone-elses"})
+        self.assertEqual((refused.status_code, refused.json()["error"]["code"]), (404, "not_found"))
+        self.assertEqual(len(self.log.rows), before)
+        plain = self.client(OWNER).post("/api/assist/jobs", json={"text": "no card", "confirmed": True})
+        self.assertIsNone(plain.json()["from_item"])
+
+    def test_piece_evidence_opens_each_cited_source_as_the_reader_and_counts_what_cannot_open(self):
+        jid = "e" * 24
+        mail = "graph-mail://mbx/MSG1@v1"
+        aj.append(self.log, jid, OWNER[1], "requested", {"text": "do it"})
+        aj.append(self.log, jid, OWNER[1], "piece", {
+            "n": 1, "title": "Answer Ricardo on the key model", "why": "Ricardo asked which key model, 1A or 2A.",
+            "status": "prepared", "proposals": [], "message": "Please choose 1A or 2A before I build",
+            "reads": [mail, "teams-chat://r.abcdefghij", "sql://abc#row=3", "https://example.com/page"],
+            "planned_records": [mail], "tool_reads": []})
+        opened: list = []
+
+        def source(reader, handle, offset):
+            opened.append(handle)
+            if handle == "sql://abc#row=3":
+                raise LookupError("not a source")
+            return type("S", (), {"handle": handle, "system": "Email", "label": "Email", "title": "Key model",
+                                  "fields": {"sender": "Ricardo Savelli"}, "as_of": "2026-11-26T16:17:00+00:00",
+                                  "text": "Hi. Please choose 1A or 2A before I build.", "external_url": None,
+                                  "external_label": None})()
+
+        self.backend.source = source
+        got = self.client(OWNER).get(f"/api/assist/jobs/{jid}/pieces/1/evidence")
+        self.assertEqual(got.status_code, 200, got.text)
+        body = got.json()
+        self.assertEqual(opened, [mail, "sql://abc#row=3"])     # the session-only ref is never opened
+        self.assertEqual([e["handle"] for e in body["evidence"]], [mail])
+        top = body["evidence"][0]
+        self.assertEqual((top["who"], top["when"]), ("Ricardo Savelli", "2026-11-26T16:17:00+00:00"))
+        self.assertIn("1A or 2A", top["excerpt"])
+        # three cited records (the web page is not a record): one listed, two said not to have opened
+        self.assertEqual((body["cited"], body["not_opened"]), (3, 2))
+        self.assertEqual(self.client(OWNER).get(f"/api/assist/jobs/{jid}/pieces/9/evidence").status_code, 404)
+        # a colleague's job is not found, as on every job route
+        self.assertEqual(self.client(COLLEAGUE).get(f"/api/assist/jobs/{jid}/pieces/1/evidence").status_code, 404)
+
     def test_an_empty_job_is_refused_and_logs_nothing(self):
         for text in ("", "   "):
-            self.assertIn(self.client(OWNER).post("/api/assist/jobs", json={"text": text}).status_code, (422, 400))
+            self.assertIn(self.client(OWNER).post("/api/assist/jobs", json={"text": text, "confirmed": True}
+                                                  ).status_code, (422, 400))
         self.assertEqual(self.log.rows, [])
 
     def test_the_list_is_the_readers_own_and_a_colleagues_job_is_404_everywhere(self):
@@ -206,7 +272,7 @@ class Jobs(unittest.TestCase):
             "/api/assist/jobs",
             json={
                 "text": "Chase PO100109 with Croda [Prepare all required cross-system writes]",
-                "options": {"prepare_writes": True, "note": "card 4111 1111 1111 1111"},
+                "options": {"prepare_writes": True, "note": "card 4111 1111 1111 1111"}, "confirmed": True,
             },
         )
         self.assertEqual(got.status_code, 200, got.text)
@@ -243,6 +309,67 @@ class Jobs(unittest.TestCase):
         self.assertEqual(len(prepared), 1)                          # the same card again, no second preparation
         self.assertEqual(self.client(OWNER).post(f"/api/assist/jobs/{jid}/pieces/1/changes/5/prepare").status_code, 404)
 
+    def test_a_prepared_id_the_desk_does_not_hold_is_said_and_prepared_again(self):
+        """Walk 12-01: a piece showed "Prepared" while /api/prepared/<id> was 404 (the prepare was logged by
+        a server whose desk state is not this one's). The list names it missing; review prepares anew."""
+        jid = self.finished_job()
+        aj.append(self.log, jid, OWNER[1], "decided", {"piece": 1, "decision": "approved", "text": "", "edits": {}})
+        aj.append(self.log, jid, OWNER[1], "prepared", {"piece": 1, "index": 0, "prepared_id": "pw_gone"})
+        held: list = []
+
+        class Desk:
+            def mine(self, person, open_only=True):
+                return [{"prepared_id": pid, "state": "prepared"} for pid in held]
+
+            def card(self, person, pid):
+                if pid not in held:
+                    raise AssertionError("a card the desk does not hold was asked for")
+                return {"prepared_id": pid, "state": "prepared"}
+        backend = self.backend
+        backend._pw_desk, backend._pw_person = (lambda who: Desk()), (lambda who: "person")
+        backend._pw_do = lambda step: step()
+        backend._apa_job_stage = lambda card: "open"
+        backend._pw_card = lambda card: m.PreparedWrite(prepared_id=card["prepared_id"], state="prepared")
+        backend.prepare_proposal = lambda who, proposal, origin, citations=(): (held.append("pw_new") or "pw_new")
+        piece = self.client(OWNER).get("/api/assist/jobs").json()["jobs"][0]["pieces"][0]
+        self.assertEqual((piece["prepared_ids"], piece["prepared_missing"]), ({}, ["pw_gone"]))
+        again = self.client(OWNER).post(f"/api/assist/jobs/{jid}/pieces/1/changes/0/prepare")
+        self.assertEqual((again.status_code, again.json()["prepared_id"]), (200, "pw_new"), again.text)
+        piece = self.client(OWNER).get("/api/assist/jobs").json()["jobs"][0]["pieces"][0]
+        self.assertEqual((piece["prepared_ids"], piece["prepared_missing"]), ({"0": "pw_new"}, []))
+
+    def test_a_piece_a_cited_record_moved_under_is_outdated_never_ready_and_prepares_nothing(self):
+        """Walk 12-01: a 6-day-old piece offered to ask QC to release batches QC had released. The list and
+        every open re-check the piece's cited records; a change makes it ``outdated`` with what moved, and its
+        change is not prepared; a check that cannot run says so and leaves the piece as it was."""
+        from unittest import mock
+        jid = self.finished_job()
+        batch = "api://public.app_batch_record/b1@5a1c29f59e06162d-95142"
+        self.log.rows[3]["detail"]["planned_records"] = [batch]
+        moved = {"status": "changed", "checked_at": "2026-12-02T01:00:00+00:00", "changed": [
+            {"record_id": "Batch:b1", "type": "Batch", "label": "BC-26323F", "changed_at": "2026-11-27T13:55:52+00:00",
+             "fields": [{"name": "quality_status", "before": "On-Hold", "after": "Released", "shown": True}]}]}
+        seen: list = []
+
+        def check(pg, items, held=None):
+            seen.append(dict(items))
+            return {key: moved for key in items}
+        self.backend.prepare_proposal = lambda *a, **k: self.fail("an outdated change was prepared")
+        with mock.patch("operating.premise.check", side_effect=check):
+            [job] = self.client(OWNER).get("/api/assist/jobs").json()["jobs"]
+            refused = self.client(OWNER).post(f"/api/assist/jobs/{jid}/pieces/1/changes/0/prepare")
+        self.assertEqual(seen[0], {(jid, 1): ([batch], "2026-11-24T20:00:00+00:00")})
+        piece = job["pieces"][0]
+        self.assertEqual(piece["status"], "outdated")
+        self.assertEqual(piece["premise"]["changed"][0]["fields"][0]["after"], "Released")
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertIn("BC-26323F", refused.json()["error"]["message"])
+        self.assertNotIn("prepared", self.log.whats(jid)[4:])
+        unchecked = {"status": "unchecked", "checked_at": "", "changed": [], "reason": "could not re-read"}
+        with mock.patch("operating.premise.check", side_effect=lambda pg, items, held=None: {k: unchecked for k in items}):
+            piece = self.client(OWNER).get("/api/assist/jobs").json()["jobs"][0]["pieces"][0]
+        self.assertEqual((piece["status"], piece["premise"]["status"]), ("prepared", "unchecked"))
+
     def test_missing_0082_table_returns_not_run_instead_of_500(self):
         class MissingTable(Exception):
             sqlstate = "42P01"
@@ -256,7 +383,8 @@ class Jobs(unittest.TestCase):
         self.assertEqual(got.status_code, 200, got.text)
         self.assertEqual(got.json()["status"], "not_run")
         self.assertIn("0082", got.json()["reason"])
-        self.assertEqual(self.client(OWNER).post("/api/assist/jobs", json={"text": "chase"}).status_code, 409)
+        self.assertEqual(self.client(OWNER).post("/api/assist/jobs", json={"text": "chase", "confirmed": True}
+                                                 ).status_code, 409)
 
     def test_piece_with_more_than_limit_changes_reports_over_limit_and_explains_refusal(self):
         from operating import autopilot_jobs as ajobs

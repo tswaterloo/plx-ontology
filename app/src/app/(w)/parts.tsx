@@ -1,13 +1,33 @@
 "use client";
 
-import { Check, CircleAlert, Copy, ExternalLink, FileSearch, Mail, MessageSquare, Pencil, RotateCcw, Send, ShieldCheck, Sparkles, UserRound } from "@/lib/icons";
+import { ArrowUpRight, Check, CircleAlert, Copy, ExternalLink, FileSearch, Mail, MessageSquare, Pencil, RotateCcw, Send, ShieldCheck, Sparkles } from "@/lib/icons";
+import Link from "next/link";
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { suggest, type AssistJob, type AssistPiece, type PreparedItem } from "@/lib/api";
+import { decideAssistPiece, invalidateAssistCaches, replyFromLine, suggest, type AssistJob, type AssistPiece, type AssistPremise, type DecisionOption, type PreparedItem } from "@/lib/api";
+import { DecisionOptions } from "@/components/decision-options";
+import { CardEvidencePanel } from "@/components/card-evidence";
+import { plainError } from "@/lib/errors";
+import { assistItemPortPayload, portToAsk } from "@/lib/ask-port";
+import { safeHref } from "@/lib/format";
+import type { PreparedWrite } from "@/lib/types";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { at, money, plain } from "../(main)/live";
-import type { Series, Step } from "../_core/data";
-import { MC_TASKS, quickRef, refText, useRefs, withSearch, type RecordRef } from "../_core/records";
+import { itemTitle, jobTitle, type Series, type Step } from "../_core/data";
+import { MC_TASKS, PORTAL, quickRef, refText, spSearch, withSearch, type RecordRef } from "../_core/records";
 import { usePiece, useItem, type ItemDecisionMeta } from "../_core/run";
+import { DraftUse, draftUseOf } from "@/components/autopilot/draft-use";
+import { GlassBoxTrace, classifyGlassBoxSourceKind, type GlassBoxAlternative, type GlassBoxSource } from "@/components/autopilot/glass-box-trace";
+import { InPlaceRefineBar } from "@/components/autopilot/in-place-refine";
+import {
+  MalleableDraftEditor,
+  computeMalleableDraftTotals,
+  extractStructuredDraftFromItem,
+  extractStructuredDraftFromPiece,
+  serializeMalleableDraftToChange,
+  type MalleableDraftModel,
+} from "@/components/autopilot/malleable-draft-editor";
+import { PreparedOutputs, TodoSteps } from "@/components/autopilot/todo";
+import { markDraftDirty } from "@/lib/unsaved-draft";
 import type { Entry } from "../_core/trail";
 import { Avatar, useW } from "./shell";
 
@@ -180,7 +200,10 @@ const fmt = (s: Series, v: number) => (s.unit === "CAD" ? money(v) : new Intl.Nu
 export function smooth(p: [number, number][]): string {
   if (p.length < 2) return "";
   const n = p.length, d: number[] = [], m: number[] = [];
-  for (let i = 0; i < n - 1; i++) d.push((p[i + 1][1] - p[i][1]) / (p[i + 1][0] - p[i][0]));
+  for (let i = 0; i < n - 1; i++) {
+    const dx = p[i + 1][0] - p[i][0];
+    d.push(dx === 0 ? 0 : (p[i + 1][1] - p[i][1]) / dx);
+  }
   m[0] = d[0]; m[n - 1] = d[n - 2];
   for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
   for (let i = 0; i < n - 1; i++) {
@@ -251,7 +274,30 @@ function teamsHandleStamp(handle: string): string | null {
   return at(new Date(ms).toISOString());
 }
 
-/** Clean redundant prefixes ("Message Teams message from Rishi" -> "Teams chat · Rishi") for Chain of Custody rows. */
+/** Resolve a readable RecordRef synchronously from its handle without eager GET /api/source fetches on mount. */
+function staticRef(h: string): RecordRef {
+  const q = quickRef(h);
+  let id = q.id;
+  if (!id) {
+    if (h.startsWith("sharepoint://") && !/^sharepoint:\/\/r\.[a-z0-9]+$/i.test(h)) {
+      let tail = "";
+      try {
+        tail = decodeURIComponent(h.split(/[?#]/)[0].split("/").pop() ?? "").trim();
+      } catch {
+        tail = (h.split(/[?#]/)[0].split("/").pop() ?? "").trim();
+      }
+      if (tail && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(tail) && !/^c[a-z0-9]{16,}$/i.test(tail)) {
+        id = tail;
+      }
+    } else {
+      const hit = /\b(BC-\d{5}[A-Z]?|AO-\d{5}[A-Z]?|OR\d{10}|QT\d{10}|SO[- ]?\d{5,7}|IN\d{10}|PO[- ]?\d{3,7}|TASK-\d{2,7})\b/.exec(h);
+      if (hit) id = hit[1];
+    }
+  }
+  return { ...q, id, ready: true };
+}
+
+/** Clean redundant prefixes ("Message Teams message from person" -> "Teams chat · person") for Chain of Custody rows. */
 function cleanTrailLabel(r: RecordRef): string {
   if (r.failed) return `${r.kind ? r.kind[0].toUpperCase() + r.kind.slice(1) : "Record"}`;
   let label = refText(r);
@@ -274,7 +320,7 @@ function RecordLine({ r, labelOverride, onOpen }: { r: RecordRef; labelOverride?
     <li className="row flex h-11 items-center gap-3 px-2">
       <span className={`glyph glyph-sm ${r.system === "Portal" ? "g-amber" : r.system === "Business Central" ? "g-blue" : r.system === "Sage" ? "g-green" : r.system === "SharePoint" ? "g-teal" : r.system === "Mission Control" ? "g-plum" : "g-slate"}`}><FileSearch /></span>
       {inApp ? <button type="button" onClick={onOpen} title={label} className="min-w-0 flex-1 truncate text-left text-[15px] font-medium">{label}</button>
-        : <span title={label} className="min-w-0 flex-1 truncate text-[15px] font-medium">{label}</span>}
+        : <span title={label} className="min-w-0 flex-1 truncate text-left text-[15px] font-medium">{label}</span>}
       {r.failed && <span className="badge g-slate shrink-0">Unavailable</span>}
       {r.href ? <a href={r.href} target="_blank" rel="noreferrer" title={`Open in ${r.system}${r.via ? " search" : ""}`} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] px-2 text-[13px] font-semibold text-[var(--w-accent)] hover:bg-[var(--w-accent-tint)]">{r.system}<ExternalLink className="size-3.5" /></a>
           : <span className="inline-flex h-7 shrink-0 items-center px-2 text-[13px] text-[var(--w-ink-3)]">{r.system}</span>}
@@ -284,16 +330,6 @@ function RecordLine({ r, labelOverride, onOpen }: { r: RecordRef; labelOverride?
 export function Trail({ entries }: { entries: Entry[] }) {
   const { openRecord } = useW();
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
-  const fetchedHandles = useMemo(
-    () =>
-      entries.flatMap((e) => {
-        const recs = e.records ?? [];
-        const limit = expandedEntries[e.key] ? 14 : INITIAL_TRAIL_SOURCES;
-        return recs.slice(0, limit);
-      }),
-    [entries, expandedEntries],
-  );
-  const refs = useRefs(fetchedHandles);
   return (
     <ol className="space-y-1">
       {entries.map((e, n) => {
@@ -307,8 +343,30 @@ export function Trail({ entries }: { entries: Entry[] }) {
             {n < entries.length - 1 && <span aria-hidden className="absolute top-9 bottom-0 left-[15.5px] w-px bg-[var(--w-line)]" />}
             <span className={`glyph ${e.tone === "refused" ? "g-red" : tone}`}><I /></span>
             <div className="min-w-0 pt-1">
-              <p className="flex items-baseline justify-between gap-3"><span className="text-[15px] font-semibold">{e.kind === "planned" ? `Planned: ${e.title}` : e.title}</span>{e.when && <span className="t-meta shrink-0">{at(e.when)}</span>}</p>
-              {e.detail && <div className="mt-1 text-[15px] leading-[23px] text-[var(--w-ink-2)]"><Rich text={e.detail} className="!text-[15px] !leading-[23px] !text-[var(--w-ink-2)]" /></div>}
+              <p className="flex items-baseline justify-between gap-3">
+                {e.href && safeHref(e.href) ? (
+                  safeHref(e.href)!.startsWith("/") ? (
+                    <Link href={safeHref(e.href)!} className="inline-flex items-center gap-1 text-[15px] font-semibold text-[var(--w-accent)] hover:underline">
+                      <span>{e.title}</span>
+                      <ArrowUpRight className="size-3.5 shrink-0" aria-hidden />
+                    </Link>
+                  ) : (
+                    <a
+                      href={safeHref(e.href)!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[15px] font-semibold text-[var(--w-accent)] hover:underline"
+                    >
+                      <span>{externalOpenLabel(safeHref(e.href)!, e.title)}</span>
+                      <ExternalLink className="size-3.5 shrink-0" aria-hidden />
+                    </a>
+                  )
+                ) : (
+                  <span className="text-[15px] font-semibold">{e.kind === "planned" ? `Planned: ${e.title}` : e.title}</span>
+                )}
+                {e.when && <span className="t-meta shrink-0">{at(e.when)}</span>}
+              </p>
+              {e.detail && <div className="mt-1 text-[15px] leading-[23px] text-[var(--w-ink-2)]"><Rich text={stripInternalIds(e.detail)} className="!text-[15px] !leading-[23px] !text-[var(--w-ink-2)]" /></div>}
               {(e.reads ?? []).length > 0 && (
                 <ul className="mt-2 space-y-1.5">
                   {(e.reads ?? []).map((r, i) => (
@@ -323,7 +381,7 @@ export function Trail({ entries }: { entries: Entry[] }) {
               {recs.length > 0 && (() => {
                 const resolved = recs
                   .slice(0, visibleCount)
-                  .map((h) => ({ h, r: withSearch(refs[h] ?? quickRef(h), e.queries) }))
+                  .map((h) => ({ h, r: withSearch(staticRef(h), e.queries) }))
                   .filter((x): x is { h: string; r: RecordRef } => Boolean(x.r));
                 const baseLabels = resolved.map((x) => cleanTrailLabel(x.r));
                 const totals = new Map<string, number>();
@@ -363,52 +421,137 @@ export function Trail({ entries }: { entries: Entry[] }) {
   );
 }
 
-/* ---------- a prepared piece: inline-editable message/email or summary note, then real steps ---------- */
-type RefineMode = "shorter" | "direct" | "bullets";
-
-const PIECE_REFINE_CHIPS: { mode: RefineMode; label: string }[] = [
-  { mode: "shorter", label: "Shorter" },
-  { mode: "direct", label: "More direct" },
-  { mode: "bullets", label: "Bullet points" },
-];
-
-/** In-place local draft refinement so clicking Refine NEVER abandons Assist or destroys user edits. */
-export function refineDraftInPlace(text: string, mode: RefineMode): string {
-  const raw = text.replace(/\r/g, "").trim();
-  if (!raw) return raw;
-  if (mode === "shorter") {
-    const lines = raw
-      .split(/\n+/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .filter((l) => !/^(hope you(?:'re| are) doing well|i hope this email finds you|just following up to check in|please let me know if you have any questions)/i.test(l));
-    const kept = lines.slice(0, 4);
-    return kept.join("\n\n");
-  }
-  if (mode === "direct") {
-    const stripped = raw
-      .replace(/^(hi|hello|hey|dear)\s+[^,\n]+,\s*/i, "")
-      .replace(/\b(just wanted to|I was wondering if you could|would you mind|if possible,?\s*)/gi, "")
-      .replace(/\bplease let me know if you have any questions\.?/gi, "")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-    return stripped ? stripped[0].toUpperCase() + stripped.slice(1) : raw;
-  }
-  // bullets
-  const lines = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 1) {
-    const sentences = lines[0].split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-    if (sentences.length > 1) return sentences.map((s) => (s.startsWith("- ") ? s : `- ${s}`)).join("\n");
-  }
-  return lines
-    .map((l, idx) => {
-      if (idx === 0 && /^(hi|hello|hey|dear)\b/i.test(l)) return l;
-      if (/^(thanks|thank you|best|regards|cheers)\b/i.test(l)) return l;
-      return /^[-•*]\s+/.test(l) ? l : `- ${l}`;
-    })
-    .join("\n");
+/* ---------- external source labels & blocked-write detection ---------- */
+export function externalOpenLabel(href: string, fallback?: string): string {
+  const cleanFallback = (fallback ?? "").trim();
+  if (/^open\s+in\s+/i.test(cleanFallback)) return cleanFallback;
+  const low = href.toLowerCase();
+  if (low.includes("outlook.office") || low.includes("outlook.live") || low.startsWith("mailto:")) return "Open in Outlook";
+  if (low.includes("teams.microsoft.com")) return "Open in Teams";
+  if (low.includes("sharepoint.com")) return "Open in SharePoint";
+  if (low.includes("businesscentral.dynamics.com")) return "Open in Business Central";
+  if (low.includes("mc.plxcustomer.io")) return "Open in Mission Control";
+  if (low.includes("plxcustomer.io")) return "Open in Portal";
+  return cleanFallback || "Open source";
 }
 
+const BLOCKED_SIGNIN_RE =
+  /requires?\s+(?:human\s+)?sign[- ]?in|sign\s+in\s+(?:to|in)\s+|must\s+be\s+(?:done|approved|completed|submitted)\s+in|cannot\s+(?:be\s+)?execut(?:e|ed)\s+directly|no\s+direct\s+write|manual\s+approval\s+required|human\s+sign[- ]?in/i;
+
+function extractExternalFromTextAndRecords(
+  systemHint: string,
+  textBlob: string,
+  recordHandles: string[],
+  directUrl?: string | null,
+): { label: string; href: string } | null {
+  const safeDirect = safeHref(directUrl);
+  if (safeDirect && /^https?:\/\//i.test(safeDirect)) {
+    return { label: externalOpenLabel(safeDirect), href: safeDirect };
+  }
+  const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(`${textBlob} ${recordHandles.join(" ")}`);
+  const lowSys = systemHint.toLowerCase();
+  if (taskMatch || /\b(?:mc|mission[\s_-]*control)\b/i.test(lowSys) || /mission\s+control/i.test(textBlob)) {
+    const id = taskMatch ? taskMatch[1].toUpperCase() : "";
+    return {
+      label: "Open in Mission Control",
+      href: id ? `${MC_TASKS}${id}` : MC_TASKS.replace(/\/+$/, ""),
+    };
+  }
+  if (/\bportal\b/i.test(lowSys) || /\bportal\b/i.test(textBlob)) {
+    const recMatch = /\b(BC-\d{5}[A-Z]?|OR\d{10}|PO[- ]?\d{3,7}|SO[- ]?\d{5,7})\b/i.exec(textBlob);
+    return {
+      label: "Open in Portal",
+      href: recMatch ? `${PORTAL}/mrp/orders?q=${encodeURIComponent(recMatch[1])}` : PORTAL,
+    };
+  }
+  if (/sharepoint/i.test(lowSys) || /sharepoint/i.test(textBlob)) {
+    return { label: "Open in SharePoint", href: spSearch(textBlob.slice(0, 60).trim() || "document") };
+  }
+  for (const h of recordHandles) {
+    const q = quickRef(h);
+    if (q.href) return { label: externalOpenLabel(q.href, `Open in ${q.system}`), href: q.href };
+  }
+  return null;
+}
+
+export type BlockedExternalAction = { label: string; href: string; reason: string };
+
+/** Detect when a Piece cannot be executed directly here because the target external system requires human sign-in. */
+export function resolveBlockedExternalAction(
+  piece: AssistPiece,
+  prepared: PreparedWrite | null,
+): BlockedExternalAction | null {
+  const proposal = piece.proposals?.[0];
+  const propSys = String(proposal?.arguments?.system ?? "");
+  const propTarget = (proposal?.arguments?.target ?? {}) as Record<string, unknown>;
+  const propUrl = typeof propTarget.url === "string" ? propTarget.url : typeof propTarget.web_url === "string" ? propTarget.web_url : null;
+  const missingText = (prepared?.missing ?? []).join(" ");
+  const reasonBlob = [prepared?.reason ?? "", missingText, piece.warning ?? "", piece.note ?? "", piece.summary ?? ""].join(" ");
+  const todoSystems = (piece.todos ?? []).map((t) => `${t.system ?? ""} ${t.record ?? ""} ${t.what ?? ""}`).join(" ");
+  const allHandles = [...(piece.planned_records ?? []), ...(piece.reads ?? [])];
+
+  const hasSignInBlock = BLOCKED_SIGNIN_RE.test(reasonBlob);
+  const isManualOnlyTodo =
+    (piece.proposals ?? []).length === 0 &&
+    !(piece.edited_text || piece.reply || "").trim() &&
+    (piece.ask?.options ?? []).length === 0 &&
+    (piece.todos ?? []).length > 0;
+
+  if (!hasSignInBlock && !isManualOnlyTodo) return null;
+
+  const target = extractExternalFromTextAndRecords(
+    `${propSys} ${todoSystems}`,
+    `${piece.title} ${reasonBlob} ${todoSystems}`,
+    allHandles,
+    propUrl,
+  );
+  if (!target) return null;
+
+  const reason = hasSignInBlock
+    ? plain(missingText || prepared?.reason || piece.warning || piece.note || "This action requires signing into the external system directly.")
+    : `This step must be completed directly in ${target.label.replace(/^Open in /i, "")}.`;
+  return { ...target, reason };
+}
+
+/** Detect when a non-reply PreparedItem requires signing into an external system (e.g. Mission Control). */
+export function resolveItemExternalAction(item: PreparedItem): BlockedExternalAction | null {
+  if (item.kind === "reply" || item.kind === "your_call") return null;
+  const extLinks = (item.links ?? [])
+    .map((l) => ({ label: l.label, href: safeHref(l.href) }))
+    .filter((l): l is { label: string; href: string } => Boolean(l.href && /^https?:\/\//i.test(l.href)));
+  const blob = `${item.subject ?? ""} ${item.summary ?? ""} ${item.ask ?? ""} ${item.note ?? ""} ${(item.todos ?? []).map((t) => `${t.system} ${t.record} ${t.what}`).join(" ")}`;
+  const hasSignInBlock = BLOCKED_SIGNIN_RE.test(blob);
+  const mcLink = extLinks.find((l) => l.href.toLowerCase().includes("mc.plxcustomer.io"));
+  if (mcLink) {
+    return {
+      label: externalOpenLabel(mcLink.href, mcLink.label),
+      href: mcLink.href,
+      reason: hasSignInBlock
+        ? plain(item.note || item.ask || "Requires sign-in in Mission Control to approve or complete.")
+        : "Complete or approve directly in Mission Control, then mark done here.",
+    };
+  }
+  const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(blob);
+  if (taskMatch || hasSignInBlock) {
+    const ext = extractExternalFromTextAndRecords(
+      item.channel === "system" ? "mc" : "",
+      blob,
+      [],
+      extLinks[0]?.href ?? null,
+    );
+    if (ext) {
+      return {
+        ...ext,
+        reason: hasSignInBlock
+          ? plain(item.note || item.ask || `Requires sign-in in ${ext.label.replace(/^Open in /i, "")}.`)
+          : `Complete directly in ${ext.label.replace(/^Open in /i, "")}, then mark done here.`,
+      };
+    }
+  }
+  return null;
+}
+
+/* ---------- a prepared piece: inline-editable message/email or summary note, then real steps ---------- */
 function splitRecipients(raw: string): string[] {
   return raw
     .split(/[;,\n]+/)
@@ -471,8 +614,218 @@ function resolvePieceRecipients(
   return [];
 }
 
-export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: AssistPiece; onStep: (s: Step) => void; onJob: (j: AssistJob) => void }) {
-  const { tell } = useW();
+const INTERNAL_OPAQUE_ID_RE = /^(?:apg|pw|evt|itm|run|act|req|trk|job|chk|msg)_[a-z0-9]{6,}$|^[a-f0-9]{16,}$/i;
+const INLINE_INTERNAL_ID_RE = /\b(?:apg|pw|evt|itm|run|act|req|trk)_[a-z0-9]{6,}\b/gi;
+
+/** Remove raw internal IDs (e.g. `apg_861c65b5005ebf4f`) from user-facing copy. */
+export function stripInternalIds(text: string): string {
+  return text
+    .replace(INLINE_INTERNAL_ID_RE, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/,\s*,+/g, ",")
+    .replace(/:\s*([.;,]|$)/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/** Humanize a list of unread record names, omitting raw internal opaque IDs. */
+function humanizeUnreadRecords(records: string[]): { readable: string[]; hiddenCount: number } {
+  const readable: string[] = [];
+  let hiddenCount = 0;
+  for (const raw of records) {
+    const clean = (raw ?? "").trim();
+    if (!clean) continue;
+    if (INTERNAL_OPAQUE_ID_RE.test(clean)) {
+      hiddenCount += 1;
+      continue;
+    }
+    const stripped = stripInternalIds(clean);
+    if (!stripped) {
+      hiddenCount += 1;
+      continue;
+    }
+    if (!readable.includes(stripped)) readable.push(stripped);
+  }
+  return { readable, hiddenCount };
+}
+
+export type PieceGlassBoxData = {
+  sources: GlassBoxSource[];
+  extraSourceCount: number;
+  totalSources: number;
+  rationale: string[];
+  alternatives: GlassBoxAlternative[];
+  gaps: string[];
+  evidenceHandles: string[];
+  whyText: string;
+};
+
+/** Build Glass-Box verification trace data for one AssistPiece (shared by inline Piece and /assist Why & Sources tab). */
+export function buildPieceGlassBox(
+  job: AssistJob,
+  piece: AssistPiece,
+  openRecord: (handle: string) => void,
+  structuredTotals?: ReturnType<typeof computeMalleableDraftTotals> | null,
+): PieceGlassBoxData {
+  const seen = new Set<string>();
+  const evidenceHandles: string[] = [];
+  for (const h of [...(piece.planned_records ?? []), ...(piece.reads ?? [])]) {
+    const cleanH = (h ?? "").trim();
+    if (!cleanH || seen.has(cleanH) || INTERNAL_OPAQUE_ID_RE.test(cleanH)) continue;
+    seen.add(cleanH);
+    evidenceHandles.push(cleanH);
+  }
+  const evidenceQueries = (piece.tool_reads ?? [])
+    .filter((tr) => tr.tool === "plx.search")
+    .map((tr) => String((tr.arguments as { query?: unknown } | undefined)?.query ?? ""))
+    .filter(Boolean);
+
+  const proposalArgs = piece.proposals?.[0]?.arguments as Record<string, unknown> | undefined;
+  const directWhy = stripInternalIds((piece.why ?? "").trim());
+  const propReason = typeof proposalArgs?.reason === "string" ? stripInternalIds(proposalArgs.reason.trim()) : "";
+  const whyText = directWhy || propReason;
+  const cleanSummary = stripInternalIds(normalizePieceSummary(piece.summary));
+
+  const resolvedRefs = evidenceHandles
+    .slice(0, 6)
+    .map((h) => ({ h, ref: withSearch(staticRef(h), evidenceQueries) }))
+    .filter((x): x is { h: string; ref: RecordRef } => Boolean(x.ref));
+
+  const baseLabels = resolvedRefs.map(({ ref }) => {
+    let lbl = cleanTrailLabel(ref);
+    if (/^Record\s+(TASK-\d{2,7})\b/i.test(lbl)) {
+      lbl = lbl.replace(/^Record\s+/i, "");
+    }
+    return stripInternalIds(lbl) || ref.system || "Record";
+  });
+  const labelTotals = new Map<string, number>();
+  for (const lbl of baseLabels) labelTotals.set(lbl, (labelTotals.get(lbl) ?? 0) + 1);
+  const labelSeen = new Map<string, number>();
+
+  const sources: GlassBoxSource[] = resolvedRefs.map(({ h, ref }, idx) => {
+    const base = baseLabels[idx];
+    const total = labelTotals.get(base) ?? 1;
+    const nth = (labelSeen.get(base) ?? 0) + 1;
+    labelSeen.set(base, nth);
+    const unit = ref.system === "Teams" ? "Message" : ref.system === "Mail" ? "Email" : "Item";
+    const label = total > 1 ? `${base} · ${unit} ${nth}` : base;
+    const extHref = safeHref(ref.href);
+    const inApp = !ref.via && !ref.failed && !["Mission Control", "Query", "Directory"].includes(ref.system);
+    const kindLabel = /\bTASK-\d{2,7}\b/i.test(label)
+      ? "Mission Control"
+      : classifyGlassBoxSourceKind(label, extHref ?? h, ref.system);
+    return {
+      key: h,
+      label,
+      kindLabel,
+      extHref,
+      extLabel: extHref ? externalOpenLabel(extHref, `Open in ${ref.system}`) : undefined,
+      onInspect: inApp ? () => openRecord(h) : undefined,
+    };
+  });
+
+  const rationale: string[] = [];
+  if (whyText) rationale.push(whyText);
+  if (propReason && propReason !== whyText) rationale.push(propReason);
+  if (cleanSummary && !rationale.includes(cleanSummary) && rationale.length === 0) {
+    rationale.push(cleanSummary);
+  }
+
+  const alternatives: GlassBoxAlternative[] = [];
+  for (const opt of piece.ask?.options ?? []) {
+    const lbl = (opt.label ?? "").trim();
+    if (!lbl) continue;
+    alternatives.push({ label: lbl, status: "considered", detail: opt.reply ? opt.reply.slice(0, 110) : undefined });
+  }
+  for (const hb of piece.held_back ?? []) {
+    alternatives.push({
+      label: `Message to ${(hb.to ?? []).join(", ") || "recipient"}`,
+      status: "held_back",
+      detail: hb.why ? stripInternalIds(plain(hb.why)) : "Held back by outbound verification rules.",
+    });
+  }
+  if ((piece.nothing ?? "").trim()) {
+    alternatives.push({ label: "No-action check", status: "ruled_out", detail: stripInternalIds(piece.nothing.trim()) });
+  }
+
+  const resolvedTotals =
+    structuredTotals !== undefined
+      ? structuredTotals
+      : (() => {
+          const ext = extractStructuredDraftFromPiece(piece);
+          return ext ? computeMalleableDraftTotals(ext.model) : null;
+        })();
+
+  const gaps: string[] = [];
+  const unreadInfo = humanizeUnreadRecords(piece.records_unread ?? []);
+  if (unreadInfo.readable.length > 0) {
+    const extra =
+      unreadInfo.hiddenCount > 0
+        ? ` (+${unreadInfo.hiddenCount} additional ${unreadInfo.hiddenCount === 1 ? "record" : "records"})`
+        : "";
+    gaps.push(`Referenced but unread: ${unreadInfo.readable.join(", ")}${extra}. Verify directly before relying on it.`);
+  } else if (unreadInfo.hiddenCount > 0) {
+    gaps.push(
+      `${unreadInfo.hiddenCount} referenced ${unreadInfo.hiddenCount === 1 ? "record was" : "records were"} not read during preparation. Verify directly before relying on this draft.`,
+    );
+  }
+  for (const ur of piece.unread_reads ?? []) {
+    const cleanWhy = stripInternalIds(ur.why?.trim() ?? "");
+    if (cleanWhy) gaps.push(`Some source records were skipped due to ${cleanWhy}.`);
+  }
+  if (piece.premise?.status === "unchecked") {
+    const reason = piece.premise.reason ? stripInternalIds(plain(piece.premise.reason)) : "";
+    gaps.push(`Source records could not be re-verified${reason ? `: ${reason}` : ""}.`);
+  }
+  if (piece.premise?.status === "changed") {
+    gaps.push("One or more underlying records changed since this draft was prepared.");
+  }
+  const cleanWarning = stripInternalIds((piece.warning ?? "").trim());
+  if (cleanWarning) {
+    gaps.push(cleanWarning);
+  }
+  const cleanNotFound = stripInternalIds((job.not_found ?? "").trim());
+  if (cleanNotFound) {
+    gaps.push(`Not found during search: ${cleanNotFound}`);
+  }
+  if (resolvedTotals?.isNegativeMargin) {
+    gaps.push("Preliminary draft has a negative gross margin. Review cost, price, and FX before confirming.");
+  } else if (resolvedTotals?.isThinMargin) {
+    gaps.push("Preliminary draft margin is below 20%. Verify pricing before confirming.");
+  }
+  if (resolvedTotals?.fxUnattributed) {
+    gaps.push("FX rate source or date is unattributed on this preliminary draft.");
+  }
+
+  const extraSourceCount = Math.max(0, evidenceHandles.length - 6);
+  return {
+    sources,
+    extraSourceCount,
+    totalSources: sources.length + extraSourceCount,
+    rationale,
+    alternatives,
+    gaps: Array.from(new Set(gaps)),
+    evidenceHandles,
+    whyText,
+  };
+}
+
+export function Piece({
+  job,
+  piece,
+  onStep,
+  onJob,
+  onShowTrail,
+  hideWhyTrace = false,
+}: {
+  job: AssistJob;
+  piece: AssistPiece;
+  onStep: (s: Step) => void;
+  onJob: (j: AssistJob) => void;
+  onShowTrail?: () => void;
+  hideWhyTrace?: boolean;
+}) {
+  const { tell, openRecord } = useW();
   const r = usePiece(job, piece, onStep, onJob, tell);
   const [readOnly, setReadOnly] = useState(false);
   useEffect(() => {
@@ -504,6 +857,35 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
   const [prevBeforeRefine, setPrevBeforeRefine] = useState<string | null>(null);
   const [customNote, setCustomNote] = useState("");
   const [showCustomNote, setShowCustomNote] = useState(false);
+  const [showFullPrompt, setShowFullPrompt] = useState(false);
+
+  const initialStructured = useMemo(() => extractStructuredDraftFromPiece(piece), [piece]);
+  const [structuredModel, setStructuredModel] = useState<MalleableDraftModel | null>(() => initialStructured?.model ?? null);
+  const [structuredDirty, setStructuredDirty] = useState(false);
+  const [savingStructured, setSavingStructured] = useState(false);
+  const [structuredError, setStructuredError] = useState<string | null>(null);
+  const structuredTotals = useMemo(
+    () => (structuredModel ? computeMalleableDraftTotals(structuredModel) : null),
+    [structuredModel],
+  );
+
+  const pieceGlassBox = useMemo(
+    () => buildPieceGlassBox(job, piece, openRecord, structuredTotals),
+    [job, piece, openRecord, structuredTotals],
+  );
+  const {
+    evidenceHandles,
+    whyText,
+    sources: glassBoxSources,
+    extraSourceCount: glassBoxExtraCount,
+    rationale: glassBoxRationale,
+    alternatives: glassBoxAlternatives,
+    gaps: glassBoxGaps,
+  } = pieceGlassBox;
+  const blockedExternal = useMemo(
+    () => resolveBlockedExternalAction(piece, r.prepared),
+    [piece, r.prepared],
+  );
 
   useEffect(() => {
     setDraftTo(initialTo);
@@ -514,9 +896,16 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
     setPrevBeforeRefine(null);
     setCustomNote("");
     setShowCustomNote(false);
-  }, [initialTo, initialCc, initialSubject, initialBody, job.job_id, piece.n]);
+    setShowFullPrompt(false);
+    setStructuredModel(initialStructured?.model ?? null);
+    setStructuredDirty(false);
+    setStructuredError(null);
+  }, [initialTo, initialCc, initialSubject, initialBody, initialStructured, job.job_id, piece.n]);
 
-  const pending = !piece.decision && !r.prepared;
+  // Re-checks each piece against the records it cites: an outdated piece is not
+  // approved as it stands (the server refuses its prepare, 409); what changed is shown
+  const outdated = piece.status === "outdated" || piece.premise?.status === "changed";
+  const pending = !piece.decision && !r.prepared && !outdated;
   const hasMissing = (r.prepared?.missing ?? []).length > 0;
   const hasOutboundDraft = r.isEmail || initialBody.trim().length > 0 || draftText.trim().length > 0;
   const cleanSummary = normalizePieceSummary(piece.summary);
@@ -524,7 +913,8 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
     draftText !== initialBody ||
     draftSubject !== initialSubject ||
     draftTo.trim() !== initialTo.trim() ||
-    draftCc.trim() !== initialCc.trim();
+    draftCc.trim() !== initialCc.trim() ||
+    structuredDirty;
 
   const currentEdits = () => ({
     body: draftText,
@@ -532,6 +922,45 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
     to: splitRecipients(draftTo),
     cc: splitRecipients(draftCc),
   });
+
+  const handleApprovePiece = async () => {
+    setStructuredError(null);
+    if (structuredModel && structuredDirty && initialStructured) {
+      setSavingStructured(true);
+      try {
+        const serialized = serializeMalleableDraftToChange(structuredModel);
+        const updatedJob = await decideAssistPiece(job.job_id, piece.n, {
+          decision: "edited",
+          text: draftText || cleanSummary || piece.title,
+          edits: { [String(initialStructured.proposalIndex)]: serialized },
+        });
+        onJob(updatedJob);
+        setStructuredDirty(false);
+      } catch (e) {
+        setStructuredError(e instanceof Error ? e.message : String(e));
+        setSavingStructured(false);
+        return;
+      } finally {
+        setSavingStructured(false);
+      }
+    }
+    await r.approve(hasOutboundDraft ? currentEdits() : undefined);
+  };
+
+  const dirtyKey = `piece:${job.job_id}:${piece.n}`;
+  const unsaved = isDirty && pending && !readOnly;
+  useEffect(() => {
+    markDraftDirty(dirtyKey, unsaved);
+    return () => markDraftDirty(dirtyKey, false);
+  }, [dirtyKey, unsaved]);
+
+  const askOptions = (piece.ask?.options ?? []).filter((o) => (o.reply ?? "").trim() || (o.label ?? "").trim());
+  const pickOption = (reply: string, label: string) => {
+    setPrevBeforeRefine(draftText);
+    setDraftText(reply);
+    setPreviewMode(false);
+    tell({ text: `Using "${label}" as the draft. Edit it, then approve.` });
+  };
 
   const copyDraft = () => {
     if (!draftText.trim()) return;
@@ -541,16 +970,6 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
     setTimeout(() => setCopied(false), 1500);
   };
 
-  const applyRefine = (mode: RefineMode, label: string) => {
-    const next = refineDraftInPlace(draftText, mode);
-    if (next !== draftText) {
-      setPrevBeforeRefine(draftText);
-      setDraftText(next);
-      setPreviewMode(false);
-      tell({ text: `Refined draft (${label})` });
-    }
-  };
-
   const applyCustomNote = () => {
     const note = customNote.trim();
     if (!note) return;
@@ -558,12 +977,14 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
     setDraftText((cur) => (cur.trim() ? `${cur.trim()}\n\n${note}` : note));
     setCustomNote("");
     setShowCustomNote(false);
+    setShowFullPrompt(false);
     setPreviewMode(false);
     tell({ text: "Added note to draft" });
   };
 
   const canDismiss =
     pending ||
+    (outdated && !piece.decision) ||
     r.prepared?.state === "prepared" ||
     (piece.decision !== "dismissed" && r.prepared?.state !== "confirmed" && hasMissing);
 
@@ -576,7 +997,9 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
           : "Prepared"
         : piece.decision
           ? piece.decision[0].toUpperCase() + piece.decision.slice(1)
-          : "Waiting for you";
+          : outdated
+            ? "Out of date"
+            : "Waiting for you";
   const badgeTone =
     piece.decision === "approved" || piece.decision === "edited"
       ? hasMissing
@@ -589,9 +1012,14 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
   const showInlineEditor = pending && !previewMode && !readOnly;
   const displayRecipients = splitRecipients(draftTo);
 
+  const unreadInfo = useMemo(() => humanizeUnreadRecords(piece.records_unread ?? []), [piece.records_unread]);
+  const cleanWarning = useMemo(() => stripInternalIds((piece.warning ?? "").trim()), [piece.warning]);
+  const cleanNote = useMemo(() => stripInternalIds((piece.note ?? "").trim()), [piece.note]);
+  const padX = hideWhyTrace ? "mx-4" : "mx-5";
+
   return (
     <article className="card overflow-clip" aria-label={piece.title} data-testid={`assist-piece-${piece.n}`}>
-      <header className="flex items-center gap-3 px-5 pt-4 pb-3">
+      <header className={`flex items-center gap-2.5 ${hideWhyTrace ? "px-4 pt-3 pb-2.5" : "px-5 pt-4 pb-3"}`}>
         <span className="glyph g-teal">{isTeams ? <MessageSquare /> : r.isEmail ? <Mail /> : <Check />}</span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -605,22 +1033,184 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
               </span>
             )}
           </div>
-          {cleanSummary && hasOutboundDraft && <p className="t-meta">{cleanSummary}</p>}
+          {cleanSummary && hasOutboundDraft && (
+            <p className={`t-meta ${hideWhyTrace ? "line-clamp-1" : ""}`}>{cleanSummary}</p>
+          )}
         </div>
         <span className={`badge ${badgeTone}`}>{badgeLabel}</span>
       </header>
 
+      {outdated && <PremiseChanged premise={piece.premise ?? null} />}
+      {!outdated && piece.premise?.status === "unchecked" && (
+        <p className={`${padX} mb-2.5 rounded-[10px] bg-[var(--w-well)] px-3 py-2 text-[13.5px] text-[var(--w-ink-2)]`} data-testid="piece-premise-unchecked">
+          Its records could not be checked again{piece.premise.reason ? `: ${stripInternalIds(plain(piece.premise.reason))}` : ""}. Check them before you approve.
+        </p>
+      )}
+      {(piece.prepared_missing ?? []).length > 0 && !piece.decision && (
+        <p className={`${padX} mb-2.5 rounded-[10px] bg-[var(--w-well)] px-3 py-2 text-[13.5px] text-[var(--w-ink-2)]`} data-testid="piece-prepared-missing">
+          The change prepared earlier is not on this server any more. Approving prepares it again for you to check.
+        </p>
+      )}
+      {cleanWarning && (
+        <p className={`${padX} mb-2.5 rounded-[10px] bg-[var(--w-amber-tint)] px-3 py-2 text-[13.5px] text-[var(--w-ink-2)]`} data-testid="piece-warning">
+          <CircleAlert className="mr-1.5 inline size-4 align-[-3px] text-[var(--w-amber)]" aria-hidden />
+          {cleanWarning}
+        </p>
+      )}
+
+      {!hideWhyTrace && (
+        <GlassBoxTrace
+          className="mx-5 mb-3"
+          testId="piece-why-evidence"
+          trailTestId="piece-open-trail"
+          sourcesTestId="piece-source-links"
+          sources={glassBoxSources}
+          extraSourceCount={glassBoxExtraCount}
+          rationale={glassBoxRationale}
+          alternatives={glassBoxAlternatives}
+          gaps={glassBoxGaps}
+          renderInline={(t) => <Inline text={t} />}
+          onShowTrail={onShowTrail}
+        />
+      )}
+
+      {structuredModel && (
+        <div className={`${padX} mb-2.5`}>
+          <MalleableDraftEditor
+            model={structuredModel}
+            readOnly={readOnly || !pending}
+            onChange={(nextModel) => {
+              setStructuredModel(nextModel);
+              setStructuredDirty(true);
+            }}
+          />
+        </div>
+      )}
+
+      {(piece.ask?.question?.trim() || askOptions.length > 0) && (
+        <section className={`${padX} border-t border-[var(--w-line)] ${hideWhyTrace ? "py-2.5" : "py-4"}`} data-testid="piece-ask">
+          <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
+            {piece.ask?.question?.trim() ? (() => {
+              const qText = piece.ask.question.trim();
+              const isLongPrompt = qText.length > 260 || qText.split("\n").length > 5;
+              return (
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className={`text-[14px] font-semibold text-[var(--w-ink)] ${isLongPrompt && !showFullPrompt ? "line-clamp-4" : ""}`}>
+                    <Inline text={qText} />
+                  </p>
+                  {isLongPrompt && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullPrompt((v) => !v)}
+                      data-testid="piece-prompt-toggle"
+                      className="text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
+                    >
+                      {showFullPrompt ? "Show less" : "Show more"}
+                    </button>
+                  )}
+                </div>
+              );
+            })() : (
+              <p className="t-meta font-semibold text-[var(--w-ink-2)]">Options</p>
+            )}
+            {askOptions.length > 1 && pending && !readOnly && (
+              <span className="t-meta">Swap option below to update the draft</span>
+            )}
+          </div>
+          {askOptions.length > 0 && (
+            <ul className="space-y-2" aria-label="Options to choose from">
+              {askOptions.map((o, i) => (
+                <li key={i} className={`well ${hideWhyTrace ? "px-3 py-2" : "px-4 py-3"}`} data-testid="piece-ask-option">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[14px] font-semibold text-[var(--w-ink)]">{o.label || `Option ${i + 1}`}</p>
+                    {pending && !readOnly && (o.reply ?? "").trim() && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        aria-pressed={draftText === o.reply}
+                        onClick={() => pickOption(o.reply, o.label || `Option ${i + 1}`)}
+                      >
+                        {draftText === o.reply ? "In the draft" : "Use this reply"}
+                      </button>
+                    )}
+                  </div>
+                  {(o.reply ?? "").trim() && (
+                    <div className={hideWhyTrace ? "mt-1 line-clamp-2" : "mt-1.5"}>
+                      <Rich text={o.reply} className="!text-[13.5px]" />
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       {!hasOutboundDraft ? (
-        <div className="mx-5 border-t border-[var(--w-line)] py-4" data-testid="piece-summary-only">
-          <div className="well px-4 py-3.5">
-            <p className="t-meta mb-1.5 font-semibold text-[var(--w-ink-2)]">Summary / Action note</p>
+        <div className={`${padX} space-y-2.5 border-t border-[var(--w-line)] ${hideWhyTrace ? "py-3" : "py-4"}`} data-testid="piece-summary-only">
+          <div className="well px-3.5 py-2.5">
+            <p className="t-meta mb-1 font-semibold text-[var(--w-ink-2)]">Summary / Action note</p>
             <Rich text={cleanSummary || piece.title} />
           </div>
+          {pending && structuredModel && !readOnly && (
+            <InPlaceRefineBar
+              itemId={`${job.job_id}:${piece.n}`}
+              kind="piece"
+              title={piece.title}
+              contextSummary={[cleanSummary, whyText].filter(Boolean).join(" ")}
+              facts={evidenceHandles}
+              readOnly={readOnly}
+              current={{
+                body: draftText || cleanSummary,
+                subject: draftSubject || piece.title,
+                to: splitRecipients(draftTo),
+                cc: splitRecipients(draftCc),
+                fxRate: structuredModel.fxRate,
+                fxSource: structuredModel.fxSource,
+                fxDate: structuredModel.fxDate,
+                lines: structuredModel.lines.map((l) => ({
+                  item: l.item,
+                  packaging_note: l.packagingNote,
+                  quantity: l.quantity,
+                  unit_cost_cad: l.unitCostCad,
+                  unit_price: l.unitPrice,
+                  currency: l.priceCurrency,
+                })),
+              }}
+              onApply={(next) => {
+                if (next.body && next.body !== cleanSummary) setDraftText(next.body);
+                const updatedLines = next.lines?.length
+                  ? structuredModel.lines.map((l, idx) => {
+                      const patch = next.lines?.[idx];
+                      if (!patch) return l;
+                      return {
+                        ...l,
+                        item: typeof patch.item === "string" && patch.item.trim() ? patch.item : l.item,
+                        packagingNote:
+                          typeof patch.packaging_note === "string" ? patch.packaging_note : l.packagingNote,
+                        quantity: typeof patch.quantity === "number" ? patch.quantity : l.quantity,
+                        unitCostCad: typeof patch.unit_cost_cad === "number" ? patch.unit_cost_cad : l.unitCostCad,
+                        unitPrice: typeof patch.unit_price === "number" ? patch.unit_price : l.unitPrice,
+                      };
+                    })
+                  : structuredModel.lines;
+                setStructuredModel({
+                  ...structuredModel,
+                  lines: updatedLines,
+                  fxRate:
+                    typeof next.fxRate === "number" && next.fxRate > 0 ? next.fxRate : structuredModel.fxRate,
+                  fxSource: next.fxSource !== undefined ? next.fxSource : structuredModel.fxSource,
+                  fxDate: next.fxDate !== undefined ? next.fxDate : structuredModel.fxDate,
+                });
+                setStructuredDirty(true);
+              }}
+            />
+          )}
         </div>
       ) : (
         <>
           {(r.isEmail || displayRecipients.length > 0 || draftSubject || draftCc) && (
-            <dl className="mx-5 grid grid-cols-[76px_1fr] items-center gap-x-3 gap-y-2 border-t border-[var(--w-line)] py-3 text-[14.5px]">
+            <dl className={`${padX} grid grid-cols-[68px_1fr] items-center gap-x-2.5 gap-y-1.5 border-t border-[var(--w-line)] ${hideWhyTrace ? "py-2" : "py-3"} text-[14px]`}>
               <dt className="text-[var(--w-ink-3)]">{isTeams ? "Channel" : "To"}</dt>
               <dd className="min-w-0">
                 {showInlineEditor && !isTeams ? (
@@ -696,9 +1286,9 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
             </dl>
           )}
 
-          <div className="mx-5 border-t border-[var(--w-line)] py-4">
+          <div className={`${padX} border-t border-[var(--w-line)] ${hideWhyTrace ? "py-2.5" : "py-4"}`}>
             {showInlineEditor ? (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <label htmlFor={`piece-edit-${job.job_id}-${piece.n}`} className="sr-only">
                   Edit prepared draft
                 </label>
@@ -707,9 +1297,13 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
                   data-testid="piece-body-input"
                   value={draftText}
                   onChange={(e) => setDraftText(e.target.value)}
-                  rows={Math.max(5, Math.min(14, draftText.split("\n").length + 1))}
+                  rows={
+                    hideWhyTrace
+                      ? Math.max(4, Math.min(7, draftText.split("\n").length + 1))
+                      : Math.max(5, Math.min(14, draftText.split("\n").length + 1))
+                  }
                   placeholder="Write or adjust the message before approving..."
-                  className="t-read block w-full resize-y rounded-[10px] border border-[var(--w-line-2)] bg-[var(--w-canvas)] p-3 outline-none focus:border-[var(--w-accent)]"
+                  className="t-read block w-full resize-y rounded-[10px] border border-[var(--w-line-2)] bg-[var(--w-canvas)] p-2.5 outline-none focus:border-[var(--w-accent)]"
                 />
                 {isDirty && (
                   <div className="flex items-center justify-end gap-2">
@@ -722,6 +1316,8 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
                         setDraftSubject(initialSubject);
                         setDraftText(initialBody);
                         setPrevBeforeRefine(null);
+                        setStructuredModel(initialStructured?.model ?? null);
+                        setStructuredDirty(false);
                       }}
                     >
                       Reset edits
@@ -734,20 +1330,73 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
             )}
           </div>
 
-          {pending && draftText.trim().length > 0 && !readOnly && (
-            <div className="mx-5 mb-3 space-y-2" data-testid="piece-refine-chips">
+          {pending && (hasOutboundDraft || Boolean(structuredModel)) && !readOnly && (
+            <div className={`${padX} mb-2.5 space-y-1.5`} data-testid="piece-refine-chips">
+              <InPlaceRefineBar
+                itemId={`${job.job_id}:${piece.n}`}
+                kind="piece"
+                title={piece.title}
+                contextSummary={[cleanSummary, whyText].filter(Boolean).join(" ")}
+                facts={evidenceHandles}
+                readOnly={readOnly}
+                current={{
+                  body: draftText,
+                  subject: draftSubject,
+                  to: splitRecipients(draftTo),
+                  cc: splitRecipients(draftCc),
+                  fxRate: structuredModel?.fxRate ?? null,
+                  fxSource: structuredModel?.fxSource ?? "",
+                  fxDate: structuredModel?.fxDate ?? "",
+                  lines: structuredModel
+                    ? structuredModel.lines.map((l) => ({
+                        item: l.item,
+                        packaging_note: l.packagingNote,
+                        quantity: l.quantity,
+                        unit_cost_cad: l.unitCostCad,
+                        unit_price: l.unitPrice,
+                        currency: l.priceCurrency,
+                      }))
+                    : undefined,
+                }}
+                onApply={(next) => {
+                  setPrevBeforeRefine(draftText);
+                  setDraftText(next.body);
+                  setDraftSubject(next.subject);
+                  setDraftTo(next.to.join(", "));
+                  setDraftCc(next.cc.join(", "));
+                  setPreviewMode(false);
+                  if (structuredModel) {
+                    const updatedLines = next.lines?.length
+                      ? structuredModel.lines.map((l, idx) => {
+                          const patch = next.lines?.[idx];
+                          if (!patch) return l;
+                          return {
+                            ...l,
+                            item: typeof patch.item === "string" && patch.item.trim() ? patch.item : l.item,
+                            packagingNote:
+                              typeof patch.packaging_note === "string" ? patch.packaging_note : l.packagingNote,
+                            quantity: typeof patch.quantity === "number" ? patch.quantity : l.quantity,
+                            unitCostCad: typeof patch.unit_cost_cad === "number" ? patch.unit_cost_cad : l.unitCostCad,
+                            unitPrice: typeof patch.unit_price === "number" ? patch.unit_price : l.unitPrice,
+                          };
+                        })
+                      : structuredModel.lines;
+                    const fxRateNext =
+                      typeof next.fxRate === "number" && next.fxRate > 0 ? next.fxRate : structuredModel.fxRate;
+                    const fxSourceNext = next.fxSource !== undefined ? next.fxSource : structuredModel.fxSource;
+                    const fxDateNext = next.fxDate !== undefined ? next.fxDate : structuredModel.fxDate;
+                    setStructuredModel({
+                      ...structuredModel,
+                      lines: updatedLines,
+                      fxRate: fxRateNext,
+                      fxSource: fxSourceNext,
+                      fxDate: fxDateNext,
+                    });
+                    setStructuredDirty(true);
+                  }
+                }}
+              />
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11.5px] font-medium text-[var(--w-ink-3)]">Refine in place:</span>
-                {PIECE_REFINE_CHIPS.map((chip) => (
-                  <button
-                    key={chip.mode}
-                    type="button"
-                    onClick={() => applyRefine(chip.mode, chip.label)}
-                    className="rounded-md border border-[var(--w-line)] bg-[var(--w-well)]/70 px-2.5 py-0.5 text-[12px] font-medium text-[var(--w-ink-2)] transition-colors hover:border-[var(--w-accent)] hover:text-[var(--w-ink)] cursor-pointer"
-                  >
-                    {chip.label}
-                  </button>
-                ))}
                 <button
                   type="button"
                   onClick={() => setShowCustomNote((v) => !v)}
@@ -764,7 +1413,7 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
                     }}
                     className="rounded-md px-2 py-0.5 text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
                   >
-                    Undo refine
+                    Undo
                   </button>
                 )}
               </div>
@@ -787,6 +1436,32 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
             </div>
           )}
         </>
+      )}
+
+      {(piece.held_back ?? []).length > 0 && (
+        <ul className={`${padX} mb-2.5 space-y-1 text-[13.5px] text-[var(--w-ink-2)]`} data-testid="piece-held-back">
+          {(piece.held_back ?? []).map((h, i) => (
+            <li key={i}>
+              A message to {(h.to ?? []).join(", ") || "someone"} was held back{h.why ? `: ${stripInternalIds(plain(h.why))}` : ""}. Write it yourself if it should go.
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {(piece.todos ?? []).length > 0 && (
+        <div className={`${padX} mb-2.5`} data-testid="piece-todos">
+          <TodoSteps todos={(piece.todos ?? []).map((t) => ({ system: t.system ?? "", record: t.record ?? "", what: t.what ?? "" }))} />
+        </div>
+      )}
+
+      {cleanNote && <p className={`${padX} mb-2.5 t-meta`} data-testid="piece-note">{cleanNote}</p>}
+
+      {!hideWhyTrace && (unreadInfo.readable.length > 0 || unreadInfo.hiddenCount > 0) && (
+        <p className="mx-5 mb-3 text-[14px] text-[var(--w-ink-2)]" data-testid="piece-records-unread">
+          {unreadInfo.readable.length > 0
+            ? `The plan named ${unreadInfo.readable.join(", ")}, but nothing read for this piece shows ${unreadInfo.readable.length === 1 ? "it" : "them"}. Check before relying on it.`
+            : `${unreadInfo.hiddenCount} referenced ${unreadInfo.hiddenCount === 1 ? "record was" : "records were"} not read for this piece. Check before relying on it.`}
+        </p>
       )}
 
       {r.prepared && (
@@ -847,48 +1522,92 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
         </div>
       )}
 
-      {r.error && <p role="alert" className="mx-5 mb-2 rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">{r.error}</p>}
+      {blockedExternal && (pending || hasMissing) && (
+        <p
+          className="mx-5 mb-3 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-ink-2)]"
+          data-testid="piece-blocked-write-note"
+        >
+          {blockedExternal.reason}
+        </p>
+      )}
+
+      {(r.error || structuredError) && (
+        <p role="alert" className="mx-5 mb-2 rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">
+          {structuredError || r.error}
+        </p>
+      )}
 
       <footer
-        className={`flex flex-wrap items-center gap-2 border-t border-[var(--w-line)] px-5 py-3 ${
+        data-testid="piece-action-bar"
+        className={`flex flex-wrap items-center gap-2 border-t border-border px-5 py-3 ${
           pending || r.prepared?.state === "prepared"
-            ? "sticky bottom-0 z-10 bg-[var(--w-canvas)]/95 backdrop-blur-sm"
+            ? "sticky bottom-0 z-10 bg-surface"
             : ""
         }`}
       >
-        {pending && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void r.approve(hasOutboundDraft ? currentEdits() : undefined)}
-            disabled={readOnly || !!r.busy}
-            title={readOnlyTip}
-            data-testid="piece-approve-btn"
-          >
-            {r.isEmail ? <Send className="size-4" /> : <Check className="size-4" />}
-            {r.busy === "Approve"
-              ? "Preparing..."
-              : isDirty
-                ? r.isEmail
-                  ? "Save & prepare"
-                  : "Save & approve"
-                : r.isEmail
-                  ? "Approve and prepare"
-                  : "Approve"}
-          </button>
-        )}
-        {r.prepared?.state === "prepared" && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={r.confirm}
-            disabled={readOnly || !!r.busy || hasMissing}
-            title={hasMissing ? "Fill missing fields above before confirming, or dismiss." : readOnlyTip}
-            data-testid="piece-confirm-btn"
-          >
-            <Send className="size-4" />
-            {r.busy === "Confirm" ? "Sending..." : r.prepared.live ? "Confirm and send" : "Confirm the dry run"}
-          </button>
+        {blockedExternal && (pending || hasMissing) ? (
+          <>
+            <a
+              href={blockedExternal.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-primary inline-flex items-center gap-1.5"
+              data-testid="piece-open-external"
+            >
+              <span>{blockedExternal.label}</span>
+              <ExternalLink className="size-3.5" aria-hidden />
+            </a>
+            {pending && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleApprovePiece()}
+                disabled={readOnly || !!r.busy || savingStructured}
+                title={readOnlyTip ?? "Mark completed once done in the external system"}
+                data-testid="piece-mark-done-btn"
+              >
+                <Check className="size-4" />
+                {r.busy === "Approve" || savingStructured ? "Saving..." : "Mark done"}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            {pending && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleApprovePiece()}
+                disabled={readOnly || !!r.busy || savingStructured}
+                title={readOnlyTip}
+                data-testid="piece-approve-btn"
+              >
+                {r.isEmail ? <Send className="size-4" /> : <Check className="size-4" />}
+                {r.busy === "Approve" || savingStructured
+                  ? "Preparing..."
+                  : isDirty
+                    ? r.isEmail
+                      ? "Save & prepare"
+                      : "Save & approve"
+                    : r.isEmail
+                      ? "Approve and prepare"
+                      : "Approve"}
+              </button>
+            )}
+            {r.prepared?.state === "prepared" && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={r.confirm}
+                disabled={readOnly || !!r.busy || hasMissing}
+                title={hasMissing ? "Fill missing fields above before confirming, or dismiss." : readOnlyTip}
+                data-testid="piece-confirm-btn"
+              >
+                <Send className="size-4" />
+                {r.busy === "Confirm" ? "Sending..." : r.prepared.live ? "Confirm and send" : "Confirm the dry run"}
+              </button>
+            )}
+          </>
         )}
         {r.canRetry && (
           <button type="button" className="btn" onClick={r.retry} disabled={readOnly || !!r.busy} title={readOnlyTip}>
@@ -919,6 +1638,49 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
             {copied ? "Copied" : "Copy text"}
           </button>
         )}
+        <Link
+          href="/ask?port=1"
+          data-testid="piece-refine-in-ask"
+          onClick={() => {
+            const draftHeader = [
+              draftTo.trim() ? `To: ${draftTo.trim()}` : "",
+              draftCc.trim() ? `Cc: ${draftCc.trim()}` : "",
+              draftSubject.trim() ? `Subject: ${draftSubject.trim()}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
+            const fullDraft = [draftHeader, draftText.trim()].filter(Boolean).join("\n\n");
+            const summaryLines = [
+              cleanSummary,
+              whyText ? `Why: ${whyText}` : "",
+              evidenceHandles.length > 0 ? `Sources: ${evidenceHandles.slice(0, 6).join(", ")}` : "",
+            ].filter(Boolean);
+            portToAsk(
+              assistItemPortPayload(
+                {
+                  id: `${job.job_id}:${piece.n}`,
+                  title: piece.title || jobTitle(job.text, job),
+                  kind: isTeams ? "Teams draft" : r.isEmail ? "Email draft" : "Assist step",
+                  status: badgeLabel,
+                  when: job.requested_at ? at(job.requested_at) : undefined,
+                  who: draftTo.trim() || undefined,
+                  summary: summaryLines.join("\n\n"),
+                  draft: fullDraft || undefined,
+                },
+                {
+                  isJob: true,
+                  backHref: `/assist?job=${encodeURIComponent(job.job_id)}`,
+                  prefillPrompt: `Refine "${piece.title || jobTitle(job.text, job)}": verify the numbers/dates against live records and suggest any edits before I approve.`,
+                },
+              ),
+            );
+          }}
+          className="btn btn-quiet inline-flex items-center gap-1"
+          title="Refine this draft and verify evidence in Ask"
+        >
+          <Sparkles className="size-3.5" aria-hidden />
+          <span>Open full thread in Ask</span>
+        </Link>
         {canDismiss && (
           <button
             type="button"
@@ -936,57 +1698,490 @@ export function Piece({ job, piece, onStep, onJob }: { job: AssistJob; piece: As
   );
 }
 
+/** What moved under a piece or item since it was prepared (its premise changed). */
+export function PremiseChanged({ premise }: { premise: AssistPremise | null }) {
+  const changed = premise?.changed ?? [];
+  return (
+    <div className="mx-5 mb-3 rounded-[10px] bg-[var(--w-amber-tint)] px-3 py-2.5 text-[14px] text-[var(--w-ink)]" role="status" data-testid="piece-outdated">
+      <p className="font-semibold">Out of date: a record this was prepared from has changed since.</p>
+      {changed.length > 0 && (
+        <ul className="mt-1.5 space-y-1">
+          {changed.map((c) => (
+            <li key={c.record_id}>
+              <span className="font-medium">{c.label || c.record_id}</span>
+              {c.changed_at ? `, changed ${at(c.changed_at)}` : ""}
+              {(c.fields ?? []).length > 0 && ": "}
+              {(c.fields ?? [])
+                .map((f) => (f.shown === false ? `${f.name} changed` : `${f.name} ${f.before ?? "empty"} to ${f.after ?? "empty"}`))
+                .join("; ")}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-1.5 text-[13px] text-[var(--w-ink-2)]">Not ready to approve as it stands. Give Assist the job again, or mark it not needed.</p>
+    </div>
+  );
+}
+
+/** Who wrote an item's quoted message (optional until the
+ *  generated types carry them). Your own words never read as theirs.*/
+function cleanWriterName(raw: string, fallbackPerson?: string | null): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (!s.includes("@")) return s;
+  const person = (fallbackPerson ?? "").trim();
+  if (person && !person.includes("@") && !/^from a system$/i.test(person) && !/^system$/i.test(person)) {
+    return person;
+  }
+  const local = s.split("@", 1)[0].replace(/[._-]+/g, " ").trim();
+  if (!local) return s;
+  return local.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+type ItemAttribution = { message_from?: string | null; message_mine?: boolean | null; person?: string | null; who?: string | null; state?: string | null; premise?: AssistPremise | null };
+export function messageHeading(item: PreparedItem): string {
+  const a = item as unknown as ItemAttribution;
+  if (!item.message) return "What it asks";
+  if (a.message_mine === true) return "What you wrote";
+  const who = cleanWriterName(a.message_from ?? "", a.person ?? a.who);
+  return who ? `What ${who} wrote` : "What they wrote";
+}
+
+export type ItemGlassBoxData = {
+  sources: GlassBoxSource[];
+  totalSources: number;
+  rationale: string[];
+  alternatives: GlassBoxAlternative[];
+  gaps: string[];
+  safeLinks: { label: string; href: string; external: boolean }[];
+  draftUse: ReturnType<typeof draftUseOf>;
+};
+
+/** Build Glass-Box verification trace data for one PreparedItem (shared by inline Item and /assist Why & Sources tab). */
+export function buildItemGlassBox(
+  item: PreparedItem,
+  structuredItemTotals?: ReturnType<typeof computeMalleableDraftTotals> | null,
+): ItemGlassBoxData {
+  const seen = new Set<string>();
+  const safeLinks: { label: string; href: string; external: boolean }[] = [];
+  for (const l of item.links ?? []) {
+    const dest = safeHref(l.href);
+    if (!dest || seen.has(dest)) continue;
+    seen.add(dest);
+    const external = /^https?:\/\//i.test(dest);
+    safeLinks.push({
+      label: external ? externalOpenLabel(dest, l.label) : l.label,
+      href: dest,
+      external,
+    });
+  }
+
+  const itemAttr = item as unknown as ItemAttribution;
+  const sources: GlassBoxSource[] = [];
+  for (const l of safeLinks) {
+    sources.push({
+      key: l.href,
+      label: stripInternalIds(l.label) || l.label,
+      kindLabel: classifyGlassBoxSourceKind(l.label, l.href),
+      extHref: l.external ? l.href : null,
+      extLabel: l.external ? l.label : undefined,
+      appHref: !l.external ? l.href : null,
+    });
+  }
+  for (const doc of item.prepared_documents ?? []) {
+    const lbl = stripInternalIds((doc.name || doc.summary || "Prepared file").trim()) || "Prepared file";
+    const href = doc.download_url || (doc.file_id ? `/api/files/${encodeURIComponent(doc.file_id)}` : null);
+    sources.push({
+      key: `doc:${doc.file_id || lbl}`,
+      label: lbl,
+      kindLabel: classifyGlassBoxSourceKind(lbl, href),
+      appHref: href,
+    });
+  }
+
+  const rationale: string[] = [];
+  const whyText = stripInternalIds((item.why ?? "").trim());
+  if (whyText) rationale.push(whyText);
+  const askText = stripInternalIds((item.ask ?? "").trim());
+  if (askText && askText !== (item.summary ?? "").trim()) rationale.push(askText);
+  for (const f of item.facts ?? []) {
+    const cleanF = stripInternalIds(f.trim());
+    if (cleanF) rationale.push(cleanF);
+  }
+  const noteText = stripInternalIds((item.note ?? "").trim());
+  if (noteText) rationale.push(noteText);
+
+  const alternatives: GlassBoxAlternative[] = (item.options ?? [])
+    .filter((o) => (o.label ?? "").trim())
+    .map((o) => ({
+      label: o.label.trim(),
+      status: "considered" as const,
+      detail: o.reply ? o.reply.slice(0, 110) : undefined,
+    }));
+
+  const resolvedTotals =
+    structuredItemTotals !== undefined
+      ? structuredItemTotals
+      : (() => {
+          const ext = extractStructuredDraftFromItem(item);
+          return ext ? computeMalleableDraftTotals(ext) : null;
+        })();
+
+  const gaps: string[] = [];
+  if (itemAttr.state === "unverified") {
+    gaps.push("Underlying source state is marked unverified. Check the linked record before sending.");
+  }
+  if (itemAttr.state === "outdated" || itemAttr.premise?.status === "changed") {
+    gaps.push("A cited record changed after this draft was prepared.");
+  }
+  if (itemAttr.premise?.status === "unchecked") {
+    const reason = itemAttr.premise.reason ? stripInternalIds(plain(itemAttr.premise.reason)) : "";
+    gaps.push(`Records could not be re-checked${reason ? `: ${reason}` : ""}.`);
+  }
+  if (item.plan_status === "failed") {
+    gaps.push(stripInternalIds(item.plan_reason?.trim() || "") || "Draft generation did not finish cleanly; review before acting.");
+  }
+  if (resolvedTotals?.isNegativeMargin) {
+    gaps.push("Preliminary draft has a negative gross margin.");
+  } else if (resolvedTotals?.isThinMargin) {
+    gaps.push("Preliminary draft margin is below 20%.");
+  }
+  if (resolvedTotals?.fxUnattributed) {
+    gaps.push("FX rate source or date is unattributed.");
+  }
+
+  return {
+    sources,
+    totalSources: sources.length,
+    rationale,
+    alternatives,
+    gaps: Array.from(new Set(gaps)),
+    safeLinks,
+    draftUse: draftUseOf(item),
+  };
+}
+
 /* ---------- a message or task Assist found ---------- */
 export function Item({
   item,
   onStep,
   onGone,
+  onShowTrail,
+  hideWhyTrace = false,
 }: {
   item: PreparedItem;
   onStep: (s: Step) => void;
   onGone: (id: string, what: string, meta?: ItemDecisionMeta) => void;
+  onShowTrail?: () => void;
+  hideWhyTrace?: boolean;
 }) {
-  const r = useItem(item, onStep, onGone);
+  const { tell } = useW();
+  const itemDirtyKey = `item:${item.item_id}`;
+  // a decided item leaves the list: its reply is no longer an unsaved draft
+  const r = useItem(item, onStep, (id, what, meta) => {
+    markDraftDirty(itemDirtyKey, false);
+    onGone(id, what, meta);
+  });
   const [readOnly, setReadOnly] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [showFullMessage, setShowFullMessage] = useState(false);
+  const itemUnsaved = r.isReply && !readOnly && r.text !== (item.body ?? "");
+  useEffect(() => {
+    markDraftDirty(itemDirtyKey, itemUnsaved);
+    return () => markDraftDirty(itemDirtyKey, false);
+  }, [itemDirtyKey, itemUnsaved]);
   useEffect(() => {
     setReadOnly(Boolean(viewingAs()));
     return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
   }, []);
+  useEffect(() => {
+    setShowFullMessage(false);
+  }, [item.item_id]);
   const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
+  // a choice carried forward: the reply or change is drafted from it, for you to confirm
+  const [carrying, setCarrying] = useState(false);
+  const [carryNote, setCarryNote] = useState<string | null>(null);
+  const carry = async (line: string) => {
+    setCarrying(true);
+    setCarryNote(null);
+    try {
+      const out = await replyFromLine(item.item_id, line);
+      const written = out.decision?.text ?? "";
+      invalidateAssistCaches();
+      if (written && r.isReply) {
+        r.edit(written);
+        setCarryNote("Drafted from your choice. Check it, then send.");
+      } else {
+        setCarryNote("Drafting from your choice. The draft shows here when it is ready; nothing is sent until you confirm it.");
+      }
+      tell({ text: `Drafting from your choice: ${itemTitle(item)}` });
+    } catch (e) {
+      setCarryNote(`Could not carry that choice forward: ${plainError(e)}`);
+    } finally {
+      setCarrying(false);
+    }
+  };
+  const chooseReplyOption = (o: DecisionOption) => {
+    if ((o.reply ?? "").trim()) r.edit(o.reply ?? "");
+    else void carry(`My answer: ${o.label}`);
+  };
+
+  const externalAction = useMemo(() => resolveItemExternalAction(item), [item]);
+  const initialStructuredItem = useMemo(() => extractStructuredDraftFromItem(item), [item]);
+  const [structuredItemModel, setStructuredItemModel] = useState<MalleableDraftModel | null>(() => initialStructuredItem);
+  useEffect(() => {
+    setStructuredItemModel(initialStructuredItem);
+  }, [initialStructuredItem, item.item_id]);
+  const structuredItemTotals = useMemo(
+    () => (structuredItemModel ? computeMalleableDraftTotals(structuredItemModel) : null),
+    [structuredItemModel],
+  );
+  const itemAttr = item as unknown as ItemAttribution;
+  const itemGlassBox = useMemo(
+    () => buildItemGlassBox(item, structuredItemTotals),
+    [item, structuredItemTotals],
+  );
+  const {
+    sources: itemGlassBoxSources,
+    rationale: itemGlassBoxRationale,
+    alternatives: itemGlassBoxAlternatives,
+    gaps: itemGlassBoxGaps,
+    safeLinks,
+    draftUse,
+  } = itemGlassBox;
+  const cleanTitle = itemTitle(item);
+  const copyReply = () => {
+    if (!r.text.trim()) return;
+    void navigator.clipboard?.writeText(r.text);
+    setCopied(true);
+    tell({ text: `Copied draft: ${cleanTitle}` });
+    setTimeout(() => setCopied(false), 1500);
+  };
+  const portItemToAsk = () => {
+    const factLines = (item.facts ?? []).slice(0, 8).map((f) => `- ${f}`).join("\n");
+    const linkLines = safeLinks.slice(0, 6).map((l) => `- ${l.label}: ${l.href}`).join("\n");
+    portToAsk(
+      assistItemPortPayload(
+        {
+          id: item.item_id,
+          title: cleanTitle,
+          kind: item.category_label || item.kind,
+          status: item.state || undefined,
+          when: at(item.created_at),
+          who: item.sender || undefined,
+          summary: [item.ask, item.summary || item.message, factLines, linkLines].filter(Boolean).join("\n\n"),
+          draft: r.text || item.body || undefined,
+        },
+        {
+          isJob: false,
+          backHref: `/assist?item=${encodeURIComponent(item.item_id)}`,
+          prefillPrompt: `Refine "${cleanTitle}": verify the facts and dates against live records and adjust the draft before I send.`,
+        },
+      ),
+    );
+  };
+
+  const rawContext = (item.message || item.summary || "").trim();
+  const isLongContext = rawContext.length > 160 || rawContext.includes("\n");
+
   return (
-    <div className="space-y-5">
-      {(item.message || item.summary) && (
-        <section className="well px-5 py-4">
-          <p className="t-meta">{item.message ? "What they wrote" : "What it asks"}</p>
-          <div className="mt-1.5"><Rich text={item.message || item.summary || ""} /></div>
+    <div className={hideWhyTrace ? "space-y-3.5" : "space-y-5"}>
+      {itemAttr.state === "outdated" && (
+        <div className="-mx-5"><PremiseChanged premise={itemAttr.premise ?? null} /></div>
+      )}
+      {rawContext && (
+        <section className={`well ${hideWhyTrace ? "px-3.5 py-2.5" : "px-5 py-4"}`}>
+          <div className="flex items-center justify-between gap-2">
+            <p className="t-meta" data-testid="item-message-heading">{messageHeading(item)}</p>
+            {hideWhyTrace && isLongContext && (
+              <button
+                type="button"
+                onClick={() => setShowFullMessage((v) => !v)}
+                className="text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
+              >
+                {showFullMessage ? "Show less" : "Show full"}
+              </button>
+            )}
+          </div>
+          <div className={hideWhyTrace && !showFullMessage ? "mt-1 line-clamp-2 text-[13.5px] leading-[19px]" : "mt-1.5"}>
+            <Rich text={rawContext} className={hideWhyTrace && !showFullMessage ? "!text-[13.5px] !leading-[19px]" : ""} />
+          </div>
         </section>
       )}
-      {item.facts?.length > 0 && <ul className="space-y-1.5 text-[15px] text-[var(--w-ink-2)]">{item.facts.map((f, i) => <li key={i} className="flex gap-2"><UserRound className="mt-1 size-4 shrink-0 text-[var(--w-ink-3)]" /><Inline text={f} /></li>)}</ul>}
+      {hideWhyTrace && (
+        <section className="space-y-1.5 px-0.5" data-testid="item-why-top">
+          {item.why && (
+            <p className="line-clamp-3 text-[13.5px] leading-[20px] text-[var(--w-ink-2)]">
+              <span className="font-semibold text-[var(--w-ink)]">Why: </span>
+              {stripInternalIds(item.why)}
+            </p>
+          )}
+          <CardEvidencePanel itemId={item.item_id} top={2} />
+        </section>
+      )}
+      {!hideWhyTrace && (
+        <GlassBoxTrace
+          testId="item-why-evidence"
+          trailTestId="item-open-trail"
+          sourcesTestId="item-source-links"
+          sources={itemGlassBoxSources}
+          rationale={itemGlassBoxRationale}
+          alternatives={itemGlassBoxAlternatives}
+          gaps={itemGlassBoxGaps}
+          renderInline={(t) => <Inline text={t} />}
+          onShowTrail={onShowTrail}
+          footerSlot={<DraftUse use={draftUse} />}
+          sourcesSlot={<CardEvidencePanel itemId={item.item_id} />}
+        />
+      )}
+      {structuredItemModel && (
+        <MalleableDraftEditor
+          model={structuredItemModel}
+          readOnly={readOnly}
+          onChange={(nextModel) => {
+            setStructuredItemModel(nextModel);
+          }}
+        />
+      )}
+      <PreparedOutputs item={item} />
+      <TodoSteps todos={item.todos ?? []} />
       {r.isReply ? (
         <section className="card overflow-clip">
-          <p className="flex flex-wrap items-center gap-2 px-5 pt-4 text-[15px]"><span className="text-[var(--w-ink-3)]">Reply to</span>{(item.to.length ? item.to : [item.sender]).map((a) => <span key={a} className="inline-flex items-center gap-1.5 font-medium"><Avatar name={cleanAvatarName(a)} size={24} />{a}</span>)}</p>
+          <div className={`space-y-1 ${hideWhyTrace ? "px-4 pt-3" : "px-5 pt-4"}`}>
+            <p className="flex flex-wrap items-center gap-2 text-[14.5px]">
+              <span className="text-[var(--w-ink-3)]">Reply to</span>
+              {(item.to.length ? item.to : [item.sender]).filter(Boolean).map((a) => (
+                <span key={a} className="inline-flex items-center gap-1.5 font-medium">
+                  <Avatar name={cleanAvatarName(a)} size={24} />
+                  {a}
+                </span>
+              ))}
+            </p>
+            {(item.cc ?? []).length > 0 && (
+              <p className="text-[13px] text-[var(--w-ink-3)]">
+                Cc: <span className="text-[var(--w-ink-2)]">{item.cc.join(", ")}</span>
+              </p>
+            )}
+          </div>
           {(item.options ?? []).length > 0 && (
-            <div className="px-5 pt-3">
-              <div role="radiogroup" aria-label="Choose a reply" className="seg">
-                {(item.options ?? []).map((o) => <button key={o.label} type="button" role="radio" aria-checked={r.text === o.reply} aria-selected={r.text === o.reply} onClick={() => r.edit(o.reply)}>{o.label}</button>)}
-              </div>
+            <div className={`space-y-1.5 ${hideWhyTrace ? "px-4 pt-2" : "px-5 pt-3"}`}>
+              <DecisionOptions
+                question={item.kind === "your_call" ? item.ask : null}
+                options={item.options ?? []}
+                chosenReply={r.text}
+                onChoose={chooseReplyOption}
+                onOther={(text) => void carry(text)}
+                busy={carrying || !!r.busy}
+                readOnly={readOnly}
+                readOnlyTip={readOnlyTip}
+                testId="item-options"
+              />
+              {carryNote && <p className="text-[12.5px] text-[var(--w-ink-2)]" role="status">{carryNote}</p>}
             </div>
           )}
           <label htmlFor={`wr-${item.item_id}`} className="sr-only">Reply</label>
-          <textarea id={`wr-${item.item_id}`} name="reply" value={r.text} onChange={(e) => r.edit(e.target.value)} rows={6} placeholder="Write the reply..." className="t-read block w-full resize-y bg-transparent px-5 py-4 outline-none placeholder:text-[var(--w-ink-3)]" />
+          <textarea
+            id={`wr-${item.item_id}`}
+            name="reply"
+            value={r.text}
+            onChange={(e) => r.edit(e.target.value)}
+            rows={hideWhyTrace ? 5 : 6}
+            placeholder="Write the reply..."
+            className={`t-read block w-full resize-y bg-transparent outline-none placeholder:text-[var(--w-ink-3)] ${hideWhyTrace ? "px-4 py-3" : "px-5 py-4"}`}
+          />
+          {!readOnly && (
+            <div className={hideWhyTrace ? "mx-4 mb-2.5" : "mx-5 mb-3"}>
+              <InPlaceRefineBar
+                itemId={item.item_id}
+                kind="item"
+                title={cleanTitle}
+                contextSummary={[item.ask, item.summary].filter(Boolean).join(" ")}
+                facts={item.facts ?? []}
+                readOnly={readOnly}
+                current={{
+                  body: r.text,
+                  subject: item.subject ?? "",
+                  to: item.to ?? [],
+                  cc: item.cc ?? [],
+                }}
+                onApply={(next) => {
+                  r.edit(next.body);
+                }}
+              />
+            </div>
+          )}
           {r.error && <p role="alert" className="mx-5 mb-2 rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">{r.error}</p>}
-          <footer className="sticky bottom-0 z-10 flex flex-wrap items-center gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)]/95 px-5 py-3 backdrop-blur-sm">
+          <footer data-testid="item-action-bar" className="sticky bottom-0 z-10 flex flex-wrap items-center gap-2 border-t border-border bg-surface px-4 py-2.5">
             <button type="button" className="btn btn-primary" disabled={readOnly || !r.text.trim() || !!r.busy} title={readOnlyTip} onClick={r.send}><Send className="size-4" />{r.busy ? "Working..." : r.token ? "Confirm and send" : "Approve and send"}</button>
             <button type="button" className="btn" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>Tomorrow</button>
+            {r.text.trim().length > 0 && (
+              <button type="button" className="btn btn-quiet" onClick={copyReply} data-testid="item-copy-btn">
+                {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+            )}
+            <Link
+              href="/ask?port=1"
+              onClick={portItemToAsk}
+              data-testid="item-refine-in-ask"
+              className="btn btn-quiet inline-flex items-center gap-1"
+            >
+              <Sparkles className="size-3.5" aria-hidden />
+              <span>Open full thread in Ask</span>
+            </Link>
             <button type="button" className="btn btn-quiet ml-auto" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>Not needed</button>
           </footer>
         </section>
       ) : (
-        <div className="flex flex-wrap items-center gap-2">
-          {r.error && <p role="alert" className="w-full rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">{r.error}</p>}
-          <button type="button" className="btn btn-primary" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.done}><Check className="size-4" />Mark done</button>
-          <button type="button" className="btn" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>Tomorrow</button>
-          <button type="button" className="btn btn-quiet" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>Not mine</button>
+        <div className="space-y-3">
+          {(item.decisions ?? []).map((d, di) => (
+            <DecisionOptions
+              key={`${item.item_id}:decision:${di}`}
+              question={d.question}
+              options={d.options}
+              onChoose={(o) => void carry(`${d.question} My decision: ${o.label}`)}
+              onOther={(text) => void carry(`${d.question} My decision: ${text}`)}
+              busy={carrying}
+              readOnly={readOnly}
+              readOnlyTip={readOnlyTip}
+              testId={di === 0 ? "item-decision" : `item-decision-${di}`}
+            />
+          ))}
+          {carryNote && (item.decisions ?? []).length > 0 && (
+            <p className="text-[12.5px] text-[var(--w-ink-2)]" role="status">{carryNote}</p>
+          )}
+          {externalAction && (
+            <p className="rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-ink-2)]" data-testid="item-blocked-write-note">
+              {externalAction.reason}
+            </p>
+          )}
+          <div data-testid="item-task-action-bar" className="sticky bottom-0 z-10 -mx-5 flex flex-wrap items-center gap-2 border-t border-border bg-surface px-5 py-2.5">
+            {r.error && <p role="alert" className="w-full rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">{r.error}</p>}
+            {externalAction && (
+              <a
+                href={externalAction.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-primary inline-flex items-center gap-1.5"
+                data-testid="item-open-external"
+              >
+                <span>{externalAction.label}</span>
+                <ExternalLink className="size-3.5" aria-hidden />
+              </a>
+            )}
+            <button type="button" className={externalAction ? "btn" : "btn btn-primary"} disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.done}><Check className="size-4" />Mark done</button>
+            <button type="button" className="btn" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>Tomorrow</button>
+            <Link
+              href="/ask?port=1"
+              onClick={portItemToAsk}
+              data-testid="item-refine-in-ask"
+              className="btn btn-quiet inline-flex items-center gap-1"
+            >
+              <Sparkles className="size-3.5" aria-hidden />
+              <span>Open full thread in Ask</span>
+            </Link>
+            <button type="button" className="btn btn-quiet ml-auto" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>Not mine</button>
+          </div>
         </div>
       )}
     </div>

@@ -1098,6 +1098,7 @@ class AnswerCache:
             "work_items": copy.deepcopy(list(ran.work_items)),
             "gaps": copy.deepcopy(list(ran.gaps)),
             "check": copy.deepcopy(ran.check),
+            "inspect": copy.deepcopy(getattr(ran, "inspect", None)),
             "working": list(ran.working),
             "coverage": copy.deepcopy(list(ran.coverage)),
         }
@@ -1152,6 +1153,7 @@ def to_simple_run(entry: CachedEntry, *, seconds: float) -> Any:
         work_items=copy.deepcopy(d["work_items"]),
         gaps=copy.deepcopy(d["gaps"]),
         check=copy.deepcopy(d["check"]),
+        inspect=copy.deepcopy(d.get("inspect")),
         working=list(d["working"]),
         coverage=copy.deepcopy(d["coverage"]),
         cached=True,

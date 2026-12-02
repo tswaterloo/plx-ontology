@@ -86,7 +86,7 @@ EVENT_BATCH = 500         # matching rows read (and exclusion-checked) at a time
 # instruction and drafts; ``_kept`` says it is partial.
 _KEPT_CORE = ("question", "conversation_id", "answer_id", "outcome", "latency_ms",
               "direct_answer", "charts", "documents", "work_items", "instruction", "drafts",
-              "answer", "markdown", "summary")
+              "answer", "markdown", "summary", "_door_mark", "service")
 PARTIAL_TURN = ("This answer was too large to keep in full: its drafts and the question "
                 "are kept. Ask again to see the whole answer.")
 
@@ -412,6 +412,11 @@ class WorkLog:
             refs.append({"object_id": oid, "type": str(r.get("type") or r.get("object_type")
                                                        or "")[:60] or None,
                          "label": fb.clean(r.get("label"), guard, 300)})
+        service = getattr(getattr(reader, "session", None), "service", None)
+        if isinstance(detail, dict) and isinstance(service, str):
+            # a service session's event (the quality walk) is marked by its session, so what
+            # counts people's own asks (the watch's speed line) leaves it out
+            detail = {**detail, "service": service}
         if isinstance(detail, (dict, list)):
             detail = _kept_detail(detail)
         else:
@@ -1052,17 +1057,22 @@ class Notes:
                       event.get("verb"), type(error).__name__, exc_info=error)
             return None
 
-    def ask(self, reader: Any, answer: Any, review: Optional[Mapping[str, Any]] = None
-            ) -> None:
-        """An answer as its reader saw it."""
+    def ask(self, reader: Any, answer: Any, review: Optional[Mapping[str, Any]] = None,
+            *, door_mark: Optional[str] = None) -> None:
+        """An answer as its reader saw it.
+        ``door_mark``: the reader's permission door digest at answer time so reopening a
+        saved turn that cites ephemeral ``sql://`` results can re-verify permissions fail-closed."""
         data = _dump(answer)
         if review:
             data = {**data, "_review": dict(review)}
+        if door_mark:
+            data = {**data, "_door_mark": str(door_mark)}
         self._put(reader, kind="ask", verb="asked", title=data.get("question") or "",
                   thread=f"ask:{data['conversation_id']}", source="ask",
                   source_id=data.get("answer_id"),
                   records=linked_records(data), detail=data, once=f"ask:{data.get('answer_id')}")
-        self._remember("answer", reader, {k: v for k, v in data.items() if k != "_review"})
+        self._remember("answer", reader, {k: v for k, v in data.items()
+                                          if k not in ("_review", "_door_mark")})
 
     def ask_failed(self, reader: Any, request: Any, code: str, *,
                    steps: Sequence[Mapping[str, Any]] = (), stream_ms: int = 0) -> None:

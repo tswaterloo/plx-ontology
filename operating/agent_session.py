@@ -368,6 +368,7 @@ def over_rss_cap(pid: int, cap_mb: float | None,
     return held if held is not None and held > cap_mb else None
 _SET_HANDLE = re.compile(r"(?:set:[A-Za-z0-9_-]{16,}|sql://[0-9a-f]{20})")
 OPEN_TOOL = "plx.open"   # its ``citation`` may be a short ref (``open_refs``)
+OPEN_REF_TOOLS = frozenset({OPEN_TOOL, "plx.read_document"})
 HELPER_INIT_ID = "plx-helper-init"
 PEER_GONE = "tool_host_stopped"
 # The session's read cache (``serve_gate``): a call of a read tool repeating one this
@@ -508,6 +509,187 @@ class LocalTool:
     sees_results: bool = False
 
 
+def _valid_mcp_image_block(block: Any) -> dict[str, str] | None:
+    """Validate one internal ``_image_block`` before emitting it as a native MCP image
+    content block (``{"type": "image", "data", "mimeType"}``); None if invalid."""
+    import base64
+    import binascii
+    if not isinstance(block, Mapping) or block.get("type") != "image":
+        return None
+    data, mime = block.get("data"), block.get("mimeType")
+    if mime not in IMAGE_MEDIA or not isinstance(data, str) or not data:
+        return None
+    try:
+        base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return {"type": "image", "data": data, "mimeType": mime}
+
+
+def _local_content(value: Any) -> list[dict[str, Any]]:
+    """Format a ``LocalTool`` return value as MCP ``content`` blocks. If ``value`` carries
+    an internal ``_image_block``, strip it from the serialized JSON text so base64 never
+    duplicates into logs/audit text, and append the validated native MCP ``image`` block."""
+    if isinstance(value, Mapping) and "_image_block" in value:
+        payload = {k: v for k, v in value.items() if k != "_image_block"}
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        img = _valid_mcp_image_block(value.get("_image_block"))
+        if img is not None:
+            blocks.append(img)
+        return blocks
+    return [{"type": "text", "text": json.dumps(value, ensure_ascii=False, default=str)}]
+
+
+# Non-blocking spin-loop note: tells the model when it hits consecutive empty (0 rows /
+# 0 matches) probes on the same tool, or repeats the same tool+target, so it changes the
+# read. Never refuses calls, drops evidence or tells the model to stop reading: the number
+# of reads is never a reason to answer (owner 11-23: no limits on what Ask reads; 12-02:
+# the 40/70-read "synthesize your answer now" notes were removed, they cut research short).
+LOOP_GUARD_TOOLS = frozenset({
+    "plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link",
+    "plx.find", "plx.query", "plx.object", "plx.around", "plx.documents", "plx.read",
+    "plx.my_work", "plx.my_open_work", "plx.insight",
+})
+LOOP_EMPTY_STREAK = 4
+LOOP_REPEAT_TARGET = 6
+_SQL_FROM_VIEW = re.compile(r"\bfrom\s+([a-z_][a-z0-9_]*)", re.I)
+
+
+def _extract_mcp_payload(result: Any) -> Mapping[str, Any] | None:
+    if not isinstance(result, Mapping):
+        return None
+    content = result.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                try:
+                    parsed = json.loads(part["text"])
+                    return parsed if isinstance(parsed, Mapping) else None
+                except ValueError:
+                    return None
+        return None
+    return result
+
+
+def _is_empty_read(result: Any, payload: Mapping[str, Any] | None) -> bool:
+    if not isinstance(payload, Mapping) or payload.get("error"):
+        return False
+    if isinstance(result, Mapping) and result.get("isError"):
+        return False
+    if payload.get("row_count") == 0:
+        return True
+    for key in ("rows", "documents", "hits", "matches"):
+        val = payload.get(key)
+        if isinstance(val, list) and len(val) == 0:
+            return True
+    return False
+
+
+def _loop_target(tool: str, arguments: Any, payload: Mapping[str, Any] | None) -> str | None:
+    args = arguments if isinstance(arguments, Mapping) else {}
+    if tool == "plx.search":
+        q = " ".join(str(args.get("query") or "").lower().split())[:80]
+        src = ",".join(sorted(str(s) for s in (args.get("sources") or ())))
+        return f"q={q}|src={src}" if (q or src) else None
+    if tool in ("plx.open", "plx.read_document", "plx.read"):
+        cite = str(args.get("citation") or "").strip()
+        return cite[:120] if cite else None
+    if tool == "plx.sql":
+        if args.get("names"):
+            return f"names:{str(args['names']).strip().lower()[:60]}"
+        if args.get("record"):
+            return f"record:{str(args['record']).strip()[:60]}"
+        if args.get("describe"):
+            return f"describe:{str(args['describe']).strip().lower()[:60]}"
+        views = payload.get("views") if isinstance(payload, Mapping) else None
+        if isinstance(views, list) and views:
+            return "views:" + ",".join(sorted(str(v) for v in views))[:80]
+        sql_text = str(args.get("sql") or "")
+        m = _SQL_FROM_VIEW.search(sql_text)
+        if m:
+            return f"view:{m.group(1).lower()}"
+        return None
+    if tool in ("plx.find", "plx.documents"):
+        q = " ".join(str(args.get("query") or args.get("object_id") or "").lower().split())[:80]
+        return q or None
+    return None
+
+
+class ReadLoopGuard:
+    """Tracks read volume, consecutive empty probes, and repeated tool+target calls in one
+    session and returns a concise non-blocking nudge when a spin loop is detected."""
+
+    def __init__(self, *, empty_streak: int = LOOP_EMPTY_STREAK,
+                 repeat_target: int = LOOP_REPEAT_TARGET) -> None:
+        self.empty_streak_limit = max(1, int(empty_streak))
+        self.repeat_target_limit = max(2, int(repeat_target))
+        self._lock = threading.Lock()
+        self.total_reads = 0
+        self.empty_streak = 0
+        self.last_empty_tool: str | None = None
+        self.target_counts: dict[tuple[str, str], int] = {}
+
+    def observe(self, tool: str, arguments: Any, result: Any) -> str | None:
+        if tool not in LOOP_GUARD_TOOLS:
+            return None
+        payload = _extract_mcp_payload(result)
+        empty = _is_empty_read(result, payload)
+        target = _loop_target(tool, arguments, payload)
+        with self._lock:
+            self.total_reads += 1
+            total = self.total_reads
+            if empty:
+                if self.last_empty_tool == tool:
+                    self.empty_streak += 1
+                else:
+                    self.last_empty_tool = tool
+                    self.empty_streak = 1
+            else:
+                self.empty_streak = 0
+                self.last_empty_tool = None
+            streak = self.empty_streak
+            target_count = 0
+            if target is not None:
+                tk = (tool, target)
+                target_count = self.target_counts.get(tk, 0) + 1
+                self.target_counts[tk] = target_count
+
+        if empty and streak >= self.empty_streak_limit:
+            return (f"You have hit {streak} consecutive empty {tool} calls (0 rows/matches). "
+                    "Change the read rather than repeat it: other words or identifiers found so far, "
+                    "another view, or the text inside attachments and files (plx.search finds "
+                    "it; plx.open / plx.read_document read it). Keep reading until every part "
+                    "is answered from the records.")
+        if target is not None and target_count >= self.repeat_target_limit \
+                and (target_count - self.repeat_target_limit) % 3 == 0:
+            return (f"You have queried the same {tool} target ({target}) {target_count} times. "
+                    "Change the read rather than repeat it: other words or identifiers found so "
+                    "far, another view, or the text inside attachments and files (plx.search "
+                    "finds it; plx.open / plx.read_document read it).")
+        return None
+
+
+def inject_nudge(result: Mapping[str, Any], nudge: str) -> dict[str, Any]:
+    """Attach a non-blocking ``_nudge`` field inside the JSON text block of an MCP tool
+    result without dropping any existing fields or extra content blocks (such as images)."""
+    content = result.get("content")
+    if not isinstance(content, list) or not content:
+        return dict(result)
+    first = content[0]
+    if not isinstance(first, Mapping) or not isinstance(first.get("text"), str):
+        return dict(result)
+    try:
+        parsed = json.loads(first["text"])
+    except ValueError:
+        return dict(result)
+    if not isinstance(parsed, dict):
+        return dict(result)
+    updated = {**parsed, "_nudge": nudge}
+    new_content = [{**first, "text": json.dumps(updated, ensure_ascii=False)}, *content[1:]]
+    return {**result, "content": new_content}
+
+
 def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                stdin: Any = None, stdout: Any = None, timing: Path | None = None,
                budget: "deep.Budget | None" = None, budget_log: Path | None = None,
@@ -523,7 +705,9 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                entities: Sequence[Mapping[str, Any]] | None = None,
                local: "Mapping[str, LocalTool] | None" = None,
                on_ready: Callable[[Callable[..., Any] | None], None] | None = None,
-               preread_lookup: Callable[[str, Any], "tuple[threading.Event, Callable[[], Any]] | None"] | None = None) -> int:
+               preread_lookup: Callable[[str, Any], "tuple[threading.Event, Callable[[], Any]] | None"] | None = None,
+               loop_guard: "ReadLoopGuard | bool | None" = None,
+               refs: "dict[str, str] | None" = None) -> int:
     """The tool gate: relay MCP stdio between a client (the agent) and ``server`` (the case
     host), listing only ``allowed`` tools and refusing a ``tools/call`` of any other name
     with a tool error, never forwarded; each refusal appends its tool name to ``log``. A
@@ -612,8 +796,14 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     keeping: dict[str, str] = {}       # forwarded call -> its read cache key
     from_cache: set[str] = set()       # calls answered from the read cache
     began_at: dict[str, float] = {}    # forwarded budgeted call -> its start (``clock``)
-    refs: dict[str, str] = {}          # a short ref the results showed -> its handle
+    # a short ref the results showed -> its handle; ``refs``: the caller's own map, so what the
+    # session wrote by ref can be kept as full handles after it ends (``HostGate.refs``)
+    refs = refs if refs is not None else {}
     names: dict[str, str] = {}         # the client's forwarded call -> its tool's name
+    call_args: dict[str, Any] = {}     # the client's forwarded call -> its arguments
+    guard_loop: ReadLoopGuard | None = (
+        None if loop_guard is False
+        else (loop_guard if isinstance(loop_guard, ReadLoopGuard) else ReadLoopGuard()))
     seen: list[dict[str, Any]] = []    # their results, for a tool that ``sees_results``
 
     def note(entry: Mapping[str, Any]) -> None:
@@ -638,6 +828,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             calls.discard(key)
             with lock:
                 name = names.pop(key, None)
+                call_args.pop(key, None)
                 if name is not None and isinstance(message.get("result"), Mapping):
                     seen.append({"type": "tool_call", "name": name,
                                  "is_error": bool(message["result"].get("isError")),
@@ -775,6 +966,15 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 if budget_log is not None:
                     with lock, budget_log.open("a", encoding="utf-8") as out:
                         out.write(json.dumps(summary) + "\n")
+        if guard_loop is not None and "id" in message and key in calls \
+                and isinstance(message.get("result"), Mapping):
+            with lock:
+                tool_name = names.get(key)
+                tool_arguments = call_args.pop(key, None)
+            if tool_name:
+                nudge = guard_loop.observe(tool_name, tool_arguments, message["result"])
+                if nudge:
+                    message = {**message, "result": inject_nudge(message["result"], nudge)}
         emit(message)
 
     def answer_local(ident: Any, tool: "LocalTool", arguments: Any) -> None:
@@ -786,12 +986,18 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 value = tool.call(args, so_far)
             else:
                 value = tool.call(args)
-            text, failed = json.dumps(value, ensure_ascii=False, default=str), False
+            content, failed = _local_content(value), False
         except Exception as error:  # noqa: BLE001 - its type only, never a value
-            text, failed = json.dumps({"ok": False, "error": "local_tool_failed",
-                                       "kind": type(error).__name__}), True
-        emit({"jsonrpc": "2.0", "id": ident, "result": {
-            "content": [{"type": "text", "text": text}], "isError": failed}})
+            content = [{"type": "text", "text": json.dumps(
+                {"ok": False, "error": "local_tool_failed", "kind": type(error).__name__})}]
+            failed = True
+        mcp_result: dict[str, Any] = {"content": content, "isError": failed}
+        if guard_loop is not None and not failed:
+            tool_name = str(tool.spec.get("name") or "")
+            nudge = guard_loop.observe(tool_name, args, mcp_result)
+            if nudge:
+                mcp_result = inject_nudge(mcp_result, nudge)
+        emit({"jsonrpc": "2.0", "id": ident, "result": mcp_result})
         with lock:
             local_open.discard(json.dumps(ident))
 
@@ -945,7 +1151,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             params = {**params, "arguments": aliases.expand(params["arguments"],
                                                             unknown_aliases)}
             message = {**message, "params": params}
-        if message.get("method") == "tools/call" and params.get("name") == OPEN_TOOL \
+        if message.get("method") == "tools/call" and params.get("name") in OPEN_REF_TOOLS \
                 and "arguments" in params:
             with lock:
                 expanded = open_refs.expand(params["arguments"], refs)
@@ -968,6 +1174,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             if params.get("name") not in local:
                 with lock:
                     names[json.dumps(message["id"])] = str(params.get("name"))
+                    call_args[json.dumps(message["id"])] = params.get("arguments")
         if message.get("method") == "tools/call" and params.get("name") not in allowed:
             with log.open("a", encoding="utf-8") as refused:
                 refused.write(json.dumps(str(params.get("name"))) + "\n")
@@ -1757,6 +1964,10 @@ class HostGate:
         self._live_ready = threading.Event()
         self._preread_lock = threading.Lock()
         self._active_preread: "PrereadJob | None" = None
+        # every short ref this session's results showed -> its full handle (``serve_gate``
+        # learns them from the results as the host sent them, before any client cut them):
+        # the run carries them (``_turn_record``) so a caller resolves what the session wrote
+        self.refs: dict[str, str] = {}
         self.inbound, self.outbound = Path(work) / "gate.in", Path(work) / "gate.out"
         os.mkfifo(self.inbound, 0o600)
         os.mkfifo(self.outbound, 0o600)
@@ -1887,7 +2098,7 @@ class HostGate:
                        early=early, pool=self.pool, question=self.question,
                        entities=self.entities, local=self.local,
                        on_ready=self._set_live_ask,
-                       preread_lookup=self._lookup_preread)
+                       preread_lookup=self._lookup_preread, refs=self.refs)
         finally:
             self._set_live_ask(None)
             for stream in (inbound, outbound):
@@ -3128,6 +3339,11 @@ class ClaudeCodeAgent:
             for seq, event in enumerate(run.events):
                 event["seq"] = seq
         attach_call_timing(run.events, timed, started)
+        # the short refs the session's results showed (the gate saw every result whole; the
+        # client's copy of a long one may be cut): what it wrote by ref resolves after it ends
+        refs = getattr(gate, "refs", None)
+        if isinstance(refs, dict) and refs:
+            run.agent["refs"] = dict(refs)
         # Where the session's time went (milliseconds; tool names only): the first reads,
         # when the task reached the session, and each call the session made.
         run.agent["timing"] = {**(run.agent.get("timing") or {}),

@@ -108,6 +108,23 @@ OPERATIONS: dict[str, dict[str, Any]] = {
                  "nothing is shipped or invoiced; after shipping, a sales return order or "
                  "credit memo reverses it."),
     },
+    "sales_quote_create": {
+        "system": "bc", "entity_set": "salesQuotes", "method": "POST",
+        "label": "New sales quote",
+        "fields": ("customerNumber", "customerId", "externalDocumentNumber", "documentDate",
+                   "postingDate", "dueDate", "validUntilDate", "currencyCode", "shipToName",
+                   "shipToContact", "salesperson", "paymentTermsId", "shipmentMethodId",
+                   "phoneNumber", "email"),
+        "required": ("customerNumber",),
+        "lines": ("salesQuoteLines", ("lineType", "itemId", "lineObjectNumber",
+                                      "description", "quantity", "unitPrice",
+                                      "unitOfMeasureCode", "locationId",
+                                      "discountPercent")),
+        "line_price": "unitPrice",
+        "party": ("customers", "customerId"),
+        "undo": ("Delete the new sales quote (DELETE salesQuotes({id}) with its etag) while "
+                 "it is Draft or Open and not converted to a sales order."),
+    },
     "purchase_order_line_update": {
         "system": "bc", "entity_set": "purchaseOrderLines", "method": "PATCH",
         "label": "Purchase order line change",
@@ -802,7 +819,8 @@ class WriteDesk:
                     out.append({"code": "price_outside_sheet",
                                 "text": f"Line {n}: {price} is outside the price sheet "
                                         f"({band[0]} to {band[1]})."})
-            if qty is not None and intent["operation"] != "sales_order_create" \
+            if qty is not None and intent["operation"] not in ("sales_order_create",
+                                                               "sales_quote_create") \
                     and ("quantity" in payload or op["lines"]):
                 demand = ctx.facts.open_demand(str(item)) if ctx.facts.open_demand else None
                 if ctx.facts.open_demand is None:

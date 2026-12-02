@@ -84,6 +84,9 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/ask/files"), ("DELETE", "/api/ask/files/{upload_id}"),
     ("POST", "/api/ask/optionality/resolve"), ("POST", "/api/ask/runs/{conversation_id}/stop"),
     ("POST", "/api/ask/warm"), ("POST", "/api/mcp"),
+    ("POST", "/api/quotes"), ("POST", "/api/quotes/{draft_id}/changes"),
+    ("POST", "/api/quotes/{draft_id}/finish"),   # prepares only; sends and BC writes confirm on the desk
+    ("POST", "/api/assist/items/{item_id}/refine"),
     ("POST", "/api/assist/jobs"), ("POST", "/api/assist/jobs/{job_id}/stop"),
     ("POST", "/api/assist/jobs/{job_id}/pieces/{n}/decision"),
     ("POST", "/api/assist/jobs/{job_id}/pieces/{n}/changes/{index}/prepare"),
@@ -128,7 +131,15 @@ WALK_INSIDE = frozenset({
     ("DELETE", "/api/memory/{item_id}"), ("POST", "/api/memory/{item_id}/done"),
     ("POST", "/api/my-work/{item_id}/write"),           # a write intent, prepared only
     ("POST", "/api/prepared/{prepared_id}/dismiss"),
+    ("POST", "/api/projects"),
+    ("PATCH", "/api/projects/{project_id}"),
+    ("POST", "/api/projects/{project_id}/handoff"),
+    ("POST", "/api/projects/{project_id}/claim"),
+    ("POST", "/api/projects/{project_id}/take-up"), ("POST", "/api/projects/{project_id}/threads"),
+    ("POST", "/api/projects/{project_id}/comments"),
+    ("POST", "/api/projects/{project_id}/lease-agent"),
     ("POST", "/api/purchase-orders/close"), ("POST", "/api/purchase-orders/reopen"),
+    ("POST", "/api/po/updates/prepare"),   # prepared only: the confirm is WALK_OUTSIDE
     ("POST", "/api/statement/read"),
     ("POST", "/api/templates"), ("POST", "/api/templates/propose"),
     ("PUT", "/api/templates/{template_id}"), ("DELETE", "/api/templates/{template_id}"),

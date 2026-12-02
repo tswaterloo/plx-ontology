@@ -308,8 +308,26 @@ class DocStyleMixin:
             direct_answer=said, facts=facts, hidden=m.Hidden(count=0),
             freshness=m.Freshness(), subjects=[made.record] if made.record.object_id else [],
             conversation_id=conversation, latency_ms=latency, drafts=[],
+            follow_ups=quote_in_bc(text, made),
             instruction=m.InstructPart(status="drafted", text=text, fills=[made],
                                        context=dict(context), read=[]))
 
 
-__all__ = ["DocStyleMixin", "STYLE_REFUSED", "authors_named", "style_request"]
+def quote_in_bc(text: str, made: m.InstructFill) -> list[str]:
+    """A quote drafted in a template is offered as a BC sales quote: the Ask's next step reads the
+    made file's own lines and prepares ``bc sales_quote_create`` (``plx.prepare_write``) as a change
+    the person confirms in two steps; nothing is written by the offer, and no line is read off the
+    template here (the session reads the file). Any other kind of document: no offer."""
+    try:
+        asked = style_request(text)
+    except ds.StyleRefused:
+        return []
+    file_id = made.download_url.rsplit("/", 1)[-1] if made.download_url else ""
+    if not asked or asked.get("kind") != "quote" or not file_id:
+        return []
+    who = made.record.label if made.record.object_id else asked["subject"][:200]
+    return [f"Create this quote in Business Central for {who}: read {made.name} (file:{file_id}) "
+            "and prepare a BC sales quote from its lines for me to confirm."]
+
+
+__all__ = ["DocStyleMixin", "STYLE_REFUSED", "authors_named", "quote_in_bc", "style_request"]

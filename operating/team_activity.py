@@ -109,6 +109,17 @@ def _first_version(conn: sqlite3.Connection, table: str, key: str, since: str) -
     return lo
 
 
+def message_key(rec: Mapping[str, Any]) -> str:
+    """One message's key, the same in every mailbox and as the business tables hold it
+    (``biz.emails.message_id``): its Message-ID in the identifier grammar's normal form (the
+    angle brackets that delimit it are no part of it), else the captured id. The bulk flags
+    are read by that key (``bulk_message_ids``): a raw ``<id>`` never matched one of them."""
+    from ontology.identifiers import normalize
+    raw = rec.get("internet_message_id")
+    key = normalize("internet_message_id", raw) if isinstance(raw, str) and raw.strip() else None
+    return str(key or raw or rec.get("id") or "")
+
+
 def _mail_slice(args: tuple[str, int, int, str]) -> list[tuple]:
     path, lo, hi, since = args
     conn = _ro(Path(path))
@@ -123,8 +134,7 @@ def _mail_slice(args: tuple[str, int, int, str]) -> list[tuple]:
             at = _instant(rec.get("sent_at") or rec.get("received_at"))
             if at is None or at.isoformat() < since:
                 continue
-            out.append((str(mailbox).lower(), str(rec.get("internet_message_id") or
-                                                  rec.get("id") or ""),
+            out.append((str(mailbox).lower(), message_key(rec),
                         str(rec.get("conversation_id") or ""), at.isoformat(),
                         _addr(rec.get("from")),
                         tuple(a for a in map(_addr, rec.get("to") or ()) if a),
@@ -361,7 +371,9 @@ def fold(*, mail: Iterable[tuple], teams: Iterable[tuple], cal_names: Mapping[st
             for other in targets:
                 with_[who][other] += 1
                 with_[other][who] += 1
-        if sender and not automated(sender):
+        # one definition of person mail both ways: a message the business tables call bulk
+        # (newsletters, notices: ``bulk``) is no mail received from people either
+        if sender and not automated(sender) and mid not in bulk:
             for other in targets:
                 if (other, mid) not in got_seen:
                     got_seen.add((other, mid))

@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 from fastapi import Depends, FastAPI, Query, Request, Response
 from starlette.background import BackgroundTask
 
-from .. import served
+from .. import purchasing_routes, schedule_routes, served
 from ..errors import RecordNotFound, UserFacing
 
 KINDS = ("record", "home")
@@ -18,6 +18,9 @@ NOT_READY = {"busy": "is busy", "timeout": "took too long", "not_ready": "is upd
 def register(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
     """The routes on ``app`` itself (FastAPI 0.162 keeps an included router as one opaque
     entry of ``app.routes``, which the route rule and the API contract would not see)."""
+    purchasing_routes.register(app, backend, reader)
+    purchasing_routes.register_lifecycle(app, backend, reader)
+    schedule_routes.register(app, backend, reader)
 
     # before the general route: a History tab is its own family, read by its own shape
     @app.get("/api/page/history/{key:path}", tags=["object"],

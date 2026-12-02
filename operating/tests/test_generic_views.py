@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from ontology.json_contract import validate
+from ontology.types import Actor
 from operating import ontology_tools as ot
 from operating import ontology_tools_sql as ts
 from operating import ontology_tools_table as tt
@@ -528,6 +529,89 @@ class TeamsRecords(Fixture, unittest.TestCase):
             self.assertNotIn("Chat topic", json.dumps(described))
         self.assertEqual(self.call({"describe": "TeamsChat"}, FULL)["sample"][
             "records_you_can_read"], 1)
+
+
+SCOPED_DOMAIN = dict(DOMAIN, object_types=DOMAIN["object_types"] + [
+    ev._type("PlannerTask", [("title", "text")], [("planner.tasks", "planner")],
+             display=["title"])])
+for _binding in SCOPED_DOMAIN["object_types"][-1]["bindings"]:
+    _binding["relation"] = _binding["id"]
+SCOPED = Actor("plx", frozenset({"scoped"}))
+
+
+def build_with_scoped_records(base=build):
+    """The fixture plus a Planner task (a non-business system's record) and two invoices
+    read out of mail, one of each of two mailboxes."""
+    s, ids = base()
+    obj(s, "PlannerTask", "planner.tasks", "p1", {"title": "Plan task"},
+        audience="meetings:plan:plan1", handle="planner-task://plan1/p1")
+    for box, number in (("mbx1", "MAIL-INV-1"), ("mbx2", "MAIL-INV-2")):
+        obj(s, "SalesInvoice", "portal.sage_oe_invoice_header", f"from-{box}",
+            {"invoice_number": number}, audience=f"mail:{box}",
+            handle=f"graph-mail://{box}/message/inv-{box}")
+    s.conn.commit()
+    return s, ids
+
+
+class ScopedFullReader(Fixture, unittest.TestCase):
+    """A full reader whose mail is scoped (Ricardo's, Stephen's
+    kind) keeps every full reader's record class in plx.sql (SharePoint list rows, Planner
+    tasks: ``access_classes.FULL_KEY`` through its unrestricted policy, though its gate is
+    the runtime's and not the people-exclusion set's), and of records read out of mail only
+    its mailboxes' (each such class names the record's own ``mail:`` key)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        here = sys.modules[__name__]
+        with mock.patch.object(here, "build", build_with_scoped_records), \
+                mock.patch.object(here, "SCHEMA", ot.SchemaView.from_documents([SCOPED_DOMAIN])):
+            super().setUpClass()
+
+    def base(self, owner=False):
+        """The scoped reader's policy: unrestricted (full record access), every business
+        and plan unit, and of mail only the mailbox ``mbx1`` (its reach)."""
+        from operating.pg.ontology_reader import PgStoreReader
+        from operating.pg.sqlite_compat import PgCompatConnection
+        conn = PgCompatConnection(self.dsn, link_guard=True)
+        self.addCleanup(conn.close)
+        reader = PgStoreReader(conn, ot.StoreReader(self.store.conn))
+        policy = ot.ReadPolicy(tenant="plx", audiences={
+            "api:*": {"scoped"}, "meetings:*": {"scoped"}, "mail:mbx1": {"scoped"}},
+            markings={"finance": {"scoped"}}, unrestricted=True)
+        return ot.OntologyTools(reader, policy, item_gate=lambda a, h: True,
+                                schema=ot.SchemaView.from_documents([SCOPED_DOMAIN]),
+                                grammar=None, contracts=ev.CONTRACTS, clock=lambda: ev.NOW)
+
+    def test_a_scoped_full_reader_keeps_list_and_planner_rows_and_its_mail_only(self):
+        decide(self.dsn, None)
+        # its gate is the runtime's (no exclusion tag: ``Fixture.call`` gives "" to anyone
+        # but FULL), its policy unrestricted: the full readers' classes all the same
+        self.assertEqual(self.rows("SELECT label FROM records WHERE type = "
+                                   "'SharePointListItem'", SCOPED), [["List row"]])
+        self.assertEqual(self.rows("SELECT label FROM records WHERE type = 'PlannerTask'",
+                                   SCOPED), [["Plan task"]])
+        self.assertEqual(self.rows("SELECT label FROM records WHERE handle LIKE "
+                                   "'graph-mail://%' ORDER BY 1", SCOPED), [["MAIL-INV-1"]])
+        # unrestricted no longer: no full reader's class, and no mail record either
+        import dataclasses
+        narrow = dataclasses.replace(self.base().policy, unrestricted=False)
+        with mock.patch.object(type(self), "base", lambda self_, owner=False: ot.OntologyTools(
+                ScopedFullReader.reader(self_), narrow, item_gate=lambda a, h: True,
+                schema=ot.SchemaView.from_documents([SCOPED_DOMAIN]), grammar=None,
+                contracts=ev.CONTRACTS, clock=lambda: ev.NOW)):
+            ts._DOOR.clear()
+            ts._GRANTS.clear()
+            self.assertEqual(self.rows("SELECT count(*) FROM records WHERE type IN "
+                                       "('SharePointListItem', 'PlannerTask') OR handle LIKE "
+                                       "'graph-mail://%'", SCOPED), [["0"]])
+
+    def reader(self):
+        from operating.pg.ontology_reader import PgStoreReader
+        from operating.pg.sqlite_compat import PgCompatConnection
+        conn = PgCompatConnection(self.dsn, link_guard=True)
+        self.addCleanup(conn.close)
+        return PgStoreReader(conn, ot.StoreReader(self.store.conn))
 
 
 PEOPLE_FIELDS = ("driver", "technician", "attendee", "organizer", "organiser", "participant",

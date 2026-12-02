@@ -2,6 +2,7 @@
 Weekly Review, Assist badge, Data Health/Trust, and Ops fixes."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
@@ -465,13 +466,27 @@ class O1TeamsSourceAndMemoryFixTests(unittest.TestCase):
         captured: dict = {}
         stored_handle = "teams-chat://19%3Afd611bccbd304dec9a785d32971ac96a%40thread.v2/1795773366808@c7f46f0e7f4f3f3b-642465"
 
+        rishi = json.dumps({"id": "rishi-oid", "display_name": "Rishi"})
+        at = datetime(2026, 11, 27, 9, 56, 6, tzinfo=timezone.utc)
+        sec = timedelta(seconds=1)
+        # the chat around it: three links Rishi posted seconds before (walk 12-01), then someone else
+        chat = [(f"{stored_handle[:-6]}{n}", rishi, at - k * sec, text) for n, k, text in (
+            ("01", 30, "https://portal.research.lu.se/en/publications/searchable-encrypted"),
+            ("02", 28, "Encryption - AWS Prescriptive Guidance"),
+            ("03", 10, "Cryptographic Storage - OWASP Cheat Sheet Series"))] + [
+            (stored_handle, rishi, at, "Alex Morgan - Kindly go through these"),
+            (stored_handle[:-6] + "05", json.dumps({"id": "alex-oid"}), at + 20 * sec, "Will do")]
+
         class FakeConn:
             def execute(self, sql, params):
+                if "chat = %s" in sql:                      # the sender's turn (``message_turn``)
+                    return SimpleNamespace(fetchall=lambda: list(chat))
+                if "handle = ANY" in sql:
+                    return SimpleNamespace(fetchall=lambda: [(stored_handle, "19:fd61@thread.v2", rishi, at)])
                 captured["sql"] = sql
                 captured["params"] = dict(params)
                 return SimpleNamespace(fetchone=lambda: (
-                    None, "Team chat", "Rishi", None,
-                    datetime(2026, 11, 27, 9, 56, 6, tzinfo=timezone.utc),
+                    None, "Team chat", "Rishi", None, at,
                     "Alex Morgan - Kindly go through these",
                     ["Rishi", "Alex Morgan"], "group", stored_handle,
                 ))
@@ -497,6 +512,10 @@ class O1TeamsSourceAndMemoryFixTests(unittest.TestCase):
         self.assertIsNotNone(sv)
         self.assertEqual(sv.title, "Team chat")
         self.assertIn("Kindly go through these", sv.text or "")
+        self.assertIn("OWASP Cheat Sheet", sv.text or "")                 # the links "these" points at
+        self.assertEqual([t.text[:10] for t in sv.turn],
+                         ["https://po", "Encryption", "Cryptograp", "Alex Morga"])
+        self.assertNotIn("Will do", sv.text or "")                         # another person's message
         self.assertEqual(
             captured["params"]["cb"],
             "teams-chat://19%3Afd611bccbd304dec9a785d32971ac96a%40thread.v2/1795773366808",

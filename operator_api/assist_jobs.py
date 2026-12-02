@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import re
 from datetime import datetime
 from typing import Any, Callable, Mapping, Optional
@@ -31,11 +32,22 @@ from .errors import UserFacing
 
 LOG = logging.getLogger(__name__)
 _ERR = {401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}, 409: {"model": m.ErrorResponse},
-        422: {"model": m.ErrorResponse}}
-ALLOWED_EDIT_FIELDS = frozenset({"body", "subject", "to", "cc"})
+        422: {"model": m.ErrorResponse}, 428: {"model": m.ErrorResponse}}
+ALLOWED_MESSAGE_EDIT_FIELDS = frozenset({"body", "subject", "to", "cc"})
+ALLOWED_LINE_ARRAY_FIELDS = frozenset({"lines", "salesQuoteLines", "purchaseOrderLines", "salesOrderLines"})
+ALLOWED_PRICING_EDIT_FIELDS = frozenset({"currencyCode", "fx_rate", "fx_source", "fx_date"})
+ALLOWED_EDIT_FIELDS = ALLOWED_MESSAGE_EDIT_FIELDS | ALLOWED_LINE_ARRAY_FIELDS | ALLOWED_PRICING_EDIT_FIELDS
+_ALLOWED_LINE_KEYS = frozenset({
+    "item", "lineObjectNumber", "itemId", "description", "packaging_note",
+    "quantity", "unit_cost_cad", "unit_price", "unitPrice", "directUnitCost",
+    "currency", "unitOfMeasureCode", "discountPercent", "expectedReceiptDate",
+    "shipmentDate", "lineType", "locationId",
+})
+_LINE_NUMERIC_KEYS = frozenset({"quantity", "unit_cost_cad", "unit_price", "unitPrice", "directUnitCost", "discountPercent"})
 _RECIPIENT_FIELDS = frozenset({"to", "cc"})
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
 _ANGLED_EMAIL_RE = re.compile(r"<\s*([^<>\s]+@[^<>\s]+\.[^<>\s]+)\s*>")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _BRACKET_JOB_META_RE = re.compile(r"\s*\[Prepare all required[^\]]*\]", re.IGNORECASE)
 
 
@@ -48,10 +60,11 @@ class AssistJobRequestBody(m.AssistJobRequest):
 
 
 class AssistJobDecisionBody(m.AssistJobDecision):
-    """Decision on one piece; message edits allow ``to``, ``cc``, ``subject``, and ``body``."""
-    edits: dict[str, dict[str, str | list[str]]] = Field(
+    """Decision on one piece; edits allow message fields (``to``, ``cc``, ``subject``, ``body``)
+    and structured Quote/PO/Sales Order draft line & FX fields."""
+    edits: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
-        description="Change index -> field -> the person's value (to, cc, subject, body).",
+        description="Change index -> field -> the person's value (to, cc, subject, body, lines, fx_rate, fx_source, fx_date, currencyCode).",
     )
 
 _URI_LABELS: dict[str, str] = {
@@ -294,18 +307,65 @@ def _parse_recipients(raw: Any, *, allow_empty: bool) -> list[str]:
     return out
 
 
+def _normalize_line_items(raw: Any) -> list[dict[str, Any]]:
+    """Validate and sanitize edited Quote/PO/Sales Order line items."""
+    if not isinstance(raw, list) or len(raw) == 0 or len(raw) > 100:
+        raise UserFacing("invalid_request", "Provide between 1 and 100 structured line items.", 422)
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            raise UserFacing("invalid_request", "Each line item must be an object.", 422)
+        if set(entry) - _ALLOWED_LINE_KEYS:
+            raise UserFacing("invalid_request", "One or more line-item fields are not editable here.", 422)
+        clean: dict[str, Any] = {}
+        for k, v in entry.items():
+            if v is None:
+                continue
+            if k in _LINE_NUMERIC_KEYS:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise UserFacing("invalid_request", f"Line field {k} must be a number.", 422)
+                num = float(v)
+                if not math.isfinite(num) or num < 0:
+                    raise UserFacing("invalid_request", f"Line field {k} must be a non-negative number.", 422)
+                clean[k] = round(num, 6)
+            else:
+                if not isinstance(v, str):
+                    raise UserFacing("invalid_request", f"Line field {k} must be text.", 422)
+                clean[k] = v.strip()[:400]
+        out.append(clean)
+    return out
+
+
 def _normalize_edit_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and normalize one proposal's edited fields (``to``, ``cc``, ``subject``, ``body``)."""
+    """Validate and normalize one proposal's edited fields (message fields and structured
+    Quote/PO/Sales Order line & FX fields)."""
     if set(fields) - ALLOWED_EDIT_FIELDS:
         raise UserFacing(
             "invalid_request",
-            "Only a message's recipients (to, cc), subject, and body can be edited here.",
+            "Only message fields (to, cc, subject, body) or structured Quote/PO line and FX fields can be edited here.",
             422,
         )
     normalized: dict[str, Any] = {}
     for field, value in fields.items():
         if field in _RECIPIENT_FIELDS:
             normalized[field] = _parse_recipients(value, allow_empty=(field == "cc"))
+        elif field in ALLOWED_LINE_ARRAY_FIELDS:
+            normalized[field] = _normalize_line_items(value)
+        elif field == "fx_rate":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise UserFacing("invalid_request", "FX rate must be a positive number.", 422)
+            rate = float(value)
+            if not math.isfinite(rate) or rate <= 0:
+                raise UserFacing("invalid_request", "FX rate must be a positive number.", 422)
+            normalized[field] = round(rate, 6)
+        elif field == "currencyCode":
+            if not isinstance(value, str) or not _CURRENCY_RE.match(value.strip().upper()):
+                raise UserFacing("invalid_request", "Currency code must be a 3-letter ISO code (e.g. USD or CAD).", 422)
+            normalized[field] = value.strip().upper()
+        elif field in ("fx_source", "fx_date"):
+            if not isinstance(value, str):
+                raise UserFacing("invalid_request", f"{field} must be text.", 422)
+            normalized[field] = value.strip()[:160]
         else:
             if not isinstance(value, str):
                 raise UserFacing("invalid_request", f"A message's {field} must be text.", 422)
@@ -313,9 +373,37 @@ def _normalize_edit_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _apply_edits_to_change(change: dict[str, Any], fields: Mapping[str, Any]) -> None:
+_BC_LINE_KEYS = frozenset({
+    "lineType", "itemId", "lineObjectNumber", "description", "quantity",
+    "unitPrice", "directUnitCost", "unitOfMeasureCode", "locationId",
+    "expectedReceiptDate", "shipmentDate", "discountPercent",
+})
+_BC_DECIMAL_LINE_KEYS = frozenset({"quantity", "unitPrice", "directUnitCost", "discountPercent"})
+
+
+def _fmt_bc_decimal(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        text = f"{value:.6f}".rstrip("0").rstrip(".")
+        return text or "0"
+    return str(value)
+
+
+def _apply_edits_to_change(
+    change: dict[str, Any],
+    fields: Mapping[str, Any],
+    *,
+    bc_strict: bool = False,
+    arguments: Optional[dict[str, Any]] = None,
+) -> None:
     """Apply stored piece edits to a proposal's ``arguments.change`` dict, normalizing ``to``/``cc``
-    to lists of addresses."""
+    to lists of addresses. When ``bc_strict=True`` (for Business Central write preparation), BC line
+    items keep only BC-writable fields with exact decimal text and commercial FX/cost metadata is
+    preserved under ``arguments['pricing_context']``."""
+    pricing_ctx: dict[str, Any] = {}
     for field, value in fields.items():
         if field in _RECIPIENT_FIELDS and isinstance(value, str):
             parts = [p.strip() for p in re.split(r"[,;\n]+", value) if p.strip()]
@@ -324,8 +412,32 @@ def _apply_edits_to_change(change: dict[str, Any], fields: Mapping[str, Any]) ->
                 angled = _ANGLED_EMAIL_RE.search(p)
                 parsed.append(angled.group(1).strip() if angled else p)
             change[field] = parsed
+        elif bc_strict and field in ("fx_rate", "fx_source", "fx_date"):
+            pricing_ctx[field] = value
+        elif bc_strict and field in ALLOWED_LINE_ARRAY_FIELDS and isinstance(value, list):
+            bc_lines: list[dict[str, Any]] = []
+            line_meta: list[dict[str, Any]] = []
+            for raw_line in value:
+                if not isinstance(raw_line, Mapping):
+                    continue
+                bc_line: dict[str, Any] = {}
+                for k, v in raw_line.items():
+                    if k not in _BC_LINE_KEYS or v in (None, ""):
+                        continue
+                    bc_line[k] = _fmt_bc_decimal(v) if k in _BC_DECIMAL_LINE_KEYS else v
+                bc_lines.append(bc_line)
+                meta = {k: raw_line[k] for k in ("packaging_note", "unit_cost_cad", "currency") if k in raw_line}
+                if meta:
+                    line_meta.append(meta)
+            # BC write_intents._check_payload expects ``lines`` on create operations.
+            target_key = "lines" if "lines" in change else next((k for k in ALLOWED_LINE_ARRAY_FIELDS if k in change), "lines")
+            change[target_key] = bc_lines
+            if line_meta:
+                pricing_ctx["lines"] = line_meta
         else:
             change[field] = value
+    if bc_strict and pricing_ctx and isinstance(arguments, dict):
+        arguments.setdefault("pricing_context", {}).update(pricing_ctx)
 
 
 def _mask_options(value: Any, mask: Callable[[str], str]) -> Any:
@@ -336,6 +448,20 @@ def _mask_options(value: Any, mask: Callable[[str], str]) -> Any:
     if isinstance(value, list):
         return [_mask_options(v, mask) for v in value]
     return value
+
+
+def _shown_premise(said: Any) -> Optional[m.AssistPremise]:
+    if not isinstance(said, Mapping):
+        return None
+    return m.AssistPremise(
+        status=said.get("status", "unchecked"), checked_at=str(said.get("checked_at") or ""),
+        reason=str(said.get("reason") or ""),
+        changed=[m.AssistPremiseChange(
+            record_id=str(c.get("record_id") or ""), type=str(c.get("type") or ""), label=str(c.get("label") or ""),
+            changed_at=c.get("changed_at"),
+            fields=[m.AssistPremiseField(name=str(f.get("name") or ""), before=f.get("before"), after=f.get("after"),
+                                         shown=bool(f.get("shown"))) for f in c.get("fields") or []])
+            for c in said.get("changed") or []])
 
 
 def shown(job: Mapping[str, Any]) -> m.AssistJob:
@@ -367,7 +493,9 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
             unread_reads=_clean_unread_reads(p.get("unread_reads")), planned_records=p.get("planned_records") or [],
             decision=p.get("decision", ""), edited_text=p.get("edited_text", ""),
             prepared_ids={str(k): v for k, v in (p.get("prepared_ids") or {}).items()},
-            changes_over_limit=over, usd=p.get("usd")))
+            prepared_missing=[str(x) for x in p.get("prepared_missing") or []],
+            changes_over_limit=over, usd=p.get("usd"),
+            premise=_shown_premise(p.get("premise"))))
     fallbacks = [fb for fb in (clean_fallback(f) for f in job.get("fallbacks") or ()) if fb]
     checklist = [m.AssistJobChecklistItem(text=strip_internal_uris(c.get("text", "")), piece=c.get("piece"))
                  for c in job["checklist"]]
@@ -379,7 +507,67 @@ def shown(job: Mapping[str, Any]) -> m.AssistJob:
         found=strip_internal_uris(job["found"]), not_found=strip_internal_uris(job["not_found"]),
         nothing=strip_internal_uris(job["nothing"]), planned=job["planned"], unread=job["unread"],
         fallbacks=fallbacks, unread_reads=_clean_unread_reads(job.get("unread_reads")),
-        plan_reads=[str(x) for x in job["plan_reads"]], pieces=pieces, usd=job["usd"])
+        plan_reads=[str(x) for x in job["plan_reads"]], pieces=pieces, usd=job["usd"],
+        from_item=job.get("from_item"))
+
+
+def _held(backend: Any, reader: Reader) -> Optional[frozenset[str]]:
+    """The reader's markings (their grant), read through the reads pool; None when there is no grant."""
+    def job(view: Any) -> Optional[frozenset[str]]:
+        grant = getattr(getattr(view, "access", None), "grant", None)
+        if grant is None:
+            return None
+        with view._request():
+            return frozenset(grant()[1])
+    return backend.reads.run(reader, job, timeout=60)
+
+
+def recheck(backend: Any, reader: Reader, pg: Any, jobs: list[dict[str, Any]]) -> None:
+    """Every prepared piece re-checked against the records it cites (``operating.premise``) each time it is
+    listed or opened: a piece a cited record moved under is ``outdated`` (never Ready), with what changed; a
+    check that could not run says so on the piece (``premise.status`` unchecked) and leaves it as it was."""
+    from operating import premise
+    from operating.assist_job import _extract_reads_from_trace
+    items: dict[tuple[str, int], tuple[list[str], Any]] = {}
+    for job in jobs:
+        for p in job["pieces"]:
+            if p.get("status") == "prepared":
+                cited = premise.cited_records([
+                    p.get("planned_records") or [], _extract_reads_from_trace(p.get("reads") or [], p.get("tool_reads") or []),
+                    p.get("proposals") or [], p.get("todos") or [], p.get("ask") or {}])
+                items[(job["job_id"], int(p["n"]))] = (cited, p.get("at"))
+    if not items:
+        return
+    got = premise.check(pg, items, held=lambda: _held(backend, reader))
+    for job in jobs:
+        for p in job["pieces"]:
+            said = got.get((job["job_id"], int(p["n"])))
+            if said is not None:
+                p["premise"] = said
+                if said["status"] == "changed":
+                    p["status"] = "outdated"
+
+
+def prepared_known(backend: Any, reader: Reader, jobs: list[dict[str, Any]]) -> None:
+    """Each piece's prepared changes as the desk holds them: an id the reader's desk does not hold (a
+    prepare logged by another server's state, walk 12-01: a green "Prepared" badge and a 404 card) is
+    taken off ``prepared_ids`` and named in ``prepared_missing``, so the change is prepared again on review.
+    A desk that cannot be read leaves the pieces as they are (logged)."""
+    ids = {pid for job in jobs for p in job["pieces"] for pid in (p.get("prepared_ids") or {}).values()}
+    if not ids:
+        return
+    try:
+        desk, person = backend._pw_desk(reader), backend._pw_person(reader)
+        held = {c["prepared_id"] for c in desk.mine(person, open_only=False)}
+    except Exception as exc:  # noqa: BLE001 - not known: the pieces keep their ids, said in the log
+        LOG.warning("assist jobs: prepared changes not checked against the desk (%s)", type(exc).__name__)
+        return
+    for job in jobs:
+        for p in job["pieces"]:
+            gone = {i: pid for i, pid in (p.get("prepared_ids") or {}).items() if pid not in held}
+            if gone:
+                p["prepared_ids"] = {i: pid for i, pid in p["prepared_ids"].items() if i not in gone}
+                p["prepared_missing"] = sorted(gone.values())
 
 
 def _job(backend: Any, reader: Reader, job_id: str) -> dict[str, Any]:
@@ -390,15 +578,17 @@ def _job(backend: Any, reader: Reader, job_id: str) -> dict[str, Any]:
     try:
         with pool.connection() as pg:
             rows = aj.rows_of(pg, job_id)
+            if rows and rows[0]["person"] == _person(backend, reader):   # another person's job is not found
+                job = aj.fold(rows)
+                recheck(backend, reader, pg, [job])
+                prepared_known(backend, reader, [job])
+                return job
     except Exception as exc:  # noqa: BLE001 - missing 0082 migration surfaced cleanly
         if _is_missing_table(exc):
             LOG.info("assist jobs: assist.job_log missing (%s)", exc)
             raise UserFacing("action_refused", "Jobs are not ready on this server yet (migration 0082 pending).", 409) from None
         raise
-    person = _person(backend, reader)
-    if not rows or rows[0]["person"] != person:      # another person's job is not found
-        raise UserFacing("not_found", "That job is not on your list.", 404)
-    return aj.fold(rows)
+    raise UserFacing("not_found", "That job is not on your list.", 404)   # none, or another person's
 
 
 def _append(backend: Any, job_id: str, person: str, what: str, detail: Mapping[str, Any]) -> None:
@@ -417,6 +607,39 @@ def _append(backend: Any, job_id: str, person: str, what: str, detail: Mapping[s
         raise
 
 
+def _listed_card(backend: Any, reader: Reader, item_id: str) -> str:
+    """The card a job is started from, only when it is on the reader's own list as the list shows it
+    (else 404, as for a card that does not exist): a job never claims a card the reader cannot see."""
+    from . import assist_routes
+    if str(item_id).startswith("ap_"):
+        if not any(i.item_id == item_id for i in backend._prepared_read(reader).items):
+            raise UserFacing("not_found", "That item is not on your list.", 404)
+        return item_id
+    got = assist_routes.matters_list(backend, reader, all_ages=True, include_queue=False, matter_id=item_id)
+    if not any(i.item_id == item_id for i in got.items):
+        raise UserFacing("not_found", "That item is not on your list.", 404)
+    return item_id
+
+
+def request_job(backend: Any, reader: Reader, text: str, options: Optional[Mapping[str, Any]] = None,
+                from_item: Optional[str] = None) -> str:
+    """Log one job as ``reader`` (a ``requested`` row; the worker takes it from there) and return its
+    id. The caller holds the reader's confirm (a job runs the model at a cost)."""
+    from operating import assist_job as aj
+    from operating.card_text import mask_served
+    if _pool(backend) is None:
+        raise UserFacing("action_refused", "Jobs are not available here.", 409)
+    person = _person(backend, reader)
+    job_id = aj.new_job_id()
+    detail: dict[str, Any] = {"text": mask_served(" ".join(str(text or "").split()))}
+    if options:
+        detail["options"] = _mask_options(dict(options), mask_served)
+    if from_item:
+        detail["from_item"] = _listed_card(backend, reader, from_item)
+    _append(backend, job_id, person, "requested", detail)
+    return job_id
+
+
 def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
 
     @app.get("/api/assist/jobs", response_model=m.AssistJobs, tags=["actions"],
@@ -431,6 +654,8 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         try:
             with pool.connection() as pg:
                 folded = aj.jobs_of(pg, [person], recent=None)
+                recheck(backend, who, pg, folded)
+            prepared_known(backend, who, folded)
         except Exception as exc:  # noqa: BLE001 - missing 0082 migration returns not_run instead of 500
             if _is_missing_table(exc):
                 LOG.info("assist jobs: assist.job_log missing (%s)", exc)
@@ -442,21 +667,25 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     @app.post("/api/assist/jobs", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
     def job_request(body: AssistJobRequestBody, who: Reader = Depends(reader)) -> m.AssistJob:
         """Hand Assist a whole job. It plans, reads and prepares every piece; nothing is sent or written."""
-        from operating import assist_job as aj
-        from operating.card_text import mask_served
         pool = _pool(backend)
         if pool is None:
             raise UserFacing("action_refused", "Jobs are not available here.", 409)
-        person = _person(backend, who)
         text = " ".join(body.text.split())
         if not text:
             raise UserFacing("invalid_request", "Say what the job is.", 422)
-        job_id = aj.new_job_id()
-        detail: dict[str, Any] = {"text": mask_served(text)}
-        if body.options:
-            detail["options"] = _mask_options(body.options, mask_served)
-        _append(backend, job_id, person, "requested", detail)
+        if not body.confirmed:      # walk 12-01: "Review pricing" started a paid job with no confirm
+            raise UserFacing("confirm_required", "Starting an Assist job runs the model at a cost. Confirm "
+                             "to start it.", 428)
+        job_id = request_job(backend, who, text, body.options, body.from_item)
         return shown(_job(backend, who, job_id))
+
+    @app.get("/api/assist/jobs/{job_id}/pieces/{n}/evidence", response_model=m.CardEvidence, tags=["actions"],
+             responses=_ERR)
+    def piece_evidence(job_id: str, n: int, who: Reader = Depends(reader)) -> m.CardEvidence:
+        """Why and evidence for one piece of your own job: each source it stands on, opened as you,
+        with the line that bears on it and a link into the original (the card evidence of an item)."""
+        from . import card_evidence
+        return card_evidence.for_piece(backend, who, _job(backend, who, job_id), n)
 
     @app.post("/api/assist/jobs/{job_id}/stop", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
     def job_stop(job_id: str, who: Reader = Depends(reader)) -> m.AssistJob:
@@ -501,6 +730,11 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         from operating import prepared_writes as pw
         job = _job(backend, who, job_id)
         piece = piece_of(job, n)
+        if piece.get("status") == "outdated" and not (piece.get("prepared_ids") or {}).get(index):
+            moved = ", ".join(c.get("label") or c.get("record_id") or "a record"
+                              for c in (piece.get("premise") or {}).get("changed") or [])
+            raise UserFacing("action_refused", f"The records this change rests on changed after it was prepared "
+                             f"({moved}). Run the job again to prepare it from what they say now.", 409)
         raw_proposals = list(piece.get("proposals") or ())
         proposals = ajobs.kept(raw_proposals)
         if index >= ajobs.MOST and index < len(raw_proposals):
@@ -523,7 +757,13 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         proposal = copy.deepcopy(proposals[index])
         piece_edits = (piece.get("edits") or {}).get(str(index)) or {}
         if isinstance(piece_edits, Mapping) and piece_edits:
-            _apply_edits_to_change(proposal["arguments"].setdefault("change", {}), piece_edits)
+            is_bc = str(proposal.get("arguments", {}).get("system") or "").strip().lower() == "bc"
+            _apply_edits_to_change(
+                proposal["arguments"].setdefault("change", {}),
+                piece_edits,
+                bc_strict=is_bc,
+                arguments=proposal["arguments"],
+            )
         pid = backend.prepare_proposal(who, proposal, origin="assist_job", citations=[
             r for r in (piece.get("reads") or []) if isinstance(r, str)])
         _append(backend, job_id, job["person"], "prepared", {"piece": n, "index": index, "prepared_id": pid})

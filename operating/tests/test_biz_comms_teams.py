@@ -715,7 +715,7 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
             pg.execute("CREATE TABLE IF NOT EXISTS biz.emails (handle text, sender text, "
                        "subject text)")   # the list view reads both comms tables when both exist
             for name in ("0062_assist_readings.sql", "0063_assist_work.sql", "0065_assist_api.sql",
-                         "0073_assist_items_view_columns.sql"):
+                         "0073_assist_items_view_columns.sql", "0100_assist_readings_several.sql"):
                 pg.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
             # two more views of different shapes, one on the other
             pg.execute("CREATE VIEW assist.t_low WITH (security_barrier = true) AS "

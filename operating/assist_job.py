@@ -53,19 +53,28 @@ PLAN_TASK = """You are {person}'s assistant at PLX. It is {when} now.
 "{job}"
 
 Plan it. Read across every system {person} has permission to see (plx.sql, plx.search, plx.open,
-plx.precedents across mail, Teams chats, ERP/BC, Portal, SharePoint, Planner, Calendar, and past precedents)
-and use plx.read_web_link to open and read any public HTTP/HTTPS URLs, articles, papers, technical
-guidance, or supplier links referenced in emails, Teams chats, or the job request. Find every record,
-thread, link, and person the job covers, all of them, not the first few; a later message or record may
-show a part is already handled. Do not punt with "only titles and links are in the records" or "I didn't open the PDF/attachment":
-open every relevant email attachment (`attachments` returned by `plx.open` or listed in the `attachments`
-SQL view), SharePoint file (`shared_files`), and linked public web page (`plx.read_web_link`) directly
-so the plan and pieces deliver a genuinely useful answer, summary, or draft. Then answer with the pieces
-{person} would hand over, each one finished unit of work: one message to one recipient (or one thread),
-one change in one system, one question only {person} can answer, or one set of notes (for example a
-meeting's preparation). Group what a person would do in one go (one email to a supplier listing its late
-orders is one piece). Each piece's "instruction" says what to prepare and names the records and public
-URLs it rests on exactly as you read them (handles, numbers, and links) with the facts that matter.
+plx.read_document, plx.precedents across mail, Teams chats, ERP/BC, Portal, SharePoint, Planner,
+Calendar, and past precedents) and use plx.read_web_link to open and read any public HTTP/HTTPS URLs,
+articles, papers, technical guidance, or supplier links referenced in emails, Teams chats, or the job
+request. Find every record, thread, link, and person the job covers, all of them, not the first few;
+a later message or record may show a part is already handled. Do not punt with "only titles and links
+are in the records", "I didn't open the PDF/attachment", or "please send me that workbook": open every
+relevant email attachment (`attachments` returned by `plx.open` with short `ref`s, or listed in the
+`attachments` SQL view), SharePoint file (`shared_files` / `sharepoint_files`), and linked public web
+page (`plx.read_web_link`) directly. For multi-tab Excel workbooks, truncated PDFs, or captured image
+attachments (`.png`/`.jpg` with no stored text), call `plx.read_document` (accepts the same `ref` or
+`citation`) to inspect every sheet, query/sum full tables (`table: true`), or run on-demand local OCR
+on images. When ERP records span multiple `source_systems` (`bc`, `portal`, `sage`, `filemaker`),
+treat Business Central (`bc`) as the canonical active ERP for unit costs, list prices, stock, and open
+transactions; cite legacy FileMaker/Sage values explicitly only when BC lacks the item or to flag a
+material variance (>5%). For FX conversions (such as CAD/USD), pull the rate from ERP, invoices, or
+pricing sheets read in this session and cite the exact rate, source, and date; never assume or invent
+an unverified FX rate. Then answer with the pieces {person} would hand over, each one finished unit of
+work: one message to one recipient (or one thread), one change in one system, one question only
+{person} can answer, or one set of notes (for example a meeting's preparation). Group what a person
+would do in one go (one email to a supplier listing its late orders is one piece). Each piece's
+"instruction" says what to prepare and names the records and public URLs it rests on exactly as you
+read them (handles, numbers, and links) with the facts that matter.
 "checklist" lists the steps that are {person}'s own (a call, a check, a dated follow-up), each with the
 number of the piece it belongs to or null. "found" says what you looked at (counts). "not_found" says
 what you looked for and could not find, and any source you could not read. When the job needs nothing,
@@ -97,11 +106,18 @@ sharepoint: file_upload/upload_document/create_folder/list_item_create/list_item
 mc: task_note) with exact target IDs and current field values in "prior" read from the records; what only {person}
 can decide goes as "ask" with its real choices; work in a read-only system (FileMaker, Sage) goes as a to-do.
 Read the records yourself before you write: every fact comes from a read. You can and should read freely
-across all systems {person} has permission to see (plx.sql, plx.search, plx.open, plx.precedents across mail,
-Teams, ERP/BC, Portal, SharePoint, Planner, Calendar, and past precedents) and call plx.read_web_link to open
-and read any public HTTP/HTTPS URLs, articles, papers, technical guidance, or supplier links referenced in
-emails, Teams chats, or this piece. Do not punt with "only titles and links are in the records": read the
-linked pages and records directly to write a genuinely useful, substantive answer, summary, or draft.
+across all systems {person} has permission to see (plx.sql, plx.search, plx.open, plx.read_document,
+plx.precedents across mail, Teams, ERP/BC, Portal, SharePoint, Planner, Calendar, and past precedents)
+and call plx.read_web_link to open and read any public HTTP/HTTPS URLs, articles, papers, technical
+guidance, or supplier links referenced in emails, Teams chats, or this piece. Open relevant email
+attachments (`attachments` returned by `plx.open` with short `ref`s, or listed in the `attachments`
+SQL view) and SharePoint files BEFORE drafting; for multi-tab Excel workbooks, truncated PDFs, or
+captured image attachments (`.png`/`.jpg` with no stored text), call `plx.read_document` (same `ref`
+or `citation`) to list sheets, query full tables (`table: true`), or run on-demand local OCR. Never
+punt with "only titles and links are in the records", "I didn't open the PDF/attachment", or "please
+send me that workbook". Treat Business Central (`bc`) as the canonical active ERP over Portal, Sage,
+and FileMaker (noting any >5% legacy variance explicitly), and cite the exact source and date for any
+FX conversion rate (never assume or invent an unverified FX rate).
 For Teams chats, read full messages (including `said`, `chat`, `sender`, `created_at`) from `biz.teams_messages`
 and for emails read full text (`said`, `sender`, `subject`, `to_addresses`) from `biz.emails`."""
 
@@ -156,6 +172,19 @@ def jobs_of(pg: Any, person_ids: Sequence[str], recent: int = 20) -> list[dict[s
     return [fold(by[i]) for i in ids]
 
 
+def states_of(pg: Any, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Each job's folded state by id (``job_ids`` that have no request row are absent)."""
+    ids = sorted({str(j) for j in job_ids if j})
+    if not ids:
+        return {}
+    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail FROM {TABLE} WHERE job_id = ANY(%s) "
+                     "ORDER BY seq", (ids,))
+    by: dict[str, list[dict[str, Any]]] = {}
+    for r in cur.fetchall():
+        by.setdefault(r[1], []).append(dict(zip(("seq", "job_id", "person", "at", "what", "detail"), r)))
+    return {i: fold(rows) for i, rows in by.items() if any(r["what"] == "requested" for r in rows)}
+
+
 def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """A job's state from its rows (nothing is updated: the newest row of each kind decides)."""
     first = next((r for r in rows if r["what"] == "requested"), None)
@@ -165,7 +194,8 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "job_id": first["job_id"], "person": first["person"], "text": first["detail"].get("text", ""),
         "requested_at": first["at"], "status": "queued", "reason": "", "message": "", "progress": "",
         "summary": "", "checklist": [], "found": "", "not_found": "", "nothing": "", "plan_reads": [],
-        "unread": [], "fallbacks": [], "unread_reads": [], "pieces": [], "planned": 0, "usd": None, "stop_asked": False}
+        "unread": [], "fallbacks": [], "unread_reads": [], "pieces": [], "planned": 0, "usd": None, "stop_asked": False,
+        "from_item": str(first["detail"].get("from_item") or "") or None}
     pieces: dict[int, dict[str, Any]] = {}
     decided: dict[int, dict[str, Any]] = {}
     prepared: dict[tuple[int, int], str] = {}
@@ -183,12 +213,12 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                       "unread_reads"):
                 out[k] = d.get(k, out[k])
             out["planned"] = int(d.get("pieces") or 0)
-            if d.get("usd") is not None:
+            if d.get("usd") is not None and "repairs" not in d:
                 spent += float(d["usd"])
                 seen_cost = True
         elif w == "piece":
-            pieces[int(d["n"])] = {**d, "at": r["at"]}
-            if d.get("usd") is not None:
+            pieces[int(d["n"])] = {**d, "at": d.get("prepared_at") or r["at"]}   # a repair keeps the piece's time
+            if d.get("usd") is not None and "repairs" not in d:
                 spent += float(d["usd"])
                 seen_cost = True
         elif w == "decided":
@@ -223,6 +253,69 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         out["pieces"].append(p)
     out["usd"] = round(spent, 4) if seen_cost else None
     return out
+
+
+# ----------------------------------------------------------------------------- short refs kept before 12-02
+
+# where each kind of handle a ref can name is kept (``open_refs.SCHEMES``; ``original`` refs name files the
+# capture store keeps, not a table: they stay unresolved and are said)
+REF_TABLES = {"graph-mail": ("biz.emails", "biz.attachments"), "teams-chat": ("biz.teams_messages",),
+              "teams-channel": ("biz.teams_messages",), "sharepoint": ("biz.sharepoint_files",),
+              "calendar-event": ("biz.meetings",), "meeting-transcript": ("biz.meeting_transcripts",)}
+
+
+def _iso_at(at: Any) -> str:
+    return at.isoformat() if isinstance(at, dt.datetime) else str(at or "")
+
+
+def repair_refs(pg: Any, handles_pg: Any = None, *, apply: bool = False) -> dict[str, Any]:
+    """Jobs logged before refs were resolved (``_with_handles``) name sources by the session's short refs,
+    which open nothing now. A ref is its handle's hash (``open_refs.short``), so the handles it can name are
+    hashed from the tables that keep them (``handles_pg``: a standby will do) until every ref is found. For
+    each job's newest ``planned`` row and newest row per piece that holds a ref, a row restating it with
+    the handles (``repairs``: the seq it restates; ``fold`` counts its cost once) is appended when ``apply``.
+    Returns what was found and what was not, by ref."""
+    from operating import open_refs
+    rows = pg.execute(f"SELECT seq, job_id, person, what, detail, at FROM {TABLE} WHERE what IN ('planned', 'piece') "
+                      "ORDER BY seq").fetchall()
+    newest: dict[tuple[str, str, int], tuple[int, str, str, dict[str, Any], Any]] = {}
+    for seq, job_id, person, what, detail, at in rows:
+        n = int(detail.get("n") or 0) if what == "piece" else 0
+        newest[(job_id, what, n)] = (seq, person, what, detail, at)
+    stale = {key: row for key, row in newest.items()
+             if open_refs._REF_IN_TEXT.search(json.dumps(row[3])) and "repairs" not in row[3]}
+    wanted = {ref for row in stale.values() for ref in open_refs._REF_IN_TEXT.findall(json.dumps(row[3]))}
+    found: dict[str, str] = {}
+    for scheme in sorted({ref.split("://", 1)[0] for ref in wanted}):
+        mine = {ref for ref in wanted if ref.startswith(scheme + "://")}
+        for table in REF_TABLES.get(scheme, ()):
+            if mine <= set(found):
+                break
+            conn = handles_pg or pg
+            with conn.transaction(), conn.cursor(name=f"refs_{scheme.replace('-', '_')}") as cur:
+                cur.itersize = 20000
+                cur.execute(f"SELECT handle FROM {table} WHERE handle LIKE %s", (scheme + "://%",))
+                for (handle,) in cur:
+                    ref = open_refs.short(handle)
+                    if ref in mine:
+                        found[ref] = handle
+    appended = 0
+    for (job_id, what, _n), (seq, person, _w, detail, at) in sorted(stale.items(), key=lambda kv: kv[1][0]):
+        unknown: list[str] = []
+        fixed = open_refs.resolved(detail, found, unknown)
+        if fixed == detail:
+            continue
+        if what == "piece" and isinstance(fixed.get("records_unread"), list):
+            fixed["records_unread"] = unverified(fixed.get("planned_records") or [], fixed.get("reads") or [],
+                                                 fixed.get("tool_reads") or [])
+        fixed = {**fixed, "repairs": seq, "prepared_at": _iso_at(at),
+                 **_refs_unresolved(unknown, f"repair of {job_id} row {seq}")}
+        if apply:
+            append(pg, job_id, person, what, fixed)
+        appended += 1
+    missing = sorted(wanted - set(found))
+    return {"rows_with_refs": len(stale), "refs": len(wanted), "resolved": len(found), "unresolved": missing,
+            "rows_restated": appended, "applied": apply}
 
 
 # ----------------------------------------------------------------------------- stop
@@ -461,6 +554,23 @@ def _canonicalize_and_check_proposals(
     return checked, warnings
 
 
+def _with_handles(value: Any, trace: Mapping[str, Any], unknown: list[str]) -> Any:
+    """``value`` with each short ref its session's results showed written as the full handle
+    (``open_refs.resolved``); a ref none of them showed is appended to ``unknown``."""
+    from operating import open_refs
+    return open_refs.resolved(value, trace.get("refs") or {}, unknown)
+
+
+def _refs_unresolved(unknown: Sequence[str], where: str) -> dict[str, Any]:
+    """The refs a session wrote that none of its results showed: logged and kept on the row (the
+    chain of custody names them unavailable), never dropped quietly."""
+    if not unknown:
+        return {}
+    refs = sorted(set(unknown))
+    LOG.warning("assist job %s: %d short refs no result showed: %s", where, len(refs), refs[:5])
+    return {"refs_unresolved": refs}
+
+
 def unverified(records: Sequence[str], reads: Sequence[str], calls: Sequence[Mapping[str, Any]],
                looked: Sequence[str] = ()) -> list[str]:
     """The records the plan named for a piece that no read of the piece shows (the handle or number is in no
@@ -469,6 +579,103 @@ def unverified(records: Sequence[str], reads: Sequence[str], calls: Sequence[Map
     text = "\n".join([*map(str, reads), *map(str, looked), *(json.dumps(c.get("arguments"), default=str) for c in calls)])
     haystack = text + "\n" + unquote(text)       # a handle is written escaped in one place and plain in another
     return [r for r in records if r and r not in haystack and unquote(r) not in haystack]
+
+
+_ANTI_PUNT_RETRY_NOTE = (
+    "\n\nANTI-PUNT CHECK FAILED: Your previous response punted on captured files or attachments "
+    "({punts}). Open the relevant email attachments (`attachments` returned by `plx.open` with "
+    "short `ref`s, or queried via the `attachments` SQL view) and SharePoint files directly now. "
+    "For multi-tab Excel workbooks, truncated PDFs, or captured image attachments, call "
+    "`plx.read_document` (accepts the same `ref` or `citation`) to read sheets, query tables, or "
+    "run local OCR, then write a complete, grounded response."
+)
+
+
+def _iter_piece_texts(got: Any) -> list[str]:
+    """Extract all user-facing prose fields from a piece Decision or mapping."""
+    texts: list[str] = []
+    if got is None:
+        return texts
+    get = got.get if isinstance(got, Mapping) else lambda k, d=None: getattr(got, k, d)
+    for key in ("summary", "reply", "note", "nothing"):
+        val = get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val)
+    ask = get("ask")
+    if isinstance(ask, Mapping):
+        if isinstance(ask.get("question"), str) and ask["question"].strip():
+            texts.append(ask["question"])
+        for opt in ask.get("options") or ():
+            if isinstance(opt, Mapping):
+                for k in ("label", "reply"):
+                    if isinstance(opt.get(k), str) and opt[k].strip():
+                        texts.append(opt[k])
+    for todo in get("todos") or ():
+        if isinstance(todo, Mapping) and isinstance(todo.get("what"), str) and todo["what"].strip():
+            texts.append(todo["what"])
+    for prop in get("proposals") or ():
+        if not isinstance(prop, Mapping):
+            continue
+        args = prop.get("arguments")
+        if not isinstance(args, Mapping):
+            continue
+        for k in ("reason", "title", "note"):
+            if isinstance(args.get(k), str) and args[k].strip():
+                texts.append(args[k])
+        change = args.get("change")
+        if isinstance(change, Mapping):
+            for k in ("body", "text", "subject", "note", "description"):
+                if isinstance(change.get(k), str) and change[k].strip():
+                    texts.append(change[k])
+    return texts
+
+
+def detect_plan_punts(planned: Optional[Mapping[str, Any]]) -> list[str]:
+    """Deterministically detect attachment/file punts in an Assist job plan."""
+    if not isinstance(planned, Mapping):
+        return []
+    from operating import canonical_truth as ct
+    out: list[str] = []
+    seen: set[str] = set()
+    fields: list[str] = [
+        str(planned.get(k) or "") for k in ("summary", "found", "not_found", "nothing")
+    ]
+    for p in planned.get("pieces") or ():
+        if isinstance(p, Mapping):
+            fields.append(str(p.get("title") or ""))
+            fields.append(str(p.get("instruction") or ""))
+    for text in fields:
+        for hit in ct.find_punt_phrases(text):
+            if hit not in seen:
+                seen.add(hit)
+                out.append(hit)
+    return out
+
+
+def detect_piece_punts(got: Any) -> list[str]:
+    """Deterministically detect attachment/file punts in an Assist job piece draft/brief."""
+    from operating import canonical_truth as ct
+    out: list[str] = []
+    seen: set[str] = set()
+    for text in _iter_piece_texts(got):
+        for hit in ct.find_punt_phrases(text):
+            if hit not in seen:
+                seen.add(hit)
+                out.append(hit)
+    return out
+
+
+def detect_piece_unattributed_fx(got: Any) -> list[str]:
+    """Deterministically detect unattributed FX rate assumptions in an Assist job piece."""
+    from operating import canonical_truth as ct
+    out: list[str] = []
+    seen: set[str] = set()
+    for text in _iter_piece_texts(got):
+        for hit in ct.find_unattributed_fx_assumptions(text):
+            if hit not in seen:
+                seen.add(hit)
+                out.append(hit)
+    return out
 
 
 class Job:
@@ -805,6 +1012,7 @@ class Sessions:
             notes = prep.notes_text(self.person, self.notes_of(self.person))
         prompt = mask_served(PLAN_TASK.format(person=self.person, when=self.when(), job=text) + notes)
         from operating.autopilot_drafter import thread_screen
+        punt_warnings: list[str] = []
         session_trace.begin()
         try:
             with snapshot_reads(None):
@@ -815,6 +1023,24 @@ class Sessions:
             raw_reads = [str(t) for t in ran[1]] if ran is not None else []
             internal_reads, web_usable = _split_public_web_reads(raw_reads, web_reads)
             usable, held = self.assistant._usable_reads(internal_reads) if ran is not None else ([], [])
+            if got is not None and not held and not thread_screen(self.people, json.dumps(got, default=str)):
+                plan_punts = detect_plan_punts(got)
+                if plan_punts:
+                    retry_prompt = prompt + _ANTI_PUNT_RETRY_NOTE.format(punts="; ".join(plan_punts[:3]))
+                    with snapshot_reads(None):
+                        ran_retry = self.assistant.lookup.run(
+                            self.person, retry_prompt, tools=(), agent=True, reads=True, lead=lead,
+                            extra_tools=[tool, web_tool],
+                        )
+                        opened = [*opened, *opened_in(current_snapshot())]
+                    retry_got = plan_of(ran_retry[0]) if ran_retry is not None else None
+                    if retry_got is not None:
+                        ran = ran_retry
+                        got = retry_got
+                        raw_reads = [str(t) for t in ran[1]]
+                        internal_reads, web_usable = _split_public_web_reads(raw_reads, web_reads)
+                        usable, held = self.assistant._usable_reads(internal_reads)
+                    punt_warnings = detect_plan_punts(got)
             if got is not None and (held or thread_screen(self.people, json.dumps(got, default=str))):
                 # as a matter's session does (``Assistant._decide``): what it read is judged read by read; the reads
                 # that stand go to one more session with no record tool, the barred ones are named, never used
@@ -833,10 +1059,16 @@ class Sessions:
                 screened = False
         finally:
             trace = session_trace.end()
-        plan_reads = _extract_reads_from_trace(opened, trace["calls"])
+        # the plan names records by the short refs its session read (``open_refs``); each piece is a new
+        # session and the job is opened long after, so what is kept names the full handles
+        unknown: list[str] = []
+        got = _with_handles(got, trace, unknown)
+        plan_reads = _with_handles(_extract_reads_from_trace(opened, trace["calls"]), trace, unknown)
         meta = {"calls": trace["calls"], "reads_list": plan_reads, "unread": unread, "fallbacks": fallbacks,
                 "usd": None if trace["usd"] is None else str(trace["usd"]), "precedents_left_out": left,
-                "unread_reads": trace["withheld"]}
+                "unread_reads": trace["withheld"],
+                **_refs_unresolved(unknown, "plan"),
+                **({"punt_warnings": punt_warnings} if punt_warnings else {})}
         if ran is None:
             return "no_session", None, meta
         if screened:
@@ -979,8 +1211,9 @@ class Sessions:
             return {"status": "failed", "why": "no_session", "message": REASONS["no_session"]}
         lead, tool, left, unread, _fb = self.lead(job_text)
         docs: list[dict[str, Any]] = []
+        web_reads: list[dict[str, Any]] = []
         doc_tool = self._make_document_tool(docs)
-        web_tool = self._read_web_link_tool()
+        web_tool = self._read_web_link_tool(recorded=web_reads)
         text = PIECE_TASK.format(person=self.person, job=job_text, n=n, total=total, title=piece["title"],
                                  instruction=piece["instruction"], records=", ".join(piece["records"]) or "(none named)")
         if prior_context:
@@ -989,6 +1222,7 @@ class Sessions:
         extra = ""
         if self.notes_of is not None:
             extra = prep.notes_text(self.person, self.notes_of(self.person))
+        punt_warnings: list[str] = []
         session_trace.begin()
         try:
             with snapshot_reads(None):
@@ -996,13 +1230,34 @@ class Sessions:
                                               reads=True, extra=extra,
                                               prepared=aj.Prepared(lead=lead, tools=[tool, doc_tool, web_tool]))
                 opened = opened_in(current_snapshot())
+            if got is not None:
+                piece_punts = detect_piece_punts(got)
+                if piece_punts:
+                    retry_text = text + _ANTI_PUNT_RETRY_NOTE.format(punts="; ".join(piece_punts[:3]))
+                    with snapshot_reads(None):
+                        retry_got, retry_why = self.assistant.run(
+                            event, self.person, mask_served(retry_text), self.address(), self.people,
+                            reads=True, extra=extra,
+                            prepared=aj.Prepared(lead=lead, tools=[tool, doc_tool, web_tool]),
+                        )
+                        opened = [*opened, *opened_in(current_snapshot())]
+                    if retry_got is not None:
+                        got, why = retry_got, retry_why
+                    punt_warnings = detect_piece_punts(got)
         finally:
             trace = session_trace.end()
-        traced_reads = _extract_reads_from_trace(opened, trace["calls"], got.looked if got is not None else ())
+        unknown: list[str] = []
+        if got is not None:
+            for field in ("summary", "reply", "ask", "proposals", "todos", "note", "warning", "nothing"):
+                setattr(got, field, _with_handles(getattr(got, field), trace, unknown))
+        traced_reads = _with_handles(
+            _extract_reads_from_trace(opened, trace["calls"], got.looked if got is not None else ()), trace, unknown)
         meta = {"reads": traced_reads, "tool_reads": trace["calls"], "reads_traced": bool(traced_reads or trace["calls"]),
                 "unread": unread, "unread_reads": trace["withheld"], "precedents_left_out": left,
                 "usd": None if trace["usd"] is None else str(trace["usd"]),
-                "records_unread": None}
+                "records_unread": None,
+                **_refs_unresolved(unknown, f"piece {n}"),
+                **({"punt_warnings": punt_warnings} if punt_warnings else {})}
         if got is None:
             if trace.get("nothing"):
                 return {"status": "nothing", "why": why, "nothing": trace["nothing"], **meta}
@@ -1017,8 +1272,18 @@ class Sessions:
         if back:
             got.summary = io.held_note(got.summary, back)
         warning_text = str(got.warning or "").strip()
-        if write_warnings:
-            extra_warn = " ".join(write_warnings)
+        extra_warnings: list[str] = list(write_warnings)
+        if punt_warnings:
+            extra_warnings.append(
+                "Draft referenced unopened attachments or files; verify all captured documents were opened before sending."
+            )
+        fx_warnings = detect_piece_unattributed_fx(got)
+        if fx_warnings:
+            extra_warnings.append(
+                "Draft includes an unattributed FX assumption; confirm the exact rate, source, and date before sending."
+            )
+        if extra_warnings:
+            extra_warn = " ".join(extra_warnings)
             warning_text = f"{warning_text} {extra_warn}".strip() if warning_text else extra_warn
         return {"status": "prepared", "why": "", "held_back": back, **meta,
                 "summary": got.summary, "reply": got.reply, "ask": got.ask, "proposals": got.proposals,
@@ -1121,12 +1386,27 @@ def serve(store: str, state_dir: str, *, argv0: Sequence[str] = (), poll: float 
 
 def main(argv: Optional[Sequence[str]] = None, notes_factory: Any = None) -> int:
     p = argparse.ArgumentParser(prog="assist-job")
-    p.add_argument("command", choices=("serve", "run"))
+    p.add_argument("command", choices=("serve", "run", "repair-refs"))
+    p.add_argument("--apply", action="store_true", help="repair-refs: append the restated rows (else a dry run)")
+    p.add_argument("--handles-dsn", help="repair-refs: where to hash handles from (a standby; default the primary)")
     p.add_argument("--job")
-    p.add_argument("--store", required=True)
-    p.add_argument("--state-dir", required=True)
+    p.add_argument("--store")
+    p.add_argument("--state-dir")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
+    if a.command != "repair-refs" and not (a.store and a.state_dir):
+        p.error(f"{a.command} needs --store and --state-dir")
+    if a.command == "repair-refs":
+        import psycopg
+        from operating.pg import config
+        with psycopg.connect(config.dsn(), autocommit=True) as pg:
+            handles = psycopg.connect(a.handles_dsn) if a.handles_dsn else None
+            try:
+                print(json.dumps(repair_refs(pg, handles, apply=a.apply), indent=1))
+            finally:
+                if handles is not None:
+                    handles.close()
+        return 0
     if a.command == "run":
         if not a.job:
             p.error("run needs --job")

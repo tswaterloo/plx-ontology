@@ -1,5 +1,5 @@
 # PLX Assist mined routines refresh (reads assist.actions / assist.matters in Postgres; writes assist.routines).
-# Systemd escapes percent signs in ExecStart: use %%Y-%%m-%%d so date(1) receives %Y-%m-%d.
+# Runs Python directly with --days 60 (no bash/date subshell forks, avoiding systemd Result=resources).
 [Unit]
 Description=PLX Assist mined routines refresh
 After=postgresql.service
@@ -14,7 +14,7 @@ EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
-ExecStart=/bin/bash -lc '/data/venv/bin/python3 -m operating.assist_routines --since "$(date -u -d "60 days ago" +%%Y-%%m-%%d)" --until "$(date -u +%%Y-%%m-%%d)" mine'
+ExecStart=/data/venv/bin/python3 -m operating.assist_routines mine --days 60
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

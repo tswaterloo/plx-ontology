@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -258,18 +259,31 @@ class ScreensMixin:
             )
             if p
         )
-        return self._serving(
-            reader,
-            ("home_needs",),
-            lambda: home_needs.build(self, reader, feedback_store),
-            self._screen_inputs(
-                files=files,
-                extra=self._assist_heartbeat_stamp,
-                autopilot=True,
-                alerts=True,
-            ),
-            reading=home_needs.reading,
-        )
+        def _read_home_needs() -> m.HomeNeeds:
+            got = home_needs.build(self, reader, feedback_store)
+            # Never persist a transient Open-work disconnect as a reader's "last good page"
+            # when Postgres is configured on this backend.
+            if getattr(self, "pg_dsn", None) and got.total == 0:
+                work_part = next((p for p in (got.parts or ()) if p.source == "work"), None)
+                if work_part is not None and work_part.status == "failed":
+                    raise _Unread(got)
+            return got
+
+        try:
+            return self._serving(
+                reader,
+                ("home_needs",),
+                _read_home_needs,
+                self._screen_inputs(
+                    files=files,
+                    extra=self._assist_heartbeat_stamp,
+                    autopilot=True,
+                    alerts=True,
+                ),
+                reading=home_needs.reading,
+            )
+        except _Unread as unread:
+            return unread.page
 
     def home(self, reader: Reader) -> m.Home:
         from . import page_sql
@@ -633,10 +647,12 @@ class ScreensMixin:
             try:
                 held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
                 if held_needs and hasattr(held_needs[1], "items"):
+                    # one rule with the app (app/src/app/_core/data.ts isDecision): a reply or a
+                    # task someone waits on you for; pricing alerts and quality holds are their own
+                    # Home sections (12-01 walk: Home 77, sidebar 8)
                     home_decisions = sum(
                         1 for it in held_needs[1].items
                         if it.kind in ("reply", "task")
-                        or (it.kind == "alert" and it.object_type == "Batch")
                     )
             except Exception:  # noqa: BLE001
                 pass
@@ -668,8 +684,17 @@ class ScreensMixin:
                                 for p in (pieces or ())
                             ):
                                 jobs_cnt += 1
-                if jobs_cnt is not None:
-                    assist_ready = jobs_cnt
+                # one rule with the app's Assist badge (shell.tsx liveAssist): jobs with a prepared,
+                # undecided piece plus replies and your-call items waiting in the inbox. Without the
+                # inbox warm the count is not known here (None): the app counts it the same way
+                held_drafts = held_fn((reader.key, reader.mode, ("assist_drafts", False)))
+                draft_items = (getattr(held_drafts[1], "items", None)
+                               if held_drafts else None)
+                if jobs_cnt is not None and draft_items is not None:
+                    assist_ready = jobs_cnt + sum(
+                        1 for it in draft_items
+                        if (it.get("kind") if isinstance(it, Mapping) else getattr(it, "kind", None))
+                        in ("reply", "your_call"))
             except Exception:  # noqa: BLE001
                 pass
         return home_decisions, assist_ready
@@ -1131,22 +1156,41 @@ class ScreensMixin:
         self.journal_full_read(reader, path)
         return payload.model_copy(update={"access_label": label})
 
-    def source(self, reader: Reader, handle: str, text_offset: int) -> m.SourceView:
-        """``_source``; one opened under a full-read grant is journalled."""
+    def source(self, reader: Reader, handle: str, text_offset: int,
+               advanced: bool = False, by_line: bool = False) -> m.SourceView:
+        """``_source``; one opened under a full-read grant is journalled. A query result an
+        answer cites (``sql://``) opens as how it was worked out (``ask_queries``); a row
+        an answer read without its record's handle (``record://<view>/<number>``) opens as
+        the record that number names (``ask_evidence.row_record``), as the reader may open
+        that record; anything else of those is not found."""
+        if isinstance(handle, str) and handle.startswith("sql://"):
+            from . import ask_queries
+            return self._labelled(reader, ask_queries.open_source(
+                self, reader, handle, text_offset, advanced=advanced, by_line=by_line),
+                "/api/source")
+        if isinstance(handle, str) and handle.startswith("record://"):
+            return self.source(reader, self._row_record(handle), text_offset)
         sv = self._source_view(reader, handle, text_offset)
-        if not sv.external_url:
-            from .source_links import resolve_external_link
+        h = sv.handle or handle
+        if h.startswith("graph-mail://") or not sv.external_url:
+            from .card_evidence import link_reader
+            from .source_links import (_mail_mailbox, copy_note, mailbox_copies,
+                                       resolve_external_link)
 
-            ext_url, ext_label = resolve_external_link(
-                sv.handle or handle,
-                fields=sv.fields,
-                state_dir=getattr(self, "state_dir", None),
-            )
-            if ext_url:
-                sv = sv.model_copy(update={
-                    "external_url": ext_url,
-                    "external_label": ext_label,
-                })
+            # a message links through the reader's own copy only: a stored link of another
+            # mailbox's copy is dead for them, so it is replaced by the resolved one or dropped
+            who = link_reader(self, reader)
+            state = getattr(self, "state_dir", None)
+            ext_url, ext_label = resolve_external_link(h, fields=sv.fields, state_dir=state, reader=who)
+            update: dict[str, Any] = {}
+            if ext_url or h.startswith("graph-mail://"):
+                update = {"external_url": ext_url, "external_label": ext_label}
+            if not ext_url and h.startswith("graph-mail://") and _mail_mailbox(h) not in who.mailboxes:
+                got = mailbox_copies([h], state_dir=state).get(h)
+                if got:
+                    update["copy_note"] = copy_note(*got)
+            if update:
+                sv = sv.model_copy(update=update)
         return self._labelled(reader, sv, "/api/source")
 
     def mail_conversation(self, reader: Reader, handle: str) -> Optional[str]:
@@ -1163,10 +1207,25 @@ class ScreensMixin:
             return None
         return conversation_in(got)
 
+    def _row_record(self, handle: str) -> str:
+        """The record handle a ``record://<view>/<number>`` row names, or ``RecordNotFound``."""
+        from . import ask_evidence
+        found = ask_evidence.row_record(ask_evidence.row_finder(self), handle)
+        if not found:
+            raise RecordNotFound("citation_unresolvable_for_actor")
+        return found
+
     def source_records(self, reader: Reader, handle: str) -> m.SourceRecords:
         """The records citing a source for this reader (``page_parts.source_records``),
         read as the reader with the record pages' grant and gates; journalled under a
-        full-read grant. A source refused to the reader is not found."""
+        full-read grant. A source refused to the reader is not found. A query result's
+        records are on its own page (``SourceView.query``): here, none once it opens."""
+        if isinstance(handle, str) and handle.startswith("sql://"):
+            from . import ask_queries
+            ask_queries.kept_for(self, reader, handle)   # not theirs: not found, as the page
+            return m.SourceRecords(handle=handle, records=[], truncated=False, served=False)
+        if isinstance(handle, str) and handle.startswith("record://"):
+            handle = self._row_record(handle)
         return self._labelled(reader, self.reads.run(
             reader, lambda view: source_records(view, handle),
             timeout=READ_TIMEOUT_SECONDS), "/api/source/records")
@@ -1277,6 +1336,7 @@ class ScreensMixin:
         if held is None or len(held) < 3 or not held[2]:
             return None
         _door, dsn, comms = held[0], held[1], held[2]
+        from operating import message_turn
         from operating.ontology_tools_sql import scoped_read
         from operating.page_reads import pool_for
         from operating.pg import business_views as bv, sql_views
@@ -1317,6 +1377,17 @@ class ScreensMixin:
                         sender_name = parsed.get("display_name") or parsed.get("displayName") or parsed.get("name")
                 except Exception:  # noqa: BLE001
                     sender_name = str(row[3])
+            # the sender's whole turn (``message_turn``: their messages just before and after, nobody
+            # else between), read through the same door; only the first page carries it
+            turn: list = []
+            if text_offset == 0:
+                try:
+                    turn = message_turn.turns(conn, f"{person_schema}.teams_messages", [row[8]],
+                                              text=True).get(row[8]) or []
+                except Exception as exc:  # noqa: BLE001 - the message alone is shown, said in the log
+                    logging.getLogger(__name__).warning(
+                        "teams source: the sender's turn could not be read (%s: %s); the message is shown alone",
+                        type(exc).__name__, exc)
             return {
                 "subject": row[0],
                 "chat_topic": row[1],
@@ -1326,6 +1397,7 @@ class ScreensMixin:
                 "members": list(row[6] or ()),
                 "chat_type": row[7],
                 "handle": row[8],
+                "turn": turn if len(turn) > 1 else [],
             }
 
         try:
@@ -1338,6 +1410,9 @@ class ScreensMixin:
         if found is None:
             return None
         raw_text = found.get("said")
+        turn = found.get("turn") or []
+        if turn:
+            raw_text = "\n\n".join(str(t.get("said") or "").strip() for t in turn if str(t.get("said") or "").strip())
         text_body: Optional[str] = None
         if isinstance(raw_text, str) and raw_text.strip():
             text_body = raw_text[text_offset:] if text_offset > 0 else raw_text
@@ -1360,7 +1435,12 @@ class ScreensMixin:
             "text": text_body,
             "row": row_fields or None,
         }
-        return source_payload(handle, payload, text_offset)
+        view = source_payload(handle, payload, text_offset)
+        if turn:
+            view = view.model_copy(update={"turn": [m.SourceTurnMessage(
+                handle=str(t["handle"]), at=t["created_at"].isoformat() if hasattr(t["created_at"], "isoformat")
+                else str(t["created_at"] or ""), text=str(t.get("said") or "")) for t in turn]})
+        return view
 
     @staticmethod
     def _reconcile_party_source_fields(

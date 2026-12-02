@@ -255,6 +255,14 @@ class DetectorTest(Case):
         w.obj("Batch", {"quality_status": "On-Hold", "status": "Cancelled"})
         w.obj("Batch", {"quality_status": "Released", "status": "Allocated"})
         w.obj("Batch", {"quality_status": "On-Hold", "status": "SYNTH-word"})   # unmapped
+        # made within the year and still held: a hold; made over a year ago and still held:
+        # a hold never cleared (12-02 live: 15 of 18 holds were batches of 2017-2024), left
+        # out as the measure batches_on_hold leaves it, and counted
+        recent = w.obj("Batch", {"quality_status": "On-Hold", "status": "Realized",
+                                 "realized_date": (AS_OF - timedelta(days=200)).isoformat()})
+        w.obj("Batch", {"quality_status": "On-Hold", "status": "Realized",
+                        "realized_date": (AS_OF - timedelta(
+                            days=stock_state.HELD_OVER_DAYS + 1)).isoformat()})
         summary = self.run_engine(w)
         found = self.events()
         self.assertEqual([g["object_id"] for g in found["lot_near_expiry"]], [soon])
@@ -264,8 +272,15 @@ class DetectorTest(Case):
                          "Expires on 2026-10-29, in 10 days; stock on hand unknown")
         self.assertEqual(found["lot_near_expiry"][0]["event"]["on_hand"], "unknown")
         self.assertEqual(found["lot_near_expiry"][0]["follow_up"]["priority"], "low")
-        self.assertEqual([g["object_id"] for g in found["lot_on_hold"]], [held])
-        self.assertEqual(summary["not_evaluated"]["lot_attention"], {"status_unmapped": 1})
+        self.assertEqual(sorted(g["object_id"] for g in found["lot_on_hold"]),
+                         sorted([held, recent]))
+        self.assertEqual(summary["not_evaluated"]["lot_attention"],
+                         {"status_unmapped": 1, "held_over_a_year": 1})
+        # one definition: the measure leaves out the same days
+        from operating import measures
+        said = next(p["excludes_where"] for p in measures.parameters_of(
+            measures.measures()["batches_on_hold"]) if p["id"] == "held_over_a_year")
+        self.assertIn(f"- {stock_state.HELD_OVER_DAYS}", said)
 
     def test_a_hold_many_made_batches_share_is_still_a_hold(self):
         """A quality incident holding every made batch is twelve holds, never a default

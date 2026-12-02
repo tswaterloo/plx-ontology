@@ -337,7 +337,8 @@ describe("R7 Insights, Charts, Genie & Lineage Fixes", () => {
   it("P1-9: OntologyAndMeasuresPanel uses type=text on search, humanizes biz.records:Receipt, and centers inspected measure", () => {
     expect(formatSourceLabel("biz.records:Receipt")).toBe("Receipt records");
     expect(formatSourceLabel("records:PurchaseOrder")).toBe("Purchase Order records");
-    expect(formatSourceLabel("biz.sales_invoices")).toBe("biz.sales_invoices");
+    expect(formatSourceLabel("biz.sales_invoices")).toBe("Sales invoices");
+    expect(formatSourceLabel("biz.sales_invoice_lines")).toBe("Sales invoice lines");
 
     const measures: NonNullable<InsightList["measures"]> = Array.from({ length: 7 }, (_, i) => ({
       id: `m_${i + 1}`,

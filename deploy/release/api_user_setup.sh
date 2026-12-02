@@ -44,7 +44,7 @@ set -euo pipefail
 API_USER=${PLX_API_USER:-plx-workbench}
 GROUP=${PLX_STATE_GROUP:-plx-state}
 S=$PLX_STATE
-W_DIRS=(case-runtime feedback host work-log autopilot-write view-as actions app-data case-workspace-live)
+W_DIRS=(case-runtime feedback host work-log ask-queries autopilot-write view-as actions app-data case-workspace-live)
 W_FILES=(console-journal.sqlite console-ticket-audit.jsonl session-replay.sqlite reviews.sqlite app-sessions.json
          app-sessions-health.json)
 # files the API replaces (os.replace) or create-opens in the sticky root: only their owner can,

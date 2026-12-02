@@ -206,6 +206,52 @@ class Snapshot(unittest.TestCase):
         # that differs from the measure
         self.assertEqual(w.build(bulk=None)["status"], "blocked")
 
+    def test_bulk_mail_is_no_mail_received_from_people(self):
+        # 12-02 live: the owner's "mail received" counted 16,584 bulk messages of 28 days
+        w = self.w
+        for k in range(4):
+            w.message(2, "buyer@customer.example", [addr(1)], ago=timedelta(hours=k + 1),
+                      mid=f"r{k}")
+        got = lambda s: sum(d.get("mail_received", 0) for d in  # noqa: E731
+                            s["people"].get(oid(1), {}).get("days", {}).values())
+        self.assertEqual(got(w.build()), 4)
+        self.assertEqual(got(w.build(bulk=frozenset({"r0", "r2"}))), 2)
+
+    def test_bulk_flags_match_the_captured_message_id_as_graph_writes_it(self):
+        # 12-02 live: Graph writes internetMessageId as "<id@host>" and the business tables
+        # hold "id@host" (biz.emails.message_id), so no message ever matched a bulk flag and
+        # the Team page counted 1,554 received against the database's 1,208 for one person
+        w = self.w
+        for k in range(4):
+            w.message(2, "buyer@customer.example", [addr(1)], ago=timedelta(hours=k + 1),
+                      mid=f"<r{k}.1@mail.customer.example>")
+        w.message(1, addr(1), ["buyer@customer.example"], ago=timedelta(hours=1),
+                  mid="<s0@mail.example>")
+        got = lambda s: sum(d.get("mail_received", 0) for d in  # noqa: E731
+                            s["people"].get(oid(1), {}).get("days", {}).values())
+        snap = w.build(bulk=frozenset({"r0.1@mail.customer.example", "r2.1@mail.customer.example",
+                                       "s0@mail.example"}))
+        self.assertEqual(got(snap), 2)
+        self.assertEqual(snap["withheld"].get("mail_bulk"), 1)
+
+    def test_a_guests_home_domain_is_not_ours_so_its_senders_are_outside_parties(self):
+        # 12-02 live: B2B guests in the tenant listing (a customer's buyer, a gmail address)
+        # made their home domains "ours", so every other sender there was an undecidable
+        # colleague and the message counted for nobody (1,333 messages in 28 days; Venessa's
+        # received 1,083 against the database's 1,208 once the bulk flags matched)
+        w = self.w
+        w.mail.execute("INSERT INTO tenant_listing VALUES (?, ?, 'user')",
+                       ("buyer@customer.example", oid(50)))
+        w.message(1, "wendy@customer.example", [addr(1)], ago=timedelta(hours=2), mid="<g1@c>")
+        w.message(1, "someone@" + DOMAIN, [addr(1)], ago=timedelta(hours=3), mid="<g2@c>")
+        snap = w.build()
+        got = sum(d.get("mail_received", 0) for d in
+                  snap["people"].get(oid(1), {}).get("days", {}).values())
+        self.assertEqual(got, 1)   # the customer's mail counts; the unknown colleague's is withheld
+        self.assertEqual(snap["withheld"].get("mail"), 1)
+        self.assertNotIn("customer.example", snap["domains"])
+        self.assertIn(DOMAIN, snap["domains"])
+
     def test_unreadable_bulk_flags_keep_the_previous_snapshot_marked_stale(self):
         w = self.w
         w.message(1, addr(1), ["buyer@customer.example"], ago=timedelta(hours=1))

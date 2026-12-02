@@ -1653,9 +1653,12 @@ class ReplyFromLine(unittest.TestCase):
         got = next(i for i in owner.get("/api/autopilot/drafts").json()["items"]
                    if i["item_id"] == "ap_opts")
         self.assertEqual((got["kind"], got["body"]), ("your_call", ""))
-        self.assertEqual(got["options"], [
+        # each choice also carries its why, risk and recommendation (none given here)
+        self.assertEqual([{k: o[k] for k in ("label", "reply")} for o in got["options"]], [
             {"label": "Yes", "reply": "Yes, 12.50 a case for 400 works."},
             {"label": "No", "reply": "Sorry, we cannot go below list."}])
+        self.assertEqual({(o.get("why"), o.get("risk"), o.get("recommended")) for o in got["options"]},
+                         {(None, None, False)})
         listed = next(i for i in owner.get("/api/autopilot").json()["items"]
                       if i["item_id"] == "ap_opts")
         self.assertEqual(set(listed["prepared"]["your_call"]), {"ask", "facts", "options"})

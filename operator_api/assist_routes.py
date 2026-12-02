@@ -20,6 +20,8 @@ other item id (a queue item, ``ap_...``) falls through to the queue's routes unc
 Nothing here sends or writes anywhere but ``assist.matter_log`` (append only: the API's role
 may do nothing else to the Assist tables)."""
 from __future__ import annotations
+
+import datetime as dt
 from operating.crypto.comms import relation as _comms_rel
 
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +34,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from fastapi import Depends
+from pydantic import BaseModel, Field
 from starlette.convertors import Convertor, register_url_convertor
 
 from . import models as m
@@ -59,7 +62,15 @@ _ERR = {401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
 
 
 def _pool(backend: Any) -> Any:
-    return getattr(getattr(backend, "memory", None), "pool", None)
+    pool = getattr(getattr(backend, "memory", None), "pool", None)
+    if pool is not None:
+        return pool
+    if getattr(backend, "pg_dsn", None) and callable(getattr(backend, "pg", None)):
+        try:
+            return backend.pg()
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
 def _bump_assist_drafts(backend: Any) -> None:
@@ -77,14 +88,14 @@ def _door(backend: Any, reader: Reader) -> Callable[[Sequence[Mapping[str, Any]]
     """The reader's door over a whole list at once: the grant read once, items pre-filtered
     by audience and marking before deciding cited handles in one call
     (``autopilot_reading.may_show`` per item; fail closed)."""
-    from operating.autopilot_reading import may_show
+    from operating.autopilot_reading import audiences_readable, may_show
 
     def decide_all(may_read: Any, held: Any, decide: Any, items: Sequence[Mapping]) -> set:
         held_set = set(held)
         eligible: list[Mapping[str, Any]] = []
         for i in items:
             try:
-                if all(may_read(a) for a in i["audiences"]) and set(i["markings"]) <= held_set:
+                if audiences_readable(i["audiences"], may_read) and set(i["markings"]) <= held_set:
                     eligible.append(i)
             except Exception:  # noqa: BLE001 - undecidable item is not shown (fail closed)
                 continue
@@ -96,8 +107,15 @@ def _door(backend: Any, reader: Reader) -> Callable[[Sequence[Mapping[str, Any]]
         except Exception:  # noqa: BLE001 - undecidable: nothing is shown, said in the log
             LOG.warning("assist list: the door could not decide %d handles", len(cited))
             return set()
-        return {i["item_id"] for i in eligible if may_show(
-            i, may_read=may_read, held=held_set, refused=refused, cited=i["citations"])}
+        allowed_ids: set[str] = set()
+        for i in eligible:
+            if may_show(i, may_read=may_read, held=held_set, refused=refused, cited=i["citations"]):
+                allowed_ids.add(i["item_id"])
+                # Never expose another employee's mailbox handle on an allowed shared email:
+                # keep only handles the door decided readable for this reader.
+                if isinstance(i, dict) and i.get("mail_handle_groups") and isinstance(refused, Mapping):
+                    i["citations"] = [h for h in i["citations"] if h in refused and refused[h] is None]
+        return allowed_ids
 
     def door(items: Sequence[Mapping[str, Any]]) -> set:
         grant = getattr(backend, "autopilot_grant", None)
@@ -150,13 +168,29 @@ _WORKFLOWS_BOT_SENDER_RE = re.compile(
     r"microsoft\s+flow|teams\s+workflows?)$",
     re.IGNORECASE,
 )
+_WORKFLOWS_FLOW_NOISE_RE = re.compile(
+    r"(?:\bdisabled\s+one\s+of\s+your\s+flows\b|"
+    r"\bpower\s+automate\s+(?:disabled|suspended|failed|turned\s+off)\b|"
+    r"\bmicrosoft\s+flow\s+(?:disabled|suspended|failed|turned\s+off)\b)",
+    re.IGNORECASE,
+)
 _WORKFLOWS_BOT_TEXT_RE = re.compile(
-    r"(?:\bworkflows\s+bot\b|\bpower\s+automate\s+(?:escalation|alert|notification|flow)\b|"
+    r"(?:\bworkflows\s+bot\b|\bpower\s+automate\s+(?:escalation|alert|notification|flow|disabled)\b|"
+    r"\bdisabled\s+one\s+of\s+your\s+flows\b|"
     r"\bcard\s+sent\s+by\s+workflows\b|\bautomated\s+escalation\s+from\s+workflows\b)",
+    re.IGNORECASE,
+)
+_WORKFLOWS_ACTIONABLE_ALERT_RE = re.compile(
+    r"(?:\boverdue\b|\bpast\s+due\b|\bdue\s+\d{4}-\d{2}-\d{2}\b|\bcalibrat\w*\b|"
+    r"\bviscosity\b|\breplace(?:ment)?\b|\bre-?test\w*\b|\binspection\b|"
+    r"\bqc\s+hold\b|\bquality\s+hold\b|\blot\s+[A-Z0-9-]+\b|\bbatch\s+[A-Z0-9-]+\b|"
+    r"\bexpir(?:ing|ed)\b|\bmaintenance\b|\bcomplete\s+and\s+log\b|\baction\s+required\b|"
+    r"\bpurchase\s+order\b|\bsales\s+order\b|\bshipment\b|\binvoice\b)",
     re.IGNORECASE,
 )
 _NOOP_MATTER_RE = re.compile(
     r"(?:\bno\s+reply\s+(?:is\s+)?(?:needed|required|necessary|wanted)\b"
+    r"|\bso\s+no\s+reply\b"
     r"|\bno\s+(?:action|response)\s+(?:is\s+)?(?:needed|required|necessary)\b"
     r"|\bnothing\s+to\s+do\b|\bfyi\s+only\b)",
     re.IGNORECASE,
@@ -218,16 +252,34 @@ def _is_automated_bot_or_noop_matter(item: Any) -> bool:
         todos = getattr(item, "todos", ()) or ()
         options = getattr(item, "options", ()) or ()
 
-    if sender and _WORKFLOWS_BOT_SENDER_RE.match(sender):
-        return True
     combined_bot = " ".join(x for x in (subject, summary, note, message[:500]) if x)
-    if combined_bot and _WORKFLOWS_BOT_TEXT_RE.search(combined_bot):
+    if combined_bot and _WORKFLOWS_FLOW_NOISE_RE.search(combined_bot):
         return True
+    is_workflow_bot = bool(
+        (sender and _WORKFLOWS_BOT_SENDER_RE.match(sender))
+        or (combined_bot and _WORKFLOWS_BOT_TEXT_RE.search(combined_bot))
+    )
+    if is_workflow_bot:
+        # Preserve genuine operational alerts dispatched via Teams Workflows / Power Automate
+        # (e.g., QA/QC calibration or equipment overdue alerts assigned to a staff member),
+        # while still dropping flow-lifecycle noise, empty cards, and explicit no-op notices.
+        if not combined_bot or _NOOP_MATTER_RE.search(combined_bot):
+            return True
+        if plan_status == "planned" and next_act == "nothing" and not ask:
+            return True
+        if not _WORKFLOWS_ACTIONABLE_ALERT_RE.search(combined_bot):
+            return True
 
     # Withheld private/personal/HR placeholder matters carry no usable content for Assist
     # and should never sit at the top of a staff member's operational work list.
     for text in (subject, summary, note):
         if text and _WITHHELD_PRIVATE_RE.search(text):
+            return True
+
+    if not body and not options:
+        if not summary and subject.lower() in ("", "prepared for you:", "prepared for you"):
+            return True
+        if summary and _NOOP_MATTER_RE.search(summary):
             return True
 
     has_actionable = bool(body or todos or options)
@@ -619,22 +671,53 @@ def _door_mark_for(backend: Any, reader: Reader) -> Optional[str]:
 
 def _has_open_matters(pg: Any, owners: set[str]) -> bool:
     """True when Postgres ``assist.matter_items`` holds at least one open or unverified
-    matter for ``owners`` (best-effort; returns False on fake pools or absent tables)."""
+    matter for ``owners``; False when it holds none or the store has no such view yet.
+    A failed read is raised, never False: 12-02, a timed-out check here was answered as
+    "not opted in", so Jesse, Ricardo, Stefan and Vince saw no asks of their own on Home
+    while holding 210, 94, 118 and 574 open matters. The callers say a failed read as
+    unreadable (or serve the last good list as stale)."""
     if not owners:
         return False
-    try:
-        exists = pg.execute("SELECT to_regclass('assist.matter_items') IS NOT NULL").fetchone()
-        if not exists or exists[0] is not True:
-            return False
-        owner_terms = sorted({v for o in owners if o for v in (str(o), str(o).lower())})
-        row = pg.execute(
-            "SELECT EXISTS (SELECT 1 FROM assist.matter_items "
-            "WHERE owner_person = ANY(%s) AND state IN ('open', 'unverified'))",
-            (owner_terms,),
-        ).fetchone()
-        return bool(row and row[0] is True)
-    except Exception:  # noqa: BLE001
+    exists = pg.execute("SELECT to_regclass('assist.matter_items') IS NOT NULL").fetchone()
+    if not exists or exists[0] is not True:
         return False
+    owner_terms = sorted({v for o in owners if o for v in (str(o), str(o).lower())})
+    row = pg.execute(
+        "SELECT EXISTS (SELECT 1 FROM assist.matter_items "
+        "WHERE owner_person = ANY(%s) AND state IN ('open', 'unverified'))",
+        (owner_terms,),
+    ).fetchone()
+    return bool(row and row[0] is True)
+
+
+# The person's whole matter list is one statement whose rows each look up their basis message
+# (sender, subject) in the comms views; on a cold cache under load that took 11 s for Jesse's
+# 209 rows (0.03 s warm), past the pool's 5 s limit, so the list failed every time it was not
+# cached. It is given the time it needs; the lock limit stays. Home reads it in the background
+# (the last good list is served meanwhile); the Assist list and plx.my_open_work read it on the
+# request, so one slow read may hold that request (and one pool connection) up to this long,
+# while every other request for the same list waits at most FOLLOWER_WAIT_S and is then
+# answered from the last good list or told it is still being read.
+LIST_STATEMENT_TIMEOUT = "120s"
+FOLLOWER_WAIT_S = 20.0
+
+
+def list_read_failed(exc: BaseException) -> bool:
+    """Whether a list read's error is the database's (any psycopg error, a timeout): said as
+    unreadable or stale, never a 500. Anything else is a defect and raised."""
+    try:
+        import psycopg
+        if isinstance(exc, psycopg.Error):
+            return True
+    except ImportError:  # pragma: no cover - psycopg is the store's driver
+        pass
+    return _is_transient_pg_error(exc)
+
+
+def _list_read_limits(pg: Any) -> None:
+    """Lift the pool's statement limit for this borrow (the pool resets it on hand-back)."""
+    if hasattr(pg, "info"):     # a real psycopg connection (test doubles have none)
+        pg.execute(f"SET statement_timeout = '{LIST_STATEMENT_TIMEOUT}'")
 
 
 def _pg_subtx(pg: Any) -> Any:
@@ -865,7 +948,15 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                     else:
                         leader = False
                 if not leader:
-                    flight.wait()
+                    if not flight.wait(FOLLOWER_WAIT_S):
+                        with _MATTERS_LOCK:
+                            stale = _MATTERS_CACHE.get(cache_key)
+                        if stale is not None and time.monotonic() - stale[0] < _MATTERS_STALE_S:
+                            return {**stale[2], "status": "stale",
+                                    "reason": "The Assist store is still being read; showing recent items."}
+                        return {"items": [], "total": 0, "next": None, "older": 0,
+                                "status": "stale", "as_of": None,
+                                "reason": "The Assist store is still being read; please try again shortly."}
                     continue
                 break
 
@@ -873,6 +964,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         try:
             try:
                 with pool.connection() as pg:
+                    _list_read_limits(pg)
                     effective_shown = shown
                     # Operators with open assist.matters in Postgres see their own door-checked
                     # matters even if they have not opted into autopilot writes (keep rows=None
@@ -885,9 +977,10 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                                          names_of=_names_of(backend), **extra)
                 return result
             except Exception as exc:  # noqa: BLE001
-                if matter_id is not None or not _is_transient_pg_error(exc):
+                if matter_id is not None or not list_read_failed(exc):
                     raise
-                LOG.warning("assist list: matters read timed out or failed (%s)", type(exc).__name__)
+                LOG.warning("assist list: matters read timed out or failed (%s)", type(exc).__name__,
+                            exc_info=not _is_transient_pg_error(exc))
                 if cache_key is not None:
                     with _MATTERS_LOCK:
                         stale = _MATTERS_CACHE.get(cache_key)
@@ -993,6 +1086,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             kept_raw = [i for i in kept_raw if str(i.get("item_id")) not in replied_ids]
 
     items = _put_off(backend, state, [_prepared(i) for i in kept_raw])
+    _recheck_matters(backend, reader, pool, kept_raw, items)
     item_thread_keys: dict[str, set[str]] = {}
     for raw_m in kept_raw:
         mid = str(raw_m.get("item_id") or "")
@@ -1017,10 +1111,72 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             item_thread_keys=item_thread_keys,
             active_job_texts=job_texts,
         )
+    _mark_conversations(items, item_thread_keys)
     return m.AutopilotDrafts(items=items, never_senders=never, older=got["older"],
                              status=got["status"], reason=got["reason"],
                              stale_since=got["as_of"].isoformat()
                              if got["status"] == "stale" and got.get("as_of") else None)
+
+
+def _recheck_matters(backend: Any, reader: Reader, pool: Any, raw: Sequence[Mapping[str, Any]],
+                     items: Sequence[m.AutopilotPrepared]) -> None:
+    """Each listed item re-checked against the records it cites (``operating.premise``, as Assist jobs are):
+    one a cited record moved under after it was prepared is ``outdated`` with what moved; a check that could
+    not run is said on the item (``premise.status`` unchecked) and changes nothing else."""
+    from operating import premise
+    from . import assist_jobs
+    asked = {str(i.get("item_id")): (premise.cited_records([i.get("citations") or [], i.get("todos") or [],
+                                                            i.get("prepared_writes") or []]),
+                                     i.get("plan_at") or i.get("basis_at"))
+             for i in raw if i.get("item_id")}
+    asked = {k: v for k, v in asked.items() if v[0]}
+    if not asked or pool is None:
+        return
+    with pool.connection() as pg:
+        got = premise.check(pg, asked, held=lambda: assist_jobs._held(backend, reader))
+    for item in items:
+        said = got.get(item.item_id)
+        if said is not None:
+            item.premise = assist_jobs._shown_premise(said)
+            if said["status"] == "changed":
+                item.state = "outdated"
+
+
+def _mark_conversations(items: Sequence[m.AutopilotPrepared],
+                        thread_keys: Mapping[str, set[str]]) -> None:
+    """Set ``thread`` on each listed item: items that share any conversation key are one
+    conversation (joined transitively). Keys are an item's cited thread/message handles and
+    mail conversation id (``_thread_keys_from_handles``), plus its sender and subject with
+    reply/forward prefixes taken off: Outlook gives a thread a new conversation id when a
+    reply edits the prefixes ("Re: Re:" -> "RE: Re:Re:"), and the walk of 12-02 found one
+    supplier thread listed as five rows that way. An item with no key is its own
+    conversation. The key is the smallest item id in the conversation (stable, never shown)."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner_of_key: dict[str, str] = {}
+    ids = [str(i.item_id) for i in items]
+    for item in items:
+        iid = str(item.item_id)
+        find(iid)
+        keys = set(thread_keys.get(iid, ()))
+        subj = _norm_subject_key(item.subject)
+        sender = " ".join(str(item.sender or "").lower().split())
+        if subj and sender:
+            keys.add(f"topic:{sender}|{subj}")
+        for k in keys:
+            first = owner_of_key.setdefault(k, iid)
+            if first != iid:
+                a, b = find(first), find(iid)
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
+    for item, iid in zip(items, ids):
+        item.thread = find(iid)
 
 
 def _prepared(i: Mapping[str, Any]) -> m.AutopilotPrepared:
@@ -1040,25 +1196,54 @@ def _prepared(i: Mapping[str, Any]) -> m.AutopilotPrepared:
         m.AutopilotOption(
             label=clean_user_text(o.get("label") or ""),
             reply=clean_user_text(o.get("reply") or ""),
+            why=clean_user_text(o.get("why") or "") or None,
+            risk=clean_user_text(o.get("risk") or "") or None,
+            recommended=bool(o.get("recommended")),
         )
         for o in (i.get("options") or ())
-        if isinstance(o, Mapping) and str(o.get("reply") or "").strip()
+        if isinstance(o, Mapping) and (str(o.get("reply") or "").strip() or str(o.get("label") or "").strip())
     ]
     facts = [clean_user_text(f) for f in (i.get("facts") or ()) if str(f or "").strip()]
     return m.AutopilotPrepared(
         item_id=i["item_id"], sender=clean_user_text(i["sender"]), channel=i["channel"],
         subject=clean_user_text(i["subject"]), message=clean_user_text(i["message"]),
+        message_from=clean_user_text(i.get("message_from") or "") or None, message_mine=i.get("message_mine"),
         kind=i["kind"], summary=clean_user_text(i["summary"]),
         note=clean_note_spacing(clean_user_text(i["note"])),
         body=clean_user_text(i["body"]), to=list(i["to"]), ask=clean_user_text(i.get("ask", "")),
         facts=facts, todos=todos, options=options, redo=bool(i.get("redo", False)),
+        links=[m.AutopilotLink(label=str(lk["label"]), href=str(lk["href"]))
+               for lk in (i.get("links") or ()) if isinstance(lk, Mapping)
+               and str(lk.get("href") or "").startswith("/") and str(lk.get("label") or "")],
+        why=clean_user_text(i.get("why") or "") or None,
+        decisions=[m.AutopilotDecisionPoint(question=d["question"], options=[
+            m.AutopilotOption(label=o["label"], reply="", why=o.get("why") or None,
+                              risk=o.get("risk") or None, recommended=bool(o.get("recommended")))
+            for o in d.get("options") or ()]) for d in (i.get("decisions") or ())],
         created_at=iso(i["basis_at"]) or "",
         state=i["state"], verified_at=iso(i["verified_at"]), plan_status=i["plan_status"],
         plan_reason=i["plan_reason"], plan_at=iso(i.get("plan_at")),
         requested_at=iso(i.get("requested_at")),
         next_act=(str(i.get("next_act") or "").strip() or None),
         prepared_writes=[dict(w) for w in (i.get("prepared_writes") or ()) if isinstance(w, Mapping)],
-        prepared_documents=[dict(d) for d in (i.get("prepared_documents") or ()) if isinstance(d, Mapping)])
+        prepared_documents=[dict(d) for d in (i.get("prepared_documents") or ()) if isinstance(d, Mapping)],
+        due_at=iso(_real_due(i)), matter_kind=(str(i.get("kind_of_matter") or "") or None))
+
+
+def _real_due(i: Mapping[str, Any]) -> Any:
+    """A matter's due date only when it is a real deadline: reject the matters upsert's
+    ``basis_at + 1 day`` placeholder (so undated asks never read "Overdue") AND reject
+    impossible historical dates mentioned inside a thread (strictly more than 1 day earlier
+    than ``basis_at``) so a recent message never shows e.g. "Overdue 75 d"."""
+    due, basis = i.get("due_at"), i.get("basis_at")
+    due_dt = _as_utc(due)
+    basis_dt = _as_utc(basis)
+    if due_dt is not None and basis_dt is not None:
+        if due_dt - basis_dt == dt.timedelta(days=1):
+            return None
+        if due_dt < basis_dt - dt.timedelta(days=1):
+            return None
+    return due
 
 
 def _matter(backend: Any, reader: Reader, item_id: str) -> dict[str, Any]:
@@ -1160,6 +1345,384 @@ def reopen_matter(backend: Any, reader: Reader, item_id: str, *,
     return True
 
 
+class AssistRefineRequest(BaseModel):
+    """In-place refinement request for an Assist draft, piece, or suggestion."""
+    instruction: str = Field(..., min_length=1, max_length=2000, description="How to adjust the draft or quote.")
+    body: str = Field(default="", description="Current draft body text.")
+    subject: str = Field(default="", description="Current draft subject.")
+    to: list[str] = Field(default_factory=list, description="Current To recipients.")
+    cc: list[str] = Field(default_factory=list, description="Current CC recipients.")
+    kind: str = Field(default="draft", description="draft, piece, item, or suggestion.")
+    title: str = Field(default="", description="Card title for context.")
+    context_summary: str = Field(default="", description="Context summary.")
+    facts: list[str] = Field(default_factory=list, description="Verified facts on the card.")
+    lines: list[dict[str, Any]] = Field(default_factory=list, description="Structured Quote/PO/SO line items.")
+    fx_rate: Optional[float] = Field(default=None, description="Current FX rate (CAD per 1 USD).")
+    fx_source: str = Field(default="", description="FX rate source attribution.")
+    fx_date: str = Field(default="", description="FX rate date.")
+
+
+class AssistRefineChange(BaseModel):
+    """One concrete change made by an in-place refine pass."""
+    field: str
+    summary: str
+
+
+class AssistRefineResponse(BaseModel):
+    """Refined draft preview returned to the Assist card for Before/After review. Never sends or writes."""
+    item_id: str
+    body: str
+    subject: str = ""
+    to: list[str] = Field(default_factory=list)
+    cc: list[str] = Field(default_factory=list)
+    lines: list[dict[str, Any]] = Field(default_factory=list)
+    fx_rate: Optional[float] = None
+    fx_source: str = ""
+    fx_date: str = ""
+    changes: list[AssistRefineChange] = Field(default_factory=list)
+    engine: str = "structured"
+    note: str = ""
+
+
+_REFINE_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SIGN_OFF_RE = re.compile(
+    r"^(?:thanks|thank\s+you|best(?:\s+regards)?|regards|kind\s+regards|warm\s+regards|cheers|sincerely)\b",
+    re.IGNORECASE,
+)
+_MATTER_HEX_RE = re.compile(r"^[0-9a-f]{24}$")
+_JOB_PIECE_ID_RE = re.compile(r"^([^:\s]{4,80}):(\d+)$")
+_SOFTEN_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bASAP\b", re.IGNORECASE), "at your earliest convenience"),
+    (re.compile(r"\bimmediately\b", re.IGNORECASE), "as soon as practical"),
+    (re.compile(r"\bmust\b", re.IGNORECASE), "would appreciate if we could"),
+    (re.compile(r"\bneed you to\b", re.IGNORECASE), "could you please"),
+    (re.compile(r"\boverdue\b", re.IGNORECASE), "past our target date"),
+    (re.compile(r"\burgent(?:ly)?\b", re.IGNORECASE), "time-sensitive"),
+    (re.compile(r"\brequire(?:s|d)?\b", re.IGNORECASE), "would appreciate"),
+)
+_FILLER_LINE_RE = re.compile(
+    r"^(?:i\s+hope\s+(?:this|you\s+are)\b.*|please\s+do\s+not\s+hesitate\s+to\b.*|"
+    r"thank\s+you\s+in\s+advance\s+for\s+your\s+(?:prompt\s+)?attention\b.*|"
+    r"just\s+following\s+up\s+on\s+the\s+below\s+email\.?)$",
+    re.IGNORECASE,
+)
+
+
+def _insert_before_signoff(body: str, addition: str) -> str:
+    clean_add = addition.strip()
+    if not clean_add:
+        return body
+    raw = body.strip()
+    if not raw:
+        return clean_add
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    if paragraphs and _SIGN_OFF_RE.match(paragraphs[-1]):
+        paragraphs.insert(len(paragraphs) - 1, clean_add)
+    else:
+        paragraphs.append(clean_add)
+    return "\n\n".join(paragraphs)
+
+
+def _soften_paragraph(text: str) -> tuple[str, bool]:
+    out = text
+    for pat, repl in _SOFTEN_SUBS:
+        out = pat.sub(repl, out)
+    if out != text:
+        return out, True
+    stripped = text.strip()
+    if not stripped:
+        return text, False
+    if re.match(r"^(?:when\s+you\s+have\s+a\s+moment|if\s+possible|we\s+would\s+appreciate)", stripped, re.IGNORECASE):
+        return text, False
+    lowered_first = stripped[0].lower() + stripped[1:] if len(stripped) > 1 and stripped[0].isupper() and not stripped[:2].isupper() else stripped
+    return f"When you have a moment, {lowered_first}", True
+
+
+def _apply_structured_refinement(item_id: str, body: AssistRefineRequest) -> AssistRefineResponse:
+    from operating.card_text import mask_served
+
+    instruction = mask_served(" ".join(body.instruction.split()))
+    next_body = mask_served(body.body or "")
+    next_subject = mask_served(body.subject or "")
+    next_to = [x.strip() for x in (body.to or []) if str(x).strip()]
+    next_cc = [x.strip() for x in (body.cc or []) if str(x).strip()]
+    next_lines = [dict(ln) for ln in (body.lines or []) if isinstance(ln, Mapping)]
+    next_fx_rate = body.fx_rate
+    next_fx_source = (body.fx_source or "").strip()
+    next_fx_date = (body.fx_date or "").strip()
+    changes: list[AssistRefineChange] = []
+    notes: list[str] = []
+
+    context_blob = " ".join([body.context_summary or "", *(body.facts or ())])
+    known_emails = _REFINE_EMAIL_RE.findall(context_blob)
+
+    clauses = [
+        c.strip()
+        for c in re.split(
+            r"\s*;\s*|\s*,\s*(?=(?:cc|add\s+cc|copy|to|send\s+to|subject|change\s+subject|"
+            r"soften|warmer|more\s+polite|shorter|concise|brief|tighten|firmer|urgent|"
+            r"swap|replace|change|set\s+qty|qty|quantity|fx|exchange\s+rate|discount|"
+            r"add|mention|include|note)\b)",
+            instruction,
+            flags=re.IGNORECASE,
+        )
+        if c.strip()
+    ]
+    if not clauses:
+        clauses = [instruction]
+
+    matched_any = False
+
+    for clause in clauses:
+        low = clause.lower()
+
+        # 1.
+        cc_m = re.match(r"^(?:add\s+)?(?:cc|copy)\s*:?\s+(.+)$", clause, re.IGNORECASE)
+        if cc_m:
+            matched_any = True
+            target = cc_m.group(1).strip()
+            emails = _REFINE_EMAIL_RE.findall(target)
+            if not emails:
+                token = re.sub(r"[^a-z0-9._-]", "", target.split()[0].lower())
+                emails = [e for e in known_emails if token and e.lower().startswith(token)]
+            if emails:
+                added: list[str] = []
+                existing_low = {e.lower() for e in next_cc}
+                for e in emails:
+                    if e.lower() not in existing_low:
+                        next_cc.append(e)
+                        existing_low.add(e.lower())
+                        added.append(e)
+                if added:
+                    changes.append(AssistRefineChange(field="cc", summary=f"Added CC: {', '.join(added)}"))
+            else:
+                notes.append(f"Confirm exact email address to CC {target}.")
+                changes.append(AssistRefineChange(field="cc", summary=f"Flagged CC request for {target} (confirm address)"))
+            continue
+
+        # 2.
+        subj_m = re.match(r"^(?:change\s+|set\s+|update\s+)?subject(?:\s+to)?\s*:?\s+(.+)$", clause, re.IGNORECASE)
+        if subj_m:
+            matched_any = True
+            new_subj = subj_m.group(1).strip().strip("\"'")
+            if new_subj and new_subj != next_subject:
+                next_subject = new_subj
+                changes.append(AssistRefineChange(field="subject", summary=f"Updated subject to \"{new_subj}\""))
+            continue
+
+        # 3. Swap / change packaging
+        pkg_m = re.match(
+            r"^(?:swap|change|switch|update)\s+packaging(?:\s+(?:to|for|with))?\s*(.*)$",
+            clause,
+            re.IGNORECASE,
+        )
+        if pkg_m:
+            matched_any = True
+            spec = pkg_m.group(1).strip().strip("\"'")
+            if next_lines:
+                for ln in next_lines:
+                    ln["packaging_note"] = spec or "Alternate packaging option requested"
+                changes.append(
+                    AssistRefineChange(
+                        field="lines",
+                        summary=f"Updated packaging note on {len(next_lines)} line(s)" + (f" to \"{spec}\"" if spec else ""),
+                    )
+                )
+            line_text = (
+                f"Could we update the packaging to {spec} and confirm any impact on unit pricing and lead time?"
+                if spec
+                else "Could we review the alternate packaging option and confirm any impact on pricing and lead time?"
+            )
+            if spec and re.search(r"\bpackaging\b", next_body, re.IGNORECASE):
+                updated_body = re.sub(
+                    r"\b(?:current\s+|standard\s+)?packaging\b",
+                    f"{spec} packaging",
+                    next_body,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                if updated_body != next_body:
+                    next_body = updated_body
+                else:
+                    next_body = _insert_before_signoff(next_body, line_text)
+            else:
+                next_body = _insert_before_signoff(next_body, line_text)
+            changes.append(AssistRefineChange(field="body", summary=f"Adjusted draft for packaging ({spec or 'alternate option'})"))
+            continue
+
+        # 4. Generic replace X with Y
+        rep_m = re.match(r"^(?:replace|change)\s+[\"']?(.+?)[\"']?\s+(?:with|to)\s+[\"']?(.+?)[\"']?$", clause, re.IGNORECASE)
+        if rep_m:
+            old_val, new_val = rep_m.group(1).strip(), rep_m.group(2).strip()
+            if old_val and new_val and old_val.lower() != new_val.lower():
+                pat = re.compile(re.escape(old_val), re.IGNORECASE)
+                replaced_body = pat.sub(new_val, next_body)
+                line_hits = 0
+                for ln in next_lines:
+                    for k in ("description", "packaging_note", "item"):
+                        if isinstance(ln.get(k), str) and pat.search(ln[k]):
+                            ln[k] = pat.sub(new_val, ln[k])
+                            line_hits += 1
+                if replaced_body != next_body or line_hits > 0:
+                    matched_any = True
+                    next_body = replaced_body
+                    changes.append(AssistRefineChange(field="body", summary=f"Replaced \"{old_val}\" with \"{new_val}\""))
+                    if line_hits > 0:
+                        changes.append(AssistRefineChange(field="lines", summary=f"Updated {line_hits} line field(s)"))
+                    continue
+
+        # 5. Soften paragraph N or whole draft
+        soft_m = re.match(r"^(?:soften|make\s+warmer|warmer|more\s+polite|friendlier)(?:\s+(?:paragraph|para|p)\s*(\d+))?$", clause, re.IGNORECASE)
+        if soft_m:
+            matched_any = True
+            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", next_body.strip()) if p.strip()]
+            para_num = int(soft_m.group(1)) if soft_m.group(1) else None
+            if paragraphs:
+                if para_num is not None and 1 <= para_num <= len(paragraphs):
+                    updated_p, changed_p = _soften_paragraph(paragraphs[para_num - 1])
+                    paragraphs[para_num - 1] = updated_p
+                    next_body = "\n\n".join(paragraphs)
+                    changes.append(AssistRefineChange(field="body", summary=f"Softened tone in paragraph {para_num}"))
+                else:
+                    changed_any_p = False
+                    for idx_p, p in enumerate(paragraphs):
+                        if idx_p == 0 and re.match(r"^(?:hi|hello|dear)\b", p, re.IGNORECASE) and len(p) < 40:
+                            continue
+                        if _SIGN_OFF_RE.match(p):
+                            continue
+                        updated_p, changed_p = _soften_paragraph(p)
+                        if changed_p:
+                            paragraphs[idx_p] = updated_p
+                            changed_any_p = True
+                    if not changed_any_p:
+                        paragraphs.insert(min(1, len(paragraphs)), "Thanks for your help looking into this when you have a moment.")
+                    next_body = "\n\n".join(paragraphs)
+                    changes.append(AssistRefineChange(field="body", summary="Softened tone across draft"))
+            continue
+
+        # 6. Shorter / concise
+        if re.match(r"^(?:make\s+(?:it\s+)?)?(?:shorter|concise|brief|tighten|trim)\b", low):
+            matched_any = True
+            kept_lines = [ln for ln in next_body.splitlines() if not _FILLER_LINE_RE.match(ln.strip())]
+            condensed = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+            if condensed == next_body.strip():
+                paragraphs = [p.strip() for p in re.split(r"\n\s*\n", condensed) if p.strip()]
+                if len(paragraphs) > 3:
+                    condensed = "\n\n".join([paragraphs[0], paragraphs[1], paragraphs[-1]])
+            next_body = condensed
+            changes.append(AssistRefineChange(field="body", summary="Tightened draft for brevity"))
+            continue
+
+        # 7. Firmer / direct / urgent
+        if re.match(r"^(?:make\s+(?:it\s+)?)?(?:firmer|more\s+direct|direct|urgent|escalate)\b", low):
+            matched_any = True
+            next_body = _insert_before_signoff(
+                next_body,
+                "Please confirm status and exact ship/delivery timing by end of day so we can keep production on schedule.",
+            )
+            changes.append(AssistRefineChange(field="body", summary="Made ask firmer with clear timing expectation"))
+            continue
+
+        # 8. FX rate adjustment
+        fx_m = re.match(r"^(?:set\s+|update\s+)?(?:fx(?:\s+rate)?|exchange\s+rate)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)\b(.*)$", clause, re.IGNORECASE)
+        if fx_m:
+            matched_any = True
+            rate_val = float(fx_m.group(1))
+            if rate_val > 0:
+                next_fx_rate = round(rate_val, 6)
+                tail = fx_m.group(2).strip()
+                if tail:
+                    next_fx_source = tail.lstrip("(-: ").rstrip(")")
+                changes.append(AssistRefineChange(field="fx_rate", summary=f"Updated FX rate to {next_fx_rate:.4f}"))
+            continue
+
+        # 9. Quantity adjustment
+        qty_m = re.match(r"^(?:set\s+|update\s+)?(?:qty|quantity)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)\b", clause, re.IGNORECASE)
+        if qty_m and next_lines:
+            matched_any = True
+            q_val = float(qty_m.group(1))
+            if q_val >= 0:
+                next_lines[0]["quantity"] = q_val
+                changes.append(AssistRefineChange(field="lines", summary=f"Updated line 1 quantity to {q_val:g}"))
+            continue
+
+        # 10. Explicit add/mention/include/note clause
+        add_m = re.match(r"^(?:add|mention|include|note(?:\s+that)?|ask\s+(?:about|for)|confirm)\s*:?\s+(.+)$", clause, re.IGNORECASE)
+        if add_m:
+            matched_any = True
+            point = add_m.group(1).strip()
+            sentence = point[0].upper() + point[1:] if point else ""
+            if sentence and sentence[-1] not in ".!?":
+                sentence += "."
+            next_body = _insert_before_signoff(next_body, sentence)
+            changes.append(AssistRefineChange(field="body", summary=f"Added detail: {sentence[:80]}"))
+            continue
+
+    if not matched_any:
+        sentence = instruction[0].upper() + instruction[1:]
+        if sentence[-1] not in ".!?":
+            sentence += "."
+        next_body = _insert_before_signoff(next_body, sentence)
+        changes.append(AssistRefineChange(field="body", summary=f"Applied refinement note: {instruction[:80]}"))
+
+    return AssistRefineResponse(
+        item_id=item_id,
+        body=next_body,
+        subject=next_subject,
+        to=next_to,
+        cc=next_cc,
+        lines=next_lines,
+        fx_rate=next_fx_rate,
+        fx_source=next_fx_source,
+        fx_date=next_fx_date,
+        changes=changes,
+        engine="structured",
+        note=" ".join(notes),
+    )
+
+
+def _verify_refine_access(backend: Any, reader: Reader, item_id: str) -> None:
+    """Enforce ACLs & read-only view-as protection on in-place draft refinement."""
+    if bool(getattr(getattr(reader, "session", None), "view_as", False)):
+        raise UserFacing("action_refused", "Cannot refine drafts while viewing as someone else.", 403)
+    pool = _pool(backend)
+    if _MATTER_HEX_RE.match(item_id) and pool is not None:
+        _matter(backend, reader, item_id)
+        return
+    m_piece = _JOB_PIECE_ID_RE.match(item_id)
+    if m_piece and pool is not None:
+        from . import assist_jobs
+        assist_jobs._job(backend, reader, m_piece.group(1))
+        return
+    if item_id.startswith("ap_"):
+        find_fn = getattr(backend, "_apa_find_item", None)
+        if callable(find_fn):
+            found = find_fn(reader, item_id)
+            if found is None or not found.get("mine"):
+                raise UserFacing("not_found", "That item is not on your list.", 404)
+
+
+def refine_assist_item(
+    backend: Any,
+    reader: Reader,
+    item_id: str,
+    body: AssistRefineRequest,
+) -> AssistRefineResponse:
+    """Refine an Assist draft or Quote/PO payload in-place without leaving Assist.
+    Never sends messages or commits external writes; returns a preview for Before/After review."""
+    _verify_refine_access(backend, reader, item_id)
+    if not (body.instruction or "").strip():
+        raise UserFacing("invalid_request", "Tell the assistant how to adjust this draft first.", 422)
+    custom = getattr(backend, "assist_refiner", None)
+    if callable(custom):
+        res = custom(reader, item_id, body)
+        if isinstance(res, AssistRefineResponse):
+            return res
+        if isinstance(res, Mapping):
+            return AssistRefineResponse(item_id=item_id, **res)
+    return _apply_structured_refinement(item_id, body)
+
+
 def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -> None:
     """Register the routes (before the queue's item routes: see the module text)."""
 
@@ -1237,6 +1800,24 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
         backend.autopilot_take(who, found["legacy"])
         _bump_assist_drafts(backend)
         return matters_list(backend, who, fresh=True)
+
+    @app.get("/api/autopilot/items/{item_id}/evidence", response_model=m.CardEvidence,
+             tags=["actions"], responses=_ERR)
+    def assist_item_evidence(item_id: str, who: Reader = Depends(reader)) -> m.CardEvidence:
+        """Why and evidence for one card on your list: each source it stands on, opened as
+        you, most depended on first, with the line that bears on it and a link into its
+        original system (or why there is none). Nothing is written."""
+        from . import card_evidence
+        return card_evidence.for_item(backend, who, item_id)
+
+    @app.post("/api/assist/items/{item_id}/refine", response_model=AssistRefineResponse,
+              tags=["actions"], responses={**_ERR, 403: {"model": m.ErrorResponse}})
+    def assist_item_refine(item_id: str, body: AssistRefineRequest,
+                           who: Reader = Depends(reader)) -> AssistRefineResponse:
+        """Refine an Assist draft, reply, or Quote/PO payload in-place inside the card.
+        Returns a preview with structured change notes for Before/After comparison; never
+        sends emails or writes to external systems."""
+        return refine_assist_item(backend, who, item_id, body)
 
 
 def _journal_decision(backend: Any, reader: Reader, item_id: str,

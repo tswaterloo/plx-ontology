@@ -122,6 +122,39 @@ class ExploreTests(unittest.TestCase):
                          explorer.SAME_RECORD)
 
 
+class SpreadTests(unittest.TestCase):
+    def test_walks_read_side_by_side_give_the_same_page_as_one_after_another(self):
+        """12-01: a PO's 12 walks one after another took 14 s; read side by side (finishing
+        in any order) the page is the same, budget, caps, partial and order included."""
+        import random
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        links, walks = [], {}
+        for k in range(explorer.MAX_KINDS + 2):
+            key = (f"K{k:02d}.rel", "reverse" if k % 2 else "forward")
+            links.append((*key, 9))
+            walks[key] = ({"error": {"code": "boom"}} if k == 3 else
+                          around([f"{k}-{i}" for i in range(9)], "verified" if k % 3 else "lead",
+                                 more=k % 4 == 0, lost=k == 5, kind=f"Kind{k:02d}"))
+        serial = explorer.explore(View(links, walks), OID, open_url=url)
+        started = []
+
+        def spread(call, tasks, late):
+            def run(i):
+                time.sleep(random.random() / 200)   # finish out of order
+                started.append(i)
+                return tasks[i](call)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                return list(pool.map(run, range(len(tasks))))
+        for _ in range(5):
+            view = View(links, walks)
+            side = explorer.explore(view, OID, open_url=url, spread=spread)
+            self.assertEqual(side.model_dump(mode="json"), serial.model_dump(mode="json"))
+            self.assertEqual(sum(1 for c in view.calls if c[0] == "plx.around"), explorer.MAX_KINDS)
+        self.assertTrue(serial.capped and serial.partial)
+        self.assertEqual(sum(len(g.nodes) for g in serial.groups), explorer.MAX_NODES)
+
+
 class Roundtrip(unittest.TestCase):
     def test_model_is_closed(self):
         with self.assertRaises(Exception):

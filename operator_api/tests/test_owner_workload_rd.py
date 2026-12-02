@@ -102,6 +102,11 @@ class Backend(be.WorkspaceBackend):
 
 class Owner(unittest.TestCase):
     def setUp(self):
+        # the route's leadership gate (owner 12-02, operator_api.tests.test_team_access) is
+        # passed here: these tests pin the Team backend's own per-reader rules behind it
+        leader = mock.patch("operator_api.team_access.is_leader", return_value=True)
+        leader.start()
+        self.addCleanup(leader.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)

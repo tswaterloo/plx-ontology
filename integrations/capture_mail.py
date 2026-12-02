@@ -3167,6 +3167,11 @@ class MailCaptureStore:
                     else reading["text_sha256"]})
                 row["content_text"] = (None if read is None else read.text if page is None
                                        else read.page(page))
+                if read is not None and read.paged and \
+                        any(number is None for number, _ in read.pages):
+                    # a paged file read with no page spans (a PDF no reader could count,
+                    # read whole, or one with no text): which pages exist is unknown
+                    row["pages_known"] = False
                 if page is not None and row["content_text"] is None:
                     return None
                 if read is not None and read.skipped_by_cap is not None:

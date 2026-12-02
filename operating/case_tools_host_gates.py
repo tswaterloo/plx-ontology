@@ -27,6 +27,11 @@ def _set_key(fast: Any) -> tuple:
     return ("people-excluded-versions", type(fast).__name__, fast.exclusion, fast.covered_ver)
 
 
+# The schemes a mailbox's reach decides (``employee_mail_audience.mail_reach``): its mail,
+# calendar events and the transcripts of meetings it organized (``mail:<object id>``).
+MAIL_SCOPED_SCHEMES = frozenset({"graph-mail", "calendar-event", "meeting-transcript"})
+
+
 class _GatesMixin:
     """Methods of ``CaptureCaseHostTools`` (``case_tools_host_gates``); mixed in there, never used alone."""
 
@@ -231,6 +236,12 @@ class _GatesMixin:
         from operating.pg import people_excluded
         if not people_excluded.decides(handle):
             return None
+        if handle.partition("://")[0] in MAIL_SCOPED_SCHEMES and not self._full_mail(actor):
+            # a full reader whose mail is scoped (Their own and
+            # their reports'): their mail, calendars and transcripts are decided by the
+            # gate below (the mail reach, then each item's checks), and their gate key is
+            # the runtime gate's (``key_material``, ``full_reader_tag``), never the set's
+            return None
         bound = self._call_bound
         if (bound.search or _PAGE_BUILD.get()) and (self._in_call or _ACTIVE_CALL.get() is not None):
             # one decision per reader in a call: the set, the reader's gate and its level
@@ -241,6 +252,22 @@ class _GatesMixin:
                 bound.memo[key] = self._full_reader_set_now(actor)
             return bound.memo[key]
         return self._full_reader_set_now(actor)
+
+    def _full_mail(self, actor: Any) -> bool:
+        """Whether ``actor`` reads every mailbox (``EmployeeEntitlement.full_mail``), decided
+        once per reader in a call; undecidable: False (the gate below decides)."""
+        bound = self._call_bound
+        key = ("full-mail", actor)
+        if key in bound.memo:
+            return bound.memo[key]
+        try:
+            entitlement = self.runtime.employee_gate.entitlement(actor)
+            full = bool(entitlement is not None and entitlement.full_mail())
+        except Exception:  # noqa: BLE001 - undecidable: the full gate decides
+            full = False
+        if bound.search or _PAGE_BUILD.get():
+            bound.memo[key] = full
+        return full
 
     def _full_reader_set_now(self, actor: Any) -> Any:
         from operating.pg import people_excluded

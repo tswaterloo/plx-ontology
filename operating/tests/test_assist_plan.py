@@ -52,7 +52,8 @@ class Parsed(unittest.TestCase):
         got = plan.parse("```json\n" + ok + "\n```")
         self.assertEqual(got["status"], "planned")
         self.assertEqual([a["act"] for a in got["plan"]["acts"]], ["forward", "reply"])
-        self.assertEqual(got["plan"]["acts"][1]["choices"], list("abcd"))   # not cut
+        # not cut; each choice carries its why, risk and recommendation (bare labels read as such)
+        self.assertEqual([c["label"] for c in got["plan"]["acts"][1]["choices"]], list("abcd"))
         for bad in ('{"acts": [], "why": "x"}', '{"acts": [{"act": "teleport"}], "why": "x"}',
                     '{"acts": [{"act": "reply"}]}', "no json here", "[1]"):
             self.assertEqual(plan.parse(bad), {"status": "failed", "reason": "unparsable"}, bad)

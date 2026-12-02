@@ -140,8 +140,8 @@ describe("a record search that could not run", () => {
   });
 });
 
-describe("slash commands, Ask modes, and Playbooks in palette", () => {
-  it("surfaces /commands when typing a leading slash and opens Ask with resolved options", async () => {
+describe("palette: Ask modes, no slash commands or Playbooks (owner 12-02)", () => {
+  it("a leading slash is just Ask text: no command list, Enter asks it", async () => {
     render(
       <CommandPaletteProvider>
         <Opener />
@@ -150,17 +150,10 @@ describe("slash commands, Ask modes, and Playbooks in palette", () => {
     await userEvent.click(screen.getByRole("button", { name: "open" }));
     const input = await screen.findByTestId("palette-input");
     await userEvent.type(input, "/po 90412");
-    await screen.findByText(/PO Deep Check/);
-    await userEvent.keyboard("{Enter}");
-    expect(nav.push).toHaveBeenCalledTimes(1);
-    const dest = String(nav.push.mock.calls[0][0]);
-    expect(dest).toContain("/ask?");
-    expect(dest).toContain("mode=deep");
-    expect(dest).toContain("format=timeline");
-    expect(dest).toContain("90412");
+    expect(screen.queryByText(/PO Deep Check/)).toBeNull();
   });
 
-  it("shows Commands, Modes, and Playbooks sections when palette opens empty", async () => {
+  it("shows Modes, and no Commands or Playbooks, when the palette opens empty", async () => {
     render(
       <CommandPaletteProvider>
         <Opener />
@@ -168,8 +161,8 @@ describe("slash commands, Ask modes, and Playbooks in palette", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "open" }));
     await screen.findByTestId("palette-input");
-    expect(screen.getByText("Commands")).toBeInTheDocument();
+    expect(screen.queryByText("Commands")).toBeNull();
     expect(screen.getByText("Modes")).toBeInTheDocument();
-    expect(screen.getByText("Playbooks")).toBeInTheDocument();
+    expect(screen.queryByText("Playbooks")).toBeNull();
   });
 });

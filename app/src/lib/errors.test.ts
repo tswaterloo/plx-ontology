@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, apiErrorFrom, GENERIC_ERROR, incidentOf, plainError } from "./errors";
+import { ApiError, apiErrorFrom, GENERIC_ERROR, incidentOf, plainError, userMessage } from "./errors";
+import { say } from "@/app/_core/run";
+import { splitTables } from "./markdown";
 
 describe("plainError", () => {
   it("maps known codes and statuses to plain sentences", () => {
@@ -35,5 +37,26 @@ describe("apiErrorFrom", () => {
 
   it("survives a non-JSON body", async () => {
     expect(await apiErrorFrom(new Response("<html>502</html>", { status: 502 }))).toMatchObject({ code: "http_502" });
+  });
+});
+
+describe("a refused action is said in words, never as its code (walk 12-01: 'Server: ops_walk_outside_refused')", () => {
+  it("uses the server's sentence for a refusal it explains, and the known sentence for a known code", () => {
+    const refused = new ApiError(403, "ops_walk_outside_refused", undefined, "This walk session never sends, approves or writes outside the Workbench.");
+    expect(say(refused)).toBe("This walk session never sends, approves or writes outside the Workbench.");
+    expect(say(refused)).not.toMatch(/_refused/);
+    expect(userMessage(new ApiError(404, "not_found"))).toBe(plainError(new ApiError(404, "not_found")));
+    // a refusal with no sentence never shows its code either
+    expect(say(new ApiError(403, "some_new_refusal"))).not.toMatch(/some_new_refusal/);
+  });
+});
+
+describe("answer tables", () => {
+  it("turn an HTML line break inside a cell into a line break, never the text <br>", () => {
+    const [t] = splitTables("| PO | Receipts |\n|---|---|\n| PO100109 | 107065: 500 KG<br>107066: 500 KG |");
+    expect(t.kind).toBe("table");
+    if (t.kind !== "table") return;
+    expect(t.rows[0][1]).toBe("107065: 500 KG\n107066: 500 KG");
+    expect(t.rows[0][1]).not.toMatch(/<br/i);
   });
 });

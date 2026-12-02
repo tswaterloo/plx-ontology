@@ -2,16 +2,15 @@
 
 import { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CustomSwitchesSection } from "@/components/autopilot/custom-switch-builder";
 import { EveryoneView } from "@/components/autopilot/prepared";
 import { DraftsPanel } from "@/components/autopilot/opt-in";
 import { TeamsConnect } from "@/components/autopilot/teams-connect";
 import { ErrorNotice } from "@/components/ui/notice";
 import type { AutopilotArea as Area } from "@/lib/types";
 
-// The Switches tab of Assist (route /autopilot and /assist?show=switches): AI-prompted
-// custom switches on top (with full schedule, event, active window, cooldown, and Off /
-// Confirm / Auto controls), followed by built-in defaults and admin visibility.
+// The Built in tab of Assist's Automations (route /autopilot and /assist?show=switches): the
+// built-in switches and admin visibility. Your own routines (custom switches are Assist
+// workflows) are made on the Your routines tab only (pilot 12-02: two builders for one thing).
 // Nothing is sent until you confirm it (unless Auto is switched on within your limits).
 
 export function AutopilotView({ area: initial }: { area: Area; onReload?: () => void }) {
@@ -21,17 +20,18 @@ export function AutopilotView({ area: initial }: { area: Area; onReload?: () => 
   const params = useSearchParams();
   const router = useRouter();
   const linked = params.get("item");
-  const autoFocusCreate = params.get("create") === "1";
+  // pilot 12-02: a custom switch is an Assist workflow; it is made in one place, Your routines
+  const create = params.get("create") === "1";
   useEffect(() => {
-    if (params.get("tab") === "audit") router.replace("/assist?show=log");
+    if (create) router.replace("/assist?tab=workflows");
+    else if (params.get("tab") === "audit") router.replace("/assist?show=log");
     else if (linked) router.replace(`/?item=${encodeURIComponent(linked)}`);
-  }, [params, router, linked]);
+  }, [params, router, linked, create]);
   const admin = area.owner || area.drafts_switched_on != null;
   return (
     <div className="mx-auto w-full max-w-[820px] space-y-5 pb-10" data-testid="autopilot">
       {area.switches?.global_off && <ErrorNotice tone="notice" message="Every autopilot write is switched off. A confirm is recorded and nothing is sent." />}
       {area.switches?.autopilot_off && <ErrorNotice tone="notice" message="The autopilot is switched off on this server: nothing new is prepared." />}
-      <CustomSwitchesSection autoFocusCreate={autoFocusCreate} />
       <section aria-labelledby="ap-builtin-defaults" className="rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs space-y-5">
         <div className="space-y-0.5">
           <h2 id="ap-builtin-defaults" className="text-[14px] font-semibold tracking-tight text-fg">

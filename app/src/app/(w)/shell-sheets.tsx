@@ -3,52 +3,70 @@
 import { Command as Cmdk } from "cmdk";
 import {
   ArrowLeft,
+  ArrowUpRight,
   BookOpen,
   Building2,
+  Check,
   ClipboardList,
+  Copy,
   Database,
   ExternalLink,
   FileText,
   FolderOpen,
+  History,
   MessageSquareText,
   Package,
   Search,
+  Send,
   Slash,
   Sparkles,
   Truck,
   User,
   Workflow,
   X,
+  Zap,
   type LucideIcon,
 } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
-import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, sourceReadPath, suggest } from "@/lib/api";
-import { fieldLabel, fieldValue, isInternalField, isUnsetDate, typeLabel } from "@/lib/format";
+import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, searchFiles, sourceReadPath, suggest } from "@/lib/api";
+import { fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
+import { useRecentRecords } from "@/lib/saved";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { handleLabel } from "../(main)/live";
 import {
-  ASK_MODES,
+  PICKABLE_ASK_MODES,
   DEPARTMENT_SKILLS,
   SLASH_COMMANDS,
   buildAskHref,
   expandCommandPrompt,
-  filterSkills,
-  filterSlashCommands,
   parseSlashInput,
 } from "@/lib/ask-commands";
 import { stashPending } from "@/lib/pending";
 import { Cell } from "@/components/biz-page";
-import { CleanMessageBody } from "@/components/source-view";
+import {
+  CleanMessageBody,
+  exactRecordHref,
+  externalLinkLabel,
+  extractRecordIdentity,
+  extractScalarFieldPairs,
+  humanizeErpColumnLabel,
+  isGenericRecordTitle,
+  sourceTitle,
+  splitSummaryAndRawFields,
+} from "@/components/source-view";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { useExternalDrawerClaim } from "@/components/ui/sheet";
 import { VoiceMicButton } from "@/components/voice-mic-button";
+import { DecisionBotPanel, useSafePathname } from "@/components/companion/decision-bot-panel";
+import { isDecideShortcut, type DecisionBotMode } from "@/components/companion/decision-bot";
 import type { BizPage, ObjectPage, SourceView } from "@/lib/types";
 import { useGlass } from "./glass";
 import { readableFields, refFromView, refText } from "../_core/records";
 import { startJob, useRecordSearch } from "../_core/search";
+import { fileOpenHref, fileWhere, type FileHitWithContext } from "@/components/files";
 
 type Tell = { text: string; undo?: () => void };
 type NavItem = { href: string; label: string; icon: React.ComponentType<{ className?: string; weight?: "duotone" | "fill" | "regular"; strokeWidth?: number }> };
@@ -139,54 +157,6 @@ type BrowseRecordItem = {
 
 const BROWSE_RECORDS: readonly BrowseRecordItem[] = [
   {
-    id: "all",
-    label: "Browse all records",
-    href: "/records",
-    hint: "Orders, customers, suppliers, products, and files",
-    words: "browse all records data tables directory lists",
-    icon: Database,
-  },
-  {
-    id: "orders",
-    label: "Orders",
-    href: "/records?kind=orders",
-    hint: "Purchase orders and sales orders",
-    words: "orders purchase po sales late",
-    icon: ClipboardList,
-  },
-  {
-    id: "customers",
-    label: "Customers",
-    href: "/records?kind=customers",
-    hint: "Customer accounts and chains",
-    words: "customers accounts chains buyers",
-    icon: Building2,
-  },
-  {
-    id: "suppliers",
-    label: "Suppliers",
-    href: "/records?kind=suppliers",
-    hint: "Suppliers and manufacturers",
-    words: "suppliers vendors manufacturers",
-    icon: Truck,
-  },
-  {
-    id: "products",
-    label: "Products",
-    href: "/records?kind=products",
-    hint: "Products, items, and lots",
-    words: "products items skus lots inventory",
-    icon: Package,
-  },
-  {
-    id: "documents",
-    label: "Files & Documents",
-    href: "/records?kind=documents",
-    hint: "Invoices, shipments, receipts, and files",
-    words: "files documents invoices shipments receipts sharepoint",
-    icon: FolderOpen,
-  },
-  {
     id: "deliverables",
     label: "Deliverables & Form Fill",
     href: "/artifacts",
@@ -202,18 +172,55 @@ export function SearchSheet({
   onRecord,
   tell,
   nav,
+  initialMode = "find",
+  initialQuery = "",
 }: {
   open: boolean;
   onOpen: (o: boolean) => void;
   onRecord: (h: string, page?: string | null) => void;
   tell: (t: Tell) => void;
   nav: readonly NavItem[];
+  initialMode?: "find" | DecisionBotMode;
+  /** text to search for when the sheet opens (an old list address that carried one) */
+  initialQuery?: string;
 }) {
   const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 28, blur: 12 });
   const router = useRouter();
-  const [q, setQ] = useState("");
+  const activePathname = useSafePathname();
+  const [sheetMode, setSheetMode] = useState<"find" | DecisionBotMode>(initialMode);
+  const [autoRunBot, setAutoRunBot] = useState(false);
+
+  // Keyboard-first 1-keystroke Decide shortcut: Cmd+Shift+D / Ctrl+Shift+D jumps directly into Decide mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isDecideShortcut(e)) {
+        e.preventDefault();
+        setSheetMode("decide");
+        setAutoRunBot(false);
+        onOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onOpen]);
+  const [q, setQ] = useState(initialQuery);
   const [voiceInterim, setVoiceInterim] = useState("");
   const { hits, searching } = useRecordSearch(q);
+  const recent = useRecentRecords();
+  // files by name or folder, beside the records: slower than the record search, so they join the list when they arrive
+  const [fileHits, setFileHits] = useState<{ for: string; items: FileHitWithContext[]; more: boolean }>({ for: "", items: [], more: false });
+  useEffect(() => {
+    const t = q.trim();
+    if (!open || t.length < 2 || t.startsWith("/")) return;
+    const ctl = new AbortController();
+    const timer = window.setTimeout(() => {
+      searchFiles(t, "", 5, ctl.signal).then(
+        (r) => { if (r && Array.isArray(r.items)) setFileHits({ for: t, items: r.items as FileHitWithContext[], more: !!r.more }); },
+        () => {},
+      );
+    }, 300);
+    return () => { window.clearTimeout(timer); ctl.abort(); };
+  }, [q, open]);
   const parsedSlash = useMemo(() => parseSlashInput(q), [q]);
   const rankedHits = useMemo(() => (parsedSlash.hasSlash ? [] : rankRecordHits(hits, q)), [hits, parsedSlash.hasSlash, q]);
   const personHits = useMemo(() => rankedHits.filter((h) => h.type === "Person"), [rankedHits]);
@@ -235,36 +242,16 @@ export function SearchSheet({
     const words = text.toLowerCase().split(/[\s/._-]+/).filter(Boolean);
     return words.some((w) => w.startsWith(low));
   };
-  const slashCommands = useMemo(() => {
-    const trimmed = q.trim();
-    if (!trimmed) return SLASH_COMMANDS.slice(0, 6);
-    if (parsedSlash.hasSlash) {
-      const cq = parsedSlash.exactCommand ? parsedSlash.exactCommand.command : parsedSlash.filterQuery;
-      return filterSlashCommands(cq);
-    }
-    if (trimmed.length < 2) return [];
-    return filterSlashCommands(trimmed)
-      .filter((c) => wordPrefixMatch(c.command.replace(/^\//, ""), trimmed) || wordPrefixMatch(c.label, trimmed))
-      .slice(0, 3);
-  }, [parsedSlash, q]);
+  // owner 12-02: no slash commands or playbooks in search (prompt prefixes over the same Ask)
+  const slashCommands = useMemo(() => [] as typeof SLASH_COMMANDS[number][], []);
   const askModes = useMemo(() => {
     const low = q.trim().toLowerCase();
-    const list = ASK_MODES.filter((m) => m.id !== "auto");
+    const list = PICKABLE_ASK_MODES.filter((m) => m.id !== "auto");
     if (!low) return list;
     if (parsedSlash.hasSlash) return list;
     return list.filter((m) => wordPrefixMatch(m.label, low));
   }, [parsedSlash.hasSlash, q]);
-  const playbooks = useMemo(() => {
-    const trimmed = q.trim();
-    if (!trimmed) return DEPARTMENT_SKILLS.slice(0, 4);
-    if (parsedSlash.hasSlash) {
-      return filterSkills(parsedSlash.filterQuery || parsedSlash.args, "all").slice(0, 5);
-    }
-    if (trimmed.length < 2) return [];
-    return filterSkills(trimmed, "all")
-      .filter((s) => wordPrefixMatch(s.title, trimmed) || wordPrefixMatch(s.department, trimmed))
-      .slice(0, 3);
-  }, [parsedSlash.args, parsedSlash.filterQuery, parsedSlash.hasSlash, q]);
+  const playbooks = useMemo(() => [] as typeof DEPARTMENT_SKILLS[number][], []);
   const filteredBrowse = useMemo(() => {
     const trimmed = q.trim();
     if (!trimmed) return BROWSE_RECORDS;
@@ -315,12 +302,86 @@ export function SearchSheet({
   const row = "flex h-11 cursor-pointer items-center gap-3 rounded-[10px] px-3 text-[15px] data-[selected=true]:bg-[var(--w-select)]";
   const head = "[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-3 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[13px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-[var(--w-ink-3)]";
   return (
-    <Dialog.Root open={open} onOpenChange={(o) => { onOpen(o); if (!o) { setQ(""); setVoiceInterim(""); userPicked.current = false; } }}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(o) => {
+        onOpen(o);
+        if (!o) {
+          setQ("");
+          setVoiceInterim("");
+          setSheetMode("find");
+          setAutoRunBot(false);
+          userPicked.current = false;
+        }
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[rgb(15_23_42/0.34)] backdrop-blur-[3px]" />
-        <Dialog.Content ref={glass} data-dir="w" className="wn glass fixed top-[14vh] left-1/2 z-50 w-[680px] max-w-[calc(100%-32px)] -translate-x-1/2 overflow-clip rounded-[var(--r-sheet)] border border-[var(--w-line-2)] !bg-[var(--w-canvas)]/95 shadow-[var(--w-shadow-2)]">
+        <Dialog.Content ref={glass} data-dir="w" className="wn glass fixed top-[10vh] left-1/2 z-50 w-[720px] max-w-[calc(100%-32px)] -translate-x-1/2 overflow-clip rounded-[var(--r-sheet)] border border-[var(--w-line-2)] !bg-[var(--w-canvas)]/95 shadow-[var(--w-shadow-2)]">
           <Dialog.Title className="sr-only">Search or ask</Dialog.Title>
-          <Dialog.Description className="sr-only">Search records, run an Ask command or playbook, ask a question, or give Assist a job. Use the arrow keys to move and Return to choose.</Dialog.Description>
+          <Dialog.Description className="sr-only">Search records, get a fast Decision Brief, lease an Assist agent, or draft a 2-line Outlook or Teams relay.</Dialog.Description>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--w-line)] px-4 py-2" role="tablist" aria-label="Command bar modes" data-testid="cmdk-mode-strip">
+            <div className="inline-flex items-center gap-1">
+              {(
+                [
+                  { id: "find", label: "Find", icon: Search },
+                  { id: "decide", label: "Decide", icon: Zap },
+                  { id: "lease", label: "Lease Agent", icon: Workflow },
+                  { id: "relay", label: "Relay", icon: Send },
+                ] as const
+              ).map((tab) => {
+                const active = sheetMode === tab.id;
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setSheetMode(tab.id);
+                      setAutoRunBot(false);
+                    }}
+                    data-testid={`cmdk-mode-${tab.id}`}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "bg-[var(--w-ink)] text-[var(--w-canvas)]"
+                        : "text-[var(--w-ink-2)] hover:bg-[var(--w-select)] hover:text-[var(--w-ink)]"
+                    }`}
+                  >
+                    <Icon className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <span className="hidden text-[11.5px] text-[var(--w-ink-3)] sm:inline">
+              {sheetMode === "find"
+                ? "Records & navigation · ⌘⇧D Decide"
+                : sheetMode === "decide"
+                  ? "1-line verdict + A/B/C tradeoffs"
+                  : sheetMode === "lease"
+                    ? "1-click Assist delegation"
+                    : "2-line Outlook / Teams draft"}
+            </span>
+          </div>
+          {sheetMode !== "find" ? (
+            <div className="max-h-[540px] overflow-y-auto p-4">
+              <DecisionBotPanel
+                mode={sheetMode}
+                onModeChange={(next) => {
+                  setSheetMode(next);
+                  setAutoRunBot(false);
+                }}
+                hideModeStrip
+                initialPrompt={q}
+                autoRunPrompt={autoRunBot}
+                pathname={activePathname}
+                onNavigate={() => onOpen(false)}
+                onNotify={(text) => tell({ text })}
+              />
+            </div>
+          ) : (
           <Cmdk
             loop
             shouldFilter={false}
@@ -396,6 +457,17 @@ export function SearchSheet({
                   })}
                 </Cmdk.Group>
               )}
+              {fileHits.for === q.trim() && fileHits.items.length > 0 && !parsedSlash.hasSlash && (
+                <Cmdk.Group key="group-files" heading="Files" className={head}>
+                  {fileHits.items.map((f, idx) => (
+                    <Cmdk.Item key={`${f.handle}-${idx}`} value={`file-${idx} ${f.name}`} onSelect={() => go(fileOpenHref(f))} className={row}>
+                      <FileText className="size-[18px] shrink-0 text-[var(--w-ink-2)]" strokeWidth={2} />
+                      <span className="min-w-0 flex-1 truncate font-medium">{f.name}</span>
+                      <span className="max-w-[44%] shrink-0 truncate text-[13px] text-[var(--w-ink-3)]">{fileWhere(f)}</span>
+                    </Cmdk.Item>
+                  ))}
+                                  </Cmdk.Group>
+              )}
               {personHits.length > 0 && (
                 <Cmdk.Group key="group-people" heading="People" className={head}>
                   {personHits.map((h, idx) => {
@@ -423,11 +495,34 @@ export function SearchSheet({
               {q.trim() && (
                 <Cmdk.Group key="group-do" heading="Do it" className={head}>
                   <Cmdk.Item value={`ask ${q}`} onSelect={() => go(`/ask?q=${encodeURIComponent(q.trim())}`)} className={row}><MessageSquareText className="size-[18px] text-[var(--w-teal)]" strokeWidth={2} />Ask “{q.trim()}”</Cmdk.Item>
+                  <Cmdk.Item
+                    value={`decide ${q}`}
+                    onSelect={() => {
+                      setAutoRunBot(true);
+                      setSheetMode("decide");
+                    }}
+                    className={row}
+                  >
+                    <Zap className="size-[18px] text-[var(--w-accent)]" strokeWidth={2} />
+                    Quick Decision Brief (A/B/C) for “{q.trim()}”
+                  </Cmdk.Item>
                   <Cmdk.Item value={`job ${q}`} onSelect={async () => { onOpen(false); const r = await startJob(q); tell({ text: r.message }); if (r.ok) router.push("/assist?tab=working"); }} className={row}><Workflow className="size-[18px] text-[var(--w-amber)]" strokeWidth={2} />Give Assist the job “{q.trim()}”</Cmdk.Item>
                 </Cmdk.Group>
               )}
+              {!q.trim() && recent.length > 0 && (
+                // 12-01 walk: the search opened with no recent items though Records keeps them
+                <Cmdk.Group key="group-recent" heading="Recent" className={head}>
+                  {recent.slice(0, 6).map((r) => (
+                    <Cmdk.Item key={`recent-${r.href}`} value={`recent ${r.href}`} onSelect={() => go(r.href)} className={row} data-testid="search-recent">
+                      <History className="size-[18px] shrink-0 text-[var(--w-ink-2)]" strokeWidth={2} />
+                      <span className="min-w-0 flex-1 truncate font-medium">{r.label}</span>
+                      <span className="shrink-0 text-[13px] text-[var(--w-ink-3)]">{typeLabel(r.type)}</span>
+                    </Cmdk.Item>
+                  ))}
+                </Cmdk.Group>
+              )}
               {filteredBrowse.length > 0 && (
-                <Cmdk.Group key="group-browse" heading="Browse records" className={head}>
+                <Cmdk.Group key="group-browse" heading="Also" className={head}>
                   {filteredBrowse.map((b) => (
                     <Cmdk.Item
                       key={b.id}
@@ -541,6 +636,7 @@ export function SearchSheet({
               )}
             </Cmdk.List>
           </Cmdk>
+          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -665,8 +761,10 @@ export function resolveBizPeekTarget(handle: string | null | undefined, resolved
   return null;
 }
 
-/** Derive the Workbench full-record route from a capture handle when callers only pass the handle. */
-function pageHrefFromHandle(handle: string): string | null {
+export { splitSummaryAndRawFields };
+
+/** Derive the Workbench full-record route from any capture handle (and optional loaded SourceView). */
+export function pageHrefFromHandle(handle: string, view?: SourceView | null): string | null {
   const h = handle.trim();
   if (!h) return null;
   const ont = ontologyObjectFromHandle(h);
@@ -679,6 +777,7 @@ function pageHrefFromHandle(handle: string): string | null {
     if (low === "salesorders") return `/order?kind=sales_order&h=${enc}`;
     if (low === "customers") return `/account?kind=customer&h=${enc}`;
     if (low === "vendors") return `/account?kind=supplier&h=${enc}`;
+    if (low === "purchaseinvoices") return `/order?kind=supplier_invoice&h=${enc}`;
   }
   if (/^api:\/\/public\.app_sales_order\//i.test(h)) return `/order?kind=sales_order&h=${enc}`;
   if (/^api:\/\/public\.app_purchase_order\//i.test(h)) return `/order?kind=purchase_order&h=${enc}`;
@@ -689,10 +788,17 @@ function pageHrefFromHandle(handle: string): string | null {
     try {
       return `/object/Batch/${encodeURIComponent(`Batch:portal.app_batch_record:${decodeURIComponent(batch[1])}`)}`;
     } catch {
-      return null;
+      return `/source?handle=${enc}`;
     }
   }
-  return null;
+  const identity = extractRecordIdentity({
+    handle: h,
+    system: view?.system ?? null,
+    label: view?.label ?? null,
+    title: view?.title ?? null,
+    fields: view?.fields ?? null,
+  });
+  return exactRecordHref(h, identity);
 }
 
 function decodeXmlEscapes(raw: string): string {
@@ -718,8 +824,8 @@ export function sanitizePeekValue(raw: string): string {
       out = left;
     }
   }
-  // Deduplicate adjacent identical tokens (e.g. "PO100090 PO100090" or "A, A")
-  const commaParts = out.split(/\s*,\s*/);
+  // Deduplicate adjacent identical tokens (e.g. "PO100090 PO100090" or "A, A") without splitting formatted numbers ($64,103.36)
+  const commaParts = out.split(/\s*,(?!\d{3}(?:\D|$))\s*/);
   if (commaParts.length > 1) {
     const seen = new Set<string>();
     const deduped: string[] = [];
@@ -762,10 +868,12 @@ const PEEK_LABEL_MAP: Record<string, string> = {
   "bc country": "Country",
 };
 
-function humanizePeekLabel(raw: string): string {
+export function humanizePeekLabel(raw: string): string {
   const cleaned = decodeXmlEscapes(raw);
   const low = cleaned.toLowerCase();
   if (PEEK_LABEL_MAP[low]) return PEEK_LABEL_MAP[low];
+  const erpLabel = humanizeErpColumnLabel(cleaned);
+  if (erpLabel) return erpLabel;
   let out = cleaned.replace(/^(?:bc|erp|portal|filemaker|sage)\s+/i, (m) => (/^erp/i.test(m) ? "ERP " : ""));
   if (out) out = out.charAt(0).toUpperCase() + out.slice(1);
   return out
@@ -787,8 +895,12 @@ function idCanonicalGroup(lowLabel: string): string | null {
   return null;
 }
 
+const RAW_ERP_KEY_HINT_RE =
+  /^(?:row\.)?(?:amt|audt|cnt|sw|idinvc|docnbr|invnumber|idcust|namcust|idvend|vendname|dateinvc|datedoc|datedue|codecurn|currcode|exchrate|textdesc|pk|version_?id|batch_?id)/i;
+
 /**
  * Clean, merge, and deduplicate raw peek field pairs:
+ * - Maps Sage 300 / ERP columns to plain-English labels, collapses equal HC/TC totals, suppresses zero/audit noise
  * - Strips internal namespace prefixes (`bc:`, `filemaker:`, `portal:`, `sage:`)
  * - Deduplicates repeated space-separated values (`OR1000153737 OR1000153737`)
  * - Combines `quantity` + `quantity unit` / `uom` into one crisp row (`135 ea`)
@@ -796,11 +908,13 @@ function idCanonicalGroup(lowLabel: string): string | null {
  * - Deduplicates redundant ID rows (`Batch code` / `Lot number` / `Batch number`, `Code` / `ERP code`)
  */
 export function cleanPeekFields(raw: [string, string][]): [string, string][] {
+  const hasErpRaw = raw.some(([k]) => RAW_ERP_KEY_HINT_RE.test(String(k).trim()));
+  const sourcePairs = hasErpRaw ? splitSummaryAndRawFields(raw).summary : raw;
   const currencies = new Map<string, string>();
   const units = new Map<string, string>();
   const decoded: [string, string][] = [];
 
-  for (const [k, v] of raw) {
+  for (const [k, v] of sourcePairs) {
     const label = humanizePeekLabel(String(k));
     const val = sanitizePeekValue(String(v ?? ""));
     if (!label || !val) continue;
@@ -922,13 +1036,15 @@ function PeekFieldRows({
   fields,
   dense,
   onOpenRef,
+  testId,
 }: {
   fields: [string, string][];
   dense?: boolean;
   onOpenRef?: (refId: string) => void;
+  testId?: string;
 }) {
   return (
-    <dl className={`card ${dense ? "mt-2" : ""} overflow-hidden`}>
+    <dl className={`card ${dense ? "mt-2" : ""} overflow-hidden`} data-testid={testId}>
       {fields.map(([k, v], i) => {
         const hasInteractive = PEEK_INTERACTIVE_RE.test(v);
         PEEK_INTERACTIVE_RE.lastIndex = 0;
@@ -936,12 +1052,12 @@ function PeekFieldRows({
         return (
           <div
             key={`${k}-${i}`}
-            className={`grid grid-cols-[minmax(108px,138px)_minmax(0,1fr)] items-start gap-3 px-4 ${dense ? "py-2 text-[14px]" : "py-2.5 text-[15px]"} ${i ? "border-t border-[var(--w-line)]" : ""}`}
+            className={`grid grid-cols-[minmax(108px,152px)_minmax(0,1fr)] items-start gap-3 px-4 ${dense ? "py-2 text-[14px]" : "py-2.5 text-[15px]"} ${i ? "border-t border-[var(--w-line)]" : ""}`}
           >
             <dt className="text-[var(--w-ink-3)]">{k}</dt>
             <dd
               title={v}
-              className={`min-w-0 font-medium ${single ? "truncate" : "break-words [overflow-wrap:anywhere]"}`}
+              className={`min-w-0 font-medium tabular-nums ${single ? "truncate" : "break-words [overflow-wrap:anywhere]"}`}
             >
               <PeekValue value={v} onOpenRef={onOpenRef} />
             </dd>
@@ -978,6 +1094,8 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
 
   // Internal navigation stack so clicking record chips inside RecordSheet pushes cleanly with ← Back
   const [navStack, setNavStack] = useState<{ handle: string; page?: string | null }[]>([]);
+  const [showRawFields, setShowRawFields] = useState(false);
+  const [copiedRef, setCopiedRef] = useState(false);
   useEffect(() => {
     setNavStack([]);
   }, [handle, page]);
@@ -986,11 +1104,16 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
   const activeHandle = activeEntry?.handle ?? null;
   const activePage = activeEntry?.page ?? null;
 
+  useEffect(() => {
+    setShowRawFields(false);
+    setCopiedRef(false);
+  }, [activeHandle]);
+
   const { returnLabel, dismissHostDrawers } = useExternalDrawerClaim(Boolean(activeHandle));
 
   const ont = useMemo(() => (activeHandle ? ontologyObjectFromHandle(activeHandle) : null), [activeHandle]);
-  const resolvedPage = activePage || (activeHandle ? pageHrefFromHandle(activeHandle) : null);
-  const bizTarget = useMemo(() => resolveBizPeekTarget(activeHandle, resolvedPage), [activeHandle, resolvedPage]);
+  const initialPage = activePage || (activeHandle ? pageHrefFromHandle(activeHandle) : null);
+  const bizTarget = useMemo(() => resolveBizPeekTarget(activeHandle, initialPage), [activeHandle, initialPage]);
   const useCorePeek = Boolean(ont && !bizTarget && OBJECT_CORE_PEEK_TYPES.has(ont.type));
 
   const cachedView = activeHandle && !ont ? peekFresh?.<SourceView>(sourceReadPath(activeHandle, 0)) ?? null : null;
@@ -1000,14 +1123,17 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
   const [coreObj, setCoreObj] = useState<ObjectPage | null>(null);
   const [peekError, setPeekError] = useState(false);
 
+  const loadedView = view && view !== "error" ? view : null;
+  const resolvedPage = activePage || (activeHandle ? pageHrefFromHandle(activeHandle, loadedView) : null);
+
   // Ontology IDs with neither a BizPage nor an ObjectCore peek navigate directly to their full page.
   useEffect(() => {
     if (!ont || bizTarget || useCorePeek) return;
-    const dest = resolvedPage || ont.href;
+    const dest = initialPage || ont.href;
     dismissHostDrawers();
     onClose();
     router.push(dest);
-  }, [ont, bizTarget, useCorePeek, resolvedPage, onClose, router, dismissHostDrawers]);
+  }, [ont, bizTarget, useCorePeek, initialPage, onClose, router, dismissHostDrawers]);
 
   useEffect(() => {
     if (!activeHandle || ont) {
@@ -1045,16 +1171,40 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
     }
   }, [bizTarget?.kind, bizTarget?.key.record, bizTarget?.key.h, useCorePeek, ont?.type, ont?.id]);
 
-  const ref = activeHandle && view && view !== "error" ? refFromView(activeHandle, view) : null;
-  const cleanedFields = useMemo(() => {
-    if (view && view !== "error") {
-      return cleanPeekFields(readableFields(view).map(([k, v]) => [String(k), String(v)]));
+  const ref = activeHandle && loadedView ? refFromView(activeHandle, loadedView) : null;
+  const identity = useMemo(
+    () =>
+      extractRecordIdentity({
+        handle: activeHandle,
+        system: loadedView?.system ?? ref?.system ?? null,
+        label: loadedView?.label ?? null,
+        title: loadedView?.title ?? peek?.title ?? coreObj?.label ?? null,
+        fields: loadedView?.fields ?? null,
+      }),
+    [activeHandle, loadedView, ref?.system, peek?.title, coreObj?.label],
+  );
+
+  const { summaryFields, rawFields } = useMemo(() => {
+    if (loadedView) {
+      const scalarPairs = extractScalarFieldPairs(loadedView.fields);
+      const basePairs =
+        scalarPairs.length > 0
+          ? scalarPairs
+          : readableFields(loadedView).map(([k, v]) => [String(k), String(v)] as [string, string]);
+      const split = splitSummaryAndRawFields(basePairs, {
+        system: loadedView.system,
+        handle: activeHandle,
+      });
+      return {
+        summaryFields: cleanPeekFields(split.summary),
+        rawFields: split.raw,
+      };
     }
     if (coreObj) {
-      return fieldsFromObjectCore(coreObj);
+      return { summaryFields: fieldsFromObjectCore(coreObj), rawFields: [] as [string, string][] };
     }
-    return [];
-  }, [view, coreObj]);
+    return { summaryFields: [] as [string, string][], rawFields: [] as [string, string][] };
+  }, [loadedView, coreObj, activeHandle]);
   const wide = Boolean(bizTarget || useCorePeek);
 
   const handleOpenRef = async (refId: string) => {
@@ -1097,19 +1247,53 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
   const loading = !peek && !coreObj && !peekError && (ont ? true : view === null);
   const failed = !peek && !coreObj && (ont ? peekError : view === "error");
   const quickMeta = activeHandle && !ont ? handleLabel(activeHandle) : null;
-  const sheetLabel = ref?.system ?? (ont ? typeLabel(ont.type) : peek ? typeLabel(peek.kind) : quickMeta?.system ?? "Record");
-  const sheetTitle = ref
-    ? refText(ref)
-    : peek?.title
+  const sheetLabel =
+    identity.onPremSystem ??
+    ref?.system ??
+    (ont ? typeLabel(ont.type) : peek ? typeLabel(peek.kind) : quickMeta?.system ?? "Record");
+
+  const refTitleCandidate = ref ? refText(ref) : null;
+  const sheetTitle = loadedView
+    ? sourceTitle(loadedView)
+    : peek?.title && !isGenericRecordTitle(peek.title)
       ? peek.title
-      : coreObj?.label
+      : coreObj?.label && !isGenericRecordTitle(coreObj.label)
         ? coreObj.label
         : failed
           ? "This record could not be read"
-          : quickMeta?.label || (ont ? typeLabel(ont.type) : "Reading the record...");
+          : identity.title
+            ? identity.title
+            : refTitleCandidate && !isGenericRecordTitle(refTitleCandidate)
+              ? refTitleCandidate
+              : quickMeta?.label && !isGenericRecordTitle(quickMeta.label)
+                ? quickMeta.label
+                : ont
+                  ? typeLabel(ont.type)
+                  : "Reading the record...";
 
-  const isEmailView = view && view !== "error" && view.system === "Email";
-  const isTeamsView = view && view !== "error" && view.system === "Teams";
+  const extUrl =
+    safeHref(loadedView?.external_url) ??
+    safeHref(ref?.href) ??
+    (activeHandle && /^https:\/\//i.test(activeHandle) ? safeHref(activeHandle) : null);
+  const extLabel = externalLinkLabel(
+    loadedView?.system ?? ref?.system ?? null,
+    extUrl,
+    loadedView?.external_label ?? null,
+  );
+  const copyRefValue = identity.docRef ?? ref?.id ?? identity.partyCode ?? null;
+  const handleCopyRef = () => {
+    if (!copyRefValue) return;
+    try {
+      void navigator.clipboard?.writeText(copyRefValue);
+    } catch {
+      // ignore clipboard errors in restricted contexts
+    }
+    setCopiedRef(true);
+    window.setTimeout(() => setCopiedRef(false), 1800);
+  };
+
+  const isEmailView = Boolean(loadedView && loadedView.system === "Email");
+  const isTeamsView = Boolean(loadedView && loadedView.system === "Teams");
 
   return (
     <Dialog.Root open={!!activeHandle} onOpenChange={(o) => !o && handleCloseAll()}>
@@ -1134,16 +1318,57 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
                   <span>{navStack.length > 0 ? "Back" : returnLabel ? `Back to ${returnLabel}` : "Back"}</span>
                 </button>
               )}
-              <p className="t-meta">{sheetLabel}</p>
-              <Dialog.Title className="t-page mt-0.5">{sheetTitle}</Dialog.Title>
+              <p className="t-meta" data-testid="record-sheet-system">{sheetLabel}</p>
+              <Dialog.Title className="t-page mt-0.5" data-testid="record-sheet-title">{sheetTitle}</Dialog.Title>
             </div>
             <Dialog.Close aria-label="Close" className="btn btn-quiet btn-sm !px-2"><X className="size-5" /></Dialog.Close>
           </div>
           <Dialog.Description className="sr-only">The record&apos;s fields as read from the system that holds it, with a link to open it there when one exists.</Dialog.Description>
-          {(ref?.href || resolvedPage) && (
-            <div className="flex flex-wrap gap-2 px-6 pb-4">
-              {resolvedPage && <Link href={resolvedPage} onClick={handleCloseAll} className="btn btn-primary">Open the full record</Link>}
-              {ref?.href && <a href={ref.href} target="_blank" rel="noreferrer" className={`btn ${resolvedPage ? "" : "btn-primary"}`}>Open in {ref.system}<ExternalLink className="size-4" /></a>}
+          {(extUrl || resolvedPage || copyRefValue || identity.onPremSystem) && (
+            <div className="flex flex-wrap items-center gap-2 px-6 pb-4" data-testid="record-sheet-actions">
+              {extUrl && (
+                <a
+                  href={extUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="record-open-external"
+                  className="btn btn-primary font-semibold"
+                >
+                  <span>{extLabel}</span>
+                  <ExternalLink className="size-4" aria-hidden />
+                </a>
+              )}
+              {resolvedPage && (
+                <Link
+                  href={resolvedPage}
+                  onClick={handleCloseAll}
+                  data-testid="record-open-full"
+                  className={extUrl ? "btn" : "btn btn-primary"}
+                >
+                  <span>Open full record</span>
+                  <ArrowUpRight className="size-4" aria-hidden />
+                </Link>
+              )}
+              {copyRefValue && (
+                <button
+                  type="button"
+                  onClick={handleCopyRef}
+                  data-testid="record-copy-ref"
+                  className="btn"
+                >
+                  {copiedRef ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+                  <span>{copiedRef ? "Copied!" : "Copy ref"}</span>
+                </button>
+              )}
+              {!extUrl && identity.onPremSystem && (
+                <span
+                  data-testid="record-onprem-badge"
+                  className="inline-flex items-center rounded-md border border-[var(--w-line-2)] bg-[var(--w-well)] px-2.5 py-1 text-[12px] font-medium text-[var(--w-ink-3)]"
+                >
+                  On-prem {identity.onPremSystem}
+                  {copyRefValue ? ` · Ref ${copyRefValue}` : ""}
+                </span>
+              )}
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
@@ -1151,21 +1376,37 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
             {loading && <div className="space-y-2 px-3">{[0, 1, 2, 3, 4].map((i) => <div key={i} className="h-10 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
             {failed && <p className="px-3 text-[15px] text-[var(--w-ink-2)]">The system that holds this record did not answer. Try again in a minute.</p>}
             {peek && <OrderPeek page={peek} onOpenRef={handleOpenRef} onOpenHref={handlePeekHref} onNavigateAway={handleCloseAll} />}
-            {coreObj && !peek && cleanedFields.length > 0 && (
-              <PeekFieldRows fields={cleanedFields} onOpenRef={handleOpenRef} />
+            {coreObj && !peek && summaryFields.length > 0 && (
+              <PeekFieldRows fields={summaryFields} onOpenRef={handleOpenRef} testId="record-summary-fields" />
             )}
-            {view && view !== "error" && peek && cleanedFields.length > 0 && (
+            {loadedView && peek && summaryFields.length > 0 && (
               <details className="peek-raw mt-3">
-                <summary>Every field from {ref?.system ?? "its system"}</summary>
-                <PeekFieldRows fields={cleanedFields} dense onOpenRef={handleOpenRef} />
+                <summary>Every field from {sheetLabel}</summary>
+                <PeekFieldRows fields={summaryFields} dense onOpenRef={handleOpenRef} />
               </details>
             )}
-            {view && view !== "error" && !peek && (
+            {loadedView && !peek && (
               <>
-                {cleanedFields.length > 0 && <PeekFieldRows fields={cleanedFields} onOpenRef={handleOpenRef} />}
-                {view.text && (
+                {summaryFields.length > 0 && (
+                  <PeekFieldRows fields={summaryFields} onOpenRef={handleOpenRef} testId="record-summary-fields" />
+                )}
+                {rawFields.length > 0 && (
+                  <details className="peek-raw mt-3" data-testid="record-raw-fields" open={showRawFields}>
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setShowRawFields((v) => !v);
+                      }}
+                      className="cursor-pointer select-none"
+                    >
+                      All raw ERP fields ({rawFields.length})
+                    </summary>
+                    {showRawFields && <PeekFieldRows fields={rawFields} dense onOpenRef={handleOpenRef} />}
+                  </details>
+                )}
+                {loadedView.text && (
                   <div className="mt-4 px-3">
-                    <CleanMessageBody text={view.text} isEmail={Boolean(isEmailView)} isTeams={Boolean(isTeamsView)} />
+                    <CleanMessageBody text={loadedView.text} isEmail={isEmailView} isTeams={isTeamsView} />
                   </div>
                 )}
               </>

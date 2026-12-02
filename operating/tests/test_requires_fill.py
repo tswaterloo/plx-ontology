@@ -41,13 +41,14 @@ class FillContract(unittest.TestCase):
                 self.assertTrue(M.statement(name)[0])
 
     def test_the_thin_ones_are_the_ones_the_data_says(self):
-        """Quote outcomes (no quote has an accepted or rejected date), shipments on time (a
-        required date on a fifth of the orders) and purchases by category (amounts and
-        categories on a few lines) are measured thin; the ledger, receipt lead time and
-        assembly orders are not."""
+        """Shipments on time (a required date on a fifth of the orders) and purchases by
+        category (amounts and categories on a few lines) are measured thin; the ledger,
+        receipt lead time and assembly orders are not. Quotes are Sage quote orders in the
+        order view now (12-02: 136 in a year against 5 Portal quote drafts), no source."""
         got = fc.health()
         thin = {n for n, m in M.measures().items() if m.get("source") and fc.problems(m, got)}
-        self.assertEqual(thin, {"quotes_issued", "shipments_on_time_share", "purchases_by_category"})
+        self.assertEqual(thin, {"shipments_on_time_share", "purchases_by_category"})
+        self.assertEqual(M.measures()["quotes_issued"]["view"], "sales_orders")
 
     def test_health_that_cannot_be_read_says_so_and_the_read_goes_on(self):
         from unittest import mock

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { getSourceRecords } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 import { listNames, plural, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { isInlineSignatureImage } from "./files";
 import { fixBrokenSingular } from "@/lib/record";
 import type { SourceRecords } from "@/lib/types";
 
@@ -14,6 +15,8 @@ type Row = NonNullable<SourceRecords["records"]>[number];
 const BARE_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
 
 function rowKindLabel(row: Row, name: string): string {
+  // a system table's own business name ("AR open document"), never its code ("Rel sage ar oblj")
+  if (row.type_label) return row.type_label;
   const rawKind = fixBrokenSingular(typeLabel(row.record.type));
   if (rawKind === "Person" && BARE_DOMAIN_RE.test(name.trim())) return "Email domain";
   return rawKind;
@@ -55,7 +58,8 @@ export function useSourceRecords(handle: string): SourceRecords | null | "failed
  *  ("Read into PO 90412; linked to Maple Leaf Soapworks and SO 77120"), each named when there
  *  are at most three, else counted ("linked to 14 records"); the panel lists every one. */
 export function citedLine(got: SourceRecords): string | null {
-  const rows = got.records ?? [];
+  // a row of the same document in another of the system's own tables names nothing new
+  const rows = (got.records ?? []).filter((r) => !r.system_link);
   if (!got.served || rows.length === 0) return null;
   const named = (r: Row) => recordLabel(r.record.type, r.record.label);
   const from = rows.filter((r) => r.how === "from");
@@ -76,7 +80,10 @@ function RecordRow({ row }: { row: Row }) {
   const inner = (
     <div className="flex w-full items-start justify-between gap-2">
       <div className="min-w-0 flex-1">
-        <span className="block break-words text-[13px] leading-5 font-medium text-fg">{name}</span>
+        <span className="block break-words text-[13px] leading-5 font-medium text-fg">
+          {name}
+          {(row.repeats ?? 1) > 1 && <span className="ml-1.5 font-normal text-faint">x{row.repeats}</span>}
+        </span>
         <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11.5px] leading-4 text-muted">
           <span>{kind}</span>
           {linkText && (
@@ -108,6 +115,7 @@ function RecordRow({ row }: { row: Row }) {
 
 /** The source page's "On records" part: the records this source was read into, then the records linked to them. */
 export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "failed" }) {
+  const [showInlineImages, setShowInlineImages] = useState(false);
   if (got === null)
     return (
       <section data-testid="source-records" aria-busy="true">
@@ -123,15 +131,26 @@ export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "faile
       </section>
     );
   if (!got.served) return null;
-  const records = got.records ?? [];
+  const everything = got.records ?? [];
+  // the system's own tables holding a row of this same document: one fold, never the list
+  const systemLinks = everything.filter((r) => r.system_link);
+  const systemCount = systemLinks.reduce((n, r) => n + (r.repeats ?? 1), 0);
+  const records = everything.filter((r) => !r.system_link);
   const from = records.filter((r) => r.how === "from");
-  const linked = records.filter((r) => r.how !== "from");
+  const allLinked = records.filter((r) => r.how !== "from");
+  const isInlineAttachmentRow = (r: Row) =>
+    (/attachment/i.test(r.record.type) || /attach/i.test(r.link ?? "")) &&
+    isInlineSignatureImage({ name: r.record.label, size: null, content_type: null });
+  const linkedMain = allLinked.filter((r) => !isInlineAttachmentRow(r));
+  const linkedInline = allLinked.filter(isInlineAttachmentRow);
+  const linkedShown = linkedMain.length === 0 || showInlineImages ? allLinked : linkedMain;
   return (
     <section data-testid="source-records">
       <h2 className="mb-2 text-[12px] leading-4 font-medium text-muted">
         On records <span className="num font-normal text-faint">{records.length}</span>
       </h2>
-      {records.length === 0 && <p className="text-[12px] leading-4 text-muted">No record you can open cites it.</p>}
+      {everything.length === 0 && <p className="text-[12px] leading-4 text-muted">No record you can open cites it.</p>}
+      {everything.length > 0 && records.length === 0 && <p className="text-[12px] leading-4 text-muted">No other record cites it.</p>}
       {from.length > 0 && (
         <>
           <h3 className="mt-1 mb-1.5 text-[11px] leading-4 tracking-[0.02em] text-faint">Read into</h3>
@@ -142,15 +161,37 @@ export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "faile
           </ul>
         </>
       )}
-      {linked.length > 0 && (
+      {allLinked.length > 0 && (
         <>
           <h3 className="mt-3 mb-1.5 text-[11px] leading-4 tracking-[0.02em] text-faint">Linked to {from.length > 0 ? "those" : "it"}</h3>
           <ul className="space-y-1.5" data-testid="source-records-linked">
-            {linked.map((r) => (
+            {linkedShown.map((r) => (
               <RecordRow key={r.record.object_id} row={r} />
             ))}
           </ul>
+          {linkedMain.length > 0 && linkedInline.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowInlineImages((v) => !v)}
+              data-testid="source-records-toggle-inline"
+              className="mt-1.5 cursor-pointer text-[11.5px] text-muted hover:text-fg hover:underline"
+            >
+              {showInlineImages
+                ? "Hide inline signature images"
+                : `Show ${linkedInline.length} inline ${linkedInline.length === 1 ? "image" : "images"}`}
+            </button>
+          )}
         </>
+      )}
+      {systemLinks.length > 0 && (
+        <details className="mt-3" data-testid="source-records-system">
+          <summary className="cursor-pointer text-[11.5px] text-muted hover:text-fg">More system links ({systemCount})</summary>
+          <ul className="mt-1.5 space-y-1.5">
+            {systemLinks.map((r) => (
+              <RecordRow key={r.record.object_id} row={r} />
+            ))}
+          </ul>
+        </details>
       )}
       {got.truncated && <p className="mt-2 text-[12px] leading-4 text-muted">More records cite it; the first 40 are listed.</p>}
     </section>

@@ -199,18 +199,47 @@ class AskMixin:
 
 
 
-    def ask_withheld(self, reader: Reader, handles: list[str]) -> Optional[str]:
+    def _ask_door_mark(self, reader: Reader) -> Optional[str]:
+        """Fail-closed permission door digest for ``reader`` (reader identity, decided door
+        access_mark, revocation epoch, hidden-document state, and people-exclusion stamp).
+        Returns None whenever unreadable."""
+        try:
+            from . import ask_answer_cache
+            mark = ask_answer_cache.resolve_door_mark(
+                getattr(self, "agent_ask", None), reader.session, backend=self, reader=reader,
+            )
+        except Exception:  # noqa: BLE001 - unreadable door fails closed
+            return None
+        return mark if isinstance(mark, str) and mark else None
+
+    def ask_withheld(self, reader: Reader, handles: list[str], *,
+                     sql_door_mark: Optional[str] = None) -> Optional[str]:
         """Why a kept answer is not shown to this reader now: a source it cites that the
         read policy withholds from them (``feedback_grant``); raises when undecidable. A
         captured mail original or SharePoint file (``HOST_READ_SCHEMES``) the store leaves
         to the reader's host is read through that host again (their mailbox and site
-        access now); a host that does not open it, or no host, withholds the turn."""
+        access now); a host that does not open it, or no host, withholds the turn.
+
+        Ephemeral ``sql://`` query-result handles (produced by ``plx.sql`` over the reader's
+        permission-scoped views) are not ontology L1 records; they stay open if and only if
+        the saved permission ``sql_door_mark`` still matches the reader's live door mark."""
         if not handles:
             return None
+        sql_handles = [h for h in handles if h.startswith("sql://")]
+        other_handles = [h for h in handles if not h.startswith("sql://")]
+        if sql_handles:
+            import hmac
+            if not isinstance(sql_door_mark, str) or not sql_door_mark:
+                return "withheld"
+            current = self._ask_door_mark(reader)
+            if not current or not hmac.compare_digest(sql_door_mark, current):
+                return "withheld"
+        if not other_handles:
+            return None
         from operator_api.workspace.object_workspace import ITEM_REFUSED
-        _held, decided = self.feedback_grant(reader, handles)
+        _held, decided = self.feedback_grant(reader, other_handles)
         hosted: list[str] = []
-        for handle in handles:
+        for handle in other_handles:
             marker = decided.get(handle, {"reason": "undecided"})
             if marker is None:
                 continue

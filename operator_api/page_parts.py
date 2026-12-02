@@ -551,6 +551,10 @@ def _refusal(code: Optional[str]) -> str:
     return f"the amounts could not be read ({words or 'refused'})"
 
 
+PAGE_READ_FAILED: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "page_read_failed", default="")   # why the last door-scoped page read failed, "" if it did not
+
+
 def plx_page_rows(view: Any, reads: Sequence[Mapping[str, Any]], *, ids: bool = False
                   ) -> Optional[tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]]:
     """Run named door-scoped SQL reads via ``plx.page`` on ``view``. Returns ``None`` when
@@ -558,15 +562,31 @@ def plx_page_rows(view: Any, reads: Sequence[Mapping[str, Any]], *, ids: bool = 
     tools = getattr(view, "tools", None)
     if tools is not None and "plx.page" not in tools:
         return None
+    import logging
+    names = ",".join(str(r.get("name")) for r in reads)
+    why = ""
     try:
         args: dict[str, Any] = {"reads": list(reads)}
         if ids:
             args["ids"] = True
         got = view._call("plx.page", args) or {}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        got, why = {}, type(exc).__name__
+    if not why and (not isinstance(got, Mapping) or got.get("error")
+                    or not isinstance(got.get("reads"), Mapping)):
+        err = got.get("error") if isinstance(got, Mapping) else None
+        code = err.get("code") if isinstance(err, Mapping) else None
+        why = str(code or "no_reads")
+    if why:
+        # never silent: the caller's fall back to the slower graph read is a degraded page,
+        # logged with its reason and kept for this process only (never on disk, where it
+        # would stay for hours: ``page_store.complete``)
+        from operating.evidence_trail import note_cut
+        logging.getLogger(__name__).warning("plx.page reads %s failed: %s", names, why)
+        note_cut()
+        PAGE_READ_FAILED.set(why)
         return None
-    if not isinstance(got, Mapping) or got.get("error") or not isinstance(got.get("reads"), Mapping):
-        return None
+    PAGE_READ_FAILED.set("")
     out: dict[str, list[dict[str, Any]]] = {}
     for name, block in got["reads"].items():
         if not isinstance(block, Mapping):
@@ -605,6 +625,7 @@ def _customer_summary_pg(backend: "WorkspaceBackend", view: Any, oid: str, today
         {"name": "customer_accounts", "params": key},
         {"name": "customer_open_orders", "params": {**key, "limit": 25}},
         {"name": "customer_open_totals", "params": key},
+        {"name": "customer_order_count", "params": key},
         {"name": "customer_owed", "params": key},
         {"name": "customer_sales_years", "params": {**key, "as_of": day}},
         {"name": "customer_invoices", "params": {**key, "limit": 10}},
@@ -663,7 +684,10 @@ def _customer_summary_pg(backend: "WorkspaceBackend", view: Any, oid: str, today
             sources=[backend._source(view, oh)] if oh else []))
     out.open_list = open_list
     out.recent_orders = []
-    out.orders_total = out.open_orders
+    # every order of the account, counted over the whole set (``customer_order_count``),
+    # never the open ones again; unread, the panel states no total
+    counted = (rows.get("customer_order_count") or [{}])[0]
+    out.orders_total = int(counted["orders"]) if counted.get("orders") is not None else None
     kind = oid.split(":", 1)[0]
     twins = [obj for direction in ("forward", "reverse") for obj in (view._call(
         "plx.around", {"from": oid, "tier_floor": "verified", "limit": 10, "path": [
@@ -685,6 +709,59 @@ def _customer_summary_pg(backend: "WorkspaceBackend", view: Any, oid: str, today
     return out, orders_map, status_map
 
 
+# the newest message the mail view ties to a supplier (``emails.suppliers``), read through the
+# reader's own mail door (``plx.sql``): a message this reader may not read is never the answer
+_SUPPLIER_LAST_MAIL = ("SELECT received_at, subject, handle FROM emails WHERE suppliers && {have} "
+                       "ORDER BY received_at DESC NULLS LAST, handle LIMIT 1")
+
+
+def supplier_summary(backend: "WorkspaceBackend", view: Any, oid: str
+                     ) -> Optional[m.SupplierSummary]:
+    """A supplier's purchase orders counted over its whole account (``supplier_po_count``)
+    and the newest message the mail view names it in, as the reader reads them; None when
+    no business row of suppliers is this record. A part that could not be read is said in
+    ``not_established`` (and logged), never shown as 0 or as an older message."""
+    import logging
+    from operating.pg.sql_views import _literal
+    log = logging.getLogger(__name__)
+    handle = plx_page_resolve(view, "suppliers", oid)
+    if not handle:
+        return None
+    out = m.SupplierSummary()
+    got = plx_page_rows(view, [{"name": "supplier_po_count", "params": {"handle": handle}}])
+    row = ((got[0].get("supplier_po_count") or [None])[0]) if got is not None else None
+    if row is None:
+        log.warning("supplier purchase orders not counted for %s", oid[:80])
+        out.not_established.append("Purchase orders: could not be counted")
+    else:
+        out.orders_total = int(row["placed"]) if row.get("placed") is not None else None
+        out.drafts = int(row["drafts"]) if row.get("drafts") is not None else None
+        out.pilot = int(row["pilot"]) if row.get("pilot") is not None else None
+        out.last_order = str(row["last_order"])[:10] if row.get("last_order") else None
+    try:
+        res = view._call("plx.sql", {"sql": _SUPPLIER_LAST_MAIL.format(
+            have=f"ARRAY[{_literal(handle)}]::text[]")})
+    except Exception as exc:  # noqa: BLE001 - said to the reader and logged, never "none"
+        res = {"error": {"code": type(exc).__name__}}
+    if not isinstance(res, Mapping) or res.get("error") or not isinstance(res.get("rows"), list):
+        code = str(((res or {}).get("error") or {}).get("code") or "unreadable") \
+            if isinstance(res, Mapping) else "unreadable"
+        log.warning("supplier last message not read for %s: %s", oid[:80], code)
+        out.not_established.append(f"Last message: could not be read ({code})")
+        return out
+    for r in res["rows"][:1]:
+        cells = r.get("cells") if isinstance(r, Mapping) else r
+        if not isinstance(cells, (list, tuple)) or len(cells) < 3:
+            continue
+        at, subject, mail = (plain(c) for c in cells[:3])
+        if isinstance(mail, str) and mail:
+            out.last_message = m.LinkedItem(
+                kind="email", label=clean_text(subject) or "Email",
+                at=at.isoformat() if hasattr(at, "isoformat") else (str(at) if at else None),
+                source=backend._source(view, mail))
+    return out
+
+
 def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
                      ) -> tuple[m.CustomerSummary, dict[str, str], dict[str, str]]:
     """A customer's revenue, open and recent orders, contacts and copies in other systems,
@@ -694,6 +771,7 @@ def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
     system is listed to open, not added in. Also returns the orders' displays by object
     id and their statuses by number (the timeline names them)."""
     today = backend.today() if backend.today is not None else date.today()
+    PAGE_READ_FAILED.set("")
     fast = _customer_summary_pg(backend, view, oid, today)
     if fast is not None:
         return fast
@@ -821,7 +899,10 @@ def customer_summary(backend: "WorkspaceBackend", view: Any, oid: str
                     [{"property": "status", "op": "in",
                       "value": open_states}]))
         else:
-            out.not_established.append("Open orders: no order status is recorded")
+            out.not_established.append(
+                "Open orders: not counted, the account's order read did not finish; "
+                "read again in a moment" if PAGE_READ_FAILED.get()
+                else "Open orders: no order status is recorded")
     elif not out.revenue:
         out.not_established.append("Orders: none linked to this customer record")
     kind = oid.split(":", 1)[0]
@@ -1753,21 +1834,46 @@ def source_view(view: Any, handle: str, text_offset: int) -> m.SourceView:
     return source_payload(handle, got, text_offset)
 
 
+def _same_name(a: Any, b: Any) -> bool:
+    return bool(a) and " ".join(str(a).split()).casefold() == " ".join(str(b).split()).casefold()
+
+
 def source_records(view: Any, handle: str) -> m.SourceRecords:
     """The records citing ``handle`` as this reader may read them (``ObjectWorkspace.
-    cited_by``: the source decided first, each record read through the tools)."""
+    cited_by``: the source decided first, each record read through the tools).
+
+    A system's own table that holds a row of the document the source was read into (a raw
+    Portal, FileMaker or Sage table declared in ``ontology.raw_business``, whose record
+    carries the document's own number as its name) is no record of anything new to a
+    business reader: it is marked ``system_link`` (listed under "More system links"). One
+    rule from the declarations and the names, never a list of table names. Identical rows
+    (type, name and link) are one with ``repeats``."""
     got = view.cited_by(handle)   # KeyError: not this reader's source
-    out = []
-    for item in got.get("records") or ():
+    items = [i for i in got.get("records") or () if isinstance(i, Mapping)]
+    own = [plain(i.get("display")) for i in items if i.get("how") != "linked"]
+    out: list[m.SourceRecord] = []
+    seen: dict[tuple[str, str, str], int] = {}
+    for item in items:
         kind = str(item.get("object_type") or "Record")
         link = item.get("link_type")
+        label = presentation.record_label(plain(item.get("display")), kind, item["object_id"])
+        raw = raw_type_label(kind)
+        linked = item.get("how") == "linked"
+        # a system table's link kind reads as its code ("Rel sage ar pjd sales invoice"): its
+        # business type says what it is
+        words = (presentation.plain_words(str(link).replace("_", " "))
+                 if link and not raw else None)
+        key = (kind, label, words or "")
+        if key in seen:
+            out[seen[key]].repeats += 1
+            continue
+        seen[key] = len(out)
         out.append(m.SourceRecord(
-            record=m.ObjectRef(object_id=item["object_id"], type=kind,
-                               label=presentation.record_label(plain(item.get("display")),
-                                                               kind, item["object_id"]),
+            record=m.ObjectRef(object_id=item["object_id"], type=kind, label=label,
                                open_url=object_url(kind, item["object_id"])),
-            how="linked" if item.get("how") == "linked" else "from",
-            link=presentation.plain_words(str(link).replace("_", " ")) if link else None))
+            how="linked" if linked else "from", link=words,
+            type_label=raw,
+            system_link=bool(linked and raw and any(_same_name(plain(item.get("display")), o) for o in own))))
     return m.SourceRecords(handle=handle, records=out, truncated=bool(got.get("truncated")),
                            served=got.get("status") == "read")
 

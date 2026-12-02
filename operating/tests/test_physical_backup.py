@@ -232,6 +232,42 @@ class FakeEnv(pb.Env):
                               input=stdin, capture_output=True, timeout=timeout, env=env)
 
 
+def write_tablespace_base(d: Path, start: str, tamper: bool = False, drop_ts_tar: bool = False) -> None:
+    """A base of a database with a second tablespace, as pg_basebackup -D dir -Ft writes it:
+    base.tar.zst, <oid>.tar.zst rooted at the tablespace, backup_manifest beside them."""
+    label = (f"START WAL LOCATION: 0/1000028 (file {start})\nCHECKPOINT LOCATION: 0/1000060\n"
+             "BACKUP METHOD: streamed\n").encode()
+    base_files = {"backup_label": label, "PG_VERSION": b"17\n", "base/1/1259": os.urandom(3000)}
+    ts_files = {"PG_17_202406281/5/9000": os.urandom(4000), "PG_17_202406281/5/9001": os.urandom(100)}
+    allf = dict(base_files)
+    allf.update({"pg_tblspc/16400/" + k: v for k, v in ts_files.items()})
+    lines = ['{ "PostgreSQL-Backup-Manifest-Version": 2,', '"Files": [']
+    lines.append(",\n".join(json.dumps({"Path": p, "Size": len(b), "Checksum-Algorithm": "SHA256",
+                                        "Checksum": hashlib.sha256(b).hexdigest()})
+                            for p, b in allf.items()) + "],")
+    lines.append('"WAL-Ranges": [\n{ "Timeline": 1, "Start-LSN": "0/1000028", "End-LSN": "0/1000100" }\n],')
+    body = ("\n".join(lines) + "\n").encode()
+    manifest = body + f'"Manifest-Checksum": "{hashlib.sha256(body).hexdigest()}"}}\n'.encode()
+    if tamper:
+        v = ts_files["PG_17_202406281/5/9000"]
+        ts_files["PG_17_202406281/5/9000"] = bytes([v[0] ^ 1]) + v[1:]   # always a changed byte
+    d.mkdir(parents=True)
+
+    def put(name, files):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for p, b in files.items():
+                ti = tarfile.TarInfo(p)
+                ti.size = len(b)
+                tar.addfile(ti, io.BytesIO(b))
+        (d / name).write_bytes(subprocess.run(["zstd", "-q", "-c"], input=buf.getvalue(),
+                                              capture_output=True, check=True).stdout)
+    put("base.tar.zst", base_files)
+    if not drop_ts_tar:
+        put("16400.tar.zst", ts_files)
+    (d / "backup_manifest").write_bytes(manifest)
+
+
 def write_tar_base(d: Path, start: str, tamper: bool = False) -> None:
     """A base like pg_basebackup -D - writes: backup_label first, the manifest last."""
     label = (f"START WAL LOCATION: 0/1000028 (file {start})\nCHECKPOINT LOCATION: 0/1000060\n"
@@ -245,7 +281,8 @@ def write_tar_base(d: Path, start: str, tamper: bool = False) -> None:
     body = ("\n".join(lines) + "\n").encode()
     manifest = body + f'"Manifest-Checksum": "{hashlib.sha256(body).hexdigest()}"}}\n'.encode()
     if tamper:
-        files["base/1/1259"] = b"X" + files["base/1/1259"][1:]
+        v = files["base/1/1259"]
+        files["base/1/1259"] = bytes([v[0] ^ 1]) + v[1:]   # always a changed byte
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for p, b in list(files.items()) + [("backup_manifest", manifest)]:
@@ -310,6 +347,37 @@ class LifecycleTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(any("gaps" in p for p in res["problems"]))
         self.assertIn("verify_failed", (self.root / "base-20261201T1900Z.log").read_text())
+
+    def test_verify_covers_a_second_tablespace_and_refuses_one_that_is_missing_or_changed(self):
+        names = self.run_seq(0x10, 0xFE, 4)
+        self.segments(names)
+        for ts, kw, ok in (("1700", {}, True), ("1800", {"tamper": True}, False),
+                           ("1900", {"drop_ts_tar": True}, False)):
+            b = f"base-20261201T{ts}Z"
+            write_tablespace_base(self.root / b, names[0], **kw)
+            (self.root / f"{b}.log").write_text("done\n")
+            res = pr.verify(self.root, b, [str(self.wal)], "lz4")
+            self.assertEqual(res["ok"], ok, res)
+            if ok:
+                self.assertEqual(res["files"], 5)   # 2 base files + 1 + 2 in the tablespace
+            else:
+                self.assertTrue(any("manifest files missing" in p or "differ from the manifest" in p
+                                    for p in res["problems"]), res)
+
+    def test_discard_removes_a_failed_transfer_but_never_a_finished_base(self):
+        names = self.run_seq(0x10, 0xFE, 3)
+        self.segments(names)
+        (self.root / "base-20261201T1700Z").mkdir()
+        (self.root / "base-20261201T1700Z" / "base.tar.zst").write_bytes(b"")
+        res = pr.discard(self.root, "base-20261201T1700Z")
+        self.assertTrue(res["ok"], res)
+        self.assertFalse((self.root / "base-20261201T1700Z").exists())
+        write_tar_base(self.root / "base-20261201T1800Z", names[0])
+        (self.root / "base-20261201T1800Z.log").write_text("done\n")
+        res = pr.discard(self.root, "base-20261201T1800Z")
+        self.assertFalse(res["ok"])
+        self.assertTrue((self.root / "base-20261201T1800Z" / "base.tar.zst").is_file())
+        self.assertFalse(pr.discard(self.root, "../etc")["ok"])
 
     def test_guard_prunes_by_policy_logs_each_deletion_and_writes_status(self):
         for n in (1, 10, 60):   # cardinality: no segment lost or kept wrongly
@@ -409,8 +477,17 @@ case "$cmd" in
   *) echo "stub ssh: $cmd" >&2; exit 2 ;;
 esac
 """
-STUB_PSQL = "#!/bin/sh\necho t\n"
-STUB_PGBB = "#!/bin/sh\nhead -c 300000 /dev/urandom\n"
+STUB_PSQL = """#!/bin/sh
+case "$*" in *pg_tablespace*) echo "${STUB_SPC:-0}" ;; *) echo t ;; esac
+"""
+STUB_PGBB = """#!/bin/sh
+# -D - streams one tar; -D <dir> writes a tar per tablespace and the manifest into it
+while [ $# -gt 0 ]; do [ "$1" = -D ] && { d="$2"; break; }; shift; done
+if [ "$d" = - ]; then head -c 300000 /dev/urandom; else
+  mkdir -p "$d"; head -c 300000 /dev/urandom > "$d/base.tar.zst"
+  head -c 200000 /dev/urandom > "$d/16400.tar.zst"; echo '{}' > "$d/backup_manifest"
+fi
+"""
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum") and
@@ -440,6 +517,30 @@ class StandbyBaseScriptTest(unittest.TestCase):
             # the lines after the stream ran: sha compared, `done` sent
             self.assertEqual((store / "base-20261201T1700Z.log").read_text(), "done\n")
             self.assertEqual((store / "base-20261201T1700Z/base.tar.zst").stat().st_size, 300000)
+
+    def test_a_second_tablespace_goes_through_a_staging_folder_and_all_files_arrive(self):
+        with tempfile.TemporaryDirectory(prefix="plx-standby-base-test-") as d:
+            d = Path(d)
+            stub, store, home = d / "bin", d / "store", d / "home"
+            for p in (stub, store, home):
+                p.mkdir()
+            for name, text in (("ssh", STUB_SSH), ("psql", STUB_PSQL),
+                               ("pg_basebackup", STUB_PGBB)):
+                (stub / name).write_text(text)
+                (stub / name).chmod(0o755)
+            os.environ.update(STUB_STORE=str(store), PLX_PG_BIN=str(stub), STUB_SPC="1",
+                              PLX_BASE_STAGE=str(d / "stage"))
+            try:
+                env = FakeEnv(home, d / "state", path_prefix=f"{stub}:")
+                ok, err = pb.take_base(env, "base-20261201T1700Z")
+            finally:
+                for k in ("STUB_STORE", "PLX_PG_BIN", "STUB_SPC", "PLX_BASE_STAGE"):
+                    os.environ.pop(k)
+            self.assertTrue(ok, err)
+            got = sorted(p.name for p in (store / "base-20261201T1700Z").iterdir())
+            self.assertEqual(got, ["16400.tar.zst", "backup_manifest", "base.tar.zst"])
+            self.assertEqual((store / "base-20261201T1700Z.log").read_text(), "done\n")
+            self.assertFalse((d / "stage" / "base-20261201T1700Z").exists())   # staging removed
 
     def test_a_run_without_its_done_line_is_not_taken(self):
         class Cut(pb.Env):

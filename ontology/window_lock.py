@@ -24,7 +24,8 @@ waits for their systemd units to be inactive.
 
 Jobs: delta, delta-compact (ontology.delta), pg-follow (operating.pg.ontology_delta --follow),
 proactive (proactive_incremental, vendor_watch), search-follow (operating.embed follow),
-exclusion-leak (operating.exclusion_leak), backup
+exclusion-leak (operating.exclusion_leak), pg-upkeep (operating.pg.maintenance:reindex, through
+``guard-exec``), backup
 (deploy/backup/backup.sh, through ``guard-exec`` so the running lock lives as long as the
 backup). capture-backup runs code outside the repo (/usr/local/lib): it refuses only through
 its systemd ExecCondition drop-in (``check capture-backup``); ``take --wait-idle-min`` still
@@ -77,6 +78,10 @@ JOB_UNITS: dict[str, tuple[str, ...]] = {
     # the hourly exclusion leak scan (operating.exclusion_leak): a read transaction of
     # ~20 s that would queue a window's DDL behind it
     "exclusion-leak": ("plx-exclusion-leak.service",),
+    # the weekly index rebuilds (operating.pg.maintenance:reindex): a REINDEX CONCURRENTLY
+    # holds its table's SHARE UPDATE EXCLUSIVE lock for its length; a window's DDL would
+    # queue behind it and every reader behind that, so a window waits for it to end
+    "pg-upkeep": ("plx-pg-upkeep.service",),
 }
 JOBS: tuple[str, ...] = tuple(JOB_UNITS)
 BUSY_STATES = frozenset({"active", "activating", "deactivating", "reloading"})

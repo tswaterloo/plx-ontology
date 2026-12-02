@@ -15,6 +15,8 @@ Freightcom data is read like any other (the owner dropped that rule 11-23).
 An unknown argument, or a result that is neither a hit list nor an error, fails closed."""
 from __future__ import annotations
 
+import os
+
 import json
 from pathlib import Path
 import re
@@ -47,6 +49,16 @@ FALLBACK = frozenset({"not_served", "not_ready"})
 # missing grant: never an out-of-scope row, which the comms path answers as no comms row)
 OPEN_FALLBACK = FALLBACK | {"not_readable"}
 ALL_SOURCES = ("graph_mail", "sharepoint", "original", "teams", RECORDS)
+# the sources a person's Ask chose (``ask_optionality.search_sources_for``), set on their session's host:
+# a search never reads a source outside them, whatever the model asks for (unset: every source)
+SCOPE_ENV = "PLX_SEARCH_SCOPE"
+
+
+def search_scope() -> tuple[str, ...] | None:
+    raw = os.environ.get(SCOPE_ENV)
+    if raw is None:
+        return None
+    return tuple(x for x in (p.strip() for p in raw.split(",")) if x in ALL_SOURCES)
 # one item's window: within what the client shows of one result
 # (``mcp_server_evidence.CLIENT_SHOWN_CHARS``, 48,000) even when its text is escaped as
 # JSON at the worst rate measured (a mail of quotes and line breaks: 1.67 characters a
@@ -202,6 +214,13 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
     if moment is not None:
         # a replay of a past moment (``read_ceiling``): every leg searches before it
         wanted["until"] = read_ceiling.clamp_until(wanted.get("until"), moment)
+    scope = search_scope()
+    if scope is not None:
+        kept = [x for x in (wanted.get("sources") or ALL_SOURCES) if x in scope]
+        if not kept:
+            return _error("excluded_by_scope", "the sources chosen for this question leave out every "
+                          "source this search names; it read nothing")
+        wanted["sources"] = kept
     sources = list(wanted.get("sources") or ALL_SOURCES)
     cursor = wanted.get("cursor")
     records = (call_records is not None and RECORDS in sources and bool(wanted.get("query"))
@@ -690,6 +709,166 @@ def _normalize_meeting_citation(citation: str) -> str:
     return raw
 
 
+_SHEET_HEADING = re.compile(r"^\[Sheet:\s*([^\]]+?)\]\s*$", re.MULTILINE)
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp")
+_MAX_INDEXED_SHEETS = 40
+
+
+def _sheets_from_text(text: str, base_offset: int = 0) -> list[dict[str, Any]]:
+    """Extract ``[Sheet: <name>]`` headings with their character offsets."""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for match in _SHEET_HEADING.finditer(text):
+        name = match.group(1).strip()
+        pos = base_offset + match.start()
+        if not name or (name, pos) in seen:
+            continue
+        seen.add((name, pos))
+        out.append({"name": name, "offset": pos})
+        if len(out) >= _MAX_INDEXED_SHEETS:
+            break
+    return out
+
+
+def _is_document_citation(citation: str) -> bool:
+    return isinstance(citation, str) and (
+        citation.startswith("sharepoint://")
+        or (citation.startswith("graph-mail://") and "#attachment=" in citation)
+    )
+
+
+def _looks_like_image(got: Mapping[str, Any]) -> bool:
+    """True when an opened file/attachment carries raster image metadata."""
+    candidates: list[str] = []
+    for key in ("name", "title", "content_type", "mime_type", "extension"):
+        val = got.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip().lower())
+    fields = got.get("fields")
+    if isinstance(fields, Mapping):
+        for key in ("name", "file_name", "content_type", "mime_type", "extension"):
+            val = fields.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip().lower())
+            elif isinstance(val, Mapping) and isinstance(val.get("untrusted_text"), str):
+                candidates.append(val["untrusted_text"].strip().lower())
+    for item in candidates:
+        if item.startswith("image/") or item.endswith(_IMAGE_EXTS) or f".{item}" in _IMAGE_EXTS:
+            return True
+    return False
+
+
+def _near_offset_via_read(
+    call_read: Callable[[dict[str, Any]], Any],
+    citation: str,
+    near: list[str],
+) -> int | None:
+    """Resolve ``near`` words inside a SharePoint file or mail attachment via ``plx.read``
+    ``find`` (same reader gate) instead of silently ignoring ``near``."""
+    queries = [" ".join(near)]
+    if len(near) > 1:
+        longest = max(near, key=len)
+        if longest and longest not in queries:
+            queries.append(longest)
+    for phrase in queries:
+        try:
+            found = call_read({"citation": citation, "find": phrase})
+        except Exception:  # noqa: BLE001 - best-effort jump; fall back to offset 0
+            return None
+        if not isinstance(found, Mapping) or "error" in found:
+            continue
+        matches = found.get("matches")
+        hits = matches.get("hits") if isinstance(matches, Mapping) else None
+        if isinstance(hits, list) and hits:
+            first = hits[0]
+            if isinstance(first, Mapping) and isinstance(first.get("offset"), int) \
+                    and not isinstance(first.get("offset"), bool):
+                return max(0, first["offset"] - 200)
+    return None
+
+
+def _sheet_index_via_read(
+    call_read: Callable[[dict[str, Any]], Any],
+    citation: str,
+    got: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build a workbook ``sheets`` index (name + character offset) across all tabs,
+    even tabs beyond the 20k-char ``plx.open`` window."""
+    content = got.get("content")
+    text = content.get("untrusted_text") if isinstance(content, Mapping) else None
+    if not isinstance(text, str) or "[Sheet:" not in text:
+        return []
+    window = got.get("text_window")
+    base_offset = window.get("offset", 0) if isinstance(window, Mapping) and isinstance(window.get("offset"), int) else 0
+    if _content_cut(got):
+        try:
+            found = call_read({"citation": citation, "find": "[Sheet:"})
+        except Exception:  # noqa: BLE001
+            found = None
+        matches = found.get("matches") if isinstance(found, Mapping) and "error" not in found else None
+        hits = matches.get("hits") if isinstance(matches, Mapping) else None
+        if isinstance(hits, list) and hits:
+            sheets: list[dict[str, Any]] = []
+            seen: set[tuple[str, int]] = set()
+            for hit in hits:
+                if not isinstance(hit, Mapping):
+                    continue
+                snippet = hit.get("text")
+                raw = snippet.get("untrusted_text") if isinstance(snippet, Mapping) else None
+                off = hit.get("offset")
+                if not isinstance(raw, str) or not isinstance(off, int):
+                    continue
+                m = _SHEET_HEADING.search(raw)
+                if not m:
+                    continue
+                name = m.group(1).strip()
+                pos = off + m.start()
+                if name and (name, pos) not in seen:
+                    seen.add((name, pos))
+                    sheets.append({"name": name, "offset": pos})
+                    if len(sheets) >= _MAX_INDEXED_SHEETS:
+                        break
+            if sheets:
+                return sheets
+    inline = _sheets_from_text(text, base_offset=base_offset)
+    return inline if (_content_cut(got) or len(inline) >= 2) else []
+
+
+def _enrich_opened(
+    call_read: Callable[[dict[str, Any]], Any],
+    citation: str,
+    got: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach workbook sheet TOC and ``plx.read_document`` / OCR guidance when applicable."""
+    if not isinstance(got, dict) or "error" in got:
+        return got
+    sheets = _sheet_index_via_read(call_read, citation, got)
+    if sheets and "sheets" not in got:
+        got = {**got, "sheets": sheets}
+    if _is_document_citation(citation):
+        content = got.get("content")
+        body = content.get("untrusted_text") if isinstance(content, Mapping) else ""
+        if not isinstance(body, str):
+            body = ""
+        if not body.strip() and _looks_like_image(got):
+            got = {
+                **got,
+                "image_ocr_hint": (
+                    "Captured image has no stored search text. Call plx.read_document "
+                    "with this citation or ref to run on-demand local OCR on the original image."
+                ),
+            }
+        elif (sheets or _content_cut(got)) and "read_document_hint" not in got:
+            got = {
+                **got,
+                "read_document_hint": (
+                    "Call plx.read_document with this citation or ref to list every sheet/page, "
+                    "query or sum full tables (table: true), or search the full original file."
+                ),
+            }
+    return got
+
+
 def _opened_one(call_read: Callable[[dict[str, Any]], Any],
                  call_comms: Callable[[dict[str, Any]], Any] | None, citation: str,
                  offset: int | None, near: list[str] | None, most: int) -> dict[str, Any]:
@@ -709,11 +888,17 @@ def _opened_one(call_read: Callable[[dict[str, Any]], Any],
     via_comms = isinstance(got, Mapping) and not got.get("not_comms") and (
         got.get("error") or {}).get("code") not in OPEN_FALLBACK
     read_citation = normalized
+    near_found: bool | None = None
     if not via_comms:
         resolved_from_door = got.get("resolved_citation") if isinstance(got, Mapping) else None
         if isinstance(resolved_from_door, str) and resolved_from_door.startswith("calendar-event://"):
             read_citation = resolved_from_door
         read_wanted = {**wanted, "citation": read_citation, "max_chars": min(most, CHECK_PAGE_CHARS)}
+        if near and offset is None:
+            jumped = _near_offset_via_read(call_read, read_citation, near)
+            near_found = jumped is not None
+            if jumped is not None:
+                read_wanted["text_offset"] = jumped
         got = call_read(read_wanted)
         if (
             read_citation != citation
@@ -738,10 +923,10 @@ def _opened_one(call_read: Callable[[dict[str, Any]], Any],
         # a mail or Teams row of the guarded views: a long mail's window (its ``text``
         # cut, ``next_offset``) is shown as is
         return dict(got)
-    if offset or _content_cut(got):
-        # the item's text is longer than the window shown: read on
-        return _widened(call_read, read_citation, dict(got), most)
-    return dict(got)
+    result = _widened(call_read, read_citation, dict(got), most) if (offset or near_found or _content_cut(got)) else dict(got)
+    if near_found is not None and "error" not in result:
+        result["near_found"] = near_found
+    return _enrich_opened(call_read, read_citation, result)
 
 
 def _widened(call_read: Callable[[dict[str, Any]], Any], citation: str,

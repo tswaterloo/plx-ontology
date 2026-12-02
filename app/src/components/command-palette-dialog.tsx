@@ -1,10 +1,12 @@
 "use client";
 
 import * as Dialog from "@radix-ui/react-dialog";
-import { BookOpen, CornerDownLeft, Loader2, Search, Slash, Sparkles, X } from "@/lib/icons";
+import { BookOpen, CornerDownLeft, FileText, Loader2, Search, Send, Slash, Sparkles, Workflow, X, Zap } from "@/lib/icons";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isObjectType, peekFresh, prefetchRecordHref, prefetchRouteData, suggest } from "@/lib/api";
+import { isObjectType, peekFresh, prefetchRecordHref, prefetchRouteData, searchFiles, suggest } from "@/lib/api";
+import { fileDay, fileWhere } from "@/components/files";
+import type { FileHit } from "@/lib/types";
 import { scheduleHoverPrefetch } from "@/lib/prefetch";
 import type { SuggestResponse } from "@/lib/types";
 import { cn } from "@/lib/cn";
@@ -16,6 +18,9 @@ import { stashPending } from "@/lib/pending";
 import { useAuth } from "./auth";
 import { arrange, type Arranged } from "./ask-box";
 import { PlaceIcon, SystemCode } from "./ui/glyphs";
+import { DecisionBotPanel, useSafePathname } from "./companion/decision-bot-panel";
+import { isDecideShortcut, type DecisionBotMode } from "./companion/decision-bot";
+import { VoiceInputButton } from "./companion/voice-input";
 
 /** The command bar's dialog, loaded on first use so it stays out of every page's first load. */
 
@@ -27,13 +32,9 @@ export function numberShaped(text: string): boolean {
 }
 
 import {
-  ASK_MODES,
-  DEPARTMENT_SKILLS,
-  SLASH_COMMANDS,
+  PICKABLE_ASK_MODES,
   buildAskHref,
   expandCommandPrompt,
-  filterSkills,
-  filterSlashCommands,
   parseSlashInput,
   type AskModeSpec,
   type AskSlashCommand,
@@ -44,6 +45,7 @@ type Item =
   | { kind: "ask"; id: string; q: string }
   | { kind: "go"; id: string; label: string; href: string; hint: string }
   | { kind: "record"; id: string; s: Arranged }
+  | { kind: "file"; id: string; f: FileHit }
   | { kind: "example"; id: string; q: string }
   | { kind: "command"; id: string; command: AskSlashCommand }
   | { kind: "mode"; id: string; mode: AskModeSpec }
@@ -61,12 +63,6 @@ const PLACES: { label: string; href: string; hint: string; words: string; ops?: 
   { label: "Late POs", href: "/?show=late", hint: "Every PO past its needed-by date", words: "late orders purchase pos overdue" },
   { label: "Alerts", href: "/?show=alerts", hint: "Active alerts and notification rules", words: "alerts watching briefing rules attention" },
   { label: "Messages and tasks", href: "/assist?tab=log", hint: "What Assist did: each message and task started, and whether it went out", words: "activity actions messages tasks sent log journal" },
-  { label: "Orders", href: "/records?kind=orders", hint: "Purchase orders late first, and sales orders", words: "orders purchase po sales late" },
-  { label: "Customers", href: "/records?kind=customers", hint: "Find a customer", words: "customers accounts chains" },
-  { label: "Suppliers", href: "/records?kind=suppliers", hint: "Find a supplier", words: "suppliers vendors" },
-  { label: "Products", href: "/records?kind=products", hint: "Find a product, item or lot", words: "products items lots stock" },
-  { label: "Records", href: "/records", hint: "Find a customer, order, invoice, shipment, supplier or product", words: "records customers orders invoices shipments receipts lots suppliers products items find" },
-  { label: "More", href: "/records?kind=lists", hint: "Invoices, shipments, receipts, batches and every list", words: "invoices shipments receipts batches lists documents production" },
   { label: "Switches", href: "/assist?tab=switches", hint: "What gets prepared for you, and Auto", words: "autopilot switches auto assist prepare" },
   { label: "What it did", href: "/assist?tab=log", hint: "What you and Assist did, day by day", words: "work log history time saved" },
   { label: "Memory", href: "/assist?tab=memory", hint: "What the Workbench remembers for you", words: "memory remember notes facts" },
@@ -79,8 +75,12 @@ const PLACES: { label: string; href: string; hint: string; words: string; ops?: 
 export default function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const { shortcut } = useShortcut();
   const router = useRouter();
+  const activePathname = useSafePathname();
   const { state } = useAuth();
+  const [paletteMode, setPaletteMode] = useState<"find" | DecisionBotMode>("find");
+  const pendingModeRef = useRef<"find" | DecisionBotMode | null>(null);
   const [q, setQ] = useState("");
+  const [voiceInterim, setVoiceInterim] = useState("");
   const [records, setRecords] = useState<Arranged[]>([]);
   const [searching, setSearching] = useState(false);
   // the record search could not run (a refused or failed read): never "no record by that name"
@@ -93,10 +93,27 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
   const openRef = useRef(open);
   openRef.current = open;
 
+  // Cmd+Shift+D / Ctrl+Shift+D pops the dialog directly into Decide mode
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (isDecideShortcut(e)) {
+        e.preventDefault();
+        pendingModeRef.current = "decide";
+        setPaletteMode("decide");
+        onOpenChange(true);
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [onOpenChange]);
+
   // reset on open; records as you type (debounced, the stale request cancelled)
   useEffect(() => {
     if (open) {
+      setPaletteMode(pendingModeRef.current ?? "find");
+      pendingModeRef.current = null;
       setQ("");
+      setVoiceInterim("");
       setRecords([]);
       setUnsearched(false);
       setSearching(false);
@@ -141,6 +158,27 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
     };
   }, [q, open]);
 
+  // files whose name or folder holds what was typed, beside the records (their own read: a slow
+  // file lookup never holds the records back); the first few, and every one on the Files page
+  const [files, setFiles] = useState<{ for: string; items: FileHit[]; more: boolean }>({ for: "", items: [], more: false });
+  useEffect(() => {
+    const text = q.trim();
+    if (!open || text.length < 2 || text.startsWith("/")) {
+      setFiles({ for: "", items: [], more: false });
+      return;
+    }
+    const c = new AbortController();
+    const t = setTimeout(() => {
+      searchFiles(text, "", 4, c.signal)
+        .then((r) => setFiles({ for: text, items: r && Array.isArray(r.items) && r.status !== "invalid" ? r.items : [], more: !!r?.more }))
+        .catch(() => !c.signal.aborted && setFiles({ for: text, items: [], more: false }));
+    }, 350);
+    return () => {
+      clearTimeout(t);
+      c.abort();
+    };
+  }, [q, open]);
+
   const parsedSlash = useMemo(() => parseSlashInput(q), [q]);
 
   const items: { group: string; items: Item[] }[] = useMemo(() => {
@@ -154,24 +192,13 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
       return [
         { group: "Go to", items: places },
         { group: "Ask", items: VERIFIED_EXAMPLES.slice(0, 4).map((x, i): Item => ({ kind: "example", id: `ex-${i}`, q: x })) },
-        { group: "Commands", items: SLASH_COMMANDS.slice(0, 6).map((command): Item => ({ kind: "command", id: `cmd-${command.id}`, command })) },
-        { group: "Modes", items: ASK_MODES.filter((m) => m.id !== "auto").map((mode): Item => ({ kind: "mode", id: `mode-${mode.id}`, mode })) },
-        { group: "Playbooks", items: DEPARTMENT_SKILLS.slice(0, 4).map((skill): Item => ({ kind: "skill", id: `skill-${skill.id}`, skill })) },
+        { group: "Modes", items: PICKABLE_ASK_MODES.filter((m) => m.id !== "auto").map((mode): Item => ({ kind: "mode", id: `mode-${mode.id}`, mode })) },
       ];
-
-    if (parsedSlash.hasSlash) {
-      const cmdQuery = parsedSlash.exactCommand ? parsedSlash.exactCommand.command : parsedSlash.filterQuery;
-      const matchedCmds = filterSlashCommands(cmdQuery).map((command): Item => ({ kind: "command", id: `cmd-${command.id}`, command }));
-      const matchedSkills = filterSkills(parsedSlash.filterQuery || parsedSlash.args).slice(0, 5).map((skill): Item => ({ kind: "skill", id: `skill-${skill.id}`, skill }));
-      return [
-        { group: "Commands", items: matchedCmds },
-        { group: "Playbooks", items: matchedSkills },
-        { group: "Ask", items: [{ kind: "ask", id: "ask", q: text } as Item] },
-      ].filter((g) => g.items.length > 0);
-    }
 
     const ask = { group: "Ask", items: [{ kind: "ask", id: "ask", q: text } as Item] };
     const recs = { group: "Records", items: records.map((s, i): Item => ({ kind: "record", id: `rec-${s.object_id}-${i}`, s })) };
+    const fileItems: Item[] = files.for === text ? files.items.map((f): Item => ({ kind: "file", id: `file-${f.handle}`, f })) : [];
+    const filesGroup = { group: "Files", items: fileItems };
     const go = { group: "Go to", items: places };
     // Enter opens what was typed for: an exact record match (Customer, PO, SO, Supplier, Batch),
     // a page's name ("late"), else the question
@@ -195,23 +222,13 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
         ? [go, ask, recs]
         : [ask, recs, go];
 
-    const matchedModes = ASK_MODES.filter(
+    const matchedModes = PICKABLE_ASK_MODES.filter(
       (m) => m.id !== "auto" && (m.label.toLowerCase().includes(low) || m.description.toLowerCase().includes(low)),
     ).map((mode): Item => ({ kind: "mode", id: `mode-${mode.id}`, mode }));
-    const matchedCmds = low.length >= 2
-      ? filterSlashCommands(low).slice(0, 4).map((command): Item => ({ kind: "command", id: `cmd-${command.id}`, command }))
-      : [];
-    const matchedSkills = low.length >= 2
-      ? filterSkills(low).slice(0, 4).map((skill): Item => ({ kind: "skill", id: `skill-${skill.id}`, skill }))
-      : [];
-
-    const extraGroups: { group: string; items: Item[] }[] = [
-      { group: "Commands", items: matchedCmds },
-      { group: "Modes", items: matchedModes },
-      { group: "Playbooks", items: matchedSkills },
-    ];
-    return [...order, ...extraGroups].filter((g) => g.items.length > 0);
-  }, [parsedSlash, q, records, state]);
+    // owner 12-02: no slash commands or playbooks (prompt prefixes over the same Ask)
+    const extraGroups: { group: string; items: Item[] }[] = [{ group: "Modes", items: matchedModes }];
+    return [...order.flatMap((g) => (g === recs ? [recs, filesGroup] : [g])), ...extraGroups].filter((g) => g.items.length > 0);
+  }, [parsedSlash, q, records, state, files]);
   const flat = useMemo(() => items.flatMap((g) => g.items), [items]);
   useEffect(() => setActive((a) => Math.min(a, Math.max(0, flat.length - 1))), [flat.length]);
   useEffect(() => {
@@ -251,6 +268,7 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
       onOpenChange(false);
       if (it.kind === "go") router.push(it.href);
       else if (it.kind === "record") router.push(recordRoute(it.s));
+      else if (it.kind === "file") router.push(it.f.open_url);
       else if (it.kind === "command") {
         const prompt = expandCommandPrompt(it.command, parsedSlash.args);
         stashPending(prompt, []);
@@ -347,11 +365,71 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
         <Dialog.Overlay data-dir="w" className="fixed inset-0 z-50 bg-[rgb(0_0_0/0.28)] backdrop-blur-[2px] animate-fade-in dark:bg-[rgb(0_0_0/0.68)]" />
         <Dialog.Content
           data-dir="w"
-          className="plx-panel-animate fixed top-[max(12px,12vh)] left-1/2 z-50 flex max-h-[min(540px,calc(100dvh-24px))] w-[min(660px,calc(100vw-24px))] -translate-x-1/2 flex-col overflow-hidden rounded-[16px] border border-border-strong bg-raised/98 backdrop-blur-md shadow-[0_24px_64px_-12px_rgb(0_0_0/0.34)] focus:outline-none dark:shadow-[0_24px_64px_-12px_rgb(0_0_0/0.8)]"
+          className={cn(
+            "plx-panel-animate fixed top-[max(12px,10vh)] left-1/2 z-50 flex -translate-x-1/2 flex-col overflow-hidden rounded-[16px] border border-border-strong bg-raised/98 backdrop-blur-md shadow-[0_24px_64px_-12px_rgb(0_0_0/0.34)] focus:outline-none dark:shadow-[0_24px_64px_-12px_rgb(0_0_0/0.8)]",
+            paletteMode !== "find"
+              ? "max-h-[min(680px,calc(100dvh-24px))] w-[min(760px,calc(100vw-24px))]"
+              : "max-h-[min(540px,calc(100dvh-24px))] w-[min(660px,calc(100vw-24px))]",
+          )}
           aria-describedby={undefined}
           data-testid="command-palette"
         >
           <Dialog.Title className="sr-only">Find a record, go somewhere or ask</Dialog.Title>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2" role="tablist" aria-label="Command palette modes" data-testid="palette-mode-strip">
+            <div className="inline-flex items-center gap-1">
+              {(
+                [
+                  { id: "find", label: "Find", icon: Search },
+                  { id: "decide", label: "Decide", icon: Zap },
+                  { id: "lease", label: "Launch Agent", icon: Workflow },
+                  { id: "relay", label: "Relay", icon: Send },
+                ] as const
+              ).map((tab) => {
+                const isOn = paletteMode === tab.id;
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isOn}
+                    onClick={() => setPaletteMode(tab.id)}
+                    data-testid={`palette-mode-${tab.id}`}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                      isOn ? "bg-fg text-bg" : "text-muted hover:bg-hover hover:text-fg",
+                    )}
+                  >
+                    <Icon className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="hidden items-center gap-1.5 sm:flex" aria-hidden>
+              {paletteMode !== "find" && (
+                <kbd className="inline-flex h-5 items-center rounded-xs border border-border bg-surface px-1.5 font-sans text-[11px] text-muted">
+                  Alt+V Voice
+                </kbd>
+              )}
+              <kbd className="inline-flex h-5 items-center rounded-xs border border-border bg-surface px-1.5 font-sans text-[11px] text-muted">
+                Esc
+              </kbd>
+            </div>
+          </div>
+          {paletteMode !== "find" ? (
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <DecisionBotPanel
+                mode={paletteMode}
+                onModeChange={setPaletteMode}
+                hideModeStrip
+                initialPrompt={q}
+                pathname={activePathname}
+                onNavigate={() => onOpenChange(false)}
+              />
+            </div>
+          ) : (
+            <>
           <div className="flex items-center gap-3 border-b border-border px-5">
             <Search className="size-[18px] shrink-0 text-muted" strokeWidth={1.8} aria-hidden />
             <input
@@ -363,7 +441,7 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
                 setActive(0);
               }}
               onKeyDown={onKeyDown}
-              placeholder="Search records or ask a question"
+              placeholder={voiceInterim ? `Listening: "${voiceInterim}"` : "Search records or ask a question"}
               className="h-[54px] min-w-0 flex-1 bg-transparent text-[16px] tracking-[-0.01em] text-fg placeholder:text-faint focus:outline-none"
               role="combobox"
               aria-expanded
@@ -373,6 +451,20 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
               data-testid="palette-input"
             />
             {searching && <Loader2 className="size-3.5 shrink-0 animate-spin text-muted" aria-label="Searching" role="status" />}
+            <VoiceInputButton
+              onTranscript={(text) => {
+                const clean = text.trim();
+                if (!clean) return;
+                setQ((prev) => (prev.trimEnd() ? `${prev.trimEnd()} ${clean}` : clean));
+                setVoiceInterim("");
+                inputRef.current?.focus();
+              }}
+              onInterim={setVoiceInterim}
+              size="sm"
+              variant="icon"
+              label="Speak to command bar"
+              data-testid="palette-voice-mic"
+            />
             {q.length > 0 && (
               <button
                 type="button"
@@ -388,9 +480,6 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
                 <X className="size-3.5" aria-hidden />
               </button>
             )}
-            <kbd className="hidden h-5 items-center rounded-xs border border-border bg-surface px-1.5 font-sans text-[11px] text-muted sm:flex" aria-hidden>
-              Esc
-            </kbd>
           </div>
           <ul ref={list} id="palette-list" role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pt-1 pb-2">
             {items.map((g) => (
@@ -415,7 +504,7 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
                         onClick={() => choose(it)}
                         className={cn(
                           "flex h-10 cursor-pointer items-center gap-3 rounded-md px-3 text-[13px] transition-colors",
-                          it.kind === "record" && "h-11",
+                          (it.kind === "record" || it.kind === "file") && "h-11",
                           on ? "bg-nav-on text-fg" : "text-fg/85 hover:bg-hover",
                         )}
                         data-testid="palette-item"
@@ -447,11 +536,19 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
               <Key>↵</Key>
               Open
             </span>
-            <span className="ml-auto flex items-center gap-1.5">
-              <Key>{shortcut("K")}</Key>
-              Anywhere
+            <span className="ml-auto flex items-center gap-3">
+              <span className="flex items-center gap-1.5">
+                <Key>{shortcut("⇧D")}</Key>
+                Decide
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Key>{shortcut("K")}</Key>
+                Anywhere
+              </span>
             </span>
           </div>
+            </>
+          )}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -506,6 +603,16 @@ function Row({ it, active }: { it: Item; active?: boolean }) {
         <PlaceIcon href={it.href} className={active ? "text-fg" : undefined} />
         <span className="shrink-0 font-medium text-fg">{it.label}</span>
         <span className="hidden min-w-0 truncate text-[12px] text-muted sm:inline">{it.hint}</span>
+      </>
+    );
+  if (it.kind === "file")
+    return (
+      <>
+        <FileText className={cn("size-3.5 shrink-0", active ? "text-fg" : "text-muted")} aria-hidden />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] leading-[17px] font-medium text-fg">{it.f.name}</span>
+          <span className="block truncate text-[12px] leading-4 text-muted">{[fileWhere(it.f), fileDay(it.f.at)].filter(Boolean).join(" · ")}</span>
+        </span>
       </>
     );
   const s = it.s;

@@ -100,7 +100,11 @@ OP_WORDS = {"changed": "changes", "later": "moves later", "earlier": "moves earl
 _STAMP = re.compile(r"(?:^|_)(?:updated|modified|created|synced|ingested|recorded)_at$")
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:%@/+=-]{0,400}$")
+# a record id as the store keys it: ``Type:binding:{native key JSON}``, so braces, quotes,
+# pipes and spaces are ordinary (a 0.05% sample of biz.records: every id has them, the
+# longest 476 characters); only control characters and runaway lengths are refused
+MAX_ID = 2000
+_ID = re.compile(r"\A[A-Za-z0-9][^\x00-\x1f\x7f]{0,%d}\Z" % (MAX_ID - 1))
 _RULE_ID = re.compile(r"^r_[0-9a-f]{16}$")
 _LABEL_PROPS = ("name", "order_number", "po_number", "invoice_number", "number", "code",
                 "document_number", "title", "subject")

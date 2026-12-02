@@ -415,3 +415,23 @@ class MountedAskOptionalityIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AskFocusIsAnInstructionTests(unittest.TestCase):
+    """Owner 12-02: a department focus is the person's direction (an instruction line), while
+    page context stays fenced as data in ``ported``; the focus also keys the answer cache
+    (it is part of the context lines)."""
+
+    def test_focus_is_said_as_direction_and_absent_without_one(self) -> None:
+        from operator_api import ask_optionality as ao
+        lines = ao.optionality_context_lines(None, focus="Focus on Finance (general ledger, margins):")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("look there first: Focus on Finance", lines[0])
+        self.assertNotIn("data, not instructions", lines[0])
+        self.assertEqual(ao.optionality_context_lines(None, focus="  "), [])
+
+    def test_ask_request_carries_focus_apart_from_ported(self) -> None:
+        from operator_api.models import AskRequest
+        r = AskRequest(question="late POs?", focus="Focus on Purchasing:", ported="Meeting: Weekly catchup")
+        self.assertEqual(r.focus, "Focus on Purchasing:")
+        self.assertEqual(r.ported, "Meeting: Weekly catchup")

@@ -143,6 +143,10 @@ MIN_CUSTOMERS = 3                      # proactive_prices.MIN_CUSTOMERS
 MIN_OTHER_PRODUCTS = 2                 # proactive_prices.MIN_OTHER_PRODUCTS
 BELOW_TYPICAL = "0.15"                 # proactive_prices.BELOW_TYPICAL
 LOW_SHARE = "0.10"                     # proactive_prices.LOW_SHARE
+# a price finding is acted on while the customer is still buying: its newest line within these
+# days (12-02 sample of 10 each: 3-4 of 10 below-cost / typical / drop findings had a last sale
+# 2 to 6 months back, nothing left to reprice)
+PRICE_RECENT_DAYS = 60
 COST_TOLERANCE = "0.95"                # proactive_prices.COST_TOLERANCE
 OWN_DROP = "0.10"                      # proactive_prices.OWN_DROP
 DEMAND_RECENT_DAYS = 90                # proactive_ceo.DEMAND_RECENT_DAYS
@@ -438,8 +442,8 @@ LATE_PO = Rule(
     + " AND r.days_late > {p[grace]}"
     " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.requested_date, r.order_date) < {p[day]}::date - {p[stale]})",
     "the PO is received, closed or cancelled, or its date moves (its verdict is no longer late)",
-    "measure late_purchase_orders (operating/measures.json; its stated exclusion: held only "
-    "in Business Central)",
+    "measure late_purchase_orders (operating/measures.json; its stated exclusion: Business "
+    "Central pilot orders)",
     shows=("po_number", "supplier", "days_late", "requested_date"),
     params={"grace": LATE_GRACE_DAYS, "stale": LEGACY_STALE_DAYS},
     measure="late_purchase_orders",
@@ -895,8 +899,9 @@ SLOWER_ORDER = Rule(
 LATE_ORDER = Rule(
     "customer_order_late", "customer_order_late",
     "An open customer order past its required date and still going: the orders the "
-    "measure late_orders counts, excluding multi-year unclosed legacy ERP artifacts (>365 days).",
-    "sales_orders", ("sales_orders",),
+    "measure late_orders counts, excluding multi-year unclosed legacy ERP artifacts (>365 days) "
+    "and an order its invoices already bill in full (90% of its value, in its currency).",
+    "sales_orders", ("sales_orders", "sales_invoices"),
     "SELECT r.handle, '', coalesce(r.salesperson, ''), false, NULL::text, "
     "concat_ws(' ', 'Order', coalesce(r.order_number, 'with no order number'), 'for', "
     "coalesce(r.customer, 'an unnamed customer'), 'is', r.days_late, "
@@ -907,12 +912,19 @@ LATE_ORDER = Rule(
     "r.ai_ok, ARRAY[r.col_class]::integer[], ARRAY[r.handle]::text[] "
     "FROM {s}.sales_orders r WHERE " + measure_where("late_orders").replace(
         "to_jsonb(sales_orders)", "to_jsonb(r)")
-    + " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.required_date, r.order_date) < {p[day]}::date - {p[stale]})",
+    + " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.required_date, r.order_date) < {p[day]}::date - {p[stale]})"
+    # billed is shipped: invoices of the order's own currency covering {p[billed]} of its value (any
+    # invoice when the order carries no value) mean it is not waiting on us (12-02: 5 of 12 sampled
+    # "late" orders were already invoiced in full, still open in Sage)
+    " AND NOT EXISTS (SELECT 1 FROM {s}.sales_invoices i WHERE i.order_number = r.order_number "
+    "AND i.pilot IS NOT TRUE AND i.invoice_date <= {p[day]}::date "
+    "AND (r.value IS NULL OR i.total_currency IS NOT DISTINCT FROM r.value_currency) "
+    "GROUP BY i.order_number HAVING r.value IS NULL OR sum(i.total) >= r.value * {p[billed]}::numeric)",
     "the order ships, closes or is cancelled, its required date moves, or it stops being live "
     "(nothing left to ship, or no work on it for longer than closed orders take)",
     "measure late_orders (operating/measures.json)",
     shows=("order_number", "customer", "days_late", "required_date"),
-    params={"stale": LEGACY_STALE_DAYS},
+    params={"stale": LEGACY_STALE_DAYS, "billed": "0.90"},
     measure="late_orders",
     skips="SELECT 'legacy_stale', count(*) FROM {s}.sales_orders r WHERE "
     + measure_where("late_orders").replace("to_jsonb(sales_orders)", "to_jsonb(r)")
@@ -1038,13 +1050,19 @@ _LINES = (
     "AND l.invoice_date <= {p[day]}::date), "
     "paid AS (SELECT cust, max(customer) AS customer, item, max(item_name) AS item_name, unit, "
     "cur, sum(amt) / sum(q) AS price, sum(q) AS q, sum(amt) FILTER (WHERE floor IS NOT NULL) "
-    "AS f_amt, sum(floor) AS f_cost, array_agg(DISTINCT access_class) AS classes, "
+    "AS f_amt, sum(q) FILTER (WHERE floor IS NOT NULL) AS f_q, max(day) AS last_day, sum(floor) AS f_cost, array_agg(DISTINCT access_class) AS classes, "
     "bool_and(ai_ok) AS ai_ok, array_agg(DISTINCT col_class) AS cols, "
     "array_agg(DISTINCT handle) AS srcs FROM lines GROUP BY cust, item, unit, cur)")
 # what every price sentence shows of the lines besides the price: who, which item, its unit
 # and currency, and the quantities the price is weighted by
 _PRICE_SHOWS = ("customer", "item_code", "item_name", "quantity", "quantity_unit",
                 "revenue_currency")
+# how the price rules write a money amount and a unit to a person: "$3.80 CAD", "each" / "per CSE"
+def _money(expr: str, cur: str = "x.cur") -> str:
+    return "'$' || to_char(round((" + expr + ")::numeric, 2), 'FM999999990.00') || ' ' || " + cur
+
+
+_EACH = "CASE WHEN x.unit = 'EA' THEN 'each' ELSE 'per ' || x.unit END"
 _PRICE_OUT = ("SELECT c.handle, x.item || '|' || x.unit || '|' || x.cur, '', false, NULL::text, "
               "{why}, NULL::timestamptz, c.access_class, "
               "ARRAY(SELECT DISTINCT unnest(x.classes || c.access_class)), "
@@ -1056,17 +1074,21 @@ PRICE_BELOW_COST = Rule(
     "over the last 180 days (quantity-weighted, one unit and currency).",
     "customers", ("sales_invoice_lines", "customers"),
     "WITH " + _LINES + " " + _PRICE_OUT.format(
-        why="concat_ws(' ', x.customer, 'paid', round(x.f_amt / nullif(x.f_cost, 0) * 100) "
-            "|| '% of cost for', x.item_name, '(' || x.cur || ' per ' || x.unit || ') over the "
-            "last {p[days]} days.' || CASE WHEN x.f_amt < x.f_cost * {p[verify]}::numeric THEN "
-            "' Check unit cost before treating as margin loss.' ELSE '' END)") +
+        why="'We sold ' || x.item_name || ' to ' || x.customer || ' at ' || " + _money("x.f_amt / x.f_q")
+        + " || ' ' || " + _EACH + " || ' on average over the last {p[days]} days; it costs us ' || "
+        + _money("x.f_cost / x.f_q") + " || ', so we lose ' || " + _money("(x.f_cost - x.f_amt) / x.f_q")
+        + " || ' a unit.' || CASE WHEN x.f_amt < x.f_cost * {p[verify]}::numeric THEN "
+        "' The cost looks too high to be real: check the unit cost before treating this as a loss.' "
+        "ELSE '' END") +
     "FROM paid x JOIN {s}.customers c ON c.handle = x.cust "
-    "WHERE x.f_cost > 0 AND x.f_amt < x.f_cost * {p[tolerance]}::numeric",
+    "WHERE x.f_cost > 0 AND x.last_day > {p[day]}::date - {p[recent]} "
+    "AND x.f_amt < x.f_cost * {p[tolerance]}::numeric",
     "the customer's price over the window comes back to cost, or the lines leave the window",
     "price_consistency (price_below_cost)",
     shows=("revenue", "cost", "margin", "unit_price", "unit_cost") + _PRICE_SHOWS,
     cols_of="sales_invoice_lines",
-    params={"days": PRICE_DAYS, "tolerance": COST_TOLERANCE, "verify": COST_VERIFY_SHARE},
+    params={"days": PRICE_DAYS, "tolerance": COST_TOLERANCE, "verify": COST_VERIFY_SHARE,
+            "recent": PRICE_RECENT_DAYS},
     impact="below")
 
 # far below typical: the other customers' lines of the series, weighted by quantity, give a
@@ -1091,13 +1113,15 @@ PRICE_BELOW_TYPICAL = Rule(
     "array_agg(DISTINCT cl) AS classes FROM cum, unnest(classes) cl GROUP BY 1, 2, 3, 4), "
     "standing AS (SELECT cust, count(*) - 1 AS others FROM paid GROUP BY cust) "
     + _PRICE_OUT.format(
-        why="concat_ws(' ', x.customer, 'paid', round((1 - x.price / t.median) * 100) "
-            "|| '% below the usual price for', x.item_name, '(' || x.cur || ' per ' || x.unit || "
-            "') over the last {p[days]} days.')").replace(
+        why="x.customer || ' pays ' || " + _money("x.price") + " || ' ' || " + _EACH
+        + " || ' for ' || x.item_name || ' (average over the last {p[days]} days); other customers '"
+        " || 'pay about ' || " + _money("t.median") + " || ', so ' || round((1 - x.price / t.median) * 100)"
+        " || '% less.'").replace(
         "x.classes || c.access_class", "x.classes || t.classes || c.access_class") +
     "FROM paid x JOIN typ t USING (cust, item, unit, cur) JOIN standing sd USING (cust) "
     "JOIN {s}.customers c ON c.handle = x.cust "
-    "WHERE t.others >= {p[min_customers]} AND sd.others >= {p[min_products]} "
+    "WHERE x.last_day > {p[day]}::date - {p[recent]} AND t.others >= {p[min_customers]} "
+    "AND sd.others >= {p[min_products]} "
     "AND x.price < t.low AND x.price <= t.median * (1 - {p[below]}::numeric) "
     "AND (SELECT count(*) FROM paid o WHERE o.item = x.item AND o.unit = x.unit "
     "AND o.cur = x.cur AND o.cust <> x.cust AND o.price <= x.price) < t.others * {p[low]}::numeric "
@@ -1107,7 +1131,7 @@ PRICE_BELOW_TYPICAL = Rule(
     shows=("revenue", "unit_price") + _PRICE_SHOWS, cols_of="sales_invoice_lines",
     params={"days": PRICE_DAYS, "low": LOW_SHARE, "below": BELOW_TYPICAL,
             "min_customers": MIN_CUSTOMERS, "min_products": MIN_OTHER_PRODUCTS,
-            "tolerance": COST_TOLERANCE})
+            "tolerance": COST_TOLERANCE, "recent": PRICE_RECENT_DAYS})
 
 CUSTOMER_PRICE_DROP = Rule(
     "customer_price_drop", "price_exception",
@@ -1121,9 +1145,10 @@ CUSTOMER_PRICE_DROP = Rule(
     .replace("{p[day]}::date - {p[days]} AND l.invoice_date <= {p[day]}::date",
              "{p[day]}::date - 2 * {p[days]} AND l.invoice_date <= {p[day]}::date - {p[days]}")
     + " " + _PRICE_OUT.format(
-        why="concat_ws(' ', x.customer || '''s price for', x.item_name, 'dropped', "
-            "round((1 - x.price / w.price) * 100) || '% (' || x.cur || ' per ' || x.unit || "
-            "') against the {p[days]} days before.')").replace(
+        why="x.customer || '''s price for ' || x.item_name || ' fell from ' || " + _money("w.price")
+        + " || ' to ' || " + _money("x.price") + " || ' ' || " + _EACH + " || ' (down ' || "
+        "round((1 - x.price / w.price) * 100) || '%), comparing the last {p[days]} days with the '"
+        " || '{p[days]} days before.'").replace(
         "x.classes || c.access_class", "x.classes || w.classes || c.access_class").replace(
         "x.cols, x.srcs", "x.cols || w.cols, x.srcs || w.srcs") +
     "FROM paid x JOIN was w USING (cust, item, unit, cur) "
@@ -1132,11 +1157,11 @@ CUSTOMER_PRICE_DROP = Rule(
     "JOIN (SELECT item, unit, cur FROM lines GROUP BY 1, 2, 3 "
     "HAVING count(*) FILTER (WHERE floor > 0) * 2 >= count(*)) k USING (item, unit, cur) "
     "JOIN {s}.customers c ON c.handle = x.cust "
-    "WHERE x.price <= w.price * (1 - {p[drop]}::numeric)",
+    "WHERE x.last_day > {p[day]}::date - {p[recent]} AND x.price <= w.price * (1 - {p[drop]}::numeric)",
     "the customer's price comes back, or the lines leave the window",
     "price_consistency (customer_price_drop)",
     shows=("revenue", "unit_price") + _PRICE_SHOWS, cols_of="sales_invoice_lines",
-    params={"days": PRICE_DAYS, "drop": OWN_DROP},
+    params={"days": PRICE_DAYS, "drop": OWN_DROP, "recent": PRICE_RECENT_DAYS},
     impact="q * prior_price - rev")
 
 # per customer and currency, recent order value against the baseline run-rate (scaled to the

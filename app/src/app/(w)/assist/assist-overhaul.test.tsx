@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssistJob, PreparedItem } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
@@ -102,7 +102,7 @@ vi.mock("@/lib/api", async (orig) => ({
   getAutopilot: (...a: unknown[]) => mocks.getAutopilot(...a),
 }));
 
-import WAssist, { jobStatusLabel, resolveAssistTabParam } from "./page";
+import WAssist, { formatAssistStaleBanner, jobStatusLabel, ListStatusNote, resolveAssistTabParam } from "./page";
 
 function makeJob(): AssistJob {
   return {
@@ -229,9 +229,11 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
     expect(resolveAssistTabParam("overview")).toEqual({ tab: "ready" });
     expect(resolveAssistTabParam("everything")).toEqual({ tab: "ready" });
     expect(resolveAssistTabParam("suggestions")).toEqual({ tab: "ready", readySub: "suggestions" });
-    expect(resolveAssistTabParam("messages")).toEqual({ tab: "inbox" });
-    expect(resolveAssistTabParam("replies")).toEqual({ tab: "inbox" });
-    expect(resolveAssistTabParam("tasks")).toEqual({ tab: "inbox" });
+    expect(resolveAssistTabParam("messages")).toEqual({ tab: "ready" });
+    expect(resolveAssistTabParam("replies")).toEqual({ tab: "ready" });
+    expect(resolveAssistTabParam("tasks")).toEqual({ tab: "ready" });
+    expect(resolveAssistTabParam("inbox")).toEqual({ tab: "ready" });
+    expect(resolveAssistTabParam("waiting")).toEqual({ tab: "waiting" });
     expect(resolveAssistTabParam("working")).toEqual({ tab: "working" });
     expect(resolveAssistTabParam("done")).toEqual({ tab: "history" });
     expect(resolveAssistTabParam("log")).toEqual({ tab: "history", historySub: "activity" });
@@ -248,19 +250,19 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
     expect(jobStatusLabel(completedJob)).toBe("Completed");
   });
 
-  it("defaults to Ready for you with 4 primary tabs, renders desktop split pane, clickable chips, controlled checkboxes, and closes New job composer on submit", async () => {
+  it("defaults to Needs you with 4 primary tabs, renders desktop split pane, clickable chips, controlled checkboxes, and closes New job composer on submit", async () => {
     render(<WAssist />);
 
     await screen.findByTestId("assist-split-pane");
 
     // 4 primary tabs + 2 secondary controls
-    const readyTab = screen.getByRole("tab", { name: /Ready for you/i });
+    const readyTab = screen.getByRole("tab", { name: /Needs you/i });
     expect(readyTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: /Inbox & Tasks/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Working/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /History/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Automations/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Memory/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Waiting on others/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Assist is working/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Done/i })).toBeInTheDocument();
+    // Automations and Memory sit under one explained menu
+    expect(screen.getByTestId("assist-how-menu")).toHaveTextContent("How Assist works for you");
 
     // Clean stripped job title & non-contradictory status in right detail pane
     expect(screen.getByTestId("assist-detail-title")).toHaveTextContent("Chase PO100109 with Jordan");
@@ -278,7 +280,7 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
     expect(poChip?.textContent).toBe("PO100109");
 
     // New job composer closes cleanly on submit
-    fireEvent.click(screen.getByRole("button", { name: /New job/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Ask Assist to do something/i }));
     expect(screen.getByTestId("assist-new-job-form")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Give Assist a job"), { target: { value: "Check late PO-346" } });
     fireEvent.click(screen.getByRole("button", { name: /Start job/i }));
@@ -287,13 +289,13 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
     await waitFor(() => expect(screen.queryByTestId("assist-new-job-form")).toBeNull());
   });
 
-  it("moves acted-on Inbox items into History with Undo toast and allows reopening", async () => {
+  it("moves acted-on items from Needs you into Done with Undo toast and allows reopening", async () => {
     render(<WAssist />);
     await screen.findByTestId("assist-split-pane");
 
-    // Switch to Inbox & Tasks
-    fireEvent.click(screen.getByRole("tab", { name: /Inbox & Tasks/i }));
-    await waitFor(() => expect(screen.getByTestId("assist-detail-title")).toHaveTextContent("Review AO-26334E schedule"));
+    // The to-do is in Needs you beside the job (one list): open it
+    fireEvent.click(screen.getByText("Check AO-26334E schedule"));
+    await waitFor(() => expect(screen.getByTestId("assist-detail-title")).toHaveTextContent("Check AO-26334E schedule"));
 
     // Click Tomorrow -> sends valid ISO `until`, fires Undo toast, moves to History
     fireEvent.click(screen.getByRole("button", { name: /^Tomorrow$/i }));
@@ -304,13 +306,13 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
 
     expect(mocks.tell).toHaveBeenCalledWith(
       expect.objectContaining({
-        text: expect.stringContaining("in History"),
+        text: expect.stringContaining("in Done"),
         undo: expect.any(Function),
       }),
     );
 
     // Switch to History -> Snoozed sub-filter shows the snoozed item with Un-snooze button
-    fireEvent.click(screen.getByRole("tab", { name: /History/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Done/i }));
     fireEvent.click(screen.getByRole("button", { name: /^Snoozed/i }));
     await waitFor(() => expect(screen.getByTestId("history-reopen-banner")).toBeInTheDocument());
 
@@ -390,5 +392,146 @@ describe("Assist overhaul: 4+2 tab consolidation, split pane, checkboxes, compos
     const roBtn = screen.getByTestId("suggestion-turn-into-workflow");
     expect(roBtn).toBeDisabled();
     expect(roBtn).toHaveAttribute("title", expect.stringContaining("Read-only"));
+  });
+});
+
+describe("Assist from use (walk 12-02): honest list states, one row per conversation, asks as sentences", () => {
+  const item = (over: Partial<PreparedItem>): PreparedItem => ({
+    item_id: "x",
+    sender: "Maria Hooper",
+    channel: "mail",
+    subject: "",
+    message: "",
+    kind: "todo",
+    to: [],
+    cc: [],
+    body: "",
+    edited: false,
+    ask: "",
+    facts: [],
+    created_at: "2026-12-01T15:54:00Z",
+    ...over,
+  });
+
+  beforeEach(() => {
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("1024"), media: query, onchange: null, addListener: vi.fn(), removeListener: vi.fn(),
+        addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+      })),
+    });
+    mocks.searchParams = new URLSearchParams();
+    mocks.viewingAs = null;
+    window.sessionStorage.clear();
+    mocks.getAssistJobs.mockResolvedValue({ status: "ok", reason: "", jobs: [] });
+    mocks.getSuggestions.mockResolvedValue({ status: "read", total: 0, more: 0, items: [] });
+    mocks.getActionStates.mockResolvedValue({ cards: {} });
+    mocks.getAssistWorkflows.mockResolvedValue({ status: "ok", workflows: [], templates: [], routines: [] });
+    mocks.getAutopilot.mockResolvedValue({ my_drafts: [], my_opt_ins: [] });
+  });
+  afterEach(() => cleanup());
+
+  it("never says nothing needs you while the list is still being read, or when the read failed", async () => {
+    let release: (v: unknown) => void = () => undefined;
+    mocks.getAutopilotDrafts.mockReturnValue(new Promise((r) => (release = r)));
+    render(<WAssist />);
+    // jobs answered (empty) but the list is still being read: no empty-state sentence
+    await waitFor(() => expect(mocks.getAssistJobs).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("Nothing needs you right now.")).toBeNull();
+    release({ status: "ok", items: [] });
+    expect(await screen.findByText("Nothing needs you right now.")).toBeInTheDocument();
+    cleanup();
+
+    // a failed read (a 502) is said, with Retry, never shown as an empty list
+    mocks.getAutopilotDrafts.mockRejectedValue(new ApiError(502, "bad_gateway"));
+    render(<WAssist />);
+    expect(await screen.findByText(/could not be read right now/i)).toBeInTheDocument();
+    expect(screen.queryByText("Nothing needs you right now.")).toBeNull();
+    expect(screen.getByRole("button", { name: /retry|try again/i })).toBeInTheDocument();
+  });
+
+  it("says how many older open items are not listed and lists every age on request", async () => {
+    mocks.getAutopilotDrafts.mockResolvedValue({ status: "ok", older: 3, items: [item({ item_id: "d".repeat(24), summary: "Shannel asks Ross for an update on wipe MC7093-bio.", thread: "d".repeat(24) })] });
+    render(<WAssist />);
+    const note = await screen.findByTestId("assist-older-note");
+    expect(note).toHaveTextContent("3 older items aren't listed");
+    fireEvent.click(within(note).getByRole("button", { name: /show them/i }));
+    await waitFor(() => expect(mocks.getAutopilotDrafts.mock.calls.some((c) => c[1] === true)).toBe(true));
+  });
+
+  it("says when the list is off for this person instead of an empty list", async () => {
+    mocks.getAutopilotDrafts.mockResolvedValue({ status: "off", reason: "not_opted_in", items: [] });
+    render(<WAssist />);
+    expect(await screen.findByTestId("assist-list-off")).toHaveTextContent("isn't switched on for this person");
+  });
+
+  it("lists one row per conversation, the ask as a sentence with its next move and due date, and waits apart", async () => {
+    const hgl = "operation-vip@hgl-china.com";
+    mocks.getAutopilotDrafts.mockResolvedValue({
+      status: "ok",
+      items: [
+        item({ item_id: "ap_1", sender: hgl, kind: "reply", subject: "Re: Re: URGENT – Please pay OL032 invoices", message: "The second shipment will deliver around 12/7.", body: "Thanks, noted.", thread: "ap_1", created_at: "2026-12-02T05:03:00Z" }),
+        item({ item_id: "ap_2", sender: hgl, kind: "reply", subject: "RE: Re:Re: URGENT – Please pay OL032 invoices", message: "Please pay OL032.", body: "Will do.", thread: "ap_1", created_at: "2026-12-01T14:13:00Z" }),
+        item({ item_id: "a".repeat(24), sender: "Gia", subject: "URGENT – Please pay OL032 invoices", summary: "Gia asks Vince to pay the OL032 invoices to release the container.", thread: "ap_1", next_act: "forward", matter_kind: "conversation", created_at: "2026-12-01T16:03:00Z" }),
+        item({ item_id: "b".repeat(24), subject: "PO10005702 ETA?", message: "Good Morning,\nCan I please get the ETA for this PO?", summary: "Maria Hooper asks for the estimated arrival date of PO10005702.", next_act: "reply", matter_kind: "conversation", due_at: "2020-01-01T00:00:00Z", thread: "b".repeat(24), created_at: "2026-11-30T15:54:00Z" }),
+        item({ item_id: "c".repeat(24), sender: "Erin (CRS)", summary: "Waiting for holiday shutdown answer and January schedule from Erin (CRS)", matter_kind: "wait", next_act: "new_message", thread: "c".repeat(24) }),
+      ],
+    });
+    render(<WAssist />);
+    await screen.findByTestId("assist-split-pane");
+    const pane = screen.getByTestId("assist-split-pane");
+    // the HGL thread is one row (two more folded under it), titled by its ask, not its subject
+    expect(within(pane).getAllByTestId("assist-row-thread")).toHaveLength(1);
+    expect(within(pane).getByTestId("assist-row-thread")).toHaveTextContent("+2 in thread");
+    expect(pane).toHaveTextContent("Gia asks Vince to pay the OL032 invoices to release the container.");
+    expect(pane.textContent).not.toContain("Re: Re: URGENT");
+    // overdue first, with what they wrote (not the greeting) and the next move as a verb
+    const titles = [...pane.querySelectorAll("li span.line-clamp-2")].map((e) => e.textContent);
+    expect(titles[0]).toBe("Maria Hooper asks for the estimated arrival date of PO10005702.");
+    expect(within(pane).getAllByTestId("assist-row-due")[0]).toHaveTextContent(/^Overdue \d+ d$/);
+    expect(within(pane).getAllByTestId("assist-row-why")[0]).toHaveTextContent("“Can I please get the ETA for this PO?”");
+    expect(within(pane).getAllByTestId("assist-row-action").map((e) => e.textContent)).toEqual(["Reply", "Reply"]);
+    // the wait is not in Needs you; it is under Waiting on others, as something to chase
+    expect(pane.textContent).not.toContain("Waiting for holiday shutdown");
+    fireEvent.click(screen.getByRole("tab", { name: /Waiting on others/i }));
+    await waitFor(() => expect(screen.getByTestId("assist-split-pane")).toHaveTextContent("Waiting for holiday shutdown answer"));
+    expect(within(screen.getByTestId("assist-split-pane")).getByTestId("assist-row-action")).toHaveTextContent("Chase");
+  });
+
+  it("humanizes ISO timestamps and strips double periods in Assist stale status banners (P1-3)", () => {
+    const raw = "the matters were last re-checked 2026-12-02T06:25:43.630546+00:00.";
+    const formatted = formatAssistStaleBanner(raw, "2026-12-02T06:25:43.630546+00:00");
+    expect(formatted).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    expect(formatted).not.toContain("..");
+    expect(formatted).toContain("Not fully up to date:");
+    expect(formatted).toContain("Last checked");
+
+    render(<ListStatusNote list={{ status: "stale", reason: raw, stale_since: "2026-12-02T06:25:43.630546+00:00", items: [] }} />);
+    const el = screen.getByTestId("assist-list-stale");
+    expect(el.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    expect(el.textContent).not.toContain("..");
+  });
+
+  it("renders How Assist works for you menu with solid bg-surface and keeps detail action bar sticky (P0-2, P1-1)", async () => {
+    mocks.getAssistJobs.mockResolvedValue({ status: "ok", reason: "", jobs: [makeJob()] });
+    mocks.getAutopilotDrafts.mockResolvedValue({ status: "ok", items: [] });
+    render(<WAssist />);
+
+    const detailPane = await screen.findByTestId("assist-detail-pane");
+    expect(detailPane.className).toContain("lg:sticky");
+    const actionBar = await screen.findByTestId("piece-action-bar");
+    expect(actionBar.className).toContain("sticky");
+    expect(actionBar.className).toContain("bg-surface");
+    expect(actionBar.className).toContain("border-border");
+
+    const trigger = screen.getByTestId("assist-how-menu");
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+    const menu = await screen.findByTestId("assist-how-menu-content");
+    expect(menu.className).toContain("bg-surface");
+    expect(menu.className).toContain("border-border");
+    expect(menu.className).toContain("shadow-lg");
+    expect(menu.className).not.toContain("tri-menu");
   });
 });

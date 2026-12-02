@@ -5,8 +5,10 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { AskBox } from "@/components/ask-box";
+import { AddToProject } from "@/components/projects/add-to-project";
 import { citedLine, SourceRecordsPanel, useSourceRecords } from "@/components/source-records";
 import { SourceLoader, sourceKind } from "@/components/source-view";
+import { FileViewer, isFileHandle } from "@/components/files";
 import { Toolbar } from "@/components/ui/toolbar";
 import { documentPortPayload, portToAsk } from "@/lib/ask-port";
 import type { SourceView } from "@/lib/types";
@@ -19,6 +21,7 @@ function back() {
 function SourceReader() {
   const params = useSearchParams();
   const handle = (params.get("handle") ?? "").trim();
+  const originalParam = (params.get("original") ?? "").trim() || null;
   const cited = params.getAll("field");
   const quote = params.get("quote");
   const [view, setView] = useState<SourceView | null>(null);
@@ -71,6 +74,10 @@ function SourceReader() {
         }
         actions={
           handle && view ? (
+            <div className="flex items-center gap-2">
+            {handle.startsWith("graph-mail://") ? (
+              <AddToProject handle={handle} subject={view.title || view.label || ""} />
+            ) : null}
             <Link
               href="/ask?port=1"
               onClick={() => portToAsk(sourcePort())}
@@ -80,6 +87,7 @@ function SourceReader() {
               <span>Open in Ask</span>
               <ArrowUpRight className="size-3.5 text-muted" strokeWidth={2} aria-hidden />
             </Link>
+            </div>
           ) : undefined
         }
       />
@@ -92,13 +100,23 @@ function SourceReader() {
                 Open an email, Teams thread, or system document from a record page or an Ask citation to inspect it here.
               </p>
               <div className="flex flex-wrap gap-3 pt-1 text-[13px]">
-                <Link href="/records" className="font-medium text-accent hover:underline">Open Records</Link>
-                <Link href="/ask" className="text-muted hover:text-fg hover:underline">Ask a question</Link>
+                <Link href="/ask" className="font-medium text-accent hover:underline">Ask a question</Link>
+                <Link href="/ask?find=1" className="text-muted hover:text-fg hover:underline">Search</Link>
               </div>
             </div>
           </div>
         ) : (
           <>
+            {isFileHandle(handle) ? (
+              <div className="mx-auto w-full max-w-[1100px] px-5 pt-6 sm:px-10">
+                <FileViewer
+                  handle={handle}
+                  name={view?.title ?? view?.label}
+                  original={originalParam ?? view?.fields?.original ?? null}
+                  canOpen={view?.fields?.can_open === "false" ? false : undefined}
+                />
+              </div>
+            ) : null}
             <SourceLoader
               key={handle}
               handle={handle}

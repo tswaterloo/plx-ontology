@@ -58,3 +58,31 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("supplier (suppliers", got)
         self.assertIn("kind_total", got)
         self.assertNotIn("where", got)
+
+
+class AmongTests(unittest.TestCase):
+    """The names read finds each kind's matches in its own table first, then reads them
+    through the reader's door among those handles WITH the same match (the guarded view is a
+    security barrier and ILIKE is not leakproof: a match through it scans every row)."""
+
+    def test_among_keeps_the_match_and_adds_the_handles_per_view(self):
+        among = {"customers": ["api://c/1", "api://c/o'k"], "sales_orders": []}
+        sql = nf.statement("Coppinwood Golf", among=among)
+        check(sql, schemas=frozenset(), allowed_schema="")
+        self.assertIn("FROM customers WHERE handle = ANY(ARRAY['api://c/1', 'api://c/o''k']"
+                      "::text[]) AND (name ILIKE '%coppinwood%'", sql)
+        self.assertIn("FROM sales_orders WHERE handle = ANY(ARRAY[]::text[]) AND", sql)
+        # a view with no candidates read: the match alone, as before
+        self.assertIn("FROM suppliers WHERE (name ILIKE '%coppinwood%'", sql)
+        self.assertEqual(nf.statement("Coppinwood Golf"),
+                         nf.statement("Coppinwood Golf", among=None))
+
+    def test_the_candidates_read_the_same_match_from_the_store_table(self):
+        sql = nf.candidates_sql("Coppinwood Golf", "customers", "biz")
+        self.assertTrue(sql.startswith("SELECT DISTINCT handle FROM biz.customers WHERE "))
+        self.assertIn(nf.match_sql("Coppinwood Golf", ("name", "customer_code", "codes")), sql)
+        for bad in (("x", "customers; DROP", "biz"), ("x", "customers", "biz x")):
+            with self.assertRaises(nf.NamesInputError):
+                nf.candidates_sql(*bad)
+        with self.assertRaises(nf.NamesInputError):
+            nf.candidates_sql("  ", "customers", "biz")

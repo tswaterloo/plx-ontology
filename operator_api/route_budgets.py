@@ -57,8 +57,11 @@ ROUTES: dict[str, Budget] = {
     "/api/autopilot/catalog": Budget("local", 20, None, (4, 4)),
     "/api/teams/connection": Budget("local", 20, None, (8, 19)),
     "/api/ask/optionality": Budget("local", 20),
+    "/api/assist/learning-health": Budget("local", 20),
     # one read through the door
     "/api/biz/page": Budget("door", 60, None, (38, 412)),
+    "/api/projects": Budget("door", 60),
+    "/api/finance/currency-audit": Budget("door", 60),
     # the served store (speed specs 1.2): one read of stored items
     "/api/page/{kind}/{key:path}": Budget("served", 60),
     "/api/page/history/{key:path}": Budget("served", 60),
@@ -89,6 +92,8 @@ ROUTES: dict[str, Budget] = {
     "/api/autopilot/audit": _c(5, (2, 54)),
     "/api/autopilot/colleagues": _c(5, (2, 2)),
     "/api/autopilot/schedules": _c(5, (105, 105)),
+    "/api/autopilot/items/{item_id}/evidence": _c(5),
+    "/api/assist/jobs/{job_id}/pieces/{n}/evidence": _c(5),
     "/api/autopilot/workflows/{workflow}": _c(5),
     "/api/actions/state": _c(5, (38, 214)),
     "/api/actions/log": _c(5, (4, 29)),
@@ -131,7 +136,19 @@ ROUTES: dict[str, Budget] = {
     "/api/answers/gaps": _c(6),
     "/api/answers/observed": _c(6),
     "/api/measures/candidates": _c(6),
+    "/api/po/pipeline": _c(6),
+    "/api/po/lifecycle": _c(6),   # the reader's POs and their mail steps, computed per request
+    "/api/po/mine": _c(6),
     "/api/purchase-orders/closure": _c(6),
+    "/api/finance/currency-audit": _c(6),
+    "/api/schedule/overview": _c(6),
+    "/api/autopilot/items/{item_id}/evidence": _c(5),
+    "/api/assist/jobs/{job_id}/pieces/{n}/evidence": _c(5),
+    "/api/projects/ledger": _c(6),
+    "/api/projects/people": _c(6),
+    "/api/projects/{project_id}": _c(6),
+    "/api/quotes": _c(5),
+    "/api/quotes/{draft_id}": _c(5),
     "/api/ops/status": _c(6, (15, 87)),
     "/api/insights": _c(7, (29, 126)),
     "/api/insights/pages": _c(7),
@@ -144,6 +161,9 @@ ROUTES: dict[str, Budget] = {
     "/api/label-changes/{object_id:path}": _c(7, (11069, 11069)),
     "/api/label-revisions/{object_id:path}": _c(7, (2353, 11055)),
     "/api/source": _c(7, (5, 244)),
+    # files a reader may open, by name or by record: candidates by index, each decided by the
+    # reader's host's item gate (``operator_api.file_finder``)
+    "/api/files": _c(7),
     "/api/source/records": _c(7, (371, 757)),
     "/api/suggest": _c(7, (307, 1216)),
     "/api/templates": _c(7, (37, 259)),
@@ -153,6 +173,7 @@ ROUTES: dict[str, Budget] = {
     "/api/sharepoint/folders": _c(7),
     # bytes, not pages
     "/api/instruct/files/{file_id}": Budget("file", None),
+    "/api/files/original": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
     # another system calls it
     "/api/teams/callback": Budget("external", None),

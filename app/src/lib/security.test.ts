@@ -18,11 +18,11 @@ describe("Content-Security-Policy", () => {
     expect(d["style-src"]).toBe(`'self' 'nonce-${NONCE}'`);
     expect(d["connect-src"]).toBe("'self' https://login.microsoftonline.com");
     expect(d["frame-ancestors"]).toBe("'none'");
-    expect(d["frame-src"]).toBe("https://login.microsoftonline.com");
+    expect(d["frame-src"]).toBe("https://login.microsoftonline.com blob:");
     expect(d["base-uri"]).toBe("'self'");
     expect(d["form-action"]).toBe("'self'");
-    expect(d["img-src"]).toBe("'self' data:");
-    expect(d["object-src"]).toBe("'none'");
+    expect(d["img-src"]).toBe("'self' data: blob:");
+    expect(d["object-src"]).toBe("blob:");
     expect(csp).not.toContain("unsafe-inline");
     expect(csp).not.toContain("unsafe-eval");
   });

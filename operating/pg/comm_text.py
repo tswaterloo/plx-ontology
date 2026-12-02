@@ -7,6 +7,8 @@ index has neither a date nor a source: a common party word read its whole match,
     python3 -m operating.pg.comm_text build [--days 400] [--view teams_messages]
     python3 -m operating.pg.comm_text refresh
     python3 -m operating.pg.comm_text seal --view emails --since 2026-09-29
+    python3 -m operating.pg.comm_text compute --file F --view emails --since D1 --until D2
+    (a backfill range: read-only on a Spark; ``apply`` writes it, ``seal`` claims it)
 
 ``build``: each view in day ranges (set-based, each range one statement), a disk and WAL
 check between ranges; the view's state row is written only when the whole range is in, so a
@@ -269,6 +271,40 @@ def compute(dsn: str, out_path: str, *, log: Any = print) -> dict[str, Any]:
     return out
 
 
+def compute_range(dsn: str, out_path: str, *, view: str, since: dt.datetime,
+                  until: dt.datetime, log: Any = print) -> dict[str, Any]:
+    """The compute half of a backfill (older mail than the sidecar's covered window): read-only
+    on the Spark's hot standby, the very ``COMPUTE`` rows of the fused ``build`` for each day
+    range of ``[since, until)`` newest first, in one file with a header marked ``range``. The
+    apply writes the rows and moves no state: a view's coverage is claimed only by ``seal``
+    after every message of the span has a row, so a search never trusts a half-filled span."""
+    import gzip
+    import psycopg
+    if view not in VIEWS:
+        raise CommTextError(f"unknown view {view!r}")
+    if since >= until:
+        raise CommTextError("compute range: since must be before until")
+    when, n = VIEWS[view], 0
+    with psycopg.connect(dsn, autocommit=True) as pg, gzip.open(out_path, "wt",
+                                                                encoding="utf-8") as fh:
+        pg.execute("SET statement_timeout = 0")
+        pg.execute("SET default_transaction_read_only = on")
+        top = pg.execute("SELECT coalesce(max(field_id), 0) FROM ontology.text_fields"
+                         ).fetchone()[0]
+        fh.write(json.dumps({"header": True, "view": view, "range": True, "since": str(since),
+                             "until": str(until), "top": top}) + "\n")
+        where = f"b.{when} >= %(lo)s AND b.{when} < %(hi)s"
+        for start, end in _ranges(since, until, RANGE_DAYS[view]):
+            for handle, at, field_id, part, whole, tsv in pg.execute(
+                    COMPUTE.format(view=view, when=when, where=where),
+                    {"lo": start, "hi": end, "piece": PIECE_BYTES}):
+                fh.write(json.dumps([handle, at.isoformat(), field_id, part, whole, tsv])
+                         + "\n")
+                n += 1
+    log(f"{view}: {n} rows computed for {since:%Y-%m-%d} to {until:%Y-%m-%d}", flush=True)
+    return {view: {"computed": n}}
+
+
 def _sections(fh: Any):
     """Stream ``(header, rows)`` pairs from a ``compute`` JSON-lines file without buffering
     rows in RAM. Raises ``CommTextError`` if any row precedes a header or is malformed."""
@@ -347,10 +383,11 @@ def apply_rows(dsn: str, in_path: str, *, log: Any = print) -> dict[str, Any]:
                 "AND EXISTS (SELECT 1 FROM comm_text_ship s "
                 "WHERE s.handle = t.handle AND s.field_id IS NOT NULL)", (view,))
             new_mark = max(0, header["top"] - OVERLAP)
-            pg.execute("UPDATE biz.comm_text_state SET built_field_id = %s, built_at = now(), "
-                       "rows = (SELECT count(*) FROM biz.comm_text WHERE view = %s) "
-                       "WHERE view = %s AND built_field_id < %s",
-                       (new_mark, view, view, new_mark))
+            if not header.get("range"):   # a backfill range claims nothing: ``seal`` does
+                pg.execute("UPDATE biz.comm_text_state SET built_field_id = %s, built_at = "
+                           "now(), rows = (SELECT count(*) FROM biz.comm_text WHERE view = %s) "
+                           "WHERE view = %s AND built_field_id < %s",
+                           (new_mark, view, view, new_mark))
             out[view] = {"applied": out.get(view, {}).get("applied", 0) + n}
             log(f"{view}: {n} rows applied", flush=True)
         pg.commit()
@@ -364,7 +401,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--dsn")
     ap.add_argument("--days", type=int, help="build: cover this many days of mail")
     ap.add_argument("--view", action="append", choices=sorted(VIEWS))
-    ap.add_argument("--since", help="seal: the date (YYYY-MM-DD) the finished ranges reach back to")
+    ap.add_argument("--since", help="seal: the date (YYYY-MM-DD) the finished ranges reach back "
+                    "to; compute --view: the first day of a backfill range")
+    ap.add_argument("--until", help="compute --view --since: the day after the range's last day")
     args = ap.parse_args(argv)
     from operating.pg import config
     dsn = args.dsn or config.dsn()
@@ -383,7 +422,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "compute":
             if not args.file:
                 raise CommTextError("compute needs --file")
-            out = compute(dsn, args.file)
+            if args.since or args.until or args.view:
+                if not (args.since and args.until and args.view and len(args.view) == 1):
+                    raise CommTextError("compute a range needs one --view, --since and --until")
+                day = lambda t: dt.datetime.fromisoformat(t).replace(tzinfo=dt.timezone.utc)  # noqa: E731
+                out = compute_range(dsn, args.file, view=args.view[0], since=day(args.since),
+                                    until=day(args.until))
+            else:
+                out = compute(dsn, args.file)
         elif args.command == "apply":
             if not args.file:
                 raise CommTextError("apply needs --file")

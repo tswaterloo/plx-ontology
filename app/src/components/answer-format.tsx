@@ -16,7 +16,8 @@ export function colLabel(h: string): string {
   const raw = s.includes("_") || s === s.toLowerCase() || s === s.toUpperCase();
   if (!raw) return s;
   const words = s.toLowerCase().split(/_+/).filter(Boolean);
-  return words.map((w, i) => (ACRONYM.has(w) ? (w === "pos" ? "POs" : w.toUpperCase()) : i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+  const label = words.map((w, i) => (ACRONYM.has(w) ? (w === "pos" ? "POs" : w.toUpperCase()) : i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+  return label.replace(/^Vendor (name|number|code)$/i, "Supplier $1");
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -214,7 +215,7 @@ export function Proof({ lines, testId }: { lines: string[]; testId?: string }) {
           <section key={i} className="proof-group">
             <p className="proof-head">
               <b>{d.table}</b>
-              {d.where && <span> where {d.where}</span>}
+              {/* the filter is SQL ("r.supplier ILIKE '%croda%'", "(NOT (pilot))"): it stays in the SQL below */}
               {d.by && <span>, by {d.by}</span>}
             </p>
             <dl className="proof-facts">

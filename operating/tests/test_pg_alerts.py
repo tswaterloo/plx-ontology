@@ -71,6 +71,8 @@ class AlertRules(unittest.TestCase):
     # ------------------------------------------------------------------ helpers
     def put(self, table, handle, cls=1, ai=True, col=0, **values):
         values.update(handle=handle, access_class=cls, ai_ok=ai, col_class=col)
+        if table == "purchase_orders":
+            values.setdefault("pilot", False)   # the view always states it
         names = ", ".join(f'"{k}"' for k in values)
         self.conn.execute(f"INSERT INTO {S}.{table} ({names}) VALUES "
                           f"({', '.join(['%s'] * len(values))})", list(values.values()))
@@ -408,6 +410,41 @@ class AlertRules(unittest.TestCase):
         self.assertEqual(self.fire("customer_order_slower_than_usual")
                          ["customer_order_slower_than_usual"]["status"], "ok")
         self.assertNotIn("one_day", self.rows("customer_order_slower_than_usual"))
+
+    def test_an_order_its_invoices_bill_in_full_is_not_late_a_part_billed_one_is(self):
+        """12-02 sample: 5 of 12 'late' orders were already invoiced in full and only open in
+        Sage. Billed = the order's own-currency invoices reach 90% of its value (any invoice
+        when it has no value); part billed, another currency, or a pilot invoice stays late."""
+        d = dt.date
+        self.slack_history()
+
+        def order(h, value, cur="CAD"):
+            self.put("sales_orders", h, order_number=h.upper(), status="open", of_record=True,
+                     order_date=d(2026, 10, 1), required_date=d(2026, 11, 1), days_late=16,
+                     open_state="live", value=value, value_currency=cur)
+
+        def bill(h, total, cur="CAD", pilot=False, n=1):
+            self.put("sales_invoices", f"{h}-i{n}", order_number=h.upper(), invoice_date=d(2026, 11, 5),
+                     total=total, total_currency=cur, pilot=pilot)
+        order("full", Decimal("100")); bill("full", Decimal("104"))
+        order("nine_tenths", Decimal("100")); bill("nine_tenths", Decimal("90"))
+        order("split", Decimal("100")); bill("split", Decimal("50"), n=1); bill("split", Decimal("45"), n=2)
+        order("part", Decimal("100")); bill("part", Decimal("89"))
+        order("other_cur", Decimal("100")); bill("other_cur", Decimal("500"), cur="USD")
+        order("pilot_inv", Decimal("100")); bill("pilot_inv", Decimal("100"), pilot=True)
+        order("no_value", None); bill("no_value", Decimal("10"))
+        order("unbilled", Decimal("100"))
+        self.fire("customer_order_late")
+        self.assertEqual(set(self.rows("customer_order_late")),
+                         {"part", "other_cur", "pilot_inv", "unbilled"})
+
+    def test_a_price_finding_needs_a_sale_in_the_last_60_days(self):
+        self.put("customers", "cu1", name="Cust One")
+        self.price_series(price="9", cost="10")            # newest line 2026-11-01: 16 days before DAY
+        self.fire("price_below_cost")
+        self.assertIn("cu1", self.rows("price_below_cost"))
+        self.fire("price_below_cost", day="2027-01-15")     # 75 days after the newest line
+        self.assertNotIn("cu1", {h for h, r in self.rows("price_below_cost").items() if r["state"] == "open"})
 
     def test_late_orders_still_read_before_the_view_has_its_new_column(self):
         """Deploy before the order view's refresh: a table without open_state is read by the
@@ -827,6 +864,31 @@ class AlertRules(unittest.TestCase):
         self.assertEqual((got["price_below_typical"]["resolved"],
                           got["price_below_cost"]["opened"]), (1, 1))
 
+    def alert_sentence(self, rule):
+        return self.conn.execute(f"SELECT why FROM {S}.alerts WHERE rule = %s", (rule,)).fetchone()[0]
+
+    def test_price_alerts_read_as_a_sentence_a_person_can_act_on(self):
+        # owner 12-02: "We sold X to Y at $9.00 each; it costs us $10.00, so we lose $1.00 a unit",
+        # not "paid 90% of cost (CAD per EA)"
+        self.put("customers", "cu1", name="Cust One")
+        self.price_series(price="9", cost="10")
+        self.fire("price_below_cost")
+        self.assertEqual(
+            self.alert_sentence("price_below_cost"),
+            "We sold Item IT1 to cu1 at $9.00 CAD each on average over the last 180 days; "
+            "it costs us $10.00 CAD, so we lose $1.00 CAD a unit.")
+
+    def test_below_typical_alert_reads_as_a_sentence(self):
+        self.put("customers", "cu1", name="Cust One")
+        self.price_series(price="12", cost="5")
+        for i, item in enumerate(("IT2", "IT3")):      # the customer's standing: 2 more items
+            self.line("cu1", f"s{i}", "10", "1", dt.date(2026, 11, 1), item=item)
+        self.fire("price_below_typical")
+        self.assertEqual(
+            self.alert_sentence("price_below_typical"),
+            "cu1 pays $12.00 CAD each for Item IT1 (average over the last 180 days); "
+            "other customers pay about $20.00 CAD, so 40% less.")
+
     def test_customer_price_drop(self):
         self.put("customers", "cu1", name="Cust One")
         self.line("cu1", "now", "8", "1", dt.date(2026, 11, 1))
@@ -837,6 +899,9 @@ class AlertRules(unittest.TestCase):
         self.conn.execute(f"UPDATE {S}.lineage SET read_ids = '{{obj-read}}', col_objects = "
                           "'{\"customer\": [\"obj-col\"]}' WHERE handle = 'was'")
         self.assertEqual(self.fire("customer_price_drop")["customer_price_drop"]["open"], 1)
+        self.assertEqual(self.alert_sentence("customer_price_drop"),
+                         "cu1's price for Item IT1 fell from $10.00 CAD to $8.00 CAD each (down 20%), "
+                         "comparing the last 180 days with the 180 days before.")
         # what the page view re-checks at read time: both windows' lines (the sentence's
         # price rests on each) and every object their and the record's lineage names
         got = self.conn.execute(f"SELECT source_table, sources, objects, record_shows, shows "

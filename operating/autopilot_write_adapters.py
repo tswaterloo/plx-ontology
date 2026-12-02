@@ -531,6 +531,9 @@ class BCAdapter(Adapter):
         "sales_invoice_attach": "attach a file to a sales invoice (proposed only)",
         "purchase_order_create": "new purchase order; undo: DELETE with etag while open",
         "sales_order_create": "new sales order; undo: DELETE with etag while unshipped",
+        "sales_quote_create": "new sales quote; undo: DELETE with etag while draft or open",
+        "sales_quote_update": "draft sales quote header dates/ship-to/reference; undo: PATCH "
+                              "back",
         "purchase_order_line_update": "PO line change; undo: PATCH back to the prior values",
         "sales_order_line_create": "item line on an open sales order; undo: DELETE the line",
         "sales_order_comment": "comment line on a sales order; undo: DELETE the line",
@@ -552,6 +555,10 @@ class BCAdapter(Adapter):
             "partialShipping")},
         "purchase_order_update": {"set": "purchaseOrders", "fields": (
             "requestedReceiptDate", "shipToName", "shipToContact")},
+        # a quote is edited only while Draft (once Sent, the customer holds what it says)
+        "sales_quote_update": {"set": "salesQuotes", "fields": (
+            "externalDocumentNumber", "documentDate", "dueDate", "validUntilDate",
+            "shipToName", "shipToContact"), "open": ("Draft",)},
     }
     LINE_UPDATES: Mapping[str, Mapping[str, Any]] = {
         "sales_order_line_update": {"parent": "salesOrders", "lines": "salesOrderLines",
@@ -801,8 +808,9 @@ class BCAdapter(Adapter):
         if line is not None and not _GUID.fullmatch(line_id):
             problems.append("bc: target.line_id must be the GUID of the line")
         problems += self._etag_problem(pre)
-        if pre.get("status") not in self.OPEN_STATUSES:
-            problems.append("bc: precondition.status must show the document open")
+        if pre.get("status") not in spec.get("open", self.OPEN_STATUSES):
+            problems.append("bc: precondition.status must show the document open"
+                            + (" (a quote: Draft)" if spec.get("set") == "salesQuotes" else ""))
         if "quantity" in payload:
             qty = wi._decimal(payload["quantity"])
             if qty is None or qty <= 0:

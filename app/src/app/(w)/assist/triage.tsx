@@ -27,6 +27,7 @@ import { Dialog, DropdownMenu } from "radix-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  ASSIST_JOB_CONFIRM,
   decideAutopilotItem,
   reopenAutopilotItem,
   sendItemFeedback,
@@ -41,6 +42,7 @@ import {
   itemTitle,
   jobTitle,
   readyCount,
+  stripPreparedLead,
   type ActedItem,
   type ActedStatus,
   type Sel,
@@ -70,6 +72,16 @@ export type TRow = {
   historyStatus?: ActedStatus;
   historyUntil?: string;
   historyLabel?: string;
+  /** When it is due (an Assist matter's due date), if anything says. */
+  due?: string | null;
+  /** What to do next, as one verb: Reply, Decide, Chase... */
+  action?: string;
+  /** The conversation it is part of; rows of one conversation are listed once (``others``). */
+  thread?: string | null;
+  /** The other items of the same conversation, folded under this row. */
+  others?: TRow[];
+  /** The job Assist is doing for this card (started from it): shown on the row, never a second row. */
+  linkedJob?: AssistJob;
 };
 
 type Group = "none" | "record" | "person" | "source" | "kind" | "age";
@@ -137,15 +149,122 @@ function rowStatusLabel(r: TRow): { label: string; tone: string } {
   return { label: "Open", tone: "k-reply" };
 }
 
+const ACT_VERB: Record<string, string> = {
+  reply: "Reply",
+  forward: "Forward",
+  new_message: "Write",
+  attach: "Send a file",
+  prepare_document: "Prepare a document",
+  system_write: "Enter in a system",
+  ask_person: "Ask someone",
+  nothing: "Check",
+};
+
+/** The next move on an item, as one verb a person scans: from the item's own kind and planned act. */
+export function actionVerb(i: PreparedItem): string {
+  if (i.matter_kind === "wait") return "Chase";
+  if (i.matter_kind === "promise") return "Do what you said";
+  if (i.kind === "your_call") return "Decide";
+  if ((i.body ?? "").trim()) return i.channel === "teams" ? "Reply in Teams" : "Reply";
+  if (i.kind === "job") return "Review";
+  const act = ACT_VERB[String(i.next_act ?? "")];
+  if (act) return act;
+  return i.kind === "reply" ? "Reply" : "Do";
+}
+
+/** "Overdue 2 d", "Due today", "Due Fri": when an item is due, said against now; null when nothing says. */
+export function dueLabel(due: string | null | undefined, now: Date = new Date()): { label: string; late: boolean } | null {
+  if (!due) return null;
+  const d = new Date(due);
+  if (Number.isNaN(d.getTime())) return null;
+  const ms = d.getTime() - now.getTime();
+  const day = 86_400_000;
+  if (ms < 0) {
+    const days = Math.floor(-ms / day);
+    return { label: days >= 1 ? `Overdue ${days} d` : "Due now", late: true };
+  }
+  const sameDay = d.toLocaleDateString("en-CA", { timeZone: "America/Toronto" }) === now.toLocaleDateString("en-CA", { timeZone: "America/Toronto" });
+  if (sameDay) return { label: "Due today", late: false };
+  if (ms < 6 * day) return { label: `Due ${d.toLocaleDateString("en-CA", { weekday: "short", timeZone: "America/Toronto" })}`, late: false };
+  return { label: `Due ${d.toLocaleDateString("en-CA", { month: "short", day: "numeric", timeZone: "America/Toronto" })}`, late: false };
+}
+
+/** The one-line why under a row: the line they wrote that makes it an ask, never the raw subject again. */
+function whyLine(i: PreparedItem): string {
+  const lines = (i.message ?? "")
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l && !/^(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^.!?]*[,!]?$/i.test(l));
+  const quote = lines.join(" ").trim();
+  if (quote) return quote.length > 140 ? `“${quote.slice(0, 138).trimEnd()}…”` : `“${quote}”`;
+  return "";
+}
+
+/** One row per conversation, in the order given: the first row of a conversation stands for it and the
+ *  others fold under it (``others``). The row that stands keeps the drafted or decided item if there is
+ *  one, and the conversation's plainest ask sentence. Nothing is dropped: every row is the lead or under one. */
+export function foldConversations(rows: TRow[]): TRow[] {
+  const byThread = new Map<string, TRow[]>();
+  const order: (TRow | string)[] = [];
+  for (const r of rows) {
+    const t = r.thread;
+    if (!t) {
+      order.push(r);
+      continue;
+    }
+    const got = byThread.get(t);
+    if (got) got.push(r);
+    else {
+      byThread.set(t, [r]);
+      order.push(t);
+    }
+  }
+  return order.map((x) => {
+    if (typeof x !== "string") return x;
+    const members = byThread.get(x)!;
+    if (members.length === 1) return members[0];
+    const ready = (r: TRow) => Boolean((r.item?.body ?? "").trim() || (r.item?.options ?? []).length || r.item?.kind === "your_call");
+    const lead = members.find(ready) ?? members[0];
+    const asked = members.find((r) => stripPreparedLead(r.item?.summary) && r.item?.matter_kind !== "wait");
+    const title = lead.item?.kind === "your_call" && stripPreparedLead(lead.item.ask) ? lead.title : asked ? asked.title : lead.title;
+    const due = members.map((r) => r.due).filter((d): d is string => Boolean(d)).sort()[0] ?? null;
+    const newest = members.map((r) => r.at).filter((d): d is string => Boolean(d)).sort().pop() ?? lead.at;
+    return { ...lead, title, due, at: newest, others: members.filter((r) => r !== lead) };
+  });
+}
+
+/** Needs you, in the order a person works it: what is due within a day (overdue first), then the newest. */
+export function orderNeeds(rows: TRow[], now: Date = new Date()): TRow[] {
+  const soon = now.getTime() + 86_400_000;
+  const dueSoon = (r: TRow) => {
+    const t = r.due ? new Date(r.due).getTime() : NaN;
+    return Number.isFinite(t) && t <= soon ? t : null;
+  };
+  return [...rows].sort((x, y) => {
+    const dx = dueSoon(x);
+    const dy = dueSoon(y);
+    if (dx !== null && dy !== null) return dx - dy;
+    if (dx !== null) return -1;
+    if (dy !== null) return 1;
+    return (y.at ?? "").localeCompare(x.at ?? "");
+  });
+}
+
+/** The open item's answer choices in order (A, B, C, D): the detail pane's choose buttons. */
+export function detailChoices(root: ParentNode = document): HTMLButtonElement[] {
+  const pane = root.querySelector('[data-testid="assist-detail-pane"]') ?? root;
+  return [...pane.querySelectorAll<HTMLButtonElement>('[data-testid="decision-choose"], [role="radiogroup"] [role="radio"]')];
+}
+
 /** A queue entry as the triage view needs it, from an item, job, suggestion, or acted-on history entry. */
 export function rowOf(
-  x: { item?: PreparedItem; job?: AssistJob; suggestion?: ProactiveSuggestion; acted?: ActedItem },
+  x: { item?: PreparedItem; job?: AssistJob; suggestion?: ProactiveSuggestion; acted?: ActedItem; linkedJob?: AssistJob | null },
   kind: TRow["kind"],
 ): TRow {
   if (x.acted) {
     const { item: i, status, at: actedAt, until, label } = x.acted;
-    const rawTitle = i.kind === "todo" ? i.summary || itemTitle(i) : itemTitle(i);
-    const title = cleanLeadingHandle(rawTitle);
+    const rawTitle = itemTitle(i);
+    const title = cleanLeadingHandle(rawTitle) || rawTitle;
     const sub =
       status === "snoozed" && until
         ? `Snoozed until ${at(until)}`
@@ -167,7 +286,11 @@ export function rowOf(
   }
   if (x.suggestion) {
     const s = x.suggestion;
-    const title = (s.headline || s.subject?.label || "Suggested follow-up").replace(/\s{2,}/g, " ").trim();
+    const title =
+      stripPreparedLead(s.headline) ||
+      stripPreparedLead(s.subject?.label) ||
+      stripPreparedLead(s.action?.text) ||
+      "Suggested follow-up";
     const to = s.draft?.to as { name?: string | null; address?: string | null } | string | string[] | null | undefined;
     const who =
       typeof to === "string"
@@ -203,7 +326,7 @@ export function rowOf(
           : `${rc} of ${j.pieces.length} ready for approval${recCount ? `, ${recCount} records read` : ""}`;
     return {
       s: { kind: "job", id: j.job_id },
-      title: jobTitle(j.text),
+      title: jobTitle(j.text, j),
       sub,
       who: null,
       at: j.requested_at,
@@ -214,16 +337,19 @@ export function rowOf(
     };
   }
   const i = x.item!;
-  const rawTitle = i.kind === "todo" ? i.summary || itemTitle(i) : itemTitle(i);
-  const title = cleanLeadingHandle(rawTitle);
-  const rawSub =
-    i.kind === "todo"
-      ? i.ask || (i.channel === "teams" ? "From Teams" : i.channel === "system" ? "From a system" : "From email")
-      : i.ask && i.subject
-        ? i.ask
-        : i.channel === "teams"
-          ? "In Teams"
-          : "By email";
+  // The row says what they want, as a sentence: the question put to you, else the matter's ask
+  // ("Maria Hooper asks for the estimated arrival date of PO10005702"), else the subject.
+  const ask = stripPreparedLead(i.ask);
+  const summary = stripPreparedLead(i.summary);
+  // reply/forward prefixes ("Re: Re: RE:") say nothing to a person scanning a list
+  const rawTitle = (ask || summary || itemTitle(i)).replace(/^(?:\s*(?:re|fw|fwd|aw|tr)\s*:\s*)+/i, "") || itemTitle(i);
+  const capped = rawTitle.length > 140 ? `${rawTitle.slice(0, 138).trimEnd()}…` : rawTitle;
+  const title = cleanLeadingHandle(capped) || capped;
+  const whyRaw = whyLine(i);
+  // a why that only repeats the title ("yes you are" / "“yes you are”") adds nothing
+  const why = whyRaw.replace(/^“|”$|…”$/g, "").trim().toLowerCase() === rawTitle.trim().toLowerCase() ? "" : whyRaw;
+  const subject = stripPreparedLead(i.subject);
+  const rawSub = why || (subject && subject !== title ? subject : i.channel === "teams" ? "In Teams" : i.channel === "system" ? "From a system" : "By email");
   const sub = cleanLeadingHandle(rawSub, i.sender);
   return {
     s: { kind: "item", id: i.item_id },
@@ -235,7 +361,19 @@ export function rowOf(
     kind,
     record: RECORD.exec(`${i.subject ?? ""} ${i.summary ?? ""} ${title}`)?.[1]?.toUpperCase() ?? null,
     item: i,
+    due: i.due_at ?? null,
+    action: actionVerb(i),
+    thread: i.thread ?? null,
+    ...(x.linkedJob ? { linkedJob: x.linkedJob } : {}),
   };
+}
+
+/** Where a card's job stands, in words for its row: "Assist: 3 of 3 ready for approval". */
+export function linkedJobLabel(j: AssistJob): string {
+  if (j.status === "failed") return "Assist could not finish";
+  if (j.status === "queued" || j.status === "running") return "Assist is working on it";
+  const rc = readyCount(j);
+  return rc > 0 ? `Assist: ${rc} of ${j.pieces.length} ready for approval` : "Assist finished";
 }
 
 const keyOf = (r: TRow, g: Group) =>
@@ -351,9 +489,9 @@ export function Triage({
 
   const visible = useMemo(() => groups.flatMap(([k, rs]) => rs.slice(0, more[k] ?? (group === "none" ? 80 : 12))), [groups, more, group]);
 
-  const orderKey = visible.map((r) => `${r.s.kind}:${r.s.id}`).join("|");
+  const orderKey = shown.map((r) => `${r.s.kind}:${r.s.id}`).join("|");
   useEffect(() => {
-    onOrder?.(visible);
+    onOrder?.(shown);
   }, [orderKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const items = (ids: Iterable<string>) =>
@@ -364,6 +502,7 @@ export function Triage({
     async (rs: TRow[], what: "done" | "tomorrow" | "dismiss" | "assist") => {
       const its = rs.filter((r) => r.item && r.kind !== "history");
       if (!its.length) return;
+      if (what === "assist" && !window.confirm(its.length === 1 ? ASSIST_JOB_CONFIRM : `Start ${its.length} Assist jobs? Each runs the AI model, which is billed, and prepares work for you to approve. Nothing is sent.`)) return;
       setBusy(true);
       if (what === "assist") {
         let lastJobId: string | undefined;
@@ -419,8 +558,8 @@ export function Triage({
         text: failed
           ? `${word}: ${its.length - failed} of ${its.length}. ${failed} could not be changed and returned to your list.`
           : its.length === 1
-            ? `${word}: ${its[0].title} — in History`
-            : `${word}: ${its.length} items — in History`,
+            ? `${word}: ${its[0].title} — in Done`
+            : `${word}: ${its.length} items — in Done`,
         undo,
       });
       setBusy(false);
@@ -450,7 +589,7 @@ export function Triage({
           text:
             how === "never_sender"
               ? `Nothing more from ${r.item.sender} will be surfaced`
-              : `Noted "${r.title}" is not a task — moved to History.`,
+              : `Noted "${r.title}" is not a task — moved to Done.`,
           undo:
             how === "not_task"
               ? async () => {
@@ -469,6 +608,7 @@ export function Triage({
 
   const flat = visible;
   const activeRow = flat[cursor] ?? null;
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -511,6 +651,24 @@ export function Triage({
           e.preventDefault();
           void act(targets, "assist");
         }
+      } else if (/^[1-4]$/.test(e.key) && r) {
+        // 1-4 choose option A-D of the open item (the detail pane's own buttons, so the choice
+        // goes through exactly what a click does; nothing is sent from a choice)
+        const choices = detailChoices();
+        const b = choices[Number(e.key) - 1];
+        if (b && !b.disabled) {
+          e.preventDefault();
+          b.click();
+        }
+      } else if (e.key === "0" && r) {
+        const other = document.querySelector<HTMLInputElement>('[data-testid="assist-detail-pane"] [data-testid="decision-other"] input');
+        if (other) {
+          e.preventDefault();
+          other.focus();
+        }
+      } else if (e.key === "/") {
+        e.preventDefault();
+        searchRef.current?.focus();
       } else if (e.key === "Enter" && r) {
         e.preventDefault();
         onOpen(r);
@@ -555,7 +713,7 @@ export function Triage({
         <label className={`triage-search !min-w-[140px] !flex-1 ${compact ? "!max-w-none" : "!max-w-[280px]"}`}>
           <Search className="size-4 shrink-0 text-[var(--w-ink-3)]" />
           <span className="sr-only">Search this queue</span>
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search titles, people, records..." />
+          <input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search asks, people, records ( / )" />
         </label>
         {!compact && (
           <div className="triage-group shrink-0 flex items-center gap-2">
@@ -799,6 +957,11 @@ export function Triage({
             </>
           )}
           <kbd>Return</kbd> open
+          {activeRow?.item && activeRow.kind !== "history" && (
+            <>
+              <kbd>1</kbd>-<kbd>4</kbd> choose A-D <kbd>0</kbd> other
+            </>
+          )}
           {picked.size > 0 && (
             <>
               <kbd>Esc</kbd> clear
@@ -991,10 +1154,14 @@ function TriRow({
   const kindWord = rowKindLabel(r);
   const statusInfo = rowStatusLabel(r);
   const jobRecCount = r.job ? r.job.pieces.reduce((n, p) => n + p.planned_records.length, 0) : 0;
+  const handleRowSurfaceClick = (e: React.MouseEvent<HTMLLIElement>) => {
+    if ((e.target as HTMLElement).closest('a,button,input,select,[role="menu"]')) return;
+    onOpen();
+  };
 
   if (mode === "table") {
     return (
-      <li className={`row tri-trow ${tableGridCols} min-w-0`} data-i={i} aria-current={on ? "true" : undefined} onMouseEnter={onHover}>
+      <li className={`row tri-trow ${tableGridCols} min-w-0 cursor-pointer`} data-i={i} aria-current={on ? "true" : undefined} onMouseEnter={onHover} onClick={handleRowSurfaceClick}>
         {hasSelectable && (
           <span>
             {isActionableItem && <input type="checkbox" className="check" checked={picked} onChange={onPick} aria-label={`Select ${r.title}`} />}
@@ -1034,12 +1201,13 @@ function TriRow({
   if (compact) {
     return (
       <li
-        className={`flex items-start gap-2.5 px-3 py-2.5 transition-colors ${
+        className={`flex cursor-pointer items-start gap-2.5 px-3 py-2.5 transition-colors ${
           on ? "bg-[var(--w-select)]" : "hover:bg-[var(--w-hover)]"
         }`}
         data-i={i}
         aria-current={on ? "true" : undefined}
         onMouseEnter={onHover}
+        onClick={handleRowSurfaceClick}
       >
         {hasSelectable && (
           <span className="mt-1 shrink-0">
@@ -1052,20 +1220,45 @@ function TriRow({
             <span title={r.title} className="block line-clamp-2 text-[14px] leading-[19px] font-semibold text-[var(--w-ink)]">
               {r.title}
             </span>
-            <span className="mt-0.5 flex items-center gap-1.5 text-[12.5px] text-[var(--w-ink-3)]">
-              {whoLabel && <span className="truncate font-medium text-[var(--w-ink-2)]">{whoLabel}</span>}
-              {src}
-              <span className="truncate">{r.sub}</span>
-            </span>
+            {r.item && r.sub ? (
+              <span className="mt-0.5 block truncate text-[12.5px] text-[var(--w-ink-3)]" data-testid="assist-row-why">
+                {r.sub}
+              </span>
+            ) : null}
           </button>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <span className={`pill !h-5 !px-1.5 !text-[11px] ${statusInfo.tone}`}>{statusInfo.label}</span>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--w-ink-3)]">
+            {whoLabel && <span className="max-w-[45%] truncate font-medium text-[var(--w-ink-2)]">{whoLabel}</span>}
+            {src}
+            {r.linkedJob && (
+              <span className="pill !h-5 !px-1.5 !text-[11px] k-job" data-testid="assist-row-job">{linkedJobLabel(r.linkedJob)}</span>
+            )}
+            {r.item && r.action && r.kind !== "history" ? (
+              <span className="pill !h-5 !px-1.5 !text-[11px] k-job" data-testid="assist-row-action">{r.action}</span>
+            ) : (
+              <span className={`pill !h-5 !px-1.5 !text-[11px] ${statusInfo.tone}`}>{statusInfo.label}</span>
+            )}
+            {!r.item && r.sub ? <span className="truncate">{r.sub}</span> : null}
             {r.record && (
               <span onClick={(e) => e.stopPropagation()}>
                 <Chip id={r.record} />
               </span>
             )}
-            {r.at && <span className="t-meta num ml-auto !text-[11.5px]">{compactTableAge(r.at)}</span>}
+            {r.others && r.others.length > 0 && (
+              <span className="whitespace-nowrap" data-testid="assist-row-thread" title="Earlier messages of this conversation are inside">
+                +{r.others.length} in thread
+              </span>
+            )}
+            {(() => {
+              const d = r.kind !== "history" ? dueLabel(r.due) : null;
+              if (d) {
+                return (
+                  <span className={`num ml-auto whitespace-nowrap !text-[11.5px] ${d.late ? "font-semibold text-[var(--w-bad,#b42318)]" : "t-meta"}`} data-testid="assist-row-due">
+                    {d.label}
+                  </span>
+                );
+              }
+              return r.at ? <span className="t-meta num ml-auto !text-[11.5px]">{compactTableAge(r.at)}</span> : null;
+            })()}
             {r.kind === "history" && onReopen && (
               <button
                 type="button"
@@ -1086,7 +1279,7 @@ function TriRow({
   }
 
   return (
-    <li className="row tri-row" data-i={i} aria-current={on ? "true" : undefined} onMouseEnter={onHover}>
+    <li className="row tri-row cursor-pointer" data-i={i} aria-current={on ? "true" : undefined} onMouseEnter={onHover} onClick={handleRowSurfaceClick}>
       {hasSelectable && (
         <span className="tri-check">
           {isActionableItem && <input type="checkbox" className="check" checked={picked} onChange={onPick} aria-label={`Select ${r.title}`} />}

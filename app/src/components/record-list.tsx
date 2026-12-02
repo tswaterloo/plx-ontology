@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { StoredAge } from "@/components/ui/stored-age";
-import { getRecordList, isSsrHydratingInBrowser, prefetchRecordHref, prefetchRecordList, recordListPath, requestAssistJob } from "@/lib/api";
+import { getRecordList, isSsrHydratingInBrowser, prefetchRecordHref, prefetchRecordList, recordListPath, requestAssistJob, ASSIST_JOB_CONFIRM } from "@/lib/api";
 import { askPortHref, portToAsk } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
@@ -33,6 +33,10 @@ function isEmpty(c: BizCell | undefined): boolean {
   if (c.hidden || c.number != null || c.day || c.money) return false;
   const t = c.text?.trim() ?? "";
   return t === "" || t === "·" || t === "-" || t === "\u2013" || t === "\u2014";
+}
+
+function displayColumnLabel(label: string): string {
+  return label.replace(/^Vendor (name|number|code)$/i, "Supplier $1");
 }
 
 const NON_LATE_VERDICTS = new Set([
@@ -579,7 +583,7 @@ export function RecordList({
                 <DropdownMenu.Content data-dir="w" align="end" sideOffset={6} className="wn glass menu z-50 max-h-[60vh] min-w-[240px] overflow-y-auto rounded-[14px] p-1.5">
                   {shown.table.columns.map((c, i) => (
                     <DropdownMenu.CheckboxItem key={`${columnKeys[i] ?? c}-${i}`} checked={visible(i)} disabled={i === 0} onSelect={(e) => e.preventDefault()} onCheckedChange={(v) => setCol(i, !!v)} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[14px] outline-none data-[highlighted]:bg-[var(--w-select)] data-[disabled]:opacity-50">
-                      <span className="grid size-4 place-items-center">{visible(i) && <Check className="size-4" />}</span>{c}{autoHidden.has(i) && <span className="ml-auto text-[12px] text-faint">{rows.every((r) => isEmpty(r[i])) ? "empty here" : "repeats"}</span>}
+                      <span className="grid size-4 place-items-center">{visible(i) && <Check className="size-4" />}</span>{displayColumnLabel(c)}{autoHidden.has(i) && <span className="ml-auto text-[12px] text-faint">{rows.every((r) => isEmpty(r[i])) ? "empty here" : "repeats"}</span>}
                     </DropdownMenu.CheckboxItem>
                   ))}
                 </DropdownMenu.Content>
@@ -638,7 +642,7 @@ export function RecordList({
                         )}
                       >
                         <ColIcon k={columnKeys[i] ?? ""} cells={rows.map((r) => r[i])} />
-                        {c}
+                        {displayColumnLabel(c)}
                         {on && (direction === "asc" ? <ArrowUp className="size-3" aria-hidden /> : <ArrowDown className="size-3" aria-hidden />)}
                       </button>
                     </th>
@@ -672,7 +676,19 @@ export function RecordList({
                       const colKey = shown.column_keys[i] ?? "";
                       const numeric = rows.some((x) => x[i]?.money || x[i]?.number);
                       const verdict = colKey === "verdict" && c.text && !c.hidden && !c.href && !/^unknown$/i.test(c.text.trim()) ? formatVerdict(c.text) : null;
-                      if (colKey === "verdict" && /^unknown$/i.test((c.text ?? "").trim())) return <td key={i} className="py-2 pr-4 align-middle"><span className="text-faint" aria-label="Not judged">-</span></td>;
+                      // why the value reads as it does (a status's reason, a BC pilot order), from the server in words
+                      const why = c.why && !c.hidden ? (
+                        <span className="block max-w-[220px] whitespace-normal text-[11px] leading-4 font-normal text-faint" title={c.why} data-testid="cell-why">
+                          {c.why}
+                        </span>
+                      ) : null;
+                      if (colKey === "verdict" && /^unknown$/i.test((c.text ?? "").trim()))
+                        return (
+                          <td key={i} className="py-2 pr-4 align-middle">
+                            <span className="text-muted" aria-label="Not judged">Not judged</span>
+                            {why}
+                          </td>
+                        );
                       const isStatus = colKey === "status" && c.text && !c.hidden && !c.href;
                       const isDaysLate = colKey === "days_late";
 
@@ -713,7 +729,9 @@ export function RecordList({
                                 {formatStatusLabel(c.text ?? "")}
                               </span>
                             );
-                          })() : (
+                          })() : null}
+                          {(isStatus || verdict) && !(isEmpty(c) || mutedZeroDays) && why}
+                          {verdict || isStatus || isEmpty(c) || mutedZeroDays ? null : (
                             colKey === "on_hold" && /^(yes|true)$/i.test((c.text ?? "").trim()) ? (() => {
                               // the source marks every batch not yet released "on hold": that is a hold only on a batch
                               // that was made; a cancelled one has none, and one not made yet is just not made yet
@@ -820,7 +838,7 @@ export function RecordList({
                         backHref:
                           typeof window !== "undefined"
                             ? `${window.location.pathname}${window.location.search}`
-                            : "/records",
+                            : "/",
                         backLabel: viewTitle,
                         metadata: [
                           { label: "List", value: viewTitle },
@@ -843,7 +861,7 @@ export function RecordList({
                     <MessageSquareText className="size-4" aria-hidden />
                     Ask about these
                   </button>
-                  <button type="button" className="rl-act" disabled={handing === "busy"} onClick={async () => { setHanding("busy"); try { await requestAssistJob(`Look at these records and prepare what needs doing: ${target.map(label).filter(Boolean).slice(0, 40).join(", ")}`); setHanding("done"); } catch { setHanding("failed"); } }}><Workflow className="size-4" aria-hidden />{handing === "busy" ? "Handing over..." : handing === "done" ? "Assist is on it" : handing === "failed" ? "Try again" : "Hand to Assist"}</button>
+                  <button type="button" className="rl-act" disabled={handing === "busy"} onClick={async () => { if (!window.confirm(ASSIST_JOB_CONFIRM)) return; setHanding("busy"); try { await requestAssistJob(`Look at these records and prepare what needs doing: ${target.map(label).filter(Boolean).slice(0, 40).join(", ")}`); setHanding("done"); } catch { setHanding("failed"); } }}><Workflow className="size-4" aria-hidden />{handing === "busy" ? "Handing over..." : handing === "done" ? "Assist is on it" : handing === "failed" ? "Try again" : "Hand to Assist"}</button>
                   {handing === "done" && (
                     <Link href="/assist?tab=working" className="ml-1 text-[12px] font-medium text-accent hover:underline">
                       Open Assist

@@ -236,7 +236,7 @@ class StateStores(Keyed, unittest.TestCase):
         plain, sealed = self.kept(""), self.kept("on")
         raw = sqlite3.connect(sealed.path).execute("SELECT body, ask, options, why FROM drafts").fetchall()
         flat = " ".join(str(v) for r in raw for v in r)
-        self.assertNotIn("COA", flat)
+        self.assertNotIn("COA for lot", flat)   # not "COA": 3 letters turn up by chance in base64
         self.assertNotIn("they asked", flat)
         self.assertTrue(all(v == "" or v.startswith(app_seal.TEXT_MARK) for r in raw for v in r))
         drop_at = lambda rows: {k: {f: v for f, v in r.items() if f != "at"} for k, r in rows.items()}
@@ -310,6 +310,8 @@ class Census(unittest.TestCase):
         "operator_api.team_view": "counts only",
         "operator_api.open_work_tool": "reads matters through assist_matters.as_items (opens)",
         "operating.page_reads": "closed handles arrive as a parameter (po_closing reads them)",
+        "operating.purchasing_events": "reads readings' message keys, record numbers and times only",
+        "operator_api.schedule_routes": "names assist.matters in prose; reads matters through assist_matters (opens)",
         "operating.assist_routines": "a routine's matter ids and kinds only",
     }
 
@@ -664,7 +666,7 @@ def _readings_db(pg, emails):
                  "subject text, thread text, customers text[], suppliers text[])",
                  "CREATE VIEW biz_sql.emails AS SELECT * FROM biz.emails"):
         pg.execute(stmt)
-    for stmt in [*ar.ddl(), *ar.deltas(), *cf.feed_ddl(), *cf.feed_key_ddl()]:
+    for stmt in [*ar.ddl(), *ar.deltas(), *ar.several(), *cf.feed_ddl(), *cf.feed_key_ddl()]:
         pg.execute(stmt)
     for h, aud, subj in emails:
         pg.execute("INSERT INTO biz.emails VALUES (%s, %s, 'them@x.example', %s, 't', '{}', '{}')",

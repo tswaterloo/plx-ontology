@@ -1,0 +1,602 @@
+"""The number check (``operating.numbers_check``) at its boundaries: how two sides are compared,
+what a figure that cannot be read becomes, the wrong numbers of the 12-01 walk being caught, the
+status file, the alarm and the sender. Evidence label: isolated-fixture (a fake app and a fake
+database; ``python3 -m operating.numbers_check run``)."""
+
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import unittest
+from urllib.parse import quote
+import unittest.mock
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from operating import numbers_check as nc
+from operating import numbers_checks as checks
+from operating import ops_alarms_numbers as alarm
+from operating.measure_sender import API_BASE, SenderRefused, allowed, measure_request
+
+NOW = datetime(2026, 12, 2, 6, 20, tzinfo=timezone.utc)
+
+
+class FakeApp:
+    """The app's API: path (after /api/) -> body, or a callable(path) -> (status, body)."""
+
+    def __init__(self, routes: Mapping[str, Any]) -> None:
+        self.routes, self.calls, self.logins = dict(routes), [], 0
+
+    def send(self, method, url, headers, body, timeout):
+        assert url.startswith(API_BASE)
+        path = url[len(API_BASE):]
+        if method == "POST":
+            self.logins += 1
+            return 200, {"set-cookie": "plx=abc; Path=/"}, b"{}"
+        self.calls.append(path)
+        hit = self.routes.get(path)
+        if hit is None:
+            return 404, {}, json.dumps({"error": {"code": "not_found"}}).encode()
+        status, out = hit(path) if callable(hit) else (200, hit)
+        return status, {}, json.dumps(out).encode()
+
+
+class FakeDb:
+    """SQL answered by the ``numbers_check:<name>`` marker each query carries."""
+
+    dsn = "fake"
+
+    def __init__(self, answers: Mapping[str, Any]) -> None:
+        self.answers, self.asked, self.sqls = dict(answers), [], {}
+
+    def q(self, sql, params=()):
+        if "information_schema" in sql:
+            return []
+        name = re.search(r"numbers_check:(\w+)", sql).group(1)
+        self.asked.append(name)
+        self.sqls[name] = sql
+        got = self.answers[name]
+        if isinstance(got, Exception):
+            raise got
+        return got(params) if callable(got) else got
+
+
+def api_for(app: FakeApp, **kw) -> nc.Api:
+    return nc.Api(send=app.send, mint=lambda: "ticket", sleep=lambda s: None,
+                  pause_s=0, wait_s=kw.pop("wait_s", 0), **kw)
+
+
+class Compare(unittest.TestCase):
+    def ctx(self) -> nc.Ctx:
+        return nc.Ctx(api_for(FakeApp({})), FakeDb({}), NOW)
+
+    def test_count_exact_and_money_to_the_cent(self):
+        c = self.ctx()
+        self.assertEqual(c.compare("a", "a", "r", "count", lambda: "87", lambda: 87).status, "match")
+        self.assertEqual(c.compare("a", "a", "r", "count", lambda: 87, lambda: 88).status, "mismatch")
+        self.assertEqual(c.compare("m", "m", "r", "money", lambda: "421,442.37",
+                                   lambda: Decimal("421442.370")).status, "match")
+        off = c.compare("m", "m", "r", "money", lambda: "421442.37", lambda: Decimal("421442.38"))
+        self.assertEqual(off.status, "mismatch")
+        self.assertIn("421442.37", off.detail)
+        # per currency: a currency the page lacks is a difference, not skipped
+        res = c.compare("m", "m", "r", "money", lambda: {"CAD": "1.00"},
+                        lambda: {"CAD": "1.00", "USD": "2.00"})
+        self.assertEqual(res.status, "mismatch")
+        self.assertIn("USD", res.detail)
+
+    def test_set_difference_is_counted_both_ways(self):
+        res = self.ctx().compare("s", "s", "r", "set", lambda: {"1", "2", "3"}, lambda: {"2", "9"})
+        self.assertEqual(res.status, "mismatch")
+        self.assertIn("2 on the page but not in the database", res.detail)
+        self.assertIn("1 in the database but not on the page", res.detail)
+
+    def test_unreadable_is_never_a_pass_and_names_its_side(self):
+        c = self.ctx()
+        bad = c.compare("x", "x", "r", "count", lambda: None, lambda: 1)
+        self.assertEqual((bad.status, bad.detail.split(":")[0]), ("unreadable", "page"))
+        for value in ("n/a", 1.5):
+            self.assertEqual(c.compare("x", "x", "r", "count", lambda v=value: v, lambda: 1).status,
+                             "unreadable")
+        boom = c.compare("x", "x", "r", "count", lambda: 1, lambda: 1 / 0)
+        self.assertEqual(boom.status, "unreadable")
+        self.assertTrue(boom.detail.startswith("database: ZeroDivisionError"))
+        self.assertEqual(c.compare("x", "x", "r", "date", lambda: "soon", lambda: "2026-12-01").status,
+                         "unreadable")
+
+
+class ApiReads(unittest.TestCase):
+    def test_sign_in_failure_and_refusals_are_typed(self):
+        app = FakeApp({"home": {"a": 1}})
+        api = nc.Api(send=app.send, mint=lambda: None)
+        with self.assertRaises(nc.ApiError) as ctx:
+            api.get("home")
+        self.assertEqual(ctx.exception.code, "sign_in_failed")
+        api = api_for(app)
+        self.assertEqual(api.get("home"), {"a": 1})
+        with self.assertRaises(nc.ApiError) as ctx:
+            api.get("nothing")
+        self.assertEqual(ctx.exception.code, "not_found")
+        self.assertEqual(app.logins, 1)   # one sign-in serves the run
+
+    def test_a_tile_being_filled_and_a_page_being_read_are_waited_for_then_unreadable(self):
+        seen = {"n": 0}
+
+        def filling(_p):
+            seen["n"] += 1
+            return (200, {"error": {"code": "insight_filling"}}) if seen["n"] < 3 else (200, {"rows": []})
+        clock = iter(range(0, 1000))
+        app = FakeApp({"insights/t": filling, "object/X/1": {"reading": True}})
+        api = nc.Api(send=app.send, mint=lambda: "t", sleep=lambda s: None, pause_s=0,
+                     wait_s=10, clock=lambda: next(clock))
+        self.assertEqual(api.get("insights/t"), {"rows": []})
+        with self.assertRaises(nc.ApiError) as ctx:
+            api.get("object/X/1", settled=lambda b: not b.get("reading"))
+        self.assertEqual(ctx.exception.code, "still_reading")
+        calls = len(app.calls)
+        with self.assertRaises(nc.ApiError):          # not waited on twice in a run
+            api.get("object/X/1", settled=lambda b: not b.get("reading"))
+        self.assertEqual(len(app.calls), calls)
+
+
+class Sender(unittest.TestCase):
+    def test_only_loopback_gets_and_the_login_post(self):
+        self.assertTrue(allowed("GET", API_BASE + "home"))
+        self.assertTrue(allowed("POST", API_BASE + "auth/service-login"))
+        for method, url in (("POST", API_BASE + "ask"), ("DELETE", API_BASE + "home"),
+                            ("PUT", API_BASE + "home"), ("GET", "http://example.com/api/home"),
+                            ("GET", API_BASE + "../x"), ("GET", API_BASE), ("GET", API_BASE + "a\nb"),
+                            ("GET", "https://127.0.0.1:8780/api/home")):
+            self.assertFalse(allowed(method, url), (method, url))
+            with self.assertRaises(SenderRefused):
+                measure_request(method, url, {}, b"{}" if method != "GET" else None, 1)
+        with self.assertRaises(SenderRefused):   # a GET with a body
+            measure_request("GET", API_BASE + "home", {}, b"x", 1)
+
+
+# ---- a healthy world, then the 12-01 walk's wrong numbers --------------------------------------
+
+MONTHS = ["2026-10-01", "2026-11-01"]
+
+
+def tile_body(columns, rows):
+    return {"columns": columns, "rows": rows}
+
+
+def world(**broken):
+    """(routes, answers) of an app and database that agree; ``broken`` names what to break."""
+    late = [{"label": "PO 106001", "supplier": "DSM"}]
+    if broken.get("test_po"):
+        late.append({"label": "PO 100109", "supplier": "Croda"})
+    routes = {
+        "home": {"needs_attention": {"late_total": len(late), "late_pos": late}},
+        "sidebar": {"late_total": len(late)},
+        "late?offset=0&limit=100": {"total": len(late), "items": late, "more": False},
+        "insights/measure_revenue": tile_body(
+            ["month", "revenue_currency", "value", "row_count", "unread_cells"],
+            [["2026-10-01", "CAD", "100.10", "3", "0"], ["2026-11-01", "CAD", "200.20", "4", "0"]]),
+        "insights/measure_gross_margin": tile_body(
+            ["month", "margin_currency", "value"], [["2026-11-01", "CAD", "50.00"]]),
+        "insights/measure_orders_booked": tile_body(["month", "value"],
+                                                    [["2026-10-01", "5"], ["2026-11-01", "7"]]),
+        "insights/measure_invoices_issued": tile_body(["month", "value"], [["2026-11-01", "9"]]),
+        "insights/measure_customers_invoiced": tile_body(["month", "value"], [["2026-11-01", "4"]]),
+        "insights/measure_late_orders": tile_body(["value"], [["59"]]),
+        "insights/measure_open_orders": tile_body(["value"], [["713"]]),
+        "insights/measure_late_purchase_orders": tile_body(["value"], [[str(len(late))]]),
+        "insights/measure_receivables_overdue_net": tile_body(["amount_due_currency", "value"],
+                                                              [["CAD", "442021.080"]]),
+        "insights/measure_batches_on_hold": tile_body(["value"], [["3"]]),
+        "insights/measure_batches_produced": tile_body(["month", "value"], [["2026-11-01", "84"]]),
+        "insights/measure_batches_rejected": tile_body(["month", "value"], [["2026-11-01", "0"]]),
+        "insights/measure_purchase_orders_placed": tile_body(["month", "value"],
+                                                             [["2026-11-01", "107"]]),
+        "insights/measure_purchases_ordered": tile_body(
+            ["month", "total_currency", "value"], [["2026-11-01", "CAD", "1200.50"],
+                                                   ["2026-11-01", "USD", "300.00"]]),
+        "insights/measure_payables_open": tile_body(["amount_due_currency", "value"],
+                                                    [["CAD", "1550085.06"], ["USD", "-200055.34"]]),
+        "insights/measure_payables_overdue": tile_body(["amount_due_currency", "value"],
+                                                       [["CAD", "978079.49"]]),
+        # the Schedule's late orders: the late_orders measure, as the tile (12-02 walk: the
+        # Schedule said 29 by its own rule while Home said 35)
+        "schedule/overview?limit=1&offset=0": {"open_backlog": {
+            "late_active_count": 29 if broken.get("schedule") else 59}},
+        "brief/weekly": {"when": "2026-11-23", "sections": [{"figures": [
+            {"label": "Orders booked", "value": "87"}, {"label": "Invoices issued", "value": "105"},
+            {"label": "Invoiced (CAD)", "value": "376595.09"},
+            {"label": "Invoiced (USD)", "value": "130050.75"},
+            {"label": "Late purchase orders", "value": str(len(late))}]}]},
+        "team": {"window_to": "2026-12-01", "people": [
+            {"name": "Vince Alton", "shared": False,
+             "d28": {"mail_received": 3 if broken.get("vince") else 2039}}]},
+        "object/Supplier/V06940": {"complete": True, "reading": False,
+                                   "related": [{"type": "PurchaseOrder"}] * (5 if broken.get("croda") else 109),
+                                   "linked": [{"kind": "email", "at": "2021-09-07T10:00:00Z" if
+                                               broken.get("croda") else "2026-12-01T15:17:35Z"}]},
+        "object/SalesInvoice/IN1": {"reading": False, "facts": [
+            {"text": "Line count: 2"}, {"text": "Subtotal: 100.00 USD"},
+            {"text": "Total amount: 100.00 USD"},
+            {"text": "Line 1: A · 1 EA × $60.00 USD · $60.00 USD"},
+            {"text": "Line 2: B · 1 EA × $40.00 USD · $" + ("30.00" if broken.get("lines") else "40.00") + " USD"}]},
+        "object/Customer/C%3A1": {"reading": False, "customer": {
+            "orders_total": 8 if broken.get("crown") else 698, "open_orders": 8}},
+        "biz/page?kind=customer&h=hc": {"sections": [{"key": "years",
+            "columns": ["Currency", "2026 to 12-01", "2025 to 12-01"],
+            "rows": [[{"text": "CAD"}, {"money": {"amount": "231194.29"}}, {"money": {"amount": "1"}}]]}]},
+    }
+    # the audit behind the combined CAD total on the revenue and margin cards: November CAD 821,661.03
+    # and USD 490,964.95 at the invoices' own 1.25 is CA$1,435,367.22 (the 12-02 Vince question: the
+    # card showed the CAD part alone); ``combined`` breaks it to the unconverted sum
+    def bucket(period, cad, usd, total, mcad, musd, mtotal):
+        return {"period": period, "cad_amount": cad, "usd_amount": usd, "functional_cad": total,
+                "margin_cad": mcad, "margin_usd": musd, "margin_functional_cad": mtotal}
+    routes["finance/currency-audit?since=2025-10-01&until=2027-01-01"] = {"months": [
+        bucket("2026-10", 637051.47, 688513.34, 1497693.15, 243068.49, 214793.08, 511559.84),
+        bucket("2026-11", 821661.03, 490964.95, 1312626.0 if broken.get("combined") else 1435367.22,
+               280225.51, 78205.21 if not broken.get("margin") else 175702.18, 377982.02)]}
+    routes["object/SalesInvoice/IN9"] = {"reading": False, "related": [
+        {"type": "Customer", "object_id": "C:1"}]}
+    answers = {
+        "late_pos": [("106001", "DSM")], "test_pos": [("PO100109",)],
+        "revenue": [(date(2026, 10, 1), "CAD", Decimal("100.10")), (date(2026, 11, 1), "CAD", Decimal("200.20"))],
+        "gross_margin": [(date(2026, 11, 1), "CAD", Decimal("50.00"))],
+        "orders_booked": [(date(2026, 10, 1), 5), (date(2026, 11, 1), 7)],
+        "invoices_issued": [(date(2026, 11, 1), 9)], "customers_invoiced": [(date(2026, 11, 1), 4)],
+        "late_orders": [(59,)], "open_orders": [(713,)], "batches_on_hold": [(3,)],
+        "batches_produced": [(date(2026, 11, 1), 84)],
+        "batches_rejected": [(date(2026, 11, 1), 0)],
+        "purchase_orders_placed": [(date(2026, 11, 1), 107)],
+        "purchases_ordered": [(date(2026, 11, 1), "CAD", Decimal("1200.50")),
+                              (date(2026, 11, 1), "USD", Decimal("300.00"))],
+        "payables_open": [("CAD", Decimal("1550085.06")), ("USD", Decimal("-200055.34"))],
+        "payables_overdue": [("CAD", Decimal("978079.49"))],
+        "overdue_receivables": [("CAD", Decimal("442021.08"))],
+        "weekly_orders": [(87,)], "weekly_invoices": [(105,)],
+        "weekly_invoiced": lambda p: [(Decimal("376595.09") if p["c"] == "CAD" else Decimal("130050.75"),)],
+        "top_suppliers": [("hs", "Croda Canada Ltd", "V06940", 109)],
+        "last_message": [(date(2026, 12, 1), date(2026, 12, 1))],
+        "top_customers": [("hc", "Crown Grooming Ltd.", 698, "IN9", "OR1")],
+        "open_orders_of": [(8,)], "sales_ytd": [("CAD", Decimal("231194.29"))],
+        "top_mailboxes": [("Vince Alton", "vince@x.com")], "person_mail": [(2039,)],
+        "invoice_subjects": [("hi", "IN1", Decimal("100.00"), "USD", Decimal("100.00"))],
+        "revenue_combined": [
+            (date(2026, 10, 1), "CAD", Decimal("637051.47"), Decimal("637051.47")),
+            (date(2026, 10, 1), "USD", Decimal("688513.34"), Decimal("860641.675")),
+            (date(2026, 11, 1), "CAD", Decimal("821661.03"), Decimal("821661.03")),
+            (date(2026, 11, 1), "USD", Decimal("490964.95"), Decimal("613706.1875"))],
+        "margin_combined": [
+            (date(2026, 10, 1), "CAD", Decimal("243068.49"), Decimal("243068.49")),
+            (date(2026, 10, 1), "USD", Decimal("214793.08"), Decimal("268491.35")),
+            (date(2026, 11, 1), "CAD", Decimal("280225.51"), Decimal("280225.51")),
+            (date(2026, 11, 1), "USD", Decimal("78205.21"), Decimal("97756.5125"))],
+    }
+    return routes, answers
+
+
+def run_world(**broken):
+    routes, answers = world(**broken)
+    app = FakeApp(routes)
+    db = FakeDb(answers)
+    ctx_extra = {"invoice_reader": lambda dsn: (10, [])}
+    ctx = nc.Ctx(api_for(app), db, NOW, **ctx_extra)
+    return {r.id: r for r in nc.run_checks(ctx)}, ctx
+
+
+class Fixture(unittest.TestCase):
+    def test_a_healthy_world_matches_everywhere_it_can_be_read(self):
+        results, _ctx = run_world()
+        wrong = {k: (r.status, r.detail) for k, r in results.items() if r.status != "match"}
+        # the only figures not readable in this fixture: nothing (every route is served)
+        self.assertEqual(wrong, {}, wrong)
+        self.assertIn("customer.1.orders", results)
+        self.assertGreaterEqual(len(results), 30)
+
+    def test_the_wrong_numbers_of_the_walk_are_each_caught(self):
+        results, _ = run_world(test_po=True, vince=True, croda=True, crown=True, lines=True,
+                               schedule=True)
+        for key in ("schedule.late_orders", "late_pos.home_total", "late_pos.sidebar_total", "late_pos.list_total",
+                    "late_pos.list_members", "late_pos.no_test_po", "tile.late_purchase_orders",
+                    "weekly.late_pos", "people_mail.1", "supplier.1.pos",
+                    "supplier.1.last_message", "customer.1.orders", "invoice.IN1.lines"):
+            self.assertEqual(results[key].status, "mismatch", (key, results[key].detail))
+        self.assertIn("2021-09-07", results["supplier.1.last_message"].detail)
+        self.assertIn("100109", results["late_pos.list_members"].detail)
+        # what was not broken still matches: no check turns red because another did
+        self.assertEqual(results["customer.1.open_orders"].status, "match")
+        self.assertEqual(results["tile.revenue"].status, "match")
+
+    def test_the_combined_cad_total_and_the_margin_by_currency_are_checked_to_the_cent(self):
+        healthy, _ = run_world()
+        for key in ("home_card.revenue_combined", "home_card.margin_combined"):
+            self.assertEqual(healthy[key].status, "match", healthy[key].detail)
+        # the 12-02 wrong figure: the two currencies added unconverted (1,312,626.00)
+        wrong, _ = run_world(combined=True)
+        self.assertEqual(wrong["home_card.revenue_combined"].status, "mismatch")
+        self.assertIn("2026-11|total in CAD", wrong["home_card.revenue_combined"].detail)
+        self.assertEqual(wrong["home_card.margin_combined"].status, "match")   # no check turns red for another
+        # the 12-02 margin shift: USD margin 175,702.18 on the page, 78,205.21 in the database
+        shifted, _ = run_world(margin=True)
+        self.assertEqual(shifted["home_card.margin_combined"].status, "mismatch")
+        self.assertIn("2026-11|USD", shifted["home_card.margin_combined"].detail)
+        self.assertEqual(shifted["home_card.revenue_combined"].status, "match")
+
+    def test_a_panel_that_says_none_found_is_a_shown_value_not_an_unreadable_one(self):
+        routes, answers = world()
+        routes["object/Supplier/V06940"]["linked"] = []
+        got = {r.id: r for r in nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW),
+                                              "supplier")}
+        self.assertEqual(got["supplier.1.last_message"].status, "mismatch")
+        self.assertEqual(got["supplier.1.last_message"].page, "None found")
+
+    def test_a_group_with_no_amount_is_no_unreadable_figure_but_a_wrong_one_still_is(self):
+        # 12 purchase orders hold no total, so no currency: the tile shows a month's row with
+        # neither (live 12-02: "page: no value" for the whole tile); every priced group is
+        # still compared to the cent
+        routes, answers = world()
+        routes["insights/measure_purchases_ordered"]["rows"].append(["2026-11-01", None, None])
+        answers["purchases_ordered"] = answers["purchases_ordered"] + [(date(2026, 11, 1), None, None)]
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW)
+        got = {r.id: r for r in nc.run_checks(ctx, "tile.purchases_ordered")}
+        self.assertEqual(got["tile.purchases_ordered"].status, "match")
+        routes["insights/measure_purchases_ordered"]["rows"][0][2] = "1200.51"
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW)
+        got = {r.id: r for r in nc.run_checks(ctx, "tile.purchases_ordered")}
+        self.assertEqual(got["tile.purchases_ordered"].status, "mismatch")
+
+    def test_a_truncated_first_month_is_a_difference(self):
+        routes, answers = world()
+        answers["revenue"] = [(date(2026, 10, 1), "CAD", Decimal("112.10")),
+                              (date(2026, 11, 1), "CAD", Decimal("200.20"))]
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW)
+        got = {r.id: r for r in nc.run_checks(ctx, "tile.revenue")}["tile.revenue"]
+        self.assertEqual(got.status, "mismatch")
+        self.assertIn("2026-10-01|CAD", got.detail)
+
+    def test_a_missing_route_or_query_is_unreadable_not_silent(self):
+        routes, answers = world()
+        del routes["team"]
+        answers["batches_on_hold"] = RuntimeError("standby gone")
+        answers["top_suppliers"] = []
+        results, _ = (lambda ctx: ({r.id: r for r in nc.run_checks(ctx)}, ctx))(
+            nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW))
+        self.assertEqual(results["people_mail"].status, "unreadable")
+        self.assertEqual(results["tile.batches_on_hold"].status, "unreadable")
+        self.assertIn("standby gone", results["tile.batches_on_hold"].detail)
+        self.assertEqual(results["supplier"].status, "unreadable")
+        self.assertIn("no supplier", results["supplier"].detail)
+
+    def test_a_person_the_page_hides_is_passed_over_and_none_listed_is_unreadable(self):
+        routes, answers = world()
+        routes["team"]["people"] = []
+        got = {r.id: r for r in nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW),
+                                              "people_mail")}
+        self.assertEqual(got["people_mail"].status, "unreadable")
+
+    def test_one_person_within_the_declared_tolerance_only(self):
+        routes, answers = world()
+        for page, status in ((1990, "match"), (1900, "mismatch")):
+            routes["team"]["people"][0]["d28"]["mail_received"] = page
+            got = {r.id: r for r in nc.run_checks(
+                nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW), "people_mail")}
+            self.assertEqual(got["people_mail.1"].status, status, page)
+
+    def test_late_list_paging_loses_no_row_at_1_10_and_250(self):
+        for n in (1, 10, 250):
+            items = [{"label": f"PO {i}"} for i in range(n)]
+            pages = {}
+            for off in range(0, max(n, 1), 100):
+                chunk = items[off:off + 100]
+                more = off + 100 < n
+                pages[f"late?offset={off}&limit=100"] = {
+                    "total": n, "items": chunk, "more": more, "next_offset": off + 100}
+            ctx = nc.Ctx(api_for(FakeApp(pages)), FakeDb({}), NOW)
+            total, got = checks.late_page_items(ctx)
+            self.assertEqual((total, len(got), len({i["label"] for i in got})), (n, n, n))
+
+    def test_the_subject_cap_holds_with_many_busy_suppliers(self):
+        routes, answers = world()
+        answers["top_suppliers"] = [(f"h{i}", f"S{i}", f"V{i}", 10 + i) for i in range(60)][:checks.SUBJECTS]
+        for i in range(60):
+            routes[f"object/Supplier/V{i}"] = {"reading": False, "related": [{"type": "PurchaseOrder"}] * (10 + i),
+                                              "linked": [{"kind": "email", "at": "2026-12-01T00:00:00Z"}]}
+        got = [r for r in nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW),
+                                        "supplier")]
+        self.assertEqual(len(got), 2 * checks.SUBJECTS)
+        self.assertTrue(all(r.status == "match" for r in got), [r.detail for r in got])
+
+
+def summary_page(n, at="2026-12-01T15:17:35Z", not_established=()):
+    """A supplier page as the API serves it with the account summary (``supplier``)."""
+    return {"complete": True, "reading": False, "related": [{"type": "PurchaseOrder"}] * 3,
+            "linked": [{"kind": "email", "at": "2021-05-11T10:00:00Z"}],
+            "supplier": {"orders_total": n, "drafts": 12, "pilot": 12,
+                         "last_message": {"kind": "email", "at": at, "label": "RE: COA",
+                                          "source": {"handle": "graph-mail://b/m@c"}} if at else None,
+                         "not_established": list(not_established)}}
+
+
+class SupplierPanels(unittest.TestCase):
+    """The supplier panel reads the account summary (12-02 live: "POs on record 0" and "Last
+    message None found" or 2021-05-11 against the database's 1,893 POs and 2026-12-01)."""
+
+    def run_supplier(self, routes, answers):
+        return {r.id: r for r in nc.run_checks(
+            nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW), "supplier")}
+
+    def test_the_account_summary_is_what_the_panel_shows_not_the_records_it_lists(self):
+        routes, answers = world()
+        routes["object/Supplier/V06940"] = summary_page(109)
+        got = self.run_supplier(routes, answers)
+        self.assertEqual((got["supplier.1.pos"].status, got["supplier.1.last_message"].status),
+                         ("match", "match"), [r.detail for r in got.values()])
+        routes["object/Supplier/V06940"] = summary_page(3, at="2021-05-11T10:00:00Z")
+        got = self.run_supplier(routes, answers)
+        self.assertEqual(got["supplier.1.pos"].status, "mismatch")
+        self.assertIn("2021-05-11", got["supplier.1.last_message"].detail)
+
+    def test_a_summary_that_could_not_count_or_read_is_a_difference_never_zero(self):
+        routes, answers = world()
+        routes["object/Supplier/V06940"] = summary_page(None, at=None, not_established=[
+            "Purchase orders: could not be counted", "Last message: could not be read (x)"])
+        got = self.run_supplier(routes, answers)
+        # a count the panel says it could not make is no number: unreadable, said
+        self.assertEqual(got["supplier.1.pos"].status, "unreadable")
+        self.assertIn("Not counted", got["supplier.1.pos"].detail)
+        self.assertEqual(got["supplier.1.last_message"].status, "mismatch")
+        self.assertEqual(got["supplier.1.last_message"].page, "Not read")
+
+    def test_no_tagged_message_and_none_found_agree(self):
+        routes, answers = world()
+        routes["object/Supplier/V06940"] = summary_page(109, at=None)
+        answers["last_message"] = [(None, None)]
+        got = self.run_supplier(routes, answers)
+        self.assertEqual(got["supplier.1.last_message"].status, "match")
+        self.assertEqual(got["supplier.1.last_message"].page, "None found")
+        # the database has a message and the panel says none: a difference
+        answers["last_message"] = [(date(2026, 12, 1), date(2026, 12, 1))]
+        self.assertEqual(self.run_supplier(routes, answers)["supplier.1.last_message"].status,
+                         "mismatch")
+
+    def test_a_code_two_records_share_opens_a_choice_and_the_accounts_record_is_followed(self):
+        routes, answers = world()
+        bc_id, portal_id = 'Supplier:bc.vendors:{"id":"a8"}', 'Supplier:portal.app_supplier:{"id":"c1"}'
+        routes["object/Supplier/V06940"] = {"reading": False, "object_id": "V06940", "choices": [
+            {"object_id": "Supplier:other:{}", "type": "Supplier"},
+            {"object_id": portal_id, "type": "Supplier"}, {"object_id": bc_id, "type": "Supplier"}]}
+        routes["object/Supplier/" + quote(portal_id, safe="")] = summary_page(109)
+        answers["supplier_records"] = [(bc_id,), (portal_id,)]
+        got = self.run_supplier(routes, answers)
+        self.assertEqual({r.status for r in got.values()}, {"match"}, [r.detail for r in got.values()])
+        # a choice naming none of the account's records: unreadable, never a 0
+        answers["supplier_records"] = [("Supplier:elsewhere:{}",)]
+        got = self.run_supplier(routes, answers)
+        self.assertEqual(got["supplier.1.pos"].status, "unreadable")
+        self.assertIn("choice of 3", got["supplier.1.pos"].detail)
+
+
+class OrderDefinition(unittest.TestCase):
+    """What the truth side counts as a sales order, evaluated over one row of each kind the
+    sales orders hold (12-02 live: quotes and FileMaker order-entry forms were counted)."""
+
+    ROWS = [  # (name, of_record, order_type, status, source_systems, open_state)
+        ("sage order", 1, "order", "open", "sage", "live"),
+        ("sage and portal order", 1, "order", "open", "portal,sage", "live"),
+        ("sage quote", 1, "quote", "open", "sage", "live"),
+        ("filemaker form", 0, None, "open", "filemaker", "live"),
+        ("portal only", 0, None, "open", "portal", "live"),
+        ("bc pilot copy", 0, None, "open", "bc", "copy_of_record"),
+        ("unknown kind", None, None, "open", None, None),
+        ("closed sage order", 1, "order", "closed", "sage", None),
+    ]
+
+    def names(self, cond):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE so (name, of_record, order_type, status, source_systems, open_state)")
+        db.executemany("INSERT INTO so VALUES (?, ?, ?, ?, ?, ?)", self.ROWS)
+        return {r[0] for r in db.execute(f"SELECT name FROM so t WHERE {cond}")}
+
+    def test_booked_is_a_sage_order_never_a_quote_a_form_or_an_order_held_elsewhere(self):
+        self.assertEqual(self.names(checks.order_booked("t")),
+                         {"sage order", "sage and portal order", "closed sage order"})
+        self.assertEqual(self.names(checks.ORDER_BOOKED), self.names(checks.order_booked("t")))
+
+    def test_open_counts_orders_held_elsewhere_but_no_quote_or_filemaker_form(self):
+        self.assertEqual(self.names(checks.order_open("t")),
+                         {"sage order", "sage and portal order", "portal only", "bc pilot copy"})
+
+
+class StatusAndAlarm(unittest.TestCase):
+    def test_run_writes_status_and_a_partial_run_does_not(self):
+        routes, answers = world(test_po=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            status = nc.run(state, api=api_for(FakeApp(routes)), db=FakeDb(answers), now=NOW)
+            self.assertEqual(status["match"] + status["mismatch"] + status["unreadable"], status["total"])
+            self.assertGreater(status["mismatch"], 0)
+            path = state / "numbers-check" / "status.json"
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            kept = json.loads(path.read_text())
+            self.assertEqual(kept["total"], status["total"])
+            # the definition versions it checked: Insights' Trusted mark is tied to them
+            from operating import measures as ms
+            self.assertEqual(kept["measure_versions"]["revenue"], ms.version(ms.measures()["revenue"]))
+            nc.run(state, api=api_for(FakeApp(routes)), db=FakeDb(answers), now=NOW, only="tile.revenue")
+            self.assertEqual(json.loads(path.read_text())["total"], status["total"])
+            self.assertEqual(len(kept["history"]), 1)
+
+    def test_exit_code_is_nonzero_for_a_difference_or_an_unreadable_figure(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+                nc, "run", return_value={"mismatch": 0, "unreadable": 1, "total": 3, "match": 2,
+                                         "results": []}), unittest.mock.patch("builtins.print"):
+            self.assertEqual(nc.main(["run", "--state-dir", tmp]), 1)
+        with unittest.mock.patch.object(nc, "run", return_value={"mismatch": 0, "unreadable": 0,
+                                                                 "total": 3, "match": 3, "results": []}), \
+                unittest.mock.patch("builtins.print"):
+            self.assertEqual(nc.main(["run"]), 0)
+
+    def test_the_alarm_names_what_differs_and_reads_only_a_complete_recent_run(self):
+        def status(**kw):
+            base = {"checked_at": "2026-12-02T06:30:00Z", "ok": True, "total": 40, "match": 38,
+                    "mismatch": 1, "unreadable": 1,
+                    "results": [{"id": "late_pos.no_test_po", "status": "mismatch"},
+                                {"id": "supplier.2.pos", "status": "unreadable"}]}
+            return {**base, **kw}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+
+            def put(value):
+                (state / "numbers-check").mkdir(exist_ok=True)
+                (state / "numbers-check" / "status.json").write_text(json.dumps(value))
+
+            self.assertIsNone(alarm.numbers_check(state, NOW, False))           # not installed, never ran
+            self.assertEqual(alarm.numbers_check(state, NOW, True)["state"], "breach")
+            put(status())
+            found = alarm.numbers_check(state, NOW, False)
+            self.assertEqual((found["state"], found["level"]), ("breach", "high"))
+            self.assertIn("late_pos.no_test_po", found["detail"])
+            self.assertIn("38 of 40", found["detail"])
+            self.assertIn("could not be read: supplier.2.pos", found["detail"])
+            self.assertIn("Numbers: 38 of 40", alarm.digest_line(found))
+            put(status(mismatch=0, unreadable=0, match=40, results=[]))
+            self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "ok")
+            put(status(mismatch=0, unreadable=0, match=40, checked_at="2026-11-30T06:30:00Z"))
+            stale = alarm.numbers_check(state, NOW, False)
+            self.assertEqual(stale["state"], "breach")
+            self.assertIn("last ran", stale["detail"])
+            put(status(total=0, match=0, mismatch=0, unreadable=0))
+            self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
+            put({"checked_at": "garbage"})
+            self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
+
+    def test_the_alarm_is_wired_into_the_pass_and_the_daily_mail(self):
+        from operating import ops_alarms
+        self.assertIn("numbers_check", ops_alarms.LABELS)
+        src = Path(ops_alarms.__file__).read_text()
+        self.assertIn("_numbers.numbers_check(", src)
+        self.assertIn("_numbers.digest_line", src)
+
+    def test_truth_check_numbers_runs_the_number_check(self):
+        from operating import truth_check
+        with unittest.mock.patch.object(nc, "main", return_value=7) as m:
+            self.assertEqual(truth_check.main(["numbers", "run", "--only", "tile"]), 7)
+        m.assert_called_once_with(["run", "--only", "tile"])
+
+
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class WeeklyInvoicedIsNetOfTax(unittest.TestCase):
+    def test_truth_sums_the_pre_tax_subtotal_like_revenue_everywhere(self):
+        results, ctx = run_world()
+        self.assertEqual(results["weekly.invoiced_cad"].status, "match")
+        sql = ctx.db.sqls["weekly_invoiced"]
+        self.assertIn("sum(subtotal)", sql)
+        self.assertNotIn("sum(total)", sql)

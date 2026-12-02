@@ -1196,6 +1196,14 @@ def opened(rows: Sequence[Sequence[Any]], *, offset: int, most: int,
     if offset + most < len(text):
         out["text"]["truncated"] = True
         out["next_offset"] = offset + most
+    if "[Sheet:" in text:
+        sheets = [
+            {"name": m.group(1).strip(), "offset": m.start()}
+            for m in re.finditer(r"^\[Sheet:\s*([^\]]+?)\]\s*$", text, re.MULTILINE)
+            if m.group(1).strip()
+        ][:40]
+        if sheets and (len(sheets) >= 2 or out.get("next_offset") is not None):
+            out["sheets"] = sheets
     if not text:
         out["text_note"] = "no readable text is indexed for this item"
     served = []

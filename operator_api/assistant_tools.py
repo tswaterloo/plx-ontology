@@ -77,23 +77,44 @@ REMEMBER_SPEC = {
 TEMPLATE_SPEC = {
     "name": TEMPLATE,
     "description": (
-        "The person's document templates. action list: the templates they may use "
-        "(id, name, type). action get: one template's body by id. action save: keep a new "
-        "template (name, doc_type, body) from what they described, or from a document they "
-        "named (read it first; source: its handle): write the body with {{field}} "
-        "placeholders where a record's details go (po_number, supplier_name, "
-        "customer_name, required_date, ...; an unknown field is refused with the list). "
-        "Templates never hold amounts or prices. id with save: change one of theirs. "
-        "action delete: id. To make a document from a template, get it, fill each "
-        "placeholder from the records you read, then plx.make_document. doc_type: quote | "
-        "order_confirmation | supplier_email | customer_email | po_note | form | phrasing "
-        "| price_list | proposal | spec_sheet | coa | letter | other."),
+        "Document templates: both the person's manual templates and real learned org "
+        "templates (formatted .xlsx, .docx, .pptx files learned from documents the person "
+        "may read). Whenever creating a quote, proposal, price list, spec sheet, COA, "
+        "letter, invoice, or order confirmation, ALWAYS call action list first (with "
+        "doc_type or query) to find a real matching template instead of building a raw "
+        "Markdown file from scratch. "
+        "action list (optional doc_type, query): returns both manual templates and "
+        "visible learned templates (source: manual | learned, template_id, name, "
+        "doc_type/kind, format, has_exemplar, fields). "
+        "action get: fetch one manual template by numeric id, OR one learned template by "
+        "template_id (returns its layout, sheets/sections, fields/slots, conventions, and "
+        "clone instructions). "
+        "action clone (template_id, optional name): copies a learned template's real "
+        ".xlsx/.docx/.pptx exemplar into the person's own file: store preserving all "
+        "formatting, styles, logos, and formulas; returns file_id and citation "
+        "'file:<id>'. Inspect with plx.read_document if needed, then call "
+        "plx.edit_document with that file: citation to fill cells/fields cleanly (then "
+        "attach the edited copy's file_id to an email or SharePoint upload via "
+        "plx.prepare_write). "
+        "action save: keep a new manual template (name, doc_type, body) from what they "
+        "described, or from a document they named (read it first; source: its handle): "
+        "write the body with {{field}} placeholders where a record's details go "
+        "(po_number, supplier_name, customer_name, required_date, ...; an unknown field "
+        "is refused with the list). Templates never hold amounts or prices. id with save: "
+        "change one of theirs. action delete: id (manual templates only). "
+        "doc_type: quote | order_confirmation | supplier_email | customer_email | po_note "
+        "| form | phrasing | price_list | proposal | spec_sheet | coa | letter | invoice "
+        "| other."),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["action"],
         "properties": {
-            "action": {"type": "string", "enum": ["list", "get", "save", "delete"]},
-            "id": {"type": "integer"}, "name": {"type": "string"},
-            "doc_type": {"type": "string"}, "body": {"type": "string"},
+            "action": {"type": "string", "enum": ["list", "get", "clone", "save", "delete"]},
+            "id": {"type": "integer"},
+            "template_id": {"type": "string", "maxLength": 120},
+            "name": {"type": "string"},
+            "doc_type": {"type": "string"},
+            "query": {"type": "string", "maxLength": 200},
+            "body": {"type": "string"},
             "source": {"type": "string"}}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False},
 }
@@ -327,7 +348,8 @@ class AssistantToolsMixin:
         if getattr(session, "view_as", False) or getattr(session, "canary", False):
             return []
         out = [LocalTool(spec=REMEMBER_SPEC, call=lambda a: self._remember_call(reader, a))]
-        if callable(getattr(self, "template_store", None)):
+        if callable(getattr(self, "template_store", None)) \
+                or callable(getattr(self, "style_store", None)):
             out.append(LocalTool(spec=TEMPLATE_SPEC,
                                  call=lambda a: self._template_call(reader, a)))
         if callable(getattr(self, "_prepare_document", None)):
@@ -339,6 +361,8 @@ class AssistantToolsMixin:
             out.append(doc_read_tool.tool(self, reader))
         from . import web_read_tool
         out.append(web_read_tool.tool(self, reader))
+        if callable(getattr(self, "quote_tool", None)):
+            out.append(self.quote_tool(reader))   # draft quotes (``quote_api``)
         if callable(getattr(self, "insight_store", None)):
             out.append(LocalTool(spec=WATCH_SPEC, call=lambda a: self._watch_call(reader, a)))
         if getattr(self, "work_log", None) is not None:
@@ -574,32 +598,67 @@ class AssistantToolsMixin:
     def _template_call(self, reader: Any, args: Mapping[str, Any]) -> Any:
         from operating import doc_fill as df
         from . import templates as tp
-        store = self.template_store()  # type: ignore[attr-defined]
-        if store is None:
-            return {"refused": tp.REFUSED["unavailable"]}
-        member, shareable = self.template_roles(reader)  # type: ignore[attr-defined]
+        store_fn = getattr(self, "template_store", None)
+        store = store_fn() if callable(store_fn) else None
+        roles_fn = getattr(self, "template_roles", None)
+        member, shareable = roles_fn(reader) if callable(roles_fn) else (set(), set())
         action = args.get("action")
         try:
             if action == "list":
-                rows = store.list(reader, roles=member)
-                if rows is None:
-                    return {"refused": tp.REFUSED["people_exclusion_unavailable"]}
-                return {"templates": [{"id": r["id"], "name": r["name"],
-                                       "doc_type": r["doc_type"], "mine": r["mine"]}
-                                      for r in rows[:MOST_LISTED]]}
+                doc_type = _words(args.get("doc_type")).lower().replace("-", "_").replace(" ", "_")
+                query = _words(args.get("query"))
+                manual_out: list[dict[str, Any]] = []
+                if store is not None:
+                    rows = store.list(reader, roles=member)
+                    if rows is None:
+                        return {"refused": tp.REFUSED["people_exclusion_unavailable"]}
+                    tokens = query.lower().split() if query else []
+                    for r in rows:
+                        if doc_type and str(r.get("doc_type") or "").lower() != doc_type:
+                            continue
+                        if tokens:
+                            hay = f"{r.get('name', '')} {r.get('doc_type', '')}".lower()
+                            if not all(tok in hay for tok in tokens):
+                                continue
+                        manual_out.append({
+                            "id": r["id"], "source": "manual", "name": r["name"],
+                            "doc_type": r["doc_type"], "mine": r["mine"]})
+                learned_out, learned_err, has_style = self._learned_templates_list(
+                    reader, doc_type=doc_type or None, query=query or None)
+                if store is None and not has_style:
+                    return {"refused": tp.REFUSED["unavailable"]}
+                if learned_err is not None:
+                    if store is None or learned_err == tp.REFUSED["people_exclusion_unavailable"]:
+                        return {"refused": learned_err}
+                    return {"templates": manual_out[:MOST_LISTED],
+                            "learned_refused": learned_err}
+                return {"templates": manual_out[:MOST_LISTED] + (learned_out or [])[:MOST_LISTED]}
             if action == "get":
+                template_id = _words(args.get("template_id"))
+                if template_id:
+                    return self._learned_template_get(reader, template_id)
+                if store is None:
+                    return {"refused": tp.REFUSED["unavailable"]}
                 row = store.get(reader, int(args.get("id") or 0), roles=member)
                 if row is None:
                     return {"refused": tp.REFUSED["not_found"]}
-                return {"id": row["id"], "name": row["name"], "doc_type": row["doc_type"],
-                        "body": row["body"],
+                return {"id": row["id"], "source": "manual", "name": row["name"],
+                        "doc_type": row["doc_type"], "body": row["body"],
                         "placeholders": [p["name"] for p in row["placeholders"]]}
+            if action == "clone":
+                return self._learned_template_clone(
+                    reader, _words(args.get("template_id")),
+                    custom_name=_words(args.get("name")) or None)
             if action == "delete":
+                if store is None:
+                    return {"refused": tp.REFUSED["unavailable"]}
                 if not store.delete(reader, int(args.get("id") or 0)):
                     return {"refused": tp.REFUSED["not_found"]}
                 return {"deleted": int(args["id"])}
             if action != "save":
-                return {"refused": "action is list, get, save or delete."}
+                return {"refused": "action is list, get, clone, save or delete."}
+            if store is None:
+                return {"refused": tp.REFUSED["unavailable"]}
             terms = df.load_terms()
             mine = args.get("id") if type(args.get("id")) is int else None
             kept = store.get(reader, mine, roles=member) if mine else None
@@ -623,6 +682,320 @@ class AssistantToolsMixin:
                 "placeholders": [p["name"] for p in row["placeholders"]],
                 "note": "Saved in their Templates page; they can use it from there or ask "
                         "you to fill it for a record."}
+
+    def _style_load_for_reader(self) -> tuple[Any, Optional[list[dict[str, Any]]], Any, Optional[str]]:
+        """Return ``(root, templates, guard, error_message)`` for learned doc-style templates.
+        Fails closed when the people-exclusion guard is unavailable."""
+        from operating import doc_style as ds
+        from . import doc_style_api as dsa
+        from . import templates as tp
+        store_fn = getattr(self, "style_store", None)
+        usable_fn = getattr(self, "_style_usable", None)
+        if not callable(store_fn) or not callable(usable_fn):
+            return None, None, None, None
+        root = store_fn()
+        if root is None:
+            return None, None, None, None
+        guard_fn = getattr(self, "_instruct_guard", None)
+        guard = guard_fn() if callable(guard_fn) else None
+        if guard is None or getattr(guard, "unavailable", False):
+            return root, None, None, tp.REFUSED["people_exclusion_unavailable"]
+        try:
+            templates, _learned = ds.load_kept(root / "templates.json")
+        except ds.StyleRefused as refused:
+            if refused.code == "no_templates":
+                return root, [], guard, None
+            return root, None, guard, dsa.STYLE_REFUSED.get(
+                refused.code, dsa.STYLE_REFUSED["templates_invalid"])
+        return root, templates, guard, None
+
+    @staticmethod
+    def _learned_author_ok(template: Mapping[str, Any], guard: Any) -> bool:
+        from .feedback import _excluded_address
+        author = str(template.get("author") or "").strip().lower()
+        return not (author and _excluded_address(guard, author))
+
+    @staticmethod
+    def _learned_name(template: Mapping[str, Any], guard: Any) -> str:
+        from . import doc_style_api as dsa
+        from .feedback import clean
+        kind = str(template.get("kind") or "other")
+        label = dsa.KIND_WORDS.get(kind, kind.replace("_", " "))
+        label = label[:1].upper() + label[1:]
+        fmt = str(template.get("format") or "").lower().lstrip(".")
+        ext = f".{fmt}" if fmt else ""
+        author_local = str(template.get("author") or "").split("@", 1)[0].strip()
+        author_clean = clean(author_local, guard, 40) if author_local else ""
+        base = f"{label} ({ext})" if ext else label
+        return f"{base} — {author_clean}" if author_clean else base
+
+    @staticmethod
+    def _learned_fields(template: Mapping[str, Any], guard: Any, limit: int = 25) -> list[str]:
+        from .feedback import clean
+        seen: set[str] = set()
+        out: list[str] = []
+        for unit in template.get("units") or ():
+            if not isinstance(unit, Mapping) or unit.get("role") == "fixed":
+                continue
+            raw = str(unit.get("label") or "").strip()
+            if not raw:
+                continue
+            cleaned = clean(raw, guard, 120)
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def _learned_text_withheld(self, text: str, guard: Any) -> Optional[str]:
+        withheld_fn = getattr(self, "_pw_withheld", None)
+        if callable(withheld_fn):
+            return withheld_fn(text, guard)
+        from .feedback import _ADDRESS, _UUID, _excluded_address, _excluded_id
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return ("Templates are paused right now (people exclusion unavailable); "
+                    "nothing was cloned.")
+        if any(_excluded_id(guard, oid.lower()) for oid in _UUID.findall(text)) or any(
+                _excluded_address(guard, a.lower()) for a in _ADDRESS.findall(text)):
+            return ("That template names a person whose data the assistant may not read, "
+                    "so it cannot be cloned here.")
+        return None
+
+    def _learned_templates_list(self, reader: Any, *, doc_type: Optional[str],
+                                query: Optional[str]
+                                ) -> tuple[Optional[list[dict[str, Any]]], Optional[str], bool]:
+        from operating import doc_style as ds
+        from . import doc_style_api as dsa
+        from .feedback import clean
+        root, templates, guard, err = self._style_load_for_reader()
+        if root is None:
+            return [], None, False
+        if err is not None:
+            return None, err, True
+        assert templates is not None
+        want_kind: Optional[str] = None
+        if doc_type:
+            want_kind = doc_type
+            try:
+                mapped = ds.kind_of(doc_type.replace("_", " "), ds.load_kinds())
+                if mapped:
+                    want_kind = mapped
+            except ds.StyleRefused:
+                pass
+        me = (dsa._own_address(reader) or "").lower()
+        tokens = query.lower().split() if query else []
+        candidates: list[tuple[tuple[bool, int, str], Mapping[str, Any]]] = []
+        for t in templates:
+            if not self._learned_author_ok(t, guard):
+                continue
+            kind = str(t.get("kind") or "").lower()
+            if doc_type and kind not in (doc_type, want_kind):
+                continue
+            if tokens:
+                blocks = sorted({str(u.get("block") or "") for u in t.get("units") or ()
+                                 if isinstance(u, Mapping) and u.get("block")})
+                fields = self._learned_fields(t, guard, limit=30)
+                fixed = [clean(str(u.get("text") or ""), guard, 120)
+                         for u in (t.get("units") or ())[:40]
+                         if isinstance(u, Mapping) and u.get("role") == "fixed"]
+                hay = " ".join([
+                    str(t.get("id") or ""), kind, dsa.KIND_WORDS.get(kind, kind.replace("_", " ")),
+                    str(t.get("format") or ""), self._learned_name(t, guard),
+                    *blocks, *fields, *fixed[:12]]).lower()
+                if not all(tok in hay for tok in tokens):
+                    continue
+            mine = bool(me and str(t.get("author") or "").lower() == me)
+            fmt_cand = str(t.get("format") or "").lower().lstrip(".")
+            dig_cand = str((t.get("exemplar") or {}).get("digest") or "")
+            editable_cand = fmt_cand in ("xlsx", "docx", "pptx") and bool(dig_cand) and (
+                root / "exemplars" / dig_cand).is_file()
+            support = int(t.get("support") or len(t.get("members") or ()))
+            sent = str((t.get("exemplar") or {}).get("sent") or "")
+            candidates.append(((editable_cand, mine, support, sent), t))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        opened: dict[str, bool] = {}
+        out: list[dict[str, Any]] = []
+        for (_ed, mine, support, sent), t in candidates:
+            if not self._style_usable(reader, t, opened):  # type: ignore[attr-defined]
+                continue
+            fmt = str(t.get("format") or "").lower().lstrip(".")
+            digest = str((t.get("exemplar") or {}).get("digest") or "")
+            has_exemplar = bool(digest) and (root / "exemplars" / digest).is_file()
+            out.append({
+                "source": "learned",
+                "template_id": str(t["id"]),
+                "name": self._learned_name(t, guard),
+                "kind": str(t["kind"]),
+                "doc_type": str(t["kind"]),
+                "format": f".{fmt}" if fmt else "",
+                "has_exemplar": has_exemplar,
+                "editable": fmt in ("xlsx", "docx", "pptx") and has_exemplar,
+                "mine": mine,
+                "documents": support,
+                "last_sent": sent[:10] if sent else None,
+                "fields": self._learned_fields(t, guard, limit=25),
+            })
+            if len(out) >= MOST_LISTED:
+                break
+        return out, None, True
+
+    def _learned_find_visible(self, reader: Any, template_id: str
+                              ) -> tuple[Any, Optional[Mapping[str, Any]], Any, Optional[str]]:
+        from . import templates as tp
+        if not template_id:
+            return None, None, None, "Name template_id (from plx.template action list)."
+        root, templates, guard, err = self._style_load_for_reader()
+        if root is None:
+            return None, None, None, tp.REFUSED["unavailable"]
+        if err is not None:
+            return root, None, guard, err
+        assert templates is not None
+        found = next((t for t in templates if str(t.get("id") or "") == template_id), None)
+        if found is None or not self._learned_author_ok(found, guard) \
+                or not self._style_usable(reader, found):  # type: ignore[attr-defined]
+            return root, None, guard, tp.REFUSED["not_found"]
+        return root, found, guard, None
+
+    def _learned_template_get(self, reader: Any, template_id: str) -> dict[str, Any]:
+        from .feedback import clean
+        root, found, guard, err = self._learned_find_visible(reader, template_id)
+        if err is not None or found is None:
+            return {"refused": err or "Not found."}
+        fmt = str(found.get("format") or "").lower().lstrip(".")
+        digest = str((found.get("exemplar") or {}).get("digest") or "")
+        has_exemplar = bool(digest) and (root / "exemplars" / digest).is_file()
+        editable = fmt in ("xlsx", "docx", "pptx") and has_exemplar
+        sent = str((found.get("exemplar") or {}).get("sent") or "")
+        sections: list[str] = []
+        seen_sec: set[str] = set()
+        slots: list[dict[str, Any]] = []
+        fixed_sections: list[str] = []
+        seen_fixed: set[str] = set()
+        for unit in found.get("units") or ():
+            if not isinstance(unit, Mapping):
+                continue
+            block = str(unit.get("block") or "").strip()
+            if block and block not in seen_sec:
+                seen_sec.add(block)
+                sections.append(clean(block, guard, 120))
+            if unit.get("role") == "fixed":
+                txt = clean(str(unit.get("text") or ""), guard, 200)
+                if txt and txt.lower() not in seen_fixed and len(fixed_sections) < 20:
+                    seen_fixed.add(txt.lower())
+                    fixed_sections.append(txt)
+            elif len(slots) < 60:
+                entry: dict[str, Any] = {
+                    "uid": str(unit.get("uid") or ""),
+                    "role": str(unit.get("role") or ""),
+                    "label": clean(str(unit.get("label") or ""), guard, 120),
+                }
+                if block:
+                    entry["block"] = clean(block, guard, 120)
+                if unit.get("types"):
+                    entry["types"] = list(unit["types"])
+                if unit.get("shape"):
+                    entry["shape"] = clean(str(unit["shape"]), guard, 160)
+                slots.append(entry)
+        tables: list[dict[str, Any]] = []
+        for tbl in (found.get("tables") or ())[:12]:
+            if not isinstance(tbl, Mapping):
+                continue
+            headers = [clean(str(c.get("header") or ""), guard, 80)
+                       for c in (tbl.get("columns") or ()) if isinstance(c, Mapping)]
+            tables.append({
+                "block": clean(str(tbl.get("block") or ""), guard, 120),
+                "headers": [h for h in headers if h],
+                "tiers": tbl.get("tiers") or {},
+            })
+        next_hint = (
+            "Call plx.template with action 'clone' and this template_id to copy the real "
+            f".{fmt} exemplar into your file: store, then inspect with plx.read_document "
+            "and fill cells/fields using plx.edit_document while preserving all formatting "
+            "and formulas."
+        ) if editable else (
+            "This template's exemplar cannot be edited in place with plx.edit_document; "
+            "choose an editable .xlsx/.docx/.pptx template or build a document with "
+            "plx.make_document following these sections and conventions."
+        )
+        return {
+            "source": "learned",
+            "template_id": str(found["id"]),
+            "name": self._learned_name(found, guard),
+            "kind": str(found["kind"]),
+            "doc_type": str(found["kind"]),
+            "format": f".{fmt}" if fmt else "",
+            "has_exemplar": has_exemplar,
+            "editable": editable,
+            "documents": int(found.get("support") or len(found.get("members") or ())),
+            "last_sent": sent[:10] if sent else None,
+            "sheets_or_sections": sections[:30],
+            "tables": tables,
+            "fields": self._learned_fields(found, guard, limit=40),
+            "slots": slots,
+            "fixed_sections": fixed_sections,
+            "conventions": dict(found.get("conventions") or {}),
+            "next": next_hint,
+        }
+
+    def _learned_template_clone(self, reader: Any, template_id: str, *,
+                                custom_name: Optional[str] = None) -> dict[str, Any]:
+        import hashlib
+        from operating import doc_edit
+        from operating import instruct_files as files
+        from . import doc_style_api as dsa
+        from .feedback import _ADDRESS
+        uploads_fn = getattr(self, "_uploads", None)
+        if not callable(uploads_fn):
+            return {"refused": "File storage is not configured on this server."}
+        root, found, guard, err = self._learned_find_visible(reader, template_id)
+        if err is not None or found is None:
+            return {"refused": err or "Not found."}
+        fmt = str(found.get("format") or "").lower().lstrip(".")
+        if fmt not in ("xlsx", "docx", "pptx"):
+            return {"refused": (
+                f"This learned template's exemplar is a .{fmt or 'unknown'} file, which "
+                "cannot be edited in place with plx.edit_document; pick an .xlsx, .docx, "
+                "or .pptx template or use plx.make_document.")}
+        digest = str((found.get("exemplar") or {}).get("digest") or "")
+        if not digest or "/" in digest or "\\" in digest or ".." in digest:
+            return {"refused": dsa.STYLE_REFUSED["exemplar_missing"]}
+        try:
+            data = (root / "exemplars" / digest).read_bytes()
+        except OSError:
+            return {"refused": dsa.STYLE_REFUSED["exemplar_missing"]}
+        if hashlib.sha256(data).hexdigest() != digest:
+            return {"refused": dsa.STYLE_REFUSED["exemplar_changed"]}
+        kind = str(found.get("kind") or "document")
+        kind_label = dsa.KIND_WORDS.get(kind, kind.replace("_", " "))
+        out_name = files.file_name(custom_name or f"{kind_label[:1].upper()}{kind_label[1:]} template",
+                                   fmt)
+        try:
+            text = doc_edit.text_of(out_name, data)
+        except doc_edit.Refused:
+            return {"refused": dsa.STYLE_REFUSED["unreadable"]}
+        withheld = self._learned_text_withheld(f"{out_name}\n{text}", guard)
+        if withheld:
+            return {"refused": withheld.replace(": edit it in SharePoint.", ".")}
+        people = sorted({a.lower() for a in _ADDRESS.findall(text)})
+        row = uploads_fn().prepare(
+            reader.key, name=out_name, kind=fmt, data=data, target=None, people=people)
+        file_id = str(row["file_id"])
+        return {
+            "file_id": file_id,
+            "citation": f"file:{file_id}",
+            "name": str(row["name"]),
+            "format": f".{fmt}",
+            "kind": fmt,
+            "size": int(row["size"]),
+            "download_url": f"/api/instruct/files/{file_id}",
+            "template_id": str(found["id"]),
+            "next": (
+                "Use plx.edit_document with this file: citation to fill cells/fields "
+                "while preserving all formatting and formulas."
+            ),
+        }
 
     # -- plx.make_document --------------------------------------------------------------
 
@@ -740,9 +1113,12 @@ def documents(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     for event in events:
         name = str(event.get("name") or "").split("__")[-1].replace(".", "_")
         if event.get("type") != "tool_call" or event.get("is_error") \
-                or name not in (DOCUMENT.replace(".", "_"), EDITED.replace(".", "_")):
+                or name not in (DOCUMENT.replace(".", "_"), EDITED.replace(".", "_"),
+                                "plx_quote"):
             continue
         result = _parsed(event.get("result"))
+        if name == "plx_quote":   # a finished quote's customer document (``quote_api``)
+            result = result.get("document") if isinstance(result, Mapping) else None
         changes: list[dict[str, str]] = []
         if name == EDITED.replace(".", "_"):
             source = result.get("edited_from") if isinstance(result, Mapping) else None

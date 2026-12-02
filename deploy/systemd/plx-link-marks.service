@@ -29,11 +29,12 @@ ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock
 # a build writes the new slice beside the old: the staging rows (~50 MB a range, 48 ranges,
 # ~2.4 GB) and link_marks_next (~6.7 GB with its key), ~10 GB at its peak (measured); WAL is
 # inside the floor (the standby / WAL line). Started only with the one disk floor plus 15 GB
-# free on /data and no standby copy running, stopped under the floor (free_space_run.sh;
+# free on /data and no standby copy running, stopped 5 GB above the floor, so another
+# writer still has room (free_space_run.sh;
 # exit 75 = skipped or stopped short, not a failure). Was 85/75 (copies of the floor).
 SuccessExitStatus=75
 # 4 readers, each statement at most 1 parallel worker: a box's quarter, beside the API
-ExecStart=@PLX_CURRENT@/deploy/ops/guards/free_space_run.sh floor+15 floor /data -- /data/venv/bin/python3 -m operating.pg.link_marks refresh --if-stale --retry-after 1200 --workers 4
+ExecStart=@PLX_CURRENT@/deploy/ops/guards/free_space_run.sh floor+15 floor+5 /data -- /data/venv/bin/python3 -m operating.pg.link_marks refresh --if-stale --retry-after 1200 --workers 4
 Nice=10
 CPUWeight=20
 IOWeight=20

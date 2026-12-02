@@ -18,6 +18,7 @@ external MCP tools (including Genie MCP), and Ask routing stay aligned:
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -652,9 +653,32 @@ def list_commands(category: Optional[str] = None) -> list[dict[str, Any]]:
     return rows
 
 
-def list_mcp_sources() -> list[dict[str, Any]]:
-    """Return connected MCP and enterprise data sources."""
-    return [dict(s) for s in MCP_SOURCES]
+def list_mcp_sources(transcripts: Optional[int] = None) -> list[dict[str, Any]]:
+    """Return connected MCP and enterprise data sources. ``transcripts``: how many meeting transcripts
+    are captured (None: not known); Meetings promises transcripts only when there are some."""
+    out = [dict(s) for s in MCP_SOURCES]
+    for s in out:
+        if s["id"] == "meetings" and not transcripts:
+            s["description"] = ("Calendar meetings, attendees and invites. No call transcripts are "
+                                "captured yet." if transcripts == 0 else
+                                "Calendar meetings, attendees and invites.")
+    return out
+
+
+def _dynamic_transcripts_count() -> Optional[int]:
+    """Meeting transcripts captured (``biz.meeting_transcripts``); None when it cannot be read (logged)."""
+    def _load() -> Optional[int]:
+        try:
+            import psycopg
+            from operating.pg import config
+            with psycopg.connect(config.dsn(), connect_timeout=5) as pg:
+                return int(pg.execute("SELECT count(*) FROM (SELECT 1 FROM biz.meeting_transcripts LIMIT 1) t"
+                                      ).fetchone()[0])
+        except Exception as exc:  # noqa: BLE001 - not known: no transcript is promised
+            logging.getLogger(__name__).warning("ask sources: transcripts unread (%s)", type(exc).__name__)
+            return None
+
+    return _cached_dynamic(("transcripts_count",), _load)
 
 
 def list_display_formats() -> list[dict[str, str]]:
@@ -841,7 +865,7 @@ def catalog(reader: Any = None, *, department: Optional[str] = None) -> dict[str
         "modes": list_modes(),
         "commands": list_commands(),
         "display_formats": list_display_formats(),
-        "mcp_sources": list_mcp_sources(),
+        "mcp_sources": list_mcp_sources(_dynamic_transcripts_count()),
         "departments": departments,
         "skills": skills,
         "template_kinds": _dynamic_template_kinds(),
@@ -1011,6 +1035,11 @@ _MODE_GUIDANCE: dict[str, str] = {
     ),
 }
 
+# what each Sources choice is in ``plx.search`` (enforced by the session's host:
+# ``ontology_tools_search.SCOPE_ENV``). ERP, Mission Control and Portal records are one source there
+# (``records``: every system's records, one door), so leaving out only some of them cannot be enforced
+# yet (``scope_gaps`` says so to the person); meetings and Genie measures are no search source (they are
+# read through ``plx.sql`` and the measures), so they add none.
 _SEARCH_SOURCE_MAP: dict[str, tuple[str, ...]] = {
     "mail": ("graph_mail",),
     "teams": ("teams",),
@@ -1018,9 +1047,27 @@ _SEARCH_SOURCE_MAP: dict[str, tuple[str, ...]] = {
     "erp": ("records",),
     "mission_control": ("records",),
     "portal": ("records",),
-    "meetings": ("records",),
-    "genie_mcp": ("records",),
+    "meetings": (),
+    "genie_mcp": (),
 }
+# the Sources choices every one of which reads the business records through the one shared door
+_SHARED_RECORDS = ("erp", "mission_control", "portal", "meetings", "genie_mcp")
+
+
+def scope_gaps(sources: Optional[Sequence[str]]) -> list[str]:
+    """What a Sources choice cannot leave out, in words for the person (never a silent no-op): the
+    business-record sources share one door, so leaving out only some of them still reads them all."""
+    if sources is None:
+        return []
+    chosen = {s for s in sources if s in _SOURCE_MAP}
+    left_out = [s for s in _SHARED_RECORDS if s not in chosen]
+    kept = [s for s in _SHARED_RECORDS if s in chosen]
+    if not left_out or not kept:
+        return []
+    names = ", ".join(_SOURCE_MAP[s]["label"] for s in left_out)
+    return [f"{names} could not be left out on {'its' if len(left_out) == 1 else 'their'} own: business "
+            f"records from ERP, Mission Control, the Portal and meetings are read as one source, so they "
+            "were all read."]
 
 
 def search_sources_for(sources: Optional[Sequence[str]]) -> Optional[list[str]]:
@@ -1059,9 +1106,15 @@ def optionality_context_lines(
     display_format: Optional[str] = None,
     skill: Optional[str] = None,
     sources: Optional[Sequence[str]] = None,
+    focus: Optional[str] = None,
 ) -> list[str]:
-    """Build non-prescriptive context guidance lines for selected Ask optionality controls."""
+    """Build non-prescriptive context guidance lines for selected Ask optionality controls.
+    ``focus``: the department focus the person picked, said as their direction (an
+    instruction), never fenced as page data."""
     lines: list[str] = []
+    clean_focus = " ".join(str(focus or "").split())[:400]
+    if clean_focus:
+        lines.append(f"The person asked inside a department focus; look there first: {clean_focus}")
     if mode in _MODE_GUIDANCE:
         lines.append(_MODE_GUIDANCE[mode])
     if display_format in _FORMAT_MAP and display_format != "brief":
@@ -1123,5 +1176,6 @@ __all__ = [
     "optionality_context_lines",
     "resolve_command",
     "router",
+    "scope_gaps",
     "search_sources_for",
 ]

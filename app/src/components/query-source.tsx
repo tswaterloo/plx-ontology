@@ -1,0 +1,245 @@
+"use client";
+
+// A figure an answer cites that is a calculation over the records (a sql:// source): how it
+// was worked out in words, the result, and the records behind it, each opening as its own
+// source (and in its own system where one is linked). The statement itself is shown to
+// Advanced readers only, as Insights does.
+
+import Link from "next/link";
+import { useState } from "react";
+import { useAuth } from "@/components/auth";
+import { isOpsReader } from "@/components/shell-access";
+import { getSource } from "@/lib/api";
+import { plainError } from "@/lib/errors";
+import { fieldLabel, formatDateTime } from "@/lib/format";
+import type { SourceView } from "@/lib/types";
+import { ErrorNotice } from "./ui/notice";
+
+type Query = NonNullable<SourceView["query"]>;
+type QueryRecord = NonNullable<Query["records"]>[number];
+
+const counted = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+
+const HIDDEN = new Set(["handle", "cite", "row_count", "unread_cells"]);
+
+/** Pure: the columns of a result a reader is shown (handles and bookkeeping left out), with
+ * their positions in the row. */
+export function shownColumns(columns: readonly string[]): { name: string; at: number }[] {
+  return columns.map((name, at) => ({ name, at })).filter((c) => !HIDDEN.has(c.name) && !c.name.endsWith("_handle"));
+}
+
+export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceView; headingLevel?: 1 | 2; titleId?: string }) {
+  const q = view.query as Query;
+  const { state } = useAuth();
+  const advanced = state.status === "signed-in" && isOpsReader(state.me);
+  // the records as first read: one per document when they are lines of documents (the lines
+  // are one click away), else one per record
+  const [shown, setShown] = useState<Query>(q);
+  const [records, setRecords] = useState<QueryRecord[]>(q.records ?? []);
+  const [next, setNext] = useState<number | null>(q.records_next ?? null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const H = headingLevel === 1 ? "h1" : "h2";
+  const cols = shownColumns(q.columns);
+  const recordCols = shown.records_columns ?? [];
+  const byLine = shown.records_by_line === true;
+  const group = shown.records_group ?? null;
+
+  async function more() {
+    if (next === null) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const page = await getSource(view.handle, next, undefined, false, byLine);
+      setRecords((r) => [...r, ...(page.query?.records ?? [])]);
+      setNext(page.query?.records_next ?? null);
+    } catch (e) {
+      setError(plainError(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  /** Switch between one row per document and one row per line: the same records, read again. */
+  async function switchTo(lines: boolean) {
+    setLoading(true);
+    setError(null);
+    try {
+      const page = await getSource(view.handle, 0, undefined, false, lines);
+      if (page.query) {
+        setShown(page.query);
+        setRecords(page.query.records ?? []);
+        setNext(page.query.records_next ?? null);
+      }
+    } catch (e) {
+      setError(plainError(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const total = shown.records_total;
+  const lineTotal = shown.records_lines;
+  const heading =
+    total == null
+      ? "Records behind it"
+      : group && !byLine && lineTotal != null
+        ? `Records behind it (${counted(total, group)}, ${counted(lineTotal, "line")})`
+        : group
+          ? `Records behind it (${counted(total, "line")})`
+          : `Records behind it (${total.toLocaleString()})`;
+
+  return (
+    <article className="mx-auto w-full max-w-[760px] space-y-6 px-5 pt-9 pb-10 sm:px-10" data-testid="query-source">
+      <header>
+        <p className="text-[12px] text-muted">How this figure was worked out</p>
+        <H id={titleId} className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-fg">
+          {q.about}
+        </H>
+        <p className="mt-1 text-[12px] text-muted">Read for your answer on {formatDateTime(q.answered_at)}</p>
+      </header>
+
+      <section aria-label="How it was worked out" className="space-y-1.5 text-[13.5px] leading-6" data-testid="query-how">
+        <p>
+          <span className="text-muted">Read: </span>
+          {q.reads.join(", ")}
+        </p>
+        {q.conditions.length > 0 ? (
+          <div>
+            <p className="text-muted">Kept only where:</p>
+            <ul className="ml-4 list-disc">
+              {q.conditions.map((c, i) => (
+                <li key={i}>{c}</li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <p className="text-muted">Every row was counted.</p>
+        )}
+        {(q.grouped_by ?? []).length > 0 && (
+          <p>
+            <span className="text-muted">Totals for each: </span>
+            {(q.grouped_by ?? []).join(", ")}
+          </p>
+        )}
+        {q.measure && (
+          <p>
+            <span className="text-muted">Agreed measure: </span>
+            {q.measure}
+          </p>
+        )}
+      </section>
+
+      <section aria-label="Result" data-testid="query-result">
+        <h3 className="text-[13px] font-semibold text-fg">Result</h3>
+        {q.rows_note && <p className="mt-1 text-[12.5px] text-muted">{q.rows_note}</p>}
+        <div className="mt-2 overflow-x-auto border-y border-border">
+          <table className="w-full text-[12.5px]">
+            <thead>
+              <tr className="text-left text-muted">
+                {cols.map((c) => (
+                  <th key={c.at} className="px-2 py-1.5 font-medium">
+                    {fieldLabel(c.name)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {q.rows.map((r, i) => (
+                <tr key={i} className="border-t border-border/60">
+                  {cols.map((c) => (
+                    <td key={c.at} className="px-2 py-1.5 tabular-nums">
+                      {r[c.at] ?? ""}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-label="Records behind it" data-testid="query-records">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <h3 className="text-[13px] font-semibold text-fg">{heading}</h3>
+          {group && !q.records_note && (
+            <button
+              type="button"
+              onClick={() => switchTo(!byLine)}
+              disabled={loading}
+              data-testid="query-records-mode"
+              className="cursor-pointer text-[12.5px] text-accent hover:underline disabled:opacity-60"
+            >
+              {byLine ? `Group by ${group}` : "Show each line"}
+            </button>
+          )}
+        </div>
+        {q.records_note ? (
+          <p className="mt-1 text-[12.5px] text-muted">{q.records_note}</p>
+        ) : (
+          <>
+            <div className="mt-2 overflow-x-auto border-y border-border">
+              <table className="w-full text-[12.5px]">
+                <thead>
+                  <tr className="text-left text-muted">
+                    {recordCols.map((c) => (
+                      <th key={c} className="px-2 py-1.5 font-medium">
+                        {fieldLabel(c)}
+                      </th>
+                    ))}
+                    <th className="px-2 py-1.5 font-medium">
+                      <span className="sr-only">Open</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {records.map((r) => (
+                    <tr key={r.handle} className="border-t border-border/60" data-testid="query-record">
+                      {recordCols.map((c, i) => (
+                        <td key={c} className="px-2 py-1.5 tabular-nums">
+                          {i === 0 ? (
+                            <Link href={r.open_url} className="text-accent hover:underline">
+                              {r.cells[0] ?? r.label}
+                            </Link>
+                          ) : (
+                            (r.cells[i] ?? "")
+                          )}
+                        </td>
+                      ))}
+                      <td className="px-2 py-1.5 whitespace-nowrap">
+                        {r.external_url ? (
+                          <a href={r.external_url} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+                            {r.external_label ?? "Open original"}
+                          </a>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {next !== null && (
+              <button
+                type="button"
+                onClick={more}
+                disabled={loading}
+                data-testid="query-records-more"
+                className="mt-2 inline-flex h-8 cursor-pointer items-center rounded-md border border-border px-3 text-[12.5px] font-medium hover:bg-hover disabled:opacity-60"
+              >
+                {loading ? "Loading" : `Show the next ones (${records.length.toLocaleString()} of ${(total ?? 0).toLocaleString()} shown)`}
+              </button>
+            )}
+            {error && <ErrorNotice className="mt-2" message={error} />}
+          </>
+        )}
+      </section>
+
+      {advanced && q.statement && (
+        <details data-testid="query-sql">
+          <summary className="cursor-pointer text-[12.5px] font-medium text-muted">The statement (SQL)</summary>
+          <pre className="mt-2 overflow-x-auto rounded-md bg-surface-2 p-2 text-[11.5px] leading-4 whitespace-pre-wrap">{q.statement}</pre>
+        </details>
+      )}
+    </article>
+  );
+}

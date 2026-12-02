@@ -19,7 +19,12 @@ What a list shows of a view, by rule over its columns and never by its name:
 - filters: the view's status columns (``business_views.STATUS_COLS``) and its yes/no columns,
   each as the choices the data holds with how many each has;
 - text search: the kept text columns, matched by position, never as a pattern;
-- default order: the newest date column first, else the first column."""
+- default order: the newest date column first, else the first column;
+- a kept status column with a ``<column>_reason`` beside it in the view (a purchase order's
+  ``status_reason``, ``verdict_reason``) is read with its reason, which the cell says in words
+  (``unjudged_words.reason_words``); a view with a ``pilot`` column (the BC pilot flag,
+  ``po_pilot``'s one rule) is read with it, said on the row's status and offered as a yes/no
+  filter, so a pilot order is never shown as a real one."""
 from __future__ import annotations
 
 import re
@@ -56,6 +61,8 @@ _SECONDARY_SORT: dict[tuple[str, str, str], str] = {
     ("batches", "realized_date", "desc"): '"scheduled_date" DESC NULLS LAST',
     ("lots", "on_hold", "desc"): '"received_date" DESC NULLS LAST',
 }
+PILOT = "pilot"
+PILOT_LABEL = "BC pilot order"
 MAX_FILTER_CHOICES = 30
 MAX_FILTER_VALUE = 80
 MAX_SEARCH = 80
@@ -99,6 +106,8 @@ class ListSpec:
     filters: tuple[Filter, ...]
     sort: str            # the default order's column
     direction: str       # asc | desc
+    reasons: tuple[tuple[str, str], ...] = ()   # (status column, its reason column)
+    pilot: bool = False  # the view holds the BC pilot flag (``po_pilot``)
 
     def column(self, name: str) -> Column | None:
         return next((c for c in self.columns if c.name == name), None)
@@ -148,10 +157,16 @@ def spec_of(view: Any) -> ListSpec | None:
     filters = [Filter(c.name, label_of(c.name), "choice") for c in kept
                if c.kind == "text" and c.name in bv.STATUS_COLS]
     filters += [Filter(c.name, label_of(c.name), "boolean") for c in kept if c.kind == "boolean"]
+    pilot = PILOT in names
+    if pilot:
+        filters.append(Filter(PILOT, PILOT_LABEL, "boolean"))
+    reasons = tuple((c.name, f"{c.name}_reason") for c in kept
+                    if c.kind == "text" and c.name in bv.STATUS_COLS
+                    and f"{c.name}_reason" in names)
     return ListSpec(
         view=view.name, title=label_of(view.name), columns=tuple(kept),
         search=tuple(c.name for c in kept if c.kind == "text"), filters=tuple(filters),
-        sort=default_col, direction=default_dir)
+        sort=default_col, direction=default_dir, reasons=reasons, pilot=pilot)
 
 
 @lru_cache(maxsize=1)
@@ -192,6 +207,12 @@ def _shown(view: str, column: str) -> str:
     return f'"{column}"'
 
 
+def _pilot_sql(view: str) -> str:
+    """The BC pilot flag of a row of ``view`` (``po_pilot``'s one rule, NULL-safe)."""
+    from operating.po_pilot import bc_pilot_po_sql
+    return bc_pilot_po_sql(view)
+
+
 def _where(spec: ListSpec) -> str:
     from operating import measures
     terms = []
@@ -200,6 +221,9 @@ def _where(spec: ListSpec) -> str:
         terms.append(f"(%(q)s = '' OR position(lower(%(q)s) IN lower({hay})) > 0)")
     for f in spec.filters:
         p = param(f.name)
+        if f.name == PILOT and spec.pilot:
+            terms.append(f"(%({p})s = '' OR {_pilot_sql(spec.view)} = (%({p})s = 'yes'))")
+            continue
         measure = _AS_MEASURE.get((spec.view, f.name))
         if measure is not None and f.kind == "boolean":
             terms.append(f"(%({p})s = '' OR coalesce({measures.where_sql(measure)}, false) = "
@@ -228,7 +252,9 @@ def queries() -> dict[str, Any]:
         shown = {c.name: _shown(spec.view, c.name) for c in spec.columns}
         select = ", ".join(f'"{n}"' if x == f'"{n}"' else f'{x} AS "{n}"'
                            for n, x in shown.items()) + "".join(
-            f', "{c.currency}"' for c in spec.columns if c.currency)
+            f', "{c.currency}"' for c in spec.columns if c.currency) + "".join(
+            f', "{reason}"' for _col, reason in spec.reasons) + (
+            f", {_pilot_sql(spec.view)} AS \"{PILOT}\"" if spec.pilot else "")
         where = _where(spec)
         for c in spec.columns:
             for direction in ("asc", "desc"):

@@ -347,7 +347,7 @@ class LogIsKept(unittest.TestCase):
         name, dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as admin:
-            for stmt in ar.ddl():
+            for stmt in ar.ddl() + ar.several():
                 admin.execute(stmt)
             admin.execute((MIGRATIONS_DIR / "0063_assist_work.sql").read_text("utf-8"))
         pool = Pool(dsn, max_size=2, configure=lambda conn: None)

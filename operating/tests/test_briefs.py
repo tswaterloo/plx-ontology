@@ -456,7 +456,7 @@ def weekly_world(n: int, *, late_every: int = 3) -> Store:
         st.link(sh, "Shipment.ships", so)
         st.add(f"SalesInvoice:bc.sales_invoices:w-inv-{i}", f"INV-{i}",
                invoice_date="2026-11-06", currency="USD" if i % 2 else "CAD",
-               total_amount=("100.10", FIN))
+               subtotal=("90.00", FIN), total_amount=("100.10", FIN))
     st.add("SalesOrder:portal.app_sales_order:w-last", "W-L", order_date="2026-10-28")
     st.add("SalesOrder:portal.app_sales_order:w-hidden", "W-H", aud="secret",
            order_date="2026-11-04")
@@ -485,11 +485,14 @@ class WeeklyReview(unittest.TestCase):
             expect = (Decimal(n - late) * 100 / n).quantize(Decimal("0.1"))
             self.assertEqual(ontime["value"], str(expect), n)
             self.assertIn(f"{n - late} of {n} shipments", ontime["note"])
+            # invoiced before tax (the subtotal), as revenue is on Home and Insights (12-02:
+            # the review said CAD 421,442.37 with tax beside Home's net 376,595.09)
             cad, usd = (self.figure(out, "Invoiced (CAD)"),
                         self.figure(out, "Invoiced (USD)") if n > 1 else None)
-            self.assertEqual(Decimal(cad["value"]), Decimal("100.10") * ((n + 1) // 2))
+            self.assertEqual(Decimal(cad["value"]), Decimal("90.00") * ((n + 1) // 2))
+            self.assertIn("Invoiced is before tax.", section(out, "figures")["note"])
             if usd:
-                self.assertEqual(Decimal(usd["value"]), Decimal("100.10") * (n // 2))
+                self.assertEqual(Decimal(usd["value"]), Decimal("90.00") * (n // 2))
                 self.assertEqual(usd["currency"], "USD")
             self.assertTrue(booked["sources"])
 
@@ -507,12 +510,68 @@ class WeeklyReview(unittest.TestCase):
             self.assertEqual(self.figure(out, "Orders booked")["value"], "10")  # hidden: not
             self.assertNotIn("Invoiced (", text)
             self.assertNotIn("100.10", text)
+            self.assertNotIn("90.00", text)
             self.assertNotIn("Margin down", text)
             self.assertEqual(section(out, "cash")["state"], "finance_marked")
             self.assertEqual(section(out, "margin")["state"], "finance_marked")
             self.assertEqual(len(section(out, "late_pos")["rows"]), 1)
             self.assertEqual(len(section(out, "quality")["rows"]), 1)
             self.assertNotIn("withheld", text)
+
+    def test_weekly_mission_control_in_its_own_section_pilot_only_left_out_margin_counted(self):
+        """12-02 pilot: a Mission Control task, an alert resting only on pilot (test) records
+        (BC test invoices showed as "Customer invoice overdue") and the margin and price rows
+        (131 on 12-01) are not listed, each counted; the margin section counts its alerts and a
+        reader without finance still sees it only as finance-marked. The test is the records'
+        pilot flag, never their system: a BC record that is not pilot stays, and when the flag
+        cannot be read nothing is left out and the review says so."""
+        def cited(kind, oid, summary, handle):
+            g = gap(kind, oid, summary)
+            g["groups"] = [[[handle, oid, []]]]
+            return g
+        pilot_only = cited("overdue_receivable", "SalesInvoice:bc.sales_invoices:t1",
+                           "Customer invoice overdue: PS-INV1", "bc://production/c/salesInvoices/t1@1")
+        bc_live = cited("overdue_receivable", "SalesInvoice:bc.sales_invoices:t2",
+                        "Customer invoice overdue: PS-INV2", "bc://production/c/salesInvoices/t2@1")
+        mixed = gap("late_customer_order", "SalesOrder:portal.app_sales_order:w-so-9", "Order W-9 is 3 days late", "high")
+        mixed["groups"][0].append(["bc://production/c/salesInvoices/t1@1", "SalesInvoice:bc.sales_invoices:t1", []])
+        margins = [gap("price_below_cost", f"Customer:portal.c:{i}", f"Customer {i} paid 80% of cost") for i in range(3)]
+        alerts = {"status": "read", "gaps": [
+            gap("mc_task_stuck", "MCTask:mission_control.tasks:T-1", "Mission Control task stuck: T-1"),
+            pilot_only, bc_live, mixed, *margins]}
+        asked = []
+
+        def with_pilot(st, flagged):
+            def call(tool, args):
+                if tool == "plx.sql" and "WHERE pilot AND" in args.get("sql", ""):
+                    asked.append(args["sql"])
+                    return flagged if isinstance(flagged, dict) else {
+                        "rows": [{"cells": [h]} for h in flagged if h in args["sql"]]}
+                return st(tool, args)
+            return call
+        out = self.review(with_pilot(weekly_world(3), ["bc://production/c/salesInvoices/t1"]), alerts=alerts)
+        text = dumped(out)
+        self.assertEqual(len(asked), 1)   # one read for every cited record
+        for gone in ("PS-INV1", "paid 80% of cost"):
+            self.assertNotIn(gone, text)
+        # Mission Control's work is kept, in its own section, not in Top alerts
+        self.assertIn("Mission Control task stuck: T-1", dumped(section(out, "mission_control")))
+        self.assertNotIn("Mission Control task stuck", dumped(section(out, "top_alerts")))
+        for kept in ("Order W-9 is 3 days late", "PS-INV2"):
+            self.assertIn(kept, text)
+        self.assertIn("1 resting only on test (pilot) records", section(out, "top_alerts")["note"])
+        self.assertEqual(section(out, "margin")["rows"], [])
+        self.assertEqual([(f["label"], f["value"]) for f in section(out, "margin")["figures"]],
+                         [("Price and margin alerts open", "3")])
+        unread = self.review(with_pilot(weekly_world(3), {"error": {"code": "x", "message": "down"}}),
+                             alerts=alerts)
+        self.assertIn("PS-INV1", dumped(unread))
+        self.assertIn("could not be read now", section(unread, "top_alerts")["note"])
+        restricted = weekly_world(3)
+        restricted.sees, restricted.held = OPS, frozenset()
+        out = self.review(restricted, held=(), alerts=alerts)
+        self.assertEqual(section(out, "margin")["state"], "finance_marked")
+        self.assertNotIn("Price and margin alerts open", dumped(out))
 
     def test_a_future_week_and_an_unreadable_store(self):
         with self.assertRaises(br.BriefRefused):
@@ -745,6 +804,32 @@ class WeeklyAdditions(unittest.TestCase):
     def review(self, st, alerts, held=FIN, **kw):
         return br.weekly_review(st, frozenset(held), alerts, week=self.WEEK, today=self.TODAY,
                                 people=PEOPLE, **kw)
+
+    def test_an_alert_not_current_is_said_once_at_the_top_never_on_each_row(self):
+        # 12-02 live: ~60 rows each ended "(not rechecked on the newest data; last checked …)"
+        alerts = self.alerts(10)
+        from operating.proactive_engine_inbox import CARRIED_WORDS
+        for i, g in enumerate(alerts["gaps"][:7]):
+            reason = "older_data" if i < 6 else "check_failed"
+            stamp = f"2026-11-0{i + 1}T14:00:00+00:00"
+            g["carried"] = {"reason": reason, "last_checked": stamp}
+            g["summary"] += " (" + CARRIED_WORDS[reason].format(checked=stamp,
+                                                                failed="the last run") + ")"
+        out = self.review(weekly_world(10), alerts)
+        rows = [r for s in out["sections"] for r in s["rows"]]
+        self.assertTrue(rows)
+        for r in rows:
+            self.assertNotIn("rechecked", r.get("detail") or "", r)
+            self.assertNotIn("check failed", r.get("detail") or "", r)
+        notes = [s["note"] or "" for s in out["sections"]]
+        said = [n for n in notes if "Not current" in n]
+        self.assertEqual(len(said), 1, notes)
+        self.assertIn("6 items not rechecked on the newest data", said[0])
+        self.assertIn("1 item from a check that failed", said[0])
+        self.assertIn("2026-11-01", said[0])   # the oldest of them
+        self.assertEqual(out["not_current"], said[0][said[0].index("Not current"):])
+        # nothing carried: nothing said
+        self.assertIsNone(self.review(weekly_world(10), self.alerts(10))["not_current"])
 
     def test_sections_flow_and_cardinality(self):
         for n in (1, 10, 60):

@@ -576,7 +576,9 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
     """The ``record`` read ``args`` asks as ``actor`` (see the module doc)."""
     asked = {"chain": args["record"], "hops": 1,
              **{k: args[k] for k in ("party", "type") if k in args}}
-    out = chain.walk(tool, conn, scope, actor, asked)
+    from operating.call_phases import phase
+    with phase("card.chain"):
+        out = chain.walk(tool, conn, scope, actor, asked)
     handles = [] if out.get("chain", {}).get("ambiguous") else _starts(tool, out["result"])
     mail: dict[str, Any] = {"records_named": len(handles)}
     out["note"] = (out.get("note", "") + " The card: hop 0 is the record, hop 1 its linked "
@@ -584,8 +586,10 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
                    "by page), and card.thread_state their stored reply / who-owes-whom "
                    "readings when available.").strip()
     if handles:
+        from operating.call_phases import phase
         try:
-            got = tool._call({"sql": messages_sql(handles)}, actor)
+            with phase("card.messages"):
+                got = tool._call({"sql": messages_sql(handles)}, actor)
         except ToolError as exc:
             # said in the card, never an empty list that reads as "no messages"
             mail["messages_unavailable"] = f"{exc.code}: {exc}"
@@ -595,8 +599,9 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
         cols = got.get("columns") or []
         # guard-ok: SHOWN messages inside the card; the rest are paged via card.read_on
         newest_rows = shown[:SHOWN]
-        enriched, thread_state, readings_err = _enrich_with_readings(
-            tool, conn, scope, actor, cols, newest_rows)
+        with phase("card.readings"):
+            enriched, thread_state, readings_err = _enrich_with_readings(
+                tool, conn, scope, actor, cols, newest_rows)
         extra_views = list(got.get("views") or ())
         _merge_views(out, extra_views)
         mail.update({"result": got["result"], "messages": got.get("profile", {}).get("rows"),

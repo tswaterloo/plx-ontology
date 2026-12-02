@@ -39,9 +39,9 @@ SEED: tuple[Row, ...] = tuple(
           "precedent); A otherwise", "mc_not_routine")
     + _rows("mc", ["task_note"], "A", "a note")
     + _rows("mc", ["task_update"], "B", "can move a due date or an assignee")
-    + _rows("bc", ["purchase_order_create", "sales_order_create"], "B",
+    + _rows("bc", ["purchase_order_create", "sales_order_create", "sales_quote_create"], "B",
             "quantities, prices, dates")
-    + _rows("bc", ["purchase_order_update", "sales_order_update"], "B",
+    + _rows("bc", ["purchase_order_update", "sales_order_update", "sales_quote_update"], "B",
             "header dates and terms")
     + _rows("bc", ["purchase_order_line_create", "purchase_order_line_update",
                    "sales_order_line_create", "sales_order_line_update"], "B",

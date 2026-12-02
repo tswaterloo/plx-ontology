@@ -156,6 +156,17 @@ export function PreparedChange({ id }: { id: string }) {
   // a change prepared again is a new item: its steps go to the new id
   const cur = card?.prepared_id ?? id;
   const open = card?.state === "prepared" && !!card.preview_hash;
+  const hasMissing = (card?.missing ?? []).length > 0;
+  const mcTaskMatch = (card?.actions ?? [])
+    .map((a) => `${a.record ?? ""} ${ids(a.target)}`)
+    .join(" ")
+    .match(/\b(TASK-\d{2,7})\b/i);
+  const blockedExternalHref =
+    hasMissing && (card?.actions ?? []).some((a) => (a.system ?? "").toLowerCase() === "mc")
+      ? mcTaskMatch
+        ? `https://mc.plxcustomer.io/tasks/${mcTaskMatch[1].toUpperCase()}`
+        : "https://mc.plxcustomer.io/tasks"
+      : null;
   const written = (card?.outcome ?? []).some((o) => o.status === "done");
   const outcomes = (card?.outcome ?? []).map((o) => o.status ?? "");
   const retry =
@@ -248,12 +259,22 @@ export function PreparedChange({ id }: { id: string }) {
                   .join(" ")}
             </p>
           )}
-          <div className="mt-1.5 flex gap-2">
-            {open &&
+          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            {blockedExternalHref ? (
+              <a
+                href={blockedExternalHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-border-strong bg-surface px-3 text-[12.5px] font-medium text-fg hover:bg-hover"
+                data-testid="prepared-open-external"
+              >
+                Open in Mission Control ↗
+              </a>
+            ) : open &&
               (armed ? (
                 <Button
                   size="sm"
-                  disabled={busy}
+                  disabled={busy || hasMissing}
                   onClick={() =>
                     void run(() =>
                       preparedStep(cur, "confirm", card.preview_hash ?? ""),
@@ -266,6 +287,8 @@ export function PreparedChange({ id }: { id: string }) {
                 <Button
                   size="sm"
                   variant="outline"
+                  disabled={hasMissing}
+                  title={hasMissing ? "Missing required details before this change can run" : undefined}
                   onClick={() => setArmed(true)}
                 >
                   Approve

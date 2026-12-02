@@ -104,8 +104,8 @@ Completeness, per unit (``mc:<scope>/<collection>``), never an atomic snapshot:
   while any task's history is not whole, else ``source_window:accumulated`` (the store
   holds every event, MC still serves a window). Older history needs an upstream event
   cursor.
-* ``buckets``: one ``mc_list_buckets`` read (``count`` must match the list), redacted as
-  above.
+* ``buckets``: one ``mc_list_buckets`` read with ``includeArchived`` (``count`` must match
+  the list; retired buckets are held, so their tasks have a project), redacted as above.
 * ``projects``: every project the operator may see, from the context
   reads already used, never ``mc_list_projects`` (never sent): ``mc_get_context`` scoped by
   one listed task id answers every visible project with its detail, archived ones included,
@@ -1142,7 +1142,10 @@ class McSourcesCapture:
     def _buckets(self, spec: CaptureSpec) -> None:
         run = self._begin(spec, "buckets")["run_id"]
         try:
-            buckets = _bucket_listing(self.mc.call_tool("mc_list_buckets", {}))
+            # Retired buckets too: their tasks are captured (``_tasks``), and a task whose bucket
+            # has no record cannot be placed in a project (the Projects page counted 893 such
+            # tasks). The row keeps MC's own ``archivedAt`` so a reader can tell them apart.
+            buckets = _bucket_listing(self.mc.call_tool("mc_list_buckets", {"includeArchived": True}))
         except (UpstreamError, SourceUnavailable, ReadOnlyGuardError) as error:
             self._failed(run, error)
             return
@@ -1154,7 +1157,8 @@ class McSourcesCapture:
                 dropped += 1
                 continue
             records.append(self._record(spec, "buckets", bucket_id, row,
-                                        {"tool": "mc_list_buckets", "arguments": {},
+                                        {"tool": "mc_list_buckets",
+                                         "arguments": {"includeArchived": True},
                                          "ids": {"bucket_id": bucket_id}},
                                         "sha256:" + _digest(row), project=project))
         self.store.save_page(run, records, None, dropped=dropped)

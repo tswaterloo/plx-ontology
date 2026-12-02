@@ -1352,7 +1352,11 @@ class MockWorkload(unittest.TestCase):
     """The fixture backend answers Team's workload reads (the app walk read 500 there)."""
 
     def test_workload_counts_teams_and_the_readers_own_row(self):
-        body = signed_in().get("/api/workload").json()
+        # the demo reader is no leader: the route refuses (test_team_access); past the gate
+        # the fixture backend still answers its own row
+        self.assertEqual(signed_in().get("/api/workload").status_code, 403)
+        with mock.patch("operator_api.team_access.is_leader", return_value=True):
+            body = signed_in().get("/api/workload").json()
         self.assertTrue(body["teams"])
         self.assertIn("PUR", body["granted_teams"])
         self.assertEqual([p["person"] for p in body["people"] if p["self"]], ["demo-0"])

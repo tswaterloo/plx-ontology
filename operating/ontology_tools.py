@@ -590,15 +590,22 @@ class SetRegistry:
         handle = "set:" + secrets.token_urlsafe(18).replace("=", "")
         now = self.monotonic()
         with self._lock:
-            for key in [k for k, v in self._sets.items() if v[2] <= now]:
-                self._drop_set(key)
+            # Insertion order is expiry order (one ttl, a monotonic clock; an update keeps
+            # its entry's place and expiry): the expired sit at the front and the oldest is
+            # the first key, so neither drop scans every set (12-01: the scan was ~6% of the
+            # API's GIL time with the registry full at MAX_SETS).
+            while self._sets:
+                first = next(iter(self._sets))
+                if self._sets[first][2] > now:
+                    break
+                self._drop_set(first)
             while self._live_ids:
                 (owner, oid), until = next(iter(self._live_ids.items()))
                 if until > now:
                     break
                 self._drop_live(owner, oid)
             while len(self._sets) >= MAX_SETS:
-                self._drop_set(min(self._sets, key=lambda k: self._sets[k][2]))
+                self._drop_set(next(iter(self._sets)))
             ids = tuple(object_ids[:MAX_SET_OBJECTS])  # guard-ok: cache memory bound; a cut set is never marked whole, so the incompleteness is carried truthfully
             owner = self._owner(actor)
             whole = bool(complete) and not live and len(ids) == len(object_ids) and (

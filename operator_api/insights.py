@@ -205,6 +205,21 @@ def ahead_refs(specs: Sequence[Spec], measures: bool = True) -> list[str]:
     return priority + first + rest
 
 
+# a dated measure's tile by month: whole calendar months, the 12 before this one and this one
+# so far (a moving period, so a pinned tile stays current). Not "the last 365 days": that cut
+# the first month short and still labelled it as the whole month (numbers check 12-01).
+TILE_MONTHS = "since:last_12_months"
+TILE_MONTHS_SAID = "the 12 full months before this one, and this month so far"
+
+
+def tile_statement(name: str, tile_by: Optional[str], unchecked: bool = False
+                   ) -> tuple[str, Mapping[str, Any]]:
+    """The catalogue statement a measure's tile runs (``measures.statement``)."""
+    from operating import measures as ms
+    period = TILE_MONTHS if tile_by == "month" else None
+    return ms.statement(name, by=tile_by, period=period, unchecked=unchecked)
+
+
 def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
     """One tile per catalogue measure (``operating/measures.json``, the agreed definitions:
     every figure a reader sees here is the one Ask and Genie give): a dated measure by month
@@ -225,13 +240,13 @@ def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
         why = ""
         try:
             try:
-                sql, _cite = ms.statement(name, by=tile_by)
+                sql, _cite = tile_statement(name, tile_by)
             except ToolError as exc:
                 if exc.code != "not_measurable":
                     raise
                 # too thin on the data: the tile stays and says why (never left out unseen)
                 why = exc.message
-                sql, _cite = ms.statement(name, by=tile_by, unchecked=True)
+                sql, _cite = tile_statement(name, tile_by, unchecked=True)
             check(sql)
         except ToolError:
             continue
@@ -244,7 +259,7 @@ def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
         ]
         excl_note = f" Excludes {'; '.join(exclusions)}." if exclusions else ""
         about = str(entry.get("definition") or "") + excl_note + (
-            (" By month, the last 12 months." if tile_by == "month" else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
+            (f" By month: {TILE_MONTHS_SAID}." if tile_by == "month" else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
         out.append(Spec(id=f"{MEASURE_TILE}{name}", title=str(entry.get("name") or name), about=about,
                         sql=sql, chart=_chart_spec(chart),
                         group=f"Measures: {entry.get('owner') or 'Company'}", scope="everyone",
@@ -748,10 +763,99 @@ def unusual_sql(entry: Mapping[str, Any], days: int) -> str:
         f"END AS {UNUSUAL_COLUMN} FROM s")
 
 
-def measure_list() -> list[m.MeasureInfo]:
+def measure_checks(state_dir: Any, ids: Sequence[str],
+                   now: Optional[dt.datetime] = None) -> dict[str, m.MeasureChecked]:
+    """Each measure's standing in the nightly number check (``operating.numbers_check``,
+    its ``<state>/numbers-check/status.json``): ``trusted`` only when the last full run is
+    newer than the alarm's age limit and every figure it compared on this measure's tile
+    (route ``insights/measure_<id>``) matched the database. Every other case is
+    ``not_verified`` with why: no run, an old or failed run, a figure that differed or
+    could not be read, or no check of this measure at all. Never a blanket verified."""
+    from operating.ops_alarms_numbers import AGE_HOURS, _status
+    from operating.numbers_check import MATCH
+    now = now or dt.datetime.now(dt.timezone.utc)
+
+    def every(status: str, why: str, at: Optional[str] = None) -> dict[str, m.MeasureChecked]:
+        return {i: m.MeasureChecked(status=status, why=why, checked_at=at, result="not_checked")
+                for i in ids}
+
+    status = _status(Path(state_dir)) if state_dir else None
+    if status is None:
+        return every("not_verified", "The nightly number check has not run here yet.")
+    at = str(status.get("checked_at") or "") or None
+    try:
+        seen = dt.datetime.fromisoformat(str(at).replace("Z", "+00:00")) if at else None
+    except ValueError:
+        seen = None
+    if seen is None or seen.tzinfo is None:
+        return every("not_verified", "The number check's last run has no readable time.", at)
+    age = (now - seen).total_seconds() / 3600
+    if age > AGE_HOURS:
+        return every("not_verified", f"The number check last ran {age:.0f} hours ago; it is "
+                     f"due every night.", at)
+    if not status.get("ok") or status.get("partial"):
+        return every("not_verified", "The number check's last run did not finish: "
+                     + str(status.get("error") or "no results") + ".", at)
+    per: dict[str, list[Mapping[str, Any]]] = {}
+    for r in status.get("results") or ():
+        if not isinstance(r, Mapping):
+            continue
+        for part in str(r.get("route") or "").split(","):
+            part = part.strip()
+            if part.startswith(f"insights/{MEASURE_TILE}"):
+                per.setdefault(part[len(f"insights/{MEASURE_TILE}"):], []).append(r)
+    from operating import measures as ms
+    checked_versions = status.get("measure_versions") if isinstance(
+        status.get("measure_versions"), Mapping) else {}
+    try:
+        current = {mid: ms.version(e) for mid, e in ms.measures().items()}
+    except Exception:  # noqa: BLE001 - said below per measure: no version, not trusted
+        log.exception("measure versions could not be read for the trusted mark")
+        current = {}
+    out: dict[str, m.MeasureChecked] = {}
+    for i in ids:
+        found = per.get(i) or []
+        if found and (not current.get(i) or checked_versions.get(i) != current[i]):
+            out[i] = m.MeasureChecked(status="not_verified", checked_at=at, result="not_checked",
+                                      why="Its definition changed after the last nightly check "
+                                          "(or the check did not record which one it checked); "
+                                          "it is marked trusted once a check of this version "
+                                          "matches.")
+            continue
+        if not found:
+            out[i] = m.MeasureChecked(status="not_verified", checked_at=at, result="not_checked",
+                                      why="No nightly check compares this measure with the "
+                                          "database yet.")
+            continue
+        bad = [r for r in found if r.get("status") != MATCH]
+        if bad:
+            differ = sum(1 for r in bad if r.get("status") == "mismatch")
+            said = (f"{differ} of {len(found)} of its figures differed from the database"
+                    if differ else f"{len(bad)} of {len(found)} of its figures could not be read")
+            out[i] = m.MeasureChecked(status="not_verified", checked_at=at,
+                                      result="differs" if differ else "not_checked", why=(
+                f"In the last nightly check {said}; it is marked trusted again once a check "
+                "matches."))
+            continue
+        out[i] = m.MeasureChecked(status="trusted", checked_at=at, why=(
+            f"All {len(found)} figures matched the database in the last nightly check."
+            if len(found) > 1 else "Matched the database in the last nightly check."))
+    return out
+
+
+def hide_builder_fields(listed: dict[str, Any]) -> dict[str, Any]:
+    """The dashboard list (as sent) for a reader who is not the owner or a Team reader: each
+    measure's governed SQL and source table are the builder's, so they are not sent (the page
+    hides them too, but a hidden field still travels)."""
+    return {**listed, "measures": [{**mi, "sql": None, "source": ""}
+                                   for mi in listed.get("measures") or []]}
+
+
+def measure_list(state_dir: Any = None) -> list[m.MeasureInfo]:
     """The agreed measures' definitions (``operating.measures.listing``) with each one's
-    version, the day it was set, and its governed SQL statement: no data read, the same for
-    every reader; none when the catalogue cannot be read."""
+    version, the day it was set, the words people use for it, its governed SQL statement and
+    (``state_dir`` given) the nightly number check's word on it (``measure_checks``): no data
+    read, the same for every reader; none when the catalogue cannot be read."""
     from operating import measures as ms
     from operating.ontology_tools_sql import ToolError
     try:
@@ -759,6 +863,7 @@ def measure_list() -> list[m.MeasureInfo]:
     except (OSError, ValueError, KeyError):
         return []
     out: list[m.MeasureInfo] = []
+    checks = measure_checks(state_dir, [e["id"] for e in listed]) if state_dir else {}
     for e in listed:
         entry = entries.get(e["id"])
         if entry is None:
@@ -767,10 +872,10 @@ def measure_list() -> list[m.MeasureInfo]:
         sql: Optional[str] = None
         try:
             try:
-                sql, _cite = ms.statement(e["id"], by=tile_by)
+                sql, _cite = tile_statement(e["id"], tile_by)
             except ToolError as exc:
                 if exc.code == "not_measurable":
-                    sql, _cite = ms.statement(e["id"], by=tile_by, unchecked=True)
+                    sql, _cite = tile_statement(e["id"], tile_by, unchecked=True)
         except Exception:  # noqa: BLE001 - SQL preview is optional metadata on MeasureInfo
             sql = None
         out.append(m.MeasureInfo(
@@ -778,6 +883,7 @@ def measure_list() -> list[m.MeasureInfo]:
             version=ms.version(entry),
             defined_on=ms.defined_on(entry) or None,
             sql=sql,
+            checked=checks.get(e["id"]),
         ))
     return out
 
@@ -1280,8 +1386,14 @@ def _dept_filtered_specs(backend: Any, reader: Any, specs: list[Spec],
     if not everyone and role and role not in ("executive", "owner"):
         specs = [
             s for s in specs
-            if s.id not in _DEPT_INSIGHT_ALLOWED_ROLES
-            or role in _DEPT_INSIGHT_ALLOWED_ROLES[s.id]
+            if (
+                s.id not in _DEPT_INSIGHT_ALLOWED_ROLES
+                or role in _DEPT_INSIGHT_ALLOWED_ROLES[s.id]
+            )
+            and (
+                s.group != "Measures: Finance"
+                or role in ("finance", "finance_ap")
+            )
         ]
     priority = _ROLE_INSIGHT_PRIORITY.get(role or "")
     if not priority:
@@ -1293,6 +1405,17 @@ def _dept_filtered_specs(backend: Any, reader: Any, specs: list[Spec],
 def _role_ordered_specs(backend: Any, reader: Any, specs: list[Spec]) -> list[Spec]:
     """Backwards-compatible alias ordering specs by reader role without filtering."""
     return _dept_filtered_specs(backend, reader, specs, everyone=True)
+
+
+def _home_fit(backend: Any, reader: Any, specs: Sequence[Spec]) -> Optional[m.HomeFit]:
+    """Home's start for ``reader`` from their work (``home_fit``); a failure is logged and said
+    as ``unread`` (the dashboard itself is never lost to it)."""
+    from . import home_fit
+    try:
+        return home_fit.fit(backend, reader, specs)
+    except Exception:  # noqa: BLE001 - said, not silent
+        log.exception("home fit failed for a reader")
+        return m.HomeFit(basis="unread", window_days=home_fit.WINDOW_DAYS)
 
 
 class InsightsMixin:
@@ -1336,8 +1459,15 @@ class InsightsMixin:
 
     @staticmethod
     def _findings_open(reader: Any) -> bool:
-        from .feedback import owner_open
-        return bool(owner_open(getattr(reader, "session", None)))
+        from .feedback import has_full_read_access, owner_open
+        session = getattr(reader, "session", None)
+        if owner_open(session):
+            return True
+        return bool(
+            getattr(session, "view_as", False)
+            and getattr(session, "full_mail", False)
+            and has_full_read_access(session)
+        )
 
     def _insight(self, reader: Any, iid: str, everyone: bool,
                  builtins: Optional[Sequence[Spec]] = None) -> Spec:
@@ -1359,6 +1489,7 @@ class InsightsMixin:
                       warm_ids: Optional[Sequence[str]] = None) -> m.InsightList:
         everyone = self._insight_scope(reader)[0]
         specs = self._builtin_for(reader, everyone)
+        home = _home_fit(self, reader, specs)
         # viewing as someone shows the built-ins as they see them, never their saved ones
         store = None if _viewing_as(reader) else self.insight_store()
         away: list[Spec] = []
@@ -1409,8 +1540,8 @@ class InsightsMixin:
             self._insight_keeper().ahead(reader, ahead_refs(specs))
         return m.InsightList(scope="everyone" if everyone else "self",
                              items=[info(s) for s in specs], saving=store is not None,
-                             measures=measure_list(), hidden=[info(s) for s in away],
-                             customised=customised, layout_problem=problem)
+                             measures=measure_list(getattr(self, "state_dir", None)), hidden=[info(s) for s in away],
+                             customised=customised, layout_problem=problem, home=home)
 
     def insight_layout(self, reader: Any, body: m.InsightLayout) -> m.InsightList:
         """Keep the person's own arrangement (tile order, tiles taken off) and give the

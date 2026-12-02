@@ -280,6 +280,14 @@
      "late_h": 14,
      "why": "every 6 h"
     },
+    "plx-quality-watch.timer": {
+     "late_h": 30,
+     "why": "nightly: the Ask's question bank, Needs-you precision/recall and the feature census"
+    },
+    "plx-numbers-check.timer": {
+     "late_h": 30,
+     "why": "nightly: the numbers people are shown against the database"
+    },
     "plx-offbox-restore-test.timer": {
      "late_h": 28,
      "why": "daily"
@@ -364,9 +372,25 @@
      "late_h": 28,
      "why": "daily"
     },
+    "plx-pg-upkeep.timer": {
+     "late_h": 176,
+     "why": "weekly (Sunday 03:20 ET); a run a window holds exits 75, not a failure"
+    },
     "plx-work-graph.timer": {
      "late_h": 176,
      "why": "weekly (Sunday)"
+    },
+    "plx-physical-guard.timer": {
+     "late_h": 3,
+     "why": "hourly: reads sb4ec, s7d3d and the box, prunes by policy, writes the backup status the alarms read"
+    },
+    "plx-physical-backup.timer": {
+     "late_h": 28,
+     "why": "daily 11:30 PM ET: acts only when a base is due (7 days)"
+    },
+    "plx-tls-files.timer": {
+     "late_h": 28,
+     "why": "daily 3:40 AM ET"
     }
    },
    "user": {
@@ -417,6 +441,14 @@
     "plx-usage-review.timer": {
      "late_h": 28,
      "why": "daily (agent tooling; disable at handover)"
+    },
+    "plx-host-drift.timer": {
+     "late_h": 3,
+     "why": "hourly at :41"
+    },
+    "plx-worktree-prune.timer": {
+     "late_h": 28,
+     "why": "daily 5:15 AM ET"
     }
    }
   },

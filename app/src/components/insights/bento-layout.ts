@@ -1,4 +1,5 @@
 import { full, short } from "@/components/charts/scale";
+import { orderAndFillMonths } from "@/lib/time-axis";
 import type { Answer, InsightInfo, InsightResult } from "@/lib/types";
 
 export type BentoSize = "s" | "m" | "l" | "full";
@@ -209,12 +210,13 @@ export function rowsToDrawnChart(item: InsightInfo, result?: InsightResult | nul
     || (labels.length >= 2 && labels.every((l) => /^\d{4}-\d{2}/.test(l)));
   const defaultKind: DrawnChart["kind"] = rows.length === 1 && series.length === 1 ? "kpi" : isTime ? "line" : "bar";
 
+  const ordered = isTime ? orderAndFillMonths(labels, series) : { labels, series };
   return {
     kind: defaultKind,
     title: item.title,
     x: cols[labelIdx],
-    labels,
-    series,
+    labels: ordered.labels,
+    series: ordered.series,
     currency,
     as_of: result.as_of ?? null,
     sql: result.sql,

@@ -605,7 +605,7 @@ class McSourcesTests(unittest.TestCase):
                 self.assertEqual(len(pages), tasks // 7 + 1)
                 # Both bucket lists before and after the pages, then the buckets unit's.
                 self.assertEqual(self.reads("mc_list_buckets"),
-                                 [{"includeArchived": True}, {}] * 2 + [{}])
+                                 [{"includeArchived": True}, {}] * 2 + [{"includeArchived": True}])
                 self.assertEqual((unit["state"], unit["reason"], unit["error"],
                                   unit["records_current"], unit["dropped"]),
                                  ("complete", None, None, tasks + 1, 0))
@@ -684,7 +684,7 @@ class McSourcesTests(unittest.TestCase):
                 buckets_unit = next(u for u in self.capture(CaptureSpec("ops", max_task_reads=0))[
                     "units"] if u["collection"] == "buckets")
                 self.assertEqual((buckets_unit["state"], buckets_unit["records_current"]),
-                                 ("complete", 0 if buckets == 1 else 4))
+                                 ("complete", buckets))
 
     def test_tasks_moving_during_a_paged_read_or_a_misshapen_answer_are_never_complete(self):
         guards = {"no_buckets": "context_lacks_buckets", "no_total": "search_tasks_shape_invalid",

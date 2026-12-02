@@ -53,4 +53,42 @@ describe("a source's records: what it was read into and what links to those", ()
     expect(citedLine({ ...got, records: linked(2) } as SourceRecords)).toBe("Linked to SO 7000 and SO 7001");
     for (const n of [1, 10, 60]) expect(citedLine({ ...got, records: [from, ...linked(n)] } as SourceRecords)).not.toMatch(/\bmore\b/);
   });
+
+  it("folds a system's own rows of the same document under 'More system links', counted, in business words", () => {
+    const sys = (n: number, label: string, type: string, type_label: string) =>
+      Array.from({ length: n }, (_, i) => ({
+        record: ref(`${type}:gen:${i}`, type, label),
+        how: "linked" as const,
+        link: null,
+        type_label,
+        system_link: true,
+        repeats: 1,
+      }));
+    const invoice = { record: ref("SalesInvoice:sage:1", "SalesInvoice", "IN1000180004"), how: "from" as const, link: null };
+    const customer = { record: ref("Customer:sage:1", "Customer", "Stoney Creek YMCa"), how: "linked" as const, link: "billed to" };
+    const order = { record: ref("SalesOrder:sage:1", "SalesOrder", "OR1000153830"), how: "linked" as const, link: "bills" };
+    const all = { ...got, records: [invoice, customer, order, ...sys(6, "IN1000180004", "RelSageArPjd", "AR posted transaction line"), ...sys(4, "IN1000180004", "RelSageArOblj", "AR open document journal line")] } as SourceRecords;
+    render(<SourceRecordsPanel got={all} />);
+    // the meaningful records stay; the system rows are neither listed nor counted with them
+    const linked = screen.getByTestId("source-records-linked");
+    expect(linked).toHaveTextContent("Stoney Creek YMCa");
+    expect(linked).toHaveTextContent("OR1000153830");
+    expect(linked).not.toHaveTextContent("AR posted");
+    expect(screen.getByTestId("source-records")).toHaveTextContent("On records 3");
+    const fold = screen.getByTestId("source-records-system");
+    expect(fold).toHaveTextContent("More system links (10)");
+    expect(fold.hasAttribute("open")).toBe(false);
+    expect(fold).toHaveTextContent("AR posted transaction line");
+    expect(fold.textContent).not.toMatch(/Rel sage|RelSage/);
+    expect(citedLine(all)).toBe("Read into IN1000180004; linked to Stoney Creek YMCa and OR1000153830");
+    // only system rows: the page says so and still offers them
+    render(<SourceRecordsPanel got={{ ...got, records: [invoice, ...sys(2, "IN1000180004", "RelSageArAged", "AR aged trial balance row")] } as SourceRecords} />);
+    expect(screen.getAllByTestId("source-records-system").length).toBe(2);
+  });
+
+  it("shows identical records once with how many they stand for", () => {
+    const twice = { record: ref("Customer:a", "Customer", "Stoney Creek YMCa"), how: "linked" as const, link: "billed to", repeats: 2 };
+    render(<SourceRecordsPanel got={{ ...got, records: [got.records![0], twice] } as SourceRecords} />);
+    expect(screen.getByTestId("source-records-linked")).toHaveTextContent("Stoney Creek YMCax2");
+  });
 });

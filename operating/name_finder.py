@@ -16,7 +16,7 @@ named here exists in the views. A kind added here is found by every question."""
 from __future__ import annotations
 
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -53,14 +53,38 @@ def _raw(column: str) -> str:
     return f"COALESCE(CAST({column} AS text), '(none)')"
 
 
-def statement(query: Any, entities: Sequence[tuple] = ENTITIES) -> str:
+def match_sql(query: Any, labels: Sequence[str]) -> str:
+    """Every word of ``query`` held by one of ``labels`` (the one match both reads use)."""
+    return " AND ".join("(" + " OR ".join(f"{c} ILIKE {_like(w)}" for c in labels) + ")"
+                        for w in words(query))
+
+
+def candidates_sql(query: Any, view: str, biz: str, entities: Sequence[tuple] = ENTITIES
+                   ) -> str:
+    """The handles of ``view``'s rows matching (``match_sql``), read from the store's own
+    table ``biz.view`` (its indexes: the guarded view is a security barrier and ILIKE is not
+    leakproof, so a match through it scans every row); never shown."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", biz) or not re.fullmatch(r"[a-z_]+", view):
+        raise NamesInputError("not a table name")
+    labels = next(e[2] for e in entities if e[1] == view)
+    return (f"SELECT DISTINCT handle FROM {biz}.{view} WHERE {match_sql(query, labels)} "
+            "AND handle IS NOT NULL")
+
+
+def statement(query: Any, entities: Sequence[tuple] = ENTITIES,
+              among: Optional[Mapping[str, Sequence[str]]] = None) -> str:
     """The one SELECT: per kind, the rows its view holds whose label columns hold every
-    word, counted by status and by blocked / active, with one example label each and the kind's whole count on each row."""
+    word, counted by status and by blocked / active, with one example label each and the kind's whole count on each row.
+    ``among`` (view -> handles, ``candidates_sql``): each view read only among the rows its
+    own table matched (by handle, which the guarded view's index finds), with the same
+    match: the same rows, without a scan of every row."""
     ws = words(query)
     parts = []
     for kind, view, labels, status, blocked, active in entities:
-        match = " AND ".join("(" + " OR ".join(f"{c} ILIKE {_like(w)}" for c in labels) + ")"
-                             for w in ws)
+        match = match_sql(query, labels)
+        if among is not None and view in among:
+            held = ", ".join("'" + str(h).replace("'", "''") + "'" for h in among[view])
+            match = f"handle = ANY(ARRAY[{held}]::text[]) AND {match}"
         state = _raw(status[0]) if status else "'-'"
         flag = _raw(blocked[0]) if blocked else "'-'"
         live = _raw(active[0]) if active else "'-'"

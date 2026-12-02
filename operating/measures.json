@@ -1,9 +1,16 @@
 {
- "about": "The named business measures plx.sql {measure: ...} answers from (operating/measures.py). Each is one aggregate over one business view: value (an aggregate over the view's own columns), per (the column its value is split by: a money measure's currency or a quantity's unit; values in different currencies or units are never added), date (the column a period is read on; none: a snapshot as it stands now), where (the rows it counts), dimensions (the view's columns it may be broken down by), owner (the team that owns the definition). Every statement is made from these fields only and runs as the reader through the business views' door. A measure may instead name a source: a record type read through the door's records view (operating/measure_sources.py), its columns stated in the entry; its requires lines are read from measured fills (devloop/source-health.json) and a measure too thin for a figure is refused as not_measurable with the fills.",
+ "about": "The named business measures plx.sql {measure: ...} answers from (operating/measures.py). Each is one aggregate over one business view: value (an aggregate over the view's own columns), per (the column its value is split by: a money measure's currency or a quantity's unit; values in different currencies or units are never added), date (the column a period is read on; none: a snapshot as it stands now), where (the rows it counts), dimensions (the view's columns it may be broken down by), owner (the team that owns the definition). Every statement is made from these fields only and runs as the reader through the business views' door. A measure may instead name a source: a record type read through the door's records view (operating/measure_sources.py), its columns stated in the entry; its requires lines are read from measured fills (devloop/source-health.json) and a measure too thin for a figure is refused as not_measurable with the fills. synonyms: the words people use for the same figure (\"sales\" and \"invoiced\" are revenue): a question in those words is this measure.",
  "measures": [
   {
    "id": "revenue",
    "name": "Revenue invoiced",
+   "synonyms": [
+    "sales",
+    "turnover",
+    "invoiced",
+    "invoicing",
+    "billings"
+   ],
    "owner": "Finance",
    "version": "vf6ccff47",
    "defined_on": "2026-11-23",
@@ -47,11 +54,25 @@
      "column": "revenue_currency",
      "min_fill": 0.5
     }
-   ]
+   ],
+   "reconcile": {
+    "view": "sales_invoices",
+    "value": "sum(subtotal)",
+    "per": "subtotal_currency",
+    "date": "invoice_date",
+    "dimensions": [
+     "customer"
+    ]
+   }
   },
   {
    "id": "gross_margin",
    "name": "Gross margin",
+   "synonyms": [
+    "margin",
+    "gross profit",
+    "GP"
+   ],
    "owner": "Finance",
    "version": "v731f2777",
    "defined_on": "2026-11-23",
@@ -99,6 +120,11 @@
   {
    "id": "units_sold",
    "name": "Units sold",
+   "synonyms": [
+    "units",
+    "volume sold",
+    "quantity sold"
+   ],
    "owner": "Sales",
    "version": "v95509cf7",
    "defined_on": "2026-11-23",
@@ -146,6 +172,10 @@
   {
    "id": "invoices_issued",
    "name": "Sales invoices issued",
+   "synonyms": [
+    "invoices sent",
+    "number of invoices"
+   ],
    "owner": "Finance",
    "version": "v8b83589b",
    "defined_on": "2026-11-23",
@@ -182,21 +212,35 @@
      "column": "invoice_date",
      "min_fill": 0.5
     }
-   ]
+   ],
+   "reconcile": {
+    "view": "sales_invoice_lines",
+    "value": "count(DISTINCT invoice_handle)",
+    "date": "invoice_date",
+    "dimensions": [
+     "customer"
+    ]
+   }
   },
   {
    "id": "orders_booked",
    "name": "Sales orders booked",
+   "synonyms": [
+    "orders received",
+    "new orders",
+    "bookings",
+    "customer POs"
+   ],
    "owner": "Sales",
-   "version": "vc070e594",
-   "defined_on": "2026-11-23",
+   "version": "v5f68854d",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Distinct sales orders by order date, every status (a quote is an order type), one per order record.",
+   "definition": "Distinct sales orders by order date, every status, quotes left out (quotes_issued counts them), one per order record.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "order_date",
-   "where": "",
+   "where": "order_type IS DISTINCT FROM 'quote'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -213,6 +257,12 @@
      "default": false,
      "excludes_where": "of_record IS NOT TRUE",
      "says": "orders held only in FileMaker, the Portal or Business Central (no Sage order)"
+    },
+    {
+     "id": "order_entry_forms",
+     "default": false,
+     "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
+     "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
     }
    ],
    "grain": "handle",
@@ -230,6 +280,10 @@
   {
    "id": "order_value_booked",
    "name": "Sales order value booked",
+   "synonyms": [
+    "order intake",
+    "value of orders booked"
+   ],
    "owner": "Sales",
    "version": "v1022b38e",
    "defined_on": "2026-11-23",
@@ -276,11 +330,16 @@
   {
    "id": "open_orders",
    "name": "Open sales orders",
+   "synonyms": [
+    "orders to fill",
+    "backlog",
+    "order book"
+   ],
    "owner": "Customer Service",
-   "version": "v402f79d6",
-   "defined_on": "2026-11-23",
+   "version": "v30fb1476",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Sales orders open now (not shipped and invoiced in full, not quotes). Orders held only in FileMaker, the Portal or BC count like any other.",
+   "definition": "Sales orders open now (not shipped and invoiced in full, not quotes). Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -307,17 +366,28 @@
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', '') = 'copy_of_record'",
      "says": "copies of an order of record (same customer and customer PO): the copy is that order"
+    },
+    {
+     "id": "order_entry_forms",
+     "default": false,
+     "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
+     "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
     }
    ]
   },
   {
    "id": "late_orders",
    "name": "Late sales orders",
+   "synonyms": [
+    "overdue orders",
+    "past-due orders",
+    "late customer orders"
+   ],
    "owner": "Customer Service",
-   "version": "v5e3da856",
-   "defined_on": "2026-11-23",
+   "version": "v81327353",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Open sales orders past their required date now, not quotes. Orders held only in FileMaker, the Portal or BC count like any other.",
+   "definition": "Open sales orders past their required date now, not quotes. Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -344,17 +414,29 @@
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
      "says": "open on the books but not live: nothing left to deliver, or nobody has ordered or invoiced for longer than closed orders take"
+    },
+    {
+     "id": "order_entry_forms",
+     "default": false,
+     "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
+     "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
     }
    ]
   },
   {
    "id": "receivables_open",
    "name": "Receivables open, net",
+   "synonyms": [
+    "AR",
+    "accounts receivable",
+    "owed to us",
+    "customer balances"
+   ],
    "owner": "Finance",
-   "version": "v75a976b5",
-   "defined_on": "2026-11-25",
+   "version": "va6d6718c",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "What each customer account owes now, net: the sum of every open ledger document on the account. Unpaid invoices count positive; unapplied payments (receipts), prepayments and credit notes on the same account count negative and are part of the balance, not a separate figure. For gross unpaid invoices alone (before credits, receipts and prepayments), use receivables_open_gross. An account whose net is negative is owed money by us. Never net one account against another, even for the same parent company.",
+   "definition": "What each customer account owes now, net: the sum of every open ledger document on the account. Unpaid invoices count positive; unapplied payments, prepayments and credit notes count negative, inside the balance. For unpaid invoices alone, use receivables_open_gross. An account whose net is negative is owed money by us. Never net one account against another, even for the same parent company.",
    "view": "customer_balances",
    "value": "sum(amount_due)",
    "per": "amount_due_currency",
@@ -378,14 +460,24 @@
      "column": "amount_due_currency",
      "min_fill": 0.5
     }
-   ]
+   ],
+   "reconcile": {
+    "view": "receivable_documents",
+    "value": "sum(amount_due)",
+    "per": "amount_due_currency",
+    "where": "amount_due <> 0",
+    "dimensions": [
+     "customer",
+     "document_type"
+    ]
+   }
   },
   {
    "id": "receivables_open_gross",
    "name": "Receivables open, gross (invoices)",
    "owner": "Finance",
    "unit": "money",
-   "definition": "What customers owe now on open invoices alone, gross: unpaid invoices only (unapplied payments/receipts, prepayments and credit notes are not netted). For the net account balance including credits and unapplied payments, use receivables_open.",
+   "definition": "What customers owe now on open invoices alone, gross: unpaid invoices only (unapplied payments/receipts, prepayments and credit notes are not netted). For the net balance, use receivables_open.",
    "view": "customer_balances",
    "value": "sum(amount_due)",
    "per": "amount_due_currency",
@@ -410,12 +502,17 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v4c695fa9",
-   "defined_on": "2026-11-25"
+   "version": "vf2b85abb",
+   "defined_on": "2026-12-02"
   },
   {
    "id": "receivables_overdue_net",
    "name": "Receivables overdue, net",
+   "synonyms": [
+    "overdue AR",
+    "past-due receivables",
+    "overdue customer invoices"
+   ],
    "owner": "Finance",
    "version": "vce71270e",
    "defined_on": "2026-11-23",
@@ -482,11 +579,17 @@
   {
    "id": "payables_open",
    "name": "Payables open",
+   "synonyms": [
+    "AP",
+    "accounts payable",
+    "owed to suppliers",
+    "supplier balances"
+   ],
    "owner": "Finance",
-   "version": "v0a24a7fd",
-   "defined_on": "2026-11-25",
+   "version": "vcaa7d411",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "Amount PLX owes on open Sage AP ledger documents: every payee, not only trade suppliers (card issuers, the tax body, payroll and individuals' expenses are payees too). payee_class says who it is owed to by the GL account Sage posts the vendor's invoices to (default account, or Sage AP distribution set when no single default account is set): trade (inventory and cost of sales suppliers: raw materials, packaging, freight in, product testing), expense (services, freight out, rent, IT, consulting), capital, tax_payroll, finance (cards, lenders) or unknown (no default account or unambiguous distribution set in Sage). vendor_group (DEF, USD, PAY ...) is how Sage pays the vendor.",
+   "definition": "Amount PLX owes on open Sage AP ledger documents: every payee, not only trade suppliers (card issuers, tax body, payroll, individuals too). payee_class says who it is owed to by the GL account Sage posts the vendor's invoices to (default account, or Sage AP distribution set): trade (inventory and cost-of-sales suppliers: raw materials, packaging, freight in, testing), expense (services, freight out, rent, IT, consulting), capital, tax_payroll, finance (cards, lenders) or unknown (no default account or unambiguous distribution set in Sage). vendor_group (DEF, USD, PAY ...) is how Sage pays the vendor.",
    "view": "supplier_balances",
    "value": "sum(amount_due)",
    "per": "amount_due_currency",
@@ -509,16 +612,32 @@
      "column": "amount_due_currency",
      "min_fill": 0.5
     }
-   ]
+   ],
+   "reconcile": {
+    "view": "supplier_invoices",
+    "value": "sum(amount_due)",
+    "per": "amount_due_currency",
+    "where": "amount_due <> 0",
+    "dimensions": [
+     "supplier",
+     "document_type",
+     "payee_class"
+    ]
+   }
   },
   {
    "id": "purchases_ordered",
    "name": "Purchase order value",
+   "synonyms": [
+    "purchasing spend",
+    "spend",
+    "PO value"
+   ],
    "owner": "Purchasing",
-   "version": "vbe5d24a3",
-   "defined_on": "2026-11-19",
+   "version": "v9e113ceb",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "Total of purchase orders by order date, drafts left out.",
+   "definition": "Total of purchase orders by order date, drafts left out, Business Central pilot orders left out unless asked for.",
    "view": "purchase_orders",
    "value": "sum(total)",
    "per": "total_currency",
@@ -546,16 +665,29 @@
      "column": "total_currency",
      "min_fill": 0.5
     }
+   ],
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "pilot",
+     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
+    }
    ]
   },
   {
    "id": "purchase_orders_placed",
    "name": "Purchase orders placed",
+   "synonyms": [
+    "POs",
+    "POs placed",
+    "purchase orders issued"
+   ],
    "owner": "Purchasing",
-   "version": "vdbd55721",
-   "defined_on": "2026-11-23",
+   "version": "v4a59bf0f",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Purchase orders by order date, one per purchase order record (two suppliers' orders that share a number count as two), drafts left out.",
+   "definition": "Purchase orders by order date, one per purchase order record (two suppliers' orders that share a number count as two), drafts left out, Business Central pilot orders left out unless asked for.",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -579,16 +711,28 @@
      "column": "order_date",
      "min_fill": 0.5
     }
+   ],
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "pilot",
+     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
+    }
    ]
   },
   {
    "id": "late_purchase_orders",
    "name": "Late purchase orders",
+   "synonyms": [
+    "late POs",
+    "overdue POs"
+   ],
    "owner": "Purchasing",
-   "version": "vc85a9d55",
-   "defined_on": "2026-11-23",
+   "version": "vac05f195",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Purchase orders past their promised or requested date now (the order view's verdict is late).",
+   "definition": "Purchase orders past their promised or requested date now (the order view's verdict is late). Business Central pilot orders are left out unless asked for.",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -602,10 +746,10 @@
    "ask": "Which suppliers have the most late purchase orders right now?",
    "parameters": [
     {
-     "id": "bc_only",
-     "default": true,
-     "excludes_where": "coalesce(source_systems, '') = 'bc'",
-     "says": "held only in Business Central"
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "pilot",
+     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
     }
    ],
    "grain": "handle",
@@ -619,6 +763,11 @@
   {
    "id": "batches_produced",
    "name": "Batches produced",
+   "synonyms": [
+    "batches made",
+    "production",
+    "lots made"
+   ],
    "owner": "Production",
    "version": "vf671cd7f",
    "defined_on": "2026-11-23",
@@ -652,6 +801,11 @@
   {
    "id": "batches_on_hold",
    "name": "Batches on quality hold",
+   "synonyms": [
+    "QC holds",
+    "held batches",
+    "quarantined batches"
+   ],
    "owner": "QA/QC",
    "version": "v5ab34f45",
    "defined_on": "2026-11-23",
@@ -688,6 +842,11 @@
   {
    "id": "stock_on_hand",
    "name": "Stock on hand",
+   "synonyms": [
+    "inventory",
+    "stock",
+    "on hand"
+   ],
    "owner": "Warehouse",
    "version": "vaed7a278",
    "defined_on": "2026-11-19",
@@ -847,10 +1006,10 @@
    "id": "loss_below_cost",
    "name": "Loss on lines sold below cost",
    "owner": "Finance",
-   "version": "v3e18cc10",
-   "defined_on": "2026-11-23",
+   "version": "v08ae1123",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "Line revenue less line cost on posted sales invoice lines sold for more than 0 whose cost is above their revenue (a negative margin), by invoice date: what selling below cost lost. Not counted: lines without a cost, credit or discount lines (revenue 0 or less), and lines whose cost looks wrong (more than 5 times the line's revenue: cost_looks_wrong lists them). A line whose margin the reader may not read counts in unread_cells, never as no loss.",
+   "definition": "Line revenue less line cost on posted invoice lines sold for more than 0 at a cost above revenue (negative margin), by invoice date. Not counted: lines without a cost, credit or discount lines (revenue 0 or less), and lines whose cost looks wrong (over 5 times revenue: cost_looks_wrong lists them). A line whose margin the reader may not read counts in unread_cells, never as no loss.",
    "view": "sales_invoice_lines",
    "value": "sum(margin)",
    "per": "margin_currency",
@@ -894,10 +1053,10 @@
    "id": "cost_looks_wrong",
    "name": "Invoice lines whose cost looks wrong",
    "owner": "Finance",
-   "version": "v23d7d577",
-   "defined_on": "2026-11-23",
+   "version": "v89819115",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Posted sales invoice lines sold for more than 0 whose cost is more than 5 times their revenue (a cost that far off the price is most likely a wrong unit cost in Sage, such as a case cost on an each line), by invoice date. They are left out of gross_margin and loss_below_cost and listed here to be checked.",
+   "definition": "Posted sales invoice lines sold for more than 0 whose cost is more than 5 times their revenue (most likely a wrong unit cost in Sage, such as a case cost on an each line), by invoice date. They are left out of gross_margin and loss_below_cost and listed here to be checked.",
    "view": "sales_invoice_lines",
    "value": "count(*)",
    "per": "",
@@ -931,6 +1090,10 @@
   {
    "id": "customers_invoiced",
    "name": "Customers invoiced",
+   "synonyms": [
+    "customers billed",
+    "active customers"
+   ],
    "owner": "Sales",
    "version": "v7289e7bd",
    "defined_on": "2026-11-23",
@@ -970,6 +1133,11 @@
   {
    "id": "batches_rejected",
    "name": "Batches rejected by QC",
+   "synonyms": [
+    "rejected batches",
+    "failed batches",
+    "rejects"
+   ],
    "owner": "QA/QC",
    "version": "v4dc16e7b",
    "defined_on": "2026-11-23",
@@ -1040,11 +1208,14 @@
   {
    "id": "batch_reject_rate",
    "name": "Batch reject rate",
+   "synonyms": [
+    "reject rate"
+   ],
    "owner": "Quality",
-   "version": "vb04f1b1a",
-   "defined_on": "2026-11-25",
+   "version": "va3cfabe1",
+   "defined_on": "2026-12-02",
    "unit": "percent",
-   "definition": "Of the batches made (status Realized), by the day they were made, the percent whose quality status is Rejected (numerator: rejected realized batches; denominator: all realized batches made). Unmade batches carry On-Hold by default and are left out.",
+   "definition": "Of the batches made (status Realized), by the day they were made, the percent whose quality status is Rejected (numerator: rejected realized batches; denominator: all realized batches made). Unmade batches (On-Hold by default) are left out.",
    "view": "batches",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1074,11 +1245,14 @@
   {
    "id": "batch_hold_rate",
    "name": "Batch QC hold rate",
+   "synonyms": [
+    "hold rate"
+   ],
    "owner": "Quality",
-   "version": "v27b76584",
-   "defined_on": "2026-11-25",
+   "version": "vf022757b",
+   "defined_on": "2026-12-02",
    "unit": "percent",
-   "definition": "Of the batches made (status Realized), by the day they were made, the percent still on quality hold (numerator: realized batches with quality status On-Hold; denominator: all realized batches made). Unmade batches carry On-Hold by default and are left out.",
+   "definition": "Of the batches made (status Realized), by the day they were made, the percent still on quality hold (numerator: realized batches with quality status On-Hold; denominator: all realized batches made). Unmade batches (On-Hold by default) are left out.",
    "view": "batches",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1108,6 +1282,9 @@
   {
    "id": "batch_yield",
    "name": "Batch yield",
+   "synonyms": [
+    "yield"
+   ],
    "owner": "Production",
    "version": "vbbe288c1",
    "defined_on": "2026-11-25",
@@ -1147,10 +1324,10 @@
    "id": "open_orders_not_live",
    "name": "Open orders nobody is working",
    "owner": "Customer Service",
-   "version": "vbead016c",
-   "defined_on": "2026-11-23",
+   "version": "v9ae2589c",
+   "defined_on": "2026-12-02",
    "unit": "count",
-   "definition": "Orders the books still show open that are not live: every line states nothing left to ship, or the order is past its required date by more than closed orders take to finish with nothing ordered or invoiced in that time. Never counted as late. Reads 0 until the order view's first refresh after this rule shipped (the column does not exist before it).",
+   "definition": "Orders the books show open that are not live: every line has nothing left to ship, or the order is past its required date by more than closed orders take to finish, with nothing ordered or invoiced since. Never counted as late.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1170,16 +1347,24 @@
      "column": "handle",
      "min_fill": 0.5
     }
+   ],
+   "parameters": [
+    {
+     "id": "order_entry_forms",
+     "default": false,
+     "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
+     "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
+    }
    ]
   },
   {
    "id": "late_order_share",
    "name": "Share of open orders that are late",
    "owner": "Operations",
-   "version": "vd973843c",
-   "defined_on": "2026-11-25",
+   "version": "v1b957371",
+   "defined_on": "2026-12-02",
    "unit": "percent",
-   "definition": "Of the open customer orders that are still going (quotes left out; not those that owe nothing or that nobody has worked for longer than closed orders take), the percent past their required date as they stand now (numerator: open live sales orders with days_late > 0; denominator: all open live sales orders).",
+   "definition": "Of the open customer orders still going (quotes, orders owing nothing and orders nobody has worked for longer than closed orders take are left out), the percent past their required date as they stand now (numerator: open live sales orders with days_late > 0; denominator: all open live sales orders).",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1201,7 +1386,15 @@
      "min_fill": 0.5
     }
    ],
-   "denominator": "Open live sales orders (status = 'open', open_state = 'live', excluding quotes, of_record IS NOT NULL), counted as distinct handles"
+   "denominator": "Open live sales orders (status = 'open', open_state = 'live', excluding quotes, of_record IS NOT NULL), counted as distinct handles",
+   "parameters": [
+    {
+     "id": "order_entry_forms",
+     "default": false,
+     "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
+     "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
+    }
+   ]
   },
   {
    "id": "receivables_overdue_share",
@@ -1240,11 +1433,16 @@
   {
    "id": "payables_overdue",
    "name": "Payables overdue",
+   "synonyms": [
+    "overdue AP",
+    "overdue bills",
+    "past-due supplier invoices"
+   ],
    "owner": "Finance",
-   "version": "va83fd524",
-   "defined_on": "2026-11-25",
+   "version": "v0cb46b78",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "What PLX owes now on supplier documents past their due date, gross: invoices only. Credit notes, prepayments and other non-invoice documents are not netted unless the credits parameter counts them in. payee_class says who it is owed to by the GL account Sage posts the vendor's invoices to (default account, or Sage AP distribution set when no single default account is set: trade, expense, capital, tax_payroll, finance or unknown).",
+   "definition": "What PLX owes now on supplier documents past their due date, gross: invoices only. Credit notes, prepayments and other non-invoice documents are not netted unless the credits parameter counts them in. payee_class (trade, expense, capital, tax_payroll, finance, unknown) is read from the GL account Sage posts the vendor's invoices to.",
    "view": "supplier_balances",
    "value": "sum(amount_due)",
    "per": "amount_due_currency",
@@ -1282,7 +1480,7 @@
    "name": "Ledger postings",
    "owner": "Finance",
    "unit": "money",
-   "definition": "Net amount of posted Sage general-ledger lines in the company currency (debits positive, credits negative), by the journal date. Year-end closing entries (Sage source type CL) are left out unless counted in. Every posting has an equal and opposite one, so across all accounts the net is zero: read it for one account (filter by account) or by account; an expense account's spend is its sum.",
+   "definition": "Net amount of posted Sage general-ledger lines in the company currency (debits positive, credits negative), by the journal date. Year-end closing entries (Sage source type CL) are left out unless counted in. Across all accounts the net is zero: read it for one account or by account; an expense account's spend is its sum.",
    "source": {
     "type": "RelSageGlPjd",
     "columns": {
@@ -1354,8 +1552,8 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v6a2b4be4",
-   "defined_on": "2026-11-24",
+   "version": "v2062a148",
+   "defined_on": "2026-12-02",
    "tile_by": "account"
   },
   {
@@ -1363,7 +1561,7 @@
    "name": "Receipt lead time",
    "owner": "Purchasing",
    "unit": "quantity",
-   "definition": "Days from a purchase order's order date to the date a receipt of it was received, averaged over the receipts linked to a purchase order (Receipt.receives), by the receipt's declared date. Receipts with no purchase order linked, and receipts dated before their order, are left out and counted beside the figure.",
+   "definition": "Days from a purchase order's order date to the date a receipt of it was received, averaged over the receipts linked to a purchase order (Receipt.receives), by the receipt's declared date. Receipts with no linked purchase order, or dated before their order, are left out and counted beside the figure.",
    "source": {
     "type": "Receipt",
     "columns": {
@@ -1421,15 +1619,15 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v123847f3",
-   "defined_on": "2026-11-24"
+   "version": "v7cfd7ff3",
+   "defined_on": "2026-12-02"
   },
   {
    "id": "assembly_orders_realized",
    "name": "Assembly orders realized",
    "owner": "Operations",
    "unit": "count",
-   "definition": "Assembly orders (every captured assembly order, FileMaker and Portal) that carry a realized date, by that date. Production batches (batches_produced) hold the ones that have a batch record; this counts the orders.",
+   "definition": "Assembly orders (FileMaker and Portal) that carry a realized date, by that date. Production batches (batches_produced) hold the ones that have a batch record; this counts the orders.",
    "source": {
     "type": "AssemblyOrder",
     "columns": {
@@ -1467,15 +1665,15 @@
      "min_fill": 0.5
     }
    ],
-   "version": "vba335ddc",
-   "defined_on": "2026-11-24"
+   "version": "v7acb5a49",
+   "defined_on": "2026-12-02"
   },
   {
    "id": "shipments_on_time_share",
    "name": "Shipments on time",
    "owner": "Operations",
    "unit": "percent",
-   "definition": "Of the shipments whose sales order states a required date, the share shipped on or before it, by the declared ship date (numerator: shipments with shipped <= required_date; denominator: shipments whose sales order states a required_date).",
+   "definition": "Of the shipments whose sales order states a required date, the share shipped on or before it, by ship date (numerator: shipped <= required_date; denominator: shipments with a required_date).",
    "source": {
     "type": "Shipment",
     "columns": {
@@ -1517,71 +1715,51 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v3818d143",
-   "defined_on": "2026-11-25",
+   "version": "vec8194e5",
+   "defined_on": "2026-12-02",
    "denominator": "Shipments linked to a sales order that states a required_date (required IS NOT NULL), by declared ship date"
   },
   {
    "id": "quotes_issued",
    "name": "Quotes issued",
    "owner": "Sales",
-   "unit": "money",
-   "definition": "Total of quotes by the day they were issued, split by status; the accepted and rejected dates say the outcome.",
-   "source": {
-    "type": "Quote",
-    "columns": {
-     "issued": {
-      "field": "issue_date",
-      "kind": "date"
-     },
-     "status": {
-      "field": "status",
-      "kind": "text"
-     },
-     "amount": {
-      "field": "total_amount",
-      "kind": "number"
-     },
-     "currency": {
-      "field": "total_amount_currency",
-      "kind": "text"
-     },
-     "accepted": {
-      "field": "accepted_at",
-      "kind": "date"
-     },
-     "rejected": {
-      "field": "rejected_at",
-      "kind": "date"
-     }
-    }
-   },
-   "value": "sum(amount)",
-   "per": "currency",
-   "date": "issued",
-   "where": "",
+   "unit": "count",
+   "definition": "Sage quotes (sales orders of order type quote) by the day they were entered, one per quote record; quote_value_issued gives their value per currency.",
+   "value": "count(DISTINCT handle)",
+   "per": "",
+   "date": "order_date",
+   "where": "order_type = 'quote'",
    "dimensions": [
+    "customer",
+    "customer_party",
+    "customer_chain",
+    "salesperson",
     "status"
    ],
    "days": 90,
-   "ask": "How many quotes did we win this quarter?",
-   "grain": "row",
+   "ask": "How many quotes did we issue this quarter, per salesperson?",
+   "grain": "handle",
    "requires": [
     {
-     "column": "amount",
+     "column": "handle",
      "min_fill": 0.5
     },
     {
-     "column": "issued",
-     "min_fill": 0.5
-    },
-    {
-     "column": "accepted",
+     "column": "order_date",
      "min_fill": 0.5
     }
    ],
-   "version": "v7ddcc7bf",
-   "defined_on": "2026-11-24"
+   "version": "v787cc141",
+   "defined_on": "2026-12-02",
+   "view": "sales_orders",
+   "parameters": [
+    {
+     "id": "not_in_sage",
+     "default": false,
+     "excludes_where": "of_record IS NOT TRUE",
+     "says": "orders held only in FileMaker, the Portal or Business Central (no Sage order)"
+    }
+   ]
   },
   {
    "id": "purchases_by_category",
@@ -1643,7 +1821,7 @@
    "name": "Threads awaiting reply per person",
    "owner": "Customer Service",
    "unit": "count",
-   "definition": "Email threads in the last 30 days where the latest message is addressed to a staff member (to, non-bulk, unreplied for over 1 day, from someone else) on a thread that person has previously written on, grouped by person and department. Runs through the reader's own email door (emails and staff).",
+   "definition": "Email threads in the last 30 days whose latest message is to a staff member (non-bulk, unreplied over 1 day, from someone else) on a thread they have written on, by person and department. Runs through the reader's own email door (emails and staff).",
    "view": "emails",
    "value": "",
    "per": "",
@@ -1653,8 +1831,8 @@
    "sql": "WITH st AS MATERIALIZED (SELECT person_id, name, department, email FROM staff), last AS MATERIALIZED (SELECT DISTINCT ON (mailbox, thread) mailbox, thread, sender, received_at, owner_role, is_bulk, owner_replied_at FROM emails WHERE thread IS NOT NULL AND received_at >= now() - interval '30 days' AND mailbox IN (SELECT person_id FROM st) ORDER BY mailbox, thread, received_at DESC, message_id DESC), cand AS MATERIALIZED (SELECT l.mailbox, l.thread, l.sender, l.received_at FROM last l WHERE l.owner_role = 'to' AND NOT l.is_bulk AND l.owner_replied_at IS NULL AND l.received_at < now() - interval '1 day'), wrote AS MATERIALIZED (SELECT DISTINCT mailbox, thread, sender FROM emails WHERE thread = ANY (ARRAY(SELECT thread FROM cand)) AND received_at >= now() - interval '91 days') SELECT s.name AS person, s.department, count(*) AS threads_waiting, count(*) FILTER (WHERE l.received_at < now() - interval '3 days') AS waiting_over_3_days, round((max(extract(epoch FROM now() - l.received_at)) / 86400)::numeric, 1) AS oldest_days, count(*) FILTER (WHERE split_part(l.sender, '@', 2) <> split_part(s.email, '@', 2)) AS from_outside FROM cand l JOIN st s ON s.person_id = l.mailbox WHERE l.sender <> s.email AND (l.mailbox, l.thread, s.email) IN (SELECT mailbox, thread, sender FROM wrote) GROUP BY s.name, s.department ORDER BY threads_waiting DESC",
    "ask": "How many email threads are awaiting reply per person right now?",
    "grain": "person",
-   "version": "v4a0b3bd6",
-   "defined_on": "2026-11-25",
+   "version": "v14285b48",
+   "defined_on": "2026-12-02",
    "requires": [
     {
      "column": "thread",
@@ -1675,18 +1853,18 @@
    "name": "Open operational alerts per person",
    "owner": "Operations",
    "unit": "count",
-   "definition": "Open operational items needing attention per person, computed through the reader's door over emails, staff, sales_orders, and purchase_orders: combines unreplied threads awaiting reply (reply_owed), open late sales orders by salesperson (counted by distinct handle), and late purchase orders by purchaser (excluding BC-only pilot, counted by distinct handle).",
+   "definition": "Open operational items per person, through the reader's door: unreplied threads (reply_owed), open late sales orders by salesperson and late purchase orders by purchaser (pilot orders excluded), each counted by distinct handle.",
    "view": "emails",
    "value": "",
    "per": "",
    "date": "",
    "where": "",
    "dimensions": [],
-   "sql": "WITH st AS MATERIALIZED (SELECT person_id, name, department, email FROM staff), last AS MATERIALIZED (SELECT DISTINCT ON (mailbox, thread) mailbox, thread, sender, received_at, owner_role, is_bulk, owner_replied_at FROM emails WHERE thread IS NOT NULL AND received_at >= now() - interval '30 days' AND mailbox IN (SELECT person_id FROM st) ORDER BY mailbox, thread, received_at DESC, message_id DESC), cand AS MATERIALIZED (SELECT l.mailbox, l.thread, l.sender, l.received_at FROM last l WHERE l.owner_role = 'to' AND NOT l.is_bulk AND l.owner_replied_at IS NULL AND l.received_at < now() - interval '1 day'), wrote AS MATERIALIZED (SELECT DISTINCT mailbox, thread, sender FROM emails WHERE thread = ANY (ARRAY(SELECT thread FROM cand)) AND received_at >= now() - interval '91 days'), reply AS (SELECT s.name AS person, count(*) AS n FROM cand l JOIN st s ON s.person_id = l.mailbox WHERE l.sender <> s.email AND (l.mailbox, l.thread, s.email) IN (SELECT mailbox, thread, sender FROM wrote) GROUP BY s.name), late_so AS (SELECT coalesce(nullif(salesperson, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM sales_orders WHERE status = 'open' AND days_late > 0 AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL GROUP BY 1), late_po AS (SELECT coalesce(nullif(purchaser, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM purchase_orders WHERE verdict = 'late' AND NOT (coalesce(source_systems, '') = 'bc') GROUP BY 1), people AS (SELECT person FROM reply UNION SELECT person FROM late_so UNION SELECT person FROM late_po) SELECT p.person, coalesce(r.n, 0) + coalesce(so.n, 0) + coalesce(po.n, 0) AS open_alerts, coalesce(r.n, 0) AS reply_owed, coalesce(so.n, 0) AS late_sales_orders, coalesce(po.n, 0) AS late_purchase_orders FROM people p LEFT JOIN reply r ON r.person = p.person LEFT JOIN late_so so ON so.person = p.person LEFT JOIN late_po po ON po.person = p.person ORDER BY open_alerts DESC, p.person",
+   "sql": "WITH st AS MATERIALIZED (SELECT person_id, name, department, email FROM staff), last AS MATERIALIZED (SELECT DISTINCT ON (mailbox, thread) mailbox, thread, sender, received_at, owner_role, is_bulk, owner_replied_at FROM emails WHERE thread IS NOT NULL AND received_at >= now() - interval '30 days' AND mailbox IN (SELECT person_id FROM st) ORDER BY mailbox, thread, received_at DESC, message_id DESC), cand AS MATERIALIZED (SELECT l.mailbox, l.thread, l.sender, l.received_at FROM last l WHERE l.owner_role = 'to' AND NOT l.is_bulk AND l.owner_replied_at IS NULL AND l.received_at < now() - interval '1 day'), wrote AS MATERIALIZED (SELECT DISTINCT mailbox, thread, sender FROM emails WHERE thread = ANY (ARRAY(SELECT thread FROM cand)) AND received_at >= now() - interval '91 days'), reply AS (SELECT s.name AS person, count(*) AS n FROM cand l JOIN st s ON s.person_id = l.mailbox WHERE l.sender <> s.email AND (l.mailbox, l.thread, s.email) IN (SELECT mailbox, thread, sender FROM wrote) GROUP BY s.name), late_so AS (SELECT coalesce(nullif(salesperson, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM sales_orders WHERE status = 'open' AND days_late > 0 AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL GROUP BY 1), late_po AS (SELECT coalesce(nullif(purchaser, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM purchase_orders WHERE verdict = 'late' AND NOT coalesce(pilot, false) GROUP BY 1), people AS (SELECT person FROM reply UNION SELECT person FROM late_so UNION SELECT person FROM late_po) SELECT p.person, coalesce(r.n, 0) + coalesce(so.n, 0) + coalesce(po.n, 0) AS open_alerts, coalesce(r.n, 0) AS reply_owed, coalesce(so.n, 0) AS late_sales_orders, coalesce(po.n, 0) AS late_purchase_orders FROM people p LEFT JOIN reply r ON r.person = p.person LEFT JOIN late_so so ON so.person = p.person LEFT JOIN late_po po ON po.person = p.person ORDER BY open_alerts DESC, p.person",
    "ask": "How many open operational alerts does each person have right now?",
    "grain": "person",
-   "version": "v3f4304e1",
-   "defined_on": "2026-11-25",
+   "version": "v014edad5",
+   "defined_on": "2026-12-02",
    "requires": [
     {
      "column": "thread",
@@ -1707,18 +1885,18 @@
    "name": "Purchase order count and value by supplier",
    "owner": "Purchasing",
    "unit": "money",
-   "definition": "Purchase order count (one per purchase order handle, never raw PO number) and total order value per supplier and currency, drafts left out. Currencies are kept separate and never added across.",
+   "definition": "Purchase order count (one per PO handle, never raw PO number) and total value per supplier and currency, drafts and pilot orders left out. Currencies are never added across.",
    "view": "purchase_orders",
    "value": "",
    "per": "",
    "date": "",
    "where": "",
    "dimensions": [],
-   "sql": "SELECT supplier, total_currency AS currency, count(DISTINCT handle) AS po_count, sum(total) AS po_value FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' GROUP BY supplier, total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
+   "sql": "SELECT supplier, total_currency AS currency, count(DISTINCT handle) AS po_count, sum(total) AS po_value FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' AND NOT coalesce(pilot, false) GROUP BY supplier, total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
    "ask": "What is our purchase order count and total value by supplier?",
    "grain": "supplier",
-   "version": "vd469f160",
-   "defined_on": "2026-11-25",
+   "version": "v9dd5df34",
+   "defined_on": "2026-12-02",
    "requires": [
     {
      "column": "handle",
@@ -1742,10 +1920,10 @@
    "id": "ar_trend",
    "name": "Receivables open over time",
    "owner": "Finance",
-   "version": "v15e3bdf0",
-   "defined_on": "2026-11-25",
+   "version": "v7c1aad23",
+   "defined_on": "2026-12-02",
    "unit": "money",
-   "definition": "Daily snapshot of net open accounts receivable (from ar_daily_snapshots, snapshotted daily from customer_balances), per currency, by snapshot_date, aging_bucket and document_type. Credits, receipts and prepayments are negative. Each snapshot_date is a point-in-time balance: sum across buckets/types for one day, never across multiple days.",
+   "definition": "Daily snapshot of net open receivables (from customer_balances), per currency, by snapshot_date, aging_bucket and document_type. Credits, receipts and prepayments are negative. Each snapshot_date is a point-in-time balance: sum across buckets/types for one day, never across multiple days.",
    "view": "ar_daily_snapshots",
    "value": "sum(net_amount_due)",
    "per": "currency",
@@ -1769,6 +1947,52 @@
     {
      "column": "net_amount_due",
      "min_fill": 0.99
+    }
+   ]
+  },
+  {
+   "id": "quote_value_issued",
+   "name": "Quote value issued",
+   "owner": "Sales",
+   "unit": "money",
+   "definition": "The value of Sage quotes (sales orders of order type quote) by the day they were entered, per currency, never added across currencies.",
+   "view": "sales_orders",
+   "value": "sum(value)",
+   "per": "value_currency",
+   "date": "order_date",
+   "where": "order_type = 'quote'",
+   "dimensions": [
+    "customer",
+    "customer_party",
+    "customer_chain",
+    "salesperson",
+    "status"
+   ],
+   "days": 90,
+   "ask": "What was the value of the quotes we issued last quarter?",
+   "grain": "row",
+   "requires": [
+    {
+     "column": "value",
+     "min_fill": 0.5
+    },
+    {
+     "column": "order_date",
+     "min_fill": 0.5
+    },
+    {
+     "column": "value_currency",
+     "min_fill": 0.5
+    }
+   ],
+   "version": "v4390b790",
+   "defined_on": "2026-12-02",
+   "parameters": [
+    {
+     "id": "not_in_sage",
+     "default": false,
+     "excludes_where": "of_record IS NOT TRUE",
+     "says": "orders held only in FileMaker, the Portal or Business Central (no Sage order)"
     }
    ]
   }

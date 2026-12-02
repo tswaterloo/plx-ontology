@@ -1,6 +1,13 @@
 {
   "format": "plx-source-links/v1",
-  "_usage": "Where a record opens in its source system (operating.alert_playbooks.source_links). A record's system is chosen by its binding prefix; its page by its record type. The base URL comes from the environment variable named in base_env and must be https; while it is unset, or a type has no page, the link is not_configured (never guessed). BC pages are the standard web client card pages and the filter is table-qualified, as the BC web client writes it (?company=...&page=...&filter='Table'.'Field' IS 'value'); the base is https://businesscentral.dynamics.com/<tenant>/<environment>?company=<name>; {number} is the record's cited number. Portal and FileMaker record pages are not known yet: add them here when their URL patterns are confirmed. A system with a company block opens each record in its own company: the company is read from the record's cited number (handle_pattern names its environment and company id), named by names_file (names[environment][company id]) and set as the base URL's query_param; a record whose company is not read that way gets no link, never the base's own company.",
+  "_usage": "Where a record opens in its source system (operating.alert_playbooks.source_links). A record's system is chosen by its binding prefix; its page by its record type. The base URL comes from the environment variable named in base_env and must be https; while it is unset, or a type has no page, the link is not_configured (never guessed). BC pages are the standard web client card pages and the filter is table-qualified, as the BC web client writes it (?company=...&page=...&filter='Table'.'Field' IS 'value'); the base is https://businesscentral.dynamics.com/<tenant>/<environment>?company=<name>; {number} is the record's cited number. Portal record pages are keyed by the cited row's table (portal.pages, below); FileMaker has no web pages. A system with a company block opens each record in its own company: the company is read from the record's cited number (handle_pattern names its environment and company id), named by names_file (names[environment][company id]) and set as the base URL's query_param; a record whose company is not read that way gets no link, never the base's own company.",
+  "_documents": "The documents a business record went out or came in as: mail attachments whose captured text holds the record's own number (search.chunks, kind attachment, the number as one phrase), each listed only when the reader's own mail views (biz_person.attachments, biz_person.emails) show it. A record is looked for in the business view that defines it (the view's number column, its one definition); 'also' names the columns whose value, when the same file's text holds it too (a Sage invoice PDF prints the customer code beside the invoice number; a supplier's invoice prints our PO number), puts that file first. Nothing is cut: every such file is listed.",
+  "documents": {"sales_invoices": {"number": "invoice_number", "also": ["customer_code", "customer_po"]},
+                "purchase_orders": {"number": "po_number", "also": ["vendor_number", "supplier_po_number"]},
+                "supplier_invoices": {"number": "document_number", "also": ["po_number", "supplier_code"]},
+                "sales_orders": {"number": "order_number", "also": ["customer_code", "customer_po"]},
+                "receivable_documents": {"number": "document_number", "also": ["customer_code", "customer_po"]},
+                "quotes": {"number": "quote_number", "also": []}},
   "systems": {
     "bc": {"label": "BC", "binding_prefixes": ["bc."], "base_env": "PLX_BC_WEB_URL",
            "company": {"query_param": "company", "names_file": "integrations/bc_company_books.json",
@@ -13,7 +20,16 @@
                        "Supplier": "&page=26&filter='Vendor'.'No.'%20IS%20'{number}'",
                        "Customer": "&page=21&filter='Customer'.'No.'%20IS%20'{number}'"}},
     "portal": {"label": "Portal", "binding_prefixes": ["portal."], "base_env": "PLX_PORTAL_WEB_URL",
-               "records": {}},
+               "records": {},
+               "_pages": "A cited Portal row (api://public.<table>/{key json}) opens the Portal page that reads it, by an id BOTH Portal databases hold: the live site (www.plxcustomer.io) reads plx-postgres-uat while the Workbench reads the staging lineage (plx-customer-portal docs/runbooks/DATABASE-TARGETING.md@b764338), so only FileMaker ids (synced into both) are used, never a gold row's own id. Each entry: the page path with {value}, and where the value is read: 'key' (the handle's key column) or 'field' (the record field holding the FileMaker id: app_purchase_order custom_fields.fmGeneratedPoId, app_sales_order fm_id = order_entry id per scripts/migrate-fm-to-portal.sql). Routes and the table each page reads (plx-customer-portal@b764338 portal/src/app): mrp/purchase-orders/[id] (po-queries.ts fetchPurchaseOrder: a numeric id is a FileMaker generated_purchase_order id), mrp/orders/[id] (order-queries.ts: public.order_entry id), mrp/assembly/[id] (assembly-queries.ts: silver.manufacturing_orders id = public.assembly_order id), mrp/batching/[id] (batch-queries.ts: silver.batches id = public.batch id), mrp/receiving/raw/[id] and mrp/receiving/pack/[id] (FileMaker RECEIPTRAW / RECEIPTPACK ID; docs/FM-DDR-RELATIONSHIP-MAP.md). A table not listed here, or a row without its value, gets no link (said, never guessed).",
+               "pages": {"generated_purchase_order": {"path": "/mrp/purchase-orders/{value}", "key": "id"},
+                         "app_purchase_order": {"path": "/mrp/purchase-orders/{value}", "field": "fm_generated_po_id"},
+                         "order_entry": {"path": "/mrp/orders/{value}", "key": "id"},
+                         "app_sales_order": {"path": "/mrp/orders/{value}", "field": "fm_id"},
+                         "assembly_order": {"path": "/mrp/assembly/{value}", "key": "id"},
+                         "batch": {"path": "/mrp/batching/{value}", "key": "id"},
+                         "receipt_raw_material": {"path": "/mrp/receiving/raw/{value}", "key": "id"},
+                         "receipt_packaging": {"path": "/mrp/receiving/pack/{value}", "key": "id"}}},
     "filemaker": {"label": "FileMaker", "binding_prefixes": ["fm.", "filemaker."],
                   "base_env": "PLX_FILEMAKER_WEB_URL", "records": {}}
   }

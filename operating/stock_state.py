@@ -116,6 +116,12 @@ def batch_hold(status: Any, qc: Any, profile: Mapping[str, Counter],
     return HOLD
 
 
+# A batch made (realized) longer ago than this and still marked on hold is a hold the old
+# systems never cleared: the measure ``batches_on_hold`` leaves it out by default (its
+# ``held_over_a_year`` parameter says the same days) and no alert claims it as a live hold.
+HELD_OVER_DAYS = 365
+
+
 def made(status: Any) -> bool:
     return word(status) in MADE_BATCH
 

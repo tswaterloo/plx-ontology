@@ -41,7 +41,9 @@ function TeamContent() {
   useEffect(() => {
     if (me) readPlannerAhead();
   }, [!!me]); // eslint-disable-line react-hooks/exhaustive-deps
-  const people = useLoad<TeamView>("/api/team", (s) => getTeam(s), !!me);
+  // leadership only (owner 12-02): the server refuses every Team read to anyone else
+  const leader = !!me?.team_leader;
+  const people = useLoad<TeamView>("/api/team", (s) => getTeam(s), leader);
   const labour = useLoad<LabourPage>("/api/labour", (s) => getLabour(s), !!me);
   const [refreshing, setRefreshing] = useState(false);
   useEffect(() => {
@@ -62,7 +64,7 @@ function TeamContent() {
     window.addEventListener("hashchange", read);
     return () => window.removeEventListener("hashchange", read);
   }, []);
-  const settled = !!me && (!!people.data || !!people.error) && (!!labour.data || !!labour.error || !labourOn);
+  const settled = !!me && (!leader || !!people.data || !!people.error) && (!!labour.data || !!labour.error || !labourOn);
   useEffect(() => {
     if (!hash || !me) return;
     const id = hash.slice(1);
@@ -171,8 +173,14 @@ function TeamContent() {
       <StoredAge at={people.at} className="mx-auto w-full max-w-[1360px] px-4 pb-1 sm:px-6" />
       <div ref={contentRef} className="mx-auto w-full max-w-[1360px] space-y-6 px-4 py-5 sm:px-6">
         {!me ? <Pending page label="Checking your access" /> : null}
+        {me && !me.team_leader ? (
+          <section className={cardCls} data-testid="team-leadership-only">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Team</h2>
+            <p className="text-[13px] text-muted">The Team page is open to the company&apos;s leadership only.</p>
+          </section>
+        ) : null}
         {approvalsFirst && approvals}
-        {me && (
+        {me && leader && (
           <section
             id="people"
             aria-labelledby="people-title"
@@ -188,7 +196,7 @@ function TeamContent() {
               <div className="space-y-2 py-1" data-testid="team-refused">
                 <p className="text-[14px] font-medium text-fg">{plainError(people.error)}</p>
                 <p className="text-[13px] text-muted">
-                  Team-wide activity is only visible to managers and team leads.
+                  The Team page is open to the company&apos;s leadership only.
                 </p>
                 <div className="flex flex-wrap gap-3 text-[13px]">
                   <Link href="/" className="font-medium text-accent hover:underline">Open Home</Link>
@@ -204,7 +212,7 @@ function TeamContent() {
             )}
           </section>
         )}
-        {me && (
+        {me && leader && (
           <section
             id="workload"
             aria-labelledby="workload-title"
@@ -214,7 +222,7 @@ function TeamContent() {
             <WorkloadSection owner={!!me.owner} />
           </section>
         )}
-        {me && (
+        {me && leader && (
           <section
             id="time-saved"
             aria-label="Time saved"

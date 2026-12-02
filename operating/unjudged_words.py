@@ -86,6 +86,9 @@ SENTENCES: dict[str, tuple[int, str]] = {
     "line_unreadable": (ENTER, "a line on the order can't be read"),
     "on_hand_reading_stale": (OURS, "the last stock count on hand is too old to rely on"),
     "dates_unreadable": (ENTER, "a date recorded on it is in a form that can't be read"),
+    # a purchase order's verdict reasons (``po_status``)
+    "no_requested_date": (ENTER, "no requested-by date is recorded, so lateness isn't judged"),
+    "status_unknown": (OURS, "its status isn't known, so lateness isn't judged"),
 }
 UNKNOWN_SENTENCE = (OURS, "the check couldn't read what it needs")
 
@@ -104,6 +107,27 @@ SCOPE_REASONS: dict[Any, str] = {
         "Production orders found only in the Portal aren't checked: FileMaker keeps "
         "production status, and the Portal's copies lag it.",
 }
+
+
+# what closed a purchase order (its ``status_reason``: ``business_views_supply.CLOSED_BY``)
+CLOSED_WORDS: dict[str, str] = {
+    "received_in_full": "Every line received",
+    "completed_short": "Marked Complete before every line was received",
+    "cancelled": "Cancelled", "complete_in_sage": "Complete in Sage"}
+
+
+def reason_words(reason: Any) -> str | None:
+    """One record's reason code as one plain sentence ("No requested-by date is recorded, so
+    lateness isn't judged."), the same words the counts use; None for no reason."""
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    if reason in CLOSED_WORDS:
+        return CLOSED_WORDS[reason] + "."
+    scope = SCOPE_REASONS.get(reason)
+    if isinstance(scope, str):
+        return scope
+    sentence = SENTENCES.get(reason, UNKNOWN_SENTENCE)[1]
+    return sentence[:1].upper() + sentence[1:] + "."
 
 
 def scope_notes() -> dict[str, str]:

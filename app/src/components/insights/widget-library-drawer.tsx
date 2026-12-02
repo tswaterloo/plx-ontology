@@ -187,10 +187,10 @@ export function WidgetLibraryDrawer({
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
             <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">
-              Widget library
+              Add a chart
             </h2>
             <p className="text-[12px] text-muted tabular-nums">
-              {canvasIdSet.size} active on canvas · {allItems.length} available
+              {canvasIdSet.size} in My charts · {allItems.length} in all
             </p>
           </div>
           <button
@@ -211,7 +211,7 @@ export function WidgetLibraryDrawer({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search charts, KPIs, or governed measures"
+              placeholder="Search charts"
               aria-label="Search widget library"
               autoFocus
               className="min-w-0 flex-1 bg-transparent text-fg outline-none focus-visible:outline-none placeholder:text-faint"
@@ -244,7 +244,7 @@ export function WidgetLibraryDrawer({
         <div className="flex-1 overflow-y-auto px-4 py-3">
           {filtered.length === 0 ? (
             <p className="px-3 py-8 text-center text-[13px] text-muted">
-              No widgets match this search.
+              No chart matches that search.
             </p>
           ) : (
             <div className="space-y-4">

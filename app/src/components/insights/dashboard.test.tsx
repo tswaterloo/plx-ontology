@@ -24,6 +24,11 @@ const runAssistWorkflow = vi.fn();
 const pauseAssistWorkflow = vi.fn();
 const resumeAssistWorkflow = vi.fn();
 const deleteAssistWorkflow = vi.fn();
+// The reader: an owner/Team reader (ops) sees the builder's tools (Advanced, SQL); anyone else not.
+const reader = vi.hoisted(() => ({ ops: true }));
+vi.mock("@/components/auth", () => ({
+  useAuth: () => ({ state: { status: "signed-in", me: { principal: "p", ops_reader: reader.ops } }, refresh: () => undefined }),
+}));
 vi.mock("@/lib/api", () => ({
   readInsightFiltered: (...a: unknown[]) => readInsightFiltered(...a),
   setInsightSchedule: (...a: unknown[]) => setInsightSchedule(...a),
@@ -188,7 +193,7 @@ describe("a measure tile's stated exclusions", () => {
       { parameter: "bc_only", says: "held only in Business Central", n: 1, value: "1", why: null },
       { parameter: "other", says: "in another system", n: null, value: null, why: "too slow" }] };
     render(<InsightsDashboard list={list} onChanged={vi.fn()} feed={{ s7: { result: late } }} streaming={false} />);
-    await waitFor(() => expect(screen.getByTestId("excluded-s7-bc_only").textContent).toBe("1 more held only in Business Central"));
+    await waitFor(() => expect(screen.getByTestId("excluded-s7-bc_only").textContent).toBe("1 held only in Business Central is not counted"));
     expect(screen.getByTestId("excluded-s7-other").textContent).toMatch(/Not included: in another system \(too slow\)/);
   });
 });
@@ -338,6 +343,7 @@ describe("insights dashboard", () => {
     render(<InsightsDashboard list={{ ...list, measures }} onChanged={() => {}} />);
     // No redundant Measures accordion dumped at the bottom of the Dashboard tab
     expect(screen.queryByText("Show all 1")).toBeNull();
+    fireEvent.click(screen.getByTestId("tab-advanced"));
     fireEvent.click(screen.getByTestId("tab-ontology"));
     expect(await screen.findByTestId("measures-catalog-table")).toHaveTextContent("Net line revenue on posted sales invoices.");
     fireEvent.click(screen.getByTestId("subtab-ontology-graph"));
@@ -384,7 +390,7 @@ describe("insights dashboard", () => {
   it("with no monitor there is no empty Monitors section, and the page says how to make one", () => {
     render(<InsightsDashboard list={{ ...list, saving: true, items: [list.items[0]] }} onChanged={vi.fn()} />);
     expect(screen.queryByTestId("monitors")).toBeNull();
-    expect(screen.getByText(/listed under Triggers/)).toBeTruthy();
+    expect(screen.getByText(/keep it from the answer/)).toBeTruthy();
   });
 
   it("a number is watched against a line once the line is complete", async () => {
@@ -521,13 +527,36 @@ describe("arranging your dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Customize" }));
     fireEvent.click(screen.getByRole("button", { name: "Move A down" }));
     expect(onArrange).toHaveBeenLastCalledWith(["b", "a", "c"], ["d"]);
-    expect((screen.getByRole("button", { name: "Move A up" }) as HTMLButtonElement).disabled).toBe(true);
+    // the move shows at once (12-01 walk: the server kept it, the canvas did not): A can go back up
+    const ids = [...document.querySelectorAll('section[id^="insight-"]')].map((el) => el.id);
+    expect(ids.indexOf("insight-b")).toBeLessThan(ids.indexOf("insight-a"));
+    expect((screen.getByRole("button", { name: "Move A up" }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Take B off your dashboard" }));
     expect(onArrange).toHaveBeenLastCalledWith(["a", "c"], ["d", "b"]);
     fireEvent.click(screen.getByRole("button", { name: "Add D back" }));
     expect(onArrange).toHaveBeenLastCalledWith(["a", "b", "c", "d"], []);
     fireEvent.click(screen.getByText("Reset to the standard dashboard"));
     expect(onArrange).toHaveBeenLastCalledWith([], []);
+  });
+
+  it("Clear canvas asks first and can be undone (12-01 walk: one click wiped it)", () => {
+    const bigItems = Array.from({ length: 12 }, (_, idx) => ({
+      ...base, id: `tile_${idx + 1}`, title: `Chart ${idx + 1}`,
+      group: ["Finance", "Sales", "Purchasing", "Operations", "Quality", "Customers"][idx % 6],
+      chart: { kind: "bar" as const, x: "name", y: ["val"] },
+    }));
+    render(<InsightsDashboard list={{ ...list, items: bigItems }} onChanged={vi.fn()} />);
+    const tiles = () => document.querySelectorAll('section[id^="insight-"]').length;
+    expect(tiles()).toBe(6);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+    fireEvent.click(screen.getByTestId("clear-canvas-btn"));
+    expect(tiles()).toBe(6);
+    confirm.mockReturnValueOnce(true);
+    fireEvent.click(screen.getByTestId("clear-canvas-btn"));
+    expect(tiles()).toBe(0);
+    fireEvent.click(screen.getByTestId("undo-clear-canvas"));
+    expect(tiles()).toBe(6);
+    confirm.mockRestore();
   });
 
   it("says when the person's arrangement could not be read", () => {
@@ -791,7 +820,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(tile.getAttribute("data-bento-height")).toBe("tall");
   });
 
-  it("switches smoothly between the Liquid Glass studio tabs (Canvas, Explore, Measures & Lineage, Triggers) with zero AI brochure cards", async () => {
+  it("switches between My charts, All charts, Agent and Advanced (Accuracy checks, Definitions, Alerts), each with its one-line explanation", async () => {
     const measures = [{
       id: "revenue",
       name: "Revenue invoiced",
@@ -805,14 +834,18 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     }];
     render(<InsightsDashboard list={{ ...list, measures }} onChanged={vi.fn()} />);
 
-    expect(screen.getByTestId("tab-dashboard")).toHaveTextContent("Canvas");
-    expect(screen.getByTestId("tab-all-views")).toHaveTextContent("Explore");
-    expect(screen.getByTestId("tab-ontology")).toHaveTextContent("Measures & Lineage");
-    expect(screen.getByTestId("tab-monitors")).toHaveTextContent("Triggers");
-    expect(screen.getByTestId("new-chart-link")).toHaveTextContent("New insight");
-    expect(screen.getByTestId("new-trigger-btn")).toHaveTextContent("Set trigger");
+    expect(screen.getByTestId("tab-dashboard")).toHaveTextContent("My charts");
+    expect(screen.getByTestId("tab-all-views")).toHaveTextContent("All charts");
+    expect(screen.getByTestId("tab-genie-agent")).toHaveTextContent("Agent");
+    expect(screen.getByTestId("insights-tab-help")).toHaveTextContent(/The charts you keep|Every chart the Workbench can draw/);
+    expect(screen.getByTestId("new-chart-link")).toHaveTextContent("New chart");
+    expect(screen.getByTestId("new-trigger-btn")).toHaveTextContent("Set alert");
 
+    fireEvent.click(screen.getByTestId("tab-advanced"));
+    expect(screen.getByTestId("tab-ontology")).toHaveTextContent("Definitions");
+    expect(screen.getByTestId("tab-monitors")).toHaveTextContent("Alerts");
     fireEvent.click(screen.getByTestId("tab-ontology"));
+    expect(screen.getByTestId("insights-tab-help")).toHaveTextContent("How each number is worked out");
     expect(screen.getByTestId("ontology-tab-panel")).toBeTruthy();
     // Side-by-side split view shows BOTH catalog AND dotted grid canvas + docked inspector immediately
     expect(screen.getByTestId("measures-catalog-table")).toHaveTextContent("Revenue invoiced");
@@ -892,7 +925,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     render(<InsightsDashboard list={{ ...list, items: manyItems }} onChanged={vi.fn()} />);
 
     // On Canvas: only the single top tab exists; no duplicate secondary category strip
-    expect(screen.getAllByRole("tab", { name: /^Canvas/i })).toHaveLength(1);
+    expect(screen.getAllByRole("tab", { name: /^My charts/i })).toHaveLength(1);
     expect(screen.queryByTestId("insight-groups")).toBeNull();
     expect(screen.queryByTestId("category-canvas")).toBeNull();
 

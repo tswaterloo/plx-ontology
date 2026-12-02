@@ -2,14 +2,24 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const asked = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>>, fail: false, hold: false, push: vi.fn() }));
+const asked = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>>, fail: false, hold: false, push: vi.fn(), jobs: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: asked.push, replace: vi.fn() }), usePathname: () => "/records", useSearchParams: () => new URLSearchParams("") }));
 const cell = (t: string, href?: string) => ({ text: t, href, hidden: false });
 const rowOf = (n: number) => [cell(`BC-${n}`, `/object/Batch/b${n}`), cell("Base"), { money: { amount: "1234567.5", currency: "CAD" } }, { number: "120000.25 kg" }, { day: "2020-03-05" }, {}];
 vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof import("@/lib/api")>()),
+  requestAssistJob: (text: string) => { asked.jobs(text); return Promise.resolve({ job_id: "j1" }); },
   getRecordList: (_v: string, f: { filters?: Record<string, string>; offset?: number; sort?: string; direction?: string; facets?: boolean; q?: string }) => {
     asked.calls.push({ ...f });
+    if (_v === "purchase_orders")
+      return Promise.resolve({
+        view: "purchase_orders", title: "Purchase orders", total: 2, offset: 0, more: false, next_offset: 2,
+        table: { key: "purchase_orders", title: "Purchase orders", columns: ["PO number", "Status", "Verdict"], total: 2, rows: [
+          [cell("PO10005714", "/po/1"), { text: "unknown", hidden: false, why: "Sage leaves old orders open, so lateness isn't judged for them." }, { text: "unknown", hidden: false, why: "Its status isn't known, so lateness isn't judged." }],
+          [cell("PO100109", "/po/2"), { text: "open", hidden: false, why: "Business Central pilot order: held only in BC." }, { text: "late (not counted)", hidden: false }],
+        ] },
+        column_keys: ["po_number", "status", "verdict"], sort: "po_number", direction: "desc", searchable: true, filters: [],
+      });
     if (asked.fail) return Promise.reject(new Error("down"));
     if (asked.hold) return new Promise(() => undefined);
     const all = f.filters?.status === "Open" ? [1] : Array.from({ length: 30 }, (_, i) => i + 1);
@@ -132,6 +142,17 @@ describe("a Records list", () => {
     await waitFor(() => expect(asked.calls.at(-1)).toMatchObject({ filters: { status: "Open" } }));
   });
 
+  it("says why a status reads as it does (a reason, a BC pilot order) and never hides an unjudged verdict as a dash", async () => {
+    render(<RecordList view="purchase_orders" />);
+    const row = (await screen.findByRole("link", { name: "PO10005714" })).closest("tr")!;
+    expect(within(row).getByText("Unknown")).toBeInTheDocument();
+    expect(within(row).getByText("Sage leaves old orders open, so lateness isn't judged for them.")).toBeInTheDocument();
+    expect(within(row).getByText("Not judged")).toBeInTheDocument();
+    expect(within(row).getByText("Its status isn't known, so lateness isn't judged.")).toBeInTheDocument();
+    const pilot = screen.getByRole("link", { name: "PO100109" }).closest("tr")!;
+    expect(within(pilot).getByText(/Business Central pilot order/)).toBeInTheDocument();
+  });
+
   it("preserves active filter and page when leaving via a row click and restores it on remount", async () => {
     const { unmount } = render(<RecordList view="batches" />);
     await screen.findByRole("link", { name: "BC-1" });
@@ -145,5 +166,24 @@ describe("a Records list", () => {
     asked.calls = [];
     render(<RecordList view="batches" />);
     await waitFor(() => expect(asked.calls[0]).toMatchObject({ filters: { status: "Open" } }));
+  });
+});
+
+describe("Hand to Assist from a Records list (a paid job: the server refuses one not confirmed)", () => {
+  it("starts nothing when the person declines, and the job when they accept", async () => {
+    asked.jobs.mockClear();
+    render(<RecordList view="batches" />);
+    await screen.findByRole("link", { name: "BC-1" });
+    await userEvent.click(screen.getByRole("checkbox", { name: "Select BC-1" }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await userEvent.click(screen.getByRole("button", { name: /Hand to Assist/ }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(asked.jobs).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    await userEvent.click(screen.getByRole("button", { name: /Hand to Assist/ }));
+    await waitFor(() => expect(asked.jobs).toHaveBeenCalledTimes(1));
+    expect(asked.jobs.mock.calls[0][0]).toContain("BC-1");
+    expect(await screen.findByRole("button", { name: /Assist is on it/ })).toBeInTheDocument();
+    confirm.mockRestore();
   });
 });

@@ -186,6 +186,21 @@ class InvoiceAndCustomerTruthTests(unittest.TestCase):
         self.assertTrue(any("Remaining amount: 22,462.67 CAD" in t for t in texts))
         self.assertTrue(any("Payment status: Open" in t for t in texts))
         self.assertTrue(any("Total tax: 2,561.77 CAD" in t for t in texts))
+        # the invoice heads with what it bills (12-02 live: the headline was Total tax)
+        self.assertTrue(texts[0].startswith("Total amount: 22,462.67"), texts[:3])
+        # its own total read from the record moves ahead of the tax and subtotal added
+        own = [m.Fact(text="Subtotal: 19,900.90 CAD", sources=[m.Source(
+                   system="Sage", handle="api://sage.oe_invoice_header/1", label="x",
+                   fields={"subtotal": "19,900.90 CAD"})]),
+               m.Fact(text="Total amount: 22,462.67 CAD", sources=[m.Source(
+                   system="Sage", handle="api://sage.oe_invoice_header/1", label="x",
+                   fields={"total_amount": "22,462.67 CAD"})])]
+        vals2 = vals + [{"property": "subtotal", "value": "19900.90"},
+                        {"property": "total_amount", "value": "22462.67"}]
+        again = be._sales_invoice_status_facts(bk, view, "SalesInvoice:sage:1", {
+            "object_id": "SalesInvoice:sage:1", "card": {}}, vals2, own, "CAD")
+        self.assertEqual(again[0].text, "Total amount: 22,462.67 CAD")
+        self.assertTrue(any(f.text.startswith("Total tax:") for f in again[1:]))
         self.assertTrue(any("PC900-B - Petra bottle" in t and "$150.00 USD" in t for t in texts))
         self.assertTrue(any("Miscellaneous charge · $310.00 USD" in t for t in texts))
         self.assertEqual(len(related), 2)

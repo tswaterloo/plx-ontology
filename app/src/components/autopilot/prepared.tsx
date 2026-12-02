@@ -222,7 +222,16 @@ export function PreparedCard({
 
   if (detail) {
     const senderInfo = formatSender(item.sender);
-    const headline = cleanHeadline(item.subject || item.summary || item.ask || senderInfo.name || "Prepared reply");
+    const happenedSubject = (item as { happened?: { subject?: string | null } }).happened?.subject ?? "";
+    const firstTodo = item.todos?.find((t) => (t.what ?? "").trim())?.what ?? "";
+    const headline =
+      cleanHeadline(item.subject) ||
+      cleanHeadline(item.summary ?? "") ||
+      cleanHeadline(item.ask) ||
+      cleanHeadline(firstTodo) ||
+      cleanHeadline(happenedSubject) ||
+      senderInfo.name ||
+      "Prepared reply";
     const statusTone = waiting || item.plan_status === "working" ? "new" : haveReply ? "ok" : "risk";
     const statusText = waiting || item.plan_status === "working" ? "Drafting" : haveReply ? "Ready" : "Needs input";
     const ChannelIcon = item.channel === "teams" ? MessageSquare : Mail;

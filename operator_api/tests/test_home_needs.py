@@ -347,15 +347,6 @@ class Build(unittest.TestCase):
         self.assertEqual(got.ask, bi.next_action.text)
         self.assertEqual(hn.SOURCE_WORDS["mc"], "Mission Control")
 
-    def test_price_alert_sql_has_no_space_before_percent_sign(self):
-        from operating.pg import alerts as pg_alerts
-        self.assertIn("|| '% below the usual price for'", pg_alerts.PRICE_BELOW_TYPICAL.select)
-        self.assertNotIn(", '% below the usual price for'", pg_alerts.PRICE_BELOW_TYPICAL.select)
-        self.assertIn("|| '% ('", pg_alerts.CUSTOMER_PRICE_DROP.select)
-        self.assertNotIn(", '% ('", pg_alerts.CUSTOMER_PRICE_DROP.select)
-        self.assertIn("Check unit cost before treating as margin loss.", pg_alerts.PRICE_BELOW_COST.select)
-        self.assertIn(pg_alerts.COST_LOOKS_WRONG_SQL, pg_alerts._LINES)
-
     def test_financials_and_holds_tag_section_and_preserve_specific_badges(self):
         def brief(eid, event_type, alert_kind, label, summary, *, section=None, amount=None):
             return m.BriefingItem(
@@ -419,50 +410,6 @@ class Build(unittest.TestCase):
         self.assertEqual((aging_hold.section, aging_hold.badge), ("holds", "Quality hold"))
         self.assertEqual((qc_matter.section, qc_matter.alert_kind, qc_matter.badge), ("holds", "quality_hold", "QC hold"))
         self.assertEqual((order_hold_matter.section, order_hold_matter.badge), ("holds", "Order hold"))
-
-    def test_cost_sanity_guard_flags_extreme_below_cost_without_misleading_margin_loss(self):
-        def below(eid, pct, amount_val="4500.00"):
-            return hn._alert_item(
-                m.BriefingItem(
-                    id=eid,
-                    rank=1,
-                    new_since_visit=False,
-                    new_this_generation=False,
-                    event_type="price_below_cost",
-                    alert_kind="margin_loss",
-                    section="financials",
-                    label="Customer price below cost",
-                    subject_label="BE FIT NOW",
-                    summary=f"BE FIT NOW paid {pct}% of cost for Serum 30ml (CAD per EA) over the last 180 days.",
-                    amount=m.Money(amount=amount_val, currency="CAD"),
-                    object_id=f"Customer:bc:{eid}",
-                    object_type="Customer",
-                    open_url="/account?kind=customer&h=C1",
-                    next_action=m.NextAction(rule="price_below_cost", text="Check unit cost and selling price."),
-                )
-            )
-
-        # 23% of cost (>2x cost-to-revenue): flagged to verify unit cost before treating as margin loss
-        low = below("bc-23", 23)
-        self.assertEqual(low.section, "pricing")
-        self.assertEqual(low.badge, "Verify unit cost")
-        self.assertIn("unit cost", (low.ask or "").lower())
-        self.assertEqual(low.state, "open")
-
-        # 12% of cost (>5x cost-to-revenue, exceeds COST_WRONG_TIMES): suspect amount suppressed + uncertain state
-        extreme = below("bc-12", 12)
-        self.assertEqual(extreme.badge, "Verify unit cost")
-        self.assertIsNone(extreme.amount)
-        self.assertEqual(extreme.state, "uncertain")
-        self.assertIn("5x revenue", extreme.ask or "")
-        self.assertNotIn("—", (extreme.line or "") + (extreme.ask or ""))
-
-        # 82% of cost: genuine below-cost margin loss, keeps amount and Below cost badge
-        normal = below("bc-82", 82)
-        self.assertEqual(normal.badge, "Below cost")
-        self.assertIsNotNone(normal.amount)
-        self.assertEqual(normal.state, "open")
-
 
     def test_home_needs_is_the_home_screen_read_ahead_and_its_kept_check_prewarmed(self):
         self.assertIn("home_needs", SCREENS_AHEAD)
@@ -1055,6 +1002,7 @@ class Build(unittest.TestCase):
         }
         old_wait = {
             "kind_of_matter": "wait",
+            "summary": "Waiting for Geri's estimate of the storage temperature",
             "basis_at": (NOW - timedelta(days=150)).isoformat(),
             "due_at": None,
         }
@@ -1063,9 +1011,12 @@ class Build(unittest.TestCase):
             "summary": "Agent reports sync complete",
             "basis_at": (NOW - timedelta(days=1)).isoformat(),
         }
-        self.assertTrue(hn._filtered_reply_matter(old_planner, now=NOW))
+        # owner 12-02: old tasks and waits are kept, never dropped from Home by a fixed day count;
+        # they fold into "Older, maybe done" by the person's learned horizon (needs_rank.place,
+        # operating/tests/test_needs_rank.py, LearnedArrangement below)
+        self.assertFalse(hn._filtered_reply_matter(old_planner, now=NOW))
         self.assertFalse(hn._filtered_reply_matter(future_planner, now=NOW))
-        self.assertTrue(hn._filtered_reply_matter(old_wait, now=NOW))
+        self.assertFalse(hn._filtered_reply_matter(old_wait, now=NOW))
         self.assertTrue(hn._filtered_reply_matter(agent_msg, now=NOW))
 
     def test_qc_holds_never_route_to_production_non_qa_staff_and_route_to_qa(self):
@@ -1433,3 +1384,138 @@ class BroadcastPersonalizationAndNoiseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PricingIsNotAnAsk(unittest.TestCase):
+    """Owner 12-02: pricing findings (below cost, price drops) are Insights alerts, never part of
+    Needs you; the other alerts routed to the reader still are."""
+
+    @staticmethod
+    def _alert(eid, event_type, alert_kind, section=None):
+        return m.BriefingItem(
+            id=eid, rank=1, new_since_visit=False, new_this_generation=False,
+            event_type=event_type, alert_kind=alert_kind, section=section, label="x",
+            subject_label="Crown Grooming", summary="We sold it below cost.",
+            object_id="Customer:bc:1", object_type="Customer", open_url="/account?kind=customer&h=c1",
+            next_action=m.NextAction(rule=event_type, text="Look."))
+
+    def test_no_pricing_finding_reaches_needs_you_whatever_its_kind(self):
+        items = [self._alert("a", "price_below_cost", "margin_loss", "financials"),
+                 self._alert("b", "customer_price_drop", "price_exception"),
+                 self._alert("c", "price_below_typical", "price_exception"),
+                 self._alert("d", "negative_margin", "margin_loss"),
+                 self._alert("e", "margin_erosion", "margin_loss"),
+                 self._alert("g", "customer_demand_drop", "demand_drop")]
+        brief = SimpleNamespace(status="read", items=items, groups=[], refreshing=False,
+                                reading=False, as_of=NOW, checked_on=None)
+        reader = SimpleNamespace(key="o", email="o@petrasoap.com", session=SimpleNamespace(
+            access=None, view_as=False, subject_oid="oid-o", identities=()))
+        backend = SimpleNamespace(briefing=lambda r, since_visit=False: brief)
+        with patch.object(hn, "_reader_broadcast_scopes", return_value={"sales", "purchasing", "qc"}):
+            rows, _part = hn._alerts(backend, reader)
+        self.assertEqual(sorted(r.id for r in rows), ["alert:g"])
+
+
+class LearnedArrangement(unittest.TestCase):
+    """Matters placed by what the person does (operating.needs_rank): every matter lands in one
+    group of the payload, none lost or doubled at any size; a placement read that fails keeps
+    every row, ordered by age, and says so."""
+
+    def _build(self, items, place, *, facts_raise=False, rdr=None, placed_at=NOW - timedelta(minutes=5)):
+        """``place(matter_id)``: the cycle's stored placement of a matter (None: none stored)."""
+        import contextlib
+        from operating import needs_rank as nr
+        for it in items:
+            it.setdefault("owner", "p")
+        store = {"status": "ok", "reason": "", "as_of": NOW, "items": items}
+
+        class Pool:
+            @contextlib.contextmanager
+            def connection(self):
+                yield object()
+
+        def read_places(pg, ids, owners):
+            if facts_raise:
+                raise RuntimeError("standby gone")
+            got = {}
+            for i in ids:
+                p = place(i)
+                if p is not None:
+                    got[i] = nr.StoredPlace(p.group, p.score, p.step, p.reasons, "Asker Name", placed_at)
+            return got, {"p": (3.0, "own")}
+        with patch("operator_api.open_work_tool.store", return_value=store), \
+                patch("operator_api.assist_routes._pool", return_value=Pool()), \
+                patch.object(nr, "read_places", side_effect=read_places), \
+                patch.object(hn, "_et_now", return_value=(NOW, NOW.date())):
+            return hn.build(MockBackend(), rdr or reader(), None)
+
+    def test_a_matter_without_a_stored_place_is_new_only_when_made_since_the_last_ranking(self):
+        from operating import needs_rank as nr
+        new, old, placed = matter(1, days=0), matter(2, days=40), matter(3, days=1)
+        new["basis_at"] = NOW - timedelta(minutes=1)       # after the placement 5 minutes ago
+        got = self._build([new, old, placed], lambda mid: None if mid in (f"{1:024x}", f"{2:024x}") else
+                          nr.Placed("now", 1.0, ["x"], "reply"))
+        rows = {r.matter_id: r for r in got.items + got.older_items if r.id.startswith("matter:")}
+        self.assertEqual(rows[f"{1:024x}"].rank_reasons, ["new since the list was last ranked"])
+        self.assertIsNone(rows[f"{2:024x}"].group)               # by age, and said
+        work = next(p for p in got.parts if p.source == "work")
+        self.assertIn("1 of your items are not ranked by your history yet", work.note)
+        self.assertEqual(work.status, "partial")
+        # none stored at all (the cycle never placed): nothing is called new, all by age, said
+        got = self._build([new, old], lambda mid: None)
+        self.assertTrue(all(r.group is None for r in got.items + got.older_items if r.id.startswith("matter:")))
+        self.assertIn("2 of your items are not ranked", next(p for p in got.parts if p.source == "work").note)
+
+    def test_every_matter_lands_in_one_group_at_any_size(self):
+        from operating import needs_rank as nr
+        groups = ("now", "waiting", "later", "older", "recurring")
+        for n in (1, 10, 60):
+            items = [matter(i, kind="wait" if i % 5 == 1 else "conversation") for i in range(1, n + 1)]
+            ids = {f"{i:024x}": i for i in range(1, n + 1)}
+
+            def place(mid):
+                i = ids[mid]
+                g = "waiting" if i % 5 == 1 else groups[i % 5]
+                return nr.Placed(g, score=float(i), reasons=[f"why {i}"], step="chase" if g == "waiting" else "reply")
+            got = self._build(items, place)
+            seen = [r.matter_id for r in got.items + got.older_items + got.recurring_items + got.later_items
+                    if r.id.startswith("matter:")]
+            self.assertEqual(sorted(seen), sorted(ids), n)          # none lost, none doubled
+            mine = [r for r in got.items + got.older_items + got.recurring_items + got.later_items
+                    if r.id.startswith("matter:")]
+            self.assertTrue(all(r.group for r in mine), n)          # every one placed, none by the age fallback
+            self.assertEqual(next(p for p in got.parts if p.source == "work").status, "ok")
+            self.assertEqual((got.later_total, got.recurring_total), (len(got.later_items), len(got.recurring_items)))
+            now_rows = [r for r in got.items if r.group == "now"]
+            self.assertEqual([r.score for r in now_rows], sorted((r.score for r in now_rows), reverse=True))
+            self.assertTrue(all(r.rank_reasons for r in got.items + got.older_items if r.id.startswith("matter:")))
+            self.assertEqual((got.horizon_days, got.horizon_basis), (3.0, "own"))
+            for r in got.items:
+                if r.group == "waiting":
+                    self.assertTrue(r.action_label.startswith("Chase"), r.action_label)
+
+    def test_a_failed_placement_read_keeps_every_row_and_says_so(self):
+        items = [matter(i, days=i * 40) for i in range(1, 4)]
+        got = self._build(items, lambda mid: None, facts_raise=True)
+        self.assertEqual(sum(r.id.startswith("matter:") for r in got.items + got.older_items), 3)
+        work = next(p for p in got.parts if p.source == "work")
+        self.assertEqual(work.status, "partial")
+        self.assertIn("listed by age", work.note)
+        self.assertEqual(got.status, "partial")
+
+    def test_the_requester_is_never_the_reader_and_comes_from_the_asking_message(self):
+        from operating import needs_rank as nr
+        me = SimpleNamespace(key="vince", display_name="Vince Alton", email="vince@petrasoap.com",
+                             session=SimpleNamespace(access=None, view_as=False, display_name="Vince Alton"))
+        it = matter(1)
+        it["sender"] = "Vince Alton"
+        got = self._build([it], lambda mid: nr.Placed("now", score=1.0, reasons=["x"], step="reply"), rdr=me)
+        self.assertEqual([r.person for r in got.items if r.id.startswith("matter:")], ["Asker Name"])
+
+    def test_a_wait_never_reads_a_person_out_of_a_mail_subject(self):
+        it = matter(1, kind="wait")
+        it.update(subject="Re: URGENT - Please pay OL032 invoices", summary="Re: URGENT - Please pay OL032 invoices",
+                  sender="", note="")
+        row = hn._matter_item(it, reader=reader())
+        self.assertNotEqual(row.person, "Re")
+        self.assertNotIn("Re", row.action_label.split())

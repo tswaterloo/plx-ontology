@@ -20,12 +20,17 @@ export function ExcelExportButton({
 }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  // 12-01 walk: "Export Excel gives no feedback": say the file was saved
+  const [saved, setSaved] = useState(false);
   const run = async () => {
     setBusy(true);
     setProblem("");
+    setSaved(false);
     try {
       const payload = typeof req === "function" ? req() : req;
       await saveExcel(payload, title);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 4000);
     } catch (err) {
       setProblem(plainError(err));
     } finally {
@@ -38,6 +43,7 @@ export function ExcelExportButton({
         <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
         {busy ? "Exporting" : label}
       </button>
+      {saved && <span className="text-[12px] text-ok" role="status">Saved to your downloads</span>}
       {problem && <span className="text-[12px] text-late" role="alert">{problem}</span>}
     </span>
   );

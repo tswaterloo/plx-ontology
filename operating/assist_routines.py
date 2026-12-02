@@ -36,9 +36,19 @@ from operating.crypto import app_seal
 SCHEMA = "assist"
 HORIZON = timedelta(hours=72)
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+FETCH_BATCH_SIZE = 2000
+UPSERT_BATCH_SIZE = 200
+MAX_LAGS_PER_SLOT = 4096
 
 _ACTS = f"""
 SELECT person, kind, at, fields->'records'->>0 AS rec FROM {SCHEMA}.actions
+WHERE at >= %(since)s AND at < %(until)s AND not_human = '' AND person <> '' ORDER BY at"""
+
+
+def _acts_sql() -> str:
+    """Window actions query, opening ``assist.actions.fields`` through ``app_seal.relation``."""
+    return f"""
+SELECT person, kind, at, fields->'records'->>0 AS rec FROM {app_seal.relation(f"{SCHEMA}.actions")}
 WHERE at >= %(since)s AND at < %(until)s AND not_human = '' AND person <> '' ORDER BY at"""
 
 
@@ -77,31 +87,69 @@ def _lag(gap: timedelta, date_only: bool, a: datetime, b: datetime) -> Optional[
 
 def _chains(acts: Sequence[tuple], date_only: Mapping[str, bool]
             ) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """(person, kind, prior kind) -> {"pairs": [(act index, prior index, lag s)], "same_day": n}."""
+    """(person, kind, prior kind) -> compact summary ``{"acted": set[int], "priors": set[int],
+    "lags": list[float], "same_day": int}``.
+
+    Uses a per-record time-sorted sliding window over ``HORIZON + 1 day`` instead of an
+    unbounded O(K^2) pair materialization so hot records run in bounded memory.
+    """
     by_rec: dict[str, list[int]] = defaultdict(list)
     for i, (_p, _k, _at, rec) in enumerate(acts):
         if rec:
             by_rec[rec].append(i)
+    max_gap = HORIZON + timedelta(days=1)
+    horizon_s = HORIZON.total_seconds()
     out: dict[tuple[str, str, str], dict[str, Any]] = {}
     for idx in by_rec.values():
-        for j in idx:
+        if len(idx) < 2:
+            continue
+        # Ensure ascending timestamp order for the sliding window (already true for SQL ORDER BY at).
+        idx.sort(key=lambda k: acts[k][2])
+        n_idx = len(idx)
+        left = 0
+        for j_pos in range(n_idx):
+            j = idx[j_pos]
             person, kind, at, _r = acts[j]
-            for i in idx:
-                if i == j:
+            while left < j_pos and at - acts[idx[left]][2] > max_gap:
+                left += 1
+            right = j_pos
+            while right + 1 < n_idx and acts[idx[right + 1]][2] == at:
+                right += 1
+            dated_kind = date_only.get(kind, False)
+            at_date = _u(at).date()
+            for i_pos in range(left, right + 1):
+                if i_pos == j_pos:
                     continue
+                i = idx[i_pos]
                 _p2, kind0, at0, _r0 = acts[i]
                 if kind0 == kind and _p2 == person:
                     continue            # the person's own repeat is not a trigger
-                if not at0 <= at or at - at0 > HORIZON + timedelta(days=1):
+                gap = at - at0
+                if gap < timedelta(0) or gap > max_gap:
                     continue
-                dated = date_only.get(kind, False) or date_only.get(kind0, False)
-                lag = _lag(at - at0, dated, at0, at)
-                slot = out.setdefault((person, kind, kind0), {"pairs": [], "same_day": 0})
+                dated = dated_kind or date_only.get(kind0, False)
+                lag = _lag(gap, dated, at0, at)
+                slot = out.get((person, kind, kind0))
+                if slot is None:
+                    slot = {"acted": set(), "priors": set(), "lags": [], "lag_seen": 0, "same_day": 0}
+                    out[(person, kind, kind0)] = slot
                 if lag is None:
-                    if _u(at).date() == _u(at0).date():
+                    if at_date == _u(at0).date():
                         slot["same_day"] += 1
-                elif lag <= HORIZON.total_seconds() + (86400 if dated else 0):
-                    slot["pairs"].append((j, i, lag))
+                elif lag <= horizon_s + (86400 if dated else 0):
+                    slot["acted"].add(j)
+                    slot["priors"].add(i)
+                    seen = slot["lag_seen"]
+                    slot["lag_seen"] = seen + 1
+                    lags = slot["lags"]
+                    if len(lags) < MAX_LAGS_PER_SLOT:
+                        lags.append(lag)
+                    else:
+                        # Deterministic strided replacement keeps lag percentiles representative
+                        # without unbounded RAM growth on dense records.
+                        pos = seen % MAX_LAGS_PER_SLOT
+                        if (seen // MAX_LAGS_PER_SLOT) % 2 == 0:
+                            lags[pos] = lag
     return out
 
 
@@ -141,13 +189,12 @@ def candidates(acts: Sequence[tuple], since: datetime, until: datetime) -> list[
         if rec:
             kind_total[k] += 1
     for (person, kind, prior), slot in sorted(_chains(acts, date_only).items()):
-        pairs = slot["pairs"]
-        if not pairs and not slot["same_day"]:
+        acted = slot["acted"]
+        priors = slot["priors"]
+        if not acted and not slot["same_day"]:
             continue
-        acted = {j for j, _i, _l in pairs}
-        priors = {i for _j, i, _l in pairs}
         n_person = len(mine[(person, kind)])
-        lags = [l for _j, _i, l in pairs]
+        lags = slot["lags"]
         trigger = {"event": f"act:{prior}", "relation": "chain", "horizon_s": int(HORIZON.total_seconds()),
                    "lag_s": {"p50": _pct(lags, 0.5), "p90": _pct(lags, 0.9)}}
         out.append({"scope": person, "kind": kind, "trigger": trigger,
@@ -158,12 +205,32 @@ def candidates(acts: Sequence[tuple], since: datetime, until: datetime) -> list[
     return out
 
 
-def validation(acts: Sequence[tuple], cand: Mapping[str, Any], since: datetime, until: datetime
-               ) -> dict[str, Any]:
+def _build_validation_index(acts: Sequence[tuple]) -> dict[str, Any]:
+    """Precompute lookup tables once for validating all candidates on the holdout window."""
+    by_pk: dict[tuple[str, str], list[tuple]] = defaultdict(list)
+    prior_fired: dict[str, int] = defaultdict(int)
+    for r in acts:
+        by_pk[(r[0], r[1])].append(r)
+        if r[3]:
+            prior_fired[r[1]] += 1
+    date_only = _date_only(acts)
+    chains = _chains(acts, date_only)
+    return {
+        "by_pk": by_pk,
+        "prior_fired": prior_fired,
+        "chains": chains,
+    }
+
+
+def validation(acts: Sequence[tuple], cand: Mapping[str, Any], since: datetime, until: datetime,
+               *, _index: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """The candidate counted on ``acts`` of the later third [since, until): fired, acted,
     anticipated, acts (the person's acts of that kind)."""
     person, kind, trig = cand["scope"], cand["kind"], cand["trigger"]
-    mine = [r for r in acts if r[0] == person and r[1] == kind]
+    if _index is not None:
+        mine = _index["by_pk"].get((person, kind), ())
+    else:
+        mine = [r for r in acts if r[0] == person and r[1] == kind]
     base = {"since": since.isoformat(), "until": until.isoformat(), "acts": len(mine)}
     if trig["relation"] == "clock":
         wd = WEEKDAYS.index(trig["weekday"])
@@ -177,11 +244,16 @@ def validation(acts: Sequence[tuple], cand: Mapping[str, Any], since: datetime, 
         return {**base, "fired": len(days), "acted": len(hit),
                 "anticipated": sum(1 for r in mine if _u(r[2]).weekday() == wd)}
     prior = trig["event"].split(":", 1)[1]
-    date_only = _date_only(acts)
-    slot = _chains(acts, date_only).get((person, kind, prior), {"pairs": []})
-    fired = sum(1 for r in acts if r[1] == prior and r[3])
-    return {**base, "fired": fired, "acted": len({i for _j, i, _l in slot["pairs"]}),
-            "anticipated": len({j for j, _i, _l in slot["pairs"]})}
+    if _index is not None:
+        slot = _index["chains"].get((person, kind, prior))
+        fired = int(_index["prior_fired"].get(prior, 0))
+    else:
+        date_only = _date_only(acts)
+        slot = _chains(acts, date_only).get((person, kind, prior))
+        fired = sum(1 for r in acts if r[1] == prior and r[3])
+    acted = len(slot["priors"]) if slot else 0
+    anticipated = len(slot["acted"]) if slot else 0
+    return {**base, "fired": fired, "acted": acted, "anticipated": anticipated}
 
 
 _UPSERT = f"""
@@ -193,25 +265,61 @@ ON CONFLICT (routine_id) DO UPDATE SET mined = EXCLUDED.mined, validated = EXCLU
   updated_at = now() WHERE {SCHEMA}.routines.status = 'candidate'"""
 
 
+def _iter_batches(cur: Any, batch_size: int = FETCH_BATCH_SIZE):
+    """Stream rows from a DB cursor in bounded batches, falling back to fetchall for mocks."""
+    if hasattr(cur, "fetchmany"):
+        while True:
+            batch = cur.fetchmany(batch_size)
+            if not batch:
+                break
+            yield batch
+    else:
+        rows = cur.fetchall()
+        if rows:
+            yield rows
+
+
 def mine(pg: Any, since: datetime, until: datetime) -> dict[str, Any]:
     """Mine [since, until): candidates from the first two thirds, validated on the last; every
-    candidate is stored once (a ``live`` or ``retired`` routine is never overwritten)."""
+    candidate is stored once (a ``live`` or ``retired`` routine is never overwritten).
+
+    Streams action rows in batches, precomputes the holdout index once across all candidates,
+    and upserts in bounded chunks to keep peak memory small.
+    """
     cut = split_at(since, until)
-    rows = pg.execute(_ACTS, {"since": since, "until": until}).fetchall()
-    early = [r for r in rows if r[2] < cut]
-    late = [r for r in rows if r[2] >= cut]
+    early: list[tuple] = []
+    late: list[tuple] = []
+    total_acts = 0
+    cur = pg.execute(_acts_sql(), {"since": since, "until": until})
+    for batch in _iter_batches(cur, FETCH_BATCH_SIZE):
+        for r in batch:
+            total_acts += 1
+            if r[2] < cut:
+                early.append(r)
+            else:
+                late.append(r)
     cands = candidates(early, since, cut)
-    stored = []
+    early.clear()
+    val_index = _build_validation_index(late) if cands else None
+    stored: list[dict[str, Any]] = []
+    clock_count = 0
+    chain_count = 0
     for c in cands:
-        v = validation(late, c, cut, until)
+        if c["trigger"]["relation"] == "clock":
+            clock_count += 1
+        elif c["trigger"]["relation"] == "chain":
+            chain_count += 1
+        v = validation(late, c, cut, until, _index=val_index)
         v["split"] = "by date: first two thirds mined, last third counted"
         c["mined"].update(since=since.isoformat(), until=cut.isoformat())
         stored.append({"routine_id": routine_id(c["scope"], c["kind"], c["trigger"]), **c, "validated": v})
-    if stored:
-        pg.execute(_UPSERT, {"v": json.dumps(stored, default=str)})
-    return {"status": "ok", "acts": len(rows), "candidates": len(stored),
-            "clock": sum(1 for c in cands if c["trigger"]["relation"] == "clock"),
-            "chain": sum(1 for c in cands if c["trigger"]["relation"] == "chain"),
+    late.clear()
+    for start in range(0, len(stored), UPSERT_BATCH_SIZE):
+        chunk = stored[start : start + UPSERT_BATCH_SIZE]
+        pg.execute(_UPSERT, {"v": json.dumps(chunk, default=str)})
+    return {"status": "ok", "acts": total_acts, "candidates": len(stored),
+            "clock": clock_count,
+            "chain": chain_count,
             "split": cut.isoformat()}
 
 
@@ -475,23 +583,40 @@ def write_up(pg: Any, call: Any, routine_ids: Sequence[str]) -> dict[str, int]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """``python3 -m operating.assist_routines mine --since D --until D`` (reads and writes
-    ``assist.*`` only; run it against the box's table after the actions are loaded)."""
+    """``python3 -m operating.assist_routines mine [--days N | --since D --until D]`` (reads and
+    writes ``assist.*`` only; run it against the box's table after the actions are loaded)."""
     import argparse
     import sys
     p = argparse.ArgumentParser(prog="python3 -m operating.assist_routines")
     p.add_argument("command", choices=("mine",))
-    p.add_argument("--since", required=True)
-    p.add_argument("--until", required=True)
+    p.add_argument("--since", default=None)
+    p.add_argument("--until", default=None)
+    p.add_argument("--days", type=int, default=None,
+                   help="Rolling window in days ending at UTC midnight today (avoids shell date subshells)")
     a = p.parse_args(argv)
     import psycopg
+    from operating.crypto import comms
     from operating.pg import config
 
     def when(s: str) -> datetime:
         d = datetime.fromisoformat(s)
-        return d if d.tzinfo else d.replace(tzinfo=__import__("datetime").timezone.utc)
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+    if a.days is not None:
+        if a.days < 1:
+            raise ValueError("--days must be >= 1")
+        today_utc = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        until_dt = when(a.until) if a.until else today_utc
+        since_dt = when(a.since) if a.since else until_dt - timedelta(days=a.days)
+    else:
+        if not a.since or not a.until:
+            p.error("provide either --days N or both --since and --until")
+        since_dt = when(a.since)
+        until_dt = when(a.until)
+
     with psycopg.connect(config.dsn(), autocommit=True) as pg:
-        print(json.dumps(mine(pg, when(a.since), when(a.until)), sort_keys=True))
+        comms.attach(pg)
+        print(json.dumps(mine(pg, since_dt, until_dt), sort_keys=True))
     return 0
 
 

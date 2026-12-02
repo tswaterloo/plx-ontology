@@ -84,8 +84,9 @@ class _Row(tuple):
 class _Rows:
     """The rows of one statement, streamed from a named (server-side) cursor."""
 
-    def __init__(self, cursor: Any) -> None:
+    def __init__(self, cursor: Any, on_close: Any = None) -> None:
         self._cursor = cursor
+        self._on_close = on_close
         names = [c.name for c in cursor.description or ()]
         self._row = type("Row", (_Row,), {"names": {n: i for i, n in enumerate(names)}})
 
@@ -94,7 +95,16 @@ class _Rows:
             for raw in self._cursor:
                 yield self._row(raw)
         finally:
+            self._close()
+
+    def _close(self) -> None:
+        """Close the cursor and tell the connection once (so it can end its transaction)."""
+        try:
             self._cursor.close()
+        finally:
+            done, self._on_close = self._on_close, None
+            if done is not None:
+                done()
 
     def fetchall(self) -> list[_Row]:
         return list(self)
@@ -104,7 +114,7 @@ class _Rows:
             raw = self._cursor.fetchone()
             return None if raw is None else self._row(raw)
         finally:
-            self._cursor.close()
+            self._close()
 
 
 class PgProjection:
@@ -119,19 +129,37 @@ class PgProjection:
         self.conn.read_only = True
         with self.conn.cursor() as cur:
             cur.execute("SET search_path = ontology, public")
+        self.conn.commit()
         self.itersize = itersize
         self._n = 0
+        self._open = 0
         self._lock = threading.Lock()
+
+    def _released(self) -> None:
+        """A statement's cursor is closed: with none left open, end the read transaction. The
+        compute between statements takes minutes, and a connection left idle in a
+        transaction is killed by the role's idle_in_transaction_session_timeout (plx_eval:
+        5 min); an idle connection outside a transaction is not."""
+        with self._lock:
+            self._open -= 1
+            if self._open <= 0:
+                self._open = 0
+                self.conn.commit()
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> _Rows:
         statement = translate(sql)
         with self._lock:
             self._n += 1
+            self._open += 1
             name = f"chunk_{self._n}"
-        cursor = self.conn.cursor(name=name)
-        cursor.itersize = self.itersize
-        cursor.execute(statement, bind(statement, params))
-        return _Rows(cursor)
+        try:
+            cursor = self.conn.cursor(name=name)
+            cursor.itersize = self.itersize
+            cursor.execute(statement, bind(statement, params))
+            return _Rows(cursor, self._released)
+        except BaseException:
+            self._released()
+            raise
 
     def close(self) -> None:
         self.conn.close()

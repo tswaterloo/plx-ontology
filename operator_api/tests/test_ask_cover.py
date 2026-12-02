@@ -527,7 +527,10 @@ class CoverTests(unittest.TestCase):
         self.assertIsNotNone(checking.shadow)
         checking.shadow.join(timeout=2.0)
         self.assertEqual(len(bg_called), 1)
-        self.assertEqual(checking.verdict.status, "checked")
+        # nothing was checked before the answer was shown: never said "checked" (12-02: a
+        # background pass showed "Verified ... (0 s)"); the pass still runs, logged
+        self.assertEqual(checking.verdict.status, "not_checked")
+        self.assertIn("after the answer", checking.verdict.why)
         self.assertEqual(checking.verdict.seconds, 0.0)
         self.assertNotIn("check", [k for k, _ in emitted])
 

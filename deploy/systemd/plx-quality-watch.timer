@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX nightly quality watch, 04:35 ET (after the question bank's truth refresh)
+
+[Timer]
+OnCalendar=*-*-* 04:35:00 America/New_York
+RandomizedDelaySec=300
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -21,7 +21,8 @@
     ], "timeout_seconds": 600, "measured_seconds": 221.1},
     {"name": "evals-tests-1", "paths": ["tools/gate-checks.json"], "command": "python3 -m unittest", "modules": [
       "evals.tests.test_baseline",
-      "evals.qbank.tests.test_qbank"
+      "evals.qbank.tests.test_qbank",
+      "evals.watch.tests.test_watch"
     ], "timeout_seconds": 600, "measured_seconds": 34.3},
     {"name": "evals-tests-2", "paths": ["tools/gate-checks.json"], "command": "python3 -m unittest", "modules": [
       "tests.test_eval_dev_baseline"
@@ -99,6 +100,7 @@
       "tests.test_investigate_landed_cost",
       "tests.test_landed_cost_bc_root",
       "tests.test_purchasing_po_prices",
+      "operator_api.tests.test_po_lifecycle_routes",
       "tests.test_investigate_order_margin",
       "tests.test_investigate_sage_order_margin",
       "tests.test_commercial_chain",
@@ -505,6 +507,7 @@
     {"name": "app-browser", "paths": ["app/"], "command": "cd app && PATH=${PLX_NODE_BIN:-/data/tools/node22/bin}:$PATH PLAYWRIGHT_BROWSERS_PATH=/data/tools/pw-browsers PLX_API_PYTHON=${PLX_API_PYTHON:-/data/venv/bin/python3} npx playwright test e2e/usability.spec.ts", "timeout_seconds": 1500, "measured_seconds": 607.0}
   ],
   "excluded": {
-    "tests.test_injection_eval": "needs the optional reportlab, absent from the keyless gate VM; main-ci installs it and runs the module daily"
+    "tests.test_injection_eval": "needs the optional reportlab, absent from the keyless gate VM; main-ci installs it and runs the module daily",
+    "operating.tests.test_purchasing_events": "starts the mail parity fixture's Postgres cluster like test_assist_readings (not in the gate list either); selected by affected tests and run by main-ci"
   }
 }

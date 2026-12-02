@@ -9,11 +9,32 @@ or unconfigured system fails closed to ``(None, None)``.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
+import re
 import sqlite3
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote, urlsplit
+
+
+@dataclass(frozen=True)
+class LinkReader:
+    """Who a link is for. Outlook web opens a message only in the mailbox that holds that copy
+    (``ItemID`` links are per mailbox), so a link to another person's copy is dead for this
+    reader: ``mailboxes`` are the reader's own mailbox ids (Entra object ids, lower case);
+    ``find_copies(handles, mailboxes)`` maps a message handle to the handle of the same
+    message (its internet message id) in one of those mailboxes, where the reader has one.
+
+    Teams opens a chat or channel message only for the conversation's members, so with a reader
+    a Teams message is linked only when one of ``mailboxes`` is among the members the capture
+    read for its conversation; ``teams_unlinked`` is filled by ``resolve_external_links_batch``
+    with why each other Teams message got no link (``no_link_reason`` says it)."""
+    mailboxes: frozenset[str]
+    find_copies: Optional[Callable[[Sequence[str], frozenset[str]], Mapping[str, str]]] = None
+    teams_unlinked: dict[str, str] = field(default_factory=dict, compare=False, hash=False, repr=False)
 
 
 _BC_ENTITY_TO_TYPE: dict[str, str] = {
@@ -30,12 +51,22 @@ _BC_ENTITY_TO_TYPE: dict[str, str] = {
     "sales_invoices": "SalesInvoice",
     "sales_invoice_lines": "SalesInvoice",
     "salesquotes": "Quote",
+    "sales_quotes": "Quote",
     "quotes": "Quote",
     "items": "Product",
     "products": "Product",
     "vendors": "Supplier",
     "suppliers": "Supplier",
     "customers": "Customer",
+}
+
+_BC_TYPE_ALIASES: dict[str, str] = {
+    "SalesQuote": "Quote",
+    "Vendor": "Supplier",
+    "Item": "Product",
+    "PurchaseOrderLine": "PurchaseOrder",
+    "SalesOrderLine": "SalesOrder",
+    "SalesInvoiceLine": "SalesInvoice",
 }
 
 _FIELD_URL_KEYS = (
@@ -45,11 +76,14 @@ _FIELD_URL_KEYS = (
     "web_link",
     "webUrl",
     "webLink",
+    "portal_url",
+    "mc_url",
     "row.original_url",
     "row.web_url",
     "row.web_link",
     "row.webUrl",
     "row.webLink",
+    "row.portal_url",
 )
 
 _NUMBER_FIELD_KEYS = (
@@ -57,16 +91,30 @@ _NUMBER_FIELD_KEYS = (
     "no",
     "po_number",
     "so_number",
+    "order_number",
     "invoice_number",
+    "quote_number",
     "document_number",
     "code",
     "vendor_code",
+    "vendor_no",
+    "supplier_code",
     "customer_code",
+    "customer_no",
+    "buy_from_vendor_no",
+    "sell_to_customer_no",
     "item_no",
+    "item_code",
     "sku",
     "row.number",
     "row.no",
+    "row.po_number",
+    "row.so_number",
+    "row.order_number",
+    "row.invoice_number",
+    "row.quote_number",
     "row.document_number",
+    "row.code",
 )
 
 
@@ -82,6 +130,23 @@ def _safe_https(value: Any) -> Optional[str]:
     return cleaned
 
 
+def _is_short_ref(handle: str) -> bool:
+    """True for session-scoped short refs (``<scheme>://r.<10 base32>``) which cannot be
+    looked up directly in capture stores without prior expansion."""
+    if "://r." not in handle:
+        return False
+    from operating import open_refs
+
+    return open_refs.is_ref(handle)
+
+
+def _is_portal_api_handle(handle: str) -> bool:
+    if not handle.startswith("api://"):
+        return False
+    schema = unquote(handle[len("api://"):].split("/", 1)[0]).split(".", 1)[0]
+    return schema.strip().lower() != "sage"
+
+
 def label_for_external_url(url: str, handle: str = "") -> str:
     """Human action label for a verified external source URL."""
     host = (urlsplit(url).hostname or "").lower()
@@ -89,7 +154,11 @@ def label_for_external_url(url: str, handle: str = "") -> str:
         return "Open in Outlook Calendar"
     if handle.startswith("graph-mail://") or "outlook.office" in host or "outlook.live" in host:
         return "Open in Outlook"
-    if handle.startswith(("teams-chat://", "teams-channel://")) or "teams.microsoft.com" in host:
+    if (
+        handle.startswith(("teams-chat://", "teams-channel://"))
+        or host.endswith("teams.microsoft.com")
+        or host.endswith("teams.cloud.microsoft")
+    ):
         return "Open in Teams"
     if handle.startswith("sharepoint://") or host.endswith(".sharepoint.com"):
         if "-my.sharepoint.com" in host:
@@ -97,6 +166,12 @@ def label_for_external_url(url: str, handle: str = "") -> str:
         return "Open in SharePoint"
     if handle.startswith("bc://") or "businesscentral.dynamics.com" in host:
         return "Open in Business Central"
+    if handle.startswith("portal://") or _is_portal_api_handle(handle):
+        return "Open in Portal"
+    if handle.startswith(("mc://", "mission-control://")):
+        return "Open in Mission Control"
+    if handle.startswith("planner-task://") or host.endswith(("tasks.office.com", "planner.cloud.microsoft")):
+        return "Open in Planner"
     return "Open original"
 
 
@@ -124,11 +199,27 @@ def _open_ro(path: Path) -> Optional[sqlite3.Connection]:
     if not path.is_file():
         return None
     try:
+        if path.stat().st_size == 0:
+            return None
+    except OSError:
+        return None
+    try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
         conn.execute("PRAGMA query_only = ON")
         return conn
     except sqlite3.Error:
         return None
+
+
+def _open_capture_store(base: Path, subdir: str) -> Optional[sqlite3.Connection]:
+    """Open the live capture SQLite store for ``subdir``, preferring non-empty
+    ``capture.db`` and falling back to non-empty ``capture.sqlite``."""
+    folder = base / subdir
+    for filename in ("capture.db", "capture.sqlite"):
+        conn = _open_ro(folder / filename)
+        if conn is not None:
+            return conn
+    return None
 
 
 def _split_version(handle: str, scheme: str) -> tuple[str, str]:
@@ -144,34 +235,63 @@ def _split_version(handle: str, scheme: str) -> tuple[str, str]:
 
 def _mail_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     base, path_no_ver = _split_version(handle, "graph-mail://")
+    url_expr = (
+        "COALESCE("
+        "json_extract(record, '$.original_url'), "
+        "json_extract(record, '$.web_link'), "
+        "json_extract(record, '$.webLink'))"
+    )
     row = conn.execute(
-        "SELECT json_extract(record, '$.original_url') FROM messages "
-        "WHERE l1_handle = ? LIMIT 1",
+        f"SELECT {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
         (base,),
     ).fetchone()
     if row and row[0]:
         return _safe_https(row[0])
-    if "/" not in path_no_ver:
-        return None
-    mailbox_raw, msg_raw = path_no_ver.split("/", 1)
-    mailbox = unquote(mailbox_raw)
-    msg_id = unquote(msg_raw)
-    row = conn.execute(
-        "SELECT json_extract(record, '$.original_url') FROM messages "
-        "WHERE mailbox_id = ? AND message_id = ? "
-        "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
-        (mailbox, msg_id),
-    ).fetchone()
-    if row and row[0]:
-        return _safe_https(row[0])
+    if "/" in path_no_ver:
+        mailbox_raw, msg_raw = path_no_ver.split("/", 1)
+        mailbox = unquote(mailbox_raw)
+        msg_id = unquote(msg_raw)
+        msg_candidates = [msg_id] if msg_id == msg_raw else [msg_id, msg_raw]
+        placeholders = ",".join("?" for _ in msg_candidates)
+        row = conn.execute(
+            f"SELECT {url_expr} FROM messages "
+            f"WHERE mailbox_id = ? AND message_id IN ({placeholders}) "
+            "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
+            [mailbox, *msg_candidates],
+        ).fetchone()
+        if row and row[0]:
+            return _safe_https(row[0])
+    # Attachment handle fallback: resolve parent message_handle from attachments table.
+    if "#attachment=" in handle:
+        try:
+            att_row = conn.execute(
+                "SELECT message_handle FROM attachments WHERE l1_handle = ? LIMIT 1",
+                (handle,),
+            ).fetchone()
+        except sqlite3.Error:
+            att_row = None
+        if att_row and isinstance(att_row[0], str) and att_row[0].startswith("graph-mail://"):
+            parent_base, _ = _split_version(att_row[0], "graph-mail://")
+            if parent_base != base:
+                row = conn.execute(
+                    f"SELECT {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
+                    (parent_base,),
+                ).fetchone()
+                if row and row[0]:
+                    return _safe_https(row[0])
     return None
 
 
 def _sharepoint_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     base, path_no_ver = _split_version(handle, "sharepoint://")
+    url_expr = (
+        "COALESCE("
+        "json_extract(record, '$.original_url'), "
+        "json_extract(record, '$.webUrl'), "
+        "json_extract(record, '$.web_url'))"
+    )
     row = conn.execute(
-        "SELECT json_extract(record, '$.original_url') FROM items "
-        "WHERE l1_handle = ? LIMIT 1",
+        f"SELECT {url_expr} FROM items WHERE l1_handle = ? LIMIT 1",
         (base,),
     ).fetchone()
     if row and row[0]:
@@ -182,7 +302,7 @@ def _sharepoint_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     drive_id = unquote(drive_raw)
     item_id = unquote(item_raw)
     row = conn.execute(
-        "SELECT json_extract(record, '$.original_url') FROM items "
+        f"SELECT {url_expr} FROM items "
         "WHERE drive_id = ? AND item_id = ? "
         "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
         (drive_id, item_id),
@@ -192,12 +312,13 @@ def _sharepoint_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     return None
 
 
-def _teams_path_variants(handle: str, scheme: str) -> tuple[str, str]:
+def _teams_path_variants(handle: str, scheme: str) -> list[str]:
     _, raw_path = _split_version(handle, scheme)
     if "/" not in raw_path:
-        return raw_path, raw_path
+        return [raw_path]
     head, _, msg_id = raw_path.rpartition("/")
     norm_segs: list[str] = []
+    unq_segs: list[str] = []
     for seg in head.split("/"):
         decoded = seg
         for _ in range(2):
@@ -206,8 +327,14 @@ def _teams_path_variants(handle: str, scheme: str) -> tuple[str, str]:
                 break
             decoded = nxt
         norm_segs.append(quote(decoded, safe=""))
+        unq_segs.append(decoded)
     canon = "/".join(norm_segs) + "/" + msg_id
-    return canon, raw_path
+    unq = "/".join(unq_segs) + "/" + unquote(msg_id)
+    out: list[str] = []
+    for cand in (canon, raw_path, unq):
+        if cand not in out:
+            out.append(cand)
+    return out
 
 
 def _teams_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
@@ -215,16 +342,65 @@ def _teams_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
         kind, scheme = "teams_chat", "teams-chat://"
     else:
         kind, scheme = "teams_channel", "teams-channel://"
-    canon, raw = _teams_path_variants(handle, scheme)
+    candidates = _teams_path_variants(handle, scheme)
+    placeholders = ",".join("?" for _ in candidates)
+    url_expr = (
+        "COALESCE("
+        "json_extract(payload, '$.row.original_url'), "
+        "json_extract(payload, '$.row.web_url'), "
+        "json_extract(payload, '$.row.webUrl'))"
+    )
     row = conn.execute(
-        "SELECT json_extract(payload, '$.row.original_url') FROM versions "
-        "WHERE kind = ? AND path IN (?, ?) "
+        f"SELECT {url_expr} FROM versions "
+        f"WHERE kind = ? AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
-        (kind, canon, raw),
+        [kind, *candidates],
     ).fetchone()
     if row and row[0]:
         return _safe_https(row[0])
     return None
+
+
+_TEAMS_COPY = "our captured copy of the message opens here"
+
+
+def _teams_outside(conn: sqlite3.Connection, handle: str, ids: frozenset[str]) -> Optional[str]:
+    """Why Teams would not open ``handle`` for the reader whose Entra object ids are ``ids``
+    (Teams opens a message only for its conversation's members), or None when the reader is
+    one of the members the capture read for that conversation (its ``<thread>/conversation``
+    row). A membership the capture did not read, or cut, is never taken as the reader's: the
+    message then opens here as captured, never through a link that may be dead."""
+    import json
+
+    channel = handle.startswith("teams-channel://")
+    kind, scheme = ("teams_channel", "teams-channel://") if channel else ("teams_chat", "teams-chat://")
+    where = "this Teams channel's team" if channel else "this Teams chat"
+    if not ids:
+        return f"Your Teams account is not known here, so Teams may not open {where} for you; {_TEAMS_COPY}."
+    candidates = [p.rpartition("/")[0] + "/conversation"
+                  for p in _teams_path_variants(handle, scheme) if "/" in p]
+    if not candidates:
+        return f"The members of {where} are not known here, so a Teams link may not open for you; {_TEAMS_COPY}."
+    row = conn.execute(
+        "SELECT json_extract(payload, '$.row.participants'), "
+        "json_extract(payload, '$.row.participants_truncated') FROM versions "
+        f"WHERE kind = ? AND path IN ({','.join('?' for _ in candidates)}) "
+        "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+        [kind, *candidates],
+    ).fetchone()
+    try:
+        members = json.loads(row[0]) if row and isinstance(row[0], str) else None
+    except ValueError:
+        members = None
+    found = {str(m.get("id") or "").strip().lower() for m in members
+             if isinstance(m, Mapping)} - {""} if isinstance(members, list) else set()
+    if found & {i.lower() for i in ids}:
+        return None
+    if not found or (row and row[1]):
+        return f"The members of {where} are not known here, so a Teams link may not open for you; {_TEAMS_COPY}."
+    if channel:
+        return f"You are not a member of {where}, so Teams cannot open it for you; {_TEAMS_COPY}."
+    return f"You are not in {where}, so Teams cannot open it for you; {_TEAMS_COPY}."
 
 
 def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
@@ -238,8 +414,14 @@ def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
             if cand not in candidates:
                 candidates.append(cand)
     placeholders = ",".join("?" for _ in candidates)
+    url_expr = (
+        "COALESCE("
+        "json_extract(payload, '$.row.web_link'), "
+        "json_extract(payload, '$.row.webLink'), "
+        "json_extract(payload, '$.row.original_url'))"
+    )
     row = conn.execute(
-        f"SELECT json_extract(payload, '$.row.web_link') FROM versions "
+        f"SELECT {url_expr} FROM versions "
         f"WHERE kind = 'calendar_event' AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         candidates,
@@ -261,7 +443,7 @@ def _bc_url(
     env = os.environ if environ is None else environ
     if not str(env.get("PLX_BC_WEB_URL") or "").strip().startswith("https://"):
         return None
-    rtype = record_type
+    rtype = _BC_TYPE_ALIASES.get(record_type, record_type) if record_type else None
     if not rtype:
         parts = handle[len("bc://"):].split("/")
         if len(parts) >= 3:
@@ -289,26 +471,299 @@ def _bc_url(
     return None
 
 
+def _portal_row(handle: str) -> tuple[Optional[str], Mapping[str, Any]]:
+    """``(table, key)`` of a cited Portal row ``api://public.<table>/<key json>@<version>``;
+    ``(None, {})`` for anything else (never parsed past what the handle states)."""
+    if not _is_portal_api_handle(handle):
+        return None, {}
+    rest = handle[len("api://"):].split("#", 1)[0]
+    relation, _, key_part = rest.partition("/")
+    table = unquote(relation).split(".")[-1].strip().lower() or None
+    key_text = unquote(key_part.rsplit("@", 1)[0]) if key_part else ""
+    try:
+        key = json.loads(key_text) if key_text else {}
+    except ValueError:
+        key = {}
+    return table, key if isinstance(key, Mapping) else {}
+
+
+def _field_value(fields: Optional[Mapping[str, Any]], name: str) -> Optional[str]:
+    """A record field as the record page and the evidence carry it (``name`` or ``row.name``)."""
+    if not isinstance(fields, Mapping):
+        return None
+    for key in (name, f"row.{name}"):
+        val = fields.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, (str, int)) and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def portal_page(handle: str, fields: Optional[Mapping[str, Any]] = None,
+                environ: Optional[Mapping[str, str]] = None,
+                config: Optional[Mapping[str, Any]] = None) -> tuple[Optional[str], str]:
+    """The Portal page of a cited Portal row: ``(url, "")``, else ``(None, why)``. The page is
+    the one ``ontology/source_links.json`` (``systems.portal.pages``) declares for the row's
+    table, filled with the id both Portal databases hold (the handle's key column or the
+    record field the entry names); the base is ``PLX_PORTAL_WEB_URL`` (https). A table with no
+    declared page, a row without its id or an unset base gets no link, never a guessed one."""
+    env = os.environ if environ is None else environ
+    if config is None:
+        from operating import alert_playbooks as ap
+        config = ap.load_links()
+    spec = ((config.get("systems") or {}).get("portal") or {}) if isinstance(config, Mapping) else {}
+    base = _safe_https(env.get(str(spec.get("base_env") or "PLX_PORTAL_WEB_URL")))
+    if not base:
+        return None, "Portal links are not set up on this server; it opens here."
+    table, key = _portal_row(handle)
+    page = (spec.get("pages") or {}).get(table or "")
+    if not isinstance(page, Mapping) or not isinstance(page.get("path"), str):
+        return None, "The Portal has no page of its own for this kind of record; it opens here."
+    if page.get("key"):
+        raw = key.get(page["key"])
+        value = str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else None
+    else:
+        value = _field_value(fields, str(page.get("field") or ""))
+    if not value:
+        return None, ("This Portal record has no id the live Portal shares with the copy read "
+                      "here, so it opens here.")
+    path = page["path"].replace("{value}", quote(value, safe=""))
+    return _safe_https(base.rstrip("/") + path), ""
+
+
+def _portal_url(
+    handle: str,
+    *,
+    fields: Optional[Mapping[str, Any]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """A ``portal://`` path under ``PLX_PORTAL_WEB_URL``, or a cited Portal row's page
+    (``portal_page``)."""
+    if handle.startswith("portal://"):
+        env = os.environ if environ is None else environ
+        base = _safe_https(env.get("PLX_PORTAL_WEB_URL"))
+        _, rel = _split_version(handle, "portal://")
+        rel_clean = rel.strip("/")
+        return _safe_https(f"{base.rstrip('/')}/{rel_clean}") if base and rel_clean else None
+    try:
+        return portal_page(handle, fields, environ)[0]
+    except Exception:  # noqa: BLE001 - logged; the record opens here and no_link_reason says why
+        logging.getLogger(__name__).warning("portal link failed for %s", handle[:80], exc_info=True)
+        return None
+
+
+_MC_TASK_ID = re.compile(r"^TASK-[0-9]+$", re.IGNORECASE)
+
+
+def _mc_tasks_base(environ: Optional[Mapping[str, str]] = None) -> str:
+    """Mission Control's task page base: ``PLX_MC_WEB_URL`` (https) + ``/tasks/`` when set,
+    else MC's own task URL (``operating.mc_digest.MC_TASKS_URL``, the one definition)."""
+    env = os.environ if environ is None else environ
+    base = _safe_https(env.get("PLX_MC_WEB_URL"))
+    if base:
+        return f"{base.rstrip('/')}/tasks/"
+    from operating.mc_digest import MC_TASKS_URL
+
+    return MC_TASKS_URL
+
+
+def _mc_parts(handle: str) -> list[str]:
+    scheme = "mc://" if handle.startswith("mc://") else "mission-control://"
+    _, path_no_ver = _split_version(handle, scheme)
+    parts = [unquote(p) for p in path_no_ver.split("/") if p]
+    if len(parts) >= 3 and parts[0].lower() in ("live", "production", "staging", "sandbox", "dev"):
+        parts = parts[1:]
+    return parts
+
+
+def _mc_captured_task(conn: Optional[sqlite3.Connection], handle: str) -> Optional[str]:
+    """The task an MC approval gate or task event belongs to (its captured ``task_id``),
+    else None."""
+    if conn is None:
+        return None
+    scheme = "mc://" if handle.startswith("mc://") else "mission-control://"
+    _, path = _split_version(handle, scheme)
+    row = conn.execute(
+        "SELECT json_extract(payload, '$.row.task_id') FROM versions "
+        "WHERE path = ? ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+        (path,),
+    ).fetchone()
+    task = str(row[0]).strip() if row and row[0] else ""
+    return task if _MC_TASK_ID.match(task) else None
+
+
+def _mc_url(
+    handle: str,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Optional[str]:
+    """Mission Control's page for a task (``/tasks/TASK-n``); an approval gate or a task
+    event opens on its task's page (its captured ``task_id``). MC has no page of its own
+    known for a project, a bucket or a knowledge item (links seen in real mail and chat are
+    ``/tasks/TASK-n`` and ``/?screen=...`` only): those get no link (never a guessed route)."""
+    parts = _mc_parts(handle)
+    if len(parts) < 2:
+        return None
+    collection, item_id = parts[0].lower(), parts[1]
+    task: Optional[str] = None
+    if collection == "tasks" and _MC_TASK_ID.match(item_id):
+        task = item_id.upper()
+    elif collection in ("approvals", "task_events"):
+        task = _mc_captured_task(conn, handle)
+    if not task:
+        return None
+    return _safe_https(f"{_mc_tasks_base(environ)}{quote(task.upper(), safe='')}")
+
+
+def _mail_mailbox(handle: str) -> str:
+    _, path = _split_version(handle, "graph-mail://")
+    return unquote(path.split("/", 1)[0]).strip().lower()
+
+
+def mailbox_copies(handles: Sequence[str], *, state_dir: Optional[Path]) -> dict[str, tuple[str, str]]:
+    """``{handle: (mailbox address, captured at)}`` for messages (or their attachments) as the
+    mail capture holds them: whose Outlook the copy is in and when it was captured. A handle
+    the capture does not hold is left out."""
+    wanted = [h for h in dict.fromkeys(handles) if isinstance(h, str) and h.startswith("graph-mail://")]
+    if not wanted or state_dir is None:
+        return {}
+    conn = _open_capture_store(Path(state_dir), "mail-capture")
+    if conn is None:
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    try:
+        for h in wanted:
+            base, path = _split_version(h, "graph-mail://")
+            row = conn.execute(
+                "SELECT b.upn, m.recorded_at FROM messages m JOIN mailboxes b USING (mailbox_id) "
+                "WHERE m.l1_handle = ? LIMIT 1", (base,)).fetchone()
+            if row is None and "/" in path:
+                box, msg = path.split("/", 1)
+                row = conn.execute(
+                    "SELECT b.upn, m.recorded_at FROM messages m JOIN mailboxes b USING (mailbox_id) "
+                    "WHERE m.mailbox_id = ? AND m.message_id = ? "
+                    "ORDER BY (m.superseded_at IS NOT NULL) ASC, m.version_id DESC LIMIT 1",
+                    (unquote(box), unquote(msg))).fetchone()
+            if row and row[0]:
+                out[h] = (str(row[0]), str(row[1] or ""))
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning("mailbox copies not read", exc_info=True)
+    finally:
+        conn.close()
+    return out
+
+
+def copy_note(mailbox: str, captured_at: str = "") -> str:
+    """How a message in another person's mailbox opens: as the copy captured from it."""
+    day = ""
+    if captured_at:
+        from datetime import datetime
+        try:
+            day = datetime.fromisoformat(captured_at.replace("Z", "+00:00")).strftime("%-d %b %Y")
+        except ValueError:
+            day = ""
+    when = f", captured {day}" if day else ""
+    return f"Copy from {mailbox}'s Outlook{when}; not in your mailbox. It opens here as captured."
+
+
+def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader] = None,
+                   fields: Optional[Mapping[str, Any]] = None,
+                   copy: Optional[tuple[str, str]] = None) -> str:
+    """Why an item has no link into its original system, in plain words (said, never a dead
+    link). The in-app view still opens it."""
+    h = str(handle or "")
+    if h.startswith("sql://"):
+        # before any system's reason: a calculation over Sage rows is still a calculation
+        return ("A calculation over the records, not a record in another system: it opens here, "
+                "with how the figure was worked out and the records behind it.")
+    if h.startswith("graph-mail://"):
+        if reader is not None and _mail_mailbox(h) not in reader.mailboxes:
+            if copy:
+                return copy_note(*copy)
+            return ("This copy is in another person's mailbox and you have no copy of it, so "
+                    "Outlook cannot open it for you; it opens here as captured.")
+        return "Outlook gave no web link for this message; it opens here."
+    if h.startswith(("mc://", "mission-control://")):
+        return "Mission Control has a page for tasks only; this opens here."
+    if h.startswith("bc://"):
+        return "Business Central links are not set up on this server; it opens here."
+    if (h.startswith("api://") and not _is_portal_api_handle(h)) or system == "Sage":
+        return "Sage 300 has no web page to link to; this is the Sage record as read, opened here."
+    if h.startswith("portal://"):
+        return "Portal links are not set up on this server; it opens here."
+    if _is_portal_api_handle(h):
+        try:
+            return portal_page(h, fields)[1] or "No link into the Portal is known for this record; it opens here."
+        except Exception:  # noqa: BLE001 - the reason stays plain
+            return "Portal links are not set up on this server; it opens here."
+    if h.startswith("doc://"):
+        return "A query result over the records: what it covers and its first rows are shown above; it has no page of its own."
+    if h.startswith("record://"):
+        return "A row as the answer read it, shown above; its record could not be matched to a single page."
+    if h.startswith(("teams-chat://", "teams-channel://")):
+        if reader is not None and h in reader.teams_unlinked:
+            return reader.teams_unlinked[h]
+        return "Teams gave no link for this message; it opens here."
+    if h.startswith("sharepoint://"):
+        return "SharePoint gave no web address for this file; it opens here."
+    return "No link into the original system is known for this item; it opens here."
+
+
+def attachment_names(handles: Sequence[str], *, state_dir: Optional[Path]) -> dict[str, str]:
+    """``{handle: file name}`` for mail attachment handles (``...#attachment=...``), as the
+    mail capture stores each attachment's name; a handle not found there is left out."""
+    wanted = [h for h in dict.fromkeys(handles) if isinstance(h, str) and h.startswith("graph-mail://")
+              and "#attachment=" in h]
+    if not wanted or state_dir is None:
+        return {}
+    conn = _open_capture_store(Path(state_dir), "mail-capture")
+    if conn is None:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for h in wanted:
+            row = conn.execute("SELECT json_extract(metadata, '$.name') FROM attachments "
+                               "WHERE l1_handle = ? LIMIT 1", (h,)).fetchone()
+            if row and isinstance(row[0], str) and row[0].strip():
+                out[h] = row[0].strip()
+    except sqlite3.Error:
+        return out
+    finally:
+        conn.close()
+    return out
+
+
 def resolve_external_links_batch(
     items: Sequence[Mapping[str, Any]],
     *,
     state_dir: Optional[Path] = None,
     environ: Optional[Mapping[str, str]] = None,
+    reader: Optional[LinkReader] = None,
 ) -> dict[str, tuple[str, str]]:
     """Resolve ``{handle: (external_url, external_label)}`` for a batch of handles
-    already returned to this reader. Opens each needed capture SQLite store at most once."""
+    already returned to this reader. Opens each needed capture SQLite store at most once.
+    With ``reader``, a message is linked only through the reader's own copy (``LinkReader``):
+    another mailbox's copy gets no link (``no_link_reason`` says why)."""
     resolved: dict[str, tuple[str, str]] = {}
     mail_handles: list[str] = []
     sp_handles: list[str] = []
     teams_handles: list[str] = []
     cal_handles: list[str] = []
     bc_items: list[tuple[str, Optional[str], Optional[str]]] = []
+    portal_items: list[tuple[str, Any]] = []
+    mc_handles: list[str] = []
 
     for item in items:
         handle = str(item.get("handle") or "").strip()
-        if not handle or handle in resolved:
+        if not handle or handle in resolved or _is_short_ref(handle):
             continue
-        direct_url, direct_label = _url_from_fields(item.get("fields"), handle)
+        # a message's stored link is its own mailbox's, a Teams message's opens for the
+        # conversation's members only: with a reader both are checked below
+        reader_checked = reader is not None and handle.startswith(
+            ("graph-mail://", "teams-chat://", "teams-channel://"))
+        direct_url, direct_label = (None, None) if reader_checked else _url_from_fields(item.get("fields"), handle)
         if direct_url and direct_label:
             resolved[handle] = (direct_url, direct_label)
             continue
@@ -328,15 +783,36 @@ def resolve_external_links_batch(
         elif handle.startswith("bc://"):
             num = item.get("number") or _number_from_fields(item.get("fields"))
             bc_items.append((handle, item.get("record_type"), str(num).strip() if num else None))
+        elif handle.startswith("portal://") or _is_portal_api_handle(handle):
+            portal_items.append((handle, item.get("fields")))
+        elif handle.startswith(("mc://", "mission-control://")):
+            mc_handles.append(handle)
+
+    # the reader's own copy of each message (never another mailbox's: its link is dead here)
+    mail_via: dict[str, str] = {h: h for h in mail_handles}
+    if reader is not None and mail_handles:
+        foreign = [h for h in mail_handles if _mail_mailbox(h) not in reader.mailboxes]
+        copies: Mapping[str, str] = {}
+        if foreign and reader.find_copies is not None and reader.mailboxes:
+            try:
+                copies = reader.find_copies(foreign, reader.mailboxes) or {}
+            except Exception:  # noqa: BLE001 - no copy found: no link, said by no_link_reason
+                copies = {}
+        for h in foreign:
+            copy = copies.get(h)
+            if copy and _mail_mailbox(copy) in reader.mailboxes:
+                mail_via[h] = copy
+            else:
+                mail_via.pop(h, None)
 
     if state_dir is not None:
         base = Path(state_dir)
-        if mail_handles:
-            conn = _open_ro(base / "mail-capture" / "capture.db")
+        if mail_via:
+            conn = _open_capture_store(base, "mail-capture")
             if conn is not None:
                 try:
-                    for h in mail_handles:
-                        url = _mail_url(conn, h)
+                    for h, via in mail_via.items():
+                        url = _mail_url(conn, via)
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
                 except sqlite3.Error:
@@ -344,7 +820,7 @@ def resolve_external_links_batch(
                 finally:
                     conn.close()
         if sp_handles:
-            conn = _open_ro(base / "sharepoint-capture" / "capture.db")
+            conn = _open_capture_store(base, "sharepoint-capture")
             if conn is not None:
                 try:
                     for h in sp_handles:
@@ -356,19 +832,26 @@ def resolve_external_links_batch(
                 finally:
                     conn.close()
         if teams_handles:
-            conn = _open_ro(base / "teams-capture" / "capture.db")
+            conn = _open_capture_store(base, "teams-capture")
             if conn is not None:
                 try:
                     for h in teams_handles:
                         url = _teams_url(conn, h)
+                        if url and reader is not None:
+                            outside = _teams_outside(conn, h, reader.mailboxes)
+                            if outside:
+                                reader.teams_unlinked[h] = outside
+                                continue
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
                 except sqlite3.Error:
-                    pass
+                    # the messages left open here as captured; said in the log, never silently
+                    import logging
+                    logging.getLogger(__name__).warning("teams links unread", exc_info=True)
                 finally:
                     conn.close()
         if cal_handles:
-            conn = _open_ro(base / "meetings-capture" / "capture.db")
+            conn = _open_capture_store(base, "meetings-capture")
             if conn is not None:
                 try:
                     for h in cal_handles:
@@ -385,6 +868,25 @@ def resolve_external_links_batch(
         if url:
             resolved[h] = (url, "Open in Business Central")
 
+    for h, fields in portal_items:
+        url = _portal_url(h, fields=fields, environ=environ)
+        if url:
+            resolved[h] = (url, "Open in Portal")
+
+    if mc_handles:
+        mc_conn = _open_capture_store(Path(state_dir), "mc-capture") if state_dir is not None else None
+        try:
+            for h in mc_handles:
+                try:
+                    url = _mc_url(h, environ=environ, conn=mc_conn)
+                except sqlite3.Error:
+                    url = None
+                if url:
+                    resolved[h] = (url, "Open in Mission Control")
+        finally:
+            if mc_conn is not None:
+                mc_conn.close()
+
     return resolved
 
 
@@ -396,11 +898,13 @@ def resolve_external_link(
     number: Optional[str] = None,
     state_dir: Optional[Path] = None,
     environ: Optional[Mapping[str, str]] = None,
+    reader: Optional[LinkReader] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Resolve ``(external_url, external_label)`` for one authorized handle."""
     got = resolve_external_links_batch(
         [{"handle": handle, "fields": fields, "record_type": record_type, "number": number}],
         state_dir=state_dir,
         environ=environ,
+        reader=reader,
     )
     return got.get(handle, (None, None))

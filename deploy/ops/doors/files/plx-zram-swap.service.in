@@ -1,0 +1,26 @@
+# Installed by deploy/ops/doors/doors.py swap apply (docs/data-protection-doors.md item 2).
+# Swap in compressed memory (zram): a page the kernel swaps out (the API's keys and opened values
+# among them) never reaches a volume or a snapshot, and is gone at power-off. It also replaces a
+# swap file on the IOPS-capped /data2 EBS volume, where every swap-in waited behind the volume's
+# queue (12-01: 3,000 r/s cap, 23 ms reads, API requests 5-14 s): a zram swap-in is microseconds.
+# mem_limit caps the RAM the compressed pages may take.
+[Unit]
+Description=PLX: swap in compressed memory (zram), never on a volume
+DefaultDependencies=no
+Before=swap.target umount.target
+Conflicts=umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe zram num_devices=1
+# sysfs, not zramctl --size: zramctl resets the device first and fails while udev still holds
+# the new device open (seen 12-01)
+ExecStart=/bin/sh -c 'echo zstd > /sys/block/@NAME@/comp_algorithm && echo @SIZE@ > /sys/block/@NAME@/disksize && echo @RAM@ > /sys/block/@NAME@/mem_limit'
+ExecStart=/usr/sbin/mkswap @DEV@
+ExecStart=/usr/sbin/swapon --priority 100 @DEV@
+ExecStop=/usr/sbin/swapoff @DEV@
+ExecStop=/usr/sbin/zramctl --reset @DEV@
+
+[Install]
+WantedBy=swap.target

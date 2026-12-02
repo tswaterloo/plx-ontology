@@ -39,7 +39,7 @@ SQL_TOOL = "plx.sql"
 DOC_TOOL = "plx.read_document"   # a table:true read is a result too (doc://<id>)
 # tools whose results back a typed figure (their text, cells and profiles)
 EVIDENCE_TOOLS = ("plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link", "plx.insight",
-                  "plx.my_work", "plx.my_open_work")
+                  "plx.my_work", "plx.my_open_work", "plx.po_lifecycle", "plx.production")
 
 _REF = re.compile(r"\{\{(.*?)\}\}", re.S)
 _FENCE = re.compile(r"(```.*?(?:```|$))", re.S)

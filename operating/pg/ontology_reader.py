@@ -423,6 +423,19 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
                 "WHERE from_object = ANY(%(owned)s::text[]) UNION ALL "
                 "SELECT * FROM ontology.link_rows WHERE to_object = ANY(%(owned)s::text[]) "
                 "AND NOT from_object = ANY(%(owned)s::text[])) ")
+    skeletons = _LINK_SKELETONS
+    if owned and not typed:
+        # only the skeletons the read links name (12-01: the planner otherwise merge-joined
+        # all 366k skeletons, their text replace()d and parsed, three times per read: 4 s
+        # mean, 97 s at worst on the live API). ``k`` is only ever joined on
+        # ``k.id = l.evidence_id`` with ``l`` in ``lr``: the same rows (measured on the live
+        # primary: 500 objects 25.4-28.3 s -> 0.13-0.16 s, 3,000 objects 30.6-31.0 s ->
+        # 4.7-4.9 s, rows identical). The typed read (a whole link type) is left as it was:
+        # not measured.
+        skeletons = _LINK_SKELETONS.replace(
+            "FROM ontology.link_skeletons) s) x",
+            "FROM ontology.link_skeletons WHERE id IN (SELECT evidence_id FROM lr)) s) x")
+        assert skeletons != _LINK_SKELETONS
     return lead + (
         "SELECT name, markings, gated, MAX(until) FROM ("
         # every row's markings
@@ -433,7 +446,7 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
         "SELECT l.link_type, l.markings, ontology.sq_l9_gated(%(schemes)s::text[], "
         "coalesce(l.evidence_handles, ontology.link_text(l.evidence_id, l.slots, 1, l.ek))), "
         f"{_LINK_END} FROM {rows} l "
-        f"LEFT JOIN ({_LINK_SKELETONS}) k ON k.id = l.evidence_id "
+        f"LEFT JOIN ({skeletons}) k ON k.id = l.evidence_id "
         "WHERE (l.evidence_id IS NOT NULL OR l.evidence_handles IS NOT NULL) "
         "AND (l.evidence_id IS NULL OR k.ok IS NOT TRUE "
         f"OR k.holes <> cardinality(l.slots[1:l.ek]) OR l.link_id = ANY(%(odd)s::text[])){part} "
@@ -441,7 +454,7 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
         "UNION ALL "
         # a plain packed row's gated slot texts
         f"SELECT l.link_type, l.markings, to_json(ARRAY[t.text])::text, {_LINK_END} "
-        f"FROM {rows} l JOIN ({_LINK_SKELETONS}) k ON k.id = l.evidence_id "
+        f"FROM {rows} l JOIN ({skeletons}) k ON k.id = l.evidence_id "
         "AND k.ok AND k.holes = cardinality(l.slots[1:l.ek]) "
         "CROSS JOIN LATERAL unnest(l.slots[1:l.ek]) u(id) "
         "JOIN ontology.link_texts t ON t.id = u.id AND strpos(t.text, '://') > 0 "
@@ -450,7 +463,7 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
         "UNION ALL "
         # a plain packed row's skeleton's gated literals
         f"SELECT l.link_type, l.markings, k.lit, {_LINK_END} "
-        f"FROM {rows} l JOIN ({_LINK_SKELETONS}) k ON k.id = l.evidence_id "
+        f"FROM {rows} l JOIN ({skeletons}) k ON k.id = l.evidence_id "
         "AND k.ok AND k.holes = cardinality(l.slots[1:l.ek]) AND k.lit IS NOT NULL "
         f"WHERE l.evidence_id IS NOT NULL AND NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3) r GROUP BY 1, 2, 3")
 

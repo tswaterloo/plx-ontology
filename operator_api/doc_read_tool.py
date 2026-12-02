@@ -29,7 +29,9 @@ document's outline (its sheets with row counts, pages or slides). Unknown argume
 closed. Evidence: isolated-fixture (``operator_api/tests/test_doc_read_tool.py``)."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import os
 import re
 import threading
@@ -49,17 +51,31 @@ KEEP_SECONDS = 900
 CAPTURED_SUFFIX = ".captured.txt"
 KEEP_DOCS = max(1, int(os.environ.get("PLX_DOC_KEEP_DOCS") or 32))
 KEEP_CHARS = max(100_000, int(os.environ.get("PLX_DOC_KEEP_CHARS") or 64_000_000))
+# Multimodal image viewing caps: resize longest edge to IMAGE_MAX_DIM and re-encode under
+# IMAGE_MAX_BYTES (1.0 MB raw -> ~1.33 MB base64) so visual inspection never bloats context.
+IMAGE_MAX_DIM = 1280
+IMAGE_MAX_BYTES = 1_000_000
+_IMAGE_MIME_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+_NO_OCR_IMAGE_NOTE = "Image attached for visual inspection (no printed text detected by OCR)"
 
 SPEC = {
     "name": NAME,
     "description": (
         "Read one document to the end from its original: every sheet and row of a "
         "workbook (dates shown as dates), every page of a PDF (scanned pages read by OCR), "
-        "a Word file's tables, headers and footers, a deck's slides and notes. Use it when "
-        "plx.open's text is cut or a sheet says truncated, when an attached file's text was "
-        "cut, or when the answer needs rows or pages further in. citation: a sharepoint:// "
-        "or mail-attachment (graph-mail://...#attachment=...&sha256=...) citation from "
-        "plx.search or a file: citation of the person's own file. With no "
+        "captured raster images (.png, .jpg, .jpeg, .webp, .tif, .bmp, .gif) attached for "
+        "direct visual inspection alongside on-demand local OCR, a Word file's tables, "
+        "headers and footers, a deck's slides and notes. "
+        "Use it when plx.open's text is cut or a sheet says truncated, when an attached "
+        "image has no stored text, when an attached file's text was cut, or when the answer "
+        "needs rows or pages further in. citation: a sharepoint:// or mail-attachment "
+        "(graph-mail://...#attachment=...&sha256=...) citation or short ref from plx.search "
+        "or plx.open, or a file: citation of the person's own file. With no "
         "offset or find: the first part and the outline (sheets with row counts, pages). "
         "offset: the next part (next_offset of the last read); find: the lines holding all "
         "the words (an item code, a name, a PO), each with its offset and sheet or page. "
@@ -141,6 +157,115 @@ def _outline(text: str) -> list[str]:
     found = [m.group(0).strip("[]") for m in re.finditer(
         r"^\[(?:sheet [^\]]*|slide \d+|page \d+|rows[^\]]*)\]", text, re.M)]
     return cut_list(found, 1000).items
+
+
+def _image_mime_from_magic(data: bytes) -> Optional[str]:
+    for magic, mime in _IMAGE_MIME_MAGIC:
+        if data.startswith(magic):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _image_metadata_text(data: bytes) -> str:
+    """Textual metadata (PNG text chunks, EXIF string tags) inside a raster image so
+    people-exclusion screening checks filename, OCR text, and embedded metadata."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return ""
+    parts: list[str] = []
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            for k, v in (getattr(img, "info", None) or {}).items():
+                if isinstance(v, str) and v.strip():
+                    parts.append(f"{k}: {v.strip()}")
+            exif = img.getexif() if hasattr(img, "getexif") else None
+            if exif:
+                for val in exif.values():
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+                    elif isinstance(val, bytes) and len(val) <= 512:
+                        decoded = val.decode("utf-8", "ignore").strip("\x00 \r\n\t")
+                        if decoded:
+                            parts.append(decoded)
+    except Exception:  # noqa: BLE001 - unreadable metadata never crashes reading
+        return ""
+    return " \n".join(parts)[:8192]
+
+
+def _prepare_image_block(data: bytes, *, max_dim: int = IMAGE_MAX_DIM,
+                         max_bytes: int = IMAGE_MAX_BYTES) -> Optional[dict[str, str]]:
+    """Build a bounded MCP image content block (``{"type": "image", "data", "mimeType"}``)
+    from raster image bytes: EXIF-transposed, capped at ``max_dim`` on the longest side,
+    re-encoded to strip raw EXIF/ancillary chunks, and strictly ``<= max_bytes``. Returns
+    None if the image cannot be decoded or fit safely (never raises)."""
+    if not data:
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        mime = _image_mime_from_magic(data)
+        if mime is not None and len(data) <= max_bytes:
+            return {"type": "image",
+                    "data": base64.b64encode(data).decode("ascii"),
+                    "mimeType": mime}
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as raw:
+            raw.load()
+            try:
+                img = ImageOps.exif_transpose(raw)
+            except Exception:  # noqa: BLE001 - bad EXIF orientation: keep decoded pixels
+                img = raw.copy()
+    except Exception:  # noqa: BLE001 - damaged or unsupported image bytes
+        return None
+    resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info)
+    if max(img.size) > max_dim:
+        img = img.copy()
+        img.thumbnail((max_dim, max_dim), resampling)
+    if has_alpha:
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            encoded = buf.getvalue()
+            if len(encoded) <= max_bytes:
+                return {"type": "image",
+                        "data": base64.b64encode(encoded).decode("ascii"),
+                        "mimeType": "image/png"}
+        except Exception:  # noqa: BLE001 - fall through to RGB JPEG
+            pass
+    try:
+        if has_alpha:
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            rgb = bg
+        else:
+            rgb = img.convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    cur = rgb
+    for _ in range(6):
+        for quality in (85, 75, 60, 45):
+            buf = io.BytesIO()
+            try:
+                cur.save(buf, format="JPEG", quality=quality, optimize=True)
+            except Exception:  # noqa: BLE001
+                return None
+            encoded = buf.getvalue()
+            if len(encoded) <= max_bytes:
+                return {"type": "image",
+                        "data": base64.b64encode(encoded).decode("ascii"),
+                        "mimeType": "image/jpeg"}
+        next_w, next_h = max(1, int(cur.width * 0.75)), max(1, int(cur.height * 0.75))
+        if (next_w, next_h) == cur.size:
+            break
+        cur = cur.resize((next_w, next_h), resampling)
+    return None
 
 
 def _open(backend: Any, reader: Any, citation: str) -> Any:
@@ -398,27 +523,44 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
     key = (str(getattr(reader, "key", "")), hashlib.sha256(data).hexdigest(),
            "" if later is None else hashlib.sha256(
                repr(sorted(later.items())).encode()).hexdigest())
+    is_raster = (not name.endswith(CAPTURED_SUFFIX)) and doc_read.kind_of(data) == "image"
     kept = KEPT.get(key)
     if kept is None:
         try:
             reading = doc_read.read(name, data, ocr_cap=doc_read.REQUEST_OCR_PAGES,
                                     ocr_known=later)
+            text = reading.text
+            about = {"kind": reading.kind, "parts": reading.parts,
+                     "outline": _outline(text), "not_read": reading.unread,
+                     "ocr_pages": reading.ocr_pages, "pending": len(reading.ocr_pending),
+                     "grids": reading.grids, "ocr_numbers": reading.ocr_numbers,
+                     "scans": reading.ocr_total}
+            KEPT.put(key, text, about)
         except doc_read.Unread as why:
-            return _error("unreadable", str(why))
-        text = reading.text
-        about = {"kind": reading.kind, "parts": reading.parts,
-                 "outline": _outline(text), "not_read": reading.unread,
-                 "ocr_pages": reading.ocr_pages, "pending": len(reading.ocr_pending),
-                 "grids": reading.grids, "ocr_numbers": reading.ocr_numbers,
-                 "scans": reading.ocr_total}
-        KEPT.put(key, text, about)
+            if not is_raster:
+                return _error("unreadable", str(why))
+            # A product/packaging photo may hold zero OCR words (or OCR may be unavailable);
+            # keep going so the ACL + exclusion gates still screen it and visual inspection
+            # can still return the bounded MCP image block if the bytes decode cleanly.
+            text = ""
+            about = {"kind": "image", "parts": 1, "outline": [], "not_read": [],
+                     "ocr_pages": 0, "pending": 0, "grids": [], "ocr_numbers": [],
+                     "scans": 0, "ocr_unread": str(why)}
     else:
         text, about = kept
     if about.get("pending") and desk is not None:
         # more scanned pages than one request reads: the rest is read in the background
         about = dict(about, background=ocr_background.start(desk, file_id))
-    # the whole text and the name, before any of it can reach the model
-    withheld = backend._pw_withheld(" \n".join([name, text]), guard)
+    # the whole text, image metadata (if any) and the name (including extension-stripped
+    # stem so addresses glued to ".jpg"/".png" still match), before any of it reaches the model
+    meta_text = _image_metadata_text(data) if is_raster else ""
+    base_name = name[:-len(CAPTURED_SUFFIX)] if name.endswith(CAPTURED_SUFFIX) else name
+    stem = os.path.splitext(base_name)[0]
+    tokenized_stem = re.sub(r"[/\\|;,_]+", " ", stem)
+    screen_parts = [name, stem, tokenized_stem, text]
+    if meta_text:
+        screen_parts.append(meta_text)
+    withheld = backend._pw_withheld(" \n".join(screen_parts), guard)
     if withheld:
         return _error("egress_withheld", withheld.split(":")[0].rstrip(".") + ".")
     captured = name.endswith(CAPTURED_SUFFIX)
@@ -487,6 +629,16 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
                 "complete": page["next_offset"] is None and page["offset"] == 0
                 and not about["not_read"],
                 "content": {"untrusted_text": page["text"]}})
+    if is_raster and (offset is None or offset == 0):
+        image_block = _prepare_image_block(data)
+        if image_block is not None:
+            out["_image_block"] = image_block
+            out["note"] = (_NO_OCR_IMAGE_NOTE if not text.strip()
+                           else "Image attached for visual inspection alongside OCR text.")
+        elif about.get("ocr_unread"):
+            return _error("unreadable", str(about["ocr_unread"]))
+    elif is_raster and about.get("ocr_unread") and not text.strip():
+        return _error("unreadable", str(about["ocr_unread"]))
     return out
 
 

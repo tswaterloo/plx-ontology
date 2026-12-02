@@ -187,39 +187,34 @@ class OwnerReports(unittest.TestCase):
             self.assertEqual(row[5], my.quantize(Decimal("0.01")))
             self.assertEqual(row[6], 12)
 
-            pg.execute("CREATE TABLE records (handle text, type text, fields jsonb)")
-            pg.execute("CREATE TABLE record_links (from_handle text, to_handle text, "
-                       "link_type text)")
+            # the receipts view's rows linked to their PO (po_handle): Sage and FileMaker alike
+            pg.execute("CREATE TABLE receipts (handle text, po_handle text, received_date date, "
+                       "pilot boolean)")
             pg.execute("CREATE TABLE purchase_orders (handle text, supplier text, "
-                       "po_number text, order_date date, status text, source_systems text)")
+                       "po_number text, order_date date, status text, pilot boolean)")
             want = []
             for i in range(10):
                 ordered = today - dt.timedelta(days=200 + i)
                 days = 3 * i
                 pg.execute("INSERT INTO purchase_orders VALUES (%s, 'Acme', %s, %s, 'closed', "
-                           "'sage')", (f"po{i}", f"PO{i}", ordered))
+                           "false)", (f"po{i}", f"PO{i}", ordered))
                 for k, extra in enumerate((0, 5)):   # the first receipt is the one read
-                    pg.execute("INSERT INTO records VALUES (%s, 'Receipt', %s)",
-                               (f"r{i}{k}", '{"received_date": "%s"}'
-                                % (ordered + dt.timedelta(days=days + extra)).isoformat()))
-                    pg.execute("INSERT INTO record_links VALUES (%s, %s, 'Receipt.receives')",
-                               (f"r{i}{k}", f"po{i}"))
+                    pg.execute("INSERT INTO receipts VALUES (%s, %s, %s, false)",
+                               (f"r{i}{k}", f"po{i}", ordered + dt.timedelta(days=days + extra)))
                 want.append(days)
             # one receipt dated before its PO: counted apart, not a lead time
             pg.execute("INSERT INTO purchase_orders VALUES ('pox', 'Acme', 'POX', %s, 'open', "
-                       "'sage')", (today,))
-            # a BC pilot PO and a draft, each with a slow receipt: neither is a lead time
-            for h, status, systems in (("pob", "closed", "bc"), ("pod", "draft", "sage")):
+                       "false)", (today,))
+            # a BC pilot PO and a draft, each with a slow receipt, and a pilot receipt of a
+            # real PO: none is a lead time
+            for h, status, pilot in (("pob", "closed", True), ("pod", "draft", False),
+                                     ("pop", "closed", False)):
                 pg.execute("INSERT INTO purchase_orders VALUES (%s, 'Acme', %s, %s, %s, %s)",
-                           (h, h.upper(), today - dt.timedelta(days=300), status, systems))
-                pg.execute("INSERT INTO records VALUES (%s, 'Receipt', %s)",
-                           (f"r{h}", '{"received_date": "%s"}'
-                            % (today - dt.timedelta(days=10)).isoformat()))
-                pg.execute("INSERT INTO record_links VALUES (%s, %s, 'Receipt.receives')",
-                           (f"r{h}", h))
-            pg.execute("INSERT INTO records VALUES ('rx', 'Receipt', %s)",
-                       ('{"received_date": "%s"}' % (today - dt.timedelta(days=3)).isoformat(),))
-            pg.execute("INSERT INTO record_links VALUES ('rx', 'pox', 'Receipt.receives')")
+                           (h, h.upper(), today - dt.timedelta(days=300), status, pilot))
+                pg.execute("INSERT INTO receipts VALUES (%s, %s, %s, %s)",
+                           (f"r{h}", h, today - dt.timedelta(days=10), h == "pop"))
+            pg.execute("INSERT INTO receipts VALUES ('rx', 'pox', %s, false)",
+                       (today - dt.timedelta(days=3),))
             cur = pg.execute(by_id["supplier_lead_time"].sql)
             cols = [c.name for c in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -1503,7 +1498,7 @@ class TilesUseTheMeasure(unittest.TestCase):
             if tile is None:
                 continue                       # one the checker refuses is left out, never altered
             with self.subTest(name):
-                want, _ = measures.statement(name, by=entry.get("tile_by") or ("month" if entry.get("date") else None),
+                want, _ = ins.tile_statement(name, entry.get("tile_by") or ("month" if entry.get("date") else None),
                                              unchecked=True)
                 self.assertEqual(tile.sql, want)
                 if entry.get("where"):
@@ -1766,7 +1761,7 @@ class FastCopies(unittest.TestCase):
                        "text, ADD COLUMN customers text[], ADD COLUMN suppliers text[]")
             from operating import assist_readings as ar
             from operating.pg import comms_findings as cf
-            for stmt in ar.ddl() + cf.feed_ddl():
+            for stmt in ar.ddl() + ar.several() + cf.feed_ddl():
                 pg.execute(stmt)
             pg.execute("TRUNCATE assist.readings")
             pg.execute(f"CREATE TABLE {s}.teams_messages (created_at timestamptz, sender "

@@ -8,18 +8,21 @@
 // you (worked in place), today's meetings, metrics from the Insights list the server scopes to the
 // reader, late purchase orders, Assist, and any Insights list. Full alerts and late views stay at
 // /?show=alerts|late.
-import { AlignLeft, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, BarChart3, Bell, BookOpen, CalendarDays, Check, ChevronRight, Clock3, Copy, CornerDownLeft, GripVertical, Hash, Inbox as InboxIcon, LayoutGrid, LineChart, Loader2, Mail, MessageSquareText, Minus, Pencil, Percent, Plus, RotateCcw, Search, Send, SlidersHorizontal, Sparkles, Table2, TrendingUp, Workflow, X } from "@/lib/icons";
+import { AlignLeft, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, BarChart3, Bell, BookOpen, CalendarDays, Check, ChevronRight, Clock3, Copy, CornerDownLeft, ExternalLink, GripVertical, Hash, Inbox as InboxIcon, LayoutGrid, LineChart, Loader2, Mail, MessageSquareText, Minus, Pencil, Percent, Plus, RotateCcw, Search, Send, SlidersHorizontal, Sparkles, Table2, TrendingUp, Workflow, X } from "@/lib/icons";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Dialog } from "radix-ui";
-import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, getInsight, getInsights, getLateList, getObjectCore, getSource, runAssistWorkflow, suggest } from "@/lib/api";
+import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, getCurrencyAudit, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
+import { ApiError } from "@/lib/errors";
+import { CurrencyAuditStrip, rateSourceCaption } from "@/components/ui/currency-audit-strip";
+import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit, type CombinedField, type CombinedMonth } from "@/lib/combined-money";
 import { assistItemPortPayload, meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
-import { readableFields } from "../_core/records";
-import type { HomeNeedItem, InsightInfo, InsightList, InsightResult } from "@/lib/types";
+import { MC_TASKS, readableFields } from "../_core/records";
+import type { CurrencyAuditBucketModel, HomeNeedItem, HomeNeeds, InsightInfo, InsightList, InsightResult } from "@/lib/types";
 import type { AssistJob, PreparedItem } from "@/lib/api";
 import { cellText, colLabel } from "@/components/answer-format";
 import { applyChartKindOverride, compatibleChartKinds, extractKpiSummary, pickDefaultCanvasIds, rowsToDrawnChart, type TileChartKind } from "@/components/insights/bento-layout";
@@ -38,16 +41,18 @@ const InsightNewsList = dynamic(() => import("@/components/insights/news").then(
 const CreateInsightModal = dynamic(() => import("@/components/insights/create-insight-modal").then((m) => m.CreateInsightModal));
 const CreateTriggerModal = dynamic(() => import("@/components/insights/create-trigger-modal").then((m) => m.CreateTriggerModal));
 import { ago, at, clock, money, useLoad } from "../(main)/live";
-import { jobTitle, readyCount, useHome, useMe } from "../_core/data";
+import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLead, useHome, useMe } from "../_core/data";
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type Section, type Size } from "./home-modules";
+import { fitLayout, kpiDeltas, monthFigure, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
-import { Inline, Piece, Rich, smooth } from "./parts";
+import { externalOpenLabel, Inline, messageHeading, Piece, Rich, smooth } from "./parts";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
 import { GlassSelect, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "./glass";
 import { CalendarBlank as PhCalendar, ChartBar as PhChart, ChartLineUp as PhTrend, FlowArrow as PhFlow, ShoppingCart as PhCart, Tray as PhTray } from "@/lib/nav-icons";
+import { CardEvidencePanel } from "@/components/card-evidence";
+import { leftOutLines, type LeftOut } from "@/lib/left-out";
 
 type HomeData = ReturnType<typeof useHome>;
 type LayoutApi = ReturnType<typeof useHomeLayout>;
@@ -127,16 +132,38 @@ function customerImpactOf(i: HomeNeedItem): number {
 const lineOf = (i: HomeNeedItem) =>
   cleanNeedCopy(i.line === "Only you can see this." ? i.quote ?? "" : i.line, i.title);
 
-function present(i: HomeNeedItem): { title: string; sub: string } {
-  let sub = lineOf(i);
-  if (i.object_type === "Batch") {
+export function presentNeedItem(i: HomeNeedItem): { title: string; sub: string } {
+  let sub = stripPreparedLead(lineOf(i));
+  const rawTitle = stripPreparedLead(i.title);
+  if (i.object_type === "Batch" && rawTitle) {
     const hold = /quality hold since it was made on ([A-Z][a-z]{2} \d{1,2}, \d{4})/.exec(sub);
     const product = /\((.+)\) is on quality hold/.exec(sub)?.[1];
-    return { title: `Batch ${i.title}`, sub: [product, hold ? `on hold since ${dshort(hold[1])}` : null].filter(Boolean).join(", ") || sub };
+    return { title: `Batch ${rawTitle}`, sub: [product, hold ? `on hold since ${dshort(hold[1])}` : null].filter(Boolean).join(", ") || sub };
   }
-  if (sub.toLowerCase().startsWith(i.title.toLowerCase())) sub = sub.slice(i.title.length).replace(/^[\s,:.-]+/, "");
-  let cleanTitle = cleanLeadingHandle(i.title);
-  let cleanSub = cleanNeedCopy(cleanLeadingHandle(sub, i.kind !== "alert" ? i.person : null), cleanTitle);
+  if (rawTitle && sub.toLowerCase().startsWith(rawTitle.toLowerCase())) {
+    sub = sub.slice(rawTitle.length).replace(/^[\s,:.-]+/, "");
+  }
+  let cleanTitle = stripPreparedLead(cleanLeadingHandle(rawTitle));
+  let cleanSub = stripPreparedLead(cleanNeedCopy(cleanLeadingHandle(sub, i.kind !== "alert" ? i.person : null), cleanTitle));
+  if (!cleanTitle) {
+    const askLine = stripPreparedLead(cleanNeedCopy(i.ask ?? ""));
+    const quoteLine = (cleanNeedCopy(i.quote ?? "") || "")
+      .split("\n")
+      .map((l) => stripPreparedLead(l))
+      .find((l) => l && !/^(hi|hello|hey|thanks|thank you)\b/i.test(l)) ?? "";
+    const firstFact = stripPreparedLead(cleanNeedCopy(i.facts?.[0] ?? ""));
+    const synthesized =
+      askLine ||
+      cleanSub ||
+      quoteLine ||
+      firstFact ||
+      (i.object_type && i.object_id ? `${typeLabel(i.object_type)} ${i.object_id}` : "") ||
+      (i.person ? `Message from ${formatPersonName(i.person)}` : "Action item");
+    cleanTitle = synthesized.length > 90 ? `${synthesized.slice(0, 88).trimEnd()}…` : synthesized;
+    if (cleanSub && cleanSub.toLowerCase() === synthesized.toLowerCase()) {
+      cleanSub = quoteLine && quoteLine.toLowerCase() !== synthesized.toLowerCase() ? quoteLine : "";
+    }
+  }
   if (/^\d{5,}$/.test(cleanTitle)) {
     const orderForMatch = /^Order\s+([A-Z0-9-]+)\s+for\s+(.+?)\s+(lost\b.+|billed\b.+|cost\b.+|is\b.+|has\b.+)$/i.exec(cleanSub);
     if (orderForMatch) {
@@ -150,6 +177,7 @@ function present(i: HomeNeedItem): { title: string; sub: string } {
   }
   return { title: cleanTitle, sub: cleanSub };
 }
+const present = presentNeedItem;
 
 /** Cap pie/donut charts at top 6 slices plus an "Other" bucket so dense lists stay readable. */
 function capPieChart<T extends { kind: string; labels: string[]; series: { values: (number | null)[] }[] }>(
@@ -205,8 +233,6 @@ function Full({ children }: { title?: string; children: React.ReactNode }) {
 }
 
 /* ---------- the desk ---------- */
-const VIEW_AS_HIDDEN_MODS = new Set<ModType>(["kpi", "pulse", "insight"]);
-
 function Desk() {
   const [va, setVa] = useState<ViewingAs | null>(null);
   useEffect(() => {
@@ -215,28 +241,34 @@ function Desk() {
   }, []);
   const h = useHome();
   const me = useMe();
-  const homeDecisionsCount = useMemo(
-    () => h.groups.you.filter((i) => i.object_type !== "Batch").length,
-    [h.groups.you],
-  );
+  const homeDecisionsCount = h.groups.you.length;
   useEffect(() => {
     if (!h.needs.loading && !h.needs.error && h.needs.data) {
       publishHomeDecisions(va?.key ?? "", homeDecisionsCount);
     }
   }, [h.needs.loading, h.needs.error, h.needs.data, va?.key, homeDecisionsCount]);
-  const start = presetFor(me.roles, me.owner);
-  const lay = useHomeLayout(me.who, start);
+  const start = presetFor(me.roles, me.owner, {
+    accessLabel: me.accessLabel,
+    teamLeader: me.teamLeader,
+    canReadFinance: me.canReadFinance,
+    fullRead: me.fullRead,
+  });
+  const insights = useLoad((s) => getInsights(s), [va?.key]);
+  // the start learned from what the person (or the one viewed as) works on; their own saved
+  // arrangement still wins (useHomeLayout)
+  const homeFit = insights.data?.home ?? null;
+  const fitted = useMemo(() => fitLayout(homeFit, start), [homeFit, start]);
+  const lay = useHomeLayout(me.who, start, va ? null : fitted);
   const [editing, setEditing] = useState(false);
   const [gallery, setGallery] = useState(false);
   const [making, setMaking] = useState<{ mode: "measure" | "custom"; prompt: string; chartKind?: CreateInsightChartChoice } | null>(null);
   const [alertTarget, setAlertTarget] = useState<string | null>(null);
   const [drag, setDrag] = useState<string | null>(null);
   const { tell } = useW();
-  const insights = useLoad((s) => (viewingAs() ? (Promise.resolve({ items: [], measures: [] }) as unknown as ReturnType<typeof getInsights>) : getInsights(s)), [va?.key]);
   const catalog = useMemo(() => insights.data?.items ?? [], [insights.data]);
   const measures = useMemo(() => insights.data?.measures ?? [], [insights.data]);
   const visibleMods = useMemo(() => {
-    const base = va ? lay.l.mods.filter((m) => !VIEW_AS_HIDDEN_MODS.has(m.type)) : lay.l.mods;
+    const base = va ? (fitted ? fitted.mods : viewAsHomeMods(catalog, lay.l.mods)) : lay.l.mods;
     if (editing) return base;
     // Balance compact View-As / small-card layouts (1-4 non-Ask cards, e.g. Connie's desk) so
     // rows always fill all 12 grid columns cleanly without a 2-column blank void.
@@ -246,7 +278,7 @@ function Desk() {
       const needsMod = nonAsk.find((m) => m.type === "needs");
       const secOrder = needsMod?.sections ?? SECTIONS;
       const needsGroups: Record<Section, HomeNeedItem[]> = {
-        decisions: h.groups.you.filter((i) => i.object_type !== "Batch"),
+        decisions: h.groups.you,
         holds: h.groups.quality,
         customers: h.groups.customers,
         waiting: h.groups.waiting,
@@ -274,7 +306,7 @@ function Desk() {
     if (!needsMod || needsMod.cols || needsMod.h) return base;
     const secOrder = needsMod.sections ?? SECTIONS;
     const needsGroups: Record<Section, HomeNeedItem[]> = {
-      decisions: h.groups.you.filter((i) => i.object_type !== "Batch"),
+      decisions: h.groups.you,
       holds: h.groups.quality,
       customers: h.groups.customers,
       waiting: h.groups.waiting,
@@ -307,7 +339,7 @@ function Desk() {
       out.push(m);
     }
     return out;
-  }, [va, lay.l.mods, editing, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
+  }, [va, fitted, catalog, lay.l.mods, editing, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
   const layoutSig = useMemo(
     () => visibleMods.map((m) => `${m.key}:${m.size}:${m.cols ?? ""}:${m.h ?? ""}`).join("|"),
     [visibleMods],
@@ -377,6 +409,22 @@ function Desk() {
         </div>
       )}
 
+      {((!va && (lay.l.preset === "exec" || lay.l.preset === "finance")) ||
+        visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue")) && (
+        <SafeBoundary label="Dual-currency revenue audit">
+          <HomeCurrencyAuditBanner vaKey={va?.key ?? ""} />
+        </SafeBoundary>
+      )}
+
+      {((!va && (lay.l.preset === "production" || me.roles.some((r) => /prod|sched|mfg|plant|warehouse/i.test(r)))) ||
+        (Boolean(va) &&
+          !visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue") &&
+          visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_batches_produced"))) && (
+        <SafeBoundary label="Production schedule summary">
+          <HomeScheduleBanner vaKey={va?.key ?? ""} />
+        </SafeBoundary>
+      )}
+
       <div ref={grid} className="desk mt-7" data-editing={editing ? "" : undefined}>
         {visibleMods.map((m, i) => (
           <Frame key={m.key} m={m} i={i} n={visibleMods.length} lay={lay} editing={editing} drag={drag} setDrag={setDrag}>
@@ -391,9 +439,9 @@ function Desk() {
           </button>
         )}
       </div>
-      {lay.ready && lay.l.mods.length === 0 && !editing && <p className="t-read mt-6 text-[var(--w-ink-2)]">Home is empty. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={() => setEditing(true)}>Add modules</button> or <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={lay.reset}>go back to the {PRESET_LABEL[lay.l.preset]} default</button>.</p>}
+      {lay.ready && lay.l.mods.length === 0 && !editing && <p className="t-read mt-6 text-[var(--w-ink-2)]">Home is empty. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={() => setEditing(true)}>Add modules</button> or <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={lay.reset}>go back to your starting Home</button>.</p>}
 
-      {editing && <EditBar lay={lay} start={start} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
+      {editing && <EditBar lay={lay} start={start} learned={learnedWhy(homeFit)} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
       {gallery && (
         <Gallery
           open={gallery}
@@ -700,7 +748,7 @@ function Module({ m, h, lay, editing, catalog, onSetAlert, va }: { m: Mod; h: Ho
     case "pulse": return <Card><Pulse m={m} lay={lay} catalog={catalog} onSetAlert={onSetAlert} /></Card>;
     case "kpi": return <Kpi m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} />;
     case "late": return <Card><Late wide={m.size !== "s"} title={m.title} onSetAlert={onSetAlert} /></Card>;
-    case "assist": return <Card><AssistMod h={h} title={m.title} /></Card>;
+    case "assist": return <Card><AssistMod h={h} title={m.title} va={va} /></Card>;
     case "insight": return <Card><InsightList m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} /></Card>;
     case "assist-view": return <Card><AssistViewMod m={m} /></Card>;
     case "workflow": return <Card><WorkflowMod m={m} /></Card>;
@@ -819,9 +867,9 @@ function ModuleQuickActions({ title, alertTitle, onSetAlert }: { title: string; 
         <Bell className="size-3.5" aria-hidden />
       </button>
       <Link
-        href="/assist?tab=switches&create=1"
-        title="Create a custom AI switch"
-        aria-label={`Create a custom AI switch for ${title}`}
+        href="/assist?tab=workflows"
+        title="Make a routine in Assist"
+        aria-label={`Make a routine in Assist for ${title}`}
         className="inline-grid size-6 place-items-center rounded-md text-[var(--w-ink-3)] transition-colors hover:bg-[var(--w-hover)] hover:text-[var(--w-accent)]"
       >
         <SlidersHorizontal className="size-3.5" aria-hidden />
@@ -840,6 +888,12 @@ function Composer({ va }: { va: ViewingAs | null }) {
   const [mode, setMode] = useState<"ask" | "assist">("ask");
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  const field = useRef<HTMLInputElement | null>(null);
+  // picking a tab is picking what to type: the box takes the keys at once (12-01 walk: typed text was lost)
+  const pick = (next: "ask" | "assist") => {
+    setMode(next);
+    requestAnimationFrame(() => field.current?.focus());
+  };
   const readOnlyAssist = Boolean(va) && mode === "assist";
   const go = async () => {
     const t = q.trim(); if (!t || readOnlyAssist) return;
@@ -849,12 +903,12 @@ function Composer({ va }: { va: ViewingAs | null }) {
   };
   return (
     <form onSubmit={(e) => { e.preventDefault(); void go(); }} className="card composer flex flex-wrap items-center gap-2 p-2 sm:flex-nowrap sm:gap-3">
-      <SlideSeg label="What to do" value={mode} onChange={setMode} options={[["ask", "Ask"], ["assist", "Give Assist a job"]] as const} />
+      <SlideSeg label="What to do" value={mode} onChange={pick} options={[["ask", "Ask"], ["assist", "Give Assist a job"]] as const} />
       <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:flex-1">
         <label htmlFor="whome-q" className="sr-only">{mode === "ask" ? "Ask a question" : "Give Assist a job"}</label>
-        <input id="whome-q" name="q" autoComplete="off" value={q} onChange={(e) => setQ(e.target.value)}
+        <input ref={field} id="whome-q" name="q" autoComplete="off" value={q} onChange={(e) => setQ(e.target.value)}
           disabled={readOnlyAssist}
-          placeholder={readOnlyAssist ? "Read-only while viewing as someone else" : mode === "ask" ? "Which POs are late for the Three Ships order?..." : "Chase every PO more than two weeks late..."} className="h-11 min-w-0 flex-1 bg-transparent px-1.5 text-[16px] outline-none placeholder:text-[var(--w-ink-3)] disabled:opacity-60 sm:px-0" />
+          placeholder={readOnlyAssist ? "Read-only while viewing as someone else" : mode === "ask" ? "Ask about an order, a customer, a supplier or a number" : "Describe the job, for example: chase every PO that is late"} className="h-11 min-w-0 flex-1 bg-transparent px-1.5 text-[16px] outline-none placeholder:text-[var(--w-ink-3)] disabled:opacity-60 sm:px-0" />
         <button type="submit" disabled={!q.trim() || busy || readOnlyAssist} title={readOnlyAssist ? "Read-only while viewing as someone else" : undefined} className="btn btn-primary shrink-0">{busy ? "Starting..." : mode === "ask" ? "Ask" : "Start"}<CornerDownLeft className="size-4" /></button>
       </div>
     </form>
@@ -862,6 +916,56 @@ function Composer({ va }: { va: ViewingAs | null }) {
 }
 
 /* ---------- needs you: sections, rows worked in place ---------- */
+/** The groups folded under the list: kept, never dropped, one click to close or snooze each.
+ *  "Older, maybe done": quiet longer than the person usually takes to act, a thread that went on
+ *  without asking them, or a plan that found it handled (each says which). "Recurring and notices":
+ *  a task repeating on different dates, an ask sent by an app or as bulk mail. Waits and tasks not
+ *  due yet are counted. */
+function FoldedNeeds({ data, hide, readOnly, readOnlyTip, act, onOpen, onDone }: {
+  data: HomeNeeds; hide: Set<string>; readOnly: boolean; readOnlyTip: string;
+  act: ReturnType<typeof useNeedActions>; onOpen: (i: HomeNeedItem) => void; onDone: (i: HomeNeedItem) => void;
+}) {
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const later = data.later_total ?? 0;
+  const groups: { key: string; label: string; items: HomeNeedItem[]; note: string }[] = [
+    { key: "older", label: "Older, maybe done", items: (data.older_items ?? []).filter((i) => !hide.has(i.id)),
+      note: data.horizon_days ? `Quiet for longer than the ${Math.max(1, Math.round(data.horizon_days))} days within which ${data.horizon_basis === "own" ? "you" : "most people here"} usually reply, or looks handled.` : "Quiet for a long time, or looks handled." },
+    { key: "recurring", label: "Recurring and notices", items: (data.recurring_items ?? []).filter((i) => !hide.has(i.id)),
+      note: "Tasks that repeat on a schedule, and asks sent by an app or as bulk mail." },
+  ];
+  if (!groups.some((g) => g.items.length) && !later) return null;
+  return (
+    <div className="mt-3 border-t border-[var(--w-line)] pt-1" data-testid="needs-folded">
+      {groups.map((g) => g.items.length ? (
+        <div key={g.key} className="px-2">
+          <button type="button" aria-expanded={!!open[g.key]} onClick={() => setOpen((o) => ({ ...o, [g.key]: !o[g.key] }))}
+            className="flex w-full items-center justify-between px-3 pt-2 pb-1 text-left">
+            <span className="text-[14px] font-semibold text-[var(--w-ink-2)]">{g.label} <span className="num ml-1 font-medium text-[var(--w-ink-3)]">{g.items.length}</span></span>
+            <span className="text-[13px] font-semibold text-[var(--w-accent)]">{open[g.key] ? "Hide" : "Show"}</span>
+          </button>
+          {open[g.key] && <p className="px-3 pb-1 text-[13px] text-[var(--w-ink-3)]">{g.note}</p>}
+          {open[g.key] && (
+            <ul>
+              {g.items.map((i) => (
+                <li key={i.id} data-need={i.id} className="row need group flex items-center gap-3 px-3 py-1.5">
+                  <button type="button" onClick={() => onOpen(i)} className="min-w-0 flex-1 text-left">
+                    <span className="row-title">{present(i).title}</span>
+                    <span className="row-sub">{i.person ? <span className="font-medium text-[var(--w-ink)]">{formatPersonName(i.person)}: </span> : null}{i.rank_reasons?.[0] ?? present(i).sub}</span>
+                  </button>
+                  <span className="age t-meta num shrink-0">{ago(i.basis_at)}</span>
+                  <button type="button" aria-label={`Done: ${present(i).title}`} title={readOnly ? readOnlyTip : "Done"} className="btn btn-quiet btn-sm !px-2" onClick={() => onDone(i)} disabled={readOnly || !!act.busy}><Check className="size-4" /></button>
+                  <button type="button" aria-label={`Tomorrow: ${present(i).title}`} title={readOnly ? readOnlyTip : "Tomorrow"} className="btn btn-quiet btn-sm !px-2" onClick={() => void act.snooze(i)} disabled={readOnly || !!act.busy}><Clock3 className="size-4" /></button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null)}
+      {later > 0 && <p className="px-5 pt-2 pb-1 text-[13px] text-[var(--w-ink-3)]" data-testid="needs-later">{later === 1 ? "1 more is not due yet" : `${later} more are not due yet`}: waits before a nudge is due and tasks due later. They are in Assist.</p>}
+    </div>
+  );
+}
+
 function Ring({ i, done, onDone, disabled }: { i: HomeNeedItem; done: boolean; onDone: () => void; disabled: boolean }) {
   const kind = i.object_type === "Batch" ? "hold" : i.object_type === "Customer" ? "customer" : i.kind === "waiting" ? "waiting" : "decision";
   const color = kind === "hold" ? "var(--w-amber)" : kind === "customer" ? "var(--w-blue)" : kind === "waiting" ? "var(--w-ink-3)" : "var(--w-ink-2)";
@@ -900,21 +1004,9 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
     () => [...h.groups.customers].sort((a, b) => customerImpactOf(b) - customerImpactOf(a)),
     [h.groups.customers],
   );
-  const decisionsSorted = useMemo(() => {
-    const raw = h.groups.you.filter((i) => i.object_type !== "Batch");
-    const rankOf = (i: HomeNeedItem) => (i.kind === "reply" ? 0 : i.kind === "task" ? 1 : 2);
-    return [...raw].sort((a, b) => {
-      const ra = rankOf(a);
-      const rb = rankOf(b);
-      if (ra !== rb) return ra - rb;
-      if (ra === 2) {
-        const ia = customerImpactOf(a);
-        const ib = customerImpactOf(b);
-        if (ia !== ib) return ib - ia;
-      }
-      return 0;
-    });
-  }, [h.groups.you]);
+  // the server's order: what this person acts on first, learned from what they actually reply to
+  // (operating/needs_rank.py); what has gone quiet sits under "Older, maybe done" below, never dropped
+  const decisionsSorted = h.groups.you;
   const groups: Record<Section, HomeNeedItem[]> = { decisions: decisionsSorted, holds: h.groups.quality, customers: customersSorted, waiting: h.groups.waiting };
   const finish = (i: HomeNeedItem) => { if (readOnly) return; setDone((s) => new Set(s).add(i.id)); setTimeout(() => void act.close(i), 420); };
   const total = order.reduce((n, s) => n + groups[s].length, 0);
@@ -959,10 +1051,12 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
     else if (e.key === "Enter" && (e.target as HTMLElement).tagName === "LI") { e.preventDefault(); setOpen(it); }
   };
   const needsBodyRef = useRef<HTMLDivElement | null>(null);
+  const vaFirst = va ? va.name.trim().split(/\s+/)[0] : "";
+  const needsHeading = vaFirst ? `Needs ${vaFirst}` : "Needs you";
   return (
-    <section aria-label={m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : "Needs you")} className="card pb-2 overflow-hidden" onKeyDown={keys}>
+    <section aria-label={m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)} className="card pb-2 overflow-hidden" onKeyDown={keys}>
       <div className="sticky top-0 z-10 flex items-center justify-between bg-[var(--w-canvas)] px-5 pt-4 pb-1.5">
-        <h2 className="t-page flex items-center gap-2.5"><PhTray className={`mod-ico mod-ico-lg ${order.length === 1 && order[0] === "holds" ? "t-quality" : "t-home"}`} weight="duotone" aria-hidden />{m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : "Needs you")}</h2>
+        <h2 className="t-page flex items-center gap-2.5"><PhTray className={`mod-ico mod-ico-lg ${order.length === 1 && order[0] === "holds" ? "t-quality" : "t-home"}`} weight="duotone" aria-hidden />{m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)}</h2>
         <span className="t-meta num">{h.needs.loading ? "" : `${total} open`}</span>
       </div>
       {editing && (
@@ -1008,7 +1102,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
         );
       })()}
       {h.needs.loading && <div className="space-y-2 p-6">{[0, 1, 2, 3, 4].map((k) => <div key={k} className="h-12 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
-      {h.needs.error && <p className="px-6 py-5 text-[15px] text-[var(--w-red)]">What needs you could not be read. <button className="underline" onClick={h.needs.retry}>Try again</button></p>}
+      {h.needs.error && <p className="px-6 py-5 text-[15px] text-[var(--w-red)]">{vaFirst ? `What needs ${vaFirst}` : "What needs you"} could not be read. <button className="underline" onClick={h.needs.retry}>Try again</button></p>}
       <div ref={needsBodyRef} data-lg-glide-host="" className="relative">
         <LiquidGlidePill
           containerRef={needsBodyRef}
@@ -1036,7 +1130,17 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
                 const p = present(i);
                 const gone = done.has(i.id);
                 return (
-                  <li key={i.id} data-need={i.id} tabIndex={0} aria-label={`${p.title}. J and K move, E done, H tomorrow, A hand to Assist, Return opens`} className={`row need group flex items-center gap-3.5 px-3 ${compact ? "py-1.5" : "py-2"} transition-[opacity,transform] duration-300 ${gone ? "translate-x-2 opacity-0" : ""}`}>
+                  <li
+                    key={i.id}
+                    data-need={i.id}
+                    tabIndex={0}
+                    aria-label={`${p.title}. J and K move, E done, H tomorrow, A hand to Assist, Return opens`}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("a,button,input,select")) return;
+                      setOpen(i);
+                    }}
+                    className={`row need group flex cursor-pointer items-center gap-3.5 px-3 ${compact ? "py-1.5" : "py-2"} transition-[opacity,transform] duration-300 ${gone ? "translate-x-2 opacity-0" : ""}`}
+                  >
                     <Ring i={i} done={gone} onDone={() => finish(i)} disabled={readOnly || !!act.busy || gone} />
                     <button type="button" onClick={() => setOpen(i)} className="min-w-0 flex-1 text-left">
                       <span title={p.title.length > 90 ? p.title : undefined} className="row-title">
@@ -1060,7 +1164,10 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
           </div>
         );
       })}
-      {!h.needs.loading && !h.needs.error && total === 0 && <p className="px-6 py-8 text-[15px] text-[var(--w-ink-2)]">Nothing needs you right now.</p>}
+      {!h.needs.loading && !h.needs.error && total === 0 && <p className="px-6 py-8 text-[15px] text-[var(--w-ink-2)]">{vaFirst ? `Nothing needs ${vaFirst} right now.` : "Nothing needs you right now."}</p>}
+      {!h.needs.loading && !h.needs.error && h.needs.data && (
+        <FoldedNeeds data={h.needs.data} hide={done} readOnly={readOnly} readOnlyTip={readOnlyTip} act={act} onOpen={setOpen} onDone={finish} />
+      )}
       </div>
       {total > 0 && !readOnly && <p className="keys-hint px-5 pt-2 pb-3"><kbd>J</kbd><kbd>K</kbd> move <kbd>E</kbd> done <kbd>H</kbd> tomorrow <kbd>A</kbd> hand to Assist <kbd>Return</kbd> open</p>}
       <NeedSheet item={open} onClose={() => setOpen(null)} act={act} openRecord={openRecord} h={h} readOnly={readOnly} />
@@ -1113,7 +1220,10 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
         },
         null,
         {
-          backHref: "/",
+          // the chip's "Meeting" link opens this meeting (12-01 walk: it went to Home)
+          backHref: raw?.object
+            ? `/meetings/brief/${encodeURIComponent(raw.object.type)}/${encodeURIComponent(raw.object.object_id)}`
+            : undefined,
           prefillPrompt: `Prepare a meeting brief for "${m.title}" (${whenText}) with key context, open items, and risks. Keep it structured so we can add sections in chat.`,
           autoSubmit: true,
         },
@@ -1366,6 +1476,15 @@ type Fig = {
   delta: number | null;
   series: number[];
   others: { currency: string; value: number; prev?: { period: string; value: number } | null }[];
+  /** the running month, said beside a finished month's figure ("December so far: …") */
+  sofar?: { period: string; month?: string; parts: { currency: string | null; value: number }[] } | null;
+  /** the month shown and the one before it ("2026-11-01"), as the card chose them */
+  month?: string;
+  prevMonth?: string;
+  /** a measure kept per currency, stated as one total in CAD at each invoice's own rate (lib/combined-money) */
+  combined?: CombinedMonth | null;
+  /** why the combined total is not shown, when it cannot be */
+  combinedNote?: string | null;
 };
 const NUM = (v: unknown) => (typeof v === "number" ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null);
 /** One figure from an Insights result, honestly: a running month is never set against a finished
@@ -1377,30 +1496,17 @@ function figure(item: InsightInfo, r: InsightResult): Fig | null {
     const by = new Map<string, { month: string; value: number }[]>();
     for (const row of r.rows ?? []) { const v = NUM(row[vi]); if (v == null) continue; const cur = ci >= 0 ? String(row[ci] ?? "") : ""; if (ci >= 0 && !cur) continue; by.set(cur, [...(by.get(cur) ?? []), { month: mi >= 0 ? String(row[mi]) : "", value: v }]); }
     if (by.size === 0) return null;
-    const ranked = [...by.entries()]
-      .filter(([, pts]) => pts.length > 0)
-      .map(([cur, pts]) => ({ cur, pts: pts.sort((a, b) => a.month.localeCompare(b.month)) }))
-      .sort((a, b) => Math.abs(b.pts[b.pts.length - 1]?.value ?? 0) - Math.abs(a.pts[a.pts.length - 1]?.value ?? 0));
-    const main = ranked[0];
-    const last = main?.pts.at(-1);
-    if (!main || !last) return null;
-    const before = main.pts.at(-2);
-    const p = monthName(last.month);
+    const mf = monthFigure([...by.entries()].flatMap(([cur, pts]) => pts.map((x) => ({ currency: cur, month: x.month, value: x.value }))), `${curMonth()}-01`);
+    if (!mf) return null;
+    const p = monthName(mf.month);
     return {
-      value: last.value, currency: main.cur || null, period: mi >= 0 ? p.name : "", running: p.running,
-      prev: before ? { period: monthName(before.month).name, value: before.value } : null,
-      delta: before && !p.running && before.value ? ((last.value - before.value) / Math.abs(before.value)) * 100 : null,
-      series: main.pts.slice(-12).map((x) => x.value),
-      others: ranked.slice(1).flatMap((x) => {
-        const tail = x.pts.at(-1);
-        if (!tail) return [];
-        const ob = x.pts.at(-2);
-        return [{
-          currency: x.cur,
-          value: tail.value,
-          prev: ob ? { period: monthName(ob.month).name, value: ob.value } : null,
-        }];
-      }),
+      value: mf.value, currency: mf.currency || null, period: mi >= 0 ? p.name : "", running: mi >= 0 && mf.running,
+      prev: mf.prev ? { period: monthName(mf.prev.month).name, value: mf.prev.value } : null,
+      delta: mf.prev && !mf.running && mf.prev.value ? ((mf.value - mf.prev.value) / Math.abs(mf.prev.value)) * 100 : null,
+      series: mf.series,
+      others: mf.others.map((o) => ({ currency: o.currency, value: o.value, prev: o.prev ? { period: monthName(o.prev.month).name, value: o.prev.value } : null })),
+      month: mi >= 0 ? mf.month : undefined, prevMonth: mf.prev?.month,
+      sofar: mf.sofar && mi >= 0 ? { period: monthName(mf.sofar.month).name, month: mf.sofar.month, parts: mf.sofar.parts.map((x) => ({ currency: x.currency || null, value: x.value })) } : null,
     };
   }
   if (vi >= 0 && mi < 0 && ci < 0) {
@@ -1440,19 +1546,71 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
+/** A chart whose first read is still being stored answers 425 `insight_filling`: said as "updating", never an error. */
+const isFilling = (e: unknown) => e instanceof ApiError && (e.code === "insight_filling" || e.status === 425);
+/** How many times a metric still being prepared is asked again (each ask already waits for it), then it says so. */
+const FILLING_ASKS = 6;
+const FILLING_GAP_MS = 8000;
+
+/** One currency amount as the combined card says it: CAD as CA$ (the card shows two currencies). */
+const sayMoney = (v: number, cur: string) => fmt(v, cur, true);
+
+/** A per-currency month figure as one CAD total at the invoices' own rates, or itself with the reason it is not. */
+function withCombined(f: Fig, field: CombinedField, months: readonly CurrencyAuditBucketModel[] | null): Fig {
+  const none = (why: string): Fig => ({ ...f, combinedNote: why });
+  if (!months) return none("The combined total in CAD is not available now; each currency is shown on its own.");
+  if (!f.month) return f;
+  const c = combinedMonth(field, months, f.month, f.prevMonth ?? null, sayMoney);
+  if (!c) return none("The combined total in CAD is not available for this month; each currency is shown on its own.");
+  const sofar = f.sofar?.month
+    ? (() => { const s = combinedMonth(field, months, f.sofar!.month!, null, sayMoney); return s ? { ...f.sofar!, parts: [{ currency: "CAD", value: s.total }] } : f.sofar; })()
+    : f.sofar;
+  return {
+    ...f, value: c.total, currency: "CAD", combined: c, others: [], series: c.series.length > 1 ? c.series : f.series, sofar,
+    prev: f.prev && c.prevTotal != null ? { period: f.prev.period, value: c.prevTotal } : null,
+    delta: f.running ? null : c.pct,
+  };
+}
+
 function useFigure(id: string | undefined, catalog: InsightInfo[]) {
   const item = catalog.find((x) => x.id === id) ?? null;
+  const vaKey = viewingAs()?.key ?? "";
+  const [filling, setFilling] = useState(0);   // times in a row it was still being prepared
   const r = useLoad(async (s) => {
-    if (!id || viewingAs()) return null;
+    if (!id) return null;
+    const read = async () => {
+      try {
+        const got = await getInsight(id, s);
+        setFilling(0);
+        return got;
+      } catch (e) {
+        if (isFilling(e) && !s.aborted) { setFilling((n) => n + 1); return null; }
+        throw e;
+      }
+    };
     try {
-      return await getInsight(id, s);
-    } catch {
+      return await read();
+    } catch (e) {
+      if (isFilling(e)) throw e;
       const ok = await sleepAbortable(2500, s);
       if (!ok || s.aborted) return null;
-      return getInsight(id, s);
+      return read();
     }
-  }, [id]);
-  return { item, r, f: item && r.data ? figure(item, r.data) : null };
+  }, [id, vaKey]);
+  const retry = r.retry;
+  const asking = filling > 0 && filling < FILLING_ASKS && !r.data;
+  useEffect(() => {
+    if (!asking || r.loading) return;
+    const t = setTimeout(retry, FILLING_GAP_MS);
+    return () => clearTimeout(t);
+  }, [asking, r.loading, retry, filling]);
+  const updating = filling > 0 && !r.data && !r.error;
+  const field = combinedFieldOf(item?.measure?.id);
+  const audit = useCombinedAudit(field != null);
+  const base = item && r.data ? figure(item, r.data) : null;
+  const waiting = field != null && base != null && audit.loading && !audit.data;   // never the CAD-only figure first
+  const f = base && field && !waiting ? withCombined(base, field, audit.data?.months ?? null) : waiting ? null : base;
+  return { item, r, f, updating, stuck: updating && !asking, waiting };
 }
 
 function isAllRedacted(r: InsightResult | null | undefined): boolean {
@@ -1613,7 +1771,7 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
   }, [redacted, m.key, m.insight, catalog]);
   const fallback = useFigure(fallbackId, catalog);
   const active = fallbackId ? fallback : primary;
-  const { item, r, f } = active;
+  const { item, r, f, updating, stuck, waiting } = active;
   const missing = catalog.length > 0 && !item;
   const displayTitle = (!fallbackId && m.title?.trim()) || (item ? short(item.title) : missing ? "Not in your metrics" : "Reading...");
   const tone = toneOf((item as (InsightInfo & { group?: string }) | null)?.group);
@@ -1642,7 +1800,7 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
         </Head>
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
-          {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0)}</span>}
+          {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0 || !!f.combined)}</span>}
         </div>
         <div key={chartKind} className="chart-view-swap">
           {shownChart ? (
@@ -1678,8 +1836,10 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
     );
   }
 
-  const hasDualCur = (f?.others.length ?? 0) > 0;
-  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : "Right now") : missing ? "Pick another metric" : r.error ? "Not available now" : "";
+  const hasDualCur = (f?.others.length ?? 0) > 0 || !!f?.combined;
+  const parts = f?.combined ? combinedParts(f.combined, sayMoney, rateSourceCaption) : null;
+  const leftOutTotal = f?.combined?.leftOut ?? [];
+  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : "Right now") : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
   const prevParts = f?.prev && f.running
     ? [
         `${f.prev.period} ${fmt(f.prev.value, f.currency, hasDualCur)}`,
@@ -1688,8 +1848,11 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
           .map((o) => fmt(o.prev!.value, o.currency, true)),
       ]
     : [];
-  const prev = prevParts.length > 0 ? prevParts.join(" · ") : null;
-  const scope = item?.id === "measure_late_purchase_orders" ? "Leaves out POs held only in Business Central" : null;
+  const sofar = f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur)).join(" · ")}` : null;
+  const prev = prevParts.length > 0 ? prevParts.join(" · ") : sofar;
+  // what the measure leaves out of this figure, in its own words and counts (as the Schedule says it)
+  const leftOut = leftOutLines((r.data as { excluded?: LeftOut[] } | null)?.excluded);
+  const scope = [...leftOut, ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].join(" · ") || null;
   return (
     <KpiFrame tone={tone} kicker={kicker} href={item ? `/insights?i=${encodeURIComponent(item.id)}` : "/insights"}
       pick={editing ? <MetricPick value={fallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
@@ -1699,9 +1862,9 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
           {item && <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
         </div>
       }
-      title={displayTitle} loading={r.loading && !f}
-      figure={f ? fmt(f.value, f.currency, hasDualCur) : "–"} others={f?.others.map((o) => fmt(o.value, o.currency, true)) ?? []}
-      delta={f?.delta ?? null} series={f?.series ?? []} period={period} prev={prev} note={scope} />
+      title={displayTitle} loading={((r.loading || updating) && !f && !stuck) || waiting}
+      figure={f ? fmt(f.value, f.currency, hasDualCur) : "–"} others={f?.combined ? ["total"] : f?.others.map((o) => fmt(o.value, o.currency, true)) ?? []}
+      deltas={f ? kpiDeltas(f) : []} series={f?.series ?? []} period={period} prev={prev} parts={parts} note={scope} />
   );
 }
 function LateKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
@@ -1710,11 +1873,13 @@ function LateKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Layout
   return (
     <KpiFrame tone="purchasing" kicker="Purchasing" href="/?show=late" pick={editing ? <MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={<ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
-      title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} others={[]} delta={null} series={[]}
+      title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} others={[]} deltas={[]} series={[]}
       period="Right now, from the live late list" prev={null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
   );
 }
-function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, others, delta, series, period, prev, note }: { tone: string; kicker: string; href: string; pick: React.ReactNode; controls?: React.ReactNode; title: string; loading: boolean; figure: string; others: string[]; delta: number | null; series: number[]; period: string; prev: string | null; note: string | null }) {
+function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, others, deltas, series, period, prev, parts = null, note }: { tone: string; kicker: string; href: string; pick: React.ReactNode; controls?: React.ReactNode; title: string; loading: boolean; figure: string; others: string[]; deltas: KpiDelta[]; series: number[]; period: string; prev: string | null; parts?: string | null; note: string | null }) {
+  const shown = deltas.filter((d) => Number.isFinite(d.pct));
+  const vs = shown[0]?.vs ?? "";
   return (
     <div className={`card kpi group/kpi relative t-${tone}`}>
       {pick}
@@ -1730,16 +1895,19 @@ function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, 
           <div className="kpi-fig">
             {loading ? <span className="inline-block h-7 w-24 rounded-[8px] bg-[var(--w-well)] align-middle" /> : <span className="num kpi-num">{figure}</span>}
             {!loading && others.map((o) => <span key={o} className="num kpi-other">{o}</span>)}
-            {delta != null && Number.isFinite(delta) && (() => {
-              const rounded = Math.round(delta);
-              if (rounded === 0) return <span className="num delta ml-auto bg-[var(--w-well)] text-[var(--w-ink-3)]">0%</span>;
-              return <span className={`num delta ml-auto ${rounded > 0 ? "up" : "down"}`}>{rounded > 0 ? "+" : "−"}{Math.abs(rounded)}%</span>;
-            })()}
+            {shown.map((d, i) => {
+              const rounded = Math.round(d.pct);
+              const text = `${d.cur ? `${d.cur} ` : ""}${rounded > 0 ? "+" : rounded < 0 ? "−" : ""}${Math.abs(rounded)}%`;
+              const tip = `${d.cur ? `${d.cur}: ` : ""}${rounded > 0 ? "up" : rounded < 0 ? "down" : "no change"} ${Math.abs(rounded)}% ${d.vs}`;
+              const tone = rounded === 0 ? "bg-[var(--w-well)] text-[var(--w-ink-3)]" : rounded > 0 ? "up" : "down";
+              return <span key={`${d.cur}-${i}`} title={tip} data-testid="kpi-delta" className={`num delta ${i === 0 ? "ml-auto" : ""} ${tone}`}>{text}</span>;
+            })}
           </div>
           {(loading || series.length > 1 || note) && (
             <div className="kpi-trend">{loading ? <span className="inline-block h-[40px] w-full rounded-[8px] bg-[var(--w-well)] opacity-60" aria-hidden /> : series.length > 1 ? <Spark vals={series} h={40} w={240} fill /> : <span className="kpi-note">{note}</span>}</div>
           )}
-          <p className="kpi-sub" title={[period, prev].filter(Boolean).join(" · ")}><span>{period}</span>{prev && <span className="kpi-prev"> · {prev}</span>}</p>
+          <p className="kpi-sub" title={[period, vs, prev].filter(Boolean).join(" · ")}><span>{period}</span>{vs && <span className="kpi-prev" data-testid="kpi-vs"> · {vs}</span>}{prev && <span className="kpi-prev"> · {prev}</span>}</p>
+          {parts && !loading && <p className="kpi-parts" data-testid="kpi-parts">{parts}</p>}
         </Link>
       </div>
     </div>
@@ -1945,22 +2113,22 @@ function Pulse({ m, lay, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; catalo
   );
 }
 function MetricRow({ item, catalog, tile, allowHideRedacted = false }: { item: InsightInfo; catalog: InsightInfo[]; tile: boolean; allowHideRedacted?: boolean }) {
-  const { r, f } = useFigure(item.id, catalog);
-  if (allowHideRedacted && !r.loading && !f && isAllRedacted(r.data)) return null;
-  const hasDualCur = (f?.others.length ?? 0) > 0;
+  const { r, f, updating, stuck, waiting } = useFigure(item.id, catalog);
+  if (allowHideRedacted && !r.loading && !f && !waiting && isAllRedacted(r.data)) return null;
+  const hasDualCur = (f?.others.length ?? 0) > 0 || !!f?.combined;
   const prevSummary = f?.prev && f.running
     ? [
         `${f.prev.period}: ${fmt(f.prev.value, f.currency, hasDualCur)}`,
         ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true)),
       ].join(" · ")
-    : null;
-  const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || "Right now" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
+    : f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur)).join(" · ")}` : null;
+  const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || "Right now" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
   return (
     <li>
       <Link href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
         <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span></span>
         <span className="flex flex-col items-end gap-0.5">
-          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur) : "–"}</span>
+          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur) : "–"}{f?.combined && <span className="ml-1 text-[12px] font-medium text-[var(--w-ink-3)]">total</span>}</span>
           {f && f.others.map((o) => (
             <span key={o.currency} className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(o.value, o.currency, true)}</span>
           ))}
@@ -1979,7 +2147,8 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
     return LIST_READABLE_FALLBACK.find((id) => catalog.some((x) => x.id === id)) ?? m.insight;
   }, [m.insight, catalog]);
   const item = catalog.find((x) => x.id === resolvedId) ?? null;
-  const r = useLoad(async (s) => (resolvedId && !viewingAs() && (catalog.length === 0 || !!item) ? getInsight(resolvedId, s) : null), [resolvedId, catalog.length > 0 && !item]);
+  const vaKey = viewingAs()?.key ?? "";
+  const r = useLoad(async (s) => (resolvedId && (catalog.length === 0 || !!item) ? getInsight(resolvedId, s) : null), [resolvedId, vaKey, catalog.length > 0 && !item]);
   const cols = r.data?.columns ?? [];
   const rows = r.data?.rows ?? [];
   const displayTitle = (resolvedId === m.insight && m.title?.trim()) || (item ? short(item.title).replace(/:.*$/, "") : "Saved view");
@@ -2029,10 +2198,7 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
         {item && <More href={`/insights?i=${encodeURIComponent(item.id)}`}>Open</More>}
       </Head>
       {item && /:/.test(item.title) && !m.title && (() => {
-        let sub = item.title.replace(/^[^:]*:\s*/, "");
-        if (item.id === "receivables_to_chase") {
-          sub = sub.replace(/oldest first to act on/i, "largest overdue first");
-        }
+        const sub = item.title.replace(/^[^:]*:\s*/, "");
         return <p className="-mt-2 mb-2 text-[14px] text-[var(--w-ink-3)]">{sub ? sub.charAt(0).toUpperCase() + sub.slice(1) : ""}</p>;
       })()}
       {!r.loading && !r.error && rows.length > 0 && chartOptions.length > 1 && (
@@ -2057,15 +2223,15 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
             <div className="chart-kpi-enter space-y-2 py-2" data-testid={`home-list-kpi-${m.key}`}>
               <div className="flex items-baseline gap-2.5">
                 <span className="num text-[30px] leading-9 font-bold tracking-[-0.025em]">{fmt(kpiFig.value, kpiFig.currency)}</span>
-                {kpiFig.delta != null && Number.isFinite(kpiFig.delta) && (() => {
-                  const rounded = Math.round(kpiFig.delta);
-                  if (rounded === 0) return <span className="num delta bg-[var(--w-well)] text-[var(--w-ink-3)]">0%</span>;
+                {kpiDeltas(kpiFig).map((d, i) => {
+                  const rounded = Math.round(d.pct);
+                  const tone = rounded === 0 ? "bg-[var(--w-well)] text-[var(--w-ink-3)]" : rounded > 0 ? "up" : "down";
                   return (
-                    <span className={`num delta ${rounded > 0 ? "up" : "down"}`}>
-                      {rounded > 0 ? "+" : "−"}{Math.abs(rounded)}%
+                    <span key={`${d.cur}-${i}`} title={d.vs} data-testid="kpi-delta" className={`num delta ${tone}`}>
+                      {d.cur ? `${d.cur} ` : ""}{rounded > 0 ? "+" : rounded < 0 ? "−" : ""}{Math.abs(rounded)}%
                     </span>
                   );
-                })()}
+                })}
               </div>
               {kpiFig.series.length > 1 && (
                 <div className="h-12 w-full text-[var(--w-accent)]">
@@ -2074,17 +2240,24 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
               )}
               <p className="text-[13px] text-[var(--w-ink-3)]">
                 {kpiFig.period ? (kpiFig.running ? `So far in ${kpiFig.period}` : kpiFig.period) : "Latest figure"}
+                {kpiDeltas(kpiFig)[0] ? ` · ${kpiDeltas(kpiFig)[0].vs}` : ""}
               </p>
             </div>
           ) : pick.length > 0 ? (
             <table className="chart-table-enter w-full text-[14.5px] [overflow-wrap:normal]">
               <thead><tr className="border-b border-[var(--w-line)] text-left">{pick.map(({ c }, x) => <th key={c} className={`pb-2 text-[13px] font-medium text-[var(--w-ink-3)] ${x ? "pl-4 text-right" : ""}`}>{colLabel(c)}</th>)}</tr></thead>
               <tbody>
-                {rows.slice(0, m.size === "s" ? 5 : 7).map((row, i) => (
-                  <tr key={i} className="border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0">
-                    {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? money(n, cur) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
-                  </tr>
-                ))}
+                {(() => {
+                  const shownRows = rows.slice(0, m.size === "s" ? 5 : 7);
+                  const hasMixedCurrencies =
+                    curCol >= 0 &&
+                    new Set(shownRows.map((r) => String(r[curCol] ?? "").trim().toUpperCase()).filter(Boolean)).size > 1;
+                  return shownRows.map((row, i) => (
+                    <tr key={i} className="border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0">
+                      {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
+                    </tr>
+                  ));
+                })()}
               </tbody>
             </table>
           ) : null}
@@ -2157,15 +2330,17 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
 }
 
 /* ---------- assist ---------- */
-function AssistMod({ h, title }: { h: HomeData; title?: string }) {
+function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingAs | null }) {
   const working = h.jobs.data?.jobs?.filter((j) => j.status === "running" || j.status === "queued") ?? [];
   const [peek, setPeek] = useState<string | null>(null);
   const job = peek ? h.jobs.data?.jobs?.find((j) => j.job_id === peek) ?? null : null;
   const displayTitle = title?.trim() || "Assist";
+  const vaFirst = va ? va.name.trim().split(/\s+/)[0] : "";
+  const vaPossessive = vaFirst ? (/s$/i.test(vaFirst) ? `${vaFirst}'` : `${vaFirst}'s`) : "your";
   return (
     <div aria-label={displayTitle}>
       <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">Open</More></Head>
-      {!h.jobs.loading && h.ready.length === 0 && working.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing waiting for your approval.</p>}
+      {!h.jobs.loading && h.ready.length === 0 && working.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing waiting for {vaPossessive} approval.</p>}
       <ul className="space-y-1">
         {h.ready.slice(0, 3).map((j) => (
           <li key={j.job_id} className="row -mx-2 px-2 py-2">
@@ -2266,10 +2441,10 @@ function JobPeek({ job, onClose, onJob }: { job: AssistJob | null; onClose: () =
                 {job.checklist.length > 0 && (
                   <section className="well px-5 py-4">
                     <h3 className="t-sec">Check before you approve</h3>
-                    <ul className="mt-3 space-y-2.5">{job.checklist.map((c, k) => <li key={k} className="grid grid-cols-[22px_1fr] gap-3 text-[15px] leading-[23px]"><input type="checkbox" className="check" aria-label={`Checked: ${c.text.slice(0, 60)}`} /><span><Rich text={c.text} className="!text-[15px] !leading-[23px]" /></span></li>)}</ul>
+                    <ul className="mt-3 space-y-2.5">{job.checklist.map((c, k) => <li key={k}><label className="grid cursor-pointer grid-cols-[22px_1fr] gap-3 text-[15px] leading-[23px]"><input type="checkbox" className="check" /><span><Rich text={c.text} className="!text-[15px] !leading-[23px]" /></span></label></li>)}</ul>
                   </section>
                 )}
-                {job.pieces.filter((pc) => pc.status === "prepared").map((pc) => <Piece key={pc.n} job={job} piece={pc} onJob={onJob} onStep={() => {}} />)}
+                {job.pieces.filter((pc) => pc.status === "prepared" || pc.status === "outdated").map((pc) => <Piece key={pc.n} job={job} piece={pc} onJob={onJob} onStep={() => {}} />)}
               </div>
               {pendingPieces.length > 0 && (
                 <div data-testid="job-peek-footer" className="flex items-center justify-between gap-3 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5">
@@ -2299,8 +2474,9 @@ function AssistViewMod({ m }: { m: Mod }) {
   const v = (m.view ?? {}) as { q?: string; sources?: string[]; ages?: string[] };
   const age = (iso: string | null | undefined) => { const hh = iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : 1e9; return hh < 24 ? "Today" : hh < 168 ? "This week" : "Older"; };
   const rows = (items.data?.items ?? []).filter((i) => {
+    if (isEmptyPreparedShell(i)) return false;
     const src = i.channel === "teams" ? "teams" : i.channel === "system" ? "system" : "mail";
-    const text = `${i.subject} ${i.summary ?? ""} ${i.sender}`.toLowerCase();
+    const text = `${itemTitle(i)} ${i.subject} ${i.summary ?? ""} ${i.sender}`.toLowerCase();
     return (!v.q || text.includes(String(v.q).toLowerCase())) && (!v.sources?.length || v.sources.includes(src)) && (!v.ages?.length || v.ages.includes(age(i.created_at)));
   });
   return (
@@ -2310,7 +2486,7 @@ function AssistViewMod({ m }: { m: Mod }) {
       {!items.loading && rows.length === 0 && <p className="text-[14px] text-[var(--w-ink-2)]">Nothing in this view right now.</p>}
       <ul className="divide-y divide-[var(--w-line)]">
         {rows.slice(0, m.size === "s" ? 5 : 8).map((i) => (
-          <li key={i.item_id}><Link href="/assist?tab=tasks" className="row -mx-2 flex items-center gap-3 px-2 py-2"><Who name={i.sender} channel={i.channel === "teams" ? "teams" : i.channel === "system" ? "system" : "mail"} /><span className="min-w-0 flex-1"><span className="row-title">{cleanLeadingHandle((i.kind === "todo" ? i.summary || i.subject : i.subject || i.summary) ?? "")}</span><span className="row-sub">{formatPersonName(i.sender)}</span></span><span className="t-meta num shrink-0">{ago(i.created_at)}</span></Link></li>
+          <li key={i.item_id}><Link href={`/assist?item=${encodeURIComponent(i.item_id)}`} className="row -mx-2 flex items-center gap-3 px-2 py-2"><Who name={i.sender} channel={i.channel === "teams" ? "teams" : i.channel === "system" ? "system" : "mail"} /><span className="min-w-0 flex-1"><span className="row-title">{cleanLeadingHandle(itemTitle(i)) || itemTitle(i)}</span><span className="row-sub">{formatPersonName(i.sender)}</span></span><span className="t-meta num shrink-0">{ago(i.created_at)}</span></Link></li>
         ))}
       </ul>
       {rows.length > 0 && <p className="mt-2 text-[13px] text-[var(--w-ink-3)]">{rows.length} in this view</p>}
@@ -2322,15 +2498,16 @@ function WorkflowMod({ m }: { m: Mod }) {
   const wf = useLoad((s) => (viewingAs() ? (Promise.resolve({ status: "ok", reason: "", workflows: [], templates: [], routines: [] }) as ReturnType<typeof getAssistWorkflows>) : getAssistWorkflows(s)));
   const w = wf.data?.workflows?.find((x) => x.workflow_id === m.workflow) ?? null;
   const [busy, setBusy] = useState(false);
-  const modeLabel = w ? (w.status === "paused" || w.autonomy_mode === "off" ? "Off" : w.autonomy_mode === "auto" ? "Auto" : "Confirm") : "";
+  // Auto is not offered (nothing runs without a confirm): a switch saved as auto reads as Confirm, like the builder
+  const modeLabel = w ? (w.status === "paused" || w.autonomy_mode === "off" ? "Off" : "Confirm") : "";
   return (
     <div>
       <Head title={w?.name || m.title || "Custom switch"} tone="assist" icon={PhFlow}><More href="/assist?tab=switches">Manage switches</More></Head>
       {wf.loading && <div className="h-16 rounded-[10px] bg-[var(--w-well)]" />}
       {!wf.loading && !w && (
         <div className="space-y-2 text-[14px] text-[var(--w-ink-2)]">
-          <p>No switch selected yet. Pin any custom switch from Add to Home or create one in Assist.</p>
-          <Link href="/assist?tab=switches&create=1" className="more-link inline-block">Create a custom switch</Link>
+          <p>No routine picked yet. Pick one of your routines with Add to Home, or make one in Assist.</p>
+          <Link href="/assist?tab=workflows" className="more-link inline-block">Make a routine in Assist</Link>
         </div>
       )}
       {w && (
@@ -2351,11 +2528,17 @@ function WorkflowMod({ m }: { m: Mod }) {
 }
 
 /* ---------- customize: the bar and the gallery ---------- */
-function EditBar({ lay, start, onAdd, onDone }: { lay: LayoutApi; start: Preset; onAdd: () => void; onDone: () => void }) {
+/** Why the starting cards are these: the kinds of record the person worked on, with counts. */
+function learnedWhy(fit: { basis: string; work?: { name: string; records: number }[]; window_days: number } | null): string | null {
+  if (!fit || fit.basis !== "work" || !fit.work?.length) return null;
+  const weeks = Math.round(fit.window_days / 7);
+  return `Your starting cards come from the records you worked on in the last ${weeks} weeks: ${fit.work.map((w) => `${w.name} ${w.records}`).join(", ")}.`;
+}
+function EditBar({ lay, start, learned, onAdd, onDone }: { lay: LayoutApi; start: Preset; learned: string | null; onAdd: () => void; onDone: () => void }) {
   const glass = useGlass<HTMLDivElement>({ bezel: 14, depth: 28, blur: 8, dispersion: 0.12 });
   const bar = (
     <div ref={glass} className="edit-bar glass" role="toolbar" aria-label="Customize Home">
-      <span className="pl-2 text-[15px] font-semibold">Customizing</span>
+      <span className="pl-2 text-[15px] font-semibold" title={learned ?? undefined}>Customizing</span>
       <div className="flex items-center gap-2 text-[14px] text-[var(--w-ink-2)]">
         <span>Start from</span>
         <GlassSelect
@@ -2363,11 +2546,11 @@ function EditBar({ lay, start, onAdd, onDone }: { lay: LayoutApi; start: Preset;
           dropUp
           value={lay.l.preset}
           onChange={(v) => lay.usePreset(v as Preset)}
-          options={PRESETS.map((p) => [p, `${PRESET_LABEL[p]}${p === start ? " (your role)" : ""}`] as const)}
+          options={PRESETS.map((p) => [p, `${PRESET_LABEL[p]}${!learned && p === start ? " (your role)" : ""}`] as const)}
         />
       </div>
       <button type="button" className="btn btn-sm" onClick={onAdd}><Plus className="size-4" />Add</button>
-      <button type="button" className="btn btn-quiet btn-sm" onClick={lay.reset} title={`Go back to the ${PRESET_LABEL[lay.l.preset]} default`}><RotateCcw className="size-4" />Reset</button>
+      <button type="button" className="btn btn-quiet btn-sm" onClick={lay.reset} title="Go back to your starting Home"><RotateCcw className="size-4" />Reset</button>
       <button type="button" className="btn btn-primary btn-sm" onClick={onDone}>Done</button>
     </div>
   );
@@ -2433,7 +2616,7 @@ function Gallery({
     }
     if (chosenShape === "switch") {
       onClose();
-      router.push(prompt ? `/assist?tab=switches&create=1&q=${encodeURIComponent(prompt)}` : "/assist?tab=switches&create=1");
+      router.push("/assist?tab=workflows");
       return;
     }
     onStartCreate({ mode, prompt, chartKind: chosenShape });
@@ -2550,13 +2733,13 @@ function Gallery({
               <section className="space-y-4">
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="t-sec">Custom AI switches</h3>
-                    <Link href="/assist?tab=switches&create=1" onClick={onClose} className="btn btn-primary btn-sm">
+                    <h3 className="t-sec">Your routines</h3>
+                    <Link href="/assist?tab=workflows" onClick={onClose} className="btn btn-primary btn-sm">
                       <Sparkles className="size-3.5" aria-hidden />
-                      Create a custom AI switch
+                      Make a routine
                     </Link>
                   </div>
-                  <p className="mt-1 text-[13px] text-[var(--w-ink-2)]">Pin any of your custom switches directly onto Home to watch its schedule, triggers, and runs.</p>
+                  <p className="mt-1 text-[13px] text-[var(--w-ink-2)]">Put one of your Assist routines on Home to see when it runs and what it did.</p>
                   {mySwitches.length > 0 ? (
                     <ul className="card mt-2.5 overflow-hidden">
                       {mySwitches.map((sw, i) => (
@@ -2811,7 +2994,7 @@ function PreparedNeedLayout({
           </div>
           {(prepared.message || prepared.summary) && (
             <div className="well px-4 py-3">
-              <p className="t-meta mb-1">{prepared.message ? "What they wrote" : "What it asks"}</p>
+              <p className="t-meta mb-1">{messageHeading(prepared)}</p>
               <CleanMessageBody
                 text={prepared.message || prepared.summary || ""}
                 isEmail={isMail}
@@ -2841,7 +3024,8 @@ function PreparedNeedLayout({
                 ))}
               </p>
               {(prepared.options ?? []).length > 0 && (
-                <div className="px-4 pt-2.5">
+                <div className="space-y-1.5 px-4 pt-2.5">
+                  {(prepared.options ?? []).length > 1 && <p className="t-meta">Swap option</p>}
                   <div role="radiogroup" aria-label="Choose a reply" className="seg">
                     {(prepared.options ?? []).map((o) => (
                       <button
@@ -3240,18 +3424,33 @@ function NeedSheet({
   const dedupedLinks = useMemo(() => {
     const raw = item?.links ?? [];
     const seen = new Set<string>();
-    const out: { label: string; href: string }[] = [];
+    const out: { label: string; href: string; external: boolean }[] = [];
     for (const lk of raw) {
       const dest = safeHref(lk.href);
       if (!dest || seen.has(dest)) continue;
       if (ref?.appHref && dest === ref.appHref) continue;
       if (hasOpenInAssistAbove && dest === assistItemHref) continue;
       seen.add(dest);
-      out.push({ label: lk.label, href: dest });
+      const external = /^https?:\/\//i.test(dest);
+      out.push({ label: external ? externalOpenLabel(dest, lk.label) : lk.label, href: dest, external });
     }
     return out;
   }, [item?.links, ref?.appHref, hasOpenInAssistAbove, assistItemHref]);
 
+  const needExternalAction = useMemo(() => {
+    if (!item) return null;
+    const extMc = dedupedLinks.find((l) => l.external && l.href.toLowerCase().includes("mc.plxcustomer.io"));
+    if (extMc) return { label: extMc.label, href: extMc.href };
+    const blob = `${item.title ?? ""} ${item.line ?? ""} ${item.ask ?? ""}`;
+    const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(blob);
+    if (item.source === "mc" || taskMatch) {
+      return {
+        label: "Open in Mission Control",
+        href: taskMatch ? `${MC_TASKS}${taskMatch[1].toUpperCase()}` : MC_TASKS.replace(/\/+$/, ""),
+      };
+    }
+    return null;
+  }, [item, dedupedLinks]);
   const curated = useMemo(() => (item && facts ? curatedFacts(item, facts) : []), [item, facts]);
   const extraFacts = useMemo(() => {
     if (!facts) return [];
@@ -3335,8 +3534,62 @@ function NeedSheet({
     </div>
   ) : null;
 
+  const askerName = item?.person ? cleanSenderName(item.person) || formatPersonName(item.person) : "";
+  const sourceBlock = item && (dedupedLinks.length > 0 || needExternalAction || item.matter_id || (isCommsItem && previewHandle && !uncutMessage)) ? (
+    <section className="space-y-2" data-testid="need-source">
+      {isCommsItem && previewHandle && !uncutMessage && (
+        <button type="button" className="btn btn-sm" onClick={() => void record(item)} data-testid="need-read-thread">
+          {finding ? "Finding..." : "Read the message"}
+        </button>
+      )}
+      {item.matter_id && <CardEvidencePanel itemId={item.matter_id} open />}
+      {(dedupedLinks.length > 0 || needExternalAction) && (
+        <div className="flex flex-wrap items-center gap-2" data-testid="need-source-links">
+          {needExternalAction && !dedupedLinks.some((l) => l.href === needExternalAction.href) && (
+            <a
+              href={needExternalAction.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-sm inline-flex items-center gap-1"
+              data-testid="need-open-external"
+            >
+              <span>{needExternalAction.label}</span>
+              <ExternalLink className="size-3.5" aria-hidden />
+            </a>
+          )}
+          {dedupedLinks.map((lk, idx) =>
+            lk.external ? (
+              <a
+                key={`${lk.href}-${idx}`}
+                href={lk.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-sm inline-flex items-center gap-1"
+              >
+                <span>{lk.label}</span>
+                <ExternalLink className="size-3.5" aria-hidden />
+              </a>
+            ) : (
+              <Link key={`${lk.href}-${idx}`} href={lk.href} onClick={onClose} className="btn btn-sm inline-flex items-center gap-1">
+                <span>{lk.label}</span>
+                <ArrowUpRight className="size-3.5" aria-hidden />
+              </Link>
+            ),
+          )}
+        </div>
+      )}
+    </section>
+  ) : null;
+
   const summaryBlock = item ? (
     <>
+      {isCommsItem && (askerName || item.basis_at) && (
+        <p className="t-meta" data-testid="need-from">
+          {askerName ? <span className="font-semibold text-[var(--w-ink-2)]">{askerName}</span> : null}
+          {askerName && item.basis_at ? " · " : ""}
+          {item.basis_at ? at(item.basis_at) : null}
+        </p>
+      )}
       {item.line && item.line !== "Only you can see this." && (
         <p className="t-read whitespace-pre-wrap"><Inline text={lineOf(item)} /></p>
       )}
@@ -3389,7 +3642,7 @@ function NeedSheet({
             <p className="text-[14px] text-[var(--w-ink-2)]">{liveJob.progress || "Reading context and preparing the draft..."}</p>
           )}
           {liveJob.summary && <Rich text={liveJob.summary} />}
-          {liveJob.pieces.filter((pc) => pc.status === "prepared").map((pc) => (
+          {liveJob.pieces.filter((pc) => pc.status === "prepared" || pc.status === "outdated").map((pc) => (
             <Piece
               key={pc.n}
               job={liveJob}
@@ -3403,17 +3656,8 @@ function NeedSheet({
           ))}
         </section>
       )}
-      {dedupedLinks.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          {dedupedLinks.map((lk, idx) => (
-            <Link key={`${lk.href}-${idx}`} href={lk.href} onClick={onClose} className="btn btn-sm">
-              {lk.label}
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-          ))}
-        </div>
-      )}
-      {factsCard}
+      {sourceBlock}
+      {!isCommsItem && factsCard}
     </>
   );
 
@@ -3495,18 +3739,11 @@ function NeedSheet({
                     {summaryBlock}
                     {uncutMessage && (
                       <blockquote className="well px-5 py-4" data-testid="need-full-message">
-                        <p className="t-meta mb-1.5">{item.source === "mail" ? "Email" : item.source === "teams" ? "Teams" : "Message"}</p>
                         <CleanMessageBody
                           text={uncutMessage}
                           isEmail={item.source === "mail" || item.object_type === "Email"}
                           isTeams={item.source === "teams"}
                         />
-                        {item.person && (
-                          <p className="mt-3 flex items-center gap-2 text-[14px] text-[var(--w-ink-2)]">
-                            <Avatar name={cleanSenderName(item.person) || item.person} size={24} />
-                            {cleanSenderName(item.person) || formatPersonName(item.person)}
-                          </p>
-                        )}
                       </blockquote>
                     )}
                     {draftText && (
@@ -3552,16 +3789,29 @@ function NeedSheet({
                     className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5 max-sm:flex-wrap"
                     data-testid="need-sheet-footer"
                   >
-                    <button
-                      type="button"
-                      className="btn btn-primary min-w-0 shrink"
-                      onClick={() => void handleAssist()}
-                      disabled={readOnly || !!act.busy}
-                      title={readOnly ? "Read-only while viewing as someone else" : undefined}
-                    >
-                      <Workflow className="size-4 shrink-0" />
-                      <span className="truncate">{act.busy === item.id + "assist" ? "Starting..." : liveJob ? "Run Assist again" : nextStep(item)}</span>
-                    </button>
+                    {needExternalAction && item.action === "approve" ? (
+                      <a
+                        href={needExternalAction.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-primary inline-flex min-w-0 shrink items-center gap-1.5"
+                        data-testid="need-footer-open-external"
+                      >
+                        <span className="truncate">{needExternalAction.label}</span>
+                        <ExternalLink className="size-3.5 shrink-0" aria-hidden />
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary min-w-0 shrink"
+                        onClick={() => void handleAssist()}
+                        disabled={readOnly || !!act.busy}
+                        title={readOnly ? "Read-only while viewing as someone else" : undefined}
+                      >
+                        <Workflow className="size-4 shrink-0" />
+                        <span className="truncate">{act.busy === item.id + "assist" ? "Starting..." : liveJob ? "Run Assist again" : nextStep(item)}</span>
+                      </button>
+                    )}
                     <span className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
@@ -3592,5 +3842,86 @@ function NeedSheet({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+function HomeCurrencyAuditBanner({ vaKey }: { vaKey: string }) {
+  const audit = useLoad(async (signal) => {
+    try {
+      return await getCurrencyAudit(undefined, signal);
+    } catch {
+      return null;
+    }
+  }, [vaKey]);
+  const ytd = audit.data?.ytd;
+  if (!ytd) return null;
+  return (
+    <div className="mt-4" data-testid="home-currency-audit">
+      <CurrencyAuditStrip
+        bucket={{
+          ...ytd,
+          exchange_rate_applied: ytd.exchange_rate_applied ?? null,
+        }}
+        label={`${audit.data?.year ?? ytd.period} YTD Invoiced`}
+        compact
+      />
+    </div>
+  );
+}
+
+type HomeScheduleQuick = {
+  throughput?: {
+    production?: { open_batches?: number | null; active_holds?: number | null };
+  };
+  open_backlog?: {
+    past_required_date_count?: number | null;
+    open_orders_count?: number | null;
+  };
+  blocker_summary?: { total_blockers?: number | null };
+};
+
+function HomeScheduleBanner({ vaKey }: { vaKey: string }) {
+  const sched = useLoad(async (signal) => {
+    try {
+      return await readPath<HomeScheduleQuick>("/api/schedule/overview?limit=1", signal);
+    } catch {
+      return null;
+    }
+  }, [vaKey]);
+  const prod = sched.data?.throughput?.production;
+  const backlog = sched.data?.open_backlog;
+  const blockers = sched.data?.blocker_summary?.total_blockers;
+  return (
+    <div
+      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--w-line)] bg-surface px-4 py-3 text-[13px]"
+      data-testid="home-schedule-banner"
+    >
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--w-ink)]">
+          <PhCalendar className="size-4 text-[var(--w-accent)]" aria-hidden />
+          Schedule &amp; Production
+        </span>
+        {sched.data ? (
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12.5px] text-[var(--w-ink-2)] tabular-nums">
+            {prod?.open_batches != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.open_batches.toLocaleString("en-US")}</strong> open batches</span>}
+            {prod?.active_holds != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.active_holds.toLocaleString("en-US")}</strong> on hold</span>}
+            {backlog?.past_required_date_count != null && (
+              <span><strong className="font-semibold text-late">{backlog.past_required_date_count.toLocaleString("en-US")}</strong> orders past due</span>
+            )}
+            {blockers != null && <span><strong className="font-semibold text-[var(--w-ink)]">{blockers.toLocaleString("en-US")}</strong> active blockers</span>}
+          </span>
+        ) : (
+          <span className="text-[12.5px] text-[var(--w-ink-3)]">Live batches, holds, overdue orders, and blockers</span>
+        )}
+      </div>
+      <Link
+        href="/assist"
+        data-testid="home-open-schedule-hub"
+        className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--w-accent)] hover:underline"
+      >
+        <span>Open Schedule Hub</span>
+        <ArrowUpRight className="size-3.5" aria-hidden />
+      </Link>
+    </div>
   );
 }

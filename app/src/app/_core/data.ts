@@ -101,13 +101,11 @@ const PRICING_ALERT_KINDS = new Set([
 export const isPricingAlert = (i: HomeNeedItem) =>
   i.kind === "alert" && Boolean(i.alert_kind && PRICING_ALERT_KINDS.has(i.alert_kind));
 
-/** What counts as a decision for you: replies, tasks, pricing/margin alerts, and quality holds.
- *  The sidebar count and the Home filter use this one rule, so the two numbers always agree. */
-export const isDecision = (i: HomeNeedItem) =>
-  i.kind === "reply" ||
-  i.kind === "task" ||
-  (i.kind === "alert" && i.object_type === "Batch") ||
-  isPricingAlert(i);
+/** What counts as a decision for you: a reply or a task someone is waiting on you for. Pricing alerts
+ *  are their own Home section and quality holds theirs. ONE rule: the Home Decisions section, the
+ *  sidebar Home badge and the server's `home_decisions` (operator_api/backend_screens.py) all count it,
+ *  so the numbers agree on every page (12-01 walk: Home 77 vs 8). */
+export const isDecision = (i: HomeNeedItem) => i.kind === "reply" || i.kind === "task";
 
 const NOOP = () => {};
 const EMPTY_WEEK = { data: null as Brief | null, error: null as string | null, loading: false, retry: NOOP, set: NOOP as (d: Brief | null) => void };
@@ -141,7 +139,10 @@ export function useHome() {
     () => (viewingAs() ? undefined : peekFresh?.<AssistJobs>("/api/assist/jobs") ?? peekSessionFresh?.<AssistJobs>("/api/assist/jobs", 30_000)),
   );
   const [gone, setGone] = useState<Set<string>>(new Set());
-  const items = useMemo(() => (needs.data?.items ?? []).filter((i) => !gone.has(i.id)), [needs.data, gone]);
+  const items = useMemo(
+    () => (needs.data?.items ?? []).filter((i) => !gone.has(i.id) && !isEmptyNeedShell(i)),
+    [needs.data, gone],
+  );
   const groups = useMemo<Record<NeedFilter, HomeNeedItem[]>>(() => ({
     you: items.filter(isDecision),
     customers: items.filter((i) => i.kind === "alert" && i.object_type === "Customer" && !isPricingAlert(i)),
@@ -252,15 +253,20 @@ export type DeduplicatedAssistQueues = {
   readyJobs: AssistJob[];
   workingJobs: AssistJob[];
   finishedJobs: AssistJob[];
+  /** Everything whose next move is the reader's (asks, decisions, to-dos, promises they made), drafted or not. */
   readyItems: PreparedItem[];
   readySuggestions: ProactiveSuggestion[];
-  inboxItems: PreparedItem[];
+  /** What the reader is waiting on someone else for (matter kind ``wait``). */
+  waitingItems: PreparedItem[];
+  /** The job started from each listed card (card id -> job): its progress is shown on the card's own row. */
+  jobByItem: Map<string, AssistJob>;
 };
 
 /**
  * Unifies and deduplicates Assist Jobs, Proactive Suggestions, and Messages/Tasks across the 4
- * primary queues (`Ready for you`, `Inbox & Tasks`, `Working`, `History`) so one matter never
- * shows up multiple times across tabs.
+ * primary queues (`Needs you`, `Waiting on others`, `Assist is working`, `Done`) so one matter
+ * never shows up multiple times across tabs. Needs you is one list whether or not a draft
+ * happens to exist yet (walk 12-02: "Ready" vs "Inbox" split one list and people had to check both).
  */
 export function dedupeAssistQueues(args: {
   jobs: AssistJob[];
@@ -271,15 +277,24 @@ export function dedupeAssistQueues(args: {
 }): DeduplicatedAssistQueues {
   const { jobs, items, suggestions = [], actionStates = {}, dismissedSuggestions } = args;
 
-  const readyJobs = jobs.filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision));
+  const itemIds = new Set(items.map((it) => it.item_id));
+  // A job started from a card (``from_item``, set when the person handed it over) is that card's
+  // progress, not a second row: the card stays, the job is shown on it. Newest job wins a card.
+  const jobByItem = new Map<string, AssistJob>();
+  for (const j of jobs) {
+    if (j.from_item && itemIds.has(j.from_item) && !jobByItem.has(j.from_item)) jobByItem.set(j.from_item, j);
+  }
+  const onCard = (j: AssistJob) => Boolean(j.from_item && jobByItem.get(j.from_item) === j);
+  const everReadyJobs = jobs.filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision));
+  const readyJobs = everReadyJobs.filter((j) => !onCard(j));
   const workingJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
-  const activeJobIds = new Set([...readyJobs, ...workingJobs].map((j) => j.job_id));
+  const activeJobIds = new Set([...everReadyJobs, ...workingJobs].map((j) => j.job_id));
   const finishedJobs = jobs.filter((j) => !activeJobIds.has(j.job_id));
 
   // Collect entity codes & normalized titles covered by active jobs (ready or running).
   const activeJobEntities = new Set<string>();
   const activeJobTitles = new Set<string>();
-  for (const j of [...readyJobs, ...workingJobs]) {
+  for (const j of [...everReadyJobs, ...workingJobs]) {
     const clean = jobTitle(j.text);
     const fp = normalizeFingerprint(clean);
     if (fp.length >= 12) activeJobTitles.add(fp);
@@ -301,25 +316,30 @@ export function dedupeAssistQueues(args: {
   // Separate PreparedItems into Ready (prepared draft reply / your_call) vs Inbox & Tasks,
   // suppressing duplicates already owned by an active Assist Job.
   const readyItems: PreparedItem[] = [];
-  const inboxItems: PreparedItem[] = [];
+  const waitingItems: PreparedItem[] = [];
   const readyItemEntities = new Set<string>();
   const readyItemTitles = new Set<string>();
 
   for (const it of items) {
+    if (isEmptyPreparedShell(it)) continue;
     const title = itemTitle(it);
     const blob = `${it.subject ?? ""} ${it.summary ?? ""} ${it.ask ?? ""} ${title}`;
-    if (coveredByActiveJob(blob, title)) continue;
+    // a card with a job of its own stays (the job is shown on it); only a card some job's words
+    // happen to match is folded into that job
+    if (!jobByItem.has(it.item_id) && coveredByActiveJob(blob, title)) continue;
 
     const isDraftReady =
       (it.kind === "reply" || it.kind === "your_call") &&
       ((it.body ?? "").trim().length > 0 || (it.options ?? []).length > 0);
-    if (isDraftReady) {
+    if (it.matter_kind === "wait") {
+      waitingItems.push(it);
+    } else if (isDraftReady) {
       readyItems.push(it);
       const fp = normalizeFingerprint(title);
       if (fp.length >= 12) readyItemTitles.add(fp);
       for (const c of extractEntityCodes(blob)) readyItemEntities.add(c);
-    } else if (it.kind === "reply" || it.kind === "your_call" || it.kind === "todo") {
-      inboxItems.push(it);
+    } else if (it.kind === "reply" || it.kind === "your_call" || it.kind === "todo" || it.kind === "job") {
+      readyItems.push(it);
     }
   }
 
@@ -343,7 +363,7 @@ export function dedupeAssistQueues(args: {
     for (const c of codes) seenSuggestionEntities.add(c);
   }
 
-  return { readyJobs, workingJobs, finishedJobs, readyItems, readySuggestions, inboxItems };
+  return { readyJobs, workingJobs, finishedJobs, readyItems, readySuggestions, waitingItems, jobByItem };
 }
 
 export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
@@ -352,18 +372,23 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
 
   const scope = viewingAs()?.key ?? "me";
 
+  // A failed read is an error the page says (with Retry), never an empty list: an empty list
+  // reads as "nothing needs you" (walk 12-02: 0/0/0/0 shown on a 502 and while still loading).
   const jobs = useLoad(
-    (s) => getAssistJobs(s).catch(() => ({ status: "ok", reason: "", jobs: [] } as Awaited<ReturnType<typeof getAssistJobs>>)),
+    (s) => getAssistJobs(s),
     [scope],
     () => (viewingAs() ? undefined : peekFresh?.<AssistJobs>("/api/assist/jobs") ?? peekSessionFresh?.<AssistJobs>("/api/assist/jobs", 30_000)),
   );
+  // The list is the last 14 days by default (the server counts the rest as ``older``);
+  // "show older" reads every age, so nothing is out of reach (display paging, said).
+  const [allAges, setAllAges] = useState(false);
   const items = useLoad(
-    (s) => getAutopilotDrafts(s).catch(() => ({ status: "ok", items: [] } as unknown as Awaited<ReturnType<typeof getAutopilotDrafts>>)),
-    [scope],
-    () => (viewingAs() ? undefined : peekFresh?.<DraftList>("/api/autopilot/drafts")),
+    (s) => getAutopilotDrafts(s, allAges),
+    [scope, allAges],
+    () => (viewingAs() || allAges ? undefined : peekFresh?.<DraftList>("/api/autopilot/drafts")),
   );
   const suggestions = useLoad(
-    (s) => getSuggestions(s, true).catch(() => ({ status: "read", total: 0, more: 0, items: [] } as unknown as Suggestions)),
+    (s) => getSuggestions(s, true),
     [scope],
     () => (viewingAs() ? undefined : peekFresh?.<Suggestions>("/api/suggestions")),
   );
@@ -421,6 +446,10 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
     [list, all, allSuggestions, actionStates, dismissedSuggestions],
   );
 
+  const jobFor = useCallback(
+    (itemId?: string | null) => (itemId ? deduped.jobByItem.get(itemId) ?? null : null),
+    [deduped],
+  );
   const ready = deduped.readyJobs;
   const working = deduped.workingJobs;
   const finished = deduped.finishedJobs;
@@ -525,6 +554,8 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
   return {
     jobs,
     items,
+    allAges,
+    setAllAges,
     suggestions,
     workflows,
     list,
@@ -535,7 +566,7 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
     todos,
     readyItems: deduped.readyItems,
     readySuggestions: deduped.readySuggestions,
-    inboxItems: deduped.inboxItems,
+    waitingItems: deduped.waitingItems,
     actionStates,
     historyItems,
     steps,
@@ -550,6 +581,8 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
     dismissSuggestion,
     restoreSuggestion,
     job: (id?: string | null) => list.find((j) => j.job_id === id) ?? null,
+    /** The job started from this card, if any (shown on the card's row and detail). */
+    jobFor,
     item: (id?: string | null) =>
       all.find((i) => i.item_id === id) ??
       historyItems.find((h) => h.item.item_id === id)?.item ??
@@ -559,19 +592,75 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
   };
 }
 
+const PREPARED_LEAD_RE = /^(?:prepared\s+for\s+you\s*:\s*)+/i;
+
+/** Strip empty or noisy "Prepared for you:" prefixes so no card ever shows a blank stub title. */
+export function stripPreparedLead(raw?: string | null): string {
+  const s = (raw ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  return s.replace(PREPARED_LEAD_RE, "").trim();
+}
+
+/** True when a PreparedItem has no usable title, draft, options, jobs, todos, or content (a dead shell). */
+export function isEmptyPreparedShell(i: PreparedItem): boolean {
+  const happenedSubject = stripPreparedLead((i as { happened?: { subject?: string | null } }).happened?.subject);
+  const hasTitle = Boolean(
+    stripPreparedLead(i.subject) ||
+      stripPreparedLead(i.summary) ||
+      stripPreparedLead(i.ask) ||
+      happenedSubject,
+  );
+  const hasDraft = Boolean((i.body ?? "").trim() || (i.options ?? []).some((o) => (o.reply ?? "").trim() || (o.label ?? "").trim()));
+  const hasWork = Boolean(
+    (i.jobs ?? []).length > 0 ||
+      (i.todos ?? []).some((t) => (t.what ?? "").trim()) ||
+      (i.prepared_writes ?? []).length > 0 ||
+      (i.prepared_documents ?? []).length > 0,
+  );
+  const hasContext = Boolean(
+    (i.message ?? "").trim() ||
+      (i.facts ?? []).some((f) => f.trim()),
+  );
+  return !hasTitle && !hasDraft && !hasWork && !hasContext;
+}
+
+/** True when a HomeNeedItem has no usable title, line, quote, ask, draft, facts, or links. */
+export function isEmptyNeedShell(i: HomeNeedItem): boolean {
+  const cleanTitle = stripPreparedLead(i.title);
+  const rawLine = (i.line ?? "").trim();
+  const cleanLine = rawLine === "Only you can see this." ? "" : stripPreparedLead(rawLine);
+  const hasContent = Boolean(
+    cleanTitle ||
+      cleanLine ||
+      stripPreparedLead(i.ask) ||
+      stripPreparedLead(i.quote) ||
+      (i.body ?? "").trim() ||
+      i.draft_ready ||
+      (i.facts ?? []).some((f) => f.trim()) ||
+      (i.links ?? []).length > 0,
+  );
+  return !hasContent;
+}
+
 /** A job's title as a person would say it: strips internal bracketed prompt instructions and keeps the first sentence. */
-export const jobTitle = (t: string) => {
-  const cleaned = (t ?? "")
-    .replace(/\s*\[(?:Systems scope:|Tone:|Prepare all required|cross-system writes)[\s\S]*?\]\s*/gi, " ")
-    .replace(/\s*\[[^[\]]*(?:Prepare all required|Systems scope|Tone:|cross-system writes|ready for approval)[^[\]]*\]\s*$/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const base = cleaned || (t ?? "").trim();
+export const jobTitle = (t: string, job?: Pick<AssistJob, "summary" | "pieces">) => {
+  const cleaned = stripPreparedLead(
+    (t ?? "")
+      .replace(/\s*\[(?:Systems scope:|Tone:|Prepare all required|cross-system writes)[\s\S]*?\]\s*/gi, " ")
+      .replace(/\s*\[[^[\]]*(?:Prepare all required|Systems scope|Tone:|cross-system writes|ready for approval)[^[\]]*\]\s*$/gi, "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+  const fallback =
+    stripPreparedLead(job?.summary) ||
+    stripPreparedLead(job?.pieces?.find((p) => stripPreparedLead(p.title))?.title) ||
+    "Assist job";
+  const base = cleaned || fallback;
   const s = base.split(/(?<=[.!?])\s|,\s(?=saying|with|and then)/)[0] ?? base;
   return s.length > 96 ? `${s.slice(0, 94).trimEnd()}…` : s;
 };
 
-/** A message's title when it has no subject: its first line that says something. */
+/** A message's title when it has no subject: its first line that says something, never "Prepared for you: ". */
 const uuidy = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i;
 const cap = (t: string) => (t.length > 90 ? `${t.slice(0, 88).trimEnd()}…` : t);
 export const itemTitle = (i: PreparedItem) => {
@@ -580,8 +669,30 @@ export const itemTitle = (i: PreparedItem) => {
   const rest = t.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "").replace(/\b(request\s*id|id)\s*:?\s*$/i, "").trim();
   return rest.length > 12 ? cap(rest) : `Request from ${formatPersonName(i.sender) || "sender"}`;
 };
-const itemTitleFull = (i: PreparedItem) =>
-  (i.subject && !uuidy.test(i.subject) ? i.subject : "") || i.ask || (uuidy.test(i.summary ?? "") ? "" : i.summary) || (i.message ?? "").split("\n").map((l) => l.trim()).find((l) => l && !/^(hi|hello|hey|thanks|thank you)\b/i.test(l)) || i.summary || "Message";
+const itemTitleFull = (i: PreparedItem) => {
+  const subject = stripPreparedLead(i.subject);
+  const ask = stripPreparedLead(i.ask);
+  const summary = stripPreparedLead(i.summary);
+  const firstTodo = stripPreparedLead(i.todos?.find((t) => stripPreparedLead(t.what))?.what);
+  const happenedSubject = stripPreparedLead((i as { happened?: { subject?: string | null } }).happened?.subject);
+  const firstMsgLine = (i.message ?? "")
+    .split("\n")
+    .map((l) => stripPreparedLead(l))
+    .find((l) => l && !/^(hi|hello|hey|thanks|thank you)\b/i.test(l)) ?? "";
+  const firstFact = stripPreparedLead(i.facts?.find((f) => stripPreparedLead(f)));
+  const sender = formatPersonName(i.sender);
+  return (
+    (subject && !uuidy.test(subject) ? subject : "") ||
+    (summary && !uuidy.test(summary) && i.kind === "todo" ? summary : "") ||
+    ask ||
+    (summary && !uuidy.test(summary) ? summary : "") ||
+    firstTodo ||
+    (happenedSubject && !uuidy.test(happenedSubject) ? happenedSubject : "") ||
+    firstMsgLine ||
+    firstFact ||
+    (sender ? `Message from ${sender}` : "Action item")
+  );
+};
 export const readyCount = (j: AssistJob) => j.pieces.filter((p) => p.status === "prepared" && !p.decision).length;
 
 /** Who is signed in: reads from AuthProvider (zero duplicate /api/me fetches, hydration-safe). */
@@ -597,6 +708,7 @@ export function useMe() {
     const nice = name.includes("@") ? name.split("@")[0] : name;
     const first = nice.split(/\s+/)[0] ?? "";
     const initials = nice.split(/\s+/).filter(Boolean).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
+    const extra = data as { can_read_finance?: boolean; full_read?: boolean } | null;
     return {
       name: nice ? nice[0].toUpperCase() + nice.slice(1) : "",
       first: first ? first[0].toUpperCase() + first.slice(1) : "",
@@ -605,6 +717,10 @@ export function useMe() {
       who: data?.principal ?? data?.email ?? "",
       roles: data?.roles ?? [],
       owner: !!data?.owner,
+      accessLabel: data?.access_label ?? null,
+      teamLeader: !!data?.team_leader,
+      canReadFinance: !!extra?.can_read_finance,
+      fullRead: !!extra?.full_read,
       loaded: !!data,
     };
   }, [data]);

@@ -72,6 +72,16 @@ export function quickRef(h: string): RecordRef {
   }
   const bc = /^bc:\/\/[^/]+\/[^/]+\/([A-Za-z]+)\//.exec(h);
   if (bc) return { ...base, system: "Business Central", kind: bc[1].replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/s$/, ""), ready: false };
+  const typed = /^(PurchaseOrder|SalesOrder|SalesInvoice|SupplierInvoice|Batch|AssemblyOrder|Customer|Supplier|Product):([a-z_]+):(.+)$/i.exec(h);
+  if (typed) {
+    const rawSys = typed[2].toLowerCase();
+    const sys = rawSys === "bc" ? "Business Central" : rawSys === "mc" ? "Mission Control" : rawSys === "portal" ? "Portal" : rawSys === "sage" ? "Sage" : rawSys === "fm" ? "FileMaker" : typed[2];
+    const kind = typed[1].replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+    const id = clean(typed[3]);
+    const list = sys === "Portal" && id ? PORTAL_LISTS[kind] : undefined;
+    const href = sys === "Mission Control" && id ? MC_TASKS + id : list && id ? PORTAL + list + encodeURIComponent(id) : null;
+    return { ...base, system: sys, kind, id, href, ready: false };
+  }
   return { ...base, system: "Source", kind: "record", ready: false };
 }
 
@@ -98,11 +108,20 @@ const queue: (() => void)[] = [];
 const slot = () => new Promise<void>((r) => { if (running < 4) { running++; r(); } else queue.push(() => { running++; r(); }); });
 const release = () => { running--; queue.shift()?.(); };
 
+// A session's short reference (`graph-mail://r.<10 letters>`, operating/open_refs.py): it names a
+// handle only inside the session that wrote it, so no source read can open it; never asked for.
+const SESSION_REF = /^[a-z][a-z-]{1,30}:\/\/r\.[a-z2-7]{10}$/;
+
 export function readRef(h: string): Promise<RecordRef> {
   const known = cache.get(h);
   if (known) return Promise.resolve(known);
   const q = quickRef(h);
   if (q.ready) { cache.set(h, q); return Promise.resolve(q); }
+  if (SESSION_REF.test(h)) {
+    const gone = { ...q, ready: true, failed: true };
+    cache.set(h, gone);
+    return Promise.resolve(gone);
+  }
   const pending = waiting.get(h);
   if (pending) return pending;
   const p = slot()

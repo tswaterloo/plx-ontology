@@ -61,6 +61,11 @@ ALLOWED lists (path, qualified enclosing function) pairs verified by reading the
       POST .../api/auth/service-login and .../api/ask on this host's own Workbench API (any
       other method or route raises before the request), redirects refused. It reaches no
       business system; an Ask confirms and sends nothing.
+  operating/measure_sender.py measure_request  the number check (12-02): GET of any path under
+      http://127.0.0.1:8780/api/ and POST .../api/auth/service-login on this host's own
+      Workbench API (the API's page-measure service session decides what it is served: GET
+      reads only); any other method or url raises before the request, redirects refused, no
+      proxy. It reaches no business system.
   operating/crypto/kms_sender.py send_aws  the data-protection library's AWS sender (11-30):
       POST https://kms.<region>.amazonaws.com/ (KMS JSON API, SigV4
       signed by operating/crypto/kms.py), POST https://secretsmanager.<region>.amazonaws.com/
@@ -120,6 +125,7 @@ ALLOWED = {
     ("operating/ops_mail_sender.py", "post_ops_mail"),
     ("integrations/graph_subscription_sender.py", "send_subscription"),
     ("operating/canary_sender.py", "canary_request"),
+    ("operating/measure_sender.py", "measure_request"),
     ("operating/crypto/kms_sender.py", "send_aws"),
 }
 SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/messages"},
@@ -130,6 +136,7 @@ SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/m
                    "https://login.microsoftonline.com/",
                    "https://graph.microsoft.com/v1.0/subscriptions"},
                "operating/canary_sender.py": {"http://127.0.0.1:8780/api/"},
+               "operating/measure_sender.py": {"http://127.0.0.1:8780/api/"},
                "operating/crypto/kms_sender.py": {"https://kms.", "https://secretsmanager.",
                                                   "http://169.254.169.254/latest/",
                                                   "http://127.0.0.1:"}}
@@ -144,6 +151,7 @@ URLLIB_FILES = {
     "integrations/graph_subscription_sender.py",
     "operating/ops_health.py",
     "operating/canary_sender.py",
+    "operating/measure_sender.py",
     "operating/crypto/kms_sender.py",
 }
 BANNED_MODULES = {

@@ -98,9 +98,12 @@ def _lost(result: Mapping[str, Any]) -> bool:
     return (result.get("completeness") or {}).get("reason") in PERMISSION_LOSSES
 
 
-def explore(view: Any, oid: str, *, open_url) -> m.Explore:
+def explore(view: Any, oid: str, *, open_url, spread: Any = None) -> m.Explore:
     """``oid``'s neighbours as ``view``'s reader reads them. KeyError when the record is
-    not one they may read (the same as not found)."""
+    not one they may read (the same as not found). ``spread`` (the page's ``PAGE_SPREAD``,
+    ``serving.fan_out``): the kinds' walks are read side by side on the pool's idle workers
+    as this reader, then taken in the same order as one after another (12-01: up to 12
+    walks of ~1 s each one after another made a PO's linked data 14 s)."""
     card = view._call("plx.object", {"object_id": oid, "response_format": "concise"})
     code = (card.get("error") or {}).get("code")
     if code in NOT_FOUND_CODES or code == "invalid_input":
@@ -118,11 +121,15 @@ def explore(view: Any, oid: str, *, open_url) -> m.Explore:
     partial = False
     groups: list[m.ExploreGroup] = []
     budget = MAX_NODES
-    for item in listed[:MAX_KINDS]:
-        got = view._call("plx.around", {
-            "from": oid, "tier_floor": "lead", "limit": NODES_PER_KIND,
-            "response_format": "concise",
-            "path": [{"link_type": item["link_type"], "direction": item["direction"]}]})
+    kinds = listed[:MAX_KINDS]
+    tasks = [(lambda call, item=item: call("plx.around", {
+        "from": oid, "tier_floor": "lead", "limit": NODES_PER_KIND,
+        "response_format": "concise",
+        "path": [{"link_type": item["link_type"], "direction": item["direction"]}]}))
+        for item in kinds]
+    walks = spread(view._call, tasks, lambda: False) if spread is not None and len(tasks) > 1 \
+        else [task(view._call) for task in tasks]
+    for item, got in zip(kinds, walks):
         if got.get("error"):
             partial = True   # a kind that could not be read for this reader is not shown
             continue

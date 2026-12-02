@@ -1,0 +1,883 @@
+"""The fixed, reviewed list of number checks (``operating.numbers_check`` runs them; each in
+plain words in ``docs/ops-alarms.md``).
+
+Every check reads a number the way the app serves it (``ctx.api``, the owner reader's API) and
+asks the database the same question in its own SQL over ``biz.*`` (``ctx.db``). The SQL is
+written here from the figure's definition in words and imports nothing of the app's code path,
+the measure catalogue included: a figure that the app and this file both get wrong the same way
+is impossible only if they were written apart.
+
+Subjects (suppliers, customers, people, invoices) are chosen from the database by activity,
+never named. A subject the page leaves out is a mismatch (the page is wrong to hide it), not a
+skip.
+
+The supplier and customer panels show what the page's account summary serves (``supplier``:
+POs counted over the account and its newest message; ``customer``: its orders), as the browser
+reads it in ``app/src/lib/record.ts``; the readers here (``panel_*``) repeat that reading from
+the same API fields. If the browser's reading changes, change those readers with it.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import re
+from typing import Any, Callable, Iterable, Mapping, Optional
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from .numbers_check import Api, ApiError, Ctx, Result, Unreadable, excerpt
+
+ET = "America/New_York"
+SUBJECTS = 5            # suppliers, customers, invoices per run
+PEOPLE = 3
+PERSON_REL = 0.05       # the one declared tolerance: see ``people_mail``
+OWNER_PAGE_SECONDS = 240
+
+REGISTRY: list[tuple[str, Callable[[Ctx], Iterable[Result]]]] = []
+LABELS: dict[str, str] = {}
+
+
+def check(base_id: str, label: str):
+    def wrap(fn):
+        REGISTRY.append((base_id, fn))
+        LABELS[base_id] = label
+        return fn
+    return wrap
+
+
+# ---- small readers -------------------------------------------------------------------------
+
+def po_key(text: Any) -> str:
+    """A purchase order number as one comparable key: "PO 106001", "PO106001" and "106001"."""
+    return re.sub(r"\s+", "", re.sub(r"^\s*PO\s*", "", str(text or ""), flags=re.I)).upper()
+
+
+def tile(ctx: Ctx, tile_id: str) -> Mapping[str, Any]:
+    body = ctx.api.get(f"insights/{quote(tile_id, safe='')}")
+    if not isinstance(body, Mapping) or "rows" not in body or "columns" not in body:
+        raise Unreadable(f"the tile {tile_id} has no rows")
+    if body.get("not_measurable"):
+        raise Unreadable(f"the tile {tile_id} says it is not measurable: "
+                         f"{excerpt(body['not_measurable'], 120)}")
+    return body
+
+
+def tile_points(body: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """The tile's value per ``keys`` columns joined by "|" (a month, a currency)."""
+    cols = list(body["columns"])
+    if "value" not in cols or any(k not in cols for k in keys):
+        raise Unreadable(f"the tile's columns are {cols}, expected {list(keys)} and value")
+    out: dict[str, Any] = {}
+    for row in body["rows"]:
+        r = dict(zip(cols, row))
+        key = "|".join(
+            str(r[k])[:10] if k == "month" else str(r[k])  # guard-ok: the date part of an ISO day
+            for k in keys) or "all"
+        if r["value"] is None:
+            # a group with no amount at all (purchase orders with no total and so no
+            # currency): the tile shows it as a row of its own, with the unread cells said;
+            # it holds no figure to compare, so it is left out of both sides
+            continue
+        out[key] = r["value"]
+    return out
+
+
+def months_of(points: Mapping[str, Any]) -> list[date]:
+    return sorted({date.fromisoformat(k.split("|")[0]) for k in points})
+
+
+def next_month(d: date) -> date:
+    return (d.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def today_et(ctx: Ctx) -> date:
+    return ctx.now.astimezone(ZoneInfo(ET)).date()
+
+
+def keyed(rows: Iterable[tuple], n: int) -> dict[str, Any]:
+    """SQL rows (key columns..., value) as {"k1|k2": value}; dates as YYYY-MM-DD."""
+    return {"|".join(
+        str(c)[:10] if isinstance(c, (date, datetime)) else str(c)  # guard-ok: the date part of a day
+        for c in r[:n]) or "all": r[n] for r in rows}
+
+
+# ---- late purchase orders --------------------------------------------------------------------
+
+def po_test_sql(ctx: Ctx) -> str:
+    """The SQL condition "this purchase order is flagged as a test", from the data's own
+    flags: a ``pilot``/``is_test`` column of the order itself when its view has one, and the
+    pilot flag of its supplier invoices (a PO whose every invoice is a pilot invoice, and has
+    one)."""
+    cols = {r[0] for r in ctx.db.q(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'biz' "
+        "AND table_name = 'purchase_orders' AND column_name IN ('pilot', 'is_test', 'test')")}
+    parts = [f"coalesce(po.{c}, false)" for c in sorted(cols)]
+    parts.append("(EXISTS (SELECT 1 FROM biz.supplier_invoices si WHERE si.po_number = "
+                 "po.po_number) AND NOT EXISTS (SELECT 1 FROM biz.supplier_invoices si WHERE "
+                 "si.po_number = po.po_number AND si.pilot IS NOT TRUE))")
+    return "(" + " OR ".join(parts) + ")"
+
+
+def late_pos_truth(ctx: Ctx) -> dict[str, str]:
+    """{PO key: supplier} for every open purchase order past its promised (else requested)
+    date today, not flagged as a test."""
+    rows = ctx.db.q(
+        "/* numbers_check:late_pos */ SELECT po.po_number, po.supplier FROM biz.purchase_orders po "
+        "WHERE po.status = 'open' AND coalesce(po.promised_date, po.requested_date) < "
+        f"(now() AT TIME ZONE '{ET}')::date AND NOT {po_test_sql(ctx)}")
+    return {po_key(r[0]): str(r[1]) for r in rows}
+
+
+def late_page_items(ctx: Ctx) -> tuple[int, list[Mapping[str, Any]]]:
+    items: list[Mapping[str, Any]] = []
+    offset, total = 0, 0
+    while True:
+        body = ctx.api.get(f"late?offset={offset}&limit=100")
+        total = int(body["total"])
+        items += list(body["items"])
+        if not body.get("more") or not body["items"]:
+            return total, items
+        offset = int(body.get("next_offset") or len(items))
+
+
+@check("late_pos", "Late purchase orders: Home, sidebar and the late list agree with the database")
+def late_pos(ctx: Ctx):
+    truth = late_pos_truth(ctx)
+    yield ctx.compare("late_pos.home_total", "Home: late purchase orders", "home", "count",
+                      lambda: ctx.api.get("home")["needs_attention"]["late_total"],
+                      lambda: len(truth))
+    yield ctx.compare("late_pos.sidebar_total", "Sidebar: late purchase orders", "sidebar",
+                      "count", lambda: ctx.api.get("sidebar")["late_total"], lambda: len(truth))
+    yield ctx.compare("late_pos.list_total", "Late list: total", "late", "count",
+                      lambda: late_page_items(ctx)[0], lambda: len(truth))
+    yield ctx.compare("late_pos.list_members", "Late list: which purchase orders", "late", "set",
+                      lambda: {po_key(i["label"]) for i in late_page_items(ctx)[1]},
+                      lambda: set(truth))
+    def listed_but_not_late() -> int:
+        listed = {po_key(i["label"]) for i in ctx.api.get("home")["needs_attention"]["late_pos"]}
+        return len(listed - set(truth))
+    yield ctx.compare("late_pos.home_listed_not_late",
+                      "Home: listed purchase orders the database does not say are late", "home",
+                      "count", listed_but_not_late, lambda: 0)
+
+    def flagged() -> int:
+        tests = {po_key(r[0]) for r in ctx.db.q(
+            "/* numbers_check:test_pos */ SELECT po.po_number FROM biz.purchase_orders po "
+            f"WHERE {po_test_sql(ctx)}")}
+        return len({po_key(i["label"]) for i in late_page_items(ctx)[1]} & tests)
+    yield ctx.compare("late_pos.no_test_po", "Late list: purchase orders flagged as test",
+                      "late", "count", flagged, lambda: 0)
+
+
+# ---- what a sales order is (the business definition the truth side counts) -----------------------
+#
+# A sales order is an order of record in Sage 300, the live ERP (``of_record``), that is not a
+# quote: a Sage quote (order type quote) is an offer, never an order booked. A FileMaker
+# order-entry form (a row held only in FileMaker) is a customer PO as it was taken in, with no
+# order number, order date or value; the order it becomes is its Sage order, so it is no order
+# of its own (counted, it is the same order twice or a forecast line). An order held only in the
+# Portal or Business Central (the pilot) has no Sage order: it is not booked, but while open it
+# is an open order like any other (a copy of an order of record excepted, ``open_state``).
+# docs/ops-alarms.md "What the numbers check counts" says the same in words.
+def order_booked(t: str = "") -> str:
+    """The SQL condition "this row is a sales order" over ``biz.sales_orders`` (alias ``t``)."""
+    p = f"{t}." if t else ""
+    return f"{p}of_record IS TRUE AND {p}order_type IS DISTINCT FROM 'quote'"
+
+
+def order_open(t: str = "") -> str:
+    """The SQL condition "this row is an open sales order" over ``biz.sales_orders``."""
+    p = f"{t}." if t else ""
+    return (f"{p}status = 'open' AND {p}order_type IS DISTINCT FROM 'quote' AND {p}of_record "
+            f"IS NOT NULL AND coalesce({p}source_systems, '') <> 'filemaker'")
+
+
+ORDER_BOOKED, ORDER_OPEN = order_booked(), order_open()
+
+
+# ---- the Home cards and the Insights canvas tiles -----------------------------------------------
+
+# Each tile: (tile id, key columns of its rows, the database's value per those keys; months of
+# the tile are passed as %(months)s for a dated tile). Written from the figure's words.
+def _by_month(ctx: Ctx, sql: str, months: list[date], keys: int) -> dict[str, Any]:
+    """The database's figure per month (and currency); a group whose sum is NULL (nothing
+    amounted) holds no figure, as on the tile side (``tile_points``)."""
+    return keyed([r for r in ctx.db.q(sql, {"months": months}) if r[keys] is not None], keys)
+
+
+def sql_revenue(ctx, months):
+    return _by_month(ctx, "/* numbers_check:revenue */ SELECT date_trunc('month', invoice_date)::date, "
+                     "revenue_currency, sum(revenue) FROM biz.sales_invoice_lines WHERE NOT pilot "
+                     "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1, 2",
+                     months, 2)
+
+
+def sql_gross_margin(ctx, months):
+    return _by_month(ctx, "/* numbers_check:gross_margin */ SELECT date_trunc('month', invoice_date)::date, "
+                     "margin_currency, sum(margin) FROM biz.sales_invoice_lines WHERE NOT pilot "
+                     "AND margin_basis IS DISTINCT FROM 'cost_unknown' "
+                     "AND NOT (revenue > 0 AND margin < -4 * revenue) "
+                     "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1, 2",
+                     months, 2)
+
+
+def sql_orders_booked(ctx, months):
+    return _by_month(ctx, "/* numbers_check:orders_booked */ SELECT date_trunc('month', order_date)::date, "
+                     f"count(DISTINCT handle) FROM biz.sales_orders WHERE {ORDER_BOOKED} "
+                     "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_invoices_issued(ctx, months):
+    return _by_month(ctx, "/* numbers_check:invoices_issued */ SELECT date_trunc('month', invoice_date)::date, "
+                     "count(DISTINCT handle) FROM biz.sales_invoices WHERE NOT pilot "
+                     "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_customers_invoiced(ctx, months):
+    return _by_month(ctx, "/* numbers_check:customers_invoiced */ SELECT date_trunc('month', invoice_date)::date, "
+                     "count(DISTINCT customer_handle) FROM biz.sales_invoices WHERE NOT pilot "
+                     "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_late_orders(ctx, _m):
+    return {"all": ctx.db.q(
+        "/* numbers_check:late_orders */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
+        f"WHERE {ORDER_OPEN} AND days_late > 0 AND coalesce(open_state, 'live') = 'live'")[0][0]}
+
+
+def sql_open_orders(ctx, _m):
+    return {"all": ctx.db.q(
+        "/* numbers_check:open_orders */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
+        f"WHERE {ORDER_OPEN} AND coalesce(open_state, '') <> 'copy_of_record'")[0][0]}
+
+
+def sql_late_purchase_orders(ctx, _m):
+    return {"all": len(late_pos_truth(ctx))}
+
+
+def sql_overdue_receivables(ctx, _m):
+    return keyed(ctx.db.q(
+        "/* numbers_check:overdue_receivables */ SELECT amount_due_currency, sum(amount_due) "
+        "FROM biz.customer_balances WHERE days_overdue > 0 GROUP BY 1"), 1)
+
+
+def sql_batches_on_hold(ctx, _m):
+    return {"all": ctx.db.q(
+        "/* numbers_check:batches_on_hold */ SELECT count(DISTINCT handle) FROM biz.batches "
+        "WHERE status = 'Realized' AND quality_status = 'On-Hold' AND realized_date >= "
+        f"(now() AT TIME ZONE '{ET}')::date - 365")[0][0]}
+
+
+def sql_batches_produced(ctx, months):
+    return _by_month(ctx, "/* numbers_check:batches_produced */ SELECT date_trunc('month', realized_date)::date, "
+                     "count(DISTINCT handle) FROM biz.batches WHERE status = 'Realized' "
+                     "AND date_trunc('month', realized_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_batches_rejected(ctx, months):
+    return _by_month(ctx, "/* numbers_check:batches_rejected */ SELECT date_trunc('month', realized_date)::date, "
+                     "count(DISTINCT handle) FROM biz.batches WHERE status = 'Realized' "
+                     "AND quality_status = 'Rejected' "
+                     "AND date_trunc('month', realized_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_purchase_orders_placed(ctx, months):
+    return _by_month(ctx, "/* numbers_check:purchase_orders_placed */ SELECT date_trunc('month', order_date)::date, "
+                     "count(DISTINCT handle) FROM biz.purchase_orders WHERE NOT pilot "
+                     "AND status IS DISTINCT FROM 'draft' "
+                     "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1",
+                     months, 1)
+
+
+def sql_purchases_ordered(ctx, months):
+    return _by_month(ctx, "/* numbers_check:purchases_ordered */ SELECT date_trunc('month', order_date)::date, "
+                     "total_currency, sum(total) FROM biz.purchase_orders WHERE NOT pilot "
+                     "AND status IS DISTINCT FROM 'draft' "
+                     "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1, 2",
+                     months, 2)
+
+
+def sql_payables_open(ctx, _m):
+    return keyed(ctx.db.q(
+        "/* numbers_check:payables_open */ SELECT amount_due_currency, sum(amount_due) "
+        "FROM biz.supplier_balances GROUP BY 1"), 1)
+
+
+def sql_payables_overdue(ctx, _m):
+    return keyed(ctx.db.q(
+        "/* numbers_check:payables_overdue */ SELECT amount_due_currency, sum(amount_due) "
+        "FROM biz.supplier_balances WHERE days_overdue > 0 AND document_type = 'invoice' "
+        "GROUP BY 1"), 1)
+
+
+# (check id, tile id, row key columns, kind, database reader, dated)
+TILES = (
+    ("revenue", "measure_revenue", ("month", "revenue_currency"), "money", sql_revenue, True),
+    ("gross_margin", "measure_gross_margin", ("month", "margin_currency"), "money",
+     sql_gross_margin, True),
+    ("orders_booked", "measure_orders_booked", ("month",), "count", sql_orders_booked, True),
+    ("invoices_issued", "measure_invoices_issued", ("month",), "count", sql_invoices_issued, True),
+    ("customers_invoiced", "measure_customers_invoiced", ("month",), "count",
+     sql_customers_invoiced, True),
+    ("late_orders", "measure_late_orders", (), "count", sql_late_orders, False),
+    ("open_orders", "measure_open_orders", (), "count", sql_open_orders, False),
+    ("late_purchase_orders", "measure_late_purchase_orders", (), "count",
+     sql_late_purchase_orders, False),
+    ("receivables_overdue", "measure_receivables_overdue_net", ("amount_due_currency",), "money",
+     sql_overdue_receivables, False),
+    ("batches_on_hold", "measure_batches_on_hold", (), "count", sql_batches_on_hold, False),
+    ("batches_produced", "measure_batches_produced", ("month",), "count", sql_batches_produced,
+     True),
+    ("batches_rejected", "measure_batches_rejected", ("month",), "count", sql_batches_rejected,
+     True),
+    ("purchase_orders_placed", "measure_purchase_orders_placed", ("month",), "count",
+     sql_purchase_orders_placed, True),
+    ("purchases_ordered", "measure_purchases_ordered", ("month", "total_currency"), "money",
+     sql_purchases_ordered, True),
+    ("payables_open", "measure_payables_open", ("amount_due_currency",), "money",
+     sql_payables_open, False),
+    ("payables_overdue", "measure_payables_overdue", ("amount_due_currency",), "money",
+     sql_payables_overdue, False),
+)
+TILE_LABEL = {
+    "revenue": "Revenue invoiced, per month and currency",
+    "gross_margin": "Gross margin, per month and currency",
+    "orders_booked": "Sales orders booked, per month",
+    "invoices_issued": "Sales invoices issued, per month",
+    "customers_invoiced": "Customers invoiced, per month",
+    "late_orders": "Late sales orders now", "open_orders": "Open sales orders now",
+    "late_purchase_orders": "Late purchase orders now",
+    "receivables_overdue": "Overdue receivables per currency",
+    "batches_on_hold": "Batches on QC hold now",
+    "batches_produced": "Batches produced, per month",
+    "batches_rejected": "Batches rejected by QC, per month",
+    "purchase_orders_placed": "Purchase orders placed, per month",
+    "purchases_ordered": "Purchase order value, per month and currency",
+    "payables_open": "Payables open per currency",
+    "payables_overdue": "Payables overdue (invoices) per currency",
+}
+
+
+def _tile_check(name, tile_id, keys, kind, reader, dated):
+    def run(ctx: Ctx):
+        def page():
+            return tile_points(tile(ctx, tile_id), keys)
+
+        def truth():
+            months = months_of(page()) if dated else []
+            return reader(ctx, months)
+        yield ctx.compare(f"tile.{name}", f"Insights tile: {TILE_LABEL[name]}",
+                          f"insights/{tile_id}", kind, page, truth)
+    return run
+
+
+for _spec in TILES:
+    check(f"tile.{_spec[0]}", f"Insights tile: {TILE_LABEL[_spec[0]]}")(_tile_check(*_spec))
+
+
+# The Schedule's late orders headline: the same figure as the late_orders tile and Home card
+# (one definition), checked against this file's own words for it (``sql_late_orders``).
+@check("schedule.late_orders", "Schedule: late sales orders now")
+def schedule_late_orders(ctx: Ctx):
+    def page():
+        backlog = ctx.api.get("schedule/overview?limit=1&offset=0").get("open_backlog") or {}
+        if backlog.get("late_active_count") is None:
+            raise Unreadable("the schedule says its late orders were not counted")
+        return {"all": backlog["late_active_count"]}
+    yield ctx.compare("schedule.late_orders", "Schedule: late sales orders now",
+                      "schedule/overview", "count", page, lambda: sql_late_orders(ctx, []))
+
+
+# The Home cards of the owner's starting Home (app/src/app/(w)/home-modules.ts, preset "exec"):
+# three KPI cards and the pulse list, each the latest point of its tile.
+HOME_CARDS = ("revenue", "gross_margin", "orders_booked", "receivables_overdue")
+
+
+def _home_card(name):
+    spec = next(s for s in TILES if s[0] == name)
+    _n, tile_id, keys, kind, reader, dated = spec
+
+    def run(ctx: Ctx):
+        def latest(points: Mapping[str, Any]) -> dict[str, Any]:
+            if not dated:
+                return dict(points)
+            top = sorted({k.split("|")[0] for k in points})[-2:]   # the value and the one it is set against
+            return {k: v for k, v in points.items() if k.split("|")[0] in top}
+
+        def truth():
+            points = latest(tile_points(tile(ctx, tile_id), keys))
+            months = months_of(points) if dated else []
+            return {k: v for k, v in reader(ctx, months).items() if k in points}
+        yield ctx.compare(f"home_card.{name}", f"Home card: {TILE_LABEL[name]} (latest)",
+                          f"home, insights/{tile_id}", kind,
+                          lambda: latest(tile_points(tile(ctx, tile_id), keys)), truth)
+    return run
+
+
+for _name in HOME_CARDS:
+    check(f"home_card.{_name}", f"Home card: {TILE_LABEL[_name]} (latest)")(_home_card(_name))
+
+
+# The Home and Insights revenue and gross margin cards state ONE total in CAD (each USD amount at
+# the exchange rate its own Sage invoice states) beside the two currencies. The page side is
+# the audit the cards read (``finance/currency-audit``, as the Home and Insights cards ask it:
+# a year back to the open month); the database side is this file's own words: each non-pilot
+# line's amount times the rate of its own invoice (CAD at 1; USD with no stated rate is in
+# neither side; another currency is not converted).
+def _audit_months(ctx: Ctx) -> list[Mapping[str, Any]]:
+    today = today_et(ctx)
+    since = (today.replace(day=1) - timedelta(days=400)).replace(day=1)
+    body = ctx.api.get(f"finance/currency-audit?since={since.isoformat()}"
+                       f"&until={next_month(today).isoformat()}")
+    months = body.get("months") if isinstance(body, Mapping) else None
+    if not isinstance(months, list) or not months:
+        raise Unreadable("the currency audit has no months")
+    return sorted(months, key=lambda b: str(b.get("period")))[-2:]   # the value and the one it is set against
+
+
+def _combined_card(name: str, label: str, fields: tuple[str, str, str], sql_for):
+    cad_f, usd_f, total_f = fields
+
+    def run(ctx: Ctx):
+        def page():
+            out: dict[str, Any] = {}
+            for b in _audit_months(ctx):
+                month = str(b["period"])[:7]
+                out[f"{month}|CAD"], out[f"{month}|USD"] = b[cad_f], b[usd_f]
+                out[f"{month}|total in CAD"] = b[total_f]
+            return out
+
+        def truth():
+            months = [date.fromisoformat(str(b["period"])[:7] + "-01") for b in _audit_months(ctx)]
+            out: dict[str, Any] = {}
+            for m, cur, amount, converted in ctx.db.q(sql_for, {"months": months}):
+                key = str(m)[:7]  # guard-ok: the year-month of a date
+                out[f"{key}|{cur}"] = amount
+                out[f"{key}|total in CAD"] = out.get(f"{key}|total in CAD", Decimal(0)) + converted
+            for m in months:   # a month with no USD (or CAD) holds 0 of it on the audit
+                for part in ("CAD", "USD"):
+                    out.setdefault(f"{str(m)[:7]}|{part}", Decimal(0))  # guard-ok: year-month
+                out.setdefault(f"{str(m)[:7]}|total in CAD", Decimal(0))  # guard-ok: year-month
+            return out
+        yield ctx.compare(f"home_card.{name}", label, "home, insights, finance/currency-audit",
+                          "money", page, truth)
+    return run
+
+
+_COMBINED_SQL = (
+    "SELECT date_trunc('month', l.invoice_date)::date, l.{cur}, sum(l.{amt}), "
+    "sum(l.{amt} * CASE WHEN l.{cur} = 'CAD' THEN 1 WHEN i.exchange_rate > 0 THEN i.exchange_rate "
+    "ELSE 0 END) FROM biz.sales_invoice_lines l LEFT JOIN biz.sales_invoices i "
+    "ON i.handle = l.invoice_handle AND NOT i.pilot WHERE NOT l.pilot {extra} "
+    "AND l.{cur} IN ('CAD', 'USD') AND date_trunc('month', l.invoice_date)::date = ANY(%(months)s) "
+    "GROUP BY 1, 2")
+
+check("home_card.revenue_combined",
+      "Home and Insights card: Revenue invoiced, CAD and USD, and the total in CAD at each invoice's rate (latest)")(
+    _combined_card(
+        "revenue_combined",
+        "Home and Insights card: Revenue invoiced, CAD and USD, and the total in CAD at each invoice's rate (latest)",
+        ("cad_amount", "usd_amount", "functional_cad"),
+        "/* numbers_check:revenue_combined */ " + _COMBINED_SQL.format(cur="revenue_currency", amt="revenue", extra="")))
+
+check("home_card.margin_combined",
+      "Home and Insights card: Gross margin, CAD and USD, and the total in CAD at each invoice's rate (latest)")(
+    _combined_card(
+        "margin_combined",
+        "Home and Insights card: Gross margin, CAD and USD, and the total in CAD at each invoice's rate (latest)",
+        ("margin_cad", "margin_usd", "margin_functional_cad"),
+        "/* numbers_check:margin_combined */ " + _COMBINED_SQL.format(
+            cur="margin_currency", amt="margin",
+            extra="AND l.margin_basis IS DISTINCT FROM 'cost_unknown' "
+                  "AND NOT (l.revenue > 0 AND l.margin < -4 * l.revenue)")))
+
+
+# ---- the Weekly review ----------------------------------------------------------------------
+
+def weekly_figure(body: Mapping[str, Any], label: str) -> Any:
+    for section in body.get("sections") or ():
+        for fig in section.get("figures") or ():
+            if fig.get("label") == label:
+                return fig.get("value")
+    raise Unreadable(f"the weekly review has no figure {label!r}")
+
+
+@check("weekly", "Weekly review headline numbers")
+def weekly(ctx: Ctx):
+    body = ctx.api.get("brief/weekly")
+    start = date.fromisoformat(str(body["when"])[:10])
+    end = start + timedelta(days=6)
+    p = {"a": start, "b": end}
+    route = "brief/weekly"
+    yield ctx.compare("weekly.orders_booked", "Weekly review: orders booked", route, "count",
+                      lambda: weekly_figure(body, "Orders booked"),
+                      lambda: ctx.db.q("/* numbers_check:weekly_orders */ SELECT count(DISTINCT handle) "
+                                       f"FROM biz.sales_orders WHERE {ORDER_BOOKED} AND order_date "
+                                       "BETWEEN %(a)s AND %(b)s", p)[0][0])
+    yield ctx.compare("weekly.invoices_issued", "Weekly review: invoices issued", route, "count",
+                      lambda: weekly_figure(body, "Invoices issued"),
+                      lambda: ctx.db.q("/* numbers_check:weekly_invoices */ SELECT count(DISTINCT handle) "
+                                       "FROM biz.sales_invoices WHERE NOT pilot AND invoice_date "
+                                       "BETWEEN %(a)s AND %(b)s", p)[0][0])
+    for cur in ("CAD", "USD"):
+        # "Invoiced" is net of tax, as revenue is everywhere (the Home card, the Insights tile
+        # and the Weekly review all sum the invoices' subtotal); the total adds tax on top
+        yield ctx.compare(f"weekly.invoiced_{cur.lower()}", f"Weekly review: invoiced ({cur})",
+                          route, "money", lambda cur=cur: weekly_figure(body, f"Invoiced ({cur})"),
+                          lambda cur=cur: ctx.db.q(
+                              "/* numbers_check:weekly_invoiced */ SELECT coalesce(sum(subtotal), 0) "
+                              "FROM biz.sales_invoices WHERE NOT pilot AND subtotal_currency = %(c)s "
+                              "AND invoice_date BETWEEN %(a)s AND %(b)s", {**p, "c": cur})[0][0])
+    yield ctx.compare("weekly.late_pos", "Weekly review: late purchase orders", route, "count",
+                      lambda: weekly_figure(body, "Late purchase orders"),
+                      lambda: len(late_pos_truth(ctx)))
+
+
+# ---- supplier and customer panels --------------------------------------------------------------
+
+def object_page(ctx: Ctx, kind: str, handle: str) -> Mapping[str, Any]:
+    path = f"object/{kind}/{quote(handle, safe='')}"
+    return ctx.api.get(path, settled=lambda b: isinstance(b, Mapping) and not b.get("reading"))
+
+
+NONE_FOUND = "None found"
+DATE_KEYS = ("row.received_at", "received_at", "receivedDateTime", "row.receivedDateTime",
+             "row.sent_at", "sent_at", "sentDateTime", "row.sentDateTime", "row.date", "date",
+             "row.created_at", "created_at", "createdDateTime", "row.modified_at", "modified_at",
+             "lastModifiedDateTime", "at", "timestamp")
+ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _linked_day(item: Mapping[str, Any]) -> Optional[str]:
+    at = str(item.get("at") or "").strip()
+    if at:
+        return at
+    fields = (item.get("source") or {}).get("fields") or {}
+    for key in DATE_KEYS:
+        v = fields.get(key)
+        if isinstance(v, str) and ISO_DAY.match(v.strip()):
+            return v.strip()
+    for key, v in fields.items():
+        named = re.search(r"(?:date|time|sent|received|created|_at)$", key, re.I)  # guard-ok: the browser's own date-field rule, repeated so the check reads the date the page shows
+        if named and isinstance(v, str) and ISO_DAY.match(v.strip()):
+            return v.strip()
+    return None
+
+
+NOT_READ = "Not read"
+NOT_COUNTED = "Not counted"
+
+
+def _said(summary: Mapping[str, Any], part: str) -> bool:
+    return any(str(n).startswith(part) for n in summary.get("not_established") or ())
+
+
+def panel_last_message(page: Mapping[str, Any]) -> str:
+    """The "Last message" the panel shows (``supplierLastMessage`` in app/src/lib/record.ts):
+    the account summary's newest message (``supplier.last_message``), "Not read" when the
+    summary says it could not be read; a page without the summary, the newest dated mail or
+    Teams item linked to the record, else the newest dated mail in its activity; a day. No
+    message at all is what the panel says, "None found": a shown value that is compared, not
+    an unreadable one."""
+    summary = page.get("supplier")
+    if isinstance(summary, Mapping):
+        last = summary.get("last_message") or {}
+        if last.get("at") and last.get("source"):
+            return str(last["at"])[:10]
+        return NOT_READ if _said(summary, "Last message") else NONE_FOUND
+    days = [d for d in (_linked_day(i) for i in page.get("linked") or ()
+                        if i.get("kind") in ("email", "teams")) if d]
+    if not days:
+        days = [e["at"] for e in page.get("timeline") or ()
+                if e.get("system") in ("Email", "Teams") and e.get("at") and e.get("source")]
+    return max(days)[:10] if days else NONE_FOUND
+
+
+def panel_pos_on_record(page: Mapping[str, Any]) -> Any:
+    """The panel's "POs on record": the account summary's count (``supplier.orders_total``,
+    "Not counted" when it is not served); a page without the summary, the purchase orders it
+    lists."""
+    summary = page.get("supplier")
+    if isinstance(summary, Mapping):
+        n = summary.get("orders_total")
+        return n if isinstance(n, int) and not isinstance(n, bool) else NOT_COUNTED
+    return sum(1 for r in page.get("related") or () if re.match(r"^PurchaseOrder$", r.get("type", "")))
+
+
+def _last_message_check(ctx: Ctx, id: str, label: str, panel: Callable[[], Mapping[str, Any]],
+                        handle: str, column: str, route: str) -> Result:
+    shown: dict[str, str] = {}
+
+    def page() -> str:
+        shown["day"] = panel_last_message(panel())
+        return shown["day"]
+
+    def truth() -> str:
+        rows = ctx.db.q(f"/* numbers_check:last_message */ SELECT (max(received_at) AT TIME ZONE 'UTC')::date, "
+                        f"(max(received_at) AT TIME ZONE '{ET}')::date FROM biz.emails "
+                        f"WHERE {column} @> ARRAY[%s]", (handle,))
+        utc_day, local = rows[0]
+        if utc_day is None:
+            return NONE_FOUND   # no message tagged to it: the panel must say so
+        # the panel formats a day in the reader's zone: either calendar day of the same
+        # instant is the same message
+        return str(local) if shown.get("day") == str(local) else str(utc_day)
+    return ctx.compare(id, label, route, "text", page, truth)
+
+
+# a purchase order placed: not a draft, and not a Business Central pilot order (``pilot``: BC's
+# test and migration orders, issued by no other system)
+PO_PLACED = "po.status IS DISTINCT FROM 'draft' AND po.pilot IS NOT TRUE"
+
+
+def supplier_page(ctx: Ctx, code: Optional[str], handle: str) -> Mapping[str, Any]:
+    """The supplier's page the way a person opens it by its code. A code two systems' records
+    of the one account share opens a choice of them (``choices``): the person picks one, and
+    any record of the account is its page, so the first choice the account's lineage names is
+    followed; a choice list naming no record of the account is unreadable, never a 0."""
+    if not code:
+        raise Unreadable("the supplier has no code to open its page by")
+    page = object_page(ctx, "Supplier", code)
+    choices = [c for c in page.get("choices") or () if isinstance(c, Mapping)]
+    if not choices or page.get("supplier"):
+        return page
+    ours = {r[0] for r in ctx.db.q(
+        "/* numbers_check:supplier_records */ SELECT unnest(object_ids) FROM biz.lineage "
+        "WHERE view = 'suppliers' AND handle = %s", (handle,))}
+    pick = next((c["object_id"] for c in choices if c.get("object_id") in ours), None)
+    if pick is None:
+        raise Unreadable(f"the code {code} opens a choice of {len(choices)} records, none of "
+                         "them this account's")
+    return object_page(ctx, "Supplier", pick)
+
+
+@check("supplier", "Supplier panels: POs on record and last message, the five busiest suppliers")
+def suppliers(ctx: Ctx):
+    rows = ctx.db.q("/* numbers_check:top_suppliers */ SELECT s.handle, s.name, s.supplier_code, "
+                    f"count(DISTINCT po.handle) FILTER (WHERE {PO_PLACED}) n FROM biz.suppliers s "
+                    "JOIN biz.purchase_orders po ON po.supplier_handle = s.handle "
+                    "GROUP BY s.handle, s.name, s.supplier_code "
+                    "ORDER BY n DESC, s.handle LIMIT %s", (SUBJECTS,))
+    if not rows:
+        raise Unreadable("no supplier with purchase orders in biz.suppliers")
+    for i, (handle, name, code, n) in enumerate(rows, 1):
+        route = f"object/Supplier ({name})"
+
+        def panel(code=code, handle=handle):
+            return supplier_page(ctx, code, handle)
+        yield ctx.compare(f"supplier.{i}.pos", f"Supplier {name}: POs on record", route, "count",
+                          lambda panel=panel: panel_pos_on_record(panel()), lambda n=n: n)
+        yield _last_message_check(ctx, f"supplier.{i}.last_message",
+                                  f"Supplier {name}: last message", panel, handle, "suppliers",
+                                  route)
+
+
+def customer_page(ctx: Ctx, invoice: Optional[str], order: Optional[str]) -> Mapping[str, Any]:
+    """The customer's page the way a person reaches it: from the customer link of its latest
+    invoice (else latest order). The customer's own object id is not the business handle."""
+    kind, number = ("SalesInvoice", invoice) if invoice else ("SalesOrder", order)
+    if not number:
+        raise Unreadable("the customer has no invoice or order to reach its page from")
+    links = [r for r in object_page(ctx, kind, number).get("related") or ()
+             if r.get("type") == "Customer"]
+    if not links:
+        raise Unreadable(f"{kind} {number} links to no customer")
+    return object_page(ctx, "Customer", links[0]["object_id"])
+
+
+@check("customer", "Customer panels: orders, open orders and sales this year, the five busiest customers")
+def customers(ctx: Ctx):
+    rows = ctx.db.q(
+        "/* numbers_check:top_customers */ SELECT c.handle, c.name, count(DISTINCT o.handle) "
+        f"FILTER (WHERE {order_booked('o')}) n, "
+        "(SELECT i.invoice_number FROM biz.sales_invoices i WHERE i.customer_handle = c.handle "
+        "ORDER BY i.invoice_date DESC NULLS LAST, i.handle LIMIT 1), "
+        "(SELECT o2.order_number FROM biz.sales_orders o2 WHERE o2.customer_handle = c.handle "
+        "ORDER BY o2.order_date DESC NULLS LAST, o2.handle LIMIT 1) "
+        "FROM biz.customers c JOIN biz.sales_orders o ON o.customer_handle = c.handle "
+        "GROUP BY c.handle, c.name ORDER BY n DESC, c.handle LIMIT %s", (SUBJECTS,))
+    if not rows:
+        raise Unreadable("no customer with orders in biz.customers")
+    for i, (handle, name, n, invoice, order) in enumerate(rows, 1):
+        route = f"object/Customer ({name})"
+
+        def summary(invoice=invoice, order=order) -> Mapping[str, Any]:
+            page = customer_page(ctx, invoice, order)
+            if not page.get("customer"):
+                raise Unreadable("the page has no customer summary")
+            return page["customer"]
+
+        def shown_total(summary=summary):
+            c = summary()
+            return c["orders_total"] if c.get("orders_total") is not None else c["orders_at_least"]
+        yield ctx.compare(f"customer.{i}.orders", f"Customer {name}: orders", route, "count",
+                          shown_total, lambda n=n: n)
+        yield ctx.compare(
+            f"customer.{i}.open_orders", f"Customer {name}: open orders", route, "count",
+            lambda summary=summary: summary()["open_orders"],
+            lambda h=handle: ctx.db.q(
+                "/* numbers_check:open_orders_of */ SELECT count(DISTINCT handle) FROM biz.sales_orders "
+                f"WHERE customer_handle = %s AND {ORDER_OPEN} "
+                "AND coalesce(open_state, '') <> 'copy_of_record'", (h,))[0][0])
+        yield _sales_year_check(ctx, f"customer.{i}.sales_ytd", f"Customer {name}: sales this year",
+                                handle)
+
+
+def _sales_year_check(ctx: Ctx, id: str, label: str, handle: str) -> Result:
+    """The account page's "Sales this year" (``/api/biz/page``, the section ``years``): the
+    first period's column, named "<year> to <MM-DD>", against the customer's invoices before
+    tax in that span, test (pilot) invoices left out."""
+    span: dict[str, date] = {}
+
+    def page() -> dict[str, Any]:
+        body = ctx.api.get(f"biz/page?kind=customer&h={quote(handle, safe='')}")
+        section = next((s for s in body.get("sections") or () if s.get("key") == "years"), None)
+        if section is None:
+            raise Unreadable("the account page has no yearly sales section")
+        cols = section["columns"]
+        hit = next(((j, re.match(r"^(\d{4}) to (\d{2})-(\d{2})$", c)) for j, c in enumerate(cols)
+                    if re.match(r"^(\d{4}) to (\d{2})-(\d{2})$", c)), None)
+        if hit is None:
+            raise Unreadable(f"no 'year to MM-DD' column in {cols}")
+        j, m = hit
+        span["a"], span["b"] = date(int(m.group(1)), 1, 1), date(int(m.group(1)), int(m.group(2)),
+                                                                    int(m.group(3)))
+        shown = {str((r[0] or {}).get("text")): ((r[j] or {}).get("money") or {}).get("amount")
+                 for r in section["rows"]}
+        # a currency whose first-period cell is blank shows nothing: a difference when the
+        # database has sales in it, not an unreadable page
+        return {c: v for c, v in shown.items() if v is not None}
+
+    def truth() -> dict[str, Any]:
+        rows = ctx.db.q("/* numbers_check:sales_ytd */ SELECT subtotal_currency, sum(subtotal) "
+                        "FROM biz.sales_invoices WHERE customer_handle = %(h)s AND NOT pilot "
+                        "AND invoice_date BETWEEN %(a)s AND %(b)s GROUP BY 1",
+                        {"h": handle, "a": span["a"], "b": span["b"]})
+        return {str(c): v for c, v in rows}
+    return ctx.compare(id, label, "biz/page customer", "money", page, truth)
+
+
+# ---- people --------------------------------------------------------------------------------------
+
+@check("people_mail", "Team page: mail received by the three busiest mailboxes in 28 days")
+def people_mail(ctx: Ctx):
+    """Mail received in the Team page's 28 days (ET days ending at its ``window_to``): the
+    distinct messages to or cc the person from anyone else, not from a bulk sender. The page's
+    own rule leaves out "automated" senders by a sender-name test the data does not hold, so the
+    two can differ by a few percent on a healthy page: this is the one check with a declared
+    tolerance (5%), wide enough for that and far inside the failures it exists for (3 against
+    1,211)."""
+    team = ctx.api.get("team")
+    to = date.fromisoformat(str(team["window_to"])[:10])  # guard-ok: the date part of an ISO day
+    start = to - timedelta(days=27)
+    people = {str(p["name"]).strip().lower(): p for p in team["people"] if not p.get("shared")}
+    window = (f"(e.received_at AT TIME ZONE '{ET}')::date BETWEEN %(a)s AND %(b)s")
+    # the busiest mailboxes of people with a name of their own (a name two staff rows share
+    # cannot be matched to one Team row); a person the Team page does not list at all (a
+    # test account) is passed over to the next
+    ranked = ctx.db.q(
+        "/* numbers_check:top_mailboxes */ SELECT s.name, lower(s.email) FROM biz.staff s JOIN ("
+        f"SELECT e.mailbox, count(*) c FROM biz.emails e WHERE {window} "
+        "AND NOT coalesce(e.mailbox_shared, false) GROUP BY e.mailbox) m ON m.mailbox = s.person_id "
+        "WHERE s.email IS NOT NULL AND (SELECT count(*) FROM biz.staff t WHERE t.name = s.name) = 1 "
+        "ORDER BY m.c DESC, s.name LIMIT %(n)s", {"a": start, "b": to, "n": PEOPLE * 3})
+    rows = [r for r in ranked if str(r[0]).strip().lower() in people][:PEOPLE]
+    if not rows:
+        raise Unreadable("no busy mailbox belongs to a person the Team page lists")
+    for i, (name, email) in enumerate(rows, 1):
+        def page(name=name):
+            person = people.get(name.strip().lower())
+            if person is None:
+                raise Unreadable(f"{name} is not on the Team page")
+            return person["d28"]["mail_received"]
+
+        def truth(email=email):
+            return ctx.db.q(
+                "/* numbers_check:person_mail */ SELECT count(DISTINCT e.message_id) FROM biz.emails e "
+                "WHERE (e.to_addresses || e.cc_addresses) @> ARRAY[%(m)s] AND NOT coalesce(e.is_bulk, false) "
+                f"AND lower(coalesce(e.sender, '')) <> %(m)s AND {window}",
+                {"m": email, "a": start, "b": to})[0][0]
+        res = ctx.compare(f"people_mail.{i}", f"Team: {name}, mail received in 28 days", "team",
+                          "count", page, truth)
+        if res.status == "mismatch" and isinstance(res.page, int) and isinstance(res.truth, int) \
+                and res.truth and abs(res.page - res.truth) <= PERSON_REL * res.truth:
+            res.status, res.detail = "match", f"within {PERSON_REL:.0%} (page {res.page}, database {res.truth})"
+        yield res
+
+
+# ---- invoices ------------------------------------------------------------------------------------
+
+MONEY_TAIL = re.compile(r"([\d,]+(?:\.\d+)?)\s+([A-Z]{3})\s*$")
+
+
+def fact_texts(page: Mapping[str, Any]) -> list[str]:
+    return [str(f.get("text") or "") for f in page.get("facts") or ()]
+
+
+def fact_money(page: Mapping[str, Any], label: str) -> tuple[Decimal, str]:
+    for text in fact_texts(page):
+        if text.startswith(label + ":"):
+            hit = MONEY_TAIL.search(text)
+            if hit:
+                return Decimal(hit.group(1).replace(",", "")), hit.group(2)
+    raise Unreadable(f"the invoice page has no {label!r}")
+
+
+def page_lines(page: Mapping[str, Any]) -> tuple[Decimal, int]:
+    amounts = []
+    for text in fact_texts(page):
+        if re.match(r"^Line \d+:", text):
+            hit = MONEY_TAIL.search(text)
+            if not hit:
+                raise Unreadable(f"a line shows no amount: {excerpt(text, 60)!r}")
+            amounts.append(Decimal(hit.group(1).replace(",", "")))
+    count = next((int(re.search(r"(\d+)\s*$", t).group(1)) for t in fact_texts(page)
+                  if t.startswith("Line count:") and re.search(r"(\d+)\s*$", t)), None)
+    if count is not None and count != len(amounts):
+        raise Unreadable(f"the page lists {len(amounts)} of its {count} lines")
+    return sum(amounts, Decimal(0)), len(amounts)
+
+
+@check("invoice", "Invoice pages: total, and lines adding up to the header, five invoices")
+def invoices(ctx: Ctx):
+    """Five invoices from the database: the three largest of the last 90 days and the two
+    newest, none a pilot (test) invoice."""
+    rows = ctx.db.q(
+        "/* numbers_check:invoice_subjects */ (SELECT handle, invoice_number, total, total_currency, subtotal "
+        f"FROM biz.sales_invoices WHERE NOT pilot AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
+        "ORDER BY total DESC NULLS LAST, handle LIMIT 3) UNION (SELECT handle, invoice_number, total, "
+        "total_currency, subtotal FROM biz.sales_invoices WHERE NOT pilot ORDER BY invoice_date DESC, "
+        "handle LIMIT 2)")
+    if not rows:
+        raise Unreadable("no invoice in biz.sales_invoices")
+    for handle, number, total, currency, subtotal in rows:
+        route = f"object/SalesInvoice ({number})"
+        yield ctx.compare(
+            f"invoice.{number}.total", f"Invoice {number}: total", route, "money",
+            lambda n=number: {fact_money(object_page(ctx, "SalesInvoice", n), "Total amount")[1]:
+                              fact_money(object_page(ctx, "SalesInvoice", n), "Total amount")[0]},
+            lambda: {currency: total})
+        yield ctx.compare(
+            f"invoice.{number}.lines", f"Invoice {number}: lines add up to the subtotal", route,
+            "money", lambda n=number: {"lines": page_lines(object_page(ctx, "SalesInvoice", n))[0]},
+            lambda: {"lines": subtotal})
+
+
+@check("invoice_lines_reconcile", "Every invoice's lines add up to its subtotal (the alarm's own query)")
+def invoice_lines_reconcile(ctx: Ctx):
+    from . import ops_alarms_invoices as inv
+    reader = ctx.invoice_reader or inv.read
+
+    def page():
+        total, bad = reader(getattr(ctx.db, "dsn", None))
+        if not total:
+            raise Unreadable("no invoice readable in biz.sales_invoices")
+        return len([r for r in bad if r.get("subtotal") is not None])
+    yield ctx.compare("invoice_lines_reconcile", "Invoices whose lines do not add up to the subtotal",
+                      "database", "count", page, lambda: 0)

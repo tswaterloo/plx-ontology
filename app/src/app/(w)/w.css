@@ -16,19 +16,19 @@
 
 :root {
   --w-canvas: #ffffff;
-  --w-page: #fbf9f5;
-  --w-side: #e9f2f4;
-  --w-well: #edf5f7;
-  --w-line: rgb(12 48 64 / 0.08);
-  --w-line-2: #cbdbe0;
+  --w-page: #f8f7f4;
+  --w-side: #eceae4;
+  --w-well: #f5f3ee;
+  --w-line: rgb(0 0 0 / 0.07);
+  --w-line-2: #d5d2ca;
   --w-ink: #141923;
   --w-ink-2: #334155;
   --w-ink-3: #526275;
   --w-accent: #0a62c9;
   --w-accent-hover: #0852a9;
   --w-accent-tint: #e8f0fc;
-  --w-select: #e2eff4;
-  --w-hover: #eff6f8;
+  --w-select: #ecebe6;
+  --w-hover: #f6f4ef;
   --w-on-accent: #ffffff;
   --w-red: #b42318;
   --w-red-tint: #fdecea;
@@ -64,7 +64,7 @@
   --w-wash-2: rgb(236 140 64 / 0.15);
   --w-wash-3: rgb(154 79 208 / 0.1);
   --w-pill-shade: rgb(40 36 30 / 0.12);
-  --w-stone: #e9f2f5;
+  --w-stone: #efece6;
   --w-hairline-strong: rgb(0 0 0 / 0.1);
   /* Workbench Apple Liquid Glass tokens (prefixed --w-lg-* so @zakisheriff/liquid-glass's own
      --lg-* tokens stay pure). Crisp low-blur optical glass, never milky. */
@@ -868,13 +868,13 @@
   [data-dir="w"] .rl-bar > [data-testid="record-list-total"] { display: none; }
 }
 
-/* Studio shell: original sunlit aqua satin sheet over /workbench-backdrop.png, with true Liquid Glass sidebar & pills */
-[data-dir="w"] .w-backdrop { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0); contain: strict; }
+/* Studio shell: clean warm-pearl canvas with solid white cards and Liquid Glass sidebar & pills */
+[data-dir="w"] .w-backdrop { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0); contain: strict; background: #f6f5f2; }
 [data-dir="w"] .w-backdrop svg { display: block; width: 100%; height: 100%; }
-:root[data-shell] { background: #E4F4F3 !important; }
+:root[data-shell] { background: #f6f5f2 !important; }
 :root[data-shell] body { background: transparent !important; }
 :root[data-shell] .w-app { background: transparent !important; }
-:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-ink: #0B0D14; --w-ink-2: #2C3340; --w-ink-3: #526072; --w-page: #F6FBFB; --w-canvas: #FFFFFF; }
+:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-ink: #0B0D14; --w-ink-2: #2C3340; --w-ink-3: #526072; --w-page: #f8f7f4; --w-canvas: #FFFFFF; }
 :root[data-shell] .w-app::before {
   content: "";
   position: fixed;
@@ -884,15 +884,11 @@
   bottom: 10px;
   left: 256px;
   border-radius: 22px;
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.76) 0%, rgb(255 255 255 / 0.66) 100%) !important;
-  -webkit-backdrop-filter: blur(42px) saturate(165%) !important;
-  backdrop-filter: blur(42px) saturate(165%) !important;
+  background: #f8f7f4 !important;
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.98),
-    inset 1px 0 0 rgb(255 255 255 / 0.7),
-    inset 0 0 0 1px rgb(255 255 255 / 0.55),
-    0 0 0 1px rgb(10 84 96 / 0.07),
-    0 30px 72px -28px rgb(8 70 88 / 0.30) !important;
+    inset 0 1px 0 rgb(255 255 255 / 0.9),
+    0 0 0 1px rgb(0 0 0 / 0.06),
+    0 12px 32px -20px rgb(20 20 28 / 0.16) !important;
   pointer-events: none;
   transition: left 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
@@ -1084,21 +1080,20 @@
    and --lg-refraction Snell's-law squircle bevel displacement. */
 :root[data-shell] [data-dir="w"] .side.lg-glass,
 [data-dir="w"] .side.lg-glass {
-  --lg-glass-fill: rgb(255 255 255 / 0.18);
-  --lg-glass-blur: 10px;
-  --lg-saturate: 1.95;
-  --lg-brightness: 1.05;
-  --lg-rim-opacity: 1;
-  --lg-edge: rgb(15 40 72 / 0.14);
+  --lg-glass-fill: rgb(255 255 255 / 0.86);
+  --lg-glass-blur: 14px;
+  --lg-saturate: 1.4;
+  --lg-brightness: 1.02;
+  --lg-rim-opacity: 0.85;
+  --lg-edge: rgb(20 20 28 / 0.08);
   --lg-glass-shadow:
-    inset 0 1.5px 1px rgb(255 255 255 / 0.94),
-    inset 1.5px 0 1px rgb(255 255 255 / 0.72),
-    inset 0 -2px 8px rgb(10 42 74 / 0.08),
-    0 0 0 0.5px rgb(12 42 68 / 0.16),
-    0 24px 56px -14px rgb(10 40 72 / 0.28),
-    0 4px 12px -2px rgb(10 40 72 / 0.12);
+    inset 0 1px 0 rgb(255 255 255 / 0.96),
+    inset 0 0 0 1px rgb(255 255 255 / 0.72),
+    0 0 0 1px rgb(0 0 0 / 0.06),
+    0 12px 32px -16px rgb(20 20 28 / 0.14),
+    0 2px 6px -1px rgb(20 20 28 / 0.05);
   border: 0;
-  color: #0b1220;
+  color: #141923;
 }
 :root[data-shell] [data-dir="w"] .side.lg-glass.lg-glass--host,
 [data-dir="w"] .side.lg-glass.lg-glass--host {
@@ -1998,13 +1993,7 @@
 /* 4d. Toast clears right-hand drawers/sheets cleanly on desktop */
 @media (min-width: 1024px) {
   :root:has([role="dialog"].sheet) .toast-host {
-    left: 268px !important;
-  }
-  :root[data-rail]:has([role="dialog"].sheet) .toast-host {
-    left: 92px !important;
-  }
-  :root:has([role="dialog"].sheet) .toast-host .toast {
-    transform: none !important;
+    right: 64px !important;
   }
 }
 
@@ -2480,3 +2469,6 @@
     transform: none !important;
   }
 }
+
+/* a card's total in CAD, and what it is made of per currency (revenue, gross margin) */
+[data-dir="w"] .kpi-parts { margin: 0; font-size: 12.5px; line-height: 17px; color: var(--w-ink-3); overflow-wrap: break-word; }

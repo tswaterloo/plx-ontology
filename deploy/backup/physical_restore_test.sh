@@ -51,7 +51,15 @@ rs "set -e; rm -rf $T; mkdir -p -m 700 $T/run; mkdir -m 700 $T/pg; cd $T/pg
         [ \$oid = base ] || ln -sfn $T/ts/\$oid pg_tblspc/\$oid
       done
     else
+      set -o pipefail
       zstd -q -d -c $base/base.tar.zst | tar -x
+      # a tablespace's tar (<oid>.tar.zst, plx_data2 since 24 Nov) goes beside the copy
+      for s in $base/[0-9]*.tar.zst; do
+        [ -f \$s ] || continue
+        oid=\$(basename \$s .tar.zst); mkdir -p -m 700 $T/ts/\$oid
+        zstd -q -d -c \$s | tar -x -C $T/ts/\$oid
+        ln -sfn $T/ts/\$oid pg_tblspc/\$oid
+      done
     fi
     # a backup taken with -X stream carries the WAL to its own end
     for w in $base/pg_wal.tar $base/pg_wal.tar.zst $base/pg_wal.tar.gz; do
@@ -60,8 +68,13 @@ rs "set -e; rm -rf $T; mkdir -p -m 700 $T/run; mkdir -m 700 $T/pg; cd $T/pg
     done
     if [ -f $base/backup_manifest ]; then cp $base/backup_manifest $T/backup_manifest; else cp $T/pg/backup_manifest $T/backup_manifest; fi
     # SKIP_VERIFY=1 (a build copy in a hurry): the checksum pass runs beside the replay instead
-    if [ "${SKIP_VERIFY:-0}" = 1 ]; then (nohup $B/pg_verifybackup -q -n -m $T/backup_manifest $T/pg > $T/verify.out 2>&1 || echo verify_failed > $T/verify.status) >/dev/null 2>&1 & else
+    if [ "${SKIP_VERIFY:-0}" = 1 ] && [ ! -s tablespace_map ]; then (nohup $B/pg_verifybackup -q -n -m $T/backup_manifest $T/pg > $T/verify.out 2>&1 || echo verify_failed > $T/verify.status) >/dev/null 2>&1 & else
     $B/pg_verifybackup -q -n -m $T/backup_manifest $T/pg > $T/verify.out 2>&1 || { echo verify_failed > $T/verify.status; }; fi
+    # tablespace_map names the box's paths (/data2/...): point each at its restored folder, after
+    # the checksum pass above (the manifest holds the file as taken)
+    if [ -s tablespace_map ]; then
+      while read -r o p; do echo \$o $T/ts/\$o; done < tablespace_map > tablespace_map.new && mv tablespace_map.new tablespace_map
+    fi
     rm -f postmaster.pid standby.signal; touch recovery.signal; : > postgresql.auto.conf
     cat > $T/postgresql.conf <<EOF
 data_directory = '\$HOME/${RESTORE_DIR:-plx-restore-test}/pg'

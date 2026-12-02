@@ -324,7 +324,7 @@ export function AssistMemoryView() {
             <div className="flex items-center gap-2">
               <BookMarked className="size-4 shrink-0 text-accent" aria-hidden />
               <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">
-                Persistent memory & writing style
+                What Assist remembers
               </h2>
               <span className="inline-flex items-center gap-1 rounded-sm bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-muted">
                 <Lock className="size-3" aria-hidden />

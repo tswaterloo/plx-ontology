@@ -72,7 +72,7 @@ class GateTests(unittest.TestCase):
             return True
 
         runtime_gate.key_material = lambda actor: {"actor": actor}
-        host = _host()
+        host = self.host = _host()
         with mock.patch("operating.ontology_tools_evidence.RuntimeCitations"):
             gate = host._item_gate(runtime_gate)
         patches = [mock.patch("operating.employee_permissions.reader_unrestricted",
@@ -106,6 +106,38 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate("owner", FILE))
         self.assertEqual(calls, [FILE])
         self.assertEqual(gate.key_material("owner"), ("people-excluded", "tag-1"))
+
+    def test_a_full_reader_whose_mail_is_scoped_keeps_the_gate_for_mail_and_meetings(self):
+        # A full reader not reading every mailbox (Ricardo's
+        # kind) is decided by the runtime gate (their mail reach) for mail, calendar
+        # events and transcripts, and their gate key is the runtime gate's own, so no
+        # bulk reader (plx.sql, plx.table, the object filter) decides their mail by the
+        # set; Teams stays the set's
+        gate, calls = self._gate(full=True)
+        scoped = types.SimpleNamespace(full_mail=lambda: False)
+        host_runtime = self.host.runtime
+        host_runtime.employee_gate.entitlement = lambda actor: scoped
+        for handle in (MAIL_X, MAIL_X + "#attachment=a1", "calendar-event://cal/e1@g1-3",
+                       "meeting-transcript://org/m1/t1@g1-3"):
+            calls.clear()
+            self.assertTrue(gate("ricardo", handle))          # the runtime gate's answer
+            self.assertEqual(calls, [handle])
+        calls.clear()
+        self.assertFalse(gate("ricardo", TEAMS_X))            # the set: withheld
+        self.assertEqual(calls, [])
+        self.assertEqual(gate.key_material("ricardo"), {"actor": "ricardo"})
+        self.assertEqual(gate.full_reader_tag("ricardo"), "")
+        self.assertEqual(people_excluded.full_reader(types.SimpleNamespace(item_gate=gate),
+                                                     "ricardo"), "")
+        # the same reader reading every mailbox: the set and its key, as before
+        host_runtime.employee_gate.entitlement = lambda actor: types.SimpleNamespace(
+            full_mail=lambda: True)
+        calls.clear()
+        self.assertFalse(gate("vince", MAIL_X))
+        self.assertTrue(gate("vince", "calendar-event://cal/e1@g1-3"))
+        self.assertEqual(calls, [])
+        self.assertEqual(gate.key_material("vince"), ("people-excluded", "tag-1"))
+        self.assertEqual(gate.full_reader_tag("vince"), "tag-1")
 
     def test_a_handle_the_set_does_not_cover_keeps_the_gate(self):
         # R1: recorded after the set (a newer version of it, its page form or its

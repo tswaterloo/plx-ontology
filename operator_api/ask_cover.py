@@ -72,6 +72,38 @@ _DIRECT_COMPLETE_TOOLS = frozenset({
     "plx.process", "plx.my_open_work", "plx.my_work", "plx.read_document", "plx.read_web_link",
 })
 
+# Deterministic anti-punt check (shared single source of truth with Assist): catch answers
+# that confess they skipped captured files or ask the user to send a workbook/PDF already
+# held in the capture store.
+from operating.canonical_truth import PUNT_PATTERNS as _PUNT_PATTERNS
+
+
+def punt_flags(text: str, events: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, str]]:
+    """Flag sentences where the draft punted on captured PDFs, workbooks, or attachments
+    instead of opening them with ``plx.open``."""
+    del events
+    if not text or not _PUNT_PATTERNS.search(text):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for a, b in ask_patch.spans(text):
+        sent = text[a:b].strip()
+        if not sent or sent in seen:
+            continue
+        if _PUNT_PATTERNS.search(sent):
+            seen.add(sent)
+            out.append({
+                "kind": "A",
+                "sentence": sent,
+                "why": "The draft punted on captured files or attachments instead of opening them.",
+                "would_settle": (
+                    "Open the relevant email attachments, PDFs, or workbooks now with plx.open "
+                    "(opened emails return `attachments` with short refs, and the `attachments` "
+                    "and `sharepoint_files` SQL views list handles by name) and report the exact details."
+                ),
+            })
+    return out
+
 
 def cover_mode(environ: Mapping[str, str] = os.environ) -> str:
     """Execution mode for ``ask_cover``: ``smart`` (default: sync only on high-risk
@@ -95,6 +127,8 @@ def needs_sync_check(printed: str, events: Sequence[Mapping[str, Any]],
     """
     if untraced:
         return True, "untraced_figures"
+    if punt_flags(printed, events):
+        return True, "unopened_files_punt"
     ev_list = [e for e in _evidence(events) if not _args(e).get("page")]
     if not ev_list:
         return False, "no_reads"
@@ -317,6 +351,7 @@ def check(asker: Any, question: str, answer: str, events: Sequence[Mapping[str, 
     """The flags for ``answer`` (as the session wrote it). Any failure is ``not_checked``
     with why, logged, never raised."""
     started = time.monotonic()
+    punts = punt_flags(answer, events)
     custom = call or getattr(asker, "_cover_call", None)
     why = None
     try:
@@ -330,11 +365,17 @@ def check(asker: Any, question: str, answer: str, events: Sequence[Mapping[str, 
                 why = "no reply"
                 break
             try:
-                return Cover("checked", parse(reply), time.monotonic() - started)
+                parsed = parse(reply)
+                if punts:
+                    existing = {f["sentence"] for f in parsed}
+                    parsed = [p for p in punts if p["sentence"] not in existing] + parsed
+                return Cover("checked", parsed, time.monotonic() - started)
             except Unreadable:
                 why = "could not read its reply"
     except Exception as exc:  # noqa: BLE001 - said as not checked, logged by type
         why = f"could not run ({type(exc).__name__})"
+    if punts:
+        return Cover("checked", punts, time.monotonic() - started)
     LOG.warning(json.dumps({"ask_cover_failed": why}))
     return Cover("not_checked", [], time.monotonic() - started, why)
 

@@ -22,6 +22,7 @@ import {
   Search,
   Send,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Workflow,
   X,
@@ -50,12 +51,13 @@ import {
   reopenAutopilotItem,
   workLogPath,
   type AssistJob,
+  type DraftList,
   type PreparedItem,
 } from "@/lib/api";
 import { assistItemPortPayload, peekAssistPort, portToAsk } from "@/lib/ask-port";
 import { NO_FILTERS } from "@/lib/autopilot";
 import { noticeKind, plainError } from "@/lib/errors";
-import { formatPersonName, objectHref, safeHref } from "@/lib/format";
+import { formatPersonName, humanizeIsoTimestamps, objectHref, safeHref } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useStaleRefresh } from "@/lib/stale-refresh";
 import type { ActionsLog, AutopilotArea, CardActionOffer, ProactiveSuggestion, SuggestionDraft, WorkLogPage } from "@/lib/types";
@@ -73,13 +75,18 @@ import {
 } from "../../_core/data";
 import type { ItemDecisionMeta } from "../../_core/run";
 import { startJob } from "../../_core/search";
-import { itemTrail, jobTrail } from "../../_core/trail";
-import { Item, Piece, Rich, Trail } from "../parts";
+import { itemTrail, jobTrail, type Entry } from "../../_core/trail";
+import { buildItemGlassBox, buildPieceGlassBox, externalOpenLabel, Inline, Item, Piece, Rich, stripInternalIds, Trail } from "../parts";
 import { useW, Who } from "../shell";
 import { Glass, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "../glass";
-import { rowOf, Triage, type TRow } from "./triage";
+import { actionVerb, dueLabel, foldConversations, linkedJobLabel, orderNeeds, rowOf, Triage, type TRow } from "./triage";
+import { leaveDraftOk } from "@/lib/unsaved-draft";
+import { DraftUse } from "@/components/autopilot/draft-use";
+import { GlassBoxTrace, classifyGlassBoxSourceKind, type GlassBoxSource } from "@/components/autopilot/glass-box-trace";
+import { CardEvidencePanel } from "@/components/card-evidence";
+import { InPlaceRefineBar } from "@/components/autopilot/in-place-refine";
 import { PreparedFeedback } from "@/components/autopilot/prepared-feedback";
-import { Dialog } from "radix-ui";
+import { Dialog, DropdownMenu } from "radix-ui";
 
 const loadAuditView = () => import("@/components/autopilot/audit");
 const loadAutopilotView = () => import("@/components/autopilot/area");
@@ -97,7 +104,7 @@ const TimeSavedPanel = dynamic(() => loadTimeSaved().then((m) => m.TimeSavedPane
 const WorkLogRow = dynamic(() => loadWorkLogRow().then((m) => m.WorkLogRow));
 const WorkflowStudio = dynamic(() => loadWorkflowStudio().then((m) => m.WorkflowStudio));
 
-export type PrimaryTab = "ready" | "inbox" | "working" | "history";
+export type PrimaryTab = "ready" | "waiting" | "working" | "history";
 export type ToolTab = "automations" | "memory";
 export type Tab = PrimaryTab | ToolTab;
 export type ReadySub = "all" | "drafts" | "suggestions";
@@ -120,8 +127,12 @@ export function resolveAssistTabParam(
   if (raw === "suggestions") {
     return { tab: "ready", readySub: "suggestions" };
   }
-  if (raw === "inbox" || raw === "replies" || raw === "messages" || raw === "tasks") {
-    return { tab: "inbox" };
+  // One "Needs you" list (walk 12-02): the old Inbox & Tasks links open it too.
+  if (raw === "inbox" || raw === "replies" || raw === "messages" || raw === "tasks" || raw === "needs") {
+    return { tab: "ready" };
+  }
+  if (raw === "waiting" || raw === "waits" || raw === "chase") {
+    return { tab: "waiting" };
   }
   if (raw === "working") {
     return { tab: "working" };
@@ -261,7 +272,6 @@ function WAssistInner() {
   const [asking, setAsking] = useState(false);
   const [composing, setComposing] = useState(false);
   const field = useRef<HTMLInputElement>(null);
-  const toolsRef = useRef<HTMLElement | null>(null);
   const queuesRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -290,12 +300,19 @@ function WAssistInner() {
   }, [jobParam, itemParam, newParam, showParam, tabParam, subParam, portParam, setTab]);
 
   // Unified, deduplicated queue rows for the 4 primary tabs.
+  // Needs you: ready jobs, then every item whose next move is yours, one row per conversation,
+  // what is due within a day first (overdue first), then the newest.
   const readyDraftRows = useMemo<TRow[]>(
     () => [
       ...a.ready.map((j) => rowOf({ job: j }, "job")),
-      ...a.readyItems.map((i) => rowOf({ item: i }, i.kind === "your_call" ? "your call" : "reply")),
+      ...orderNeeds(
+        foldConversations(
+          a.readyItems.map((i) =>
+            rowOf({ item: i, linkedJob: a.jobFor(i.item_id) }, i.kind === "todo" ? "task" : i.kind === "your_call" ? "your call" : "reply")),
+        ),
+      ),
     ],
-    [a.ready, a.readyItems],
+    [a.ready, a.readyItems, a.jobFor],
   );
   const readySuggestionRows = useMemo<TRow[]>(
     () => a.readySuggestions.map((s) => rowOf({ suggestion: s }, "suggestion")),
@@ -305,12 +322,9 @@ function WAssistInner() {
     () => [...readyDraftRows, ...readySuggestionRows],
     [readyDraftRows, readySuggestionRows],
   );
-  const inboxRows = useMemo<TRow[]>(
-    () =>
-      a.inboxItems.map((i) =>
-        rowOf({ item: i }, i.kind === "todo" ? "task" : i.kind === "your_call" ? "your call" : "reply"),
-      ),
-    [a.inboxItems],
+  const waitingRows = useMemo<TRow[]>(
+    () => foldConversations(a.waitingItems.map((i) => rowOf({ item: i, linkedJob: a.jobFor(i.item_id) }, "task"))),
+    [a.waitingItems, a.jobFor],
   );
   const workingRows = useMemo<TRow[]>(
     () => a.working.map((j) => rowOf({ job: j }, "running")),
@@ -338,11 +352,11 @@ function WAssistInner() {
       if (readySub === "suggestions") return readySuggestionRows;
       return readyAllRows;
     }
-    if (tab === "inbox") return inboxRows;
+    if (tab === "waiting") return waitingRows;
     if (tab === "working") return workingRows;
     if (tab === "history") return historySub === "activity" ? [] : historyRows;
     return readyAllRows;
-  }, [tab, readySub, readyDraftRows, readySuggestionRows, readyAllRows, inboxRows, workingRows, historyRows, historySub]);
+  }, [tab, readySub, readyDraftRows, readySuggestionRows, readyAllRows, waitingRows, workingRows, historyRows, historySub]);
 
   const [order, setOrder] = useState<TRow[]>([]);
   const seq = order.length ? order : rows;
@@ -412,18 +426,27 @@ function WAssistInner() {
     [a, tell],
   );
 
-  const loading = a.jobs.loading && a.items.loading && rows.length === 0;
+  // Loading until every list this tab shows has been read: "nothing needs you" is said only
+  // after a read that succeeded came back empty (walk 12-02: the jobs read answered first and the
+  // page said "Nothing is ready" for 13-30 s while the list was still being read).
+  const loading = (a.jobs.loading || a.items.loading) && rows.length === 0;
   const syncingMore = !loading && (a.jobs.loading || a.items.loading);
 
   const PRIMARY_TABS: [PrimaryTab, string, number][] = [
-    ["ready", "Ready for you", readyAllRows.length],
-    ["inbox", "Inbox & Tasks", inboxRows.length],
-    ["working", "Working", workingRows.length],
-    ["history", "History", a.finished.length + a.historyItems.length],
+    ["ready", "Needs you", readyAllRows.length],
+    ["waiting", "Waiting on others", waitingRows.length],
+    ["working", "Assist is working", workingRows.length],
+    ["history", "Done", a.finished.length + a.historyItems.length],
   ];
-  const TOOL_TABS: [ToolTab, string, typeof Workflow][] = [
-    ["automations", "Automations", SlidersHorizontal],
-    ["memory", "Memory", BookMarked],
+  const TAB_HELP: Record<PrimaryTab, string> = {
+    ready: "Asks, decisions and to-dos where the next move is yours, one row per conversation. Due soonest first, then newest.",
+    waiting: "Things you asked someone for and haven't had back. Chase from here.",
+    working: "Jobs you gave Assist that are still running.",
+    history: "What you handled here, with undo.",
+  };
+  const TOOL_TABS: [ToolTab, string, typeof Workflow, string][] = [
+    ["automations", "Automations", SlidersHorizontal, "Standing rules: when something happens, Assist prepares the work for you to approve."],
+    ["memory", "Memory", BookMarked, "What Assist learned from how you write and decide. Edit or forget any of it."],
   ];
 
   const isTool = TOOLS.includes(tab as ToolTab);
@@ -432,7 +455,7 @@ function WAssistInner() {
   const move = (d: number) => {
     const k = Math.max(0, Math.min(seq.length - 1, (idx < 0 ? 0 : idx) + d));
     const n = seq[k];
-    if (n) {
+    if (n && (k === idx || leaveDraftOk())) {
       setOpen(n.s);
       setCursor(k);
     }
@@ -467,36 +490,43 @@ function WAssistInner() {
             )}
           </h1>
           <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
-            <Glass className="max-w-full rounded-full">
-              <nav
-                ref={toolsRef}
-                data-lg-glide-host=""
-                aria-label="How Assist works for you"
-                className="tools assist-tools relative max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              >
-                <LiquidGlidePill
-                  containerRef={toolsRef}
-                  itemSelector="button"
-                  activeSelector='button[aria-current="page"]'
-                  axis="horizontal"
-                  variant="toolbar"
-                  activeKey={tab}
-                />
-                {TOOL_TABS.map(([k, l, I]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    className="shrink-0 whitespace-nowrap"
-                    aria-current={tab === k ? "page" : undefined}
-                    {...hoverPrefetchProps(tab === k ? null : `assist-tab:${k}`, () => warmAssistToolTab(k))}
-                    onClick={() => setTab(k)}
-                  >
-                    <I className="size-4 shrink-0" strokeWidth={2} />
-                    {l}
-                  </button>
-                ))}
-              </nav>
-            </Glass>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  className="btn btn-sm shrink-0 whitespace-nowrap"
+                  aria-current={tool ? "page" : undefined}
+                  data-testid="assist-how-menu"
+                >
+                  <SlidersHorizontal className="size-4 shrink-0" />
+                  How Assist works for you
+                  <ChevronDown className="size-3.5 shrink-0" aria-hidden />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={6}
+                  data-testid="assist-how-menu-content"
+                  className="z-50 max-w-[340px] rounded-xl border border-border bg-surface p-1.5 text-fg shadow-lg"
+                >
+                  {TOOL_TABS.map(([k, l, I, help]) => (
+                    <DropdownMenu.Item
+                      key={k}
+                      className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-[14px] text-fg outline-none transition-colors data-[highlighted]:bg-hover"
+                      onSelect={() => setTab(k)}
+                      {...hoverPrefetchProps(tab === k ? null : `assist-tab:${k}`, () => warmAssistToolTab(k))}
+                    >
+                      <I className="mt-0.5 size-4 shrink-0 text-muted" strokeWidth={2} />
+                      <span className="flex flex-col">
+                        <span className="font-semibold text-fg">{l}</span>
+                        <span className="text-[12.5px] font-normal text-muted">{help}</span>
+                      </span>
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
             <button
               type="button"
               className="btn btn-primary btn-sm shrink-0 whitespace-nowrap"
@@ -511,7 +541,7 @@ function WAssistInner() {
               }}
             >
               <Workflow className="size-4 shrink-0" />
-              New job
+              Ask Assist to do something
             </button>
           </div>
         </div>
@@ -550,6 +580,11 @@ function WAssistInner() {
             ))}
           </div>
         )}
+        {!tool && (
+          <p className="mt-1 text-[12.5px] text-[var(--w-ink-3)]" data-testid="assist-tab-help">
+            {TAB_HELP[tab as PrimaryTab]}
+          </p>
+        )}
       </header>
 
       {!tool && composing && (
@@ -575,7 +610,7 @@ function WAssistInner() {
               onKeyDown={(e) => {
                 if (e.key === "Escape") setComposing(false);
               }}
-              placeholder="For example: chase POs more than two weeks late, update Mission Control tasks, and draft supplier emails"
+              placeholder="Say it in your words: a reply, a quote, a PO, a chase. Assist prepares it and you approve"
               className="h-9 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--w-ink-3)]"
             />
             <button type="submit" disabled={!ask.trim() || asking} className="btn btn-primary btn-sm shrink-0 whitespace-nowrap">
@@ -754,11 +789,11 @@ function WAssistInner() {
               )}
               {!loading &&
                 (() => {
-                  const isItemTab = tab === "inbox";
+                  const isItemTab = tab === "waiting";
                   const isJobTab = tab === "working";
-                  const blockingItemError = isItemTab && Boolean(a.items.error) && rows.length === 0;
-                  const blockingJobError = isJobTab && Boolean(a.jobs.error) && rows.length === 0;
-                  const blockingReadyError = tab === "ready" && Boolean(a.jobs.error) && Boolean(a.items.error) && rows.length === 0;
+                  const blockingItemError = (isItemTab || tab === "ready") && Boolean(a.items.error) && !a.jobs.error && rows.length === 0;
+                  const blockingJobError = (isJobTab || tab === "ready") && Boolean(a.jobs.error) && !a.items.error && rows.length === 0;
+                  const blockingReadyError = Boolean(a.jobs.error) && Boolean(a.items.error) && rows.length === 0;
 
                   if (blockingItemError) {
                     return <LoadProblem className="mt-4" message="Messages and tasks could not be read right now." onRetry={a.items.retry} />;
@@ -781,8 +816,8 @@ function WAssistInner() {
 
                   const emptyText =
                     ({
-                      ready: "Nothing is ready to approve. Give Assist a job and its prepared drafts land here.",
-                      inbox: "No open messages or tasks need triage right now.",
+                      ready: "Nothing needs you right now.",
+                      waiting: "You aren't waiting on anyone right now.",
                       working: "Nothing is running right now.",
                       history:
                         historySub === "snoozed"
@@ -799,10 +834,19 @@ function WAssistInner() {
                       {a.jobs.error && (tab === "ready" || isJobTab) && (
                         <LoadProblem className="mb-3" message="Jobs could not be read right now." onRetry={a.jobs.retry} />
                       )}
-                      {a.items.error && (tab === "ready" || isItemTab) && (
+                      {a.items.error && (tab === "ready" || isItemTab) && rows.length > 0 && (
                         <LoadProblem className="mb-3" message="Messages could not be read right now." onRetry={a.items.retry} />
                       )}
-                      {rows.length === 0 && allSwitchesOff && (tab === "ready" || tab === "inbox") && (
+                      <ListStatusNote list={a.items.data} />
+                      {(tab === "ready" || tab === "waiting") && !a.allAges && (a.items.data?.older ?? 0) > 0 && (
+                        <p className="mb-2 text-[12.5px] text-[var(--w-ink-3)]" data-testid="assist-older-note">
+                          {a.items.data?.older} older {a.items.data?.older === 1 ? "item isn't" : "items aren't"} listed (opened more than 14 days ago and still open).{" "}
+                          <button type="button" className="underline" onClick={() => a.setAllAges(true)}>
+                            Show them
+                          </button>
+                        </p>
+                      )}
+                      {rows.length === 0 && allSwitchesOff && (tab === "ready" || tab === "waiting") && (
                         <div className="card mb-4 flex flex-wrap items-center justify-between gap-4 px-5 py-4" data-testid="assist-switches-onboarding">
                           <div className="min-w-0 flex-1 space-y-1">
                             <p className="text-[15px] font-semibold text-[var(--w-ink)]">All your Assist switches are off</p>
@@ -839,14 +883,14 @@ function WAssistInner() {
                               cursor={cursor}
                               setCursor={setCursor}
                               onOrder={setOrder}
-                              onOpen={(r) => setOpen(r.s)}
+                              onOpen={(r) => { if (leaveDraftOk()) setOpen(r.s); }}
                               onReopen={tab === "history" ? handleReopenRow : undefined}
                               empty={emptyText}
                             />
                           </div>
-                          <div className="min-w-0" data-testid="assist-detail-pane">
+                          <div className="min-w-0 lg:sticky lg:top-4" data-testid="assist-detail-pane">
                             {hasSelectedEntity && open ? (
-                              <div className="card overflow-hidden">
+                              <div className="card flex flex-col overflow-hidden lg:max-h-[calc(100vh-140px)]">
                                 <DetailContent
                                   a={a}
                                   open={open}
@@ -880,7 +924,7 @@ function WAssistInner() {
                           cursor={cursor}
                           setCursor={setCursor}
                           onOrder={setOrder}
-                          onOpen={(r) => setOpen(r.s)}
+                          onOpen={(r) => { if (leaveDraftOk()) setOpen(r.s); }}
                           onReopen={tab === "history" ? handleReopenRow : undefined}
                           empty={emptyText}
                         />
@@ -898,7 +942,7 @@ function WAssistInner() {
         <MobileInspectorSheet
           a={a}
           open={open}
-          onClose={() => setOpen(null)}
+          onClose={() => { if (leaveDraftOk()) setOpen(null); }}
           idx={idx}
           count={seq.length}
           move={move}
@@ -922,6 +966,46 @@ export default function WAssist() {
 }
 
 /* ---------- Controlled Checklist State persisted per job ---------- */
+/** What the server said about the list itself: off (and why), or stale since when. Said above the
+ *  rows so a short or empty list is never read as "nothing needs you" when it is not. */
+export function formatAssistStaleBanner(reason: string | null | undefined, staleSince?: string | null): string {
+  const cleanReason = humanizeIsoTimestamps(String(reason ?? "").trim())
+    .trim()
+    .replace(/\.+$/, "");
+  const base = cleanReason ? `Not fully up to date: ${cleanReason}.` : "Not fully up to date.";
+  const checkedRaw = staleSince ? humanizeIsoTimestamps(at(staleSince)).trim() : "";
+  const checked = checkedRaw ? ` Last checked ${checkedRaw.endsWith(".") ? checkedRaw : `${checkedRaw}.`}` : "";
+  return `${base}${checked}`.replace(/\.{2,}/g, ".");
+}
+
+export function ListStatusNote({ list }: { list: DraftList | null | undefined }) {
+  if (!list) return null;
+  const status = String(list.status ?? "").toLowerCase();
+  const reason = String(list.reason ?? "").trim();
+  if (status === "off") {
+    const cleanOffReason = humanizeIsoTimestamps(reason).trim().replace(/\.+$/, "");
+    const why =
+      reason === "not_opted_in"
+        ? "Assist isn't switched on for this person yet, so their list isn't prepared."
+        : reason === "opt_in_unreadable"
+          ? "Assist couldn't read who has it switched on, so no list is shown. Try again shortly."
+          : `This list is off${cleanOffReason ? `: ${cleanOffReason}.` : "."}`;
+    return (
+      <p className="mb-2 text-[13px] text-[var(--w-ink-2)]" role="status" data-testid="assist-list-off">
+        {why.replace(/\.{2,}/g, ".")}
+      </p>
+    );
+  }
+  if (status === "stale") {
+    return (
+      <p className="mb-2 text-[13px] text-[var(--w-ink-2)]" role="status" data-testid="assist-list-stale">
+        {formatAssistStaleBanner(reason, list.stale_since)}
+      </p>
+    );
+  }
+  return null;
+}
+
 const CHECKLIST_STORAGE_PREFIX = "workbench.assist.checklist.v1:";
 
 function readChecklistState(jobId: string): Record<number, boolean> {
@@ -945,24 +1029,19 @@ function writeChecklistState(jobId: string, state: Record<number, boolean>): voi
   }
 }
 
-function JobChecklist({ job }: { job: AssistJob }) {
-  const [checked, setChecked] = useState<Record<number, boolean>>(() => readChecklistState(job.job_id));
-  useEffect(() => {
-    setChecked(readChecklistState(job.job_id));
-  }, [job.job_id]);
-
-  const toggle = (i: number) => {
-    setChecked((prev) => {
-      const next = { ...prev, [i]: !prev[i] };
-      writeChecklistState(job.job_id, next);
-      return next;
-    });
-  };
-
+function JobChecklist({
+  job,
+  checked,
+  onToggle,
+}: {
+  job: AssistJob;
+  checked: Record<number, boolean>;
+  onToggle: (index: number) => void;
+}) {
   const checkedCount = job.checklist.filter((_, i) => Boolean(checked[i])).length;
 
   return (
-    <section className="well px-5 py-4" data-testid="assist-job-checklist">
+    <section className="well px-4 py-3.5" data-testid="assist-job-checklist">
       <div className="flex items-center justify-between gap-2">
         <h2 className="t-sec">Check before you approve</h2>
         <span className="t-meta num" data-testid="checklist-progress">
@@ -971,21 +1050,52 @@ function JobChecklist({ job }: { job: AssistJob }) {
       </div>
       <ul className="mt-3 space-y-2.5">
         {job.checklist.map((c, i) => (
-          <li key={i} className="grid grid-cols-[22px_1fr] gap-3 text-[15px] leading-[23px]">
-            <input
-              type="checkbox"
-              className="check"
-              checked={Boolean(checked[i])}
-              onChange={() => toggle(i)}
-              aria-label={`Checked: ${c.text.slice(0, 60)}`}
-            />
-            <span className={checked[i] ? "line-through opacity-60" : ""}>
-              <Rich text={c.text} className="!text-[15px] !leading-[23px]" />
-            </span>
+          <li key={i}>
+            <label className="grid cursor-pointer grid-cols-[22px_1fr] gap-3 text-[14.5px] leading-[21px]">
+              <input
+                type="checkbox"
+                className="check"
+                checked={Boolean(checked[i])}
+                onChange={() => onToggle(i)}
+              />
+              <span className={checked[i] ? "line-through opacity-60" : ""}>
+                <Rich text={stripInternalIds(c.text)} className="!text-[14.5px] !leading-[21px]" />
+              </span>
+            </label>
           </li>
         ))}
       </ul>
     </section>
+  );
+}
+
+function ExecutiveSummary({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const clean = stripInternalIds(text).trim();
+  if (!clean) return null;
+  const isLong = clean.length > 155 || clean.includes("\n");
+  return (
+    <div
+      className="flex items-start justify-between gap-2 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)]/60 px-3.5 py-2"
+      data-testid="assist-exec-summary"
+    >
+      <div className={`min-w-0 flex-1 text-[13.5px] leading-[19px] text-[var(--w-ink-2)] ${expanded ? "" : "line-clamp-2"}`}>
+        {expanded ? (
+          <Rich text={clean} className="!text-[13.5px] !leading-[19px] !text-[var(--w-ink-2)]" />
+        ) : (
+          <Inline text={clean.replace(/\s*\n+\s*/g, " ")} />
+        )}
+      </div>
+      {isLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="shrink-0 text-[12px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
+        >
+          {expanded ? "Less" : "More"}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -1011,6 +1121,116 @@ function workflowPromptFor(s: ProactiveSuggestion): string {
   return `Every Monday at 8:00 AM, monitor for items like "${head}" and draft the follow-up.`;
 }
 
+function buildSuggestionGlassBox(
+  s: ProactiveSuggestion,
+  openRecord: (handle: string, openUrl?: string | null) => void,
+  draftToOverride?: string,
+) {
+  const reasons = s.reasoning ?? [];
+  const draftFacts = s.draft?.facts ?? [];
+  const isInternal = s.draft?.audience === "internal";
+  const recipient = resolveSugRecipient(s.draft?.to as SuggestionDraft["to"] | string | string[] | null | undefined);
+  const effectiveTo = draftToOverride !== undefined ? draftToOverride : recipient.email;
+
+  const sources: GlassBoxSource[] = [];
+  const seen = new Set<string>();
+  for (const [i, r] of reasons.entries()) {
+    const src = r.source;
+    if (!src) continue;
+    const rawOpen = safeHref(src.open_url);
+    const fieldUrl = safeHref(src.fields?.original_url ?? src.fields?.web_url ?? src.fields?.url ?? null);
+    const extUrl =
+      (rawOpen && /^https?:\/\//i.test(rawOpen) ? rawOpen : null) ??
+      (fieldUrl && /^https?:\/\//i.test(fieldUrl) ? fieldUrl : null);
+    const appUrl = rawOpen && rawOpen.startsWith("/") ? rawOpen : null;
+    const key = extUrl ?? src.handle ?? appUrl ?? `r-${i}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = stripInternalIds(src.label || src.handle || "Source record") || "Source record";
+    sources.push({
+      key,
+      label,
+      kindLabel: classifyGlassBoxSourceKind(label, extUrl ?? src.handle, src.system),
+      extHref: extUrl,
+      extLabel: extUrl ? externalOpenLabel(extUrl, src.label ?? undefined) : undefined,
+      appHref: !extUrl ? appUrl : null,
+      onInspect: src.handle ? () => openRecord(src.handle, appUrl) : undefined,
+    });
+  }
+  if (sources.length === 0 && s.subject?.open_url) {
+    const subHref = safeHref(s.subject.open_url);
+    if (subHref) {
+      const subLbl = stripInternalIds(s.subject.label || s.subject.object_id || "Subject record") || "Subject record";
+      sources.push({
+        key: subHref,
+        label: subLbl,
+        kindLabel: classifyGlassBoxSourceKind(subLbl, subHref, s.subject.type),
+        extHref: /^https?:\/\//i.test(subHref) ? subHref : null,
+        extLabel: /^https?:\/\//i.test(subHref) ? externalOpenLabel(subHref, subLbl) : undefined,
+        appHref: subHref.startsWith("/") ? subHref : null,
+      });
+    }
+  }
+
+  const rationale: string[] = [];
+  if ((s.confidence?.why ?? "").trim()) rationale.push(stripInternalIds(s.confidence!.why!.trim()));
+  for (const r of reasons) {
+    const t = stripInternalIds(r.text?.trim() ?? "");
+    if (t) rationale.push(t);
+  }
+  for (const f of draftFacts.slice(0, 6)) {
+    const line = stripInternalIds(f.value ? `${f.fact}: ${f.value}` : f.fact);
+    if (line) rationale.push(line);
+  }
+
+  const gaps: string[] = [];
+  if (s.confidence?.level === "low") {
+    gaps.push("Low confidence recommendation: verify source records directly before sending.");
+  }
+  if (s.draft && !isInternal && !effectiveTo.trim()) {
+    gaps.push("No recipient email address is filled in yet.");
+  }
+
+  return { sources, rationale, gaps };
+}
+
+function suggestionTrail(s: ProactiveSuggestion): Entry[] {
+  const out: Entry[] = [];
+  const head = suggestionHeadline(s).replace(/\s{2,}/g, " ").trim();
+  const subHref = safeHref(s.subject?.open_url) ?? undefined;
+  out.push({
+    key: "sug-signal",
+    kind: "found",
+    title: s.subject?.label ? `Flagged ${s.subject.label}` : "Proactive signal detected",
+    detail: head,
+    href: subHref,
+    tone: "info",
+  });
+  (s.reasoning ?? []).forEach((r, i) => {
+    const src = r.source;
+    const ext = safeHref(src?.open_url ?? src?.fields?.original_url ?? src?.fields?.web_url ?? src?.fields?.url ?? null) ?? undefined;
+    out.push({
+      key: `sug-reason-${i}`,
+      kind: "linked",
+      title: src?.label || `Evidence ${i + 1}`,
+      detail: stripInternalIds(r.text || ""),
+      records: src?.handle ? [src.handle] : undefined,
+      href: ext,
+      tone: "done",
+    });
+  });
+  if (s.draft) {
+    out.push({
+      key: "sug-draft",
+      kind: "draft",
+      title: s.draft.audience === "internal" ? "Internal draft prepared" : "Email draft prepared",
+      detail: s.draft.subject ? `Subject: ${s.draft.subject}` : "Waiting for your review before sending.",
+      tone: "info",
+    });
+  }
+  return out;
+}
+
 function SuggestionDetailCard({
   s,
   a,
@@ -1018,6 +1238,7 @@ function SuggestionDetailCard({
   readOnly,
   readOnlyTip,
   onOpenWorkflows,
+  hideWhyTrace = false,
 }: {
   s: ProactiveSuggestion;
   a: ReturnType<typeof useAssist>;
@@ -1025,8 +1246,9 @@ function SuggestionDetailCard({
   readOnly?: boolean;
   readOnlyTip?: string;
   onOpenWorkflows?: () => void;
+  hideWhyTrace?: boolean;
 }) {
-  const { tell } = useW();
+  const { tell, openRecord } = useW();
   const recipient = resolveSugRecipient(s.draft?.to as SuggestionDraft["to"] | string | string[] | null | undefined);
   const [draftTo, setDraftTo] = useState(recipient.email);
   const [draftSubject, setDraftSubject] = useState(s.draft?.subject ?? "");
@@ -1048,7 +1270,7 @@ function SuggestionDetailCard({
   const headline = suggestionHeadline(s).replace(/\s{2,}/g, " ").trim();
   const href =
     safeHref(s.subject?.open_url) ??
-    (s.subject?.type && s.subject?.object_id ? objectHref(s.subject.type, s.subject.object_id) : "/records");
+    (s.subject?.type && s.subject?.object_id ? objectHref(s.subject.type, s.subject.object_id) : "/assist");
   const isInternal = s.draft?.audience === "internal";
   const offers = s.actions ?? [];
   const sendOffer = offers.find((o) => o.kind === "send_email" || o.kind === "reply_in_thread") ?? null;
@@ -1090,16 +1312,62 @@ function SuggestionDetailCard({
     }
   };
 
+  const reasons = s.reasoning ?? [];
+  const draftFacts = s.draft?.facts ?? [];
+  const { sources: sugGlassBoxSources, rationale: sugGlassBoxRationale, gaps: sugGlassBoxGaps } = useMemo(
+    () => buildSuggestionGlassBox(s, openRecord, draftTo),
+    [s, openRecord, draftTo],
+  );
+
+  const portSuggestionToAsk = () => {
+    const reasonLines = [
+      s.confidence?.why ? `Confidence (${s.confidence.level}): ${s.confidence.why}` : "",
+      ...reasons.slice(0, 6).map((r) => `- ${r.text}`),
+      ...draftFacts.slice(0, 6).map((f) => `- ${f.value ? `${f.fact}: ${f.value}` : f.fact}`),
+    ].filter(Boolean);
+    const fullDraft = [
+      draftTo ? `To: ${draftTo}` : "",
+      draftSubject ? `Subject: ${draftSubject}` : "",
+      draftBody,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    portToAsk(
+      assistItemPortPayload(
+        {
+          id: s.id,
+          title: headline,
+          kind: s.kind.replace(/_/g, " "),
+          status: s.draft ? "Ready draft" : "Suggestion",
+          who: recipient.display || undefined,
+          summary: [s.action?.text, reasonLines.join("\n")].filter(Boolean).join("\n\n"),
+          draft: fullDraft || undefined,
+        },
+        {
+          isJob: false,
+          backHref: "/assist?tab=ready",
+          objectId: s.subject?.object_id || undefined,
+          prefillPrompt: `Refine "${headline}": verify dates, amounts, and customer/vendor impact against live records before I send.`,
+        },
+      ),
+    );
+  };
+
   return (
-    <div className="space-y-5" data-testid="assist-suggestion-detail">
-      {s.action?.text && (
-        <section className="well px-5 py-3.5">
-          <p className="t-meta">Suggested action</p>
-          <p className="mt-1 text-[15px] text-[var(--w-ink)]">{s.action.text}</p>
-        </section>
+    <div className={hideWhyTrace ? "space-y-3" : "space-y-5"} data-testid="assist-suggestion-detail">
+      {s.action?.text && <ExecutiveSummary text={s.action.text} />}
+      {!hideWhyTrace && (
+        <GlassBoxTrace
+          testId="suggestion-why-evidence"
+          sources={sugGlassBoxSources}
+          rationale={sugGlassBoxRationale}
+          gaps={sugGlassBoxGaps}
+          confidenceLabel={s.confidence?.level}
+          renderInline={(t) => <Inline text={t} />}
+        />
       )}
       <article className="card overflow-clip">
-        <header className="flex items-center gap-3 px-5 pt-4 pb-3">
+        <header className="flex items-center gap-2.5 px-4 pt-3 pb-2.5">
           <span className="glyph g-teal">
             <Mail />
           </span>
@@ -1118,7 +1386,7 @@ function SuggestionDetailCard({
         </header>
         {s.draft ? (
           <>
-            <dl className="mx-5 grid grid-cols-[72px_1fr] items-center gap-x-3 gap-y-2 border-t border-[var(--w-line)] py-3 text-[14.5px]">
+            <dl className="mx-4 grid grid-cols-[68px_1fr] items-center gap-x-2.5 gap-y-1.5 border-t border-[var(--w-line)] py-2 text-[14px]">
               <dt className="text-[var(--w-ink-3)]">To</dt>
               <dd>
                 {isInternal ? (
@@ -1145,7 +1413,7 @@ function SuggestionDetailCard({
                 />
               </dd>
             </dl>
-            <div className="mx-5 border-t border-[var(--w-line)] py-4">
+            <div className="mx-4 space-y-2.5 border-t border-[var(--w-line)] py-2.5">
               <label htmlFor={`sug-body-${s.id}`} className="sr-only">
                 Draft message
               </label>
@@ -1153,13 +1421,34 @@ function SuggestionDetailCard({
                 id={`sug-body-${s.id}`}
                 value={draftBody}
                 onChange={(e) => setDraftBody(e.target.value)}
-                rows={7}
-                className="t-read block w-full resize-y rounded-[10px] border border-[var(--w-line-2)] bg-[var(--w-canvas)] p-3 outline-none focus:border-[var(--w-accent)]"
+                rows={5}
+                className="t-read block w-full resize-y rounded-[10px] border border-[var(--w-line-2)] bg-[var(--w-canvas)] p-2.5 outline-none focus:border-[var(--w-accent)]"
               />
+              {!readOnly && (
+                <InPlaceRefineBar
+                  itemId={s.id}
+                  kind="suggestion"
+                  title={headline}
+                  contextSummary={s.action?.text ?? ""}
+                  facts={sugGlassBoxRationale}
+                  readOnly={readOnly}
+                  current={{
+                    body: draftBody,
+                    subject: draftSubject,
+                    to: splitAddresses(draftTo),
+                    cc: [],
+                  }}
+                  onApply={(next) => {
+                    setDraftBody(next.body);
+                    setDraftSubject(next.subject);
+                    if (next.to.length > 0 && !isInternal) setDraftTo(next.to.join(", "));
+                  }}
+                />
+              )}
             </div>
           </>
         ) : (
-          <div className="mx-5 border-t border-[var(--w-line)] py-4 text-[14.5px] leading-[1.6] text-[var(--w-ink-2)]">
+          <div className="mx-4 border-t border-[var(--w-line)] py-3 text-[14px] leading-[1.55] text-[var(--w-ink-2)]">
             No outgoing draft is prepared for this item yet. Open the record to inspect details or turn it into a recurring workflow.
           </div>
         )}
@@ -1167,12 +1456,12 @@ function SuggestionDetailCard({
           <div
             role="alert"
             data-testid="suggestion-workflow-error"
-            className="mx-5 mb-3 rounded-[10px] bg-[var(--w-red-tint)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-red)]"
+            className="mx-4 mb-2.5 rounded-[10px] bg-[var(--w-red-tint)] px-3.5 py-2 text-[13.5px] text-[var(--w-red)]"
           >
             {workflowError}
           </div>
         )}
-        <footer className="sticky bottom-0 z-10 flex flex-wrap items-center gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)]/95 px-5 py-3 backdrop-blur-sm">
+        <footer className="sticky bottom-0 z-10 flex flex-wrap items-center gap-2 border-t border-border bg-surface px-4 py-2.5" data-testid="suggestion-action-bar">
           {s.draft && sendOffer && (
             <button
               type="button"
@@ -1193,6 +1482,16 @@ function SuggestionDetailCard({
               {copied ? "Copied" : "Copy text"}
             </button>
           )}
+          <Link
+            href="/ask?port=1"
+            onClick={portSuggestionToAsk}
+            data-testid="suggestion-refine-in-ask"
+            className="btn btn-quiet inline-flex items-center gap-1"
+            title="Refine this draft and verify evidence in Ask"
+          >
+            <Sparkles className="size-3.5" aria-hidden />
+            <span>Open full thread in Ask</span>
+          </Link>
           {workflowId ? (
             <span
               className="inline-flex items-center gap-1.5 rounded-[var(--r-control)] bg-[var(--w-green-tint)] px-3 py-1.5 text-[13.5px] font-medium text-[var(--w-green)]"
@@ -1265,6 +1564,8 @@ function SuggestionDetailCard({
   );
 }
 
+type DetailTab = "act" | "why" | "checklist" | "custody";
+
 /* ---------- Shared Detail Content (used inline on desktop split-pane & inside Dialog on mobile) ---------- */
 function DetailContent({
   a,
@@ -1291,37 +1592,99 @@ function DetailContent({
   readOnlyTip?: string;
   onOpenWorkflows?: () => void;
 }) {
-  const { tell } = useW();
-  const [viewState, setViewState] = useState<{ id: string | null; view: "work" | "trail" }>({ id: null, view: "work" });
+  const { tell, openRecord } = useW();
+  const [tabState, setTabState] = useState<{ id: string | null; tab: DetailTab }>({ id: null, tab: "act" });
   const openId = open.id;
-  const view: "work" | "trail" = viewState.id === openId ? viewState.view : "work";
-  const setView = (next: "work" | "trail") => setViewState({ id: openId, view: next });
+  const detailTab: DetailTab = tabState.id === openId ? tabState.tab : "act";
+  const setDetailTab = (next: DetailTab) => setTabState({ id: openId, tab: next });
   const bodyRef = useRef<HTMLDivElement>(null);
   const [bodyScrolled, setBodyScrolled] = useState(false);
-
-  useEffect(() => {
-    if (bodyRef.current) bodyRef.current.scrollTop = 0;
-    setBodyScrolled(false);
-  }, [openId, view]);
 
   const job = open.kind === "job" ? a.job(open.id) : null;
   const item = open.kind === "item" ? a.item(open.id) : null;
   const suggestion = open.kind === "suggestion" ? a.suggestion(open.id) : null;
   const actedEntry = item ? a.historyItems.find((h) => h.item.item_id === item.item_id) ?? null : null;
   const steps = a.steps[open.id];
-  const trail = job ? jobTrail(job, steps) : item ? itemTrail(item, steps) : [];
-  const recordCount = job ? job.pieces.reduce((n, p) => n + p.planned_records.length, 0) : (item?.links?.length ?? 0);
+
+  const jobId = job?.job_id ?? null;
+  const [checklistChecked, setChecklistChecked] = useState<Record<number, boolean>>(() =>
+    jobId ? readChecklistState(jobId) : {},
+  );
+  useEffect(() => {
+    setChecklistChecked(jobId ? readChecklistState(jobId) : {});
+  }, [jobId]);
+
+  const toggleChecklist = (i: number) => {
+    if (!job) return;
+    setChecklistChecked((prev) => {
+      const next = { ...prev, [i]: !prev[i] };
+      writeChecklistState(job.job_id, next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    setBodyScrolled(false);
+  }, [openId, detailTab]);
+
+  const trail = useMemo(
+    () => (job ? jobTrail(job, steps) : item ? itemTrail(item, steps) : suggestion ? suggestionTrail(suggestion) : []),
+    [job, item, suggestion, steps],
+  );
+  const recordCount = job
+    ? job.pieces.reduce((n, p) => n + p.planned_records.length, 0)
+    : item
+      ? (item.links?.length ?? 0)
+      : (suggestion?.reasoning?.filter((r) => Boolean(r.source)).length ?? 0);
+
+  const actionablePieces = useMemo(
+    () => (job ? job.pieces.filter((p) => p.status === "prepared" || p.status === "outdated") : []),
+    [job],
+  );
+
+  const jobPieceTraces = useMemo(
+    () =>
+      job
+        ? job.pieces.map((p) => ({
+            piece: p,
+            trace: buildPieceGlassBox(job, p, (h) => openRecord(h)),
+          }))
+        : [],
+    [job, openRecord],
+  );
+
+  const itemGlassBox = useMemo(() => (item ? buildItemGlassBox(item) : null), [item]);
+  const sugGlassBox = useMemo(
+    () => (suggestion ? buildSuggestionGlassBox(suggestion, openRecord) : null),
+    [suggestion, openRecord],
+  );
 
   if (!job && !item && !suggestion) return null;
 
+  const whySourceCount = job
+    ? jobPieceTraces.reduce((sum, x) => sum + x.trace.totalSources, 0)
+    : itemGlassBox
+      ? itemGlassBox.totalSources
+      : sugGlassBox
+        ? sugGlassBox.sources.length
+        : 0;
+  const whyGapCount = job
+    ? jobPieceTraces.reduce((sum, x) => sum + x.trace.gaps.length, 0)
+    : itemGlassBox
+      ? itemGlassBox.gaps.length
+      : sugGlassBox
+        ? sugGlassBox.gaps.length
+        : 0;
+  const checklistTotal = job?.checklist.length ?? 0;
+  const checklistDone = job ? job.checklist.filter((_, i) => Boolean(checklistChecked[i])).length : 0;
+
   const heading = job
-    ? jobTitle(job.text)
+    ? jobTitle(job.text, job)
     : suggestion
       ? suggestionHeadline(suggestion).replace(/\s{2,}/g, " ").trim()
       : item
-        ? item.message && !item.subject && item.message.trim().startsWith(itemTitle(item).replace(/…$/, ""))
-          ? `${item.channel === "teams" ? "Teams message" : "Email"} from ${formatPersonName(item.sender) || "sender"}`
-          : itemTitle(item)
+        ? rowOf({ item }, "reply").title
         : "Item";
 
   const handleItemGone = (id: string, what: string, meta?: ItemDecisionMeta) => {
@@ -1333,8 +1696,8 @@ function DetailContent({
     tell({
       text:
         status === "snoozed"
-          ? `Moved to tomorrow (8:00 AM): ${title} — in History`
-          : `${what}: ${title} — in History`,
+          ? `Moved to tomorrow (8:00 AM): ${title} — in Done`
+          : `${what}: ${title} — in Done`,
       undo: async () => {
         await reopenAutopilotItem(id, "undo");
         a.restore(id);
@@ -1344,9 +1707,107 @@ function DetailContent({
     move(1);
   };
 
+  const handleOpenInAsk = () => {
+    if (job) {
+      const piecesSummary = job.pieces
+        .slice(0, 4)
+        .map((p) => `- **${p.title}**: ${[p.why, p.summary || p.reply || p.status].filter(Boolean).join(" — ")}`)
+        .join("\n");
+      portToAsk(
+        assistItemPortPayload(
+          {
+            id: job.job_id,
+            title: jobTitle(job.text, job),
+            kind: "Assist job",
+            status: jobStatusLabel(job),
+            when: job.requested_at ? at(job.requested_at) : undefined,
+            summary: [job.summary || job.message, job.found ? `Found: ${job.found}` : "", piecesSummary].filter(Boolean).join("\n\n"),
+          },
+          { isJob: true, backHref: `/assist?job=${encodeURIComponent(job.job_id)}` },
+        ),
+      );
+    } else if (item) {
+      const factLines = (item.facts ?? []).slice(0, 8).map((f) => `- ${f}`).join("\n");
+      portToAsk(
+        assistItemPortPayload(
+          {
+            id: item.item_id,
+            title: itemTitle(item),
+            kind: item.category_label || item.kind,
+            status: item.state || undefined,
+            when: at(item.created_at),
+            who: item.sender || undefined,
+            summary: [item.ask, item.summary || item.message, factLines].filter(Boolean).join("\n\n"),
+            draft: item.body || undefined,
+          },
+          { isJob: false, backHref: `/assist?item=${encodeURIComponent(item.item_id)}` },
+        ),
+      );
+    } else if (suggestion) {
+      const reasonLines = [
+        suggestion.confidence?.why ?? "",
+        ...(suggestion.reasoning ?? []).slice(0, 6).map((r) => `- ${r.text}`),
+      ].filter(Boolean).join("\n");
+      portToAsk(
+        assistItemPortPayload(
+          {
+            id: suggestion.id,
+            title: suggestionHeadline(suggestion).replace(/\s{2,}/g, " ").trim(),
+            kind: suggestion.kind.replace(/_/g, " "),
+            status: suggestion.draft ? "Ready draft" : "Suggestion",
+            summary: [suggestion.action?.text, reasonLines].filter(Boolean).join("\n\n"),
+            draft: suggestion.draft?.body || undefined,
+          },
+          { isJob: false, backHref: "/assist?tab=ready", objectId: suggestion.subject?.object_id || undefined },
+        ),
+      );
+    }
+  };
+
+  type DetailTabSpec = {
+    id: DetailTab;
+    label: string;
+    badge?: string;
+    badgeTone?: "default" | "amber" | "green";
+    badgeTestId?: string;
+    extraAmberBadge?: string;
+  };
+
+  const detailTabs: DetailTabSpec[] = [
+    {
+      id: "act",
+      label: "Draft & Act",
+      badge: job && actionablePieces.length > 1 ? String(actionablePieces.length) : undefined,
+    },
+    {
+      id: "why",
+      label: "Why & Sources",
+      badge: whySourceCount > 0 ? String(whySourceCount) : undefined,
+      extraAmberBadge: whyGapCount > 0 ? `${whyGapCount} ${whyGapCount === 1 ? "gap" : "gaps"}` : undefined,
+    },
+    ...(checklistTotal > 0
+      ? [
+          {
+            id: "checklist" as const,
+            label: "Checklist",
+            badge: `${checklistDone}/${checklistTotal}`,
+            badgeTone: (checklistDone === checklistTotal ? "green" : "default") as "green" | "default",
+            badgeTestId: "assist-tab-checklist-badge",
+          },
+        ]
+      : []),
+    {
+      id: "custody",
+      label: "Chain of Custody",
+      badge: trail.length > 0 ? String(trail.length) : undefined,
+    },
+  ];
+
+  const jobReadyCount = job ? readyCount(job) : 0;
+
   return (
     <div
-      className="flex flex-col"
+      className="flex min-h-0 flex-1 flex-col"
       onKeyDown={(e) => {
         if ((e.target as HTMLElement).closest("input,textarea,select")) return;
         if (e.key === "j") {
@@ -1359,196 +1820,410 @@ function DetailContent({
         }
       }}
     >
-      <div className="flex items-center justify-between gap-3 px-6 pt-5">
-        <span className="t-meta num">{idx >= 0 ? `${idx + 1} of ${count}` : ""}</span>
-        <div className="flex items-center gap-1.5">
-          {(job || item) && (
+      <div className="px-5 pt-3.5">
+        <div className="flex items-start justify-between gap-2">
+          <h2
+            className="min-w-0 flex-1 text-[18px] leading-[24px] font-bold tracking-[-0.015em] text-[var(--w-ink)]"
+            data-testid="assist-detail-title"
+          >
+            {heading}
+          </h2>
+          {onClose && (
+            <button type="button" aria-label="Close" onClick={onClose} className="btn btn-quiet btn-sm shrink-0 !px-1.5">
+              <X className="size-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Sleek 1-line metadata strip + right-aligned compact actions */}
+        <div
+          className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
+          data-testid="assist-detail-meta-strip"
+        >
+          <div
+            className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[12.5px] leading-[18px] text-[var(--w-ink-2)]"
+            data-testid={job ? "assist-job-meta" : item ? "assist-item-meta" : "assist-suggestion-meta"}
+          >
+            {job && (
+              <>
+                <span className="num text-[var(--w-ink-3)]">{at(job.requested_at)}</span>
+                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11.5px] font-semibold ${
+                    jobReadyCount > 0
+                      ? "bg-[var(--w-amber-tint)] text-[var(--w-amber)]"
+                      : job.status === "running" || job.status === "queued"
+                        ? "bg-[var(--w-accent-tint)] text-[var(--w-accent)]"
+                        : "bg-[var(--w-green-tint)] text-[var(--w-green)]"
+                  }`}
+                >
+                  <span>{jobStatusLabel(job)}</span>
+                  {job.pieces.length > 0 && (
+                    <span className="num font-medium opacity-90">
+                      ({jobReadyCount > 0 ? `${jobReadyCount} of ${job.pieces.length}` : `${job.pieces.length} decided`})
+                    </span>
+                  )}
+                </span>
+                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                <span className="num">
+                  {recordCount} {recordCount === 1 ? "record" : "records"} read
+                </span>
+                {idx >= 0 && count > 1 && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
+                  </>
+                )}
+              </>
+            )}
+            {item && (
+              <>
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--w-ink)]">
+                  <Who name={item.sender} channel={item.channel === "teams" ? "teams" : item.channel === "system" ? "system" : "mail"} />
+                  <span>{formatPersonName(item.sender) || (item.message_mine ? "Your own message" : "System")}</span>
+                </span>
+                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                <span>{item.channel === "teams" ? "Teams" : item.channel === "system" ? "System" : "Email"}</span>
+                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                <span className="num text-[var(--w-ink-3)]">{at(item.created_at)}</span>
+                {(() => {
+                  const d = dueLabel(item.due_at);
+                  return d ? (
+                    <>
+                      <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                      <span className={d.late ? "font-semibold text-[var(--w-bad,#b42318)]" : ""} data-testid="assist-detail-due">{d.label}</span>
+                    </>
+                  ) : null;
+                })()}
+                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                <span className="font-medium text-[var(--w-ink)]" data-testid="assist-detail-next">Next: {actionVerb(item)}</span>
+                {whySourceCount > 0 && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="num">{whySourceCount} {whySourceCount === 1 ? "source" : "sources"}</span>
+                  </>
+                )}
+                {idx >= 0 && count > 1 && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
+                  </>
+                )}
+              </>
+            )}
+            {suggestion && (
+              <>
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--w-ink)]">
+                  <Lightbulb className="size-3.5 text-[var(--w-accent)]" aria-hidden />
+                  <span>Proactive suggestion</span>
+                </span>
+                {suggestion.confidence?.level && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="capitalize">{suggestion.confidence.level} confidence</span>
+                  </>
+                )}
+                {whySourceCount > 0 && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="num">{whySourceCount} {whySourceCount === 1 ? "source" : "sources"}</span>
+                  </>
+                )}
+                {idx >= 0 && count > 1 && (
+                  <>
+                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
+                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
             <Link
               href="/ask?port=1"
               data-testid="assist-open-in-ask"
-              onClick={() => {
-                if (job) {
-                  const piecesSummary = job.pieces
-                    .slice(0, 4)
-                    .map((p) => `- **${p.title}**: ${p.summary || p.reply || p.status}`)
-                    .join("\n");
-                  portToAsk(
-                    assistItemPortPayload(
-                      {
-                        id: job.job_id,
-                        title: jobTitle(job.text),
-                        kind: "Assist job",
-                        status: job.status,
-                        when: job.requested_at ? at(job.requested_at) : undefined,
-                        summary: [job.summary || job.message, piecesSummary].filter(Boolean).join("\n\n"),
-                      },
-                      { isJob: true, backHref: `/assist?job=${encodeURIComponent(job.job_id)}` },
-                    ),
-                  );
-                } else if (item) {
-                  const factLines = (item.facts ?? []).slice(0, 8).map((f) => `- ${f}`).join("\n");
-                  portToAsk(
-                    assistItemPortPayload(
-                      {
-                        id: item.item_id,
-                        title: item.subject || itemTitle(item) || item.sender || "Assist item",
-                        kind: item.category_label || item.kind,
-                        status: item.state || undefined,
-                        when: at(item.created_at),
-                        who: item.sender || undefined,
-                        summary: [item.summary || item.message, factLines].filter(Boolean).join("\n\n"),
-                        draft: item.body || undefined,
-                      },
-                      { isJob: false, backHref: "/assist" },
-                    ),
-                  );
-                }
-              }}
-              className="btn btn-sm inline-flex items-center gap-1"
+              onClick={handleOpenInAsk}
+              className="btn btn-sm !h-7 !px-2 inline-flex items-center gap-1 !text-[12px]"
               title="Open this item in Ask with full context"
             >
               <span>Open in Ask</span>
               <ArrowUpRight className="size-3.5" aria-hidden />
             </Link>
-          )}
-          <button type="button" aria-label="Previous (K)" title="Previous (K)" onClick={() => move(-1)} disabled={idx <= 0} className="btn btn-sm !px-2">
-            <ChevronUp className="size-4" />
-          </button>
-          <button type="button" aria-label="Next (J)" title="Next (J)" onClick={() => move(1)} disabled={idx < 0 || idx >= count - 1} className="btn btn-sm !px-2">
-            <ChevronDown className="size-4" />
-          </button>
-          {onClose && (
-            <button type="button" aria-label="Close" onClick={onClose} className="btn btn-quiet btn-sm !px-2">
-              <X className="size-5" />
+            <button
+              type="button"
+              aria-label="Previous (K)"
+              title="Previous (K)"
+              onClick={() => move(-1)}
+              disabled={idx <= 0}
+              className="btn btn-sm !h-7 !px-1.5"
+            >
+              <ChevronUp className="size-3.5" />
             </button>
-          )}
-        </div>
-      </div>
-
-      <div className="px-6 pt-3">
-        {item && (
-          <p className="flex items-center gap-2.5 text-[15px]">
-            <Who name={item.sender} channel={item.channel === "teams" ? "teams" : item.channel === "system" ? "system" : "mail"} />
-            <span className="font-semibold">{formatPersonName(item.sender) || "A system"}</span>
-            <span className="t-meta">
-              {item.channel === "teams" ? "Teams" : item.channel === "system" ? "System" : "Email"}, {at(item.created_at)}
-            </span>
-          </p>
-        )}
-        {suggestion && (
-          <p className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--w-ink-2)]">
-            <Lightbulb className="size-4 text-[var(--w-accent)]" aria-hidden />
-            Proactive follow-up suggestion
-          </p>
-        )}
-        <h2 className="mt-2 text-[22px] leading-[28px] font-bold tracking-[-0.02em]" data-testid="assist-detail-title">
-          {heading}
-        </h2>
-        {job && (
-          <dl
-            className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-[var(--r-card)] bg-[var(--w-line)] shadow-[var(--w-shadow-1)] sm:grid-cols-4"
-            data-testid="assist-job-meta"
-          >
-            {[
-              ["Asked", at(job.requested_at)],
-              ["Status", jobStatusLabel(job)],
-              [
-                "Ready for you",
-                readyCount(job) > 0
-                  ? `${readyCount(job)} of ${job.pieces.length}`
-                  : `${job.pieces.length} decided`,
-              ],
-              ["Records read", String(recordCount)],
-            ].map(([k, v]) => (
-              <div key={k} className="bg-[var(--w-canvas)] px-3.5 py-2.5">
-                <dt className="t-meta">{k}</dt>
-                <dd className="num mt-0.5 text-[14.5px] font-semibold">{v}</dd>
-              </div>
-            ))}
-          </dl>
-        )}
-        {!suggestion && (
-          <div className="mt-4 pb-3">
-            <SlideSeg
-              label="Show"
-              value={view}
-              onChange={setView}
-              options={[
-                ["work", job ? "The work" : "Message"],
-                [
-                  "trail",
-                  `Chain of custody, ${trail.length} ${trail.length === 1 ? "step" : "steps"}${
-                    recordCount ? `, ${recordCount} ${recordCount === 1 ? "record" : "records"}` : ""
-                  }`,
-                ],
-              ] as const}
-            />
+            <button
+              type="button"
+              aria-label="Next (J)"
+              title="Next (J)"
+              onClick={() => move(1)}
+              disabled={idx < 0 || idx >= count - 1}
+              className="btn btn-sm !h-7 !px-1.5"
+            >
+              <ChevronDown className="size-3.5" />
+            </button>
           </div>
-        )}
+        </div>
+
+        {item && a.jobFor(item.item_id) && (() => {
+          const lj = a.jobFor(item.item_id)!;
+          return (
+            <p className="mt-2 flex flex-wrap items-center gap-2 text-[13px] text-[var(--w-ink-2)]" data-testid="assist-detail-linked-job">
+              <span className="font-medium text-[var(--w-ink)]">{linkedJobLabel(lj)}</span>
+              {lj.status === "running" || lj.status === "queued" ? (lj.progress ? <span>{lj.progress}</span> : null) : null}
+              <Link href={`/assist?job=${encodeURIComponent(lj.job_id)}`} className="font-medium text-[var(--w-accent)] underline-offset-2 hover:underline">
+                Open what Assist prepared
+              </Link>
+            </p>
+          );
+        })()}
+
+        {/* Crisp Horizontal View Tabs */}
+        <div
+          role="tablist"
+          aria-label="Detail sections"
+          data-testid="assist-detail-tabs"
+          className="mt-2.5 flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {detailTabs.map((t) => {
+            const active = detailTab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`detail-tab-${t.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`detail-panel-${t.id}`}
+                data-testid={`assist-tab-${t.id}`}
+                onClick={() => setDetailTab(t.id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-[13px] transition-colors cursor-pointer ${
+                  active
+                    ? "border-[var(--w-accent)] font-semibold text-[var(--w-ink)]"
+                    : "border-transparent font-medium text-[var(--w-ink-2)] hover:text-[var(--w-ink)]"
+                }`}
+              >
+                <span>{t.label}</span>
+                {t.badge && (
+                  <span
+                    data-testid={t.badgeTestId}
+                    className={`num rounded-[5px] px-1.5 py-0.5 text-[11px] font-semibold leading-none ${
+                      t.badgeTone === "green"
+                        ? "bg-[var(--w-green-tint)] text-[var(--w-green)]"
+                        : active
+                          ? "bg-[var(--w-accent-tint)] text-[var(--w-accent)]"
+                          : "bg-[var(--w-well)] text-[var(--w-ink-3)]"
+                    }`}
+                  >
+                    {t.badge}
+                  </span>
+                )}
+                {t.extraAmberBadge && (
+                  <span className="num rounded-[5px] bg-[var(--w-amber-tint)] px-1.5 py-0.5 text-[11px] font-semibold leading-none text-[var(--w-amber)]">
+                    {t.extraAmberBadge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div
         ref={bodyRef}
         onScroll={(e) => setBodyScrolled(e.currentTarget.scrollTop > 4)}
-        className={`min-h-0 flex-1 overflow-y-auto border-t px-6 pt-4 pb-6 transition-colors ${bodyScrolled ? "border-border-strong" : "border-border"}`}
+        className={`min-h-0 flex-1 overflow-y-auto border-t px-5 pt-3.5 pb-5 transition-colors ${bodyScrolled ? "border-border-strong" : "border-border"}`}
       >
         <SafeBoundary label="Inspector" resetKey={open.id}>
-          {suggestion ? (
-            <SuggestionDetailCard
-              s={suggestion}
-              a={a}
-              onAfterAction={() => move(1)}
-              readOnly={readOnly}
-              readOnlyTip={readOnlyTip}
-              onOpenWorkflows={onOpenWorkflows}
-            />
-          ) : view === "trail" ? (
-            <Trail entries={trail} />
-          ) : job ? (
-            <div className="space-y-6">
-              {job.summary && <Rich text={job.summary} />}
-              {(job.status === "running" || job.status === "queued") && (
-                <p className="flex items-center gap-2 text-[15px] text-[var(--w-ink-2)]">
-                  <Loader2 className="size-4 animate-spin" />
-                  {job.progress || "Starting"}
-                </p>
-              )}
-              {job.checklist.length > 0 && <JobChecklist job={job} />}
-              {job.pieces
-                .filter((p) => p.status === "prepared")
-                .map((p) => (
-                  <Piece key={`${job.job_id}:${p.n}`} job={job} piece={p} onJob={a.put} onStep={a.step(job.job_id)} />
+          {/* 1. Draft & Act (default tab — immediately visible above the fold; stays mounted with hidden when inactive to preserve unsaved edits) */}
+          <div
+            role="tabpanel"
+            id="detail-panel-act"
+            aria-labelledby="detail-tab-act"
+            hidden={detailTab !== "act"}
+            data-testid="assist-panel-act"
+          >
+            {suggestion ? (
+              <SuggestionDetailCard
+                s={suggestion}
+                a={a}
+                onAfterAction={() => move(1)}
+                readOnly={readOnly}
+                readOnlyTip={readOnlyTip}
+                onOpenWorkflows={onOpenWorkflows}
+                hideWhyTrace
+              />
+            ) : job ? (
+              <div className="space-y-3.5">
+                {job.summary && <ExecutiveSummary text={job.summary} />}
+                {(job.status === "running" || job.status === "queued") && (
+                  <p className="flex items-center gap-2 text-[14px] text-[var(--w-ink-2)]">
+                    <Loader2 className="size-4 animate-spin" />
+                    {job.progress || "Starting"}
+                  </p>
+                )}
+                {actionablePieces.map((p) => (
+                  <Piece
+                    key={`${job.job_id}:${p.n}`}
+                    job={job}
+                    piece={p}
+                    onJob={a.put}
+                    onStep={a.step(job.job_id)}
+                    onShowTrail={() => setDetailTab("custody")}
+                    hideWhyTrace
+                  />
                 ))}
-              {job.pieces.every((p) => p.status !== "prepared") && !["queued", "running", "working", "in_progress", "starting"].includes((job.status ?? "").trim().toLowerCase()) && (
-                <p className="t-read text-[var(--w-ink-2)]">Nothing in this job needs a decision.</p>
-              )}
-            </div>
-          ) : item ? (
-            <div className="space-y-5">
-              {actedEntry && isHistory && (
-                <div className="well flex flex-wrap items-center justify-between gap-3 px-4 py-3" data-testid="history-reopen-banner">
-                  <div className="text-[14px]">
-                    <span className="font-semibold text-[var(--w-ink)]">{actedEntry.label}</span>
-                    {actedEntry.until && <span className="ml-1.5 text-[var(--w-ink-2)]">{" "}until {at(actedEntry.until)}</span>}
-                  </div>
-                  {onReopenItem && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void onReopenItem(rowOf({ acted: actedEntry }, "history"))}
-                    >
-                      <RotateCcw className="size-3.5" />
-                      {actedEntry.status === "snoozed" ? "Un-snooze" : "Reopen"}
-                    </button>
+                {actionablePieces.length === 0 &&
+                  !["queued", "running", "working", "in_progress", "starting"].includes((job.status ?? "").trim().toLowerCase()) && (
+                    <p className="t-read text-[var(--w-ink-2)]">Nothing in this job needs a decision.</p>
                   )}
-                </div>
+              </div>
+            ) : item ? (
+              <div className="space-y-3.5">
+                {actedEntry && isHistory && (
+                  <div className="well flex flex-wrap items-center justify-between gap-3 px-4 py-2.5" data-testid="history-reopen-banner">
+                    <div className="text-[14px]">
+                      <span className="font-semibold text-[var(--w-ink)]">{actedEntry.label}</span>
+                      {actedEntry.until && <span className="ml-1.5 text-[var(--w-ink-2)]">{" "}until {at(actedEntry.until)}</span>}
+                    </div>
+                    {onReopenItem && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void onReopenItem(rowOf({ acted: actedEntry }, "history"))}
+                      >
+                        <RotateCcw className="size-3.5" />
+                        {actedEntry.status === "snoozed" ? "Un-snooze" : "Reopen"}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <Item
+                  key={item.item_id}
+                  item={item}
+                  onStep={a.step(item.item_id)}
+                  onGone={handleItemGone}
+                  onShowTrail={() => setDetailTab("custody")}
+                  hideWhyTrace
+                />
+              </div>
+            ) : null}
+          </div>
+
+          {/* 2. Why & Sources (Glass-Box Trace cleanly separated from the draft workspace) */}
+          {detailTab === "why" && (
+            <div
+              role="tabpanel"
+              id="detail-panel-why"
+              aria-labelledby="detail-tab-why"
+              data-testid="assist-panel-why"
+              className="space-y-4"
+            >
+              {job && (
+                <>
+                  {job.found && (
+                    <section className="well px-4 py-3">
+                      <p className="t-meta font-semibold text-[var(--w-ink-2)]">What Assist found</p>
+                      <div className="mt-1.5">
+                        <Rich text={stripInternalIds(job.found)} className="!text-[14px] !leading-[21px]" />
+                      </div>
+                    </section>
+                  )}
+                  {jobPieceTraces.map(({ piece, trace }, i) => (
+                    <div key={`${job.job_id}:why:${piece.n}`} className="space-y-1.5">
+                      {jobPieceTraces.length > 1 && (
+                        <p className="text-[13px] font-semibold text-[var(--w-ink-2)]">{piece.title}</p>
+                      )}
+                      <GlassBoxTrace
+                        testId={i === 0 ? "piece-why-evidence" : `piece-why-evidence-${piece.n}`}
+                        trailTestId={i === 0 ? "piece-open-trail" : `piece-open-trail-${piece.n}`}
+                        sourcesTestId={i === 0 ? "piece-source-links" : `piece-source-links-${piece.n}`}
+                        sources={trace.sources}
+                        extraSourceCount={trace.extraSourceCount}
+                        rationale={trace.rationale}
+                        alternatives={trace.alternatives}
+                        gaps={trace.gaps}
+                        renderInline={(t) => <Inline text={t} />}
+                        onShowTrail={() => setDetailTab("custody")}
+                        sourcesSlot={<CardEvidencePanel itemId={`${job.job_id}:${piece.n}`} piece={{ jobId: job.job_id, n: piece.n }} />}
+                      />
+                    </div>
+                  ))}
+                  {jobPieceTraces.length === 0 && !job.found && (
+                    <p className="text-[14px] text-[var(--w-ink-2)]">No sources or reasoning recorded for this job yet.</p>
+                  )}
+                </>
               )}
-              <Item key={item.item_id} item={item} onStep={a.step(item.item_id)} onGone={handleItemGone} />
-              <section className="well flex flex-wrap items-center gap-3 px-4 py-3">
-                <PreparedFeedback item={item} />
-              </section>
+              {item && itemGlassBox && (
+                <>
+                  <GlassBoxTrace
+                    testId="item-why-evidence"
+                    trailTestId="item-open-trail"
+                    sourcesTestId="item-source-links"
+                    sources={itemGlassBox.sources}
+                    rationale={itemGlassBox.rationale}
+                    alternatives={itemGlassBox.alternatives}
+                    gaps={itemGlassBox.gaps}
+                    renderInline={(t) => <Inline text={t} />}
+                    onShowTrail={() => setDetailTab("custody")}
+                    footerSlot={<DraftUse use={itemGlassBox.draftUse} />}
+                    sourcesSlot={<CardEvidencePanel itemId={item.item_id} />}
+                  />
+                  <section className="well flex flex-wrap items-center gap-3 px-4 py-3">
+                    <PreparedFeedback item={item} />
+                  </section>
+                </>
+              )}
+              {suggestion && sugGlassBox && (
+                <GlassBoxTrace
+                  testId="suggestion-why-evidence"
+                  sources={sugGlassBox.sources}
+                  rationale={sugGlassBox.rationale}
+                  gaps={sugGlassBox.gaps}
+                  confidenceLabel={suggestion.confidence?.level}
+                  renderInline={(t) => <Inline text={t} />}
+                  onShowTrail={() => setDetailTab("custody")}
+                />
+              )}
             </div>
-          ) : null}
+          )}
+
+          {/* 3. Checklist (mounted with hidden when inactive so state & live badge stay synced without cluttering Draft & Act) */}
+          {job && checklistTotal > 0 && (
+            <div
+              role="tabpanel"
+              id="detail-panel-checklist"
+              aria-labelledby="detail-tab-checklist"
+              hidden={detailTab !== "checklist"}
+              data-testid="assist-panel-checklist"
+            >
+              <JobChecklist job={job} checked={checklistChecked} onToggle={toggleChecklist} />
+            </div>
+          )}
+
+          {/* 4. Chain of Custody */}
+          {detailTab === "custody" && (
+            <div
+              role="tabpanel"
+              id="detail-panel-custody"
+              aria-labelledby="detail-tab-custody"
+              data-testid="assist-panel-custody"
+            >
+              {trail.length > 0 ? (
+                <Trail entries={trail} />
+              ) : (
+                <p className="text-[14px] text-[var(--w-ink-2)]">No chain of custody steps recorded yet.</p>
+              )}
+            </div>
+          )}
         </SafeBoundary>
       </div>
     </div>

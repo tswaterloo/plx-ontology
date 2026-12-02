@@ -582,6 +582,23 @@ class SystemOfRecordTest(unittest.TestCase):
         self.assertEqual(bc("Open", "true", [(ps.UNREAD,) * 3]).cls, ps.CLOSED)
         self.assertEqual(bc("Open", "maybe", None).reason, "status_missing")
 
+    def test_a_bc_drafts_fully_received_flag_is_no_receipt(self):
+        """Served 12-01: BC sets fullyReceived on drafts nothing was received against (352 of
+        416 BC drafts; PO100432, 0 received on both lines). Compared with the order's other
+        copy, a Draft whose lines are unread states no receipt state; a released order's
+        flag still does, and a Draft's own lines recording a receipt still do."""
+        oid = "PurchaseOrder:bc.purchase_orders:x"
+
+        def side(status, flag, lines=None):
+            reads = {oid: ({"bc_status": [status], "bc_fully_received": [flag]}, [], False)}
+            return ps.side_receipt([oid], reads, ps.PoStatus(ps.UNKNOWN),
+                                   {oid: (lines, [])} if lines is not None else {})
+        self.assertIsNone(side("Draft", "true"))
+        self.assertIsNone(side("Draft", "true", [("1", "0", "ea")]))
+        self.assertEqual(side("Draft", "true", [("1", "1", "ea")]), ps.FULLY_RECEIVED)
+        self.assertEqual(side("Open", "true"), ps.FULLY_RECEIVED)
+        self.assertEqual(side("Open", "false"), ps.OPEN_LINES)
+
     def test_cardinality_every_order_read_once(self):
         for n in (1, 10, 60):
             with self.subTest(n=n):

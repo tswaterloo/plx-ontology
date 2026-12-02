@@ -21,13 +21,13 @@ describe("the sidebar: one fixed list (owner, 11-17: items moved depending on th
     expect(navSectionsFor({}).some((s) => s.group === "last")).toBe(false);
   });
 
-  it("Team shows only to a reader with a team grant: a full-read grant, an ops reader or the owner", () => {
+  it("Team shows only to leadership (owner 12-02): the server's team_leader, never a grant or ops role alone", () => {
     const team = (me: Record<string, unknown>) => navSectionsFor(me).some((s) => s.key === "team");
     expect(team({})).toBe(false);
     expect(team({ roles: ["purchasing"] })).toBe(false);
-    expect(team({ access_label: "Viewing with full-read access" })).toBe(true);
-    expect(team({ ops_reader: true })).toBe(true);
-    expect(team({ owner: true })).toBe(true);
+    expect(team({ access_label: "Viewing with full-read access" })).toBe(false);
+    expect(team({ ops_reader: true })).toBe(false);
+    expect(team({ team_leader: true })).toBe(true);
     expect(navFor({}).map((n) => n.href)).not.toContain("/team");
   });
 
@@ -73,8 +73,9 @@ describe("the sidebar: one fixed list (owner, 11-17: items moved depending on th
     expect(to.get("/my-work")).toBe("/");
     expect(to.get("/briefing")).toBe("/?show=alerts#alerts");
     expect(to.get("/trust")).toBe("/data-health");
-    expect(to.get("/qc")).toBe("/records?kind=production");
-    expect(to.get("/rd-projects")).toBe("/records?kind=products");
+    expect(to.get("/qc")).toBe("/quality");
+    expect(to.get("/admin")).toBe("/ops"); // the sidebar's Admin page was /admin in notes and docs
+    expect(to.has("/rd-projects")).toBe(false); // a record list address: src/proxy.ts opens search
     // every /?show= redirect lands on Home (sectionOf("/") === "home")
     for (const d of to.values()) if (d.startsWith("/?show=")) expect(sectionOf("/")?.key).toBe("home");
   });
@@ -114,7 +115,7 @@ describe("the sidebar: one fixed list (owner, 11-17: items moved depending on th
 
   it("Quality and R&D projects are gone: no nav place, no section, old pins are not shown", () => {
     const has = (me: Record<string, unknown>, href: string) => navFor(me).some((n) => n.href === href);
-    for (const me of [{}, { roles: ["quality"] }, { owner: true, ops_reader: true }]) {
+    for (const me of [{}, { roles: ["quality"] }, { owner: true, ops_reader: true, team_leader: true }]) {
       expect(has(me, "/qc")).toBe(false);
       expect(has(me, "/rd-projects")).toBe(false);
     }
@@ -125,7 +126,7 @@ describe("the sidebar: one fixed list (owner, 11-17: items moved depending on th
   });
 
   it("the owner's sidebar is Home, Assist, Ask, Insights, Artifacts, Data, Team, then Admin; Memory, Templates and Work log are in the account menu", () => {
-    const secs = navSectionsFor({ owner: true, ops_reader: true, feedback_admin: true });
+    const secs = navSectionsFor({ owner: true, ops_reader: true, feedback_admin: true, team_leader: true });
     expect(secs.filter((s) => s.group !== "account").map((s) => s.label)).toEqual(["Home", "Assist", "Ask", "Insights", "Artifacts", "Data", "Team", "Admin"]);
     expect(secs.filter((s) => s.group === "account").map((s) => s.key)).toEqual(["memory", "templates", "work-log"]);
   });
@@ -137,7 +138,7 @@ describe("the sidebar drawn on every page is identical", () => {
     setSavedUser("employee:a");
   });
 
-  const owner = { owner: true, ops_reader: true, feedback_admin: true, roles: ["purchasing"] };
+  const owner = { owner: true, ops_reader: true, feedback_admin: true, team_leader: true, roles: ["purchasing"] };
   const PAGES: [string, string, string][] = [
     // path, #fragment, the one row that is highlighted
     ["/", "", "/"], ["/?show=alerts", "", "/"], ["/?show=late", "", "/"],
@@ -175,7 +176,7 @@ describe("the sidebar drawn on every page is identical", () => {
       { href: "/?show=alerts&for=purchasing#alerts", label: "Supplier issues" },
       { href: "/?view=reply", label: "Replies to send" },
     ];
-    expect(sidebarPins(pins, { owner: true }).map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts", "/?view=reply"]);
+    expect(sidebarPins(pins, { owner: true, team_leader: true }).map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts", "/?view=reply"]);
     // Team is not in a plain reader's nav, so a pin to it stays theirs
     expect(sidebarPins([{ href: "/team#approvals", label: "Approvals" }], {}).map((p) => p.href)).toEqual(["/team#approvals"]);
     expect(sidebarPins([{ href: "/help", label: "Help" }, { href: "/ask", label: "Ask" }], {})).toEqual([]);

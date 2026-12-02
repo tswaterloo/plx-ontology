@@ -40,8 +40,8 @@ def today() -> dt.date:
 
 
 def families() -> list[Family]:
-    from . import families_biz, families_ops
-    fams = families_biz.FAMILIES + families_ops.FAMILIES
+    from . import families_biz, families_cross, families_ops
+    fams = families_biz.FAMILIES + families_ops.FAMILIES + families_cross.FAMILIES
     ids = [f.id for f in fams]
     dup = [i for i, c in collections.Counter(ids).items() if c > 1]
     if dup:
@@ -60,6 +60,8 @@ def instantiate(fam: Family, params: Mapping[str, Any], rng: random.Random, day:
     item = {"id": "", "instance": instance_id(fam, shown), "source": "generated", "family": fam.id, "system": fam.system,
             "type": fam.type, "kind": fam.kind, "variant": variant, "question": text, "turns": text.split(" || "),
             "params": db.jsonable(shown), "truth_sql": fam.truth, "truth_source": fam.truth_source}
+    if fam.role:
+        item["role"] = fam.role
     item["id"] = item["instance"]
     return settle(item, fam.grade, day)
 

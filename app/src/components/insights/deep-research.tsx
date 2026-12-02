@@ -394,7 +394,7 @@ async function runGenieMcpMeasure(
     return parseMcpToolPayload(json);
   } catch (err) {
     if (ctl.signal.aborted) {
-      return { payload: null, error: "Timed out waiting for governed measure engine", timedOut: true };
+      return { payload: null, error: "This took too long. Try again.", timedOut: true };
     }
     throw err;
   } finally {
@@ -586,9 +586,9 @@ export function DeepResearchPanel({
             : `Flagged chart "${item.title}" (${item.id}): ${noteText.trim() || "Needs accuracy review"}`,
         page: `/insights#insight-${item.id}`,
       });
-      setFeedbackNotice(next === "verified" ? "Marked accurate in Benchmarks." : "Flagged in Benchmarks and sent to review.");
+      setFeedbackNotice(next === "verified" ? "Marked accurate." : "Flagged and sent for review.");
     } catch {
-      setFeedbackNotice(next === "verified" ? "Marked accurate in Benchmarks." : "Flagged in Benchmarks.");
+      setFeedbackNotice(next === "verified" ? "Marked accurate." : "Flagged.");
     } finally {
       setFeedbackSaving(false);
       setFlagNote("");
@@ -749,7 +749,7 @@ export function DeepResearchPanel({
                 <p className="font-medium text-fg">{result.summary}</p>
                 <span className="inline-flex items-center gap-1 text-[11px] text-faint">
                   <Activity className="size-3 shrink-0" aria-hidden />
-                  {result.source === "mcp" ? "Governed measure engine" : "Series trend check"}
+                  {result.source === "mcp" ? "Worked out from the records" : "Read from the chart's points"}
                 </span>
               </div>
               {result.rows.length > 0 && (

@@ -137,7 +137,7 @@ def drop_indexes(conn: Any, indexes: str = "", run: str | None = None) -> Job:
 REINDEX_MIN_MB = 256          # smaller indexes are not worth a rebuild's WAL
 REINDEX_SHORTLIST_RATIO = 2.0  # size over the estimate from its rows (pg_stats widths)
 REINDEX_MAX_DENSITY = 50.0    # measured used share (%) under which it is rebuilt; fresh ~90
-REINDEX_LOCK_WAIT_S = 900     # CONCURRENTLY waits for older transactions; blocks no reader
+REINDEX_LOCK_WAIT_S = 120     # each lock or older-transaction wait; the runner retries 3x
 REINDEX_MAX_LOAD = 12.0       # the box's background-load line (zzz-box-protect ExecCondition)
 REINDEX_LOAD_WAIT_S = 3600
 
@@ -165,6 +165,24 @@ WHERE am.amname = 'btree' AND i.indisvalid AND i.indpred IS NULL AND i.indexprs 
 ORDER BY pg_relation_size(i.indexrelid) DESC"""
 
 
+def default_skip() -> list[str]:
+    """Tables the weekly rebuild never touches: the communications tables
+    (``business_comms.SPECS``) with their text sidecar and party links, ``ontology.text_*``,
+    ``ontology.chunk_words`` and ``search.chunks``. The data-protection trains rebuild and
+    swap these under their own windows; a rebuild holding one of them for hours would queue
+    a train's DDL, and every reader behind it."""
+    from operating.pg import business_comms
+    return ([f"biz.{name}" for name in business_comms.SPECS]
+            + ["biz.comm_text", "biz.comm_party_links", "ontology.text_*",
+               "ontology.chunk_words", "search.chunks"])
+
+
+def _quoted(name: str) -> str:
+    """``schema.name`` as two quoted identifiers (names here come from the catalog)."""
+    schema, rel = name.split(".", 1)
+    return ".".join('"' + part.replace('"', '""') + '"' for part in (schema, rel))
+
+
 def _skipped(table: str, skip: list[str]) -> bool:
     return any(table == s or (s.endswith("*") and table.startswith(s[:-1])) for s in skip)
 
@@ -175,13 +193,15 @@ def _load() -> float:
 
 
 def _leftovers(conn: Any, index: str) -> list[str]:
-    """Invalid ``<index>_ccnew*`` copies a stopped ``REINDEX CONCURRENTLY`` leaves."""
+    """Invalid ``<index>_ccnew*`` copies a stopped ``REINDEX CONCURRENTLY`` leaves, and the
+    ``<index>_ccold*`` old index it leaves when stopped after the swap."""
     schema, name = index.split(".", 1)
+    like = name.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
     rows = conn.execute(
         "SELECT n.nspname || '.' || c.relname FROM pg_index i JOIN pg_class c "
         "ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE NOT i.indisvalid AND n.nspname = %s AND c.relname LIKE %s",
-        (schema, name.replace("_", "\\_") + "\\_ccnew%")).fetchall()
+        "WHERE NOT i.indisvalid AND n.nspname = %s AND (c.relname LIKE %s OR c.relname LIKE %s)",
+        (schema, like + "\\_ccnew%", like + "\\_ccold%")).fetchall()
     return [r[0] for r in rows]
 
 
@@ -221,7 +241,7 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
         return {"skipped": "index_gone"}
     conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
     for left in _leftovers(conn, index):   # an earlier run's, its drop then refused
-        conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {left}")
+        conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(left)}")
     before = int(conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0])
     density = _density(conn, index)
     if density is not None and density >= max_density:
@@ -237,12 +257,12 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
         max_seconds=wal_budget.max_wait_seconds())
     conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
     try:
-        conn.execute(f"REINDEX INDEX CONCURRENTLY {index}")
+        conn.execute(f"REINDEX INDEX CONCURRENTLY {_quoted(index)}")
     except Exception as error:
         left = _leftovers(conn, index)
         try:
             for name in left:
-                conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+                conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(name)}")
         except Exception as drop_error:  # noqa: BLE001 - said in the error that goes up
             # the same old transaction blocks the drop: the copy stays invalid (writers
             # keep it up to date) until the next run drops it first
@@ -266,10 +286,10 @@ def reindex(conn: Any, indexes: str | None = None, skip: str | None = None,
     """``REINDEX INDEX CONCURRENTLY`` per bloated btree index, one at a time (pair with
     ``--workers 1``), lightest first. Named ``indexes``, or every plain btree index of at
     least ``min_mb`` whose size is ``ratio`` times what its rows need (the shortlist); each
-    is measured (pgstatindex) before it is rebuilt. ``skip``: tables (``schema.table`` or
-    ``schema.prefix*``) never touched. Each slice declares the bytes of the copy it builds
+    is measured (pgstatindex) before it is rebuilt. Never a table of ``default_skip()``;
+    ``skip``: more tables (``schema.table`` or ``schema.prefix*``) never touched. Each slice declares the bytes of the copy it builds
     (the estimate, at most the index's size) as its disk."""
-    skips = [x.strip() for x in (skip or "").split(",") if x.strip()]
+    skips = default_skip() + [x.strip() for x in (skip or "").split(",") if x.strip()]
     for x in skips:   # names only (a trailing * a prefix): they are compared, never run
         if not all(part.replace("_", "").isalnum()
                    for part in x.removesuffix("*").split(".")) or x.count(".") != 1:
