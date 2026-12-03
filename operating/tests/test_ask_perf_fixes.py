@@ -235,3 +235,28 @@ class InvoiceLineHeaderCurrencyFallbackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChainFactsName(unittest.TestCase):
+    """HARD20 h06 (12-03): a BC purchase invoice is labelled by BC's own number (108002); the
+    supplier's number on it (INVOICETEST2) was not among the chain's facts, so the answer
+    named 108002 and told the person their INVOICETEST2 was wrong. The facts carry every
+    identifier the catalog declares, beside dates, money and categories; free text stays out."""
+
+    ENTRY = {"fields": [{"kind": "identifier", "name": "bc_number"},
+                        {"kind": "identifier", "name": "vendor_invoice_number"},
+                        {"kind": "identifier", "name": "order_number"},
+                        {"kind": "date", "name": "invoice_date"},
+                        {"kind": "text", "name": "status"},
+                        {"kind": "money", "name": "total_amount"}], "kinds": {}}
+
+    def test_every_number_the_record_goes_by_is_a_fact(self):
+        record = {"label": "108002", "fields": {
+            "bc_number": "108002", "vendor_invoice_number": "INVOICETEST2",
+            "order_number": "PO100109", "invoice_date": "2026-07-14", "status": "Paid",
+            "total_amount": 332105, "total_amount_currency": "CAD", "note": "free text"}}
+        got = chain.facts(record, self.ENTRY)
+        self.assertEqual(got, {"bc_number": "108002", "vendor_invoice_number": "INVOICETEST2",
+                               "order_number": "PO100109", "invoice_date": "2026-07-14",
+                               "total_amount": 332105, "total_amount_currency": "CAD"})
+        self.assertEqual(chain.facts(record, None), {})

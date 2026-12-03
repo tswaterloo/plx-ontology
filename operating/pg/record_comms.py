@@ -43,6 +43,7 @@ def ensure(pg: Any, schema: str | None = None) -> None:
     built = [bv.VIEWS[n] for n, _ in VIEWS if n in bv.VIEWS and pg.execute(
         "SELECT to_regclass(%s)", (f"{s}.{n}",)).fetchone()[0] is not None]
     if built:
+        bc.ensure_unit_op(pg)   # the operator the unit rule reads
         sql_views.put(pg, f"{person}.record_comms_hidden", bc.hidden_ddl(s, person, built))
         sql_views._grant(pg, sql_views.PERSON_READERS, f"SELECT ON {person}.record_comms_hidden")
 

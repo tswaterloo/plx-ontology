@@ -127,6 +127,28 @@ def serves(spec: Any, reader: Any, everyone: bool) -> bool:
     return owner_open(getattr(reader, "session", None))
 
 
+def _fast_views(specs: Sequence[Any]) -> list[str]:
+    """Every business view read by ``specs`` (including sources of ``DERIVED`` views)."""
+    derived = {v for s in specs for v in views_read(s.sql) if v in DERIVED}
+    return sorted({v for s in specs for v in views_read(s.sql)}
+                  | {d for v in derived for d in DERIVED[v]})
+
+
+def views_stamp(pg: Any, names: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Each fast view's current ``built_at`` from ``biz.state`` so any view rebuild
+    (e.g. ``customer_balances`` rolling over at midnight ET) invalidates the fast copy
+    immediately instead of serving pre-rebuild rows for up to ``fresh`` seconds."""
+    if not names:
+        return ()
+    from operating.pg import business_views as bv
+    rows = pg.execute(
+        f"SELECT view, coalesce(built_at, '') FROM {bv.SCHEMA}.state "
+        "WHERE view = ANY(%s) ORDER BY view",
+        (list(names),),
+    ).fetchall()
+    return tuple((str(r[0]), str(r[1])) for r in rows)
+
+
 def exclusion_stamp(pg: Any) -> Optional[tuple]:
     """The people exclusion as it stands (which set, built, updated, the version it has
     decided up to); None when there is none (nothing is served)."""
@@ -218,8 +240,7 @@ def compute(pg: Any, specs: Sequence[Any], covered: int) -> dict[str, dict[str, 
     with pg.transaction():
         pg.execute(f"SET LOCAL statement_timeout = {STATEMENT_SECONDS * 1000}")
         derived = {v for s in specs for v in views_read(s.sql) if v in DERIVED}
-        names = sorted({v for s in specs for v in views_read(s.sql)}
-                       | {d for v in derived for d in DERIVED[v]})
+        names = _fast_views(specs)
         have = {r[0] for r in pg.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = %s",
             (schema,))}
@@ -323,8 +344,13 @@ class Fast:
         self._exclusion_read = SharedRead(self._read_exclusion)
 
     def _read_exclusion(self) -> Any:
+        specs = [s for s in self.specs() if eligible(s)]
+        names = _fast_views(specs)
         with self.connect() as pg:
-            return exclusion_stamp(pg)
+            excl = exclusion_stamp(pg)
+            if excl is None:
+                return None
+            return excl + (views_stamp(pg, names),)
 
     def stamp(self) -> tuple:
         """The exclusion's stamp now; ``Unserved`` when it cannot be read or there is none."""

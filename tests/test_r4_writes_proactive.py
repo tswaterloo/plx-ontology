@@ -56,11 +56,10 @@ def _jwt(**claims) -> str:
 
 class WritePathEndToEndTests(unittest.TestCase):
     def test_sharepoint_create_folder_and_upload_document_pass_guard_and_transport(self) -> None:
-        send = Sender(
-            (201, {"id": "fld-1"}),
-            (201, {"id": "fld-2"}),
-            (201, {"id": "file-1", "eTag": '"{FILE},1"'}),
-        )
+        # Strict SharePoint fail-only guard (2d197daf9b): folder creation and rename/replace
+        # conflict modes are refused by the write guard; only single-step fail-only upload into
+        # a named parent folder item passes.
+        send = Sender((201, {"id": "file-1", "eTag": '"{FILE},1"'}))
         transport = wt.GraphWriteTransport(
             "sharepoint",
             OPEN,
@@ -68,7 +67,7 @@ class WritePathEndToEndTests(unittest.TestCase):
             send=send,
         )
         adapter = wa.SharePointAdapter(transport, environ=OPEN)
-        action = {
+        refused_action = {
             "kind": "sharepoint_write",
             "system": "sharepoint",
             "operation": "upload_document",
@@ -82,19 +81,30 @@ class WritePathEndToEndTests(unittest.TestCase):
                 "conflict_behavior": "rename",
             },
         }
-        req = adapter.request(action)
+        refused_out = adapter.perform(adapter.request(refused_action), "sp_k0")
+        self.assertEqual((refused_out["status"], refused_out["detail"]), ("failed", "guard_refused"))
+        self.assertEqual(send.calls, [])
+
+        approved_action = {
+            "kind": "sharepoint_write",
+            "system": "sharepoint",
+            "operation": "upload_document",
+            "target": {"drive_id": "b!drive1", "parent_id": "fld-1"},
+            "payload": {
+                "name": "Q4 Report.pdf",
+                "content_b64": PDF_B64,
+                "content_type": "application/pdf",
+                "conflict_behavior": "fail",
+            },
+        }
+        req = adapter.request(approved_action)
         out = adapter.perform(req, "sp_k1")
         self.assertEqual(out["status"], "done", out)
-        self.assertEqual(len(send.calls), 3)
-        self.assertEqual(send.calls[0][1], "https://graph.microsoft.com/v1.0/drives/b!drive1/root/children")
+        self.assertEqual(len(send.calls), 1)
         self.assertEqual(
-            send.calls[1][1],
-            "https://graph.microsoft.com/v1.0/drives/b!drive1/root:/2026%20Reports:/children",
-        )
-        self.assertEqual(
-            send.calls[2][1],
-            "https://graph.microsoft.com/v1.0/drives/b!drive1/root:/"
-            "2026%20Reports/Q4%20Review/Q4%20Report.pdf:/content?@microsoft.graph.conflictBehavior=rename",
+            send.calls[0][1],
+            "https://graph.microsoft.com/v1.0/drives/b!drive1/items/fld-1:/"
+            "Q4%20Report.pdf:/content?@microsoft.graph.conflictBehavior=fail",
         )
         # Invariant: queryless PUT and path traversal remain refused by guard
         self.assertIsNone(
@@ -392,25 +402,38 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
               why text NOT NULL, first_seen timestamptz NOT NULL,
               private boolean NOT NULL DEFAULT false, mailbox text,
               units integer[] NOT NULL DEFAULT '{}', objects text[]);
+            CREATE TABLE biz.access_classes (
+              id integer PRIMARY KEY,
+              audience_keys text[] NOT NULL,
+              rec_marks text[] NOT NULL,
+              doc_marks text[] NOT NULL DEFAULT '{}',
+              blocked boolean NOT NULL DEFAULT false);
             CREATE TABLE biz.sales_orders (
               handle text PRIMARY KEY, order_number text, customer_name text,
-              order_date date NOT NULL, object_id text, excluded boolean DEFAULT false);
+              order_date date NOT NULL, object_id text, excluded boolean DEFAULT false,
+              access_class integer);
             CREATE TABLE biz.supplier_invoices (
               handle text PRIMARY KEY, invoice_number text, supplier_name text,
-              invoice_date date NOT NULL, object_id text, excluded boolean DEFAULT false);
-            CREATE TABLE biz.documents (
-              handle text PRIMARY KEY, title text, modified_at timestamptz NOT NULL,
+              invoice_date date NOT NULL, object_id text, excluded boolean DEFAULT false,
+              access_class integer);
+            CREATE TABLE biz.sharepoint_files (
+              handle text PRIMARY KEY, name text, modified_at timestamptz NOT NULL,
               object_id text, audience_keys text[] NOT NULL DEFAULT '{}',
               rec_marks text[] DEFAULT ARRAY['[]']::text[],
               ai_ok boolean DEFAULT true, excluded boolean DEFAULT false,
               security_class text DEFAULT 'OPERATIONS');
         """)
         self.pg.execute(
+            "INSERT INTO biz.access_classes VALUES "
+            "(1, ARRAY['bc:orders'], ARRAY['[]'], '{}', false), "
+            "(2, ARRAY['bc:ap'], ARRAY['[\"finance\"]'], '{}', false)"
+        )
+        self.pg.execute(
             "INSERT INTO biz.staff VALUES "
             "('buyer-1', 'buyer@plx.example', 'Buyer', 'Purchasing', 'Buyer'), "
             "('fin-1', 'fin@plx.example', 'Fin', 'Finance', 'Controller'), "
             "('it-1', 'it@plx.example', 'IT', 'IT', 'Software Engineer'), "
-            "('leader-1', 'vince@plx.example', 'Vince', 'Executive', 'CEO')"
+            "('leader-1', 'alex@plx.example', 'Alex', 'Executive', 'CEO')"
         )
 
     def test_department_scoping_people_exclusion_and_sharepoint_acl(self) -> None:
@@ -455,32 +478,35 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
         today = now.date()
         self.pg.execute(
             "INSERT INTO biz.sales_orders VALUES "
-            "('so://ok', 'SO-100', 'Acme', %s, 'obj-so-1', false), "
-            "('so://excl', 'SO-101', 'Hidden', %s, 'obj-excl-so', false)",
+            "('so://ok', 'SO-100', 'Acme', %s, 'obj-so-1', false, 1), "
+            "('so://excl', 'SO-101', 'Hidden', %s, 'obj-excl-so', false, 1)",
             (today, today),
         )
         self.pg.execute(
             "INSERT INTO biz.supplier_invoices VALUES "
-            "('ap://1', 'INV-901', 'Croda', %s, 'obj-ap-1', false)",
+            "('ap://1', 'INV-901', 'Croda', %s, 'obj-ap-1', false, 2)",
             (today,),
         )
         self.pg.execute(
-            "INSERT INTO biz.documents VALUES "
+            "INSERT INTO biz.sharepoint_files VALUES "
             "('sp://shared', 'Ops Spec', %s, 'obj-doc-1', ARRAY['sp:ops'], ARRAY['[]'], true, false, 'OPERATIONS'), "
             "('sp://fin-secret', 'Payroll Bonus', %s, 'obj-doc-2', ARRAY['sp:fin'], ARRAY['[]'], true, false, 'FINANCE'), "
             "('sp://excl-doc', 'Excluded Doc', %s, 'obj-excl-doc', ARRAY['sp:ops'], ARRAY['[]'], true, false, 'OPERATIONS')",
             (now, now, now),
         )
 
-        with mock.patch.dict(os.environ, {"PLX_FULL_READERS": ""}):
+        with mock.patch.dict(os.environ, {"PLX_FULL_READERS": "fin@plx.example"}):
             out = awf.tick(self.pg, now=now + dt.timedelta(seconds=5))
 
-        # Expected fires: w_buyer_po (po://1), w_fin_inv (ap://1), w_leader_so (so://ok only), w_buyer_sp (sp://shared only)
-        self.assertEqual(out["fired"], 4)
+        # Expected fires under the real access_class door (assist_workflow_door):
+        # active ordinary staff (buyer-1 and it-1) both see ordinary unmarked po_late alerts,
+        # while finance supplier_invoice_received stays withheld from ordinary staff (w_buyer_fin).
+        # w_buyer_po (po://1), w_fin_inv (ap://1), w_it_po (po://1), w_leader_so (so://ok only), w_buyer_sp (sp://shared only)
+        self.assertEqual(out["fired"], 5)
         self.assertEqual(len(awf.fold(awf.rows_of(self.pg, w_buyer_po))["runs"]), 1)
         self.assertEqual(awf.fold(awf.rows_of(self.pg, w_buyer_fin))["runs"], [])
         self.assertEqual(len(awf.fold(awf.rows_of(self.pg, w_fin_inv))["runs"]), 1)
-        self.assertEqual(awf.fold(awf.rows_of(self.pg, w_it_po))["runs"], [])
+        self.assertEqual(len(awf.fold(awf.rows_of(self.pg, w_it_po))["runs"]), 1)
 
         so_runs = awf.fold(awf.rows_of(self.pg, w_leader_so))["runs"]
         self.assertEqual(len(so_runs), 1)

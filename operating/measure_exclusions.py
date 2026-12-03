@@ -13,7 +13,8 @@ from operating.ontology_tools_sql_check import check
 
 def excluded(tool: Any, args: dict[str, Any], actor: Any, conn: Any, scope: Any,
              guarded: str, moment: Any) -> list[dict[str, Any]]:
-    """S2: per parameter the read left switched off: {parameter, says, n, value, result}."""
+    """S2: per parameter the read left switched off: {parameter, says, n, value, result,
+    records (the statement listing them; none when n is 0), say}."""
     from operating import measures
     out: list[dict[str, Any]] = []
     if not isinstance(args.get("measure"), str):
@@ -28,5 +29,16 @@ def excluded(tool: Any, args: dict[str, Any], actor: Any, conn: Any, scope: Any,
         got = tool._query(conn, scope, sql, actor)
         cols = got.get("columns") or []
         rows = [r["cells"] for r in got.get("rows") or () if isinstance(r, dict)]
-        out.append({**measures.excluded_of(p, cols, rows), "result": got.get("result")})
+        entry = {**measures.excluded_of(p, cols, rows), "result": got.get("result")}
+        if entry.get("n") != 0:
+            # the records themselves, one statement away (h19 12-03: "2 pilot POs left out"
+            # was said without naming the two oldest late POs)
+            entry["records"] = measures.excluded_records(
+                args["measure"], p["id"], args.get("days"), args.get("period"),
+                args.get("filter"), args.get("parameters"))
+            entry["say"] = ("beside the figure: how many and their value; where the answer "
+                            "lists records, each of these by number too (records is the "
+                            "statement that lists them). Where each is held is its "
+                            "source_systems, never these words")
+        out.append(entry)
     return out

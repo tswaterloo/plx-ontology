@@ -11,12 +11,14 @@ import {
   defaultTileSize,
   extractKpiSummary,
   formatResizeBadge,
+  isInsightResultWithheld,
   loadBentoState,
   moveIdStep,
   nextBentoSize,
   normalizeInsightDomain,
   pickDefaultCanvasIds,
   reorderIds,
+  roleCanvasIds,
   rowsToDrawnChart,
   saveBentoState,
   snapColsToBentoSize,
@@ -354,5 +356,41 @@ describe("order and persistence helpers", () => {
     const defaults = pickDefaultCanvasIds(catalog, 6);
     expect(defaults.slice(0, 3)).toEqual(["measure_revenue", "measure_gross_margin", "receivables_to_chase"]);
     expect(defaults).not.toContain("measure_batches_on_hold");
+  });
+
+  it("filters withheld Finance starter cards out of My charts for non-Finance work viewers (P1-4)", () => {
+    const catalog: InsightInfo[] = [
+      { ...baseInfo, id: "measure_revenue", group: "Measures: Finance" },
+      { ...baseInfo, id: "measure_gross_margin", group: "Measures: Finance" },
+      { ...baseInfo, id: "receivables_to_chase", group: "Finance" },
+      { ...baseInfo, id: "measure_open_orders", group: "Measures: Customer Service" },
+      { ...baseInfo, id: "measure_late_orders", group: "Measures: Customer Service" },
+      { ...baseInfo, id: "measure_late_purchase_orders", group: "Measures: Purchasing" },
+      { ...baseInfo, id: "stock_vs_open_orders", group: "Operations" },
+      { ...baseInfo, id: "measure_batches_produced", group: "Measures: Operations" },
+      { ...baseInfo, id: "supplier_lead_time", group: "Purchasing" },
+    ];
+    const withheld = new Set(["measure_revenue", "measure_gross_margin", "receivables_to_chase"]);
+    const opsCanvas = roleCanvasIds(undefined, catalog, 6, {
+      homeFit: { basis: "work", measures: ["measure_open_orders", "measure_late_purchase_orders", "measure_late_orders"] },
+      withheldIds: withheld,
+    });
+    expect(opsCanvas.slice(0, 3)).toEqual([
+      "measure_open_orders",
+      "measure_late_purchase_orders",
+      "measure_late_orders",
+    ]);
+    expect(opsCanvas).not.toContain("measure_revenue");
+    expect(opsCanvas).not.toContain("measure_gross_margin");
+    expect(opsCanvas).not.toContain("receivables_to_chase");
+
+    const allWithheldResult: InsightResult = {
+      id: "measure_revenue",
+      title: "Revenue invoiced",
+      columns: ["month", "value", "row_count", "unread_cells"],
+      rows: [["2026-11-01", null, "42", "42"]],
+      row_count: 1,
+    } as unknown as InsightResult;
+    expect(isInsightResultWithheld(allWithheldResult)).toBe(true);
   });
 });

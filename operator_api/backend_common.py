@@ -19,10 +19,23 @@ REWARM_FLOOR_SECONDS = 120
 
 
 # A page in one of these statuses could not be read: never kept as last good (API-012).
-UNSERVABLE_STATUSES = frozenset({"unavailable", "error", "failed", "unread"})
+UNSERVABLE_STATUSES = frozenset({"unavailable", "error", "failed", "unread", "unreadable"})
+_TRANSIENT_STALE_REASONS = ("timed out", "still being read", "temporarily busy", "not connected")
 
 
-RESUME_HOST_CHECKS = 6   # host re-reads one resumed Ask turn may make; more: withheld
+def is_unservable_page(value: Any) -> bool:
+    """True when ``value`` represents a transient read failure (including an Assist store
+    timeout returned as ``status='stale'`` with no ``stale_since``) that must never overwrite
+    or be stored as a reader's last-good kept page."""
+    status = getattr(value, "status", None)
+    if not isinstance(status, str):
+        return False
+    if status in UNSERVABLE_STATUSES:
+        return True
+    if status == "stale" and getattr(value, "stale_since", None) is None:
+        reason = str(getattr(value, "reason", "") or "").lower()
+        return any(tok in reason for tok in _TRANSIENT_STALE_REASONS)
+    return False
 
 
 # The screens whose people and items follow the owner's workload grants

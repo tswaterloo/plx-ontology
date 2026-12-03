@@ -395,8 +395,8 @@ class FixtureTextTests(unittest.TestCase):
         matched_chunks = ev.EvidenceTools._matched_chunks
 
         @contextlib.contextmanager
-        def counted(self_, words, families):
-            with matched_chunks(self_, words, families) as ids:
+        def counted(self_, words, families, **kw):
+            with matched_chunks(self_, words, families, **kw) as ids:
                 def each():
                     for chunk in ids:
                         listed.append(chunk)

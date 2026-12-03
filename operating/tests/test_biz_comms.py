@@ -903,17 +903,17 @@ class EmailsThroughTheDoor(unittest.TestCase):
         def where(pg):
             return pg.execute("SELECT pg_backend_pid(), txid_current_snapshot()::text, "
                               "txid_current_if_assigned()").fetchone()[:2]
-        real_walk, real_as_of = cs.walk_rows, ts.data_as_of
+        real_walk, real_as_of = cs.reads_plan, ts.data_as_of
 
-        def walk(pg, q):
+        def walk(pg, q, *a, **k):
             seen.setdefault("rows", []).append(where(pg))   # the other passes read too
-            return real_walk(pg, q)
+            return real_walk(pg, q, *a, **k)
 
         def as_of(pg):
             seen["as_of"] = where(pg)
             seen["calls"] = seen.get("calls", 0) + 1
             return real_as_of(pg)
-        with mock.patch.object(cs, "walk_rows", walk), mock.patch.object(ts, "data_as_of", as_of):
+        with mock.patch.object(cs, "reads_plan", walk), mock.patch.object(ts, "data_as_of", as_of):
             out = self.search(tmp.OWNER, False, limit=10, query="agreed")
         self.assertTrue(out["documents"])
         self.assertEqual(seen["calls"], 1)
@@ -1296,6 +1296,20 @@ class EmailsThroughTheDoor(unittest.TestCase):
                                          len([h for h in every if h not in widened]))
                     else:
                         self.assertNotIn("total", done)
+
+    def test_the_facts_and_estimates_sent_together_are_those_read_one_by_one(self):
+        """One pipeline per pass (the standby is 40-90 ms a round trip away): the same answers."""
+        import psycopg; from operating.pg import comms_search as cs  # noqa: E702
+        with psycopg.connect(self.dsn) as pg:
+            alone, side = mock.Mock(spec=["execute"], execute=pg.execute), cs.sidecar(pg)
+            for schema, word, n, sc in ((a, w, n, c) for a in (bv.SCHEMA, sql_views.guarded_schema())
+                                        for w in ("samples", "note", "zzznothing", None)
+                                        for n in (1, 10 ** 9) for c in (side, {})):
+                views, q = cs.present(pg, schema), word and cs.tsquery(word)
+                self.assertEqual(cs.served(pg, schema), (views, side, cs.teams_members_ready(pg, schema)))
+                with mock.patch.object(cs, "COMMON_MESSAGES", n), mock.patch.object(cs, "COMMON_CHUNKS", n):
+                    self.assertEqual(cs.reads_plan(pg, q, views, sc, biz=bv.SCHEMA), (cs.direct_reads(
+                        alone, q, views, sc, biz=bv.SCHEMA), cs.walk_rows(pg, q)), (schema, word, n))
 
     def test_a_search_is_the_same_whatever_rows_the_walk_reads_first(self):
         """The search walks each view's newest rows before it reads the word index's whole

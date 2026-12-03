@@ -3,7 +3,7 @@
 // lists (messages by thread, activity by month, related by type). Display only: nothing
 // is recomputed that the server did not state; an unknown value is left out, never guessed.
 
-import { currencyCode, decodeEscapes, formatDate, formatDateTime, formatMoney, isRawGuid, plainWords, plural, readable, recordLabel, SYSTEM_LABEL, typeLabel } from "./format";
+import { cleanPhoneText, currencyCode, decodeEscapes, formatDate, formatDateTime, formatInlineMoney, formatMoney, isRawGuid, plainWords, plural, readable, recordLabel, SYSTEM_LABEL, typeLabel } from "./format";
 import { etaShown as etaHeadline } from "./eta";
 import { lateness, recordState, type Shown, type Status } from "./status";
 import type { Fact, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectRef, PoTrail, Source, TimelineEvent } from "./types";
@@ -232,14 +232,17 @@ function poHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   const supplier = get(f, "vendor_name", "supplier_name", "supplier") ?? supplierRef?.label;
   const status = get(f, "status");
   const draft = /^draft$/i.test(status ?? "");
+  const closed = /^(?:closed|complete|completed|cancelled|canceled|received|invoiced|void|done)\b/i.test((status ?? "").trim());
   const conflict = (obj.conflicts ?? []).find((c) => /status/i.test(c.field));
   // no trail: the page's own status says the lateness ("Late by 12 days …")
   const statusDays = /(\d+)\s+days?\b/.exec(obj.status?.text ?? "")?.[1];
-  const late = trail
-    ? lateness(trail.state, trail.days_late, { draft })
-    : /^(?:late|on_time|not_due)$/.test(obj.status?.state ?? "")
-      ? lateness(obj.status.state, obj.status.state === "late" && statusDays ? Number(statusDays) : null)
-      : null;
+  const late = closed
+    ? null
+    : trail
+      ? lateness(trail.state, trail.days_late, { draft })
+      : /^(?:late|on_time|not_due)$/.test(obj.status?.state ?? "")
+        ? lateness(obj.status.state, obj.status.state === "late" && statusDays ? Number(statusDays) : null)
+        : null;
   const etaShown = trail?.eta ? etaHeadline(trail.eta) : null;
   const got = receivedOf(trail);
   const needed = neededBy(trail);
@@ -251,6 +254,8 @@ function poHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
     leadStatus = "suspect";
   } else if (draft) {
     lead = "Draft in Business Central; not sent to the supplier yet.";
+  } else if (closed) {
+    lead = `${status}.`;
   } else if (trail?.state === "late") {
     const who = supplier ?? "The supplier";
     const confirmed = trail.eta?.state === "confirmed";
@@ -309,7 +314,7 @@ function systemOf(s: Source): string {
 
 /** The server's summary, kept only when it adds a fact (not the type, the name, or the status again). */
 function usefulSummary(obj: ObjectPage, counterpart?: string): string | null {
-  const s = fixBrokenSingular(readable(obj.summary).trim());
+  const s = formatInlineMoney(fixBrokenSingular(readable(obj.summary).trim()));
   if (!s) return null;
   const t = fixBrokenSingular(obj.type_label || typeLabel(obj.type)).toLowerCase();
   if (s.toLowerCase() === t || s === obj.type || s === obj.label) return null;
@@ -321,7 +326,7 @@ function usefulSummary(obj: ObjectPage, counterpart?: string): string | null {
 /** The status sentence when it says something; "not established" says nothing. */
 function fallbackLead(obj: ObjectPage): string | null {
   if (!obj.status || /not_established|not_applicable|^read$|^reading$/i.test(obj.status.state)) return null;
-  return readable(obj.status.text);
+  return formatInlineMoney(readable(obj.status.text));
 }
 
 function supplierHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
@@ -425,7 +430,7 @@ function customerHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
     const s = srcOf(f, key)?.system;
     return s ? (SYSTEM_LABEL as Record<string, string>)[s] ?? s : null;
   };
-  const code = get(f, "code");
+  const code = get(f, "code", "customer_code", "idcust");
   const erp = get(f, "erp_code");
   const codes = [
     code ? `${sys("code") ? `${sys("code")} code` : "Code"} ${code}` : null,
@@ -636,7 +641,8 @@ function isInternalLabel(label: string): boolean {
 /** Deduplicated non-internal facts from the payload, keeping each fact's source. */
 function cleanFacts(f: Map<string, RecordFact>, excludeLabels: RegExp = /^name$/i, limit = 8): RecordHead["keyFacts"] {
   const prepared = [...f.values()].map((x) => {
-    const val = blockedWords(x.label, factValue(x.value));
+    const raw = blockedWords(x.label, factValue(x.value));
+    const val = /\b(?:phone|fax|tel(?:ephone)?)\b/i.test(x.label) ? cleanPhoneText(raw) : raw;
     return { ...x, formatted: val };
   });
   return prepared
@@ -770,8 +776,8 @@ function batchHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   const scheduled = asDate(get(f, "scheduled_date"));
   const made = asDate(get(f, "realized_date"));
   const stats: StatSpec[] = [];
-  if (planned) stats.push({ label: "Planned", value: planned, source: srcOf(f, "planned_quantity") });
-  if (produced && !isZero(produced)) stats.push({ label: "Produced", value: produced, source: srcOf(f, "produced_quantity") });
+  if (planned) stats.push({ label: "Planned", value: formatQuantityValue(planned), source: srcOf(f, "planned_quantity") });
+  if (produced && !isZero(produced)) stats.push({ label: "Produced", value: formatQuantityValue(produced), source: srcOf(f, "produced_quantity") });
   else if (unmade) stats.push({ label: "Produced", value: "Not made yet" });
   if (made) stats.push({ label: "Made", value: made, source: srcOf(f, "realized_date") });
   else if (scheduled) stats.push({ label: "Scheduled", value: scheduled, source: srcOf(f, "scheduled_date") });
@@ -791,7 +797,17 @@ function lotHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   const lotNo = get(f, "lot_number", "lot");
   const name = isInternalLabel(obj.label) ? (lotNo ? recordLabel("Lot", lotNo) : typeLabel("Lot")) : recordLabel("Lot", obj.label);
   const productRef = linkedRef(obj, /^(?:Product|Item|FgItem)$/) ?? linkedRef(obj, /^(?:Supplier|Vendor)$/);
-  const status = get(f, "quality_status", "status");
+  const productName = get(
+    f,
+    "product_name",
+    "item_name",
+    "material_name",
+    "product",
+    "item_description",
+    "raw_material_name",
+    "description",
+  );
+  const status = get(f, "quality_status", "qc_status", "status");
   const badges: Shown[] = [];
   if (status) {
     const st = /\b(?:hold|quarantine)\b/i.test(status) ? "risk" : /expired/i.test(status) ? "late" : /\b(?:released|pass|passed|approved)\b/i.test(status) ? "ok" : recordState(status);
@@ -802,19 +818,33 @@ function lotHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
   }
   const qtyVal = get(f, "quantity_on_hand", "on_hand", "remaining_quantity", "quantity_received", "quantity");
   const expiry = asDate(get(f, "expiry_date", "expiration_date"));
-  const received = asDate(get(f, "receipt_date", "received_date"));
+  const received = asDate(get(f, "received_date", "receipt_date", "date_received", "received_at", "received"));
   const stats: StatSpec[] = [];
-  if (qtyVal) stats.push({ label: "Quantity", value: qtyVal });
-  if (expiry) stats.push({ label: "Expires", value: expiry });
-  if (received) stats.push({ label: "Received", value: received });
+  if (productName) {
+    stats.push({
+      label: "Product",
+      value: productName,
+      source: srcOf(f, "product_name", "item_name", "material_name", "product", "item_description", "raw_material_name", "description"),
+    });
+  }
+  if (received) {
+    stats.push({
+      label: "Received",
+      value: received,
+      source: srcOf(f, "received_date", "receipt_date", "date_received", "received_at", "received"),
+    });
+  }
+  if (qtyVal) stats.push({ label: "Quantity", value: formatQuantityValue(qtyVal) });
+  if (expiry) stats.push({ label: "Expires", value: expiry, source: srcOf(f, "expiry_date", "expiration_date") });
+  const counterpart = productRef ?? (productName ? { label: productName } : null);
   return {
     title: name,
-    counterpart: productRef,
-    subline: usefulSummary(obj, productRef?.label),
+    counterpart,
+    subline: usefulSummary(obj, counterpart?.label),
     lead: fallbackLead(obj),
     badges,
     stats,
-    keyFacts: cleanFacts(f, /^name$/i, 6),
+    keyFacts: cleanFacts(f, /^name$/i, 8),
     askLabel: name,
   };
 }

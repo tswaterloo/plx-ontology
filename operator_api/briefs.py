@@ -488,21 +488,10 @@ WEEKLY_ARCHIVE_VERSION = "v3"
 
 
 def _grant_key(view: Any, held: frozenset[str]) -> Optional[str]:
-    """The reader's grant now (policy fingerprint, owner-open, people exclusion stamp and
-    held markings): a kept week is served only under the same one. None: never kept."""
-    import hashlib
-    try:
-        from operating.pg.permissions import _fingerprint, exclusion_stamp
-        gated, policy = view.access.reader_policy()
-        parts = [WEEKLY_ARCHIVE_VERSION, str(_fingerprint(policy, gated)),
-                 str(bool(getattr(policy, "unrestricted", False))),
-                 str(exclusion_stamp()), ",".join(sorted(held))]
-    except Exception as error:  # noqa: BLE001 - an undecidable grant keeps nothing
-        import logging
-        logging.getLogger("operator_api").info("weekly review not kept: grant undecided "
-                                               "(%s)", type(error).__name__)
-        return None
-    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+    """The reader's grant now (reader-scoped policy, owner-open, people exclusion rule
+    stamp and held markings): a kept week is served only under the same one. None: never kept."""
+    from . import weekly_cache
+    return weekly_cache.grant_key(view, held, WEEKLY_ARCHIVE_VERSION)
 
 
 def weekly_review_of(view: Any, week: Optional[date], *, archive: Any = None,
@@ -1750,81 +1739,76 @@ class BriefsMixin:
             held = doors.decide_now(reader)
         if held is None or len(held) < 3 or not held[2]:
             return None
-        _door, dsn, comms = held[0], held[1], held[2]
-        from operating.ontology_tools_sql import scoped_read
+        door_obj, dsn, comms = held[0], held[1], held[2]
+        from operating import meeting_brief_door as mbd
+        from operating.ontology_tools_sql import Door, scoped_read
         from operating.page_reads import pool_for
         from operating.pg import business_views as bv, sql_views
         person_schema = sql_views.person_schema(bv.SCHEMA)
         today = self.today() if getattr(self, "today", None) else date.today()
         try:
             with pool_for(dsn).connection() as pg:
-                with pg.transaction():
-                    pg.execute("SET TRANSACTION READ ONLY")
-                    pg.execute("SET LOCAL statement_timeout = 2000")
-                    if object_type in br.MEETING_TYPES:
-                        hrow = pg.execute(
-                            "SELECT l1_handle FROM ontology.object_versions "
-                            "WHERE object_id = %s AND superseded_at IS NULL LIMIT 1",
-                            (object_id,),
-                        ).fetchone()
-                    else:
-                        view = "customers" if object_type == "Customer" else "suppliers"
-                        hrow = pg.execute(
-                            f"SELECT handle FROM {bv.SCHEMA}.lineage "
-                            "WHERE view = %s AND object_ids @> ARRAY[%s]::text[] "
-                            "ORDER BY handle LIMIT 1",
-                            (view, object_id),
-                        ).fetchone()
-                if not hrow or not isinstance(hrow[0], str):
+                handle = mbd._resolve_subject_handle(pg, object_type, object_id, bv.SCHEMA)
+                if not handle:
                     return None
-                handle = hrow[0]
-
-                def _read_min(conn: Any) -> Optional[dict[str, Any]]:
-                    if object_type in br.MEETING_TYPES:
+                if object_type in br.MEETING_TYPES:
+                    def _read_min(conn: Any) -> Optional[dict[str, Any]]:
                         mrow = conn.execute(
                             f"SELECT subject, start_at, organizer, attendees, handle "
                             f"FROM {person_schema}.meetings WHERE handle = %s LIMIT 1",
                             (handle,),
                         ).fetchone()
+                        if mrow is None and handle.startswith("calendar-event://"):
+                            pfx = mbd._calendar_event_handle_prefix(handle)
+                            if pfx:
+                                mrow = conn.execute(
+                                    f"SELECT subject, start_at, organizer, attendees, handle "
+                                    f"FROM {person_schema}.meetings "
+                                    f"WHERE handle >= %s AND handle < %s ORDER BY handle DESC LIMIT 1",
+                                    (pfx, mbd._prefix_upper(pfx)),
+                                ).fetchone()
                         if mrow is None:
                             return None
                         return {
                             "title": mrow[0] or "Meeting",
-                            "when": mrow[1].isoformat(timespec="seconds") if isinstance(mrow[1], datetime) else (str(mrow[1]) if mrow[1] else None),
-                            "organizer": mrow[2],
-                            "attendees": list(mrow[3] or ()),
-                            "handle": mrow[4],
+                            "when": mrow[1].isoformat(timespec="seconds") if hasattr(mrow[1], "isoformat") else (str(mrow[1]) if mrow[1] else None),
+                            "organizer": mrow[2], "attendees": list(mrow[3] or ()), "handle": mrow[4],
                         }
-                    return {"title": object_type, "when": None, "organizer": None, "attendees": [], "handle": handle}
-
-                info = scoped_read(pg, None, _read_min, 2.5, person=True, as_role=False, extra=comms, lock_ms=200)
+                    info = scoped_read(pg, None, _read_min, 2.5, person=True, as_role=False, extra=comms, lock_ms=200)
+                else:
+                    tbl = "customers" if object_type == "Customer" else "suppliers"
+                    def _read_party(conn: Any) -> Optional[dict[str, Any]]:
+                        prow = conn.execute(f"SELECT name FROM {tbl} WHERE handle = %s LIMIT 1", (handle,)).fetchone()
+                        return {"title": (prow[0] if prow and prow[0] else object_type), "when": None, "handle": handle}
+                    info = scoped_read(pg, Door(door_obj.grant), _read_party, 2.5, person=True, as_role=True, lock_ms=200)
                 if info is None:
                     return None
         except Exception:  # noqa: BLE001
             return None
-        title = str(info.get("title") or "Meeting prep")
+        is_party = object_type in br.PARTY_TYPES
+        title = str(info.get("title") or ("Account prep" if is_party else "Meeting prep"))
         return {
-            "kind": "meeting",
-            "title": title,
+            "kind": "meeting", "title": title,
             "subject": {"object_id": object_id, "type": object_type, "label": title},
             "subject_sources": [info["handle"]] if info.get("handle") else [],
-            "when": info.get("when"),
-            "as_of": today.isoformat(),
-            "parties": [],
-            "possible_parties": [],
-            "sections": [
-                {
-                    "key": "notes",
-                    "title": "Meeting context",
-                    "state": "partial",
-                    "note": "Full brief timed out while loading linked records; showing the calendar event details.",
-                    "rows": [],
-                    "more": 0,
-                    "figures": [],
-                }
-            ],
+            "when": info.get("when"), "as_of": today.isoformat(),
+            "parties": [], "possible_parties": [],
+            "sections": [{
+                "key": "notes", "title": "Account context" if is_party else "Meeting context",
+                "state": "partial",
+                "note": (
+                    "Full brief timed out while loading linked records; showing basic account details."
+                    if is_party else
+                    "Full brief timed out while loading linked records; showing the calendar event details."
+                ),
+                "rows": [], "more": 0, "figures": [],
+            }],
             "gaps": [],
-            "basis": "Partial brief from calendar records (full cross-system prep timed out).",
+            "basis": (
+                "Partial brief from account records (full cross-system prep timed out)."
+                if is_party else
+                "Partial brief from calendar records (full cross-system prep timed out)."
+            ),
         }
 
     def meeting_brief(self, reader: Reader, object_type: str, object_id: str) -> m.Brief:
@@ -1969,6 +1953,8 @@ class BriefsMixin:
         def job(view: Any) -> None:
             if archive is None:
                 return
+            from . import weekly_cache
+            weekly_cache.mark_began(self, reader.key, None)
             try:
                 weekly_review_of(view, None, archive=archive, reader=reader.key,
                                  built=self._weekly_took)
@@ -1979,6 +1965,8 @@ class BriefsMixin:
                 logging.getLogger("operator_api.warm").info(
                     "weekly review not read ahead: %s at %s:%s", type(error).__name__,
                     Path(where.filename).name, where.lineno)
+            finally:
+                weekly_cache.clear_began(self, reader.key, None)
         return job
 
     def _weekly_times(self) -> Any:
@@ -2015,19 +2003,16 @@ class BriefsMixin:
             logging.getLogger("operator_api").warning(
                 "weekly review build time not kept: %s", type(error).__name__)
 
-    def weekly_reading(self, reader: Reader) -> m.Brief:
+    def weekly_reading(self, reader: Reader, week: Optional[date] = None) -> m.Brief:
         """The weekly review as shown while its first build goes on (nothing of the
-        reader's data in it): ``reading`` and, from the usual build time here, about when
-        it will be ready."""
-        from datetime import datetime, timedelta as td, timezone
-        import time
+        reader's data in it): ``reading`` and, anchored to when this build started,
+        about when it will be ready."""
+        from datetime import datetime, timezone
+        from . import weekly_cache
         now = datetime.now(timezone.utc)
-        usual = self._weekly_seconds()
-        began = self.__dict__.get("_weekly_began", {}).get(reader.key)
-        ready = None
-        if usual is not None:
-            left = usual - (time.monotonic() - began) if began is not None else usual
-            ready = (now + td(seconds=max(left, 0.0))).isoformat(timespec="seconds")
+        ready = weekly_cache.anchored_ready_about(
+            self, reader.key, week, self._weekly_seconds(), now=now,
+        )
         return m.Brief(kind="weekly", title="Weekly review", as_of=now.isoformat(timespec="seconds"),
                        sections=[], basis="This review is being built from every record you may "
                        "read; nothing is left out, so the first one takes a few minutes.",
@@ -2036,12 +2021,34 @@ class BriefsMixin:
     def weekly_review(self, reader: Reader, week: Optional[date], *,
                       ahead: bool = False) -> m.Brief:
         """``ahead``: the warm-up's screen read (the same read, whole, kept in the archive).
-        No time limit: a reader's week is read whole (424-714 s), served from the archive
-        once built; until then the route answers ``weekly_reading``."""
-        import time
+        Finished weeks stored under the same ACL serve immediately via the fast worker
+        (stale-while-revalidate when only the archive format version bumped)."""
+        from . import weekly_cache
         archive = self._weekly_archive()
-        started = self.__dict__.setdefault("_weekly_began", {})
-        started[reader.key] = time.monotonic()
+        today = date.today()
+        start = br.week_of(week) if week else br.week_of(today) - timedelta(days=7)
+        if start > today:
+            raise UserFacing("invalid_request", "That week has not started yet.", 422)
+        if not ahead and archive is not None and start + timedelta(days=7) <= today:
+            hit = weekly_cache.fast_archive_hit(
+                self, reader, start, archive,
+                held_fn=_held, grant_fn=_grant_key, decide_fn=_decide,
+            )
+            if hit is not None:
+                state, raw = hit
+                weekly_cache.clear_began(self, reader.key, week)
+                model = brief_model(raw)
+                if state == "stale":
+                    weekly_cache.refresh_archive_bg(
+                        self, reader, week, start, archive,
+                        build_fn=lambda view: weekly_review_of(
+                            view, week, archive=archive, reader=reader.key,
+                            built=self._weekly_took,
+                            alerts_cache=getattr(self, "page_cache", None)),
+                    )
+                    model = model.model_copy(update={"stale_since": raw.get("stored_at")})
+                return late_from_home(model, lambda: self.late_list(reader, limit=LATE_ROWS))
+        weekly_cache.mark_began(self, reader.key, week)
         try:
             raw = self.weekly_run(reader, lambda view: weekly_review_of(
                 view, week, archive=archive, reader=reader.key, built=self._weekly_took,
@@ -2049,7 +2056,7 @@ class BriefsMixin:
         except br.BriefRefused:
             raise UserFacing("invalid_request", "That week has not started yet.", 422)
         finally:
-            started.pop(reader.key, None)
+            weekly_cache.clear_began(self, reader.key, week)
         if raw is None:
             raise UserFacing("not_found", "The weekly review needs a signed-in reader.", 404)
         return late_from_home(brief_model(raw), lambda: self.late_list(reader, limit=LATE_ROWS))

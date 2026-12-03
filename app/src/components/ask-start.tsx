@@ -290,12 +290,16 @@ export function AskStart({
   subtitle?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const [home] = useState<HomeResponse | null>(() => {
-    if (typeof window === "undefined") return null;
+  const [home, setHome] = useState<HomeResponse | null>(null);
+  useEffect(() => {
     const peek = typeof peekFresh === "function" ? peekFresh<HomeResponse>("/api/home") : undefined;
-    if (peek) return peek;
-    return typeof peekSessionFresh === "function" ? (peekSessionFresh<HomeResponse>("/api/home", 60_000) ?? null) : null;
-  });
+    if (peek) {
+      setHome(peek);
+      return;
+    }
+    const stored = typeof peekSessionFresh === "function" ? peekSessionFresh<HomeResponse>("/api/home", 60_000) : undefined;
+    if (stored) setHome(stored);
+  }, []);
   const [recentChats, setRecentChats] = useState<AskChat[]>([]);
   const chatsLoadedRef = useRef(false);
 

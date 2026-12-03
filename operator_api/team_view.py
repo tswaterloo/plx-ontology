@@ -71,6 +71,7 @@ _PARTS_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
 _PARTS_REFRESHING: set[tuple[Any, ...]] = set()
 _PARTS_LOCK = threading.Lock()
 
+# guard-ok: filters printer/bot/UAT/noreply tenant accounts from Team roster display only (never affects ACLs)
 _NON_HUMAN_LOCAL_RE = re.compile(
     r"^(?:printer|noreply|no-reply|donotreply|do-not-reply|mailer-daemon|"
     r"postmaster|bounces?|scanner|copier|fax|notifications?|automated|"
@@ -78,6 +79,7 @@ _NON_HUMAN_LOCAL_RE = re.compile(
     r"demo|qa|bot|service-?account|svc)(?:[._+-].*)?$",
     re.IGNORECASE,
 )
+# guard-ok: filters known UAT/sandbox display names from Team roster display only (never affects ACLs)
 _NON_HUMAN_NAME_RE = re.compile(
     r"^(?:uat\s+testing|test\s+account|test\s+user|qa\s+testing|sandbox|demo\s+user)$",
     re.IGNORECASE,
@@ -409,6 +411,7 @@ def open_counts(rows: Iterable[Mapping[str, Any]], closed: Iterable[Mapping[str,
 
 
 _NAME_RANK = {"teams": 0, "calendar": 1, "address": 2}
+# guard-ok: strips trailing department/role display suffix when merging duplicate Team person rows
 _ROLE_NAME_SUFFIX_RE = re.compile(
     r"\s+(?:ap|ar|hr|qa|qc|it|ops|admin|finance|sales|billing|shipping|warehouse|purchasing)$",
     re.IGNORECASE,
@@ -758,7 +761,8 @@ def enrich_from_pg(
                 closed_by_rep: Counter = Counter()
                 for row_vals in pg.execute(
                     f"SELECT lower(owner_person), "
-                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind = 'task') AS open_tasks, "
+                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind = 'task' "
+                    f"AND (due_at IS NULL OR due_at >= now() - interval '90 days')) AS open_tasks, "
                     f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind IS DISTINCT FROM 'task') AS open_alerts, "
                     f"{closed_expr} AS closed_14d "
                     f"FROM {matter_rel} "

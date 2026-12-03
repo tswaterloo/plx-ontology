@@ -83,6 +83,21 @@ class AskRunsHttpTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         return client
 
+    def test_a_scripts_ask_is_logged_but_not_listed_and_a_persons_own_is(self):
+        backend = SlowAskBackend()
+        backend.release.set()
+        client = self._client(backend)
+        for cid, header in (("scriptchat01", {wl.MACHINE_ASK_HEADER: "replay"}),
+                            ("personchat01", {})):
+            got = client.post("/api/ask", json={"question": f"q {cid}", "conversation_id": cid},
+                              headers=header)
+            self.assertEqual(got.status_code, 200, got.text)
+            self.assertIn("answer", [n for n, _ in _parse_sse(got.text)])
+        listed = [c["conversation_id"] for c in client.get("/api/ask/chats").json()["chats"]]
+        self.assertEqual(listed, ["personchat01"])
+        asked = client.get("/api/work-log", params={"kind": "ask"}).json()["events"]
+        self.assertEqual(sorted(e["title"] for e in asked), ["q personchat01", "q scriptchat01"])
+
     def test_in_flight_run_survives_disconnect_lists_running_and_reattaches(self):
         backend = SlowAskBackend()
         client = self._client(backend)

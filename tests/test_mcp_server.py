@@ -145,7 +145,11 @@ class MCPServerStdioTests(unittest.TestCase):
         # Freshness rides on every answer; this host configured no ingest sources. So does
         # the session's agent: the stdio host runs the definitions' default agent.
         meta = listing["result"]["_meta"]
-        self.assertEqual(set(meta), {FRESHNESS_META_KEY, AGENT_META_KEY})
+        # ...and the call's own time in this host (``call_phases.HOST_CALL``), so the gate
+        # can tell a call's wait for a host from its work
+        from operating import call_phases
+        self.assertEqual(set(meta), {FRESHNESS_META_KEY, AGENT_META_KEY, call_phases.META_KEY})
+        self.assertEqual(set(meta[call_phases.META_KEY]), {call_phases.HOST_CALL})
         self.assertEqual(meta[FRESHNESS_META_KEY], {"configured": False})
         self.assertEqual((meta[AGENT_META_KEY]["id"], meta[AGENT_META_KEY]["version"]),
                          ("plx.agent.act", 2))

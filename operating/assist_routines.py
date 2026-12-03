@@ -4,7 +4,12 @@ the 11-23 ruling: NO pass/fail gate, no support or precision threshold). A routi
 decides whether it runs (``live``). Nothing here is a threshold: every candidate found is stored
 (``status = 'candidate'``) with its numbers.
 
-Two relations, both read from the action log alone (model-free, every row of the window):
+An act's KIND here is its key (``keyed``): the action's kind and, for a sent mail or Teams message,
+the work type a model read from the message (``operating.work_types``): ``mail_sent:reporting`` is
+"sending email about reports", a routine; a bare ``mail_sent`` (no work type) is everyone's everyday
+messaging and never shown (``is_low_signal_routine``).
+
+Two relations, both read from the action log (every row of the window):
 
 * ``clock``: the weekday on which the person does this kind of act most (by days with an act);
   ``precision`` = the share of the window's weeks with an act on that weekday, ``support`` = the
@@ -12,7 +17,7 @@ Two relations, both read from the action log alone (model-free, every row of the
 * ``chain``: another kind of act (anyone's) on the SAME record shortly before (``HORIZON``):
   ``support`` = the share of the person's acts of this kind preceded by one; ``precision`` = the
   share of those earlier acts (anyone's, of that kind) that the person's act then followed;
-  ``lag_s`` p50 / p90 of the gaps. Records come from ``fields.records[0]`` (the act's own record).
+  ``lag_s`` p50 / p90 of the gaps. Records are the act's first business record (``keyed``: ``act_rec``; a person it went to is not one).
 
 DATE-ONLY TIMES (said, never hidden): a kind whose acts all carry one and the same time of day in
 the window (the Sage kinds and QC test entry keep a date, not a time) is ``date_only``: its
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
@@ -40,15 +46,23 @@ FETCH_BATCH_SIZE = 2000
 UPSERT_BATCH_SIZE = 200
 MAX_LAGS_PER_SLOT = 4096
 
-_ACTS = f"""
-SELECT person, kind, at, fields->'records'->>0 AS rec FROM {SCHEMA}.actions
-WHERE at >= %(since)s AND at < %(until)s AND not_human = '' AND person <> '' ORDER BY at"""
+def keyed(rel: str) -> str:
+    """The action log ``rel`` with each act's KEY (``act_key``): its kind, and for a message its work
+    type after a colon (``mail_sent:reporting``; ``operating.work_types``, read by a model from the
+    message's reading). One definition: mining, firing and closing a routine all read it. A message
+    with no work type yet keeps its bare kind (``mail_sent``: generic, never shown as a routine)."""
+    return (f"(SELECT a.*, a.kind || coalesce(':' || w.work_type, '') AS act_key, "
+            "(SELECT r FROM jsonb_array_elements_text(coalesce(a.fields->'records', '[]')) WITH ORDINALITY "
+            f"AS e(r, n) WHERE r NOT LIKE 'Person:%%' ORDER BY n LIMIT 1) AS act_rec FROM {rel} a "
+            "LEFT JOIN assist.reading_by_handle h ON h.message_handle = a.message_key "
+            "LEFT JOIN assist.work_types w ON w.source = h.source AND w.message_key = h.message_key)")
 
 
 def _acts_sql() -> str:
-    """Window actions query, opening ``assist.actions.fields`` through ``app_seal.relation``."""
+    """Window actions (person, act key, at, record), opening ``assist.actions.fields`` through
+    ``app_seal.relation``."""
     return f"""
-SELECT person, kind, at, fields->'records'->>0 AS rec FROM {app_seal.relation(f"{SCHEMA}.actions")}
+SELECT person, act_key, at, act_rec AS rec FROM {keyed(app_seal.relation(f"{SCHEMA}.actions"))} k
 WHERE at >= %(since)s AND at < %(until)s AND not_human = '' AND person <> '' ORDER BY at"""
 
 
@@ -160,6 +174,20 @@ def _pct(values: Sequence[float], q: float) -> Optional[float]:
     return v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
 
 
+def weekday_p(on_day: int, days: int, weekdays: int) -> Optional[float]:
+    """How likely ``on_day`` or more of the person's ``days`` with this act would fall on one
+    weekday if the act were spread evenly over the working week (five days, or the ``weekdays``
+    they act on when a weekend day is among them): the one-sided binomial tail, times the days
+    for picking the busiest one. Near 1: everyday work or too few days to tell; small: the
+    weekday stands out."""
+    if days < 1:
+        return None
+    spread = max(5, weekdays)           # the working week, and any weekend day they act on too
+    q = 1.0 / spread
+    tail = sum(math.comb(days, k) * q ** k * (1 - q) ** (days - k) for k in range(on_day, days + 1))
+    return round(min(1.0, tail * spread), 4)
+
+
 def candidates(acts: Sequence[tuple], since: datetime, until: datetime) -> list[dict[str, Any]]:
     """Every clock and chain candidate of ``acts`` ((person, kind, at, record) rows of the window)
     with its numbers. No threshold: a person-and-kind with one act has its candidate with n = 1."""
@@ -183,7 +211,10 @@ def candidates(acts: Sequence[tuple], since: datetime, until: datetime) -> list[
         out.append({"scope": person, "kind": kind, "trigger": trigger,
                     "mined": {"acts": len(rows), "days": len(days), "support": round(on_wd / len(rows), 3),
                               "precision": round(weeks_with / weeks, 3), "weeks": weeks,
-                              "date_only": date_only[kind]}})
+                              "date_only": date_only[kind],
+                              # the evidence: every day it happened on that weekday
+                              "dates": sorted(d.isoformat() for d in per_day[wd]),
+                              "p_even": weekday_p(len(per_day[wd]), len(days), len(per_day))}})
     kind_total: dict[str, int] = defaultdict(int)
     for _p, k, _at, rec in acts:
         if rec:
@@ -337,12 +368,12 @@ _FIRE_CHAIN = f"""
 SELECT r.routine_id, r.scope, r.kind, t.rec, t.at AS basis_at, r.description, r.mined->>'date_only' AS date_only
 FROM {SCHEMA}.routines r
 CROSS JOIN LATERAL (
-  SELECT a.fields->'records'->>0 AS rec, a.at FROM {SCHEMA}.actions a
-  WHERE a.kind = split_part(r.trigger->>'event', ':', 2) AND a.at >= r.updated_at AND a.not_human = ''
-    AND a.fields->'records'->>0 IS NOT NULL) t
+  SELECT a.act_rec AS rec, a.at FROM {keyed(f"{SCHEMA}.actions")} a
+  WHERE a.act_key = substr(r.trigger->>'event', 5) AND a.at >= r.updated_at AND a.not_human = ''
+    AND a.act_rec IS NOT NULL) t
 WHERE r.status = 'live' AND r.trigger->>'relation' = 'chain'
-  AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.actions m WHERE m.person = r.scope AND m.kind = r.kind
-                  AND m.fields->'records'->>0 = t.rec AND m.at >= t.at)"""
+  AND NOT EXISTS (SELECT 1 FROM {keyed(f"{SCHEMA}.actions")} m WHERE m.person = r.scope AND m.act_key = r.kind
+                  AND m.act_rec = t.rec AND m.at >= t.at)"""
 
 _FIRE_CLOCK = f"""
 SELECT r.routine_id, r.scope, r.kind, g.d::date::text AS rec, g.d AT TIME ZONE 'UTC' AS basis_at, r.description, 'false' AS date_only
@@ -350,7 +381,7 @@ FROM {SCHEMA}.routines r
 CROSS JOIN LATERAL generate_series((r.updated_at AT TIME ZONE 'UTC')::date::timestamp, (%(now)s::timestamptz AT TIME ZONE 'UTC')::date::timestamp, interval '1 day') g(d)
 WHERE r.status = 'live' AND r.trigger->>'relation' = 'clock'
   AND extract(isodow FROM g.d)::int = array_position(ARRAY['Mon','Tue','Wed','Thu','Fri','Sat','Sun'], r.trigger->>'weekday')
-  AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.actions m WHERE m.person = r.scope AND m.kind = r.kind
+  AND NOT EXISTS (SELECT 1 FROM {keyed(f"{SCHEMA}.actions")} m WHERE m.person = r.scope AND m.act_key = r.kind
                   AND (m.at AT TIME ZONE 'UTC')::date = g.d::date)"""
 
 
@@ -380,8 +411,8 @@ def _entered_sql() -> str:
     return f"""
 SELECT m.matter_id, 'entered' FROM {SCHEMA}.matters m
 WHERE m.kind = 'routine' AND m.state IN ('open', 'unverified') AND EXISTS (
-  SELECT 1 FROM {app_seal.relation("assist.actions")} a WHERE a.person = m.owner_person AND a.kind = m.sources->>'act_kind'
-    AND a.not_human = '' AND ((a.fields->'records'->>0 = m.sources->'records'->>0 AND a.at >= m.basis_at)
+  SELECT 1 FROM {keyed(app_seal.relation("assist.actions"))} a WHERE a.person = m.owner_person AND a.act_key = m.sources->>'act_kind'
+    AND a.not_human = '' AND ((a.act_rec = m.sources->'records'->>0 AND a.at >= m.basis_at)
                               OR ((a.at AT TIME ZONE 'UTC')::date = (m.basis_at AT TIME ZONE 'UTC')::date AND m.sources->'records'->>0 ~ '^[0-9]{{4}}-')))"""
 
 
@@ -401,6 +432,9 @@ GENERIC_CLOCK_TAUTOLOGY_KINDS = frozenset({
     "meeting_attended", "meeting_organized",
 })
 _CALENDAR_TAUTOLOGY_PAIR = frozenset({"meeting_attended", "meeting_organized"})
+# the conventional 5% level: a weekday whose share could come from an even spread this often
+# or more is not the person's routine day (a statistical test, not a tuned number)
+EVEN_SPREAD_P = 0.05
 _WEEKDAY_FULL = {
     "Mon": "Monday", "Tue": "Tuesday", "Wed": "Wednesday", "Thu": "Thursday",
     "Fri": "Friday", "Sat": "Saturday", "Sun": "Sunday",
@@ -467,28 +501,54 @@ _ROUTINE_TITLE_LABELS = {
 }
 
 
+def split_key(key: str) -> tuple[str, str]:
+    """(kind, work type) of an act key (``keyed``); the work type is '' when the act has none."""
+    kind, _, work_type = str(key or "").strip().lower().partition(":")
+    return kind, work_type
+
+
+def _about(work_type: str) -> str:
+    from operating import workflows as wf
+    return f" about {wf.label(work_type)}" if work_type else ""
+
+
 def _routine_kind_label(kind: str) -> str:
-    slug = str(kind or "").strip().lower()
-    if slug in _ROUTINE_KIND_LABELS:
-        return _ROUTINE_KIND_LABELS[slug]
-    return slug.replace("_", " ") or "routine step"
+    slug, work_type = split_key(kind)
+    base = _ROUTINE_KIND_LABELS.get(slug) or slug.replace("_", " ") or "routine step"
+    return base + _about(work_type)
 
 
 def routine_title_label(kind: str) -> str:
     """Short human-readable noun phrase for a routine kind (used in workflow and matter titles)."""
-    slug = str(kind or "").strip().lower()
+    slug, work_type = split_key(kind)
+    if work_type:
+        from operating import workflows as wf
+        return wf.label(work_type)
     if slug in _ROUTINE_TITLE_LABELS:
         return _ROUTINE_TITLE_LABELS[slug]
     return slug.replace("_", " ") or "routine"
 
 
+def _generic(key: str) -> bool:
+    """A key that says nothing about the work: a messaging or calendar kind with no work type, or
+    with the vocabulary's catch-all (``workflows.json`` ``fallback``)."""
+    from operating import workflows as wf
+    slug, work_type = split_key(key)
+    return slug in GENERIC_CLOCK_TAUTOLOGY_KINDS and (
+        not work_type or work_type in set(wf.load()["fallback"].values()))
+
+
 def is_low_signal_routine(row: Mapping[str, Any]) -> bool:
     """True for low-signal unactivated blank-description candidate routines:
-    - Clock-only generic communication/calendar tautologies (``mail_sent``, ``teams_sent``,
-      ``meeting_attended``, ``meeting_organized``) — everyone sends email/Teams and attends
-      meetings every week, which is not a workflow,
+    - Generic communication/calendar kinds (``mail_sent``, ``teams_sent``, ``meeting_attended``,
+      ``meeting_organized``) with no work type or the catch-all one (``_generic``): everyone sends
+      email/Teams and attends meetings every week, which is not a workflow; the same kind WITH a
+      work type (``mail_sent:reporting``) is the person's own kind of work and stays,
+    - Everyday work with no routine weekday (``mined.p_even`` at or above ``EVEN_SPREAD_P``),
     - Single-act clock flukes (``mined.acts < 2``),
-    - Self-loop chains (``X`` after ``X``, e.g. ``mail_sent`` after ``mail_sent``),
+    - Self-loop chains (``X`` after ``X``, e.g. ``mail_sent`` after ``mail_sent``), chains from or
+      to a generic kind, and chains the person follows in half or fewer of their acts of that
+      kind or only once (not what they usually do),
     - Calendar-tautology chains (``meeting_attended`` <-> ``meeting_organized``),
     - Holdout-failed candidates (``validated.fired > 0`` and ``validated.acted == 0``)."""
     status = str(row.get("status") or "candidate").strip().lower()
@@ -504,18 +564,30 @@ def is_low_signal_routine(row: Mapping[str, Any]) -> bool:
     acted = int(validated.get("acted") or 0)
     fired = int(validated.get("fired") or 0)
     if trig.get("relation") == "clock":
-        if kind in GENERIC_CLOCK_TAUTOLOGY_KINDS:
+        if _generic(kind):
             return True
         if "acts" in mined and int(mined.get("acts") or 0) < 2:
             return True
         if fired > 0 and acted == 0:
+            return True
+        # everyday work spread over the week is not a weekly routine (``weekday_p``: the chance
+        # the busiest weekday holds this many of the days under an even spread)
+        p_even = mined.get("p_even")
+        if isinstance(p_even, (int, float)) and p_even >= EVEN_SPREAD_P:
             return True
         return False
     raw_ev = str(trig.get("event") or "").strip().lower()
     prior_slug = raw_ev.split(":", 1)[1] if ":" in raw_ev else raw_ev
     if prior_slug and prior_slug == kind:
         return True
-    if {kind, prior_slug} == _CALENDAR_TAUTOLOGY_PAIR:
+    if {split_key(kind)[0], split_key(prior_slug)[0]} == _CALENDAR_TAUTOLOGY_PAIR:
+        return True
+    if _generic(kind) or _generic(prior_slug):
+        return True
+    # a routine is what the person USUALLY does after the trigger: more than half of their acts
+    # of this kind follow it, and more than once (one coincidence is not "you keep doing this")
+    preceded, acts = int(mined.get("preceded") or 0), int(mined.get("acts") or 0)
+    if preceded < 2 or 2 * preceded <= acts:
         return True
     if fired > 0 and acted == 0:
         return True

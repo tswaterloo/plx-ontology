@@ -19,13 +19,13 @@ from operating.ontology_tools_policy import (_citation_pairs, _CITATION_RANGE, _
                                              AUDIENCE_KEYS_SQL, HIT_FIELD_CHUNKS, HIT_FIELDS,
                                              NARROWED_ROWS_PER_ID, TYPE_AUDIENCE_SQL)
 
+from operating.pg import meta_cache
+
 if TYPE_CHECKING:
     from operating.ontology_tools_policy import _Scope
 
 
-_PG_META_CACHE_LOCK = threading.Lock()
-_PG_META_CACHE: dict[Any, dict[str, str]] = {}
-_PG_META_CACHE_MAX = 16
+_PG_META_CACHE = meta_cache.STORE_META_CACHE
 
 
 class StoreReads:
@@ -129,24 +129,29 @@ class StoreReads:
         with self.lock:
             version = self.data_version() if _version is None else _version
             stamp = (version, self.conn.total_changes)
+            if getattr(self.conn, "postgres", False):
+                def _fetch_light() -> dict[str, str]:
+                    return {row["key"]: row["value"] for row in self.conn.execute(
+                        "SELECT key, value FROM store_meta WHERE key <> 'source_condition_unmet'")}
+
+                def _fetch_key(meta_key: str) -> str | None:
+                    with self.lock:
+                        row = self.conn.execute(
+                            "SELECT value FROM store_meta WHERE key = ?", (meta_key,)
+                        ).fetchone()
+                    return row[0] if row is not None else None
+
+                def _fetch_all() -> dict[str, str]:
+                    return {row["key"]: row["value"] for row in
+                            self.conn.execute("SELECT key, value FROM store_meta")}
+
+                return meta_cache.load_store_meta(
+                    self.conn, stamp,
+                    fetch_light=_fetch_light, fetch_key=_fetch_key, fetch_all=_fetch_all,
+                )
             if self._meta is None or self._meta[0] != stamp:
-                dsn = getattr(self.conn, "dsn", None)
-                if getattr(self.conn, "postgres", False) and dsn:
-                    pg_key = (dsn, stamp)
-                    with _PG_META_CACHE_LOCK:
-                        shared = _PG_META_CACHE.get(pg_key)
-                    if shared is None:
-                        loaded = {row["key"]: row["value"] for row in
-                                  self.conn.execute("SELECT key, value FROM store_meta")}
-                        with _PG_META_CACHE_LOCK:
-                            _PG_META_CACHE[pg_key] = loaded
-                            while len(_PG_META_CACHE) > _PG_META_CACHE_MAX:
-                                _PG_META_CACHE.pop(next(iter(_PG_META_CACHE)))
-                            shared = loaded
-                    self._meta = (stamp, shared)
-                else:
-                    self._meta = (stamp, {row["key"]: row["value"] for row in
-                                          self.conn.execute("SELECT key, value FROM store_meta")})
+                self._meta = (stamp, {row["key"]: row["value"] for row in
+                                      self.conn.execute("SELECT key, value FROM store_meta")})
             return dict(self._meta[1])
 
     def change_stamp(self) -> tuple[Any, ...]:
@@ -167,11 +172,19 @@ class StoreReads:
         every object; a SQLite store has no such index (each step would scan), so it is
         one scan there."""
         with self.lock:
-            stamp = (self.data_version(), self.conn.total_changes)
+            version = self.data_version()
+            stamp = (version, self.conn.total_changes)
+            if getattr(self.conn, "postgres", False):
+                if self._audiences is not None and self._audiences[0] == stamp:
+                    return list(self._audiences[1])
+                keys = meta_cache.load_objects_audience_keys(
+                    self.conn, version, self.conn.total_changes,
+                    lambda: tuple(row[0] for row in self.conn.execute(AUDIENCE_KEYS_SQL)),
+                )
+                return list(keys)
             if self._audiences is None or self._audiences[0] != stamp:
                 self._audiences = (stamp, tuple(row[0] for row in self.conn.execute(
-                    AUDIENCE_KEYS_SQL if getattr(self.conn, "postgres", False)
-                    else "SELECT DISTINCT audience_key FROM objects ORDER BY audience_key")))
+                    "SELECT DISTINCT audience_key FROM objects ORDER BY audience_key")))
             return list(self._audiences[1])
 
     def type_audience_keys(self) -> list[tuple[str, str]]:
@@ -181,18 +194,25 @@ class StoreReads:
         scan of every object (10 s, and a wait for a new store state's facts); a database
         without that index (``objects_by_type_audience``) is scanned as before."""
         with self.lock:
-            stamp = (self.data_version(), self.conn.total_changes)
+            version = self.data_version()
+            stamp = (version, self.conn.total_changes)
+            if getattr(self.conn, "postgres", False):
+                def _compute() -> tuple[tuple[str, str], ...]:
+                    indexed = self.conn.execute(
+                        "SELECT to_regclass('ontology.objects_by_type_audience') IS NOT NULL"
+                    ).fetchone()[0]
+                    return tuple(
+                        (row[0], row[1]) for row in self.conn.execute(
+                            TYPE_AUDIENCE_SQL if indexed
+                            else "SELECT object_type, audience_key FROM objects GROUP BY 1, 2"))
+
+                return list(meta_cache.load_objects_type_audience_keys(
+                    self.conn, version, self.conn.total_changes, _compute))
             held = getattr(self, "_type_audiences", None)
             if held is None or held[0] != stamp:
-                # the skip-scan only where its index is (built by hand on the served
-                # database, in no migration): without it each step sorts a whole type
-                indexed = getattr(self.conn, "postgres", False) and self.conn.execute(
-                    "SELECT to_regclass('ontology.objects_by_type_audience') IS NOT NULL"
-                ).fetchone()[0]
                 held = self._type_audiences = (stamp, tuple(
                     (row[0], row[1]) for row in self.conn.execute(
-                        TYPE_AUDIENCE_SQL if indexed
-                        else "SELECT object_type, audience_key FROM objects GROUP BY 1, 2")))
+                        "SELECT object_type, audience_key FROM objects GROUP BY 1, 2")))
             return list(held[1])
 
     def remember_audience_keys(self, keys: Sequence[str]) -> None:
@@ -810,12 +830,16 @@ class StoreReads:
 
     def _links_of_read(self, object_id: str) -> list[sqlite3.Row]:
         if getattr(self.conn, "postgres", False):
-            # UNION lets Postgres use both ``link_rows_from`` and ``link_rows_to``
-            # indexes cleanly instead of scanning across OR predicates.
-            return list(self.conn.execute(
-                "SELECT * FROM (SELECT * FROM links WHERE from_object = ? "
-                "UNION SELECT * FROM links WHERE to_object = ?) _u ORDER BY link_id",
-                (object_id, object_id)))
+            # UNION ALL with ``from_object <> ?`` on the second leg keeps both
+            # ``link_rows_from`` and ``link_rows_to`` index scans without Postgres's 16-col
+            # Unique/Sort spilling hundreds of MB to temp disk on hub objects; Python's
+            # code-point sort matches C.UTF-8 ``ORDER BY link_id`` identically.
+            rows = list(self.conn.execute(
+                "SELECT * FROM links WHERE from_object = ? "
+                "UNION ALL SELECT * FROM links WHERE to_object = ? AND from_object <> ?",
+                (object_id, object_id, object_id)))
+            rows.sort(key=lambda r: r["link_id"])
+            return rows
         return list(self.conn.execute(
             "SELECT * FROM links WHERE from_object = ? OR to_object = ? ORDER BY link_id",
             (object_id, object_id)))
@@ -837,14 +861,24 @@ class StoreReads:
         wanted = [oid for oid in ids if kept[oid] is None]
         read: dict[str, list[Any]] = {oid: [] for oid in wanted}
         if wanted:
-            for row in self.conn.execute(
-                    "SELECT " + ", ".join(self.HOP_COLUMNS) + " FROM links "
-                    "WHERE from_object IN (SELECT value FROM json_each(:ids)) "
-                    "OR to_object IN (SELECT value FROM json_each(:ids)) ORDER BY link_id",
-                    {"ids": json.dumps(wanted)}):
+            cols = ", ".join(self.HOP_COLUMNS)
+            if getattr(self.conn, "postgres", False):
+                sql = (f"SELECT {cols} FROM links "
+                       "WHERE from_object IN (SELECT value FROM json_each(:ids)) "
+                       f"UNION ALL SELECT {cols} FROM links "
+                       "WHERE to_object IN (SELECT value FROM json_each(:ids)) "
+                       "AND from_object NOT IN (SELECT value FROM json_each(:ids))")
+            else:
+                sql = (f"SELECT {cols} FROM links "
+                       "WHERE from_object IN (SELECT value FROM json_each(:ids)) "
+                       "OR to_object IN (SELECT value FROM json_each(:ids)) ORDER BY link_id")
+            for row in self.conn.execute(sql, {"ids": json.dumps(wanted)}):
                 for end in {row["from_object"], row["to_object"]}:
                     if end in read:   # a link between two of them is each one's
                         read[end].append(row)
+            if getattr(self.conn, "postgres", False):
+                for rows in read.values():
+                    rows.sort(key=lambda r: r["link_id"])
             if memo is not None:
                 for oid, rows in read.items():
                     memo[(id(self), oid)] = rows

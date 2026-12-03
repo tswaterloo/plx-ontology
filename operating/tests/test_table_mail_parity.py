@@ -124,6 +124,8 @@ class TableMailParity(unittest.TestCase):
         run = MailCapture(store, GraphMailReader(api, CAPTURING), CAPTURE,
                           sleep=lambda s: None).run(scope)
         assert run["complete"], run
+        store.db.execute("DELETE FROM meta WHERE key = 'tenant_withheld_at'")
+        store.db.commit()
         store.close()
         projection = root / "ontology.sqlite"
         with MailCaptures(cls.state, internal_domains=scope.internal_domains,
@@ -202,9 +204,9 @@ class TableMailParity(unittest.TestCase):
         tool = self.tool(runtime)
         expected_visible = {
             NARROW: {"Order note one", "Order note two", "Sent with bcc to a colleague",
-                     "Accented copy"},
+                     "Accented copy", "No sender address"},
             MID: {"Order note one", "Order note two", "Sent with bcc to a colleague",
-                  "Accented copy", "Sales note", "Internal note",
+                  "Accented copy", "No sender address", "Sales note", "Internal note",
                   *(f"Bulk {n} note {k}" for n in (1, 10, 60) for k in range(n))},
         }
         expected_visible[OWNER] = expected_visible[MID]
@@ -212,12 +214,12 @@ class TableMailParity(unittest.TestCase):
             with self.subTest(actor=sorted(actor.principals)):
                 gate = self.gated(runtime, actor)
                 out, table = self.listed(tool, actor)
-                self.assertEqual(table, gate, (self.subjects(table), self.subjects(gate)))
+                self.assertEqual(table, gate, (self.subjects(table - gate), self.subjects(gate - table)))
                 # the Freightcom message is read like any other (owner 11-23): the table
                 # holds whatever the gate serves, nothing withheld
                 self.assertEqual(self.subjects(table), expected_visible[actor] | (
                     self.subjects(gate) & {"Freightcom pickup quote"}))
-                self.assertEqual(out["withheld"]["objects"], 0, out)
+                self.assertEqual((out.get("withheld") or {}).get("objects", 0), 0, out)
                 self.assertFalse(out["partial"])
                 counted = tool.call("plx.table", {"from": "Email",
                                                   "measures": [{"fn": "count"}]}, actor)
@@ -245,8 +247,9 @@ class TableMailParity(unittest.TestCase):
         with mock.patch.object(items, "PENDING_MAX", 0), mock.patch.object(items, "BCC_MAX", 0):
             out, table = self.listed(self.tool(runtime), OWNER)
         self.assertLess(table, gate)
-        # the sent copies (not looked up for a Bcc) and the accented copy (not decided)
-        self.assertEqual({"Sent with bcc to a colleague", "Internal note", "Accented copy"},
+        # the sent/no-sender copies (not looked up for a Bcc/mailbox owner) and the accented copy (not decided)
+        self.assertEqual({"Sent with bcc to a colleague", "Internal note", "Accented copy",
+                          "No sender address"},
                          self.subjects(gate - table))
         self.assertTrue(out["partial"])
         self.assertGreaterEqual(out["withheld"]["objects"], 3, out)
@@ -280,7 +283,7 @@ class TableMailParity(unittest.TestCase):
         runtime = self.runtime()
         tool = self.tool(runtime)
         hidden = ("Undecided copy", "Excluded copy", "List copy", "Sent with bcc to excluded",
-                  "No sender address", "Shared address copy", "Finance note",
+                  "Shared address copy", "Finance note",
                   "pat.unlisted", LIST, UPN_B)
         for args in ({"from": "Email", "group_by": ["subject"], "limit": 200},
                      {"from": "Email", "group_by": ["sender"], "limit": 200},

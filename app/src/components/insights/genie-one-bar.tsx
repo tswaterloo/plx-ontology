@@ -4,7 +4,7 @@ import { ArrowUpRight, Search } from "@/lib/icons";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import type { AskRunExtra } from "@/lib/thread";
-import { DEEP_QUESTIONS, SAMPLE_GROUPS, firstGroup, type SampleGroup } from "@/components/insights/sample-questions";
+import { DEEP_QUESTIONS, SAMPLE_GROUPS, firstGroup, type SampleGroup, type SampleGroupHint } from "@/components/insights/sample-questions";
 
 export type GenieMode = "flash" | "chat" | "agent";
 
@@ -108,6 +108,8 @@ export interface GenieOneBarProps {
   /** The reader's work roles and owner flag (Me): which team's sample questions show first. */
   roles?: readonly string[];
   owner?: boolean;
+  /** Optional permission/catalog hint for inferring the active viewer's department (e.g. View-As). */
+  hint?: SampleGroupHint;
   /** Text put in the box from elsewhere on the page (a card's "Ask about this"): the box takes
    * it, scrolls into view and is focused so the person finishes the question. */
   seed?: { id: number; text: string } | null;
@@ -122,7 +124,7 @@ export const DEEP_HELP =
  * questions people ask. Each answer shows a chart, the table behind it and how it was worked out.
  * The Ask API's modes stay as they are; this box sends the plain ask, or Deep when switched on.
  */
-export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, seed }: GenieOneBarProps) {
+export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, hint, seed }: GenieOneBarProps) {
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -134,8 +136,9 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, 
     el.focus({ preventScroll: true });
     el.setSelectionRange?.(seed.text.length, seed.text.length);
   }, [seed]);
-  const [group, setGroup] = useState<SampleGroup>(() => firstGroup(roles, owner));
-  useEffect(() => setGroup(firstGroup(roles, owner)), [roles, owner]);
+  const [group, setGroup] = useState<SampleGroup>(() => firstGroup(roles, owner, hint));
+  const hintSig = `${hint?.homeBasis ?? ""}|${(hint?.itemIds ?? []).slice(0, 6).join(",")}|${hint?.withheldIds ? [...hint.withheldIds].sort().join(",") : ""}`;
+  useEffect(() => setGroup(firstGroup(roles, owner, hint)), [roles, owner, hintSig]); // eslint-disable-line react-hooks/exhaustive-deps
   const deep = mode === "agent";
 
   const submit = (text?: string) => {

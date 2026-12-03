@@ -46,6 +46,7 @@ RETIRED_SQLITE = ("projection",)          # the retired SQLite generation, under
 EVAL_ROLE = "plx_eval"
 MARK = "PLX_EVAL_GUARD"
 ROOTS_ENV = "PLX_EVAL_GUARD_ROOTS"         # the roots the children's hook walls off (JSON)
+ALLOW_SUBDIRS_ENV = "PLX_EVAL_GUARD_ALLOW_SUBDIRS"
 SITE_DIR = Path(__file__).resolve().parent / "eval_guard_site"
 
 # flags whose value an eval writes (exact names; ``--x=value`` and ``--x value`` both read)
@@ -146,8 +147,24 @@ def _sqlite_target(database: Any) -> tuple[Optional[str], bool]:
     return _real(text), False
 
 
+def _allowed_roots(roots: Sequence[str], subdirs: Sequence[str]) -> tuple[str, ...]:
+    """Resolved subtrees under ``roots`` explicitly permitted for plain file/dir output."""
+    out: list[str] = []
+    for sub in subdirs:
+        name = str(sub).strip()
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise Refused(f"eval_guard: refused invalid allow_state_subdirs entry: {sub!r}")
+        for root in roots:
+            cand = os.path.realpath(os.path.join(root, name))
+            if _under(cand, (root,)) is None or cand == root:
+                continue
+            if cand not in out:
+                out.append(cand)
+    return tuple(out)
+
+
 def _check(event: str, args: tuple, roots: Sequence[str],
-           allow_generation: bool) -> None:
+           allow_generation: bool, allow_roots: Sequence[str] = ()) -> None:
     if event == "open":
         path, mode, flags = (tuple(args) + (None, None, None))[:3]
         if isinstance(flags, int) and flags & _WRITE_FLAGS:
@@ -181,13 +198,15 @@ def _check(event: str, args: tuple, roots: Sequence[str],
         return
     for target in targets:
         root = _under(target, roots)
-        if root is not None:
+        if root is not None and _under(target, allow_roots) is None:
             raise Refused(f"eval_guard: refused {event} under the live state {root}: {target}")
 
 
-def install_runtime(roots: Sequence[str], *, allow_generation: bool = False) -> None:
+def install_runtime(roots: Sequence[str], *, allow_generation: bool = False,
+                    allow_roots: Sequence[str] = ()) -> None:
     """The audit hook (once per process; an audit hook cannot be removed)."""
     roots = tuple(roots)
+    allow_roots = tuple(allow_roots)
     if _installed:
         return
     _installed.append(roots)
@@ -199,7 +218,7 @@ def install_runtime(roots: Sequence[str], *, allow_generation: bool = False) -> 
             return
         _busy.on = True
         try:
-            _check(event, args, roots, allow_generation)
+            _check(event, args, roots, allow_generation, allow_roots)
         finally:
             _busy.on = False
 
@@ -214,8 +233,13 @@ def install_from_env(environ: Mapping[str, str] = os.environ) -> None:
         roots = tuple(json.loads(environ.get(ROOTS_ENV) or "[]")) or live_roots(environ)
     except ValueError:
         roots = live_roots(environ)
+    try:
+        allow_subdirs = tuple(json.loads(environ.get(ALLOW_SUBDIRS_ENV) or "[]"))
+        allow_roots = _allowed_roots(roots, allow_subdirs) if allow_subdirs else ()
+    except (ValueError, Refused):
+        allow_roots = ()
     install_runtime(roots, allow_generation=environ.get("PLX_EVAL_ALLOW_SQLITE_GENERATION")
-                    == "1")
+                    == "1", allow_roots=allow_roots)
 
 
 # --- configured write paths --------------------------------------------------------------
@@ -312,13 +336,14 @@ def probe_pg(dsn: str) -> tuple[str, bool, str]:
 # --- the entry -----------------------------------------------------------------------------
 
 def check(argv: Sequence[str], environ: MutableMapping[str, str], *, entry: str,
-          probe: Any = probe_pg) -> dict[str, Any]:
+          probe: Any = probe_pg, allow_state_subdirs: Sequence[str] = ()) -> dict[str, Any]:
     """Validate and set the environment; raise ``Refused``. ``environ`` is changed in place
     (own folders, the eval role, the children's marker)."""
     roots = live_roots(environ)
+    allow_roots = _allowed_roots(roots, allow_state_subdirs) if allow_state_subdirs else ()
     for where, path in write_paths(argv, environ):
         root = _under(path, roots)
-        if root is not None:
+        if root is not None and _under(path, allow_roots) is None:
             raise Refused(f"eval_guard: refused {where}: writes under the live state {root}")
     why = _api_args_refusal(argv, roots)
     if why:
@@ -365,14 +390,19 @@ def check(argv: Sequence[str], environ: MutableMapping[str, str], *, entry: str,
                       "child processes would run unguarded")
     environ[MARK] = "1"
     environ[ROOTS_ENV] = json.dumps(list(roots))
+    if allow_state_subdirs:
+        environ[ALLOW_SUBDIRS_ENV] = json.dumps(list(allow_state_subdirs))
+    else:
+        environ.pop(ALLOW_SUBDIRS_ENV, None)
     site = str(SITE_DIR)
     parts = [p for p in environ.get("PYTHONPATH", "").split(os.pathsep) if p]
     if site not in parts:
         environ["PYTHONPATH"] = os.pathsep.join([site, *parts])
-    return {"roots": roots, "home": str(home)}
+    return {"roots": roots, "allow_roots": allow_roots, "home": str(home)}
 
 
-def enforce(argv: Optional[Sequence[str]] = None, *, entry: Optional[str] = None) -> None:
+def enforce(argv: Optional[Sequence[str]] = None, *, entry: Optional[str] = None,
+            allow_state_subdirs: Sequence[str] = ()) -> None:
     """The first call of every eval entry point: check, then wall off the live state for
     this process and its children. A refusal exits 2."""
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -382,9 +412,9 @@ def enforce(argv: Optional[Sequence[str]] = None, *, entry: Optional[str] = None
         entry = (spec.name if spec is not None else
                  Path(getattr(main, "__file__", "eval") or "eval").stem)
     try:
-        info = check(argv, os.environ, entry=entry)
+        info = check(argv, os.environ, entry=entry, allow_state_subdirs=allow_state_subdirs)
     except Refused as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from None
     install_runtime(info["roots"], allow_generation=os.environ.get(
-        "PLX_EVAL_ALLOW_SQLITE_GENERATION") == "1")
+        "PLX_EVAL_ALLOW_SQLITE_GENERATION") == "1", allow_roots=info["allow_roots"])

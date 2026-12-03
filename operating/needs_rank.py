@@ -43,6 +43,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -350,13 +351,123 @@ def series_key(title: Any) -> str:
 # of the asking message (``act_class``) and the matter's kind; the plan's first act stands only
 # where the reading did not say what the person must do. Value -> the words shown.
 STEP_WORDS = {  # guard-ok: display words for typed steps, decide nothing
-    "reply": "Reply", "decide": "Decide", "do": "Do it", "enter": "Enter it in the system",
-    "send": "Send the document", "write": "Write to them", "forward": "Forward it",
+    "reply": "Reply", "decide": "Decide", "do": "Review task", "enter": "Update record",
+    "send": "Send document", "write": "Send follow-up", "forward": "Forward request",
     "chase": "Chase", "prepare": "Prepare update"}
 _FROM_READING = {"reply": "reply", "decide": "decide", "do": "do", "send_document": "send",
                  "system_entry": "enter", "follow_up": "write", "forward": "forward"}
 _FROM_NEXT_ACT = {"reply": "reply", "forward": "forward", "attach": "send",
                   "system_write": "enter", "ask_person": "decide", "new_message": "write"}
+
+_OBJ_NOUNS = {  # guard-ok: display nouns for typed record object_type in verb+object button copy
+    "purchaseorder": "PO",
+    "salesorder": "order",
+    "batch": "batch",
+    "lot": "lot",
+    "customer": "account",
+    "supplier": "supplier",
+    "invoice": "invoice",
+    "salesinvoice": "invoice",
+    "supplierinvoice": "invoice",
+    "product": "product",
+    "shipment": "shipment",
+}
+_DOC_RE = re.compile(  # guard-ok: display-only noun extraction for verb+object button copy; decides no routing or filtering
+    r"\b(COA|SDS|BOL|PO|quote|invoice|statement|spec|specs|contract|agreement|"
+    r"sample|samples|schedule|pricing|report|timesheet|packing\s+list|document|file)\b",
+    re.IGNORECASE,
+)
+_GENERIC_WHO = frozenset({"them", "someone", "team", "unknown", "none", "n/a", "us", "me"})  # guard-ok: placeholder pronouns omitted from button labels
+
+
+def _short_who(person: str) -> str:
+    raw = " ".join(str(person or "").split()).strip(" .,;:-")
+    if not raw or "@" in raw:
+        return ""
+    if raw.lower() in _GENERIC_WHO:
+        return ""
+    if len(raw) <= 24:
+        return raw
+    first = raw.split()[0]
+    return first if len(first) <= 24 else ""
+
+
+def _doc_noun(text: str) -> str:
+    m = _DOC_RE.search(text or "")
+    if not m:
+        return ""
+    tok = m.group(1)
+    if tok.upper() in ("COA", "SDS", "BOL", "PO"):
+        return tok.upper()
+    return tok.lower()
+
+
+def concrete_step_label(
+    step: str,
+    *,
+    next_act: str = "",
+    kind: str = "",
+    person: str = "",
+    title: str = "",
+    line: str = "",
+    ask: str = "",
+    object_type: str = "",
+) -> str:
+    """Concrete verb+object action label for a Home/Assist item (never generic 'Do it')."""
+    who = _short_who(person)
+    obj = _OBJ_NOUNS.get(str(object_type or "").strip().lower(), "")
+    text = " ".join(x for x in (ask, line, title) if x)
+    doc = _doc_noun(text)
+    what = doc or obj
+
+    st = str(step or "").strip().lower()
+    na = str(next_act or "").strip().lower()
+
+    if st == "prepare":
+        return "Prepare update"
+    if st == "chase":
+        return f"Chase {who}" if who else "Chase thread"
+    if st == "reply" or (st in ("", "do") and na == "reply"):
+        return f"Reply to {who}" if who else "Reply to message"
+    if st == "send" or (st in ("", "do") and na == "attach"):
+        if doc:
+            return f"Send {doc}"
+        return f"Send file to {who}" if who else "Send document"
+    if st == "write" or (st in ("", "do") and na == "new_message"):
+        return f"Follow up with {who}" if who else "Send follow-up"
+    if st == "forward" or (st in ("", "do") and na == "forward"):
+        return f"Forward {what}" if what else "Forward request"
+    if st == "enter" or (st in ("", "do") and na == "system_write"):
+        return f"Update {obj}" if obj else "Update record"
+
+    low = text.lower()
+    if re.search(r"\b(?:approv\w*|sign(?:\s+off)?)\b", low):
+        return f"Approve {what}" if what else "Approve request"
+    if re.search(r"\b(?:confirm\w*|verif\w*)\b", low):
+        if who:
+            return f"Confirm with {who}"
+        return f"Confirm {what}" if what else "Confirm details"
+    if st == "decide" or (st in ("", "do") and na == "ask_person"):
+        return f"Review {what}" if what else "Review decision"
+    if re.search(r"\b(?:send|share|attach|email|provide|supply)\b", low):  # guard-ok: display-only verb+object label phrasing
+        if doc:
+            return f"Send {doc}"
+        return f"Send file to {who}" if who else "Send file"
+    if re.search(r"\b(?:reply|respond|answer|get\s+back)\b", low):  # guard-ok: display-only verb+object label phrasing
+        return f"Reply to {who}" if who else "Reply to message"
+    if re.search(r"\b(?:follow\s*up|chase|nudge|check\s+in)\b", low):  # guard-ok: display-only verb+object label phrasing
+        return f"Follow up with {who}" if who else "Send follow-up"
+    if re.search(r"\b(?:review|check|inspect|audit|look\s+into|investigat\w*)\b", low):  # guard-ok: display-only verb+object label phrasing
+        return f"Review {what}" if what else "Review item"
+    if re.search(r"\b(?:update|enter|post|log|record|schedul\w*)\b", low):  # guard-ok: display-only verb+object label phrasing
+        return f"Update {obj}" if obj else "Update record"
+    if what:
+        return f"Review {what}"
+    if kind == "task":
+        return "Complete task"
+    if who:
+        return f"Reply to {who}"
+    return "Review task"
 
 
 def step_of(kind: str, act_class: str, next_act: str, records: int = 0,

@@ -57,7 +57,8 @@ def reached(fn: object, depth: int = DEPTH) -> list[str]:
                                                                        for n in names))))}
         if d >= depth:
             continue
-        mod = importlib.import_module(getattr(f, "__module__", "") or "builtins")
+        import sys
+        mod = sys.modules.get(getattr(f, "__module__", "") or "builtins")
         for name in names:
             got = getattr(mod, name, None)
             if callable(got) and (getattr(got, "__module__", "") or "").startswith(

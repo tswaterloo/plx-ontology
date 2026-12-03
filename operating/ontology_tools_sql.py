@@ -53,7 +53,7 @@ from typing import Any, Mapping, Optional, Sequence
 from operating.ontology_tools_identity import ToolError
 from operating import insight_statements as ins
 from operating import read_ceiling
-from operating import result_profile
+from operating import result_profile, ontology_tools_sql_governed as sql_governed
 from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
     _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled)
@@ -87,8 +87,10 @@ MEANING_EXTRA = 5
 # attachment's own text holds every word that the word match did not list
 # (``_comms_attached``: "QuikPAK orders appearing" was only in a PDF's text)
 ATTACH_EXTRA = 5
-# the attachment passes run beside their word searches (``_comms_search``)
-_ATTACH_POOL = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="plx-attach")
+# the passes beside a word search (stems, attachments, meaning rows: ``_comms_search``); a
+# meaning-rows pass holds its thread while its ranking runs, so 4 parallel searches' kept
+# the others' stems waiting. Their statements still wait for plx.sql's pool (``pool.wait``)
+_ATTACH_POOL = cf.ThreadPoolExecutor(max_workers=16, thread_name_prefix="plx-attach")
 # (no count of the meaning ranking's objects is cut here: every object the ranking names
 # is read and streamed by cursor; the ranking's own pool is ``plug.POOL_K``, said in the
 # result)
@@ -688,20 +690,22 @@ class SqlTool:
         own = limit + 1 + skip   # mail and Teams rows: never refused (``search_sql``)
 
         def search_rows(pg: Any, q: Any, cur: Any) -> Any:
-            views = [v for v in cs.present(pg, guarded) if cs.VIEWS[v][2] in wanted
+            # the catalog facts and the planner's estimates in few round trips (``served``,
+            # ``reads_plan``: the same statements, sent together)
+            served, side, tm = cs.served(pg, guarded, words=q is not None)
+            views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
             who = self._resolve_party(pg, args["participant"], biz) if args.get("participant") else None
-            side = cs.sidecar(pg) if q is not None else {}
-            tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
+            tm = "teams_messages" in views and tm
+            direct, walk = cs.reads_plan(pg, q, views, side, biz=biz,
+                                         whole=rls.dates_views(pg, biz),
+                                         words_rows=rls.words_rows(pg, biz))
             sql = cs.search_sql(views, guarded=guarded, biz=biz, query=q is not None,
                                 party_kind=who.kind if who else None, since=since is not None,
                                 until=until is not None,
                                 cursor=cur is not None and cur[2] is not None,
                                 cursor_tier=cur[0] if cur and cur[0] is not None else 0,
-                                side=frozenset(side),
-                                direct=cs.direct_reads(pg, q, views, side, biz=biz,
-                                                       whole=rls.dates_views(pg, biz),
-                                                       words_rows=rls.words_rows(pg, biz)),
+                                side=frozenset(side), direct=direct,
                                 floor_from=rls.dates_views(pg, biz),
                                 teams_members=tm)
             if not sql:
@@ -709,7 +713,7 @@ class SqlTool:
             return views, who, pg.execute(sql, {
                 "q": q, "party": who.value if who else None, "since": since, "until": until,
                 "c_at": cur[1] if cur else None, "c_h": cur[2] if cur else None,
-                "k": k, "k_own": own, "walk": cs.walk_rows(pg, q),
+                "k": k, "k_own": own, "walk": walk,
                 **{n: v for one in side.values() for n, v in one.items()}}).fetchall()
 
         read_at: dict[str, Any] = {}
@@ -745,16 +749,17 @@ class SqlTool:
         meaning_rest: dict[str, Any] = {}
         meaning_next = None   # the cursor of the rows close in meaning past this page's
 
+        from operating.pg.speculative import Speculative
+        stem_pass = Speculative()   # dropped once the word pass shows it is not needed
+
         def stemmed(pg: Any, *_: Any) -> Any:
             # the rows holding every word by its stem ("renovating" for "Renovation"),
             # through the same views (``search_rows``); none when the stems are the words
-            (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
-                                  "::text", (args["query"],)).fetchone()
-            sq = cs.stem_tsquery(stems)
-            if not sq or sq == q:
-                return None, None, []
-            got = search_rows(pg, sq, None)
-            return got
+            with stem_pass.running(pg):
+                (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
+                                      "::text", (args["query"],)).fetchone()
+                sq = cs.stem_tsquery(stems)
+                return (None, None, []) if not sq or sq == q else search_rows(pg, sq, None)
         # a first page's stem pass runs beside the word pass on its own pooled connection
         # with the same settings (``_comms_scoped``, as the meaning and attachment passes):
         # its rows are used only when the word pass finds few, and pass the item gate
@@ -786,7 +791,10 @@ class SqlTool:
         searched["data_as_of"] = read_at["data_as_of"]   # the word pass's own read
         few = not more and len(rows) < min(limit, WIDEN_BELOW)
         if stemming is not None and not (few and words and cur is None):
-            stemming.cancel()   # not needed: a pass already running ends on its own budget
+            # not needed: not started, or its running statement cancelled (``speculative``)
+            stemming.cancel()
+            with phase("comms.stems_" + stem_pass.drop()):
+                pass
         if few and words and cur is None:
             # few rows hold every word as typed: the rows holding every word by its stem,
             # through the same views and item gate
@@ -1110,7 +1118,7 @@ class SqlTool:
                  if src in wanted for k in ks]
         # not ``plug.ranked``: that records the call's ranking mode, which binds a
         # documents cursor; this ranking is only a candidate list
-        return plug._POOL.submit(plug._rank, self.base.policy, actor, query, kinds=kinds)
+        return plug.submit_rank(self.base.policy, actor, query, kinds=kinds)
 
     def _meaning_rows(self, conn: Any, settings: Any, guarded: str, actor: Any,
                       wanted: set, files: bool, query: str, since: Any, until: Any,
@@ -1130,9 +1138,10 @@ class SqlTool:
             return raw, []
 
         def work(pg: Any) -> list[Any]:
-            views = [v for v in cs.present(pg, guarded) if cs.VIEWS[v][2] in wanted
+            served, _, tm = cs.served(pg, guarded, words=False)
+            views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
-            tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
+            tm = "teams_messages" in views and tm
             sql = cs.meaning_sql(views, guarded=guarded, biz=bv.SCHEMA, party_kind=None,
                                  since=since is not None, until=until is not None,
                                  teams_members=tm)
@@ -1196,20 +1205,20 @@ class SqlTool:
 
         def search(pg: Any, qq: str, k: int) -> list[Any]:
             """The word search's rows for the tsquery ``qq`` through the guarded views."""
-            side = cs.sidecar(pg)
-            tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
+            _, side, tm = cs.served(pg, guarded)
+            tm = "teams_messages" in views and tm
+            direct, walk = cs.reads_plan(pg, qq, views, side, biz=bv.SCHEMA,
+                                         whole=rls.dates_views(pg, bv.SCHEMA),
+                                         words_rows=rls.words_rows(pg, bv.SCHEMA))
             sql = cs.search_sql(views, guarded=guarded, biz=bv.SCHEMA, query=True,
                                 party_kind=who.kind if who else None,
                                 since=since is not None, until=until is not None,
-                                cursor=False, side=frozenset(side),
-                                direct=cs.direct_reads(pg, qq, views, side, biz=bv.SCHEMA,
-                                                       whole=rls.dates_views(pg, bv.SCHEMA),
-                                                       words_rows=rls.words_rows(pg, bv.SCHEMA)),
+                                cursor=False, side=frozenset(side), direct=direct,
                                 teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA))
             return pg.execute(sql, {
                 "q": qq, "party": who.value if who else None, "since": since,
                 "until": until, "c_at": None, "c_h": None, "k": k, "k_own": k,
-                "walk": cs.walk_rows(pg, qq),
+                "walk": walk,
                 **{n: v for one in side.values() for n, v in one.items()}}).fetchall() \
                 if sql else []
 
@@ -1896,7 +1905,11 @@ class SqlTool:
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', '0', true), "
                                    "set_config('search_path', 'pg_catalog', true)")
-                        return [r[0] for r in pg.execute(sql, params)]
+                        # no parameters: the statement is sent as written (psycopg reads
+                        # every % of a statement given parameters as a placeholder, so a
+                        # match's own '%word%' failed and every names call read through the
+                        # door alone, 12-02)
+                        return [r[0] for r in pg.execute(sql, params or None)]
                 finally:
                     if not pg.closed and pg.info.transaction_status == 0:
                         pg.isolation_level, pg.read_only = kept
@@ -2034,7 +2047,7 @@ class SqlTool:
             "seconds": round(time.monotonic() - started, 2),
             "partial": bool(withheld), "withheld": withheld,
             # where the rows were read and as of when (the standby's replay time)
-            "data_as_of": read_at}
+            "data_as_of": read_at, **sql_governed.part(self, sql, views, actor)}
         told = self._meanings(views, cols, actor)
         if told:
             out["meanings"] = told
@@ -2718,8 +2731,8 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     """Run ``work(pg)`` on the idle connection ``pg`` (the caller holds it alone) in one
     REPEATABLE READ, READ ONLY transaction (one snapshot): ``door``'s door decided first
     (``_decide``: its stamp and the people exclusion read in this snapshot), its settings,
-    ``extra``'s, the search path, ``seconds`` as the statement limit and the role set in
-    one statement, then ``work``; afterwards the role and every setting are checked to be
+    ``extra``'s, the search path, ``seconds`` as the statement limit, the role and TimeZone
+    (``bv.BUSINESS_TZ``: dates are the company's day, never UTC's) set in one statement, then ``work``; afterwards the role and every setting are checked to be
     still ours (else nothing it read is returned). ``after(pg, got)``: read after that
     check as the store's own role in the same snapshot (``plx.sql``'s lineage); then
     ``(got, after's)`` is returned. The one door ``plx.sql`` and ``plx.page`` both read
@@ -2767,12 +2780,12 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
             reader_on = not as_role and rls.active(pg)
             units_on = reader_on and rls.comms_enforced(bv.SCHEMA)
             reader = rls.READER_ROLE if reader_on and not units_on else None
-            local = [*names, "search_path", "statement_timeout", "lock_timeout",
+            local = [*names, "search_path", "statement_timeout", "lock_timeout", "TimeZone",
                      *(["role"] if as_role or reader else [])]
             # plx_ops: the text[] @> / && a guarded view's filter may run before its guard
             # (migration 0051; an absent schema is passed over, the filters then slower)
             values = [*(settings[n] for n in names), where + ", plx_ops, pg_catalog",
-                      str(int(seconds * 1000)), str(int(lock_ms)),
+                      str(int(seconds * 1000)), str(int(lock_ms)), bv.BUSINESS_TZ,
                       *([role] if as_role else [reader] if reader else [])]
             got = pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in local)
                              + (f", (SELECT max(unit) FROM {bv.SCHEMA}.comms_units)"

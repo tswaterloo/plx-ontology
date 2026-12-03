@@ -409,6 +409,18 @@ describe("AnswerCard", () => {
     expect(screen.queryByRole("button", { name: /Try again/ })).toBeNull();
   });
 
+  it("says a withheld saved answer's own reason with one Ask it again, never 'didn't finish'", () => {
+    const why = "A result this answer read can no longer be read with your access.";
+    const asked: string[] = [];
+    render(<AnswerCard turn={{ id: "t", question: "q", phase: "error", streamed: "", steps: [], error: why, notice: "withheld" }} onRetry={() => asked.push("again")} />);
+    const card = screen.getByTestId("answer-card");
+    expect(card).toHaveTextContent(why);
+    expect(card).not.toHaveTextContent("didn't finish");
+    expect(screen.queryByRole("button", { name: /Try again/ })).toBeNull();
+    screen.getByRole("button", { name: "Ask it again" }).click();
+    expect(asked).toEqual(["again"]);
+  });
+
   it("marks the early verdict as not confirmed when the answer errors or is stopped", () => {
     for (const error of ["The Workbench server failed on this request. Try again.", "Stopped. Ask again whenever you're ready."]) {
       const { unmount } = render(<AnswerCard turn={{ id: "t", question: "q", phase: "error", streamed: "", steps: [], verdict: "PO 90412 is 12 days late.", error }} />);

@@ -122,5 +122,176 @@ class TableTest(unittest.TestCase):
         self.assertIn("Not measured tonight", trust.summary(t, {}))
 
 
+class SampleFilesTest(unittest.TestCase):
+    def test_sample_files_excludes_system_and_unconfirmed_records(self):
+        from unittest import mock
+        from operating import record_evidence as rev
+
+        sp_rows = [
+            ("sp://ts", "resync-po100022.ts", "/Documents/plx-customer-portal/portal/tmp/resync-po100022.ts",
+             "application/octet-stream", 100, None, "captured", ["rec:1"], [], []),
+            ("sp://opus", "Castor PO4442.0", "/Bruker/OPUS_8.2.28/DATA/MEAS/Castor PO4442.0",
+             "application/octet-stream", 100, None, "captured", ["rec:1"], [], []),
+            ("sp://lead", "Alex Morgan Receipt.pdf", "/Personal/_Archive/Alex Morgan Receipt.pdf",
+             "application/pdf", 100, None, "captured", ["rec:2"], [], []),
+            ("sp://shot", "Jordan_Email.png", "/Quote Examples/VendorA/Jordan_Email.png",
+             "image/png", 100, None, "captured", ["rec:2"], [], []),
+            ("sp://good", "OR1000142532 Packing Slip.pdf", "/CM Brands/OR1000142532 Packing Slip.pdf",
+             "application/pdf", 200, None, "captured", ["rec:3"], [], []),
+        ]
+        att_rows = [
+            ("gm://att1#attachment=1", "Order #OR1000114011.PDF", "pdf", "application/pdf", 500,
+             "m1", ["rec:4"], [], []),
+        ]
+
+        def fake_draw(_pg, table, *_a, **_kw):
+            return sp_rows if "sharepoint" in table else att_rows
+
+        def fake_assess(_pg, root, docs):
+            h = docs[0]["citation"]
+            if h in ("sp://good", "gm://att1#attachment=1"):
+                return {h: rev.Verdict(rev.EVIDENCE, "ok")}
+            return {h: rev.Verdict(rev.POSSIBLE, "unconfirmed")}
+
+        with mock.patch.object(trust, "draw", side_effect=fake_draw), \
+             mock.patch.object(trust, "labels", side_effect=lambda _pg, hs: [f"Rec {h}" for h in hs]), \
+             mock.patch.object(rev, "root_of_row", side_effect=lambda _pg, rh: f"root:{rh}"), \
+             mock.patch.object(rev, "assess", side_effect=fake_assess):
+            items = trust.sample_files(object(), 2, "2026-12-02")
+        self.assertEqual([it["handle"] for it in items], ["sp://good", "gm://att1#attachment=1"])
+
+
+class SampleCalendarTest(unittest.TestCase):
+    def test_sample_calendar_excludes_solo_noise_but_keeps_real_meetings_and_rule_fails(self):
+        from unittest import mock
+
+        start = dt.datetime(2026, 12, 10, 14, 0, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 10, 14, 30, tzinfo=dt.timezone.utc)
+        rows = [
+            ("cal://focus", "Focus time", "ship@petrasoap.com", [], None, start, end, False, False, "mb1", [], [], []),
+            ("cal://catch", "Catch up on messages", "ship@petrasoap.com", ["ship@petrasoap.com"], None, start, end, False, False, "mb1", [], [], []),
+            ("cal://talk", "Talk to Jesse", "ali@petrasoap.com", ["ali@petrasoap.com"], None, start, end, False, False, "mb2", [], [], []),
+            ("cal://good", "Trafilea and Petra", "a@trafilea.com", ["a@trafilea.com", "maria@petrasoap.com"],
+             "<p>Room 2</p>", start, end, False, False, "mb3", [], [], []),
+            ("cal://badtime", "Ops Sync", "vince@petrasoap.com", ["ross@petrasoap.com"], None,
+             end, start, False, True, "mb4", [], [], []),
+        ]
+
+        class _Cur:
+            def fetchall(self):
+                return rows
+
+        class _Pg:
+            def execute(self, sql, params=None):
+                return _Cur()
+
+        with mock.patch.object(trust, "labels", side_effect=lambda _pg, hs: list(hs)):
+            items = trust.sample_calendar(_Pg(), 5, "2026-12-02", now=dt.datetime(2026, 12, 2, tzinfo=dt.timezone.utc))
+        self.assertEqual([it["key"] for it in items], ["cal://good", "cal://badtime"])
+        self.assertIsNone(items[0]["fail"])
+        self.assertIn("location: Room 2", items[0]["shown"])
+        self.assertNotIn("<p>", items[0]["shown"])
+        self.assertEqual(items[1]["fail"]["reason"], "time_wrong")
+
+
+class SampleEmailsLinksAndRecordsTest(unittest.TestCase):
+    def test_sample_emails_filters_unconfirmed_and_enriches_party_and_alias_context(self):
+        from unittest import mock
+        from operating import record_evidence as rev
+
+        sent = dt.datetime(2026, 5, 26, 13, 55, tzinfo=dt.timezone.utc)
+        rows = [
+            ("gm://unconfirmed", "Re: random", "alex@acme-mfg.example", ["sam@acme-mfg.example"], [],
+             "t0", "mb1", sent, sent, "Short note", [], ["bc://vendors/v1"], ["api://po/unconf"], 0),
+            ("gm://confirmed", "RE: R-1531 Verification and documents", "alex@acme-mfg.example",
+             ["sam@acme-mfg.example"], [], "t1", "mb1", sent, sent,
+             "I fixed R-1531 and will request the SDS.", [], ["bc://vendors/v1"], ["api://po/100083"], 0),
+        ]
+
+        class _Cur:
+            def __init__(self, r):
+                self._r = r
+            def fetchall(self):
+                return self._r
+
+        class _Pg:
+            def execute(self, sql, params=None):
+                if "FROM biz.records" in sql and "type, coalesce" in sql:
+                    return _Cur([("api://po/100083", "PurchaseOrder", "PO100083")])
+                if "FROM biz.records" in sql:
+                    return _Cur([("bc://vendors/v1", "Northfield Ingredients")])
+                if "FROM biz.purchase_orders" in sql:
+                    return _Cur([("api://po/100083", "PO100083", "PO5148", "Northfield Ingredients")])
+                if "FROM biz.purchase_order_lines" in sql:
+                    return _Cur([("api://po/100083", "R-1531")])
+                return _Cur([])
+
+        def fake_assess(_pg, root, docs):
+            h = docs[0]["citation"]
+            if h == "gm://confirmed":
+                return {h: rev.Verdict(rev.EVIDENCE, "cites this record's number and is from or to its counterparty")}
+            return {h: rev.Verdict(rev.POSSIBLE, "unconfirmed")}
+
+        with mock.patch.object(trust, "draw", return_value=rows), \
+             mock.patch.object(rev, "root_of_row", side_effect=lambda _pg, rh: f"root:{rh}"), \
+             mock.patch.object(rev, "assess", side_effect=fake_assess):
+            items = trust.sample_emails(_Pg(), 5, "2026-12-03")
+        self.assertEqual([it["key"] for it in items], ["gm://confirmed"])
+        shown = items[0]["shown"]
+        self.assertIn("Northfield Ingredients", shown)
+        self.assertIn("also PO5148", shown)
+        self.assertIn("items R-1531", shown)
+        self.assertIn("evidence basis:", shown)
+
+    def test_sample_links_skips_contradictory_lead_customer_po_links(self):
+        from unittest import mock
+
+        drawn = [
+            ("PurchaseOrder:a:1", {"other_id": "CustomerPoDocument:b:1", "link_type": "CustomerPoDocument.for_purchase_order", "dir": "in", "tier": "lead"}, "link:bad"),
+            ("PurchaseOrder:a:2", {"other_id": "PurchaseOrderLine:b:2", "link_type": "PurchaseOrderLine.line_of", "dir": "in", "tier": "verified"}, "link:ok"),
+        ]
+        recs = {
+            "PurchaseOrder:a:1": ("PurchaseOrder", "PO236", {"po_number": "PO236", "fm_po_number": "PO236"}),
+            "CustomerPoDocument:b:1": ("CustomerPoDocument", "PO30009804", {"tier": "lead"}),
+            "PurchaseOrder:a:2": ("PurchaseOrder", "PO5508", {"po_number": "PO5508"}),
+            "PurchaseOrderLine:b:2": ("PurchaseOrderLine", "Line 1", {"description": "PO5508 material"}),
+        }
+
+        class _Cur:
+            def __init__(self, row):
+                self._row = row
+            def fetchone(self):
+                return self._row
+
+        class _Pg:
+            def execute(self, sql, params=None):
+                return _Cur(recs.get(params[0]))
+
+        with mock.patch.object(trust, "draw", return_value=drawn):
+            items = trust.sample_links(_Pg(), 5, "2026-12-03")
+        self.assertEqual([it["key"] for it in items], ["link:ok"])
+
+    def test_check_records_uses_fallback_label_for_sales_order_missing_order_number(self):
+        class _Cur:
+            def __init__(self, rows):
+                self._rows = rows
+            def fetchall(self):
+                return self._rows
+
+        class _Pg:
+            def execute(self, sql, params=None):
+                rtype = params[0]
+                if rtype == "SalesOrder":
+                    return _Cur([
+                        ('SalesOrder:portal.fm_order_entry:{"id":109}', None, "2025-03-28",
+                         {"fm_id": "109", "customer_po": "MARCH 2025", "fm_status": "Closed"}, "api://so/109"),
+                    ])
+                return _Cur([])
+
+        res = trust.check_records(_Pg(), "2026-12-03", per_type=5, today=TODAY)
+        self.assertEqual(res["failures"], [])
+        self.assertEqual(res["by_record_type"]["SalesOrder"], {"n": 1, "ok": 1, "pct": 100.0})
+
+
 if __name__ == "__main__":
     unittest.main()

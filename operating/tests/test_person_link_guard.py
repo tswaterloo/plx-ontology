@@ -131,6 +131,7 @@ class GuardSqlTests(unittest.TestCase):
         rows = plg.guard("SELECT from_object FROM link_rows WHERE to_object = ?")
         self.assertIn("(SELECT * FROM link_rows plx_pg WHERE plx_pg.link_type NOT IN", rows)
         self.assertIn("UNION ALL SELECT * FROM link_rows plx_pg WHERE", rows)
+        self.assertIn("plx_pr.link_type = 'Person.same_person_as'", rows)
         self.assertIn(") AS link_rows WHERE to_object", rows)
         numbered = plg.guard("SELECT l.rowid, l.link_id FROM link_rows AS l WHERE l.rowid > ?")
         self.assertEqual(numbered.count("l.row_no"), 2)

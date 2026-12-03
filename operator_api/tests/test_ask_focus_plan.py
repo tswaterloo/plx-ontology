@@ -101,7 +101,9 @@ class StreamedPlanAndSentenceTest(unittest.TestCase):
 
     def test_first_sentence_streams_immediately_even_when_split_inside_a_delta(self):
         emitted = []
-        s = sa.Streamed(lambda k, d: emitted.append((k, d)), asked=[])
+        # the number is the person's own (asked): a figure no result or question holds is
+        # held back until the answer is gated (test_simple_ask StreamTest)
+        s = sa.Streamed(lambda k, d: emitted.append((k, d)), asked=["is PO 100523 open?"])
         # simulate a recent flush so only sentence-boundary detection can trigger flush
         s.at = 1e18
         s.line("", {"type": "stream_event", "event": {

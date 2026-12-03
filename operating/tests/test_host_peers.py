@@ -42,6 +42,8 @@ for line in sys.stdin:
             continue
         if name == "plx.slow":
             time.sleep(3)
+        if name == "plx.long":
+            time.sleep(8)
         result = {"content": [{"type": "text", "text": json.dumps({"role": role})}],
                   "_meta": {"plx/agent": {}}}
         if role == "helper":
@@ -66,7 +68,8 @@ class PooledGate(unittest.TestCase):
                 [sys.executable, str(self.dir / "host.py")],
                 {**base, host_peers.ROLE_ENV: host_peers.HELPER}, None, own_group=True)
         self.pool = agent_session.HostPool(start, frozenset({"plx.slow", "plx.fast",
-                                                            "plx.stuck"}), self.key)
+                                                            "plx.stuck", "plx.long"}),
+                                           self.key)
         self.env = {**base, host_peers.ROLE_ENV: host_peers.PRIMARY,
                     host_peers.KEY_ENV: self.key}
 
@@ -74,7 +77,7 @@ class PooledGate(unittest.TestCase):
         r_in, w_in = os.pipe()
         r_out, w_out = os.pipe()
         client_w, client_r = os.fdopen(w_in, "w"), os.fdopen(r_out, "r")
-        allowed = ["plx.slow", "plx.fast", "plx.stuck"]
+        allowed = ["plx.slow", "plx.fast", "plx.stuck", "plx.long"]
         thread = threading.Thread(target=agent_session.serve_gate, args=(
             allowed, [sys.executable, str(self.dir / "host.py")], self.dir / "refused"),
             kwargs={"stdin": os.fdopen(r_in, "r"), "stdout": os.fdopen(w_out, "w"),
@@ -117,6 +120,39 @@ class PooledGate(unittest.TestCase):
         imports = [json.loads(line) for line in self.imports.read_text().splitlines()]
         self.assertEqual([(entry["role"], entry["keyed"], entry["record"]["name"])
                           for entry in imports], [("primary", True, "plx.fast")])
+
+    def test_a_call_waits_for_the_first_free_host_never_in_a_busy_hosts_line(self):
+        # 12-02 (Ask 70 turns): with every host busy a call was put in the line of the host
+        # with the fewest open calls, so a 2 s search waited 34 s behind one slow statement
+        # while the other hosts came free. Two hosts: the long call holds one, the slow
+        # one the other; the fast call goes to whichever frees first (the slow one's).
+        self.pool.most = 1
+        answers = self.gate([self.call(1, "plx.long"), self.call(2, "plx.slow"),
+                             self.call(3, "plx.fast")], wait_for=3)
+        by_id = {answer["id"]: at for at, answer in answers}
+        self.assertLess(by_id[3], by_id[1])
+        self.assertLess(by_id[3], 6.5)   # its host came free at ~3 s (the long one ends at 8)
+        self.assertEqual(sorted(by_id), [1, 2, 3])
+
+    def test_calls_held_start_helpers_up_to_the_most_and_run_at_once(self):
+        # four 3 s reads with room for four hosts: all run at once (~3 s and a helper's
+        # start-up), never two after two (6 s)
+        self.pool.most = 3
+        answers = self.gate([self.call(k, "plx.slow") for k in range(1, 5)], wait_for=4)
+        self.assertEqual(sorted(answer["id"] for _at, answer in answers), [1, 2, 3, 4])
+        self.assertLess(max(at for at, _answer in answers), 5.5)
+
+    def test_every_held_call_is_answered_once_in_any_number(self):
+        # cardinality: N calls over three hosts, held while all are busy, each answered
+        # exactly once (no call lost or answered twice)
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                calls = [self.call(100 + k, "plx.fast") for k in range(n)]
+                answers = self.gate([self.call(1, "plx.slow"), *calls], wait_for=n + 1)
+                ids = [answer["id"] for _at, answer in answers]
+                self.assertEqual(sorted(ids), sorted([1] + [100 + k for k in range(n)]))
+                self.assertTrue(all(not answer["result"].get("isError")
+                                    for _at, answer in answers))
 
     def test_a_call_past_its_limit_is_answered_and_its_helper_stopped(self):
         from operating import call_limits

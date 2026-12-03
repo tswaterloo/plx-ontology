@@ -17,7 +17,7 @@ from unittest import mock
 
 from tools import cold_probe as cp
 from tests import scale
-from tools import page_equiv as pe
+from tools import page_equiv_core as pe
 
 B = lambda ms, family="computed": SimpleNamespace(budget_ms=ms, family=family)  # noqa: E731
 BUDGETS = {"/api/fast": B(60), "/api/slow": B(60), "/api/late": B(60),

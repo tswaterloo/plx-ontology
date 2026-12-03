@@ -43,6 +43,9 @@ ExecStart=/data/venv/bin/python3 -m operating.assist_readings run --seconds 600
 # only assist.po_events, assist.po_event_runs and the guarded view biz_sql.po_events.
 # PLX_PO_EVENTS_MODEL=off reads nothing.
 ExecStart=/data/venv/bin/python3 -m operating.purchasing_events run --seconds 300
+# what each newly read message is about (its work type, operating.work_types): the routine miner
+# and the per-role workflow scoring read it; a run that labels nothing while a batch failed fails the unit
+ExecStart=/data/venv/bin/python3 -m operating.work_types read --seconds 300
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

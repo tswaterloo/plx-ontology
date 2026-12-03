@@ -670,7 +670,7 @@ class ThreadStore {
   }
 
   seed(
-    prior: { question: string; answer: Answer | null; withheld?: string | null }[],
+    prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
     opts?: { conversationId?: string; activeRun?: AskActiveRun | null },
   ): void {
     const restored: Turn[] = prior.map((t) => {
@@ -678,8 +678,8 @@ class ThreadStore {
       const qText = parsed.cleanQuestion || t.question;
       const badge = parsed.portedBadge ? { spaceLabel: parsed.portedBadge } : {};
       return t.answer
-        ? { id: newId(), question: qText, phase: "done", streamed: t.answer.direct_answer, answer: t.answer, ...badge }
-        : { id: newId(), question: qText, phase: "error", streamed: "", error: t.withheld ?? "Ask again to see this answer.", ...badge };
+        ? { id: newId(), question: qText, phase: "done", streamed: t.answer.direct_answer, answer: t.answer, ...(t.rechecked ? { rechecked: t.rechecked } : {}), ...badge }
+        : { id: newId(), question: qText, phase: "error", streamed: "", error: t.withheld ?? "Ask again to see this answer.", notice: "withheld", ...badge };
     });
     const cid = opts?.conversationId ?? opts?.activeRun?.conversation_id ?? conversationOf(restored) ?? newConversationId();
     const existing = this.threads.get(cid);
@@ -871,7 +871,7 @@ export function useThread(scope = "ask") {
    *  a turn whose source is no longer open to you shows why instead of its answer. */
   const seed = useCallback(
     (
-      prior: { question: string; answer: Answer | null; withheld?: string | null }[],
+      prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
       opts?: { conversationId?: string; activeRun?: AskActiveRun | null },
     ) => store.seed(prior, opts),
     [store],

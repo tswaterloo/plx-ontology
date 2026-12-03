@@ -43,6 +43,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import posixpath
+import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ontology.po_mention_resolve import END_SLACK_DAYS, START_SLACK_DAYS
@@ -55,26 +56,176 @@ TRUSTED = frozenset({"verified", "reviewed", "corroborated"})
 EVIDENCE, POSSIBLE, LEFT_OUT = "evidence", "possible", "left_out"
 TWIN_SUFFIXES = (".same_record_as", ".bc_posted_as")
 
-# A file's kind by its format (the extension's family). Program kinds are never business
-# evidence; a folder is a system folder when its commonest kind is one of them.
-_PROGRAM = ("js mjs cjs ts tsx jsx py pyc sh bash zsh ps1 psm1 bat cmd vbs css scss less "
-            "java kt go rb php cs c h cpp hpp rs swift lua pl map wasm")
-_CONFIG = "json yaml yml toml lock ini env cfg conf"
+# A file's kind by its format (the extension's family). Program, config, log, instrument and
+# temp/binary artifact kinds are never business evidence; a folder is a system folder when its
+# commonest kind is one of them.
+_PROGRAM = ("js mjs cjs ts tsx jsx py pyc pyo sh bash zsh ps1 psm1 bat cmd vbs css scss less "
+            "java kt go rb php cs c h cpp hpp rs swift lua pl sql map wasm tsbuildinfo")
+_CONFIG = "json yaml yml toml lock ini env cfg conf xml"
 _LOG = "log out trace"
+_TEMP = ("tmp temp bak swp swo orig ds_store pid class o so dll exe msi dmg bin dat db "
+         "sqlite sqlite3")
 _DOCUMENT = ("pdf doc docx xls xlsx xlsm xlsb csv msg eml ppt pptx odt ods rtf tif tiff "
              "jpg jpeg png heic")
 KIND_OF: dict[str, str] = {
     **{e: "program" for e in _PROGRAM.split()}, **{e: "config" for e in _CONFIG.split()},
-    **{e: "log" for e in _LOG.split()}, **{e: "document" for e in _DOCUMENT.split()}}
-SYSTEM_KINDS = frozenset({"program", "config", "log"})
+    **{e: "log" for e in _LOG.split()}, **{e: "temp" for e in _TEMP.split()},
+    **{e: "document" for e in _DOCUMENT.split()}}
+SYSTEM_KINDS = frozenset({"program", "config", "log", "instrument", "temp"})
+
+# Non-business path segments (build/tmp/sync logs/portal code repo/instrument telemetry) that
+# never hold business documents even when an artifact inside carries a generic extension.
+_SYSTEM_PATH_SEGMENTS = frozenset({
+    "tmp", "sync_logs", "node_modules", ".git", "__pycache__", ".next", ".venv", "venv",
+    "plx-customer-portal",
+})
+_PERSONAL_ROOTS = frozenset({"personal"})
+_PERSONAL_EXPENSE_SEGMENTS = frozenset({
+    "expenses", "expense_reports", "reimbursements", "personal_expenses", "receipts_personal",
+})
+_IMAGE_EXTS = frozenset({"png", "jpg", "jpeg", "gif", "bmp", "webp", "heic"})
+_SCREENSHOT_NAME = re.compile(
+    r"(?:^|[\s._-])(?:email|screenshot|screen[\s_-]?shot|snip|capture)(?:$|[\s._-])", re.I
+)
+_UUID_IMAGE_NAME = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+_RECEIPT_NAME = re.compile(r"(?:^|[\s._-])receipt(?:$|[\s._-])", re.I)
+_PERSONAL_RECEIPT_CUES = re.compile(
+    r"(?:^|[\s._-])(?:uber|lyft|airbnb|starbucks|tim[\s_-]?hortons|parking|hotel|flight|"
+    r"boarding[\s_-]?pass|meal|lunch|dinner|taxi|expense[\s_-]?report|reimbursement)(?:$|[\s._-])",
+    re.I,
+)
+_PO_NAME_NUM = re.compile(
+    r"\b(?:PO\s*#?\s*|Purchase\s+Order\s*#?\s*)(?:PO\s*#?\s*)?(\d{2,})\b", re.I
+)
+_SO_NAME_NUM = re.compile(r"\b(?:OR|SO[\s#-]?)\s*(\d{4,})\b", re.I)
 
 
 def file_kind(name: Optional[str]) -> str:
-    """The kind of a file by its format: ``program``, ``config``, ``log``, ``document`` or
-    ``other``."""
+    """The kind of a file by its format: ``program``, ``config``, ``log``, ``instrument``,
+    ``temp``, ``document`` or ``other``."""
     base = posixpath.basename(str(name or ""))
     ext = base.rsplit(".", 1)[-1].lower() if "." in base.strip(".") else ""
+    if ext.isdigit():
+        return "instrument"
     return KIND_OF.get(ext, "other")
+
+
+def is_system_artifact(name: Optional[str], path: Optional[str] = None) -> bool:
+    """True when ``name``/``path`` is a code, config, log, temp, build or instrument artifact."""
+    if file_kind(name) in SYSTEM_KINDS:
+        return True
+    if path:
+        low = str(path).replace("\\", "/").lower()
+        parts = [p for p in low.split("/") if p]
+        if any(p in _SYSTEM_PATH_SEGMENTS for p in parts[:-1]):
+            return True
+        if "/bruker/opus" in low:
+            return True
+    return False
+
+
+def is_non_business_artifact(name: Optional[str], path: Optional[str] = None) -> bool:
+    """True for personal-folder files (``/Personal/...``), personal expense/travel receipt
+    files (unless explicitly naming an order/PO number), email/screen capture images
+    (e.g. ``Tina_Email.png``, ``Screenshot 2026-10-15.png``), and bare UUID-named inline
+    images (e.g. ``ccd40fe4-5482-4a2b-9c1d-1234567890ab.png``) that are not business docs."""
+    base = posixpath.basename(str(name or ""))
+    stem = base.rsplit(".", 1)[0] if "." in base.strip(".") else base
+    ext = base.rsplit(".", 1)[1].lower() if "." in base.strip(".") else ""
+    has_order_in_name = bool(_PO_NAME_NUM.search(stem) or _SO_NAME_NUM.search(stem))
+    if path:
+        low = str(path).replace("\\", "/").lower()
+        parts = [p for p in low.split("/") if p]
+        if len(parts) >= 2 and parts[0] in _PERSONAL_ROOTS:
+            return True
+        if not has_order_in_name and any(p in _PERSONAL_EXPENSE_SEGMENTS for p in parts[:-1]):
+            return True
+    if not has_order_in_name and _RECEIPT_NAME.search(stem) and _PERSONAL_RECEIPT_CUES.search(stem):
+        return True
+    if ext in _IMAGE_EXTS and (
+        _SCREENSHOT_NAME.search(stem) or _UUID_IMAGE_NAME.fullmatch(stem)
+    ):
+        return True
+    return False
+
+
+def _is_unnumbered_receipt_name(name: Optional[str]) -> bool:
+    """True when ``name`` is a ``*Receipt*`` filename carrying no explicit PO or SO number."""
+    if not name:
+        return False
+    base = posixpath.basename(str(name))
+    stem = base.rsplit(".", 1)[0] if "." in base.strip(".") else base
+    return bool(
+        _RECEIPT_NAME.search(stem)
+        and not _PO_NAME_NUM.search(stem)
+        and not _SO_NAME_NUM.search(stem)
+    )
+
+
+def contradictory_lead_po_link(
+    link_type: Any,
+    tier: Any,
+    other_label: Any,
+    record_label: Any,
+    record_fields: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """True when an uncorroborated ``lead`` ``CustomerPoDocument.for_purchase_order`` link
+    attaches a customer PO document whose own PO number contradicts every PO number on the
+    target ``PurchaseOrder`` (e.g. ``CustomerPoDocument PO30009804`` linked to
+    ``PurchaseOrder PO236`` via an accidental 3-digit substring match)."""
+    if str(tier or "").strip().lower() != "lead":
+        return False
+    if str(link_type or "").strip() != "CustomerPoDocument.for_purchase_order":
+        return False
+    doc_nums = [_digits_key(n) for n in _PO_NAME_NUM.findall(str(other_label or ""))]
+    doc_keys = {k for k in doc_nums if k}
+    if not doc_keys:
+        return False
+    candidates: list[Any] = [record_label]
+    if isinstance(record_fields, Mapping):
+        for col in ("po_number", "fm_po_number", "sage_po_number", "supplier_po_number"):
+            candidates.append(record_fields.get(col))
+    po_keys = {k for raw in candidates for k in [_digits_key(raw)] if k}
+    if not po_keys:
+        return False
+    return not bool(doc_keys & po_keys)
+
+
+def _digits_key(raw: Any) -> Optional[str]:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    return (digits.lstrip("0") or "0") if digits else None
+
+
+def _filename_contradicts_root(root: "Root", doc: "Doc") -> Optional[str]:
+    """When a document's own filename explicitly names a different purchase order or sales
+    order number than ``root``, a text-mention ``lead`` link must never promote it to
+    confirmed evidence (e.g. ``PO #PO30005587.PDF`` mentioning ``PO223``)."""
+    if not doc.name or root.kind not in ("purchase_order", "sales_order"):
+        return None
+    base = posixpath.basename(str(doc.name))
+    stem = base.rsplit(".", 1)[0] if "." in base.strip(".") else base
+    if root.kind == "purchase_order":
+        found = list(dict.fromkeys(_PO_NAME_NUM.findall(stem)))
+        if not found:
+            return None
+        root_keys = {k for col in ("supplier_po_number", "po_number")
+                     for k in [_digits_key(root.row.get(col))] if k}
+        if not root_keys:
+            return None
+        if any(_digits_key(n) in root_keys for n in found):
+            return None
+        return f"filename names a different purchase order ({', '.join(found[:3])})"
+    found = list(dict.fromkeys(_SO_NAME_NUM.findall(stem)))
+    if not found:
+        return None
+    root_keys = {k for k in [_digits_key(root.row.get("order_number"))] if k}
+    if not root_keys:
+        return None
+    if any(_digits_key(n) in root_keys for n in found):
+        return None
+    return f"filename names a different sales order ({', '.join(found[:3])})"
 
 
 def folder_kind(counts: Mapping[str, int]) -> Optional[str]:
@@ -161,18 +312,26 @@ def _verdict(root: Root, doc: Doc, links: Sequence[Link],
     if not tiers or all(t == "contradicted" for t in tiers):
         return Verdict(POSSIBLE, "no link to this record of its own", None)
     tier = tiers[0]
+    conflict = _filename_contradicts_root(root, doc)
+    if conflict is not None:
+        return Verdict(POSSIBLE, conflict, tier)
     if root.parties and doc.parties & root.parties:
         return Verdict(EVIDENCE, "cites this record's number and is from or to its "
                        "counterparty", tier)
-    if root.counterparty and doc.folder and _fold(root.counterparty) in {
-            _fold(part) for part in doc.folder.split("/")}:
+    if (
+        root.counterparty
+        and doc.folder
+        and not _is_unnumbered_receipt_name(doc.name)
+        and _fold(root.counterparty) in {_fold(part) for part in doc.folder.split("/")}
+    ):
         return Verdict(EVIDENCE, "cites this record's number and is filed under its "
                        "counterparty's name", tier)
     cited = sorted({n for ln in links for n in ln.numbers})
     inside = root.within(doc.day)
     # True: several records hold it; None: none found (unknown); either never confirms
     shared = [n for n in cited if several.get(n) is not False]
-    if cited and inside and not shared and doc.kind != "file":
+    substantial = any(len(re.sub(r"\D", "", n)) >= 3 for n in cited)
+    if cited and inside and not shared and substantial and doc.kind != "file":
         return Verdict(EVIDENCE, f"cites {', '.join(cited)}, which no other record holds, "
                        "within this record's dates", tier)
     if any(several.get(n) for n in shared):
@@ -182,6 +341,8 @@ def _verdict(root: Root, doc: Doc, links: Sequence[Link],
     elif doc.kind == "file":
         why = ("a file that only cites the number; neither its folder nor its links name "
                "the counterparty")
+    elif cited and not substantial:
+        why = f"cites {', '.join(cited)}, a short number without counterparty confirmation"
     elif inside is False:
         why = "dated outside this record's life"
     elif cited:
@@ -322,9 +483,13 @@ def mail_senders(pg: Any, docs: Iterable[Doc]) -> None:
 
 
 def system_files(pg: Any, docs: Iterable[Doc]) -> set[str]:
-    """The handles of the docs that are system files (module doc)."""
+    """The handles of the docs that are system or non-business files (module doc)."""
     files = [d for d in docs if d.kind in ("file", "attachment")]
-    out = {d.handle for d in files if file_kind(d.name) in SYSTEM_KINDS}
+    out: set[str] = set()
+    for d in files:
+        full_path = f"{d.folder.partition(':')[2]}/{d.name or ''}" if d.folder else None
+        if is_system_artifact(d.name, full_path) or is_non_business_artifact(d.name, full_path):
+            out.add(d.handle)
     folders = sorted({d.folder for d in files if d.kind == "file" and d.folder
                       and d.handle not in out})
     if folders:
@@ -341,14 +506,30 @@ def system_files(pg: Any, docs: Iterable[Doc]) -> set[str]:
     return out
 
 
-ROW_ROOT_SQL = "SELECT view, object_ids FROM biz.lineage WHERE handle = %(h)s ORDER BY view"
+_CORE_ROW_VIEWS: tuple[str, ...] = tuple(sorted({s.view for s in ri.KINDS.values()}))
+_OTHER_ROW_VIEWS: tuple[str, ...] = (
+    "assembly_orders",
+    "freight_bills",
+    "quotes",
+    "receipt_lines",
+    "receipts",
+    "receivable_documents",
+    "records",
+    "shipments",
+    "staff",
+    "stock",
+)
+ROW_ROOT_SQL = (
+    "SELECT view, object_ids FROM biz.lineage "
+    "WHERE view = ANY(%(views)s) AND handle = %(h)s ORDER BY view"
+)
+ROW_ROOT_OID_SQL = (
+    "SELECT view, object_ids FROM biz.lineage "
+    "WHERE view = ANY(%(views)s) AND object_ids @> ARRAY[%(h)s]::text[] ORDER BY view"
+)
 
 
-def root_of_row(pg: Any, handle: str) -> Optional[str]:
-    """The record a business row (its view handle) was read into: of a core view, its own
-    type's member (the row's PO, not a line); of another view, its first record. None: no
-    row by that handle."""
-    rows = pg.execute(ROW_ROOT_SQL, {"h": handle}).fetchall()
+def _pick_root_member(rows: Sequence[tuple[Any, Any]]) -> Optional[str]:
     for view, members in rows:
         spec = next((s for s in ri.KINDS.values() if s.view == view), None)
         if spec is not None:
@@ -356,6 +537,41 @@ def root_of_row(pg: Any, handle: str) -> Optional[str]:
             if own is not None:
                 return own
     return next((m for _v, members in rows for m in members or ()), None)
+
+
+def root_of_row(pg: Any, handle: str) -> Optional[str]:
+    """The record a business row (its view handle or object id) was read into: of a core
+    view, its own type's member (the row's PO, not a line); of another view, its first
+    record. None: no row by that handle or object id.
+
+    Always scopes ``biz.lineage`` by ``view = ANY(...)`` so handle lookups hit the
+    ``(view, handle)`` primary key instead of scanning the 4 GB index, and falls back to
+    the ``lineage_object_ids`` GIN index when ``handle`` is an ``object_id``."""
+    if not handle:
+        return None
+    if "://" in handle:
+        rows = pg.execute(ROW_ROOT_SQL, {"h": handle, "views": list(_CORE_ROW_VIEWS)}).fetchall()
+        if not rows:
+            rows = pg.execute(
+                ROW_ROOT_SQL, {"h": handle, "views": list(_OTHER_ROW_VIEWS)}
+            ).fetchall()
+        if not rows:
+            rows = pg.execute(
+                ROW_ROOT_OID_SQL, {"h": handle, "views": list(_CORE_ROW_VIEWS)}
+            ).fetchall()
+        return _pick_root_member(rows)
+    rows = pg.execute(
+        ROW_ROOT_OID_SQL, {"h": handle, "views": list(_CORE_ROW_VIEWS)}
+    ).fetchall()
+    if not rows:
+        rows = pg.execute(
+            ROW_ROOT_OID_SQL, {"h": handle, "views": list(_OTHER_ROW_VIEWS)}
+        ).fetchall()
+    if not rows:
+        rows = pg.execute(
+            ROW_ROOT_SQL, {"h": handle, "views": list(_CORE_ROW_VIEWS)}
+        ).fetchall()
+    return _pick_root_member(rows)
 
 
 def assess(pg: Any, root_oid: str, docs: Sequence[Mapping[str, Any]], *,

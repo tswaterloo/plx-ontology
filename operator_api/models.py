@@ -4760,6 +4760,9 @@ class AutopilotOutcomes(AutopilotOutcomeCounts):
     """Counts only, over the prepared items (open and settled) this reader may see."""
     ignored_reasons: dict[str, int] = Field(default_factory=dict)
     by_autopilot: dict[str, AutopilotOutcomeCounts] = Field(default_factory=dict)
+    not_listed: dict[str, int] = Field(
+        default_factory=dict, description="Items set aside per autopilot because no Workbench list "
+        "shows them (Mission Control approvals, decided in Mission Control): never judged.")
 
 
 class AutopilotArea(_Model):
@@ -6074,7 +6077,12 @@ class WorkLogTurn(_Model):
     answer: Optional[dict[str, Any]] = Field(description="The answer as you saw it; null "
                                              "(``withheld`` says why) when a source it cites "
                                              "is no longer open to you.")
-    withheld: Optional[str] = None
+    withheld: Optional[str] = Field(None, description="Why the answer is not shown, one "
+                                    "line (null when it is); asking the question again "
+                                    "reads it with your access now.")
+    rechecked: Optional[str] = Field(None, description="Set when a result the answer read "
+                                     "was read again under your access now and still "
+                                     "returned what the answer showed: the quiet note.")
     at: str
 
 

@@ -272,3 +272,50 @@ def backlog_cli(argv: Sequence[str] | None = None, *,
         store.close()
     print(json.dumps({"ok": True, **result}, sort_keys=True), flush=True)
     return 0
+
+
+def add_backlog_arguments(parser: argparse.ArgumentParser) -> None:
+    """The ``backlog`` command's passes (:func:`backlog_cli`), each its own seconds within
+    the command's one ``--budget-seconds``."""
+    parser.add_argument("--deferred-attachments-seconds", type=float, default=None,
+                        help="read the attachments deferred by the OCR "
+                             "backlog for this long, newest first (deferred-attachments)")
+    parser.add_argument("--deferred-workers", type=int, default=cm.MAX_WORKERS,
+                        help="download threads of that pass")
+    parser.add_argument("--deferred-extract-workers", type=int, default=None,
+                        help="text extraction processes of that pass (0: on its "
+                             "download threads; default: every core but one)")
+    parser.add_argument("--deferred-min-free-gb", type=float,
+                        default=cm.DEFERRED_MIN_FREE_BYTES / (1 << 30),
+                        help="that pass stops before the store's file system has less free")
+    parser.add_argument("--apply-fetched-seconds", type=float, default=None,
+                        help="apply what the attachment fast path fetched "
+                             "and read (integrations.attach_fetch) for this long")
+    parser.add_argument("--apply-fetched-dir", default=None,
+                        help="the fast path's store (--fetch-dir of attach_fetch)")
+    parser.add_argument("--image-ocr-seconds", type=float, default=None,
+                        help="OCR the images stored unread for this long "
+                             "(image-ocr), from the stored bytes")
+    parser.add_argument("--image-ocr-workers", type=int, default=1,
+                        help="OCR processes of that pass")
+
+
+def check_after(args: argparse.Namespace) -> None:
+    """Refuse a backlog pass setting no pass could run with (before any capture)."""
+    if (getattr(args, "apply_fetched_seconds", None) is None) != (
+            getattr(args, "apply_fetched_dir", None) is None):
+        raise ValueError("apply_fetched_seconds and apply_fetched_dir go together")
+    for name in ("deferred_attachments_seconds", "image_ocr_seconds", "apply_fetched_seconds"):
+        value = getattr(args, name, None)
+        if value is not None and not (value > 0 and value != float("inf")):
+            raise ValueError(f"{name} must be positive")
+    workers = getattr(args, "deferred_workers", 1)
+    if isinstance(workers, bool) or not 1 <= workers <= cm.MAX_WORKERS:
+        raise ValueError(f"deferred_workers must be 1..{cm.MAX_WORKERS}")
+    extract = getattr(args, "deferred_extract_workers", None)
+    if extract is not None and not 0 <= extract <= cm.MAX_WORKERS:   # 0: inline
+        raise ValueError(f"deferred_extract_workers must be 0..{cm.MAX_WORKERS}")
+    if not 1 <= getattr(args, "image_ocr_workers", 1) <= cm.MAX_WORKERS:
+        raise ValueError(f"image_ocr_workers must be 1..{cm.MAX_WORKERS}")
+    if not getattr(args, "deferred_min_free_gb", 1) >= 0:
+        raise ValueError("deferred_min_free_gb must be 0 or more")

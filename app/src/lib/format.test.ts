@@ -249,4 +249,23 @@ describe("formatMoneyCents, percent spacing, and progress UUID scrubbing", () =>
     expect(readable("Due 2026-10-29 and 2026-06-24", { shortDates: true, now: new Date("2026-11-25T12:00:00Z") })).toBe("Due 29 Oct and 24 Jun");
     expect(scrubProgressUuids('Reading "a3b3038e-336f-f111-8070-002248ae586a" and PO 106001')).toBe("Reading that record and PO 106001");
   });
+
+  it("formats bare inline money strings and trims stray trailing dots on phone numbers", async () => {
+    const { formatInlineMoney, cleanPhoneText } = await import("./format");
+    expect(formatInlineMoney("Customer order OR1000154584; ordered 2 Dec 2026; total 1645 CAD.")).toBe(
+      "Customer order OR1000154584; ordered 2 Dec 2026; total CA$1,645.",
+    );
+    expect(formatInlineMoney("Order OR1000153311 lost 2085.06 CAD on item cost.")).toBe(
+      "Order OR1000153311 lost CA$2,085.06 on item cost.",
+    );
+    expect(formatInlineMoney("4 open, 1 late; worth CAD 55,948.20.")).toBe(
+      "4 open, 1 late; worth CA$55,948.20.",
+    );
+    expect(formatInlineMoney("Already formatted $1,645.00 CAD stays intact.")).toBe(
+      "Already formatted $1,645.00 CAD stays intact.",
+    );
+    expect(cleanPhoneText("(416) 743-1347 .")).toBe("(416) 743-1347");
+    expect(cleanPhoneText("905-555-0199.")).toBe("905-555-0199");
+    expect(cleanPhoneText("(416) 743-1347 ext. 204")).toBe("(416) 743-1347 ext. 204");
+  });
 });

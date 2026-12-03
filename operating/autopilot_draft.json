@@ -1,6 +1,6 @@
 {
  "schema": "plx-autopilot-draft/v1",
- "note": "Draft mode (operating/autopilot.py load_draft): per person, the workflows the autopilot prepares for them before their replay gate passed, so prepared items reach their approvals desk now. Draft only prepares: each item waits for its owner's accept; a send or write still goes through the write path's gates and the owner's confirm, unchanged. other_external is never in draft (no rule reaches the bar). An unknown workflow refuses the whole file. 2026-11-18 Drafts on for the owner and Vince, mail and Teams (every workflow; other_external too, for these two only: never_list_exempt, DRAFT_NEVER still refuses it for anyone else).",
+ "note": "Draft mode (operating/autopilot.py load_draft): per person, the workflows the autopilot prepares for them before their replay gate passed, so prepared items reach their approvals desk now. Draft only prepares: each item waits for its owner's accept; a send or write still goes through the write path's gates and the owner's confirm, unchanged. other_external is never in draft (no rule reaches the bar). An unknown workflow refuses the whole file. 2026-11-18 Drafts on for the owner and Vince, mail and Teams (every workflow; other_external too, for these two only: never_list_exempt, DRAFT_NEVER still refuses it for anyone else). 12-03: 'unclassified' (a message whose work type the model has not read yet, operating/work_types.py) is in 'Everything else' and in both lists, so every workflow still holds for these two.",
  "people": {
   "vince@petrasoap.com": [
    "ap_supplier_invoice",
@@ -29,7 +29,8 @@
    "shipping_freight",
    "supplier_eta_receiving",
    "teams_chat",
-   "teams_group"
+   "teams_group",
+   "unclassified"
   ],
   "tanush@petrasoap.com": [
    "ap_supplier_invoice",
@@ -58,7 +59,8 @@
    "shipping_freight",
    "supplier_eta_receiving",
    "teams_chat",
-   "teams_group"
+   "teams_group",
+   "unclassified"
   ]
  },
  "never_list_exempt": [

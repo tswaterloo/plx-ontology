@@ -227,7 +227,29 @@ def prefetch(policy: Any, actor: Any, item_gate: Any, query: str, *,
     state = _CALL.get()
     key = _prefetch_key(query, kinds)
     if state is not None and enabled() and key not in state["prefetched"]:
-        state["prefetched"][key] = _POOL.submit(_rank, policy, actor, query, kinds=kinds)
+        state["prefetched"][key] = submit_rank(policy, actor, query, kinds=kinds)
+
+
+# a ranking that waited this long for one of ``_POOL``'s threads is logged with its wait
+QUEUE_LOG_MS = 100
+
+
+def submit_rank(policy: Any, actor: Any, query: str, *,
+                kinds: Sequence[str] | None = None) -> Any:
+    """``_rank`` on a search thread (the documents leg's prefetch, the mail and Teams leg's
+    meaning ranking): a Future. Its wait for a free thread (the pool is per Ask host, and
+    a turn's parallel searches each start one or two rankings) is logged when it is
+    ``QUEUE_LOG_MS`` or more, so the live log says whether rankings queue."""
+    import logging
+    submitted = time.monotonic()
+
+    def run() -> Ranked:
+        waited = round((time.monotonic() - submitted) * 1000)
+        if waited >= QUEUE_LOG_MS:
+            logging.getLogger(__name__).info("search_rank_queue %s", json.dumps(
+                {"waited_ms": waited, "threads": _POOL._max_workers}))
+        return _rank(policy, actor, query, kinds=kinds)
+    return _POOL.submit(run)
 
 
 def ranked(policy: Any, actor: Any, item_gate: Any, query: str, *,

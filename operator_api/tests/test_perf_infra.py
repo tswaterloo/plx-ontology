@@ -130,7 +130,7 @@ class SidebarCachedCountsTests(unittest.TestCase):
     def test_assist_count_unknown_until_the_inbox_is_warm(self) -> None:
         class _ColdInbox(ScreensMixin):
             def _held_good(self, key: tuple):
-                return None if key[2] == ("assist_drafts", False) else ("ts", SimpleNamespace(items=[]))
+                return None if (key[2] and key[2][0] == "assist_drafts") else ("ts", SimpleNamespace(items=[]))
 
             def assist_jobs(self, _reader):
                 return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}

@@ -70,6 +70,17 @@ class Measure(unittest.TestCase):
                     total = sum(float(v) for v in got["shares"].values())
                     self.assertAlmostEqual(total, 100.0, delta=0.21)   # 4 shares rounded
 
+    def test_an_item_no_list_shows_is_set_aside_not_counted_as_acted_without_it(self):
+        settled = [item(i, state="done", reason="approval_decided") for i in range(4)]
+        for i, it in enumerate(settled):
+            it["autopilot"] = ("job_approval", "approval_request")[i % 2]
+        shown = [item(10, state="done", reason="owner_replied")]
+        got = ao.measure(settled + shown, {}, NOW)
+        self.assertEqual(got["not_listed"], {"approval_request": 2, "job_approval": 2})
+        self.assertEqual((got["items"], got["ignored"]), (1, 1))
+        self.assertEqual(got["ignored_reasons"], {"acted_without_it:owner_replied": 1})
+        self.assertNotIn("job_approval", got["by_autopilot"])
+
     def test_no_items_has_no_shares(self):
         got = ao.measure([], {}, NOW)
         self.assertEqual(got["items"], 0)

@@ -384,8 +384,9 @@ class RunawayReadLoopGuardTests(unittest.TestCase):
         self.assertIn("list` -> `clone` -> `plx.edit_document`" if "`list`" in method else "list", method)
         self.assertIn("plx.edit_document", method)
         self.assertIn("plx.read_document", method)
-        self.assertIn("inspect images visually", method)
-        self.assertIn("plx.prepare_write", method)
+        self.assertIn("reads images", method)
+        self.assertIn("plx.prepare_write", sa.PREPARE_TOOLS)
+        self.assertIn("plx.prepare_write", sa.CALL_STEPS)
         self.assertLessEqual(len(method), 14_000)
         self.assertLess(len(sa.system_prompt()), sa.PROMPT_MOST)
 

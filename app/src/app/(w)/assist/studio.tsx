@@ -8,10 +8,12 @@
 // card, job and routine action, stays one click away.
 import { Bot, ChevronRight, Clock3, Filter, Loader2, Pause, Play, Plus, ShieldCheck, Sparkles, Square, Trash2, Zap } from "@/lib/icons";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAuth } from "@/components/auth";
 import { AssistWorkflowsView } from "@/components/autopilot/assist-workflows";
 import { createAssistWorkflow, deleteAssistWorkflow, getAssistWorkflows, parseAssistWorkflow, pauseAssistWorkflow, peekFresh, peekSessionFresh, resumeAssistWorkflow, runAssistWorkflow, stopAssistWorkflow, updateAssistWorkflow, type AssistWorkflow, type AssistWorkflowActiveWindow, type AssistWorkflowAutonomyMode, type AssistWorkflowTriggerKind, type AssistWorkflows } from "@/lib/api";
 import { plainError } from "@/lib/errors";
+import { isInternalMcTemplate, isWorkflowAdmin, prepareWorkflowTemplates } from "@/lib/workflow-templates";
 import { ago, at, useLoad } from "../../(main)/live";
 import { GlassSelect, SlideSeg } from "../glass";
 import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
@@ -118,11 +120,18 @@ const fromWf = (w: AssistWorkflow): Draft => ({ id: w.workflow_id, name: w.name,
 
 export function WorkflowStudio() {
   const { tell } = useW();
+  const auth = useAuth();
+  const me = auth.state.status === "signed-in" ? auth.state.me : null;
   const [readOnly, setReadOnly] = useState(false);
   useEffect(() => {
     setReadOnly(Boolean(viewingAs()));
     return onViewingAs(() => setReadOnly(Boolean(viewingAs())));
   }, []);
+  const effectiveViewer = useMemo(
+    () => (readOnly ? { owner: false, ops_reader: false, roles: [] } : me),
+    [me, readOnly],
+  );
+  const adminViewer = isWorkflowAdmin(effectiveViewer);
   const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
   const data = useLoad(
     (s) => getAssistWorkflows(s),
@@ -135,6 +144,7 @@ export function WorkflowStudio() {
   const [side, setSide] = useState<"mine" | "templates" | "routines">("mine");
   const [sel, setSel] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const autoPickedTemplateRef = useRef(false);
   const [step, setStep] = useState<Step>("trigger");
   const [plain, setPlain] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -142,24 +152,41 @@ export function WorkflowStudio() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => { setConfirmDelete(false); }, [sel, draft?.id]);
   const flows = useMemo(() => list?.workflows ?? [], [list]);
+  const visibleTemplates = useMemo(
+    () => (readOnly
+      ? (list?.templates ?? []).filter((t) => !isInternalMcTemplate(t))
+      : prepareWorkflowTemplates(list?.templates ?? [], effectiveViewer)),
+    [list?.templates, effectiveViewer, readOnly],
+  );
+  const visibleEvents = useMemo(
+    () => (adminViewer || draft?.trigger.event === "mc_question" ? EVENTS : EVENTS.filter(([k]) => k !== "mc_question")),
+    [adminViewer, draft?.trigger.event],
+  );
   // with no workflows of your own yet, the side opens on the templates (not an empty list)
   useEffect(() => { if (list && (list.workflows ?? []).length === 0) setSide("templates"); }, [list]);
   const current = flows.find((w) => w.workflow_id === sel) ?? null;
-  // open on the requested ?workflow=<id>, else the first workflow; with none yet, lay out the first template as an unsaved draft
+  // open on the requested ?workflow=<id>, else the first workflow; with none yet, lay out the first role-ranked template as an unsaved draft
   useEffect(() => {
+    const firstTpl = visibleTemplates[0];
+    if (draft && !sel && autoPickedTemplateRef.current && firstTpl && draft.source.template_id !== firstTpl.template_id) {
+      setDraft({ id: null, name: firstTpl.name, instruction: firstTpl.instruction, kind: firstTpl.trigger_kind, trigger: { ...(firstTpl.trigger ?? {}) }, summary: firstTpl.trigger_summary, source: { template_id: firstTpl.template_id } });
+      return;
+    }
     if (draft || sel) return;
     const requested = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("workflow") : null;
     if (requested) {
       const hit = flows.find((w) => w.workflow_id === requested);
-      if (hit) { setSel(hit.workflow_id); setDraft(fromWf(hit)); return; }
+      if (hit) { autoPickedTemplateRef.current = false; setSel(hit.workflow_id); setDraft(fromWf(hit)); return; }
     }
-    if (flows[0]) { setSel(flows[0].workflow_id); setDraft(fromWf(flows[0])); return; }
-    const t = list?.templates?.[0];
-    if (t) setDraft({ id: null, name: t.name, instruction: t.instruction, kind: t.trigger_kind, trigger: { ...(t.trigger ?? {}) }, summary: t.trigger_summary, source: { template_id: t.template_id } });
-  }, [flows, draft, sel, list]);
+    if (flows[0]) { autoPickedTemplateRef.current = false; setSel(flows[0].workflow_id); setDraft(fromWf(flows[0])); return; }
+    if (firstTpl) {
+      autoPickedTemplateRef.current = true;
+      setDraft({ id: null, name: firstTpl.name, instruction: firstTpl.instruction, kind: firstTpl.trigger_kind, trigger: { ...(firstTpl.trigger ?? {}) }, summary: firstTpl.trigger_summary, source: { template_id: firstTpl.template_id } });
+    }
+  }, [flows, draft, sel, visibleTemplates]);
   const put = (w: AssistWorkflow) => setList((l) => (l ? { ...l, workflows: l.workflows.some((x) => x.workflow_id === w.workflow_id) ? l.workflows.map((x) => (x.workflow_id === w.workflow_id ? w : x)) : [w, ...l.workflows] } : l));
-  const patch = (p: Partial<Draft>) => setDraft((d) => (d ? { ...d, ...p } : d));
-  const trig = (p: Record<string, unknown>) => setDraft((d) => (d ? { ...d, trigger: { ...d.trigger, ...p } } : d));
+  const patch = (p: Partial<Draft>) => { autoPickedTemplateRef.current = false; setDraft((d) => (d ? { ...d, ...p } : d)); };
+  const trig = (p: Record<string, unknown>) => { autoPickedTemplateRef.current = false; setDraft((d) => (d ? { ...d, trigger: { ...d.trigger, ...p } } : d)); };
   const dirty = !!draft && (!current || draft.name !== current.name || draft.instruction !== current.instruction || draft.kind !== current.trigger_kind || JSON.stringify(draft.trigger) !== JSON.stringify(current.trigger ?? {}));
 
   const run = useCallback(async (label: string, f: () => Promise<void>) => { setBusy(label); setProblem(null); try { await f(); } catch (e) { setProblem(plainError(e)); } finally { setBusy(null); } }, []);
@@ -232,21 +259,21 @@ export function WorkflowStudio() {
         </p>
       )}
       <aside className="studio-side max-xl:!static max-xl:!max-h-[240px] max-xl:overflow-y-auto max-xl:rounded-[14px] max-xl:border max-xl:border-[var(--w-line)] max-xl:bg-[var(--w-canvas)] max-xl:p-3">
-        <SlideSeg small label="Show" value={side} onChange={setSide} options={[["mine", `Yours ${flows.length}`], ["templates", `Templates ${list?.templates?.length ?? 0}`], ["routines", `Mined ${list?.routines?.length ?? 0}`]] as const} />
-        <div className="mt-3 flex items-center justify-between"><h2 className="t-sec">{side === "mine" ? "Your workflows" : side === "templates" ? "Templates" : "Mined routines"}</h2><button type="button" className="btn btn-sm" onClick={() => { setSel(null); setDraft({ id: null, name: "", instruction: "", kind: "manual", trigger: {}, summary: "", source: {} }); setStep("action"); }}><Plus className="size-4" />New</button></div>
+        <SlideSeg small label="Show" value={side} onChange={setSide} options={[["mine", `Yours ${flows.length}`], ["templates", `Templates ${visibleTemplates.length}`], ["routines", `Mined ${list?.routines?.length ?? 0}`]] as const} />
+        <div className="mt-3 flex items-center justify-between"><h2 className="t-sec">{side === "mine" ? "Your workflows" : side === "templates" ? "Templates" : "Mined routines"}</h2><button type="button" className="btn btn-sm" onClick={() => { autoPickedTemplateRef.current = false; setSel(null); setDraft({ id: null, name: "", instruction: "", kind: "manual", trigger: {}, summary: "", source: {} }); setStep("action"); }}><Plus className="size-4" />New</button></div>
         {data.loading && <div className="mt-3 space-y-2">{[0, 1, 2].map((k) => <div key={k} className="h-14 rounded-[12px] bg-[var(--w-well)]" />)}</div>}
         {data.error && <p className="mt-3 text-[15px] text-[var(--w-red)]">Workflows could not be read. <button className="underline" onClick={data.retry}>Try again</button></p>}
         {side === "mine" && <ul className="mt-3 space-y-1">
           {flows.map((w) => (
-            <li key={w.workflow_id}><button type="button" aria-current={sel === w.workflow_id ? "true" : undefined} className="studio-item" onClick={() => { setSel(w.workflow_id); setDraft(fromWf(w)); setStep("trigger"); }}>
+            <li key={w.workflow_id}><button type="button" aria-current={sel === w.workflow_id ? "true" : undefined} className="studio-item" onClick={() => { autoPickedTemplateRef.current = false; setSel(w.workflow_id); setDraft(fromWf(w)); setStep("trigger"); }}>
               <span className={`studio-dot s-${w.status}`} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-semibold">{w.name || "Untitled workflow"}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{w.status === "active" ? (triggersOff && w.trigger_kind !== "manual" ? "Won't run by itself yet (switched off here)" : w.next_run_at ? `Next ${at(w.next_run_at)}` : w.trigger_summary) : w.status === "paused" ? "Paused" : "Stopped"}{w.runs?.length ? `, ${w.runs.length} runs` : ""}</span></span>
             </button></li>
           ))}
           {!data.loading && flows.length === 0 && <li className="px-1 text-[14px] text-[var(--w-ink-2)]">No workflows yet. Describe one, or start from a template or a mined routine.</li>}
         </ul>}
-        {side === "templates" && (list?.templates?.length ?? 0) > 0 && <><ul className="mt-3 space-y-1">{list!.templates.map((t) => <li key={t.template_id}><button type="button" className="studio-item" onClick={() => { setSel(null); setDraft({ id: null, name: t.name, instruction: t.instruction, kind: t.trigger_kind, trigger: { ...(t.trigger ?? {}) }, summary: t.trigger_summary, source: { template_id: t.template_id } }); setStep("trigger"); }}><Sparkles className="mod-ico t-assist" strokeWidth={2} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[14.5px] font-medium">{t.name}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{t.trigger_summary}</span></span></button></li>)}</ul></>}
+        {side === "templates" && visibleTemplates.length > 0 && <><ul className="mt-3 space-y-1" data-testid="studio-templates">{visibleTemplates.map((t) => <li key={t.template_id}><button type="button" className="studio-item" onClick={() => { autoPickedTemplateRef.current = false; setSel(null); setDraft({ id: null, name: t.name, instruction: t.instruction, kind: t.trigger_kind, trigger: { ...(t.trigger ?? {}) }, summary: t.trigger_summary, source: { template_id: t.template_id } }); setStep("trigger"); }}><Sparkles className="mod-ico t-assist" strokeWidth={2} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[14.5px] font-medium">{t.name}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{t.trigger_summary}</span></span></button></li>)}</ul></>}
         {side === "routines" && <p className="mt-1 text-[13px] text-[var(--w-ink-3)]">Found in how people already work: repeat it as a workflow.</p>}
-        {side === "routines" && (list?.routines?.length ?? 0) > 0 && <><ul className="mt-3 space-y-1">{list!.routines.slice(0, 40).map((r) => <li key={r.routine_id}><button type="button" className="studio-item" onClick={() => { setSel(null); setDraft({ id: null, name: r.suggested_name, instruction: r.description, kind: (r.suggested_trigger_kind ?? "manual") as AssistWorkflowTriggerKind, trigger: { ...(r.suggested_trigger ?? {}) }, summary: r.suggested_trigger_summary, source: { routine_id: r.routine_id } }); setStep("trigger"); }}><Bot className="mod-ico t-ask" strokeWidth={2} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[14.5px] font-medium">{r.suggested_name}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{r.suggested_trigger_summary}</span></span></button></li>)}</ul></>}
+        {side === "routines" && (list?.routines?.length ?? 0) > 0 && <><ul className="mt-3 space-y-1">{list!.routines.slice(0, 40).map((r) => <li key={r.routine_id}><button type="button" className="studio-item" onClick={() => { autoPickedTemplateRef.current = false; setSel(null); setDraft({ id: null, name: r.suggested_name, instruction: r.description, kind: (r.suggested_trigger_kind ?? "manual") as AssistWorkflowTriggerKind, trigger: { ...(r.suggested_trigger ?? {}) }, summary: r.suggested_trigger_summary, source: { routine_id: r.routine_id } }); setStep("trigger"); }}><Bot className="mod-ico t-ask" strokeWidth={2} aria-hidden /><span className="min-w-0 flex-1"><span className="block truncate text-[14.5px] font-medium">{r.suggested_name}</span><span className="block truncate text-[13px] text-[var(--w-ink-3)]">{r.suggested_trigger_summary}</span></span></button></li>)}</ul></>}
         <button type="button" className="mt-5 text-[14px] font-semibold text-[var(--w-accent)] hover:underline" onClick={() => setClassic("classic")}>All workflow tools<ChevronRight className="ml-0.5 inline size-4" /></button>
       </aside>
 
@@ -368,7 +395,7 @@ export function WorkflowStudio() {
                                   : d,
                               )
                             }
-                            options={EVENTS}
+                            options={visibleEvents}
                           />
                           {draft.trigger.event === "custom" && (
                             <GlassSelect

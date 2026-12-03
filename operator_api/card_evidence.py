@@ -125,6 +125,48 @@ MIN_SCORE = 1.5          # one distinctive identifier, or two distinctive words
 RELATIVE = 0.3           # a source holding under 30% of the best source's share is not relied on
 
 
+_DATE_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_MONTH_NAMES = (
+    "", "jan", "feb", "mar", "apr", "may", "jun",
+    "jul", "aug", "sep", "oct", "nov", "dec",
+)
+
+
+def _named_by_who_and_date(claims_low: str, source: Mapping[str, Any]) -> bool:
+    """True when ``claims_low`` explicitly cites this message by both its author (name or
+    email local-part) and its date (``YYYY-MM-DD``, ``MM-DD``, or ``Mon D``), e.g.
+    ``"Laura's 2026-12-01 reply"`` or ``"Laura's 12-01 reply"``."""
+    who = str(source.get("who") or "").strip().lower()
+    when = str(source.get("when") or "").strip()
+    if not who or not when:
+        return False
+    dm = _DATE_ISO.search(when)
+    if not dm:
+        return False
+    yyyy, mm, dd = dm.group(1), dm.group(2), dm.group(3)
+    mon = _MONTH_NAMES[int(mm)] if 1 <= int(mm) <= 12 else ""
+    d_nozero = str(int(dd))
+    date_forms = [f"{yyyy}-{mm}-{dd}", f"{mm}-{dd}", f"{mm}/{dd}"]
+    if mon:
+        date_forms += [f"{mon} {d_nozero}", f"{mon} {dd}", f"{d_nozero} {mon}", f"{dd} {mon}"]
+    if not any(df in claims_low for df in date_forms):
+        return False
+    local = who.split("@", 1)[0]
+    who_tokens = [
+        tok for tok in re.findall(r"[a-z]{3,}", f"{local} {who.split('<', 1)[0]}")
+        if tok not in _STOP and tok not in ("com", "net", "org", "petrasoap", "petra")
+    ]
+    return any(re.search(rf"\b{re.escape(tok)}\b", claims_low) for tok in set(who_tokens))
+
+
+def _first_sentence(text: str) -> str:
+    for raw in _SPLIT.split(str(text or "")):
+        sent = _flat(raw)
+        if sent:
+            return sent[:QUOTE_CHARS] if len(sent) <= QUOTE_CHARS else sent[:QUOTE_CHARS - 1].strip() + "…"
+    return ""
+
+
 def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
          basis: str = "", reader: Optional[LinkReader] = None
          ) -> tuple[list[dict[str, Any]], int, int]:
@@ -138,6 +180,7 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
     already listed (a copy in another mailbox, or a reply quoting it)."""
     claim_terms: dict[str, str] = {}
     claim_rec_nums: set[str] = set()
+    claims_low = " ".join(str(c or "") for c in claims).lower()
     for c in claims:
         claim_rec_nums |= _record_nums(c)
         for k, w in _terms(c).items():
@@ -158,7 +201,7 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
     basis_flat = _flat(basis).lower()
     # the copy that opens for the reader (it has a link) is read first, so it is the one kept
     order = sorted(range(len(sources)), key=lambda j: not sources[j].get("external_url"))
-    found: list[tuple[int, float, tuple[str, int], dict[str, Any], str, list[str]]] = []
+    found: list[tuple[int, float, tuple[str, int], dict[str, Any], str, list[str], bool]] = []
     for pos, i in enumerate(order):
         s, body = sources[i], bodies[i]
         is_basis = bool(basis_flat) and len(basis_flat) >= 8 and basis_flat in _flat(body).lower()
@@ -166,16 +209,19 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
             quote, shown, score = _quote(body, {k: 1.0 for k in _terms(basis)})
             quote = quote or _flat(basis)[:QUOTE_CHARS]     # words too plain to score ("Let me know.")
             # a later reply quoting the message holds its words too: the earliest is the message
-            found.append((0, -score, (str(s.get("when") or "~"), pos), dict(s), quote, shown))
+            found.append((0, -score, (str(s.get("when") or "~"), pos), dict(s), quote, shown, False))
         else:
             quote, shown, score = _quote(body, keys)
-            found.append((1, -score, ("", pos), dict(s), quote, shown))
+            explicit = _named_by_who_and_date(claims_low, s)
+            if explicit and not quote:
+                quote = _first_sentence(body)
+            found.append((1, -(score + (4.0 if explicit else 0.0)), ("", pos), dict(s), quote, shown, explicit))
     best = max((-t[1] for t in found if t[0] == 1), default=0.0)
     found.sort(key=lambda t: t[:3])
     out: list[dict[str, Any]] = []
     quoted: set[str] = set()
     not_used = repeated = 0
-    for tier, neg, _i, s, quote, shown in found:
+    for tier, neg, _i, s, quote, shown, explicit in found:
         score = -neg
         # If the card names specific PO/order numbers and this supporting source names only
         # *different* PO/order numbers (e.g. PO 100481 card pulling an unrelated RE: PO#5553 mail),
@@ -187,7 +233,7 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
                 continue
         # enough in its own right (terms at full weight), and enough beside the best source
         own = sum(_weight(re.sub(r"[^a-z0-9]", "", w.lower())) for w in set(shown))
-        if tier == 1 and (own < MIN_SCORE or score < RELATIVE * best):
+        if tier == 1 and not explicit and (own < MIN_SCORE or score < RELATIVE * best):
             not_used += 1
             continue
         said = " ".join(re.findall(r"[a-z0-9]+", quote.lower()))   # a quoted copy ("> ...") is the same words
@@ -286,9 +332,88 @@ def _queue_citations(state: Optional[Path], item_id: str) -> list[str]:
     return [str(h) for h in got if isinstance(h, str) and "://" in h]
 
 
+def _plan_handles(plan: Any) -> list[str]:
+    """Handles opened by the planner (``plan.opened_handles``) or prepared session
+    (``plan.prepared.reads``), excluding web URLs and expired session-only refs."""
+    if not isinstance(plan, Mapping):
+        return []
+    prepared = plan.get("prepared") if isinstance(plan.get("prepared"), Mapping) else {}
+    raw = [*(plan.get("opened_handles") or ()), *(prepared.get("reads") or ())]
+    out: list[str] = []
+    for h in raw:
+        s = str(h or "").strip()
+        if _HANDLE.match(s) and not s.startswith(("http://", "https://")) and not _SESSION_ONLY.match(s):
+            out.append(s)
+    return out
+
+
+def _legacy_thread_handles(pg: Any, sources: Any, *, limit: int = 50) -> list[str]:
+    """For plans stored before ``plan.opened_handles`` was recorded, collect the thread's
+    non-excluded message handles so messages named in ``plan.why`` (e.g. a later reply) can
+    still be opened and ranked through the reader's permission door."""
+    readings = (sources or {}).get("readings") if isinstance(sources, Mapping) else None
+    if not isinstance(readings, list) or not readings:
+        return []
+    last = readings[-1]
+    if not isinstance(last, (list, tuple)) or len(last) < 2:
+        return []
+    src, mkey = str(last[0] or ""), str(last[1] or "")
+    if src not in ("emails", "teams_messages") or not mkey:
+        return []
+    try:
+        trow = pg.execute(
+            "SELECT thread_key FROM assist.readings WHERE source = %s AND message_key = %s",
+            (src, mkey),
+        ).fetchone()
+        tkey = str(trow[0] or "").strip() if trow else ""
+        if not tkey:
+            return []
+        from operating.crypto.comms import relation as comms_rel
+        if src == "emails":
+            rel = comms_rel("emails", named=True)
+            rows = pg.execute(
+                f"SELECT DISTINCT ON (coalesce(message_id, handle)) handle "
+                f"FROM {rel} WHERE thread = %s AND NOT coalesce(excluded, false) AND ai_ok "
+                "ORDER BY coalesce(message_id, handle), received_at DESC NULLS LAST LIMIT %s",
+                (tkey, limit),
+            ).fetchall()
+        else:
+            rel = comms_rel("teams_messages", named=True)
+            rows = pg.execute(
+                f"SELECT handle FROM {rel} "
+                "WHERE chat = %s AND NOT coalesce(excluded, false) AND ai_ok "
+                "ORDER BY created_at DESC NULLS LAST LIMIT %s",
+                (tkey, limit),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
+    except Exception:  # noqa: BLE001 - optional enrichment; basis handles still stand
+        return []
+
+
+def _prefer_reader_copies(handles: Sequence[str], lr: Optional[LinkReader]) -> list[str]:
+    """For ``graph-mail://`` handles pointing at another mailbox, substitute the reader's own
+    copy of the same message when ``lr.find_copies`` finds one, so the reader opens their own
+    copy with a working Outlook link instead of hitting a permission error on another mailbox."""
+    if lr is None or not lr.mailboxes or not callable(lr.find_copies):
+        return list(handles)
+    foreign: list[str] = []
+    for h in handles:
+        if h.startswith("graph-mail://"):
+            mbx = h[len("graph-mail://"):].split("/", 1)[0].strip().lower()
+            if mbx and mbx not in lr.mailboxes:
+                foreign.append(h)
+    if not foreign:
+        return list(handles)
+    try:
+        copies = lr.find_copies(foreign, lr.mailboxes) or {}
+    except Exception:  # noqa: BLE001 - fail safe: keep original handles for backend.source gate
+        return list(handles)
+    return list(dict.fromkeys(copies.get(h, h) for h in handles))
+
+
 def _matter_detail(backend: Any, item_id: str) -> tuple[list[str], str, str]:
     """A matter's cited handles (the door decided every one readable before the card was
-    listed), its plan's reasoning and the quoted message, as stored."""
+    listed), its plan's opened handles, its plan's reasoning and the quoted message, as stored."""
     from . import assist_routes
     pool = assist_routes._pool(backend)
     if pool is None:
@@ -301,12 +426,19 @@ def _matter_detail(backend: Any, item_id: str) -> tuple[list[str], str, str]:
         plan = app_seal.opened_sql("v.plan", "assist.matters", "plan", "v")
         row = pg.execute(f"SELECT v.handles, v.sources, {plan}, {quote} "
                          "FROM assist.matter_items v WHERE v.matter_id = %s", (item_id,)).fetchone()
+        legacy_thread: list[str] = []
+        if row is not None:
+            _h, _s, _p, _q = row
+            if isinstance(_p, Mapping) and "opened_handles" not in _p and not _plan_handles(_p):
+                legacy_thread = _legacy_thread_handles(pg, _s)
         pg.rollback()
     if row is None:
         raise UserFacing("not_found", "That item is not on your list.", 404)
     handles, sources, plan, quote = row
     cites = list(handles or ())
     cites += [str(h) for h in (sources or {}).get("records") or () if str(h).count("://")]
+    cites += _plan_handles(plan)
+    cites += legacy_thread
     why = str((plan or {}).get("why") or "") if isinstance(plan, Mapping) else ""
     return list(dict.fromkeys(cites)), why, str(quote or "")
 
@@ -362,13 +494,15 @@ def for_item(backend: Any, reader: Any, item_id: str) -> m.CardEvidence:
         item = listed[0].model_dump()
         handles, why, basis = _matter_detail(backend, item_id)
     item["why"] = why or item.get("why") or ""
-    sources, not_opened = _opened(backend, reader, handles)
+    lr = link_reader(backend, reader)
+    resolved_handles = _prefer_reader_copies(handles, lr)
+    sources, not_opened = _opened(backend, reader, resolved_handles)
     evidence, not_used, repeated = rank(_texts(item) + [basis], sources, basis=basis,
-                                        reader=link_reader(backend, reader))
+                                        reader=lr)
     return m.CardEvidence(
         item_id=item_id, why=item["why"] or None,
         evidence=[m.EvidenceItem(**e) for e in evidence],
-        cited=len(handles), not_used=not_used, repeated=repeated, not_opened=not_opened)
+        cited=len(resolved_handles), not_used=not_used, repeated=repeated, not_opened=not_opened)
 
 
 _HANDLE = re.compile(r"^[a-z][a-z0-9-]*://\S+$")

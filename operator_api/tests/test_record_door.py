@@ -165,7 +165,7 @@ class RecordDoor(unittest.TestCase):
     def test_the_page_says_the_items_own_time_as_its_as_of(self):
         got = self.stale_page(FRESH)
         self.assertIsNotNone(got)
-        self.assertIn("as of Nov 23, 5:22 AM ET", got.sources)   # 10:22:58 UTC: the items' time
+        self.assertIn("Updated Nov 23, 5:22 AM ET", got.sources)  # 10:22:58 UTC: the items' time
         self.assertNotIn("5:20 AM", got.sources)                 # not an older view's time
         # a view with no stamp of its own (record_links keeps none) never blocks the page
         self.assertIsNotNone(self.stale_page(FRESH))

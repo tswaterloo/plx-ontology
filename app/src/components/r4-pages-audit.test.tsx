@@ -229,15 +229,16 @@ describe("R4 secondary and record page audit", () => {
     await waitFor(() => expect(within(detail).getByRole("alert")).toBeInTheDocument());
   });
 
-  it("HelpPage links directly to Ask prompts and RoleGuide points to /assist?tab=switches", () => {
-    render(<HelpPage />);
+  it("HelpPage links directly to Ask prompts and RoleGuide points to /assist?tab=automations", () => {
+    const { unmount } = render(<HelpPage />);
     const tell = screen.getByTestId("help-tell");
     const tryLinks = within(tell).getAllByRole("link", { name: "Try in Ask" });
     expect(tryLinks.length).toBeGreaterThanOrEqual(5);
     expect(tryLinks[0].getAttribute("href")).toContain("/ask?q=");
+    unmount();
 
     render(<RoleGuide guide={guideFor("receivables")!} />);
-    expect(screen.getByRole("link", { name: "Autopilot" })).toHaveAttribute("href", "/assist?tab=switches");
+    expect(screen.getByRole("link", { name: "Assist" })).toHaveAttribute("href", "/assist?tab=automations");
   });
 
   it("TemplatesPage confirms deletion inline and formats LearnedRow dates cleanly", async () => {

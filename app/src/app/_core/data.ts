@@ -383,7 +383,17 @@ export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
   // "show older" reads every age, so nothing is out of reach (display paging, said).
   const [allAges, setAllAges] = useState(false);
   const items = useLoad(
-    (s) => getAutopilotDrafts(s, allAges),
+    (s) =>
+      getAutopilotDrafts(s, allAges).catch((e) => {
+        if (s.aborted) throw e;
+        return new Promise<void>((r) => {
+          const timer = setTimeout(r, 1500);
+          s.addEventListener("abort", () => { clearTimeout(timer); r(); }, { once: true });
+        }).then(() => {
+          if (s.aborted) throw e;
+          return getAutopilotDrafts(s, allAges);
+        });
+      }),
     [scope, allAges],
     () => (viewingAs() || allAges ? undefined : peekFresh?.<DraftList>("/api/autopilot/drafts")),
   );

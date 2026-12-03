@@ -1308,6 +1308,100 @@ SUPPLIER_LINKS = ("Email.sent_by_supplier", "Email.mentions_supplier",
                   "TeamsChatMessage.mentions_supplier", "TeamsChannelMessage.mentions_supplier")
 
 
+def _pg_issue_teams(conn: Any, q: str) -> list[tuple[str, Any]]:
+    """Postgres fast path for Teams quality-issue chunk lookup.
+
+    The translated SQLite query scanned the 49 GB ``ontology.chunk_words`` GIN index across all
+    28M+ document chunks and filtered 99.9% out with unindexed ``ILIKE`` (~45 s/call). When
+    ``biz.comm_text`` covers ``teams_messages`` whole (``biz.comm_text_state``), we prune
+    ``TeamsChatMessage`` via ``biz.comm_text`` + a small ``field_id > built_field_id`` lag tail
+    and read ``TeamsChannelMessage`` via its ``text_fields_by_object`` btree range (~0.35 s,
+    exact parity). Falls back to btree range scan when ``biz.comm_text`` is absent."""
+    import contextlib
+    import psycopg
+    from operating.pg.words import tsquery
+
+    words = getattr(conn, "words", ())
+    if words is not True and "chunk_text" not in (words or ()):
+        raise sqlite3.OperationalError("no chunk word index on this Postgres store")
+    tsq = tsquery(q)
+    body_sql = _body("k.body", "k.chunk_id")
+    bounded = getattr(conn, "deadline_bounded", None)
+    with bounded() if callable(bounded) else contextlib.nullcontext():
+        with conn._lock:
+            pg = conn._pg
+            try:
+                built_fid: int | None = None
+                if pg.execute("SELECT to_regclass('biz.comm_text_state')").fetchone()[0] is not None:
+                    st = pg.execute(
+                        "SELECT built_field_id, notes FROM biz.comm_text_state "
+                        "WHERE view = 'teams_messages'"
+                    ).fetchone()
+                    if st and st[0] is not None and not ((st[1] or {}).get("build_days")):
+                        built_fid = int(st[0])
+                if built_fid is not None:
+                    rows = list(pg.execute(
+                        f"SELECT k.chunk_id, f.object_id, {body_sql} "
+                        "FROM (SELECT DISTINCT field_id FROM biz.comm_text "
+                        "      WHERE view = 'teams_messages' AND field_id IS NOT NULL "
+                        "        AND tsv @@ CAST(%(q)s AS tsquery)) m "
+                        "JOIN ontology.text_fields f ON f.field_id = m.field_id "
+                        "JOIN ontology.text_chunks k ON k.field_id = m.field_id "
+                        "JOIN ontology.chunk_words ct ON ct.chunk_id = k.chunk_id "
+                        "WHERE f.object_id >= 'TeamsChatMessage:' AND f.object_id < 'TeamsChatMessage;' "
+                        "  AND ct.words @@ CAST(%(q)s AS tsquery) "
+                        "UNION ALL "
+                        f"SELECT k.chunk_id, f.object_id, {body_sql} "
+                        "FROM ontology.text_fields f "
+                        "JOIN ontology.text_chunks k ON k.field_id = f.field_id "
+                        "JOIN ontology.chunk_words ct ON ct.chunk_id = k.chunk_id "
+                        "WHERE f.object_id >= 'TeamsChannelMessage:' AND f.object_id < 'TeamsChannelMessage;' "
+                        "  AND ct.words @@ CAST(%(q)s AS tsquery)",
+                        {"q": tsq},
+                    ).fetchall())
+                    tail_fids = [
+                        int(r[0]) for r in pg.execute(
+                            "SELECT field_id FROM ontology.text_fields "
+                            "WHERE field_id > %(built)s "
+                            "  AND object_id >= 'TeamsChatMessage:' AND object_id < 'TeamsChatMessage;'",
+                            {"built": built_fid},
+                        ).fetchall()
+                    ]
+                    if tail_fids:
+                        rows.extend(pg.execute(
+                            f"SELECT k.chunk_id, f.object_id, {body_sql} "
+                            "FROM ontology.text_fields f "
+                            "JOIN ontology.text_chunks k ON k.field_id = f.field_id "
+                            "JOIN ontology.chunk_words ct ON ct.chunk_id = k.chunk_id "
+                            "WHERE f.field_id = ANY(%(fids)s::bigint[]) "
+                            "  AND ct.words @@ CAST(%(q)s AS tsquery)",
+                            {"fids": tail_fids, "q": tsq},
+                        ).fetchall())
+                    seen_chunks: set[int] = set()
+                    deduped: list[tuple[str, Any]] = []
+                    for cid, oid, body in rows:
+                        if cid not in seen_chunks:
+                            seen_chunks.add(cid)
+                            deduped.append((oid, body))
+                    return deduped
+                return list(pg.execute(
+                    f"SELECT f.object_id, {body_sql} "
+                    "FROM ontology.text_fields f "
+                    "JOIN ontology.text_chunks k ON k.field_id = f.field_id "
+                    "JOIN ontology.chunk_words ct ON ct.chunk_id = k.chunk_id "
+                    "WHERE ((f.object_id >= 'TeamsChatMessage:' AND f.object_id < 'TeamsChatMessage;') "
+                    "    OR (f.object_id >= 'TeamsChannelMessage:' AND f.object_id < 'TeamsChannelMessage;')) "
+                    "  AND ct.words @@ CAST(%(q)s AS tsquery)",
+                    {"q": tsq},
+                ).fetchall())
+            except psycopg.errors.QueryCanceled as exc:
+                raise sqlite3.OperationalError("interrupted") from exc
+            except psycopg.Error as exc:
+                raise sqlite3.OperationalError(
+                    f"postgres: {type(exc).__name__}: {str(exc).splitlines()[0][:300]}"
+                ) from exc
+
+
 def _issue_records(conn, ans: Answer) -> dict[str, tuple[str, str]]:
     """record -> (type, its matched text): Planner tasks and mail subjects by the value
     index, Teams messages by the text index (their chunk text read here, never kept);
@@ -1346,16 +1440,25 @@ def _issue_records(conn, ans: Answer) -> dict[str, tuple[str, str]]:
         c = connect()
         out = []
         try:
-            for oid, body in c.execute(
+            rows = (
+                _pg_issue_teams(c, q)
+                if getattr(c, "postgres", False)
+                else c.execute(
                     f"SELECT f.object_id, {_body('k.body', 'k.chunk_id')} FROM chunk_text ct "
                     "JOIN text_chunks k ON "
                     "k.chunk_id = ct.rowid JOIN text_fields f ON f.field_id = k.field_id WHERE "
                     "chunk_text MATCH ? AND (f.object_id LIKE 'TeamsChatMessage:%' OR "
-                    "f.object_id LIKE 'TeamsChannelMessage:%')", (q,)):
+                    "f.object_id LIKE 'TeamsChannelMessage:%')", (q,))
+            )
+            for oid, body in rows:
                 try:
                     out.append((oid, oid.split(":", 1)[0], chunk_text(body)))
                 except Exception:  # noqa: BLE001 - an unreadable chunk says nothing
                     continue
+        except sqlite3.OperationalError as exc:
+            if "interrupt" in str(exc):
+                raise
+            not_read.append("teams_not_read")
         except sqlite3.Error:
             not_read.append("teams_not_read")
         finally:

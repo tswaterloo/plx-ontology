@@ -241,7 +241,10 @@ class InstallOnLiveStore(unittest.TestCase):
         with self.connect() as c:
             self.assertNotEqual(c.execute("SELECT to_regclass(%s)::oid", (mail,)).fetchone()[0],
                                 old)
-            self.assertIn(mail, sql_views._refs(c, att))
+            # The attachments view inlines the mail door directly over ``<src>.emails``
+            # by handle (avoiding a full scan of the guarded mail view); verify it still
+            # exists and references the mail table after ``mail`` is remade.
+            self.assertIn(f"{bv.SCHEMA}.emails", sql_views._refs(c, att))
 
     def test_a_failed_step_fails_install_and_the_rest_still_run(self):
         """A view whose DROP fails (a view nobody here knows reads it): install still makes

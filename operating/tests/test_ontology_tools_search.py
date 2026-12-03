@@ -595,6 +595,11 @@ class RoutingTest(unittest.TestCase):
                 def _generic_call(self, name, wanted):
                     return legs[name](wanted)
 
+                def _ontology_host(self):
+                    from contextlib import nullcontext
+                    from types import SimpleNamespace
+                    return SimpleNamespace(request=nullcontext, per_call=nullcontext)
+
                 def _refs(self):
                     class Refs:
                         search = staticmethod(lambda result: result)
@@ -622,6 +627,98 @@ class RoutingTest(unittest.TestCase):
         bare = {"documents": [], "gaps": [{"state": "unknown", "detail": "x" * 10}],
                 "completeness": {"complete": True, "returned": 0}}
         self.assertIs(s.fitted(bare, lambda r: False), bare)
+
+    def test_the_documents_leg_reads_beside_mail_once_the_session_knows_the_files(self):
+        """12-02 live: the documents leg started only after mail and Teams answered (2-9 s a
+        call). Known whether the comms leg searches the files (the session's last search),
+        it reads beside it; the hits are those of reading one after the other, and a guess the
+        answer proves wrong is searched again with the sources as decided."""
+        import threading
+
+        def legs(files_served, together):
+            both = threading.Barrier(2, timeout=5) if together else None
+            seen = {"docs": [], "told": []}
+
+            def comms(arguments):
+                if both:
+                    both.wait()   # passes only while the documents leg runs too
+                return {"documents": [{"citation": "email:v1", "kind": "email",
+                                       "date": "2026-10-02"}],
+                        "searched": {"sources": ["graph_mail", "teams"]
+                                     + (["sharepoint"] if files_served else [])},
+                        "completeness": {"complete": True, "truncated": False}}
+
+            def docs(arguments):
+                seen["docs"].append(arguments.get("sources"))
+                if both and len(seen["docs"]) == 1:
+                    both.wait()
+                return {"documents": [{"citation": f"sharepoint://s/{len(seen['docs'])}.pdf",
+                                       "kind": "sharepoint_file", "date": "2026-10-03"}],
+                        "completeness": {"complete": True, "truncated": False}}
+            return seen, comms, docs
+
+        def cites(got):
+            return [d["citation"] for d in got["documents"]]
+        for served in (True, False):
+            # one after the other (nothing known yet): the reference answer
+            seen, comms, docs = legs(served, together=False)
+            first = s.run(docs, {"query": "pallets"}, call_comms=comms,
+                          files_seen=seen["told"].append)
+            self.assertEqual(seen["told"], [served])
+            alone = seen["docs"]
+            with self.subTest(served=served):
+                seen, comms, docs = legs(served, together=True)
+                got = s.run(docs, {"query": "pallets"}, call_comms=comms,
+                            comms_files=served, files_seen=seen["told"].append)
+                self.assertEqual((cites(got), seen["docs"], seen["told"]),
+                                 (cites(first), alone, [served]))
+                # the guess proved wrong: searched again as decided, the same hits
+                seen, comms, docs = legs(served, together=False)
+                got = s.run(docs, {"query": "pallets"}, call_comms=comms,
+                            comms_files=not served, files_seen=seen["told"].append)
+                self.assertEqual(seen["docs"][-1], alone[0])
+                self.assertEqual((len(seen["docs"]), seen["told"]), (2, [served]))
+                self.assertEqual(cites(got), ["sharepoint://s/2.pdf", "email:v1"])
+
+    def test_no_leg_reads_on_after_the_search_answered(self):
+        """An answer before every leg ended (the query itself is wrong) still waits for the
+        legs started: none reads on into the session's next call."""
+        import threading
+        import time as _t
+        ended = threading.Event()
+
+        def docs(arguments):
+            _t.sleep(0.3)
+            ended.set()
+            return {"documents": [], "completeness": {"complete": True, "truncated": False}}
+        got = s.run(docs, {"query": "pallets"},
+                    call_comms=lambda a: {"error": {"code": "invalid_input", "message": "x"}},
+                    comms_files=True)
+        self.assertEqual(got["error"]["code"], "invalid_input")
+        self.assertTrue(ended.is_set())
+
+    def test_a_legs_search_flag_stays_on_its_own_thread(self):
+        """The legs share one call's bound; the documents leg (a search tool) turning its
+        search gate on never turns the mail and Teams leg's gate into one, nor off mid-gate."""
+        import contextvars
+        import threading
+        from operating.case_tools_host_citations import _CallBound
+        bound = _CallBound(3, None)
+        on, seen = threading.Event(), {}
+
+        def documents_leg():
+            bound.search = True
+            on.set()
+            seen["docs"] = bound.search
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(documents_leg,))
+        thread.start()
+        on.wait(5)
+        thread.join(5)
+        self.assertEqual((seen["docs"], bound.search), (True, False))
+        bound.search = True
+        child = contextvars.copy_context().run(lambda: bound.search)
+        bound.search = False
+        self.assertEqual((child, bound.search), (True, False))
 
     def test_participant_and_comms_cursor_search_mail_only(self):
         for args in ({"participant": "a@b.example"},
@@ -894,5 +991,11 @@ class ReplayCeilingTest(unittest.TestCase):
         json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkXYZ==","mailbox":"mbx-1"}'
         out2 = s.open_one(read, {"citation": json_oid}, comms)
         self.assertEqual(out2["status"], "resolved")
+        self.assertEqual(seen_comms[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D")
+        self.assertEqual(seen_read[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D@g1-7")
+
+        # 3. Double-prefixed ported-context string also normalizes cleanly
+        out3 = s.open_one(read, {"citation": f"(CalendarEvent: {json_oid})"}, comms)
+        self.assertEqual(out3["status"], "resolved")
         self.assertEqual(seen_comms[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D")
         self.assertEqual(seen_read[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D@g1-7")

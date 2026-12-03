@@ -87,7 +87,7 @@ def walk_new(backend: Any, oid: str) -> Any:
 
 
 def differences(old: Any, new: Any) -> list[dict[str, Any]]:
-    from tools.page_equiv import classify
+    from tools.page_equiv_core import classify
     if isinstance(old, str) or isinstance(new, str):
         if old == new:
             return []

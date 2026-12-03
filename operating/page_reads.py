@@ -228,6 +228,41 @@ def _num(col: str) -> tuple[str, str]:
     return f"lower({col}) = {Q}", f"strpos(lower({col}), {Q}) = 1"
 
 
+_PO_NUM_QUERY = (
+    f"(btrim(%(q)s) ~* '^(?:(?:purchase\\s*order|po)\\s*[:#\\-\\s]*)?[0-9]{{2,}}')"
+)
+_PO_NUM_BARE = (
+    f"regexp_replace({Q}, '^(?:purchase\\s*order|po)\\s*[:#\\-\\s]*', '')"
+)
+
+
+def _po_num() -> tuple[str, str]:
+    """Match a purchase order by ``po_number`` or ``supplier_po_number`` (e.g. ``5482``,
+    ``PO 5482``, ``PO5482``, ``PO-5482`` all match ``PO100414`` / ``PO5482``). Non-numeric
+    queries fall back to ``_num('p.po_number')`` so the ``text_pattern_ops`` index is still
+    reached for prefix queries like ``SO-1`` or ``PO-1``."""
+    base_x, base_p = _num("p.po_number")
+    bare = _PO_NUM_BARE
+    exact_alt = (
+        f"({_PO_NUM_QUERY} AND ("
+        f"lower(p.po_number) = ANY(ARRAY[{bare}, 'po' || {bare}, 'po-' || {bare}, 'po ' || {bare}]) "
+        f"OR lower(p.supplier_po_number) = ANY(ARRAY[{Q}, {bare}, 'po' || {bare}, 'po-' || {bare}, 'po ' || {bare}])"
+        "))"
+    )
+    prefix_alt = (
+        f"({_PO_NUM_QUERY} AND ("
+        f"strpos(lower(p.po_number), {bare}) = 1 "
+        f"OR strpos(lower(p.po_number), 'po' || {bare}) = 1 "
+        f"OR strpos(lower(p.po_number), 'po-' || {bare}) = 1 "
+        f"OR strpos(lower(p.supplier_po_number), {Q}) = 1 "
+        f"OR strpos(lower(p.supplier_po_number), {bare}) = 1 "
+        f"OR strpos(lower(p.supplier_po_number), 'po' || {bare}) = 1 "
+        f"OR strpos(lower(p.supplier_po_number), 'po-' || {bare}) = 1"
+        "))"
+    )
+    return f"({base_x} OR {exact_alt})", f"({base_p} OR {prefix_alt})"
+
+
 # A number leg's rows narrowed first by ranges the guarded views let reach a column's
 # ``text_pattern_ops`` index (``~>=~``/``~<~`` are leakproof; ``lower()`` is not, so
 # ``lower(col) = q`` alone reads every row). A row the leg can show has ``lower(col)``
@@ -352,7 +387,13 @@ def _find_sql() -> str:
     sx, sp = _codes("s.supplier_code", "s.codes")
     ox, op_ = _num("o.order_number")
     cpx, cpp = _num("o.customer_po")
-    px, pp = _num("p.po_number")
+    px, pp = _po_num()
+    po_title = (
+        "CASE WHEN NULLIF(btrim(COALESCE(p.supplier_po_number, '')), '') IS NOT NULL "
+        "AND lower(btrim(p.supplier_po_number)) <> lower(btrim(COALESCE(p.po_number, ''))) "
+        "THEN COALESCE(p.po_number, p.supplier_po_number) || ' (' || btrim(p.supplier_po_number) || ')' "
+        "ELSE COALESCE(p.po_number, p.supplier_po_number) END"
+    )
     ix, ip = _num("i.item_code")
     bx, bp = _num("b.batch_code")
     lx, lp = _num("b.lot_number")
@@ -366,7 +407,7 @@ def _find_sql() -> str:
     is_inv_kw = f"({Q} IN ('invoice', 'invoices'))"
     is_ao_kw = f"({Q} IN ('assembly', 'assembly order', 'assembly orders'))"
     parts = [
-        ("customer", "c.handle", "c.name", "c.customer_code", "c.chain", "NULL::text", "NULL::bigint",
+        ("customer", "c.handle", "c.name", "c.customer_code", "c.chain", "c.currency", "NULL::bigint",
          _rank(cx, cp, "c.name"), no, f"customers c WHERE {_may(cp, 'c.name')}"),
         ("chain", "NULL::text", "g.chain", "g.chain_code", "NULL::text", "NULL::text", "g.n",
          _rank(f"lower(g.chain_code) = {Q}", f"strpos(lower(g.chain_code), {Q}) = 1", "g.chain"),
@@ -389,9 +430,9 @@ def _find_sql() -> str:
         ("sales_order", "o.handle", "o.order_number", "o.customer_po", "o.customer", "o.status",
          "NULL::bigint", f"LEAST({_rank(ox, op_)}, CASE WHEN {cpx} THEN 2 ELSE 9 END)",
          no, f"sales_orders o, {_HEADS} WHERE {_narrow(*_cols('o', 'sales_orders'))}"),
-        ("purchase_order", "p.handle", "p.po_number", "p.vendor_number", "p.supplier", "p.status",
+        ("purchase_order", "p.handle", po_title, "p.vendor_number", "p.supplier", "p.status",
          "NULL::bigint", _rank(px, pp), bc_pilot_po_sql("p"),
-         f"purchase_orders p, {_HEADS} WHERE {_narrow(*_cols('p', 'purchase_orders'))}"),
+         f"purchase_orders p, {_HEADS} WHERE ({_PO_NUM_QUERY} OR {_narrow(*_cols('p', 'purchase_orders'))})"),
         ("product", "i.handle", "i.name", "i.item_code", "i.category", "i.active", "NULL::bigint",
          _rank(ix, ip, "i.name"), no, f"products i WHERE {_may(ip, 'i.name')}"),
         ("batch", "b.handle", "b.batch_code", "b.lot_number", "b.product", "b.status", "NULL::bigint",
@@ -461,17 +502,17 @@ FIND_NEAR_SQL = (
     "whole, word FROM ("
     + " UNION ALL ".join(
         f"SELECT '{kind}' AS kind, {h} AS handle, {n} AS title, {c} AS code, {ctx} AS context, "
-        f"NULL::text AS status, NULL::bigint AS members, {_WHOLE.format(n=n)} AS whole, "
+        f"{st} AS status, NULL::bigint AS members, {_WHOLE.format(n=n)} AS whole, "
         f"{_WORD.format(n=n)} AS word FROM {frm}"
-        for kind, h, n, c, ctx, frm in (
-            ("customer", "handle", "name", "customer_code", "chain", "customers"),
+        for kind, h, n, c, ctx, st, frm in (
+            ("customer", "handle", "name", "customer_code", "chain", "currency", "customers"),
             ("staff", "COALESCE(handle, person_id)", "name", "email",
              "concat_ws(' · ', NULLIF(btrim(COALESCE(title, '')), ''), "
-             "NULLIF(btrim(COALESCE(department, '')), ''))", "staff"),
+             "NULLIF(btrim(COALESCE(department, '')), ''))", "NULL::text", "staff"),
             ("supplier", "handle", "name", "supplier_code",
              "concat_ws('|', COALESCE(source_systems, ''), COALESCE(currency, ''), "
-             "COALESCE(blocked, ''))", "suppliers"),
-            ("product", "handle", "name", "item_code", "category", "products")))
+             "COALESCE(blocked, ''))", "NULL::text", "suppliers"),
+            ("product", "handle", "name", "item_code", "category", "NULL::text", "products")))
     + ") near WHERE length(btrim(%(q)s)) >= 4 AND (whole >= 0.3 OR (length(btrim(%(q)s)) >= 5 "
     "AND word >= 0.6))) hit) numbered WHERE same <= 2 "   # a name many records share: two of them
     "ORDER BY greatest(whole, word) DESC, length(title), title, handle LIMIT %(limit)s")
@@ -906,6 +947,14 @@ QUERIES: dict[str, Query] = {
         "to_jsonb(b) ->> 'order_list' AS order_list, handle, withheld FROM batches b "
         "WHERE batch_code = %(code)s LIMIT 2",
         ("code",), 2),
+    "lot_by_handle_or_number": Query(
+        "SELECT lot_number, product, item_code, qc_status, on_hold, expiry_date, "
+        "received_date, receipt_number, lab_id, product_handle, receipt_handle, "
+        "source_systems, handle, withheld FROM lots "
+        "WHERE handle = NULLIF(%(handle)s, '') OR lot_number = NULLIF(%(lot_number)s, '') "
+        "ORDER BY (handle = NULLIF(%(handle)s, '')) DESC, received_date DESC NULLS LAST, "
+        "handle LIMIT 5",
+        ("handle", "lot_number"), 5),
     "sales_orders_by_numbers": Query(
         "SELECT order_number, customer, customer_po, status, value, value_currency, "
         "order_date, required_date, of_record, source_systems, handle, withheld "
@@ -913,6 +962,15 @@ QUERIES: dict[str, Query] = {
         "OR customer_po = ANY(string_to_array(%(numbers)s, ',')) "
         "ORDER BY COALESCE(of_record, false) DESC, (value IS NOT NULL) DESC, "
         "(status = 'open') DESC, order_number, handle LIMIT 20",
+        ("numbers",), 20),
+    "purchase_orders_by_numbers": Query(
+        "SELECT po_number, supplier_po_number, supplier, status, total, total_currency, "
+        "order_date, requested_date, promised_date, pilot, source_systems, handle, withheld "
+        "FROM purchase_orders "
+        "WHERE upper(po_number) = ANY(string_to_array(%(numbers)s, ',')) "
+        "OR upper(supplier_po_number) = ANY(string_to_array(%(numbers)s, ',')) "
+        "ORDER BY COALESCE(pilot, false), (status = 'open') DESC, "
+        "(total IS NOT NULL) DESC, po_number, handle LIMIT 20",
         ("numbers",), 20),
 }
 # Home / My work / Watching: the late purchase orders (the PO view's own verdict) ...
@@ -949,14 +1007,33 @@ QUERIES["po_dating"] = Query(
     ("closed",))
 QUERIES.update(_late_family("late_po", "purchase_orders p",
                             "(" + where_sql("late_purchase_orders") + ")"))
+def _po_late_view_newer() -> str:
+    """When ``purchase_orders`` was rebuilt strictly after ``po_late`` last ran (e.g. a
+    midnight ET rollover before the 15-min alerts timer runs), include newly-late orders
+    directly from the reader's guarded ``purchase_orders`` view while ``po_late`` itself
+    is still fresh, matching ``LATE_PO``'s grace and legacy-stale bounds."""
+    from operating.pg.alerts import LATE_GRACE_DAYS, LEGACY_STALE_DAYS, STALE_MINUTES
+    return (
+        "(EXISTS (SELECT 1 FROM alert_runs r JOIN view_state v ON v.view = 'purchase_orders' "
+        f"WHERE r.rule = 'po_late' AND r.ok_at > now() - interval '{int(STALE_MINUTES)} minutes' "
+        "AND NULLIF(v.built_at, '')::timestamptz > r.ok_at) "
+        f"AND p.days_late > {int(LATE_GRACE_DAYS)} "
+        f"AND NOT (p.days_late > {int(LEGACY_STALE_DAYS)} "
+        f"AND COALESCE(p.requested_date, p.order_date) < COALESCE(p.as_of, CURRENT_DATE) - {int(LEGACY_STALE_DAYS)}))"
+    )
+
+
 # ... and as the po_late alert rule found them: open po_late alerts joined to the order's
 # guarded row, still late by the measure (a BC pilot order the rule found before the pilot
 # column is left out at once), both guarded views: a row only when the reader may see the
-# order and the po_late rule is fresh.
+# order and the po_late rule is fresh. When ``purchase_orders`` has already rebuilt past
+# ``po_late``'s last run, include newly-late rows from ``purchase_orders`` right away so
+# Home, Sidebar, and /late never lag behind ``biz.purchase_orders`` / measure tiles.
 QUERIES.update(_late_family(
     "alerts_late_po", "purchase_orders p",
-    "(EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
+    "((EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
     "AND a.handle = p.handle AND " + _FRESH.replace("rule", "a.rule", 1) + ") "
+    "OR " + _po_late_view_newer() + ") "
     "AND " + where_sql("late_purchase_orders") + ")"))
 
 

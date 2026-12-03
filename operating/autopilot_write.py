@@ -1136,7 +1136,9 @@ DRAFT_CHOICES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("other_work", "Everything else in my mail and chats",
      ("ap_supplier_invoice", "label_artwork", "meeting_admin", "other_internal",
       "production_materials_internal", "qc_hold_release_internal", "reporting",
-      "rnd_sample_project", "rnd_status_update", "routine_update", "other_external")),
+      "rnd_sample_project", "rnd_status_update", "routine_update", "other_external",
+      # a message whose work type the model has not read yet (``operating.work_types``)
+      "unclassified")),
     ("system_entries", "Entries in the business systems",
      ("ar_invoice_entry", "ap_invoice_entry", "cash_application", "shipment_posting")),
     # the work a message left the person beyond a reply (``autopilot_message_work``): its

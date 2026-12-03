@@ -20,6 +20,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type HTMLAttributes,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -213,6 +214,8 @@ export interface SegmentedControlProps {
   "aria-label"?: string;
 }
 
+const emptySubscribe = () => () => {};
+
 /**
  * Real Apple Liquid Glass segmented control powered by `@zakisheriff/liquid-glass` `<GlassSegmented>`
  * with jelly spring physics, refracting lifted lens, and accessible `role="radiogroup"` /
@@ -222,6 +225,7 @@ export const SegmentedControl = forwardRef<HTMLDivElement, SegmentedControlProps
   { items, value, onValueChange, onChange, size = "md", intensity = 5, className, style, "aria-label": ariaLabel },
   forwardedRef,
 ) {
+  const hydrated = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const hostRef = useRef<HTMLDivElement | null>(null);
   useImperativeHandle(forwardedRef, () => {
     const track = hostRef.current?.querySelector<HTMLDivElement>(".lg-track");
@@ -292,16 +296,42 @@ export const SegmentedControl = forwardRef<HTMLDivElement, SegmentedControlProps
 
   return (
     <div ref={hostRef} onClickCapture={handleClickCapture} className="inline-flex max-w-full">
-      <GlassSegmented
-        options={options}
-        value={activeIndex}
-        onChange={handleChange}
-        size={size}
-        intensity={intensity}
-        aria-label={ariaLabel}
-        className={`lg-segmented ${className ?? ""}`.trim()}
-        style={style}
-      />
+      {hydrated ? (
+        <GlassSegmented
+          options={options}
+          value={activeIndex}
+          onChange={handleChange}
+          size={size}
+          intensity={intensity}
+          aria-label={ariaLabel}
+          className={`lg-segmented ${className ?? ""}`.trim()}
+          style={style}
+        />
+      ) : (
+        <div
+          role="radiogroup"
+          aria-label={ariaLabel}
+          className={`lg-track lg-track--segmented ${size === "sm" ? "lg-track--sm" : ""} lg-segmented ${className ?? ""}`.trim()}
+          data-liquid-glass=""
+        >
+          <span className="lg-glass lg-track__glass" aria-hidden="true" />
+          {items.map((it, i) => (
+            <button
+              key={it.value}
+              type="button"
+              role="radio"
+              data-lg-item={i}
+              aria-checked={i === activeIndex}
+              aria-label={plainLabels[i] || undefined}
+              tabIndex={i === activeIndex ? 0 : -1}
+              className="lg-track__item"
+            >
+              {it.icon != null && <span className="lg-nav__icon">{it.icon}</span>}
+              <span className="lg-nav__label">{it.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 });

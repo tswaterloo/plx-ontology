@@ -1307,15 +1307,15 @@ class LiveHostCitationTests(th.HostCase):
         from integrations.tests import test_capture_sharepoint as sp_t
         from operating.tests import test_session_identity as tsi
         policy, portal = tsi.identity_files(self.root / "config" / "readers", users=[
-            tsi.user_row(tsi.OID_A, sp_t.RICARDO), tsi.user_row(tsi.OID_B, th.mail_t.UPN_A)])
+            tsi.user_row(tsi.OID_A, sp_t.RICARDO), tsi.user_row(th.mail_t.BOX_A, th.mail_t.UPN_A)])
         self.grant(("bc:production:*", "sharepoint:*", f"mail:{th.mail_t.UPN_A}"))
         self.config = self.write_config(live_audience="reader-audience.json",
                                         employee_policy=str(policy), portal_access=str(portal))
         self.run_cycle()
         self.ricardo = {"uid": "cmuser" + tsi.OID_A[-7:], "email": sp_t.RICARDO,
                         "entraTenantId": tsi.TID, "entraObjectId": tsi.OID_A}
-        self.owner = {"uid": "cmuser" + tsi.OID_B[-7:], "email": th.mail_t.UPN_A,
-                      "entraTenantId": tsi.TID, "entraObjectId": tsi.OID_B}
+        self.owner = {"uid": "cmuser" + th.mail_t.BOX_A[-7:], "email": th.mail_t.UPN_A,
+                      "entraTenantId": tsi.TID, "entraObjectId": th.mail_t.BOX_A}
 
     def grant(self, units):
         """The live audience: the capture principal everywhere, the readers' principal on

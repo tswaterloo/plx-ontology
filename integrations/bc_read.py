@@ -373,13 +373,19 @@ class BusinessCentralReader:
         return self._api.get_document(grammar.url("bc.metadata", **self._where))
 
     def _list(self, actor: Actor, company_id: str, entity_set: str, url: str, *,
-              resources: Sequence[str], page_size: int, max_pages: int, max_items: int,
-              parent_id: str | None = None) -> dict[str, Any]:
+              resources: Sequence[str], page_size: int, max_pages: int | None,
+              max_items: int | None, parent_id: str | None = None) -> dict[str, Any]:
         if isinstance(page_size, bool) or not isinstance(page_size, int) \
                 or not 1 <= page_size <= 1000:
             raise ValueError("page_size must be 1..1000")
-        raws, completeness = _shaped(lambda u: self._api.get_all_pages(
-            u, headers={"Prefer": f"odata.maxpagesize={page_size}"}), url)
+        headers = {"Prefer": f"odata.maxpagesize={page_size}"}
+        if max_pages is None and max_items is None:
+            raws, completeness = _shaped(
+                lambda u: self._api.get_all_pages(u, headers=headers), url)
+        else:
+            raws, completeness = _shaped(
+                lambda u: self._api.get_pages(
+                    u, max_pages=max_pages, max_items=max_items, headers=headers), url)
         records, withheld, dropped = [], 0, 0
         parent_field = grammar.BC_LINE_PARENT_FIELD.get(entity_set, "documentId")
         for raw in raws:

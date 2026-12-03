@@ -132,8 +132,13 @@ The three reasons:
 | `answers.supplier_of` | plx.around | generic |
 | `answers.visible` | plx.object | label |
 | `answers.with_orders` | plx.around | generic |
+| `backend._order_line_facts` | plx.around | generic (fallback line-item traversal across PurchaseOrder/SalesOrder/SalesInvoice when door SQL is unavailable) |
+| `backend._order_line_facts` | plx.object | label (fallback line properties when door SQL is unavailable) |
 | `backend._payload` | plx.object | label (value conflicts of the answer's subjects) |
-| `backend.agent_answer` | plx.object | label (value conflicts of the answer's subjects) |
+| `backend._po_open_late_lines` | plx.around | generic (fallback PO line traversal when door SQL is unavailable) |
+| `backend._po_open_late_lines` | plx.object | label (fallback open PO line fields when door SQL is unavailable) |
+| `backend._sales_invoice_status_enriched` | plx.around | generic (fallback linked AR document traversal when door SQL is unavailable) |
+| `backend._sales_invoice_status_enriched` | plx.object | label (fallback invoice/AR status fields when door SQL is unavailable) |
 | `backend.bc_customer_of` | plx.around | generic |
 | `backend.card_words` | plx.object | label |
 | `backend._linked_counterparty_currency` | plx.object | label (currency of the one linked vendor/customer record) |
@@ -144,6 +149,7 @@ The three reasons:
 | `explorer.explore` | plx.around | generic |
 | `history.as_of` | plx.object | as-known-at |
 | `history.history` | plx.object | as-known-at |
+| `page_parts._customer_summary_pg` | plx.around | generic (door-backed customer summary fallback link check) |
 | `page_parts.customer_summary` | plx.around | generic (`<Type>.same_record_as`, verified tier) |
 | `page_parts._contacts` | plx.around | generic (the people who wrote from the customer mail, corroborated tier, along its own record and its confirmed copies) |
 | `page_parts._order_worth` | plx.object | label (`total_amount` only, with its derived `order_value`) |

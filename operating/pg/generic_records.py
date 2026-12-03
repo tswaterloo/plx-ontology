@@ -351,6 +351,118 @@ def _own_number() -> str:
     return "(CASE r.type " + " ".join(arms) + " END)"
 
 
+def _fallback_label_sql() -> str:
+    """Last-resort human-readable label for core business records whose primary number
+    field is empty or junk (e.g. a FileMaker ``SalesOrder`` lacking ``order_number`` that
+    still holds ``customer_po``, ``fm_id``, or ``order_date``/``required_date``), so no
+    business record renders as ``SalesOrder None``."""
+    so_po = display_valid_sql("r.fields_open->>'customer_po'")
+    so_ref = display_valid_sql("r.fields_open->>'fm_reference'")
+    so_fmid = valid_sql("r.fields_open->>'fm_id'")
+    so_date = (
+        "CASE WHEN COALESCE(r.fields_open->>'order_date', r.fields_open->>'required_date', '') "
+        "~ '^[12][0-9]{3}-[01][0-9]-[0-3][0-9]' THEN 'Sales Order ' || "
+        "left(COALESCE(r.fields_open->>'order_date', r.fields_open->>'required_date'), 10) END"
+    )
+    so_arm = (
+        f"COALESCE(CASE WHEN {so_po} IS NOT NULL THEN 'Sales Order ' || {so_po} END, "
+        f"{so_ref}, "
+        f"CASE WHEN {so_fmid} IS NOT NULL THEN 'SO-FM-' || {so_fmid} END, "
+        f"{so_date})"
+    )
+    po_alt = f"COALESCE({display_valid_sql('r.fields_open->>\'fm_po_number\'')}, " \
+             f"{display_valid_sql('r.fields_open->>\'sage_po_number\'')})"
+    po_fmid = valid_sql("r.fields_open->>'fm_generated_po_id'")
+    po_date = (
+        "CASE WHEN COALESCE(r.fields_open->>'order_date', '') "
+        "~ '^[12][0-9]{3}-[01][0-9]-[0-3][0-9]' THEN 'Purchase Order ' || "
+        "left(r.fields_open->>'order_date', 10) END"
+    )
+    po_arm = (
+        f"COALESCE({po_alt}, "
+        f"CASE WHEN {po_fmid} IS NOT NULL THEN 'PO-FM-' || {po_fmid} END, "
+        f"{po_date})"
+    )
+    b_lot = f"COALESCE({display_valid_sql('r.fields_open->>\'lot_number\'')}, " \
+            f"{display_valid_sql('r.fields_open->>\'fm_batch_number\'')})"
+    b_arm = f"(CASE WHEN {b_lot} IS NULL THEN NULL WHEN {b_lot} ~* '^lot\\b' THEN {b_lot} ELSE 'Lot ' || {b_lot} END)"
+    p_erp = display_valid_sql("r.fields_open->>'erp_code'")
+    p_ext = display_valid_sql("r.fields_open->>'external_id'")
+    p_fmid = valid_sql("r.fields_open->>'fm_id'")
+    p_arm = (
+        f"COALESCE({p_erp}, "
+        f"CASE WHEN {p_ext} IS NOT NULL THEN 'Product ' || {p_ext} END, "
+        f"CASE WHEN {p_fmid} IS NOT NULL THEN 'Product FM-' || {p_fmid} END)"
+    )
+    sup_email = f"COALESCE({display_valid_sql('r.fields_open->>\'rep_email\'')}, " \
+                f"{display_valid_sql('r.fields_open->>\'csr_email\'')})"
+    return (
+        f"(CASE r.type WHEN 'SalesOrder' THEN {so_arm} "
+        f"WHEN 'PurchaseOrder' THEN {po_arm} "
+        f"WHEN 'Batch' THEN {b_arm} "
+        f"WHEN 'Product' THEN {p_arm} "
+        f"WHEN 'Supplier' THEN {sup_email} END)"
+    )
+
+
+def fallback_record_label(record_type: str, label: Any, fields: Any) -> Optional[str]:
+    """Pure-Python equivalent of ``_fallback_label_sql`` for display paths reading a
+    record whose ``biz.records.label`` has not yet been relabelled."""
+    text = str(label or "").strip()
+    if text and text.lower() not in PLACEHOLDERS:
+        return text
+    if not isinstance(fields, Mapping):
+        return None
+
+    def _clean(key: str, min_len: int = 2) -> Optional[str]:
+        val = str(fields.get(key) or "").strip()
+        if not val or len(val) < min_len:
+            return None
+        if val.lower() in PLACEHOLDERS or not re.search(r"[A-Za-z0-9]", val):
+            return None
+        if re.fullmatch(r"0+(?:\.0+)?", val):
+            return None
+        return val
+
+    def _iso_day(*keys: str) -> Optional[str]:
+        for k in keys:
+            val = str(fields.get(k) or "").strip()
+            if re.match(r"^[12][0-9]{3}-[01][0-9]-[0-3][0-9]", val):
+                return val[:10]
+        return None
+
+    if record_type == "SalesOrder":
+        if cpo := _clean("customer_po"):
+            return f"Sales Order {cpo}"
+        if ref := _clean("fm_reference"):
+            return ref
+        if fid := _clean("fm_id", min_len=1):
+            return f"SO-FM-{fid}"
+        if day := _iso_day("order_date", "required_date"):
+            return f"Sales Order {day}"
+    elif record_type == "PurchaseOrder":
+        if alt := (_clean("fm_po_number") or _clean("sage_po_number")):
+            return alt
+        if fid := _clean("fm_generated_po_id", min_len=1):
+            return f"PO-FM-{fid}"
+        if day := _iso_day("order_date"):
+            return f"Purchase Order {day}"
+    elif record_type == "Batch":
+        if lot := (_clean("lot_number") or _clean("fm_batch_number")):
+            return lot if re.match(r"^lot\b", lot, re.I) else f"Lot {lot}"
+    elif record_type == "Product":
+        if erp := _clean("erp_code"):
+            return erp
+        if ext := _clean("external_id"):
+            return f"Product {ext}"
+        if fid := _clean("fm_id", min_len=1):
+            return f"Product FM-{fid}"
+    elif record_type == "Supplier":
+        if email := (_clean("rep_email") or _clean("csr_email")):
+            return email
+    return None
+
+
 _OWN_TITLE = free_valid_sql("r.fields_open->>'title'")
 _OWN_NAME = free_valid_sql("r.fields_open->>'name'")
 # the record's display fields as the catalog declares them (``record_types.label_fields``,
@@ -360,7 +472,7 @@ _DISPLAY = (f"(SELECT {display_valid_sql('r.fields_open->>u.p')} FROM @SCHEMA@.r
             f"rt.type = r.type AND {display_valid_sql('r.fields_open->>u.p')} IS NOT NULL "
             "ORDER BY u.n LIMIT 1)")
 LABEL_SQL = (f"COALESCE({_OWN_TITLE}, {_OWN_NAME}, {_DISPLAY}, {_JSON_TITLE}, "
-             f"{_own_number()}, {_ID_LABEL})")
+             f"{_own_number()}, {_ID_LABEL}, {_fallback_label_sql()})")
 
 
 def _labels(pg: Any, schema: str, table: str, where: str) -> int:
@@ -396,6 +508,24 @@ def relabel(dsn: str, schema: str | None = None, *, step: int = BATCH) -> dict[s
                 out["labelled"] += _labels(pg, s, "records", f"r.rid >= {int(start)} AND "
                                            f"r.rid < {int(start + step)}")
     return out
+
+
+CONTRADICTORY_LEAD_PO_SQL = (
+    "(l.link_type = 'CustomerPoDocument.for_purchase_order' AND l.tier = 'lead' "
+    "AND substring(COALESCE(f.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') IS NOT NULL "
+    "AND COALESCE("
+    "substring(COALESCE(t.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+    "substring(COALESCE(t.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+    "substring(COALESCE(t.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+    "substring(COALESCE(t.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})')"
+    ") IS NOT NULL "
+    "AND substring(COALESCE(f.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') NOT IN ("
+    "COALESCE(substring(COALESCE(t.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+    "COALESCE(substring(COALESCE(t.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+    "COALESCE(substring(COALESCE(t.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+    "COALESCE(substring(COALESCE(t.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), '')"
+    "))"
+)
 
 
 def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> int:
@@ -446,7 +576,7 @@ def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> 
         f"JOIN {schema}.access_classes tc ON tc.id = t.access_class "
         f"CROSS JOIN LATERAL ({evidence}) e "
         f"WHERE ({where}) AND l.superseded_at IS NULL AND l.tier = ANY({_arr(gv.LINK_TIERS)}) "
-        "AND f.link_ok AND t.link_ok AND e.lost = 0")
+        f"AND f.link_ok AND t.link_ok AND e.lost = 0 AND NOT {CONTRADICTORY_LEAD_PO_SQL}")
     with pg.transaction():
         ac.assign(pg, schema, "SELECT keys, marks FROM gr_l")
     return pg.execute(

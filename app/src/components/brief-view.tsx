@@ -4,10 +4,52 @@ import { ArrowUpRight, MessageCircle } from "@/lib/icons";
 import Link from "next/link";
 import { briefPortPayload, portToAsk } from "@/lib/ask-port";
 import type { Brief, BriefFigure, BriefRow, BriefSection } from "@/lib/types";
-import { formatDate, formatMoney, objectHref, readable, safeHref } from "@/lib/format";
+import { formatDate, formatMoney, objectHref, readable, safeHref, typeLabel } from "@/lib/format";
 import { SourceChips } from "./source-chip";
 import { PageHeader } from "./ui/page-header";
 import { Section } from "./ui/section";
+
+const GENERIC_BRIEF_TITLES = new Set([
+  "brief",
+  "meeting",
+  "meeting brief",
+  "meeting prep",
+  "calendar event",
+  "calendarevent",
+  "customer",
+  "supplier",
+  "vendor",
+]);
+
+/** True when a brief's title is only a generic fallback (e.g. "Customer" on timeout) rather than the entity's actual name. */
+export function isGenericBriefTitle(title: string | null | undefined, type?: string | null): boolean {
+  const clean = (title ?? "").trim().toLowerCase();
+  if (!clean) return true;
+  if (GENERIC_BRIEF_TITLES.has(clean)) return true;
+  if (type) {
+    const rawType = type.trim().toLowerCase();
+    const niceType = typeLabel(type).trim().toLowerCase();
+    if (clean === rawType || clean === niceType) return true;
+  }
+  return false;
+}
+
+/** Resolve the best human-readable title for a brief when the payload title fell back to a generic type label. */
+export function resolveBriefTitle(
+  brief: Pick<Brief, "title" | "subject" | "parties"> | null | undefined,
+  opts: { type?: string | null; fallbackName?: string | null } = {},
+): string {
+  const type = opts.type ?? brief?.subject?.type ?? null;
+  if (brief?.title && !isGenericBriefTitle(brief.title, type)) return brief.title;
+  if (brief?.subject?.label && !isGenericBriefTitle(brief.subject.label, type)) return brief.subject.label;
+  const fallback = (opts.fallbackName ?? "").trim();
+  if (fallback && !isGenericBriefTitle(fallback, type)) return fallback;
+  const parties = brief?.parties ?? [];
+  if (parties.length === 1 && parties[0]?.label && !isGenericBriefTitle(parties[0].label, type)) {
+    return parties[0].label;
+  }
+  return brief?.title || fallback || (type ? typeLabel(type) : "Meeting brief");
+}
 
 /** The Monday `weeks` weeks before the week of `day`, as YYYY-MM-DD. */
 export function mondayBefore(day: Date, weeks: number): string {
@@ -167,10 +209,12 @@ function sameUnreadNote(prev: BriefSection | undefined, s: BriefSection): boolea
 }
 
 /** One brief (meeting prep or weekly review): its sections, parties and how it was read. */
-export function BriefView({ brief, level = 1 }: { brief: Brief; eyebrow?: string; level?: 1 | 2 }) {
+export function BriefView({ brief, level = 1, fallbackTitle }: { brief: Brief; eyebrow?: string; level?: 1 | 2; fallbackTitle?: string | null }) {
   const subject = brief.subject;
   const parties = brief.parties ?? [];
   const possible = brief.possible_parties ?? [];
+  const resolvedTitle = resolveBriefTitle(brief, { type: subject?.type, fallbackName: fallbackTitle });
+  const displayTitle = readable(resolvedTitle);
   const ask = brief.summary_question
     ? `/ask?q=${encodeURIComponent(brief.summary_question)}${subject ? `&object=${encodeURIComponent(subject.object_id)}${brief.kind === "meeting" ? `&brief=${encodeURIComponent(subject.type)}` : ""}` : ""}`
     : null;
@@ -178,10 +222,10 @@ export function BriefView({ brief, level = 1 }: { brief: Brief; eyebrow?: string
     <div className="space-y-4" data-testid="brief">
       <PageHeader
         level={level}
-        title={readable(brief.title)}
+        title={displayTitle}
         sub={
           // the week's date is said once: in the title when it names it, else here
-          (brief.when && !readable(brief.title).includes(formatDate(brief.when)) ? `${formatDate(brief.when)} · read ${formatDate(brief.as_of)}` : `Read ${formatDate(brief.as_of)}`) +
+          (brief.when && !displayTitle.includes(formatDate(brief.when)) ? `${formatDate(brief.when)} · read ${formatDate(brief.as_of)}` : `Read ${formatDate(brief.as_of)}`) +
           (brief.stored_at ? ` · kept ${formatDate(brief.stored_at)}` : "")
         }
         actions={

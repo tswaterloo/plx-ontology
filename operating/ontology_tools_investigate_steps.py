@@ -188,6 +188,7 @@ class _StepsMixin:
                     and not run.spent()
                 ):
                     card_probe = self._dispatch(run, "plx.object", {"object_id": target, "response_format": "concise"}, harvest=False)
+                    calls += 1
                     if isinstance(card_probe, Mapping) and not card_probe.get("error") and "linked_counts" in card_probe:
                         wh = card_probe.get("withheld")
                         if not (isinstance(wh, Mapping) and wh.get("objects")) and not any(

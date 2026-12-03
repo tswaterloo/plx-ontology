@@ -10,13 +10,9 @@ import datetime as dt
 from typing import Iterator
 
 from operating.pg.business_views import (
-    AR_OPEN, CHAIN_COL, ORDER_RECORD_SYSTEM, SAGE_AR_DOC, Reader, Row, Thing, _text,
-    add_chain, aging_bucket, customer_chains, customer_link, customer_things, doc_type_doc,
-    fill, handle_col, money, pick, to_date, view)
-
-AR_HISTORY_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "datedue",
-                    "datepaid", "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr",
-                    "idorder", "idcustpo")
+    AR_HISTORY_PROPS, AR_OPEN, CHAIN_COL, ORDER_RECORD_SYSTEM, SAGE_AR_DOC, Reader, Row,
+    Thing, _text, add_chain, aging_bucket, ar_open_docs, customer_chains, customer_link,
+    customer_things, doc_type_doc, fill, handle_col, money, pick, to_date, view)
 
 
 @view("receivable_documents", "Every Sage AR document ever booked, paid or open: invoice, "
@@ -41,13 +37,10 @@ AR_HISTORY_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "
        ("customer_po", "text", "customer PO, when stated"),
        CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
-      reads=(AR_OPEN, "Customer"), memos=("customers", "chains"),
+      reads=(AR_OPEN, "Customer"), memos=("customers", "chains", "ar_open"),
       covers=False, version=2)   # every AR document stays in records too
 def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs = rd.records(AR_OPEN, AR_HISTORY_PROPS)
-    customers, things = customer_things(rd)
-    chains = customer_chains(rd)
-    owner = rd.linked(f"{AR_OPEN}.customer", docs, customers)
+    docs, things, chains, owner = ar_open_docs(rd)
     for oid in sorted(docs):
         rec = docs[oid]
         paid = rec.cell("swpaid")

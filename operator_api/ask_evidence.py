@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote
 from operating import open_refs
 
 from .ask_queries import rid_of
+from .ask_refs import source_mark
 from .serving import object_url as source_object_url, open_url as source_open_url, record_words, system_of
 from .source_links import (LinkReader, attachment_names, mailbox_copies, no_link_reason,
                            resolve_external_links_batch)
@@ -712,7 +713,7 @@ def _merge_item(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
         or (incoming.get("opened") and len(incoming["title"]) > len(existing["title"]))
     ):
         existing["title"] = incoming["title"]
-    for field in ("who", "when", "excerpt", "_record_type", "_number"):
+    for field in ("who", "when", "excerpt", "_record_type", "_number", "_parent"):
         if not existing.get(field) and incoming.get(field):
             existing[field] = incoming[field]
     # the longest text read of it (an opened document over its search snippet)
@@ -1046,6 +1047,132 @@ def record_systems_finder(backend: Any) -> Optional[Any]:
     return systems
 
 
+_DOCUMENT_SCHEMES = tuple(f"{x}://" for x in open_refs.SCHEMES) + ("mail://", "https://")
+
+
+def _party_key(who: Any) -> str:
+    return " ".join(_TOKEN.findall(str(_unwrap(who) or "").lower()))
+
+
+def _identity(it: Mapping[str, Any]) -> tuple[str, str, str]:
+    """(number key, party key, label) a record item is known by: its own number and party,
+    else the PO whose step it is (``_parent``); ("", "", "") for neither."""
+    num, who = it.get("_number"), it.get("who")
+    if str(it.get("handle") or "").startswith(_DOCUMENT_SCHEMES):
+        num = who = None     # a message or file is its own: only a PO step's says whose
+    if not (num and who) and isinstance(it.get("_parent"), tuple):
+        num, who = it["_parent"]
+    key = "".join(_TOKEN.findall(str(num or "").lower()))
+    party = _party_key(who)
+    if len(key) < 4 or not any(ch.isdigit() for ch in key) or not party:
+        return "", "", ""
+    return key, party, f"{num} · {_unwrap(who)}"
+
+
+def shared_numbers(items: list[dict[str, Any]], answer: "Answered") -> list[dict[str, Any]]:
+    """Items whose number a record of another party holds too (a BC PO of one supplier and a
+    Portal PO of another, both PO100109): each stays only when the answer names its party
+    (its name, or the first word of it), or marks or references it as a source; the bare
+    number never decides. Each one kept says which other record shares its number, so the
+    two are never read as one. Parties whose names begin with the same word are not told
+    apart here (one supplier's names in two systems): nothing is dropped for them."""
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for it in items:
+        key, party, _ = _identity(it)
+        if key:
+            groups.setdefault(key, {}).setdefault(party.split()[0], []).append(it)
+    out_drop: set[int] = set()
+    for key, parties in groups.items():
+        if len(parties) < 2:
+            continue
+        labels = {first: _identity(its[0])[2] for first, its in parties.items()}
+        for first, its in parties.items():
+            names = {_identity(it)[1] for it in its}
+            named = (len(first) >= 3 and first in answer.words) or any(
+                answer.names(n) for n in names)
+            others = "; ".join(labels[o] for o in parties if o != first)
+            for it in its:
+                row = it.get("_row")
+                referenced = bool(it.get("_said")) or (
+                    isinstance(row, tuple) and row[0] and (
+                        row[0] in answer.whole or (row[1] is not None
+                                                   and (row[0], row[1]) in answer.rows)))
+                if not (named or referenced):
+                    out_drop.add(id(it))
+                    continue
+                it["_shared"] = f"a different record shares its number: {others}"
+    return [it for it in items if id(it) not in out_drop]
+
+
+_ROW_MARK = re.compile(r"^((?:sql|doc)://[0-9a-f]{20})#row=([0-9]{1,5})$")
+
+
+def _mark_sources(items: list[dict[str, Any]], sources: Mapping[str, Sequence[str]],
+                  ref_map: Mapping[str, str], events: Sequence[Mapping[str, Any]]
+                  ) -> list[dict[str, Any]]:
+    """Each source mark's item gets the statements it is the source of (``_said``); a mark
+    naming what this session read but no item holds yet becomes one (returned, to add). A
+    mark naming nothing the session read is left out and logged (fail closed: never an item
+    for a handle the session did not see)."""
+    by_canon = {_canonical_key(str(it["handle"])): it for it in items}
+    by_row = {it["_row"]: it for it in items if isinstance(it.get("_row"), tuple)}
+    seen = set(ref_map.values())
+    new: dict[str, dict[str, Any]] = {}
+    for ref, said in sources.items():
+        row = _ROW_MARK.match(ref)
+        if row:
+            it = by_row.get((row.group(1), int(row.group(2))))
+        else:
+            h = _is_handle(ref, ref_map)
+            if h and not open_refs.is_ref(ref) and h not in seen and \
+                    _canonical_key(h) not in by_canon:
+                h = None     # a full handle no result of this session showed
+            it = by_canon.get(_canonical_key(h)) if h else None
+            if it is None and h:
+                it = new.get(h) or _item_for(h, ref_map, events)
+                if it is not None:
+                    new[h] = it
+        if it is None:
+            LOG.warning("ask evidence: source mark %s names nothing this session read",
+                        ref[:80])
+            continue
+        kept = it.setdefault("_said", [])
+        kept.extend(x for x in said if x not in kept)
+        if not said and not kept:
+            kept.append("")
+    return list(new.values())
+
+
+def _item_for(handle: str, ref_map: Mapping[str, str], events: Sequence[Mapping[str, Any]]
+              ) -> Optional[dict[str, Any]]:
+    """The item for a handle a session's result showed (the mapping that carried it, else
+    the handle alone: its page reads the rest)."""
+    found: list[Mapping[str, Any]] = []
+
+    def walk(obj: Any) -> None:
+        if found:
+            return
+        if isinstance(obj, Mapping):
+            for k in ("citation", "handle", "file_handle", "message_handle", "l1_handle"):
+                if _is_handle(obj.get(k), ref_map) == handle:
+                    found.append(obj)
+                    return
+            for v in obj.values():
+                if isinstance(v, (Mapping, list)):
+                    walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+
+    for event in events:
+        if not event.get("is_error"):
+            walk(_parsed(event.get("result")))
+        if found:
+            break
+    return _extract_from_mapping(found[0] if found else {"handle": handle}, ref_map=ref_map,
+                                 fallback_handle=handle)
+
+
 def resolve_rows(items: list[dict[str, Any]], find: Any) -> int:
     """Give each row read without its handle (``record://<view>/<number>``) the handle of the
     record its number names (``find(view, column, number)``: the row's own record when one
@@ -1080,6 +1207,28 @@ def row_record(find: Any, handle: str) -> Optional[str]:
     return _one(find, [view], NUMBER_COLUMNS, number)
 
 
+_BRACES = re.compile(r"\{\{(.*?)\}\}", re.S)
+_STATEMENT_END = re.compile(r"(?:[.!?](?=\s)|\n)")
+_SAID_CHARS = 200
+
+
+def _statement_before(text: str, at: int) -> str:
+    """The statement a source mark at ``at`` follows (the sentence or list line before it),
+    as the person reads it: other marks dropped, any other reference shown as "…"."""
+    head = text[:at].rstrip()
+    end = len(head)
+    if head.endswith((".", "!", "?")):
+        head = head[:-1]
+    start = 0
+    for m in _STATEMENT_END.finditer(head):
+        start = m.end()
+    said = _BRACES.sub(lambda m: "" if source_mark(m.group(1)) is not None else "…",
+                       text[start:end])
+    said = " ".join(said.replace("**", "").split()).lstrip("-*• ").strip(" |")
+    said = said.replace(" | ", " · ")   # a table row's cells, as one line
+    return said if len(said) <= _SAID_CHARS else said[:_SAID_CHARS - 1].rstrip() + "…"
+
+
 class Answered:
     """The answer an evidence list is for: the words it shows (``shown``) and the
     references it was written with (``written``: ``{{sql://<id>#row=N.col}}`` names one
@@ -1087,6 +1236,7 @@ class Answered:
 
     def __init__(self, written: str, shown: str) -> None:
         words = _TOKEN.findall(str(shown or "").lower())
+        self.words: set[str] = set(words)
         self.keys: set[str] = set()
         for i in range(len(words)):
             for n in range(1, _WINDOW + 1):
@@ -1100,6 +1250,18 @@ class Answered:
                 self.rows.add((m.group(1), int(m.group(3))))
             else:
                 self.whole.add(m.group(1))
+        # the source marks (``ask_refs.source_mark``): each ref, with the statement it follows
+        self.sources: dict[str, list[str]] = {}
+        text = str(written or "")
+        for m in _BRACES.finditer(text):
+            refs = source_mark(m.group(1))
+            if not refs:
+                continue
+            said = _statement_before(text, m.start())
+            for ref in refs:
+                kept = self.sources.setdefault(ref, [])
+                if said and said not in kept:
+                    kept.append(said)
 
     def names(self, value: Any) -> bool:
         """Whether the answer shows ``value`` (an identifier or a title) as its own words:
@@ -1152,6 +1314,7 @@ def evidence_items(
     reader: Optional[LinkReader] = None,
     find_rows: Any = None,
     record_systems: Any = None,
+    portal_ids: Any = None,
 ) -> list[dict[str, Any]]:
     """Extract exact original items read during an Ask run, expand short refs, rank what
     the answer names first (then what was opened), and attach direct external source URLs
@@ -1255,10 +1418,15 @@ def evidence_items(
                 if not isinstance(po, Mapping):
                     continue
                 add(_extract_from_mapping(po, ref_map=ref_map, opened=True))
+                # each step's record or message is that PO's: whose, when its number is shared
+                parent = (_unwrap(po.get("po_number")), _unwrap(po.get("supplier")))
                 for part in (*(po.get("steps") or ()), *(po.get("updates") or ())):
                     for src in (part.get("sources") or ()) if isinstance(part, Mapping) else ():
                         if isinstance(src, Mapping):
-                            add(_extract_from_mapping(src, ref_map=ref_map, opened=True))
+                            got = _extract_from_mapping(src, ref_map=ref_map, opened=True)
+                            if got and parent[0]:
+                                got["_parent"] = parent
+                            add(got)
             for row in result.get("items") or ():
                 if isinstance(row, Mapping):
                     add(_extract_from_mapping(row, ref_map=ref_map, opened=True))
@@ -1475,6 +1643,8 @@ def evidence_items(
                     })
 
     items = [by_key[k] for k in order]
+    if answer is not None and answer.sources:
+        items += _mark_sources(items, answer.sources, ref_map, events)
     if not items:
         return []
 
@@ -1493,8 +1663,12 @@ def evidence_items(
 
     # Annotate exact answer citations (never fuzzy party matching)
     for it in items:
-        it["_cited"] = _cited_in_answer(it, answer_lower) or (
+        it["_cited"] = bool(it.get("_said")) or _cited_in_answer(it, answer_lower) or (
             answer is not None and answer.stands_on(it))
+    # one number, several records (a BC PO and a Portal PO of other suppliers): a record is
+    # the answer's only when the answer names its party too, or marks or references it
+    if answer is not None:
+        items = shared_numbers(items, answer)
     if answer is not None:
         # the chain of custody: what the answer stands on, nothing read on the way (no
         # answer to check against: every item read, unread search hits last)
@@ -1517,6 +1691,8 @@ def evidence_items(
         cited_flag = bool(it.get("_cited"))
         from_search = bool(it.get("_from_search"))
         share = -float(it.get("_share") or 0.0)
+        if it.get("_said"):
+            return (0, -1, share)   # the source of a statement the answer makes: first
         if opened_flag:
             return (0, 0 if cited_flag else 1, share)
         if cited_flag:
@@ -1528,6 +1704,7 @@ def evidence_items(
     # Stable sort preserves original reading order within each priority tier.
     items.sort(key=_rank_key)
 
+    fill_portal_ids(items, portal_ids)
     links = resolve_external_links_batch(
         [
             {
@@ -1550,7 +1727,12 @@ def evidence_items(
     for it in items:
         passage = " ".join(re.findall(r"[a-z0-9]+", str(it.get("excerpt") or "").lower()))
         if len(passage) >= 24 and passage in by_passage:
-            by_passage[passage]["_copies"] = by_passage[passage].get("_copies", 0) + 1
+            twin = by_passage[passage]
+            twin["_copies"] = twin.get("_copies", 0) + 1
+            for said in it.get("_said") or ():   # the statements it is the source of stay
+                twin.setdefault("_said", [])
+                if said not in twin["_said"]:
+                    twin["_said"].append(said)
             continue
         if len(passage) >= 24:
             by_passage[passage] = it
@@ -1566,12 +1748,19 @@ def evidence_items(
         if it.get("_live_copy"):
             ext_url, ext_label = None, None     # the BC copy's page is not this record's
         sys_val = it["system"] if it["system"] in _VALID_SYSTEMS else "File"
-        if it.get("_cited"):
+        if it.get("_said"):
+            said = [x for x in it["_said"] if x]
+            why = (f"Source of: \u201c{said[0]}\u201d" if len(said) == 1
+                   else f"Source of {len(said)} statements in the answer, the first: \u201c{said[0]}\u201d"
+                   if said else "Source of a statement in the answer")
+        elif it.get("_cited"):
             why = "Named in the answer" if it.get("opened") else "Named in the answer (not opened)"
         elif it.get("opened"):
             why = "Opened while answering"
         else:
             why = "Found while searching"
+        if it.get("_shared"):
+            why += "; " + it["_shared"]
         if it.get("_copies"):
             n = it["_copies"]
             why += f"; the same passage is in {n} other {'copy' if n == 1 else 'copies'}"
@@ -1597,6 +1786,27 @@ def evidence_items(
 
 
 # ---- the reader's links and rows, for the app's Ask (``simple_ask.answer_payload``)
+
+
+def fill_portal_ids(items: list[dict[str, Any]], portal_ids: Any) -> None:
+    """Each cited Portal row's fields gain the ids its live Portal page is opened by
+    (``portal_ids.finder``: a row property or its FileMaker twin's id); a read that failed
+    marks the rows ``UNREAD`` so their reason says so (never "no shared id")."""
+    if portal_ids is None:
+        return
+    from .portal_ids import UNREAD
+    from .source_links import _is_portal_api_handle
+    portal = [it for it in items if _is_portal_api_handle(str(it.get("handle") or ""))]
+    if not portal:
+        return
+    got = portal_ids([it["handle"] for it in portal])
+    for it in portal:
+        fields = it.setdefault("_fields", {})
+        if got is None:
+            fields[UNREAD] = True
+        else:
+            for k, v in (got.get(it["handle"]) or {}).items():
+                fields.setdefault(k, v)
 
 
 def link_reader_for(backend: Any, reader: Any) -> Optional[Any]:

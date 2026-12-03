@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ObjectView } from "./object-view";
+import { ObjectView, resolveRecordTypeLabel, systemOfId } from "./object-view";
 import type { BizPage } from "@/lib/types";
 
 vi.mock("next/navigation", () => ({
@@ -122,5 +122,17 @@ describe("a supplier invoice's record page", () => {
     // People follows on its own once the main sections are in; landed cost still waits for a click
     await waitFor(() => expect(calls.some((u) => u.includes("/object-section/people/"))).toBe(true), { timeout: 3000 });
     expect(calls.some((u) => u.includes("/object-section/landed_cost/"))).toBe(false);
+  });
+
+  it("standardizes Supplier invoice breadcrumb over AP open document and labels Sage-only customers accurately", () => {
+    expect(resolveRecordTypeLabel("RelSageApOpenDocument", "AP open document", true)).toBe("Supplier invoice");
+    expect(resolveRecordTypeLabel("RelSageApOpenDocument", "AP open document", false)).toBe("Supplier invoice");
+    expect(resolveRecordTypeLabel("SupplierInvoice", "AP open document", false)).toBe("Supplier invoice");
+    expect(resolveRecordTypeLabel("Customer", "Customer", false)).toBe("Customer");
+
+    expect(systemOfId('Customer:portal.sage_ar_customer:{"idcust":"ALLS11"}')).toBe("Sage 300");
+    expect(systemOfId('Customer:gen.sage.ar_customer:{"idcust":"PHIL04"}')).toBe("Sage 300");
+    expect(systemOfId('Customer:bc.customers:{"id":"c1"}')).toBe("Business Central");
+    expect(systemOfId('Customer:portal.app_customer:{"id":"p1"}')).toBe("Customer Portal");
   });
 });

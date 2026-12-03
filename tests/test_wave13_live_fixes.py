@@ -18,9 +18,11 @@ class TestOwnMailAudienceDoor(unittest.TestCase):
         item = {
             "audiences": ["mail:colleague-oid", "mail:reader-oid"],
             "markings": [],
+            "mail_handle_groups": [["email://msg-1"]],
         }
         may_read = lambda a: a == "mail:reader-oid"
-        self.assertTrue(audiences_readable(item["audiences"], may_read))
+        self.assertTrue(audiences_readable(item["audiences"], may_read,
+                                           mail_handle_groups=item["mail_handle_groups"]))
         self.assertTrue(
             may_show(
                 item,
@@ -35,9 +37,11 @@ class TestOwnMailAudienceDoor(unittest.TestCase):
         item = {
             "audiences": ["mail:alice-oid", "mail:bob-oid"],
             "markings": [],
+            "mail_handle_groups": [["email://msg-2"]],
         }
         may_read = lambda a: a == "mail:reader-oid"
-        self.assertFalse(audiences_readable(item["audiences"], may_read))
+        self.assertFalse(audiences_readable(item["audiences"], may_read,
+                                            mail_handle_groups=item["mail_handle_groups"]))
         self.assertFalse(
             may_show(
                 item,
@@ -52,9 +56,11 @@ class TestOwnMailAudienceDoor(unittest.TestCase):
         item = {
             "audiences": ["mail:reader-oid", "mc:live/approvals/restricted"],
             "markings": [],
+            "mail_handle_groups": [["email://msg-3"]],
         }
         may_read = lambda a: a == "mail:reader-oid"
-        self.assertFalse(audiences_readable(item["audiences"], may_read))
+        self.assertFalse(audiences_readable(item["audiences"], may_read,
+                                            mail_handle_groups=item["mail_handle_groups"]))
         self.assertFalse(
             may_show(
                 item,
@@ -69,6 +75,7 @@ class TestOwnMailAudienceDoor(unittest.TestCase):
         item = {
             "audiences": ["mail:colleague-oid", "mail:reader-oid"],
             "markings": [],
+            "mail_handle_groups": [["email://msg-ok"], ["email://msg-private"]],
         }
         may_read = lambda a: a == "mail:reader-oid"
         self.assertFalse(

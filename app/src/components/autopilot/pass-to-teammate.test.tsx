@@ -41,6 +41,11 @@ describe("PassToTeammate and HandedBanner", () => {
     expect(apiMocks.getAutopilotColleagues).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByTestId("item-pass-btn"));
+    const popover = screen.getByTestId("item-pass-popover");
+    expect(popover.className).toContain("bg-[var(--w-canvas)]");
+    expect(popover.className).toContain("border-[var(--w-line-2)]");
+    expect(popover.className).toContain("shadow-[var(--w-shadow-2)]");
+    expect(popover.className).not.toContain("bg-[var(--w-surface)]");
     expect(await screen.findByTestId("item-pass-person-k_alex")).toBeInTheDocument();
 
     await userEvent.type(screen.getByTestId("item-pass-note"), "Check delivery date");

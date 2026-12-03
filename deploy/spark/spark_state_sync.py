@@ -67,7 +67,10 @@ DENY = re.compile(
     r"(^|/)("
     r"app-sessions[^/]*|console-ticket-audit[^/]*|known-readers[^/]*|[^/]*\.env|"
     r"[^/]*(secret|token|credential|passw)[^/]*|[^/]*\.(pem|key)|id_(rsa|ed25519|ecdsa)[^/]*|"
-    r"logs|page-cache|work-[0-9T]+|delta-[0-9T]+\.sqlite[^/]*|[^/]*\.new|[^/]*\.tmp|"
+    r"logs|page-cache|notify-wake|mailbox-locks|people_prep_cache\.json|"
+    r"work-[0-9T]+|delta-[0-9T]+\.sqlite[^/]*|\.store-facts-[^/]*|\.chunk-runs-[^/]*|"
+    r"[^/]*\.st-[0-9a-f]+\.sqlite|"
+    r"[^/]*\.new|[^/]*\.tmp|"
     r"[^/]*\.lock|[^/]*-(wal|shm|journal)|\.[^/]*\.vacuum\.tmp"
     r")(/|$)", re.I)
 BLOB_DIRS = re.compile(r"(^|/)(blobs|blobs\.nvme)(/|$)")
@@ -192,6 +195,8 @@ def seed_stream(state: Path, rel: str, host: str, dest: str) -> dict:
         got = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=8 * 3600)
     except subprocess.TimeoutExpired:
         return {"state": "failed", "error": "seed timeout"}
+    if got.returncode != 0 and not (state / rel).exists():
+        return {"state": "skipped", "why": "gone_since_listed"}
     return {"state": "ok" if got.returncode == 0 else "failed",
             **({} if got.returncode == 0 else {"error": (got.stderr or "")[-400:]})}
 
@@ -214,6 +219,10 @@ def remote_sizes(host: str, dest: str, rels: list[str]) -> dict[str, int]:
 def sync_wal(state: Path, rel: str, host: str, dest: str, wrapper: str) -> dict:
     code, msg = _run([RSYNC_BIN, str(state / rel), f"{host}:{dest}/{rel}", "--exe", REMOTE_RSYNC_BIN,
                       "--ssh", wrapper, "--wal-only", "-v"], timeout=6 * 3600)
+    if code != 0 and not (state / rel).exists():
+        # a transient store removed between the listing and its copy is skipped; a store still
+        # present that cannot be synced still fails
+        return {"state": "skipped", "why": "gone_since_listed"}
     sent = re.search(r"sent ([\d,]+) bytes, received ([\d,]+) bytes", msg)
     return {"state": "ok" if code == 0 else "failed", "code": code,
             "sent": int(sent.group(1).replace(",", "")) if sent else None,
@@ -233,6 +242,10 @@ def sync_rollback(state: Path, rel: str, host: str, dest: str, size: int, tmpdir
             dst.close(); src.close()
     except sqlite3.Error as exc:
         local.unlink(missing_ok=True)
+        if not (state / rel).exists():
+            # a work file removed between the listing and its copy (a projection's staged
+            # store): nothing to copy, said; any other error fails the sync
+            return {"state": "skipped", "why": "gone_since_listed"}
         return {"state": "failed", "error": f"backup: {exc}"}
     try:
         return sync_file_from(local, rel, host, dest)
@@ -247,18 +260,40 @@ def sync_file_from(local: Path, rel: str, host: str, dest: str) -> dict:
 
 
 def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
-    """The plain files in one rsync (relative paths kept)."""
+    """The plain files in one rsync (relative paths kept). A file removed between ``plan`` and
+    rsync (exit 24 vanished, or exit 23 with listed paths now absent) is pruned and retried once
+    so a live rotation does not fail the sync; any remaining error still fails."""
     if not rels:
         return {"state": "ok", "files": 0}
-    with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as f:
-        f.write("\n".join(rels) + "\n")
-        lst = f.name
-    try:
-        code, msg = _run(["rsync", "-t", "--compress", "--files-from", lst, "-e",
-                          shlex.join(ssh_base()), f"{state}/", f"{host}:{dest}/"], timeout=6 * 3600)
-    finally:
-        os.unlink(lst)
-    return {"state": "ok" if code == 0 else "failed", "files": len(rels),
+
+    def run_batch(batch: list[str]) -> tuple[int, str]:
+        with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as f:
+            f.write("\n".join(batch) + "\n")
+            lst = f.name
+        try:
+            return _run(["rsync", "-t", "--compress", "--files-from", lst, "-e",
+                         shlex.join(ssh_base()), f"{state}/", f"{host}:{dest}/"], timeout=6 * 3600)
+        finally:
+            os.unlink(lst)
+
+    current = list(rels)
+    code, msg = run_batch(current)
+    vanished = 0
+    if code == 24:
+        return {"state": "ok", "files": len(current), "vanished_warning": True}
+    if code == 23:
+        still = [r for r in current if (state / r).exists()]
+        vanished = len(current) - len(still)
+        if vanished > 0:
+            if not still:
+                return {"state": "ok", "files": 0, "vanished": vanished}
+            current = still
+            code, msg = run_batch(current)
+            if code == 24:
+                return {"state": "ok", "files": len(current), "vanished": vanished,
+                        "vanished_warning": True}
+    return {"state": "ok" if code == 0 else "failed", "files": len(current),
+            **({"vanished": vanished} if vanished else {}),
             **({} if code == 0 else {"error": msg})}
 
 
@@ -326,10 +361,16 @@ def main(argv: list[str] | None = None) -> int:
             files_job = pool.submit(sync_files, state, [r["rel"] for r in items if r["kind"] == "file"],
                                     a.host, a.dest)
             for res in pool.map(one, stores):
-                failed += res["state"] == "failed"
+                if res["state"] == "failed":
+                    failed += 1
+                    print(f"spark_state_sync[{a.host}] failed: {json.dumps(res)}",
+                          file=sys.stderr, flush=True)
                 print(json.dumps(res), flush=True)
             fr = files_job.result()
-            failed += fr["state"] == "failed"
+            if fr["state"] == "failed":
+                failed += 1
+                print(f"spark_state_sync[{a.host}] failed: {json.dumps({'rel': '<files>', **fr})}",
+                      file=sys.stderr, flush=True)
             print(json.dumps({"rel": "<files>", **fr}), flush=True)
     finally:
         for p in Path(wrapper_dir).iterdir():

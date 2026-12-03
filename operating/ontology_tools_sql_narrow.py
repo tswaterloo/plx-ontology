@@ -19,7 +19,9 @@ column with the index that serves it (``indexed``: read from the catalog, never 
 an OR of such conditions (all of them, else not narrowed); an AND holding one (its first).
 Anything else (NOT, a column compared with a column, a cast, a CTE named like a view, an
 unqualified column where the FROM has several items, a column alias list) is left alone:
-the statement runs as written. A replay of a past moment is never narrowed.
+the statement runs as written. A replay of a past moment is never narrowed. Neither is an
+item with an array condition the view itself reads by the column's index (migration 0051's
+LEAKPROOF text[] ``&&`` / ``@>``: ``Indexed.pushed``): the planner reads it by that index.
 
 ``mentions('<view>', '<words>')`` (the model's whole-text match, ``sql_narrow``): the words
 are made the word index's query (``comms_search.tsquery``, the one tokenizer of plx.search)
@@ -143,6 +145,10 @@ class Indexed:
     array: frozenset[tuple[str, str]]   # (view, column) with a GIN array index
     narrow: bool
     mentions: bool
+    # the text[] ``&&`` / ``@>`` of migration 0051 are there (``plx_ops``, LEAKPROOF, in the
+    # GIN array family): a view's own array condition then reads the column's index below
+    # the guard (``pushed``), with no lookup of ours
+    pushed: bool = False
 
 
 _CACHE: dict[str, tuple[float, Indexed]] = {}
@@ -174,7 +180,18 @@ def indexed(pg: Any, biz: str, guarded: str) -> Indexed:
         (f"{guarded}.narrow(text, text, text, text, timestamptz, timestamptz, text[])",
          f"{guarded}.narrow(text, text, text, text[], timestamptz, timestamptz, text[])",
          f"{guarded}.mentions(text, tsquery)")).fetchone()
-    got = Indexed(text, array, bool(have[0]), bool(have[1]))
+    # both operators LEAKPROOF and members of the GIN array family (``plx_ops``: first on the
+    # door's search path after the views, so a reader's text[] && / @> resolves to them)
+    (pushed,) = pg.execute(
+        "SELECT count(*) = 2 FROM pg_catalog.pg_amop ao "
+        "JOIN pg_catalog.pg_operator o ON o.oid = ao.amopopr "
+        "JOIN pg_catalog.pg_proc p ON p.oid = o.oprcode "
+        "JOIN pg_catalog.pg_opfamily f ON f.oid = ao.amopfamily "
+        "JOIN pg_catalog.pg_am am ON am.oid = ao.amopmethod "
+        "WHERE o.oprnamespace = to_regnamespace('plx_ops') AND o.oprname IN ('&&', '@>') "
+        "AND o.oprleft = 'text[]'::regtype AND o.oprright = 'text[]'::regtype "
+        "AND p.proleakproof AND f.opfname = 'array_ops' AND am.amname = 'gin'").fetchone()
+    got = Indexed(text, array, bool(have[0]), bool(have[1]), bool(pushed))
     with _CACHE_LOCK:
         _CACHE[guarded] = (now, got)
     return got
@@ -344,8 +361,10 @@ class _Scope:
             return None
         return item, col
 
-    def narrowed(self, lo: int, hi: int) -> Optional[tuple[_Item, str]]:
-        """(item, an expression of the handles holding every row ``[lo, hi)`` admits)."""
+    def narrowed(self, lo: int, hi: int) -> Optional[tuple[_Item, Optional[str], bool]]:
+        """(item, an expression of the handles holding every row ``[lo, hi)`` admits, whether
+        the view reads those rows by an index of its own: ``pushed``, then no expression is
+        needed and may be None)."""
         t = self.toks
         while hi - lo >= 2 and t[lo].text == "(" and t[lo].kind == "punct" \
                 and _close(t, lo) == hi - 1:
@@ -355,17 +374,19 @@ class _Scope:
             got = [self.narrowed(a, b) for a, b in ors]
             if any(g is None for g in got) or len({id(g[0]) for g in got}) != 1:
                 return None
-            return got[0][0], "(" + " || ".join(g[1] for g in got) + ")"
+            if all(g[2] for g in got):
+                return got[0][0], None, True
+            if any(g[1] is None for g in got):
+                return None
+            return got[0][0], "(" + " || ".join(g[1] for g in got) + ")", False
         ands = _split(t, lo, hi, "and")
         if len(ands) > 1:
-            for a, b in ands:
-                got = self.narrowed(a, b)
-                if got is not None:
-                    return got
-            return None
+            found = [g for g in (self.narrowed(a, b) for a, b in ands) if g is not None]
+            # an index read of the view's own bounds the AND; else its first lookup
+            return next((g for g in found if g[2]), found[0] if found else None)
         return self._atom(lo, hi)
 
-    def _atom(self, lo: int, hi: int) -> Optional[tuple[_Item, str]]:
+    def _atom(self, lo: int, hi: int) -> Optional[tuple[_Item, Optional[str], bool]]:
         t = self.toks
         for k in range(lo + 1, min(hi, lo + 4)):
             op = t[k].low if t[k].kind in ("word", "op") else None
@@ -384,20 +405,23 @@ class _Scope:
                 return None
             arr = _strings_array(t, *rest)
             if arr is None:
-                return None
-            return item, f"{call}'{op}', ARRAY[{', '.join(arr)}]::text[]{self._bounds(item)})"
+                # a value of another row (a lateral's ``e.customers && c.party_handles``): no
+                # lookup can be written for it, and the view reads it by its index all the same
+                return (item, None, True) if self.ix.pushed else None
+            return (item, f"{call}'{op}', ARRAY[{', '.join(arr)}]::text[]{self._bounds(item)})",
+                    self.ix.pushed)
         if (item.view, col) not in self.ix.text:
             return None
         sym = _TEXT_OPS[op]
         if hi - rest[0] == 1 and t[rest[0]].kind == "string":
-            return item, f"{call}'{sym}', {t[rest[0]].text}::text{self._bounds(item)})"
+            return item, f"{call}'{sym}', {t[rest[0]].text}::text{self._bounds(item)})", False
         # col ILIKE ANY (ARRAY['a', 'b'])
         if hi - rest[0] >= 6 and t[rest[0]].low == "any" and t[rest[0] + 1].text == "(" \
                 and _close(t, rest[0] + 1) == hi - 1:
             arr = _strings_array(t, rest[0] + 2, hi - 1)
             if arr:
                 return item, "(" + " || ".join(f"{call}'{sym}', {s}::text{self._bounds(item)})"
-                                               for s in arr) + ")"
+                                               for s in arr) + ")", False
         return None
 
 
@@ -467,10 +491,23 @@ def rewrite(sql: str, ix: Indexed, guarded: str, value: Any = None) -> str:
                 # among the handles of those before it, so a wide one after a narrow one
                 # reads only the narrow one's rows; the last read is every condition's
                 per_item: dict[int, tuple[_Item, list[str]]] = {}
+                pushed: set[int] = set()
                 for a, b in conds:
                     got = scope.narrowed(a, b)
                     if got is not None:
-                        per_item.setdefault(id(got[0]), (got[0], []))[1].append(got[1])
+                        exprs = per_item.setdefault(id(got[0]), (got[0], []))[1]
+                        if got[2]:
+                            pushed.add(id(got[0]))
+                        else:
+                            exprs.append(got[1])
+                # an item a condition of its own reads by its index below the guard
+                # (``Indexed.pushed``: a text[] && / @>) gets no lookup: the planner reads it
+                # by that index and checks the rest on those rows. Its lookups would read the
+                # same rows twice more (the table's candidates, then each through the guarded
+                # view): 12-03 replay, 1.6-4.8 s of lookups for statements whose own read took
+                # 0.1-0.25 s (a mailbox's 143k mails as one lookup's candidates)
+                for key in pushed:
+                    per_item.pop(key, None)
                 for item, exprs in per_item.values():
                     if value is None:
                         adds += [f"{item.name}.handle = ANY({e.replace(WITHIN, 'NULL')})"

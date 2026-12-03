@@ -24,6 +24,7 @@ import {
   X,
   Zap,
 } from "@/lib/icons";
+import { useAuth } from "@/components/auth";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/controls";
 import { DotGridCanvas, type DotGridEdge, type DotGridNode } from "@/components/ui/dot-grid-canvas";
@@ -52,6 +53,8 @@ import {
 import { cn } from "@/lib/cn";
 import { ApiError, plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
+import { isInternalMcTemplate, isWorkflowAdmin, prepareWorkflowTemplates } from "@/lib/workflow-templates";
 
 const LIVE = new Set(["queued", "running", "stopping"]);
 const INPUT =
@@ -356,12 +359,14 @@ type CreateMode = "plain" | "template" | "routine";
 function CreateWorkflowPanel({
   templates,
   routines,
+  showInternalMc = false,
   onCreated,
   composerRef,
   onDraftPreview,
 }: {
   templates: AssistWorkflowTemplate[];
   routines: AssistMinedRoutine[];
+  showInternalMc?: boolean;
   onCreated: (wf: AssistWorkflow) => void;
   composerRef?: React.RefObject<HTMLTextAreaElement | null>;
   onDraftPreview?: (spec: WorkflowPipelineSpec | null) => void;
@@ -566,9 +571,9 @@ function CreateWorkflowPanel({
             className="w-full resize-none rounded-lg border border-border-strong bg-bg px-3 py-2 text-[13.5px] leading-[1.55] text-fg placeholder:text-faint focus:border-accent focus:outline-none"
           />
 
-          {/* 4 Quick Petra Templates */}
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4" data-testid="quick-petra-templates">
-            {QUICK_PETRA_TEMPLATES.map((qt) => (
+          {/* Quick Templates */}
+          <div className={cn("grid grid-cols-1 gap-2 sm:grid-cols-2", showInternalMc ? "lg:grid-cols-4" : "lg:grid-cols-3")} data-testid="quick-petra-templates">
+            {QUICK_PETRA_TEMPLATES.filter((qt) => showInternalMc || qt.id !== "quick-mc-triage").map((qt) => (
               <button
                 key={qt.id}
                 type="button"
@@ -1432,6 +1437,18 @@ function WorkflowCard({
 /** The Workflows tab: compact composer + 4 quick Petra templates above a clean split of
  *  elevated workflow cards and the interactive 4-node DotGridCanvas pipeline preview. */
 export function AssistWorkflowsView() {
+  const auth = useAuth();
+  const me = auth.state.status === "signed-in" ? auth.state.me : null;
+  const [inViewAs, setInViewAs] = useState(false);
+  useEffect(() => {
+    setInViewAs(Boolean(viewingAs()));
+    return onViewingAs(() => setInViewAs(Boolean(viewingAs())));
+  }, []);
+  const effectiveViewer = useMemo(
+    () => (inViewAs ? { owner: false, ops_reader: false, roles: [] } : me),
+    [me, inViewAs],
+  );
+  const showInternalMc = isWorkflowAdmin(effectiveViewer);
   const {
     data,
     error,
@@ -1492,6 +1509,12 @@ export function AssistWorkflowsView() {
   );
 
   const workflows = useMemo(() => data?.workflows ?? [], [data?.workflows]);
+  const visibleTemplates = useMemo(
+    () => (inViewAs
+      ? (data?.templates ?? []).filter((t) => !isInternalMcTemplate(t))
+      : prepareWorkflowTemplates(data?.templates ?? [], effectiveViewer)),
+    [data?.templates, effectiveViewer, inViewAs],
+  );
   const activeWorkflow = useMemo(
     () => workflows.find((w) => w.workflow_id === selectedWorkflowId) ?? workflows[0] ?? null,
     [workflows, selectedWorkflowId],
@@ -1511,7 +1534,7 @@ export function AssistWorkflowsView() {
         runsCount: (activeWorkflow.runs ?? []).length,
       };
     }
-    const firstTpl = data?.templates?.[0];
+    const firstTpl = visibleTemplates[0];
     if (firstTpl) {
       return {
         id: `tpl:${firstTpl.template_id}`,
@@ -1533,7 +1556,7 @@ export function AssistWorkflowsView() {
       trigger: fallback.trigger,
       instruction: fallback.prompt,
     };
-  }, [activeWorkflow, data?.templates, draftSpec]);
+  }, [activeWorkflow, visibleTemplates, draftSpec]);
 
   const pipelineGraph = useMemo(
     () => (canvasSpec ? buildWorkflowPipelineGraph(canvasSpec) : { nodes: [], edges: [] }),
@@ -1605,10 +1628,11 @@ export function AssistWorkflowsView() {
         </div>
       )}
 
-      {/* Top Compact Composer + 4 Quick Petra Templates */}
+      {/* Top Compact Composer + Quick Templates */}
       <CreateWorkflowPanel
-        templates={data?.templates ?? []}
+        templates={visibleTemplates}
         routines={data?.routines ?? []}
+        showInternalMc={showInternalMc}
         onCreated={handleCreated}
         composerRef={composerRef}
         onDraftPreview={(spec) => {

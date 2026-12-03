@@ -31,7 +31,7 @@ from .answers import (
     visible_understanding, without_tests
 )
 
-from .backend_common import KEPT_LATE_PAGE, MEMORY_DECIDE_SECONDS, RESUME_HOST_CHECKS
+from .backend_common import KEPT_LATE_PAGE, MEMORY_DECIDE_SECONDS
 from .backend_run import _keep_found
 
 
@@ -213,27 +213,35 @@ class AskMixin:
         return mark if isinstance(mark, str) and mark else None
 
     def ask_withheld(self, reader: Reader, handles: list[str], *,
-                     sql_door_mark: Optional[str] = None) -> Optional[str]:
-        """Why a kept answer is not shown to this reader now: a source it cites that the
-        read policy withholds from them (``feedback_grant``); raises when undecidable. A
-        captured mail original or SharePoint file (``HOST_READ_SCHEMES``) the store leaves
-        to the reader's host is read through that host again (their mailbox and site
-        access now); a host that does not open it, or no host, withholds the turn.
+                     answer: Optional[Mapping[str, Any]] = None,
+                     rechecked: Optional[list[str]] = None,
+                     budget: Any = None) -> Optional[str]:
+        """Why a kept answer is not shown to this reader now (one plain line,
+        ``ask_reopen.REASONS``), or None; raises when undecidable. A source it cites that
+        the read policy withholds from them (``feedback_grant``) withholds it. A captured
+        mail original or SharePoint file (``HOST_READ_SCHEMES``) the store leaves to the
+        reader's host is read through that host again (their mailbox and site access now),
+        every one of them; a host that does not open it, or no host, withholds the turn.
 
-        Ephemeral ``sql://`` query-result handles (produced by ``plx.sql`` over the reader's
-        permission-scoped views) are not ontology L1 records; they stay open if and only if
-        the saved permission ``sql_door_mark`` still matches the reader's live door mark."""
+        A query result it cites (``sql://``, plx.sql over the reader's door) opens as it is
+        while the door mark it was read under is the reader's live one, and is otherwise
+        read again through their door now (``ask_reopen.check``: ``answer`` is the kept
+        answer, its cited tables and ``_door_mark``); each result so re-checked is added to
+        ``rechecked``. ``budget`` (``ask_reopen.Budget``): the page request's time for
+        re-reads and host re-opens; what it leaves undecided withholds (``UNDECIDED``)."""
         if not handles:
             return None
+        from . import ask_reopen
+        budget = budget or ask_reopen.Budget()
         sql_handles = [h for h in handles if h.startswith("sql://")]
         other_handles = [h for h in handles if not h.startswith("sql://")]
         if sql_handles:
-            import hmac
-            if not isinstance(sql_door_mark, str) or not sql_door_mark:
-                return "withheld"
-            current = self._ask_door_mark(reader)
-            if not current or not hmac.compare_digest(sql_door_mark, current):
-                return "withheld"
+            why, again = ask_reopen.check(self, reader, answer or {}, sql_handles,
+                                          self._ask_door_mark(reader), budget)
+            if why:
+                return why
+            if rechecked is not None:
+                rechecked.extend(again)
         if not other_handles:
             return None
         from operator_api.workspace.object_workspace import ITEM_REFUSED
@@ -247,12 +255,13 @@ class AskMixin:
                     and marker.get("reason") in (ITEM_REFUSED, "item_refused")):
                 hosted.append(handle)
                 continue
-            return "withheld"
-        if len(hosted) > RESUME_HOST_CHECKS:
-            return "withheld"      # too many to re-read: not decided, so not shown
+            return ask_reopen.SOURCE_CLOSED
         for handle in hosted:
-            if not self._host_opens(reader, handle):
-                return "withheld"
+            opened = ask_reopen.host_opens(self, reader, handle, budget)
+            if opened is None:
+                return ask_reopen.UNDECIDED
+            if not opened:
+                return ask_reopen.SOURCE_CLOSED
         return None
 
     def _host_opens(self, reader: Reader, handle: str) -> bool:

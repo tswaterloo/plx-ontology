@@ -270,6 +270,17 @@ describe("Assist & Home Needs You usability: clean titles, Why + Chain of Custod
     expect(itemTitle(fromTodo)).toBe("Confirm carton count on PO100412");
     expect(rowOf({ item: fromTodo }, "task").title).toBe("Confirm carton count on PO100412");
 
+    // Card title/summary record takes precedence over an older record code in the email thread subject
+    const poMismatch = makeItem({
+      item_id: "po-chip-precedence",
+      kind: "todo",
+      subject: "RE: M10 Shipment PO 1380",
+      summary: "You said: deliver PO 1381 with this order on Monday",
+      body: "",
+      facts: [],
+    });
+    expect(rowOf({ item: poMismatch }, "task").record).toBe("PO 1381");
+
     const fromHappened = makeItem({
       item_id: "hap-synth",
       subject: "Prepared for you:",

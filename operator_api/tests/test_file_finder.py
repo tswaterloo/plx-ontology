@@ -221,20 +221,48 @@ class Finder(unittest.TestCase):
         self.assertIn("Lot 9982 Ceramide COA", got["items"][0]["context"])
         self.assertIn("qa@supplier-b.example", got["items"][0]["context"])
 
+    def test_search_excludes_system_and_instrument_artifacts_and_ranks_dated_mail_above_old_sp(self) -> None:
+        m_coa = mail(1, D1, "Glycerin COA 2026.pdf", None)
+        s_old_coa = sp(2, "Glycerin COA 2020.pdf", "2020-04-01T10:00:00+00:00")
+        s_ts = (file_finder.SHAREPOINT, "sharepoint://drive/item3@%22v1%22",
+                "resync-coa.ts", "application/octet-stream", 500, "2026-12-01T10:00:00+00:00",
+                "/Documents/plx-customer-portal/portal/tmp/resync-coa.ts", None)
+        s_opus = (file_finder.SHAREPOINT, "sharepoint://drive/item4@%22v1%22",
+                  "Glycerin COA Lot 1.0", "application/octet-stream", 9000, "2026-12-01T10:00:00+00:00",
+                  "/Bruker/OPUS_8.2.28/DATA/MEAS/Glycerin COA Lot 1.0", None)
+        s_log = (file_finder.SHAREPOINT, "sharepoint://drive/item5@%22v1%22",
+                 "coa_sync.log", "application/octet-stream", 800, "2026-12-01T10:00:00+00:00",
+                 "/Documents/plx-customer-portal/tmp/sync_logs/coa_sync.log", None)
+        s_personal = (file_finder.SHAREPOINT, "sharepoint://drive/item6@%22v1%22",
+                      "Glycerin COA Receipt.pdf", "application/pdf", 900, "2026-12-01T10:00:00+00:00",
+                      "/Personal/_Archive/Glycerin COA Receipt.pdf", None)
+        s_email_png = (file_finder.SHAREPOINT, "sharepoint://drive/item7@%22v1%22",
+                       "Glycerin_COA_Email.png", "image/png", 1200, "2026-12-01T10:00:00+00:00",
+                       "/Quote Examples/Glycerin_COA_Email.png", None)
+        self.rows = [s_old_coa, m_coa, s_ts, s_opus, s_log, s_personal, s_email_png]
+        self.allowed = {ALICE[1]: {r[1] for r in self.rows}}
+        self.days = {m_coa[1].split("#", 1)[0]: "2026-11-30T15:00:00+00:00"}
+        got = self.files(ALICE, q="glycerin coa")
+        self.assertEqual([i["name"] for i in got["items"]],
+                         ["Glycerin COA 2026.pdf", "Glycerin COA 2020.pdf"])
+        self.assertEqual(got["items"][0]["at"], "2026-11-30T15:00:00+00:00")
+
     def test_files_linked_to_a_record(self) -> None:
         # only the record's evidence (record_evidence): a file that only mentions it (a
-        # screenshot citing a number two suppliers' orders carry) or a sync log is not its
-        # file; the list says how many were left out, never silently
+        # screenshot citing a number two suppliers' orders carry) or a non-mirror system file
+        # is not its file; the list says how many were left out, never silently. Internal
+        # mirror .log dumps (po_gold_mirror_*.log / po_mirror_*.log) are excluded up front.
         self.rows = [mail(1, D1, "PO5563 confirmation.pdf", "2026-11-20T10:00:00+00:00"),
                      sp(2, "po_mirror_1105.log", "2026-11-05T10:00:00+00:00"),
-                     sp(3, "forecast.png", "2026-11-03T10:00:00+00:00")]
+                     sp(3, "forecast.png", "2026-11-03T10:00:00+00:00"),
+                     sp(4, "config.json", "2026-11-04T10:00:00+00:00")]
         self.allowed = {ALICE[1]: {r[1] for r in self.rows}}
         judged = []
 
         def evidence(record, handles):
             judged.append((record, sorted(handles)))
-            return {self.rows[0][1]: {"shown": "evidence"}, self.rows[1][1]: {"shown": "left_out"},
-                    self.rows[2][1]: {"shown": "possible"}}
+            return {self.rows[0][1]: {"shown": "evidence"}, self.rows[2][1]: {"shown": "possible"},
+                    self.rows[3][1]: {"shown": "left_out"}}
         self.backend.file_evidence = evidence
         got = self.files(ALICE, record="api://public.app_purchase_order/x")
         self.assertEqual([i["name"] for i in got["items"]], ["PO5563 confirmation.pdf"])
@@ -245,8 +273,8 @@ class Finder(unittest.TestCase):
         got = self.files(ALICE, record="api://public.app_purchase_order/x")
         self.assertEqual([i["name"] for i in got["items"]], ["PO5563 confirmation.pdf"])
         self.assertIsNone(got["why"])
-        self.assertEqual(judged[0], ("api://public.app_purchase_order/x",
-                                     sorted(r[1] for r in self.rows)))
+        expected_judged = sorted(r[1] for r in (self.rows[0], self.rows[2], self.rows[3]))
+        self.assertEqual(judged[0], ("api://public.app_purchase_order/x", expected_judged))
         sql, params = self.asked[-1]
         self.assertIn("a.records && ", sql)
         self.assertEqual(params["record"], "api://public.app_purchase_order/x")
@@ -254,6 +282,34 @@ class Finder(unittest.TestCase):
         self.backend.file_evidence = lambda record, handles: {}
         file_finder._KEPT.clear()
         self.assertEqual(self.files(ALICE, record="api://public.app_purchase_order/x")["items"], [])
+
+    def test_for_record_excludes_mirror_logs_and_resolves_object_id(self) -> None:
+        mirror_1 = (file_finder.SHAREPOINT, "sharepoint://drive/m1@v1",
+                    "po_gold_mirror_20261105_164345.log", "text/plain", 400,
+                    "2026-11-05T16:43:45+00:00",
+                    "/Documents/plx-customer-portal/tmp/sync_logs/po_gold_mirror_20261105_164345.log",
+                    None)
+        mirror_2 = (file_finder.SHAREPOINT, "sharepoint://drive/m2@v1",
+                    "gold_etl_20261106_020002.log", "text/plain", 500,
+                    "2026-11-06T02:00:02+00:00",
+                    "/Documents/plx-customer-portal/tmp/sync_logs/gold_etl_20261106_020002.log",
+                    None)
+        self.rows = [mirror_1, mirror_2]
+        self.allowed = {ALICE[1]: {mirror_1[1], mirror_2[1]}}
+        called = []
+
+        def evidence(record, handles):
+            called.append((record, list(handles)))
+            return {}
+        self.backend.file_evidence = evidence
+        oid = 'PurchaseOrder:portal.app_purchase_order:{"id":"synth-po-5482"}'
+        got = self.files(ALICE, record=oid)
+        self.assertEqual(got["items"], [])
+        self.assertIsNone(got["why"])
+        self.assertEqual(called, [(oid, [])])
+        sql, params = self.asked[-1]
+        self.assertIn("object_ids @> ARRAY[%(record)s]::text[]", sql)
+        self.assertEqual(params["record"], oid)
 
 
 class Original(unittest.TestCase):

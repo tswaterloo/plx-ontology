@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 from operating import objective_runner, proactive_engine
 from operating import proactive_engine_inbox
 from operator_api import backend as be
-from operator_api import backend_common
+from operator_api import ask_reopen
 from operator_api import models as m
 from operator_api.server import main as serve_main
 from operator_api.workspace import case_console
@@ -1686,7 +1686,7 @@ class LateWhileTheCheckReruns(unittest.TestCase):
 class ResumedAskHostSources(unittest.TestCase):
     """On resume a captured mail original or SharePoint file the
     store leaves to the reader's host (``item_refused``) was counted as open. It is read
-    through the reader's host again; refused there, no host, or too many: withheld."""
+    through the reader's host again, every one; refused there or no host: withheld."""
 
     MAIL, FILE = "original://mail/m1@1", "sharepoint://site/doc1@1"
 
@@ -1719,14 +1719,16 @@ class ResumedAskHostSources(unittest.TestCase):
         fake, reads = self.backend({self.MAIL, self.FILE})
         self.assertIsNone(fake.ask_withheld(reader, ["bc://x/p1@1", self.MAIL, self.FILE]))
         self.assertEqual(reads, [self.MAIL, self.FILE])
+        closed = ask_reopen.SOURCE_CLOSED
         fake, _ = self.backend({self.MAIL})        # the site access was revoked
-        self.assertEqual(fake.ask_withheld(reader, [self.MAIL, self.FILE]), "withheld")
+        self.assertEqual(fake.ask_withheld(reader, [self.MAIL, self.FILE]), closed)
         fake, _ = self.backend({self.MAIL, self.FILE}, serves=False)   # no host
-        self.assertEqual(fake.ask_withheld(reader, [self.MAIL]), "withheld")
-        many = [f"sharepoint://site/d{i}@1" for i in range(backend_common.RESUME_HOST_CHECKS + 1)]
+        self.assertEqual(fake.ask_withheld(reader, [self.MAIL]), closed)
+        # every one is read again: no count past which a turn is withheld unread
+        many = [f"sharepoint://site/d{i}@1" for i in range(60)]
         fake, reads = self.backend(set(many))
-        self.assertEqual(fake.ask_withheld(reader, many), "withheld")
-        self.assertEqual(reads, [])
+        self.assertIsNone(fake.ask_withheld(reader, many))
+        self.assertEqual(reads, many)
 
 
 class OrdersAtRiskTests(unittest.TestCase):

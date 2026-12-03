@@ -702,19 +702,29 @@ class MeetingHandleResolutionTests(unittest.TestCase):
     def test_json_object_id_falls_back_to_prefix_when_object_versions_misses(self):
         json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkXYZ==","mailbox":"mbx-2"}'
         stored_handle = "calendar-event://mbx-2/AAMkXYZ%3D%3D@g2-9"
+        seen_sqls = []
 
         class _PrefixPg(_FakePg):
             def execute(self, sql: str, params=None):
                 low = " ".join(sql.lower().split())
+                seen_sqls.append(low)
                 if "from ontology.object_versions" in low and "where object_id =" in low:
                     return _FakeResult([])
-                if "from ontology.object_versions" in low and "where l1_handle like" in low:
+                if "from ontology.object_versions" in low and "l1_handle >= %s and l1_handle < %s" in low:
                     return _FakeResult([(stored_handle,)])
                 return super().execute(sql, params)
 
         pg = _PrefixPg(reader_mailboxes={"alice"}, reader_chats=set())
         resolved = mbd._resolve_subject_handle(pg, "CalendarEvent", json_oid, "biz")
         self.assertEqual(resolved, stored_handle)
+        self.assertFalse(any(" like " in s for s in seen_sqls), "must use B-tree range scan, never LIKE")
+
+        # Double-prefixed ported context string also normalizes cleanly
+        double_oid = f"CalendarEvent: {json_oid}"
+        self.assertEqual(
+            mbd._calendar_event_handle_prefix(double_oid),
+            "calendar-event://mbx-2/AAMkXYZ%3D%3D@",
+        )
 
     def test_json_object_id_matches_guarded_meetings_view_and_fails_closed(self):
         json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkZZZ==","mailbox":"mbx-3"}'
@@ -727,7 +737,7 @@ class MeetingHandleResolutionTests(unittest.TestCase):
                     return _FakeResult([])
                 if "from biz_person.meetings where handle =" in low:
                     return _FakeResult([])
-                if "from biz_person.meetings where handle like" in low:
+                if "from biz_person.meetings where handle >= %(lo)s and handle < %(hi)s" in low:
                     if "alice" not in self.reader_mailboxes:
                         return _FakeResult([])
                     return _FakeResult([(

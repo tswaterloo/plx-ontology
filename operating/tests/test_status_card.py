@@ -353,10 +353,11 @@ class FixtureCardTest(unittest.TestCase):
             # FileMaker copy carried are not stated; its own empty need date still is
             self.assertEqual([b["title"] for b in card["blockers"]],
                              ["No expected date recorded"], tier)
-            # its undecided purchase order step is stated as not established, and the walk
-            # stops there: a staging record alone carries no later step
+            # its Portal staging status (REVISED) is issued, not undecided, so the staging
+            # unknown stands and the walk stops there: a staging record alone carries no
+            # later step
             self.assertEqual(len([u for u in card["unknowns"] if u["text"].startswith(
-                "Whether the purchase order step is done")]), 1, tier)
+                "This record was created in the Portal's staging data")]), 1, tier)
             self.assertNotIn("FileMaker", " ".join(b["why"] for b in card["blockers"]))
             if tier == "contradicted":
                 self.assertIsNone(card["copies"])

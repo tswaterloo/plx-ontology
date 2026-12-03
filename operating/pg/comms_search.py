@@ -102,14 +102,18 @@ def stem_tsquery(stems: Any) -> str | None:
 
 
 def instant(text: str | None, *, end: bool = False) -> dt.datetime | None:
-    """A ``since`` / ``until`` bound: a day (``until``: the whole day) or an instant."""
+    """A ``since`` / ``until`` bound: a day (``until``: the whole day) or an instant. A day
+    is the company's day (``business_views.BUSINESS_TZ``), midnight to midnight there, never
+    UTC's: "yesterday" asked in the evening is the day the people lived."""
     if text is None:
         return None
     try:
         if len(text) == 10:
+            from zoneinfo import ZoneInfo
+            from operating.pg.business_views import BUSINESS_TZ
             day = dt.date.fromisoformat(text)
             at = dt.datetime.combine(day + dt.timedelta(days=1 if end else 0), dt.time(),
-                                     tzinfo=dt.timezone.utc)
+                                     tzinfo=ZoneInfo(BUSINESS_TZ))
             return at
         got = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
@@ -144,24 +148,80 @@ def party(value: str, pg: Any, biz: str) -> Party:
                            "object id")
 
 
+_PRESENT_SQL = ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)")
+_TEAMS_MEMBERS = ["members", "addresses", "domains", "chat_topic"]
+_TEAMS_MEMBERS_SQL = ("SELECT count(*) FROM information_schema.columns WHERE table_schema = %s "
+                      "AND table_name = 'teams_messages' AND column_name = ANY(%s)")
+
+
+def _present(rows: Any, opening: bool = False) -> list[str]:
+    names = {r[0] for r in rows}
+    return [v for v in VIEWS if v in names and not (opening and v in SEARCH_ONLY)]
+
+
 def present(pg: Any, guarded: str, *, opening: bool = False) -> list[str]:
     """The comms views this schema serves (``opening``: those ``open`` reads)."""
-    rows = pg.execute("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
-                      "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)",
-                      (guarded, list(VIEWS))).fetchall()
-    return [v for v in VIEWS if v in {r[0] for r in rows}
-            and not (opening and v in SEARCH_ONLY)]
+    return _present(pg.execute(_PRESENT_SQL, (guarded, list(VIEWS))).fetchall(), opening)
 
 
 def teams_members_ready(pg: Any, schema: str) -> bool:
     """Whether ``schema.teams_messages`` carries the conversation member columns
     (``members``, ``addresses``, ``domains``, ``chat_topic``): safe before and after the
     Teams members train swaps."""
-    row = pg.execute(
-        "SELECT count(*) FROM information_schema.columns WHERE table_schema = %s "
-        "AND table_name = 'teams_messages' AND column_name = ANY(%s)",
-        (schema, ["members", "addresses", "domains", "chat_topic"])).fetchone()
+    row = pg.execute(_TEAMS_MEMBERS_SQL, (schema, _TEAMS_MEMBERS)).fetchone()
     return bool(row and int(row[0]) == 4)
+
+
+def together(pg: Any, statements: Sequence[tuple[str, Sequence[Any]]],
+             every: frozenset[int] = frozenset()) -> list[Any]:
+    """The first row of each ``(sql, params)`` (all its rows for an index in ``every``),
+    the statements sent at once and answered in one round trip (psycopg's pipeline) on
+    ``pg`` (inside its transaction): the comms reads run on the standby across a link of
+    40-90 ms a round trip (12-03), where a search's ~15 small statements one after the
+    other (catalog facts, the planner's estimates) took 0.6-1.3 s of a pass before its one
+    read. The same statements, the same answers, in order; a connection without a
+    pipeline sends them one by one."""
+    if not statements:
+        return []
+    pipeline = getattr(pg, "pipeline", None)
+    if not callable(pipeline) or not callable(getattr(pg, "cursor", None)) \
+            or not _pipelines():
+        return [(lambda got: got.fetchall() if at in every else got.fetchone())(
+            pg.execute(sql, tuple(params))) for at, (sql, params) in enumerate(statements)]
+    with pipeline() as line:
+        cursors = []
+        for sql, params in statements:
+            cursor = pg.cursor()
+            cursor.execute(sql, tuple(params))
+            cursors.append(cursor)
+        line.sync()
+        return [cursor.fetchall() if at in every else cursor.fetchone()
+                for at, cursor in enumerate(cursors)]
+
+
+def _pipelines() -> bool:
+    import psycopg
+    return bool(psycopg.Pipeline.is_supported())
+
+
+def served(pg: Any, guarded: str, *, opening: bool = False, words: bool = True
+           ) -> tuple[list[str], dict[str, dict[str, Any]], bool]:
+    """(``present``, ``sidecar`` when ``words`` else {}, ``teams_members_ready``) of
+    ``guarded``, read in two round trips (``together``) instead of five: the same
+    statements as each alone."""
+    from operating.pg import comm_text
+    first = [(_PRESENT_SQL, (guarded, list(VIEWS))),
+             (_TEAMS_MEMBERS_SQL, (guarded, _TEAMS_MEMBERS))]
+    if words:
+        first.append((comm_text.STATE_EXISTS_SQL, ()))
+    got = together(pg, first, every=frozenset({0}))
+    views = _present(got[0], opening)
+    tm = bool(got[1] and int(got[1][0]) == 4)
+    side: dict[str, dict[str, Any]] = {}
+    if words and got[2][0] is not None:
+        side = _side_of(comm_text.state_rows(pg.execute(comm_text.STATE_SQL).fetchall()))
+    return views, side, tm
 
 
 # rows of one table (its newest, in the dates) whose reader's rows are walked newest first
@@ -213,12 +273,23 @@ def walk_rows(pg: Any, q: str | None, common_chunks: int | None = None) -> int:
         common_chunks = COMMON_CHUNKS
     if q is None or common_chunks <= 0:
         return WALK_ROWS
-    plan = pg.execute("EXPLAIN (FORMAT JSON) SELECT 1 FROM ontology.chunk_words w WHERE "
-                      "w.words @@ %s::tsquery", (q,)).fetchone()[0]
+    return _walk(_plan_of(pg.execute(*_walk_estimate(q)).fetchone()[0]), common_chunks)
+
+
+def _walk_estimate(q: str) -> tuple[str, tuple[Any, ...]]:
+    return ("EXPLAIN (FORMAT JSON) SELECT 1 FROM ontology.chunk_words w WHERE "
+            "w.words @@ %s::tsquery", (q,))
+
+
+def _walk(rows: int, common_chunks: int) -> int:
+    return WALK_ROWS if rows >= common_chunks else 1
+
+
+def _plan_of(plan: Any) -> int:
     if isinstance(plan, str):
         import json
         plan = json.loads(plan)
-    return WALK_ROWS if plan[0]["Plan"]["Plan Rows"] >= common_chunks else 1
+    return int(plan[0]["Plan"]["Plan Rows"])
 
 
 # a view's header tier, or the text tier of a view whose text sits in the sidecar, is read
@@ -233,11 +304,7 @@ COMMON_MESSAGES = 50000
 
 
 def _plan_rows(pg: Any, sql: str, params: Sequence[Any]) -> int:
-    plan = pg.execute("EXPLAIN (FORMAT JSON) " + sql, tuple(params)).fetchone()[0]
-    if isinstance(plan, str):
-        import json
-        plan = json.loads(plan)
-    return int(plan[0]["Plan"]["Plan Rows"])
+    return _plan_of(pg.execute("EXPLAIN (FORMAT JSON) " + sql, tuple(params)).fetchone()[0])
 
 
 def direct_reads(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, Any],
@@ -251,27 +318,54 @@ def direct_reads(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str
     Row-level security on, the estimates are the whole table's, as with it off: ``whole``
     (view -> the relation of its dates, ``operating.pg.rls.dates_views``) and ``words_rows``
     (the function estimating a header word match, ``operating.pg.rls.words_rows``)."""
-    if q is None or COMMON_MESSAGES <= 0:
-        return frozenset()
+    return reads_plan(pg, q, views, side, biz=biz, whole=whole, words_rows=words_rows,
+                      walk=False)[0]
+
+
+def reads_plan(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, Any],
+               *, biz: str, whole: Mapping[str, str] | None = None,
+               words_rows: str | None = None, walk: bool = True
+               ) -> tuple[frozenset[tuple[str, int]], int]:
+    """(``direct_reads``, ``walk_rows``) of one pass: every planner estimate they read sent
+    at once (``together``: one round trip, where they were 4-7 one after the other)."""
+    asked: list[tuple[str, tuple[Any, ...]]] = []
+    kinds: list[tuple[str, str, bool]] = []   # (what, view, explained)
+    if q is not None and COMMON_MESSAGES > 0:
+        for view in views:
+            if view in SEARCH_ONLY:
+                continue
+            if words_rows:
+                asked.append((f"SELECT {words_rows}(%s, %s::tsquery)", (view, q)))
+            else:
+                asked.append((f"EXPLAIN (FORMAT JSON) SELECT 1 FROM {biz}.{view} b "
+                              "WHERE b.words @@ %s::tsquery", (q,)))
+            kinds.append(("header", view, not words_rows))
+            if view in side:
+                when = VIEWS[view][1]
+                asked.append(("EXPLAIN (FORMAT JSON) SELECT 1 FROM biz.comm_text t WHERE "
+                              "t.view = %s AND t.tsv @@ %s::tsquery", (view, q)))
+                kinds.append(("text", view, True))
+                asked.append((f"EXPLAIN (FORMAT JSON) SELECT 1 FROM "
+                              f"{(whole or {}).get(view) or f'{biz}.{view}'} b "
+                              f"WHERE b.{when} < %s::timestamptz", (side[view][f"cov_{view}"],)))
+                kinds.append(("older", view, True))
+    walked = walk and q is not None and COMMON_CHUNKS > 0
+    if walked:
+        asked.append(_walk_estimate(q))
+        kinds.append(("walk", "", True))
+    got = together(pg, asked)
+    rows: dict[tuple[str, str], int] = {}
+    for (what, view, explained), row in zip(kinds, got):
+        rows[(what, view)] = _plan_of(row[0]) if explained else int(row[0])
     out: set[tuple[str, int]] = set()
-    for view in views:
-        if view in SEARCH_ONLY:
-            continue
-        header = (int(pg.execute(f"SELECT {words_rows}(%s, %s::tsquery)", (view, q)
-                                 ).fetchone()[0]) if words_rows else _plan_rows(
-            pg, f"SELECT 1 FROM {biz}.{view} b WHERE b.words @@ %s::tsquery", (q,)))
-        if header < COMMON_MESSAGES:
+    for (what, view), n in rows.items():
+        if what == "header" and n < COMMON_MESSAGES:
             out.add((view, 1))
-        if view in side:
-            when = VIEWS[view][1]
-            text = _plan_rows(pg, "SELECT 1 FROM biz.comm_text t WHERE t.view = %s AND "
-                              "t.tsv @@ %s::tsquery", (view, q))
-            older = _plan_rows(pg, f"SELECT 1 FROM {(whole or {}).get(view) or f'{biz}.{view}'}"
-                               f" b WHERE b.{when} < %s::timestamptz",
-                               (side[view][f"cov_{view}"],))
-            if text + older < COMMON_MESSAGES:
-                out.add((view, 0))
-    return frozenset(out)
+        if what == "text" and n + rows[("older", view)] < COMMON_MESSAGES:
+            out.add((view, 0))
+    steps = (_walk(rows[("walk", "")], COMMON_CHUNKS) if walked
+             else walk_rows(pg, q) if walk else WALK_ROWS)
+    return frozenset(out), steps
 
 
 # the views the comms text sidecar (``biz.comm_text``, migration 0074, ``comm_text``) serves
@@ -284,7 +378,10 @@ def sidecar(pg: Any) -> dict[str, dict[str, Any]]:
     past it are read the old way). Empty: none built (migration 0074 or a first build not
     yet there), and the search reads as before."""
     from operating.pg import comm_text
-    got = comm_text.state(pg)
+    return _side_of(comm_text.state(pg))
+
+
+def _side_of(got: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     return {v: {f"cov_{v}": st["covered_from"], f"mark_{v}": st["built_field_id"]}
             for v, st in got.items() if v in SIDE_VIEWS}
 
@@ -309,6 +406,12 @@ def _side_pieces(view: str, biz: str, when: str, ops: Sequence[tuple[str, str]],
     # the window starts at or after it
     below = ("true" if not any(name == "since" for _, name in ops)
              else f"%(since)s::timestamptz < {cov}::timestamptz")
+    # one field's own chunks checked for every word, by the field (``ts_match_vq`` is ``@@``
+    # in a form the word index cannot serve): with the index the planner read its whole
+    # match again for each field (a prefix stem query: 1.3-1.7 s a read, 58 fields: 75 s)
+    field_has = ("(SELECT 1 FROM ontology.text_chunks c JOIN ontology.chunk_words w ON "
+                 "w.chunk_id = c.chunk_id WHERE c.field_id = {f} AND "
+                 "ts_match_vq(w.words, %(q)s::tsquery) LIMIT 1) IS NOT NULL")
     match = (
         f"SELECT b.handle FROM ("
         f"SELECT DISTINCT t.handle, t.at AS {when} FROM biz.comm_text t JOIN "
@@ -316,22 +419,27 @@ def _side_pieces(view: str, biz: str, when: str, ops: Sequence[tuple[str, str]],
         f"WHERE t.view = '{view}' AND t.whole AND "
         f"t.tsv @@ %(q)s::tsquery AND t.at >= {cov}{on_t} "
         # a field held in pieces (migration 0075): read the old way, so words that sit in two
-        # pieces still match (a piece's own vector would miss them)
-        f"UNION ALL SELECT b.handle, b.{when} FROM biz.comm_text t JOIN "
-        f"ontology.text_fields fd ON fd.field_id = t.field_id AND fd.markings = '[]' AND "
-        f"NOT t.whole JOIN {biz}.{view} b ON b.handle = t.handle WHERE t.view = '{view}' "
-        f"AND t.part = 0 AND b.{when} >= {cov}{on_b} AND EXISTS (SELECT 1 FROM "
-        "ontology.text_chunks c JOIN ontology.chunk_words w ON w.chunk_id = c.chunk_id "
-        "WHERE c.field_id = fd.field_id AND w.words @@ %(q)s::tsquery) "
-        f"UNION ALL SELECT b.handle, b.{when} FROM ontology.text_fields fd JOIN {biz}.{view} b "
-        f"ON b.handle = fd.version_handle AND b.object_ids[1] = fd.object_id WHERE "
-        f"fd.field_id > {mark} AND fd.markings = '[]' AND b.{when} >= {cov}{on_b} AND NOT "
-        "EXISTS (SELECT 1 FROM biz.comm_text t2 WHERE t2.handle = b.handle AND t2.field_id = "
-        "fd.field_id) AND EXISTS "
-        "(SELECT 1 FROM ontology.text_chunks c JOIN ontology.chunk_words w ON w.chunk_id = "
-        "c.chunk_id WHERE c.field_id = fd.field_id AND w.words @@ %(q)s::tsquery) "
-        f"UNION ALL SELECT b.handle, b.{when} "
-        + old.format(src=words_from) + f" AND {below} AND b.{when} < {cov}{on_b}"
+        # pieces still match (a piece's own vector would miss them); the fields first (the
+        # fence), then each one's text
+        f"UNION ALL SELECT p.handle, p.{when} FROM (SELECT fd.field_id, b.handle, b.{when} "
+        f"FROM biz.comm_text t JOIN ontology.text_fields fd ON fd.field_id = t.field_id AND "
+        f"fd.markings = '[]' AND NOT t.whole JOIN {biz}.{view} b ON b.handle = t.handle WHERE "
+        f"t.view = '{view}' AND t.part = 0 AND b.{when} >= {cov}{on_b} OFFSET 0) p WHERE "
+        + field_has.format(f="p.field_id") +
+        # this view's own fields past ``mark`` with no sidecar row, found first (the fence
+        # keeps the planner from checking the words of every field past it, files' too, or
+        # from reading the word index's whole match to keep a handful); then each one's text
+        f" UNION ALL SELECT n.handle, n.{when} FROM (SELECT fd.field_id, b.handle, b.{when} "
+        f"FROM ontology.text_fields fd JOIN {biz}.{view} b ON b.handle = fd.version_handle AND "
+        f"b.object_ids[1] = fd.object_id WHERE fd.field_id > {mark} AND fd.markings = '[]' AND "
+        f"b.{when} >= {cov}{on_b} AND NOT EXISTS (SELECT 1 FROM biz.comm_text t2 WHERE "
+        "t2.handle = b.handle AND t2.field_id = fd.field_id) OFFSET 0) n WHERE "
+        + field_has.format(f="n.field_id") +
+        # the rows dated before ``cov``, the old way: only when the view holds any (a
+        # one-time check), so the word index's whole match is never read for none
+        f" UNION ALL SELECT b.handle, b.{when} "
+        + old.format(src=words_from) + f" AND {below} AND EXISTS (SELECT 1 FROM {biz}.{view} o "
+        f"WHERE o.{when} < {cov}) AND b.{when} < {cov}{on_b}"
         f") b WHERE b.{when} IS NOT NULL")
     # one row (``e.handle``): its sidecar row when it has one, else the old per-row read
     old_one = ("(SELECT 1 FROM ontology.text_fields fd JOIN ontology.text_chunks c ON "

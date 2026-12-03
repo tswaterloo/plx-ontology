@@ -14,8 +14,8 @@ other item id (a queue item, ``ap_...``) falls through to the queue's routes unc
 * ``decision`` / ``reply-from-line`` / ``hand`` / ``take`` on a matter: a matter made from a
   queue item acts on that item through the queue's own handler (its ``legacy_item_id``); any
   other matter takes the person's row in the log (``closed`` with the decision, or
-  ``person_line``), which the next cycle applies. Hand and take of a matter that came from
-  no queue item are refused, said.
+  ``person_line``), which the next cycle applies. Hand passes a matter to a validated colleague
+  in ``handed.jsonl``; take of a matter that came from no queue item is refused, said.
 
 Nothing here sends or writes anywhere but ``assist.matter_log`` (append only: the API's role
 may do nothing else to the Assist tables)."""
@@ -25,6 +25,7 @@ import datetime as dt
 from operating.crypto.comms import relation as _comms_rel
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -95,7 +96,9 @@ def _door(backend: Any, reader: Reader) -> Callable[[Sequence[Mapping[str, Any]]
         eligible: list[Mapping[str, Any]] = []
         for i in items:
             try:
-                if audiences_readable(i["audiences"], may_read) and set(i["markings"]) <= held_set:
+                if audiences_readable(
+                    i["audiences"], may_read, mail_handle_groups=i.get("mail_handle_groups")
+                ) and set(i["markings"]) <= held_set:
                     eligible.append(i)
             except Exception:  # noqa: BLE001 - undecidable item is not shown (fail closed)
                 continue
@@ -133,7 +136,11 @@ def _door(backend: Any, reader: Reader) -> Callable[[Sequence[Mapping[str, Any]]
         worker = getattr(backend, "access_worker", None)
         if worker is not None and hasattr(worker, "stopped") and not worker.stopped.is_set():
             try:
-                return worker.run(reader, job, timeout=15.0, priority=-1)
+                return worker.run(reader, job, timeout=30.0, priority=-1)
+            except TimeoutError:
+                if getattr(backend, "reads", None) is None:
+                    raise
+                LOG.warning("assist door: access_worker timed out; falling back to reads pool")
             except Exception:  # noqa: BLE001 - fall back to reads pool if worker unavailable
                 if not worker.stopped.is_set():
                     raise
@@ -975,7 +982,8 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         result: Optional[dict[str, Any]] = None
         try:
             try:
-                with pool.connection() as pg:
+                with contextlib.ExitStack() as pg_stack:
+                    pg = pg_stack.enter_context(pool.connection())
                     _list_read_limits(pg)
                     effective_shown = shown
                     # Operators with open assist.matters in Postgres see their own door-checked
@@ -987,7 +995,8 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                                          everyone=want_all, all_ages=all_ages,
                                          extra_ids=to_me_ids,
                                          door=_door(backend, reader),
-                                         names_of=_names_of(backend), **extra)
+                                         names_of=_names_of(backend),
+                                         pg_release=pg_stack.close, **extra)
                 return result
             except Exception as exc:  # noqa: BLE001
                 if matter_id is not None or not list_read_failed(exc):
@@ -1195,6 +1204,7 @@ def _mark_conversations(items: Sequence[m.AutopilotPrepared],
 
 def _prepared(i: Mapping[str, Any]) -> m.AutopilotPrepared:
     from operating.assist_matters import clean_note_spacing, clean_user_text
+    from operating.assist_plan_hygiene import clean_draft_subject
     def iso(v: Any) -> Optional[str]:
         return v.isoformat() if hasattr(v, "isoformat") else (str(v) if v else None)
     todos = [
@@ -1218,13 +1228,18 @@ def _prepared(i: Mapping[str, Any]) -> m.AutopilotPrepared:
         if isinstance(o, Mapping) and (str(o.get("reply") or "").strip() or str(o.get("label") or "").strip())
     ]
     facts = [clean_user_text(f) for f in (i.get("facts") or ()) if str(f or "").strip()]
+    body_text = clean_user_text(i["body"]).strip()
+    ask_text = clean_user_text(i.get("ask", ""))
+    kind_val = i["kind"]
+    if kind_val == "reply" and not body_text and i.get("plan_status") != "stale":
+        kind_val = "your_call" if (ask_text or options) else "todo"
     return m.AutopilotPrepared(
         item_id=i["item_id"], sender=clean_user_text(i["sender"]), channel=i["channel"],
-        subject=clean_user_text(i["subject"]), message=clean_user_text(i["message"]),
+        subject=clean_draft_subject(clean_user_text(i["subject"])), message=clean_user_text(i["message"]),
         message_from=clean_user_text(i.get("message_from") or "") or None, message_mine=i.get("message_mine"),
-        kind=i["kind"], summary=clean_user_text(i["summary"]),
+        kind=kind_val, summary=clean_user_text(i["summary"]),
         note=clean_note_spacing(clean_user_text(i["note"])),
-        body=clean_user_text(i["body"]), to=list(i["to"]), ask=clean_user_text(i.get("ask", "")),
+        body=body_text, to=list(i["to"]), ask=ask_text,
         facts=facts, todos=todos, options=options, redo=bool(i.get("redo", False)),
         links=[m.AutopilotLink(label=str(lk["label"]), href=str(lk["href"]))
                for lk in (i.get("links") or ()) if isinstance(lk, Mapping)

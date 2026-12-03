@@ -81,13 +81,18 @@ function InsightsPageInner() {
   }, []);
   useEffect(() => {
     const ctl = new AbortController();
+    const kept = keptInsights();
+    if (vaKey) {
+      setData(kept?.list ?? null);
+      setFeed(kept ? Object.fromEntries(Object.entries(kept.tiles).map(([id, result]) => [id, { result }])) : undefined);
+    }
     setError(null);
     setStreaming(true);
     let list: InsightList | null = null;
     const tiles: Record<string, InsightResult> = {};
     latest.current.tiles = tiles;
     const fresh = new Set<string>();
-    const shown = keptInsights() !== undefined;
+    const shown = kept !== undefined;
     const done = (ok: boolean) => {
       const now = latest.current.list ?? list;
       if (ok && now) keepInsights(now, tiles);
@@ -100,7 +105,7 @@ function InsightsPageInner() {
         return out;
       });
     };
-    const priorityIds = predictedCanvasIds(me.roles);
+    const priorityIds = vaKey ? undefined : predictedCanvasIds(me.roles);
     streamInsights((line) => {
       if ("list" in line) {
         list = line.list;
@@ -116,7 +121,11 @@ function InsightsPageInner() {
         setFeed((f) => ({ ...f, [line.id]: { later: true, ...(line.waiting ? { waiting: true } : {}) } }));
       } else if (line.error) {
         fresh.add(line.id);
-        setFeed((f) => ({ ...f, [line.id]: { error: line.error } }));
+        if (line.error.status === 425 || line.error.code === "insight_filling") {
+          setFeed((f) => ({ ...f, [line.id]: { later: true, waiting: true } }));
+        } else {
+          setFeed((f) => ({ ...f, [line.id]: { error: line.error } }));
+        }
       }
     }, ctl.signal, priorityIds, round > 0).then(
       () => { if (!ctl.signal.aborted) done(true); },
@@ -209,7 +218,7 @@ function InsightsPageInner() {
               </div>
             )}
             <InsightsDashboard
-              roles={me.roles}
+              roles={vaKey ? undefined : me.roles}
               list={data}
               onChanged={retry}
               feed={feed}

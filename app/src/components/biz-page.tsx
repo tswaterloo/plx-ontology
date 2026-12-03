@@ -10,7 +10,7 @@ import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { bizPage, bizPagePath, peekPane, prefetchRecordHref } from "@/lib/api";
 import { ApiError, plainError } from "@/lib/errors";
-import { formatDate, formatMoneyCents, formatNumber, money, safeHref } from "@/lib/format";
+import { cleanPhoneText, formatDate, formatInlineMoney, formatMoneyCents, formatNumber, money, safeHref } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { rememberOpened } from "@/lib/saved";
 import { ObjectView } from "@/components/object-view";
@@ -77,12 +77,11 @@ function normalizeOrderRef(kind: BizKind, raw: string): string {
 function objectRefFromPage(kind: BizKind, page: Page): string | null {
   const title = (page.title ?? "").trim();
   if (kind === "purchase_order" || kind === "sales_order") return normalizeOrderRef(kind, title) || null;
-  if (kind === "supplier") {
+  if (kind === "supplier" || kind === "customer") {
     const codes = page.facts.find((f) => /^codes?$/i.test(f.label))?.value.text ?? "";
     const firstCode = /^([A-Za-z0-9_-]+)/.exec(codes.trim())?.[1];
     return firstCode || title || null;
   }
-  if (kind === "customer") return title || null;
   return null;
 }
 
@@ -202,7 +201,7 @@ export function Section({ s }: { s: BizTable }) {
           </table>
         </div>
       )}
-      {s.note && <p className="mt-2 text-[12px] text-muted">{s.note}</p>}
+      {s.note && <p className="mt-2 text-[12px] text-muted">{formatInlineMoney(s.note)}</p>}
     </section>
   );
 }
@@ -272,16 +271,18 @@ export function BizArticle({ page, skipLabels }: { page: Page; skipLabels?: Read
               ? (typeof f.value.number === "number" ? f.value.number : f.value.text ? Number(f.value.text.trim().replace(/[^\d.-]/g, "")) : NaN)
               : NaN;
             const urgentLate = Number.isFinite(lateNum) && lateNum > 0;
+            const isPhone = /\b(?:phone|fax|tel(?:ephone)?)\b/i.test(f.label.trim());
+            const cellValue = isPhone && f.value.text ? { ...f.value, text: cleanPhoneText(f.value.text) } : f.value;
             return (
               <div key={f.label} className="contents">
                 <dt className="text-muted">{f.label}</dt>
                 <dd className="min-w-0 break-words [overflow-wrap:anywhere]">
                   {urgentLate ? (
                     <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 tabular-nums ${lateNum > 14 ? "bg-late/10 font-semibold text-late" : "bg-risk/12 font-medium text-risk"}`}>
-                      <Cell c={f.value} numeric />
+                      <Cell c={cellValue} numeric />
                     </span>
                   ) : (
-                    <Cell c={f.value} />
+                    <Cell c={cellValue} />
                   )}
                 </dd>
               </div>

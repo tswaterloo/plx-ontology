@@ -394,6 +394,11 @@ _SYSTEM_ALERT_SUBJECT = re.compile(
     r"PLX\s+required\s+CI\s+red:|"
     r"Microsoft\s+365\s+security:\s+You\s+have\s+messages\s+in\s+quarantine\b|"
     r"\[ACTION\].*Stage\s+Rail\s+loop\b|"
+    r"\[(?:VMC|TRADING|COMPUTE|OPS|SYSTEM|MONITOR(?:ING)?|CI|WATCHDOG|INFRA|DB|BACKUP)\s+ALERT\]|"
+    r"\[STAGING\s*(?:→|->)\s*[^\]]+\]|"
+    r"(?:Second\s+Brain\s+Compile|Knowledge\s+Lint|Dispatch\s+Ingest)\s+failed\b|"
+    r"Synchronization\s+Log\s*:\s*$|"
+    r"Certificate\s+Exchange\s+Local\s+Response\s+Expiration\s+Warning\b|"
     r"Your\s+password\s+expires\s+soon\b|"
     r"Action\s+needed:\s+your\s+work\s+password\s+expires\b|"
     r"QC\s+Morning\s+Headcount\s+Logged\b|"
@@ -417,6 +422,11 @@ _SYSTEM_ALERT_INLINE = re.compile(
     r"(?:Mission\s+Control\s+)?PR\s+merge[- ]class(?:\s+gate)?|"
     r"merge[- ]class\s+gate|"
     r"(?:staging|uat)\s+(?:sync|relay|health|monitor(?:ing)?)\s+(?:alert|failure|failed|error|has\s+not\s+run)|"
+    r"(?:Second\s+Brain\s+Compile|Knowledge\s+Lint|Dispatch\s+Ingest)\s+failed|"
+    r"failed\s+\d+\s+consecutive\s+runs|"
+    r"backup\s+restore\s+test\s+failed|"
+    r"(?:silent|stale)\s+compute\s+worker|"
+    r"orphan\s+paper\s+positions|"
     r"Microsoft\s+365\s+security:\s+You\s+have\s+messages\s+in\s+quarantine|"
     r"quarantine\s+digest|"
     r"system\s+health\s+check|"
@@ -429,7 +439,9 @@ _SYSTEM_ALERT_INLINE = re.compile(
     r"power\s+automate\s+disabled\s+one\s+of\s+your\s+flows|"
     r"disabled\s+one\s+of\s+your\s+flows|"
     r"microsoft\s+flow\s+(?:disabled|failed|alert|notification)|"
-    r"this\s+is\s+an\s+automated\s+(?:ops\s+|system\s+)?(?:alert|warning|notice)|"
+    r"(?:no\s+reply\s*:\s*)?this\s+is\s+an?\s+(?:automated|automatic)\s+"
+    r"(?:(?:critical|high|warning|ops|system|staging|uat|monitoring|health|backup|disk|dev)\s+)*"
+    r"(?:alert|warning|notice)|"
     r"stale\s+physical\s+backup|"
     r"automated\s+(?:daily|weekly|hourly|staging|uat|system|health|it|ops|monitoring|sync)\s+"
     r"(?:health\s+)?(?:alert|warning|notice|digest|report))\b",
@@ -438,12 +450,21 @@ _SYSTEM_ALERT_INLINE = re.compile(
 _NOREPLY_SYSTEM_SIGNAL = re.compile(
     r"\b(?:flow|power\s+automate|systemd|\.service|disk_used|ops\s+alert|monitoring|health\s+check|"
     r"quarantine|password\s+expir|security\s+alert|ci\s+red|digest|disabled\s+one\s+of\s+your|"
-    r"stale\s+physical\s+backup|automated\s+(?:ops\s+|system\s+)?alert)\b",
+    r"stale\s+physical\s+backup|(?:automated|automatic)\s+(?:ops\s+|system\s+|critical\s+)?alert|"
+    r"consecutive\s+runs|compute\s+worker|market\s+data\s+stale)\b",
+    re.IGNORECASE,
+)
+_SELF_ALERT_SIGNAL = re.compile(
+    r"(?:\[[A-Z0-9 _-]*ALERT\]|\b(?:failed\s+\d+\s+consecutive\s+runs|synchronization\s+log|"
+    r"expiration\s+warning|watchdog|cron\s+job|disk_used|backup\s+(?:failed|restore)|"
+    r"systemd|automatic\s+alert|automated\s+(?:critical\s+|ops\s+|system\s+)?alert)\b)",
     re.IGNORECASE,
 )
 _NOOP_MODEL_SUMMARY_RE = re.compile(
-    r"\b(?:no\s+reply\s+(?:is\s+)?(?:needed|required|necessary|wanted)|"
+    r"\b(?:no\s+reply\s*(?::|(?:is\s+)?(?:needed|required|necessary|wanted))|"
+    r"needs\s+no\s+reply|"
     r"so\s+no\s+reply|"
+    r"this\s+is\s+an?\s+automatic\s+(?:(?:critical|ops|system)\s+)?(?:alert|warning|notice)|"
     r"no\s+(?:action|response|follow[- ]?up|further\s+action)\s+(?:is\s+)?(?:needed|required|necessary)|"
     r"nothing\s+to\s+do|"
     r"fyi\s+only|"
@@ -474,13 +495,14 @@ def is_automated_system_alert(
     summary: Any = "",
     note: Any = "",
     message: Any = "",
+    recipients: Any = None,
 ) -> bool:
     """Shared automated IT/system monitoring filter reused by Assist readings, Assist matters,
     Assist waits, Assist inbox, Autopilot prepared cards, and Home Needs-you. Catches
     staging/UAT health checks, email-relay failures, UAT/Portal BC sync alerts,
-    quarantine/password-expiry/CI notices, and cos@petrasoap.com automated Mission Control
-    PR merge-class gates without hiding genuine customer, supplier, or staff business
-    messages."""
+    quarantine/password-expiry/CI notices, self-addressed system alerts, and cos@petrasoap.com
+    automated Mission Control/VMC/staging alerts without hiding genuine customer, supplier,
+    or staff business messages."""
     addr = _bare_email(sender)
     subj = str(subject or "").strip()
     from operating.ops_notify import SUBJECT_PREFIX
@@ -498,6 +520,12 @@ def is_automated_system_alert(
         head = msg_text[:2000]
         if _SYSTEM_ALERT_SUBJECT.search(head) or _SYSTEM_ALERT_INLINE.search(head):
             return True
+    if addr and recipients is not None:
+        recips = {_bare_email(r) for r in (recipients if isinstance(recipients, (list, tuple, set, frozenset)) else (recipients,)) if _bare_email(r)}
+        if recips and recips == {addr}:
+            combined = f"{subj} {summ} {note_text} {msg_text[:800]}"
+            if _SELF_ALERT_SIGNAL.search(combined):
+                return True
     if addr in _SYSTEM_ALERT_SENDERS:
         if addr != "cos@petrasoap.com":
             return True
@@ -516,6 +544,11 @@ def is_automated_system_alert(
             or "merge class" in low
             or "pr merge" in low
             or "workbench api" in low
+            or "vmc alert" in low
+            or "second brain compile" in low
+            or "knowledge lint" in low
+            or "dispatch ingest" in low
+            or "consecutive runs" in low
         ):
             return True
     if any(addr.startswith(prefix) for prefix in _SYSTEM_ALERT_PREFIXES):
@@ -872,7 +905,9 @@ it is addressed to), the labels of the others asked, besides the actor; [] when 
 4. due: the date they must act by when the text says or implies one (YYYY-MM-DD, \
 read against the message's sent date), else "".
 5. promise: what the SENDER says they will do (few words), else "". waiting_on: what the \
-sender says they are waiting for and from whom (few words), else "".
+SENDER is waiting for SOMEONE ELSE to send, confirm, or decide (few words), else "" \
+(leave "" when the other party is asking the sender or our side to act, confirm, review, \
+or decide).
 6. counterpart: the company or person on the other side of this business, as named, else "".
 7. records: order, PO, invoice, lot, batch, item or shipment numbers exactly as written in \
 the message's text.
@@ -1061,11 +1096,17 @@ def reading_of(row: Mapping[str, Any], m: Mapping[str, Any]) -> Optional[dict[st
         notes.append(f"{len(records) - len(found)} record numbers not in the text")
     items = _items(row.get("items"), text)
     first = items[0] if items else {}
+    promise = " ".join(str(row.get("promise") or "").split())
+    waiting_on = " ".join(str(row.get("waiting_on") or "").split())
+    if waiting_on and sender_person and needs and actor_person == sender_person and not promise:
+        # Inbound/forwarded ask where the sender/reader themselves is the one asked to act:
+        # never treat as an outbound wait on the other party.
+        waiting_on = ""
     return {"needs_act": needs, "actor": actor, "actor_person": actor_person,
             "actor_basis": actor_basis, "sender_person": sender_person, "act": " ".join(str(row.get("act") or "").split()),
             "act_class": act_class, "due": _date(row.get("due"), m.get("said")),
-            "promise": " ".join(str(row.get("promise") or "").split()),
-            "waiting_on": " ".join(str(row.get("waiting_on") or "").split()),
+            "promise": promise,
+            "waiting_on": waiting_on,
             "counterpart": " ".join(str(row.get("counterpart") or "").split()),
             "records": list(dict.fromkeys(found)),
             "summary": " ".join(str(row.get("summary") or "").split()),
@@ -1333,7 +1374,9 @@ def prepare(pg: Any, s: str, page: Sequence[dict[str, Any]], covered: int, staff
         if m.get("bulk"):
             whys.append("bulk")
             continue
-        if is_automated_system_alert(sender=m.get("sender"), subject=m.get("subject")):
+        recips = list(m.get("to") or ()) + list(m.get("cc") or ())
+        if is_automated_system_alert(sender=m.get("sender"), subject=m.get("subject"),
+                                     recipients=recips):
             whys.append("system_noise")
             continue
         text, why = texts.get((m["handle"], m["oid"]), (None, "no_text"))
@@ -1345,7 +1388,7 @@ def prepare(pg: Any, s: str, page: Sequence[dict[str, Any]], covered: int, staff
             whys.append("empty")
             continue
         if is_automated_system_alert(sender=m.get("sender"), subject=m.get("subject"),
-                                     message=own[:2000]):
+                                     message=own[:2000], recipients=recips):
             whys.append("system_noise")
             continue
         why = screened(own, m["subject"])

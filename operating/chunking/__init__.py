@@ -73,13 +73,13 @@ class Chunk:
 
 def content_sha(header: str, body: str) -> str:
     """Plain SHA-256 today; keyed (HMAC, search class) with sealed search on:
-    ``operating.sealed_search.content_hash``."""
-    from operating.sealed_search import content_hash
+    ``operating.chunking.content_hash`` (re-exported by ``operating.sealed_search.content_hash``)."""
+    from . import content_hash
     return content_hash.digest((header + "\n\n" + body).encode("utf-8"))
 
 
 def body_sha(body: str) -> str:
-    from operating.sealed_search import content_hash
+    from . import content_hash
     return content_hash.digest(" ".join(body.split()).casefold().encode("utf-8"))
 
 

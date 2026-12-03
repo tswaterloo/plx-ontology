@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { checklistKey } from "@/lib/onboarding";
 import { OnboardingChecklist } from "./onboarding-checklist";
 import { RoleGuide } from "./role-guide";
-import { guideFor } from "@/lib/onboarding";
+import { GUIDES, guideFor } from "@/lib/onboarding";
 
 describe("the onboarding checklist", () => {
   beforeEach(() => window.localStorage.clear());
@@ -44,5 +44,15 @@ describe("a role's guide", () => {
     expect(screen.getByTestId("guide-autopilot")).toHaveTextContent("If its score drops below 90%, it turns itself off");
     expect(guide).toHaveTextContent("Remittance to apply");
     expect(screen.getByTestId("guide-feedback")).toBeInTheDocument();
+  });
+
+  it("renders zero stale Autopilot strings across all 8 roles", () => {
+    for (const g of GUIDES) {
+      const { unmount } = render(<RoleGuide guide={g} />);
+      const text = screen.getByTestId("role-guide").textContent ?? "";
+      expect(text, `role=${g.role}`).not.toMatch(/autopilot/i);
+      expect(text, `role=${g.role}`).toContain("Assist");
+      unmount();
+    }
   });
 });

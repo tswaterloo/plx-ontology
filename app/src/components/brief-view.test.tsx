@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { clearAskPort, peekAskPort } from "@/lib/ask-port";
 import type { Brief } from "@/lib/types";
-import { BriefView, deltaText, figureText, mondayBefore, signedDelta } from "./brief-view";
+import { BriefView, deltaText, figureText, isGenericBriefTitle, mondayBefore, resolveBriefTitle, signedDelta } from "./brief-view";
 
 const brief = (over: Partial<Brief> = {}): Brief => ({
   kind: "weekly",
@@ -179,5 +179,33 @@ describe("brief view", () => {
     expect(ported?.summaryMarkdown).toContain("Orders booked");
     expect(ported?.summaryMarkdown).toContain("Late purchase order");
     clearAskPort();
+  });
+
+  it("replaces generic timeout fallback titles like Customer with the real entity name", () => {
+    expect(isGenericBriefTitle("Customer", "Customer")).toBe(true);
+    expect(isGenericBriefTitle("Acme Corp", "Customer")).toBe(false);
+    expect(
+      resolveBriefTitle(
+        {
+          title: "Customer",
+          subject: { object_id: "Customer:bc:ACME01", type: "Customer", label: "Customer", open_url: "/object/Customer/Customer%3Abc%3AACME01" },
+          parties: [],
+        },
+        { type: "Customer", fallbackName: "Acme Corp" },
+      ),
+    ).toBe("Acme Corp");
+
+    render(
+      <BriefView
+        brief={brief({
+          kind: "meeting",
+          title: "Customer",
+          subject: { object_id: "Customer:bc:ACME01", type: "Customer", label: "Customer", open_url: "/object/Customer/Customer%3Abc%3AACME01" },
+          parties: [],
+        })}
+        fallbackTitle="Acme Corp"
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Acme Corp");
   });
 });

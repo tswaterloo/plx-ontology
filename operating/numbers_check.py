@@ -58,7 +58,7 @@ MINT = "/usr/local/sbin/plx-mint-link"
 LINK = Path.home() / ".config" / "plx" / "page-measure-access-link"
 OWNER_LINK = Path.home() / ".config" / "plx" / "workbench-access-link"
 TTL_MINUTES = 60
-DEFAULT_DSN = "host=/run/plx-standby-pg dbname=plx user=plx_api"
+DEFAULT_DSN = "host=/run/plx-standby-pg dbname=plx user=plx_eval"
 HISTORY_KEEP = 30
 MATCH, MISMATCH, UNREADABLE = "match", "mismatch", "unreadable"
 KINDS = ("count", "money", "date", "set", "text")
@@ -191,6 +191,16 @@ def mint_ticket() -> Optional[str]:
     return text.split("#ticket=", 1)[1] if "#ticket=" in text else None
 
 
+def _response_settled(body: Any) -> bool:
+    """True when an API response is neither still being read (``reading: true``) nor a stale
+    cached snapshot awaiting background refresh (``stale_since`` set by ``_serving`` after a
+    ``biz.state`` or load-state advance)."""
+    if isinstance(body, Mapping):
+        if body.get("reading") or body.get("stale_since"):
+            return False
+    return True
+
+
 class Api:
     """The app's own API as the owner reader, in the measure session. Reads are kept for the
     run (one read of a path serves every check that needs it). A tile still being filled and
@@ -254,13 +264,18 @@ class Api:
             status, body = self._once(path)
             code = ((body or {}).get("error") or {}).get("code") if isinstance(body, Mapping) else None
             filling = code == "insight_filling" or status == 425
-            if status == 200 and not code and settled(body):
+            if status == 200 and not code and _response_settled(body) and settled(body):
                 self.kept[path] = body
                 return body
             if status != 200 and not filling:
                 raise ApiError(str(code or f"http_{status}"), status)
             if self.clock() >= deadline:
-                raise ApiError("still_filling" if filling else "still_reading", status)
+                stale = (isinstance(body, Mapping) and bool(body.get("stale_since"))
+                         and not body.get("reading"))
+                raise ApiError(
+                    "still_filling" if filling else "still_stale" if stale else "still_reading",
+                    status,
+                )
             self.sleep(self.pause_s)
 
 

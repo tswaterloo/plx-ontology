@@ -7,9 +7,31 @@ Evidence: isolated-fixture (``operator_api/tests/test_meeting_briefs.py``)."""
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 LOG = logging.getLogger(__name__)
+
+_PORTED_MEETING_JSON_RE = re.compile(
+    r"CalendarEvent:meetings\.calendar_events:\{[^\n}]+\}"
+)
+_PORTED_MEETING_HANDLE_RE = re.compile(r"calendar-event://[^\s)\]'\"`]+")
+
+
+def _ported_meeting_oid(question: Any) -> str | None:
+    """Extract a meeting handle/object_id from a ``[Ported context: Meeting ...]`` prompt
+    when ``request.context`` was omitted or carried no meeting id."""
+    text = str(question or "")
+    if "[Ported context: Meeting" not in text:
+        return None
+    head = text.split("\n---\n", 1)[0]
+    m_handle = _PORTED_MEETING_HANDLE_RE.search(head)
+    if m_handle:
+        return m_handle.group(0)
+    m_json = _PORTED_MEETING_JSON_RE.search(head)
+    if m_json:
+        return m_json.group(0)
+    return None
 
 
 def _row(r: Any) -> str:
@@ -22,6 +44,10 @@ def _row(r: Any) -> str:
 def render(brief: Any) -> str:
     out = [f"BRIEF: {brief.title}" + (f" ({brief.when})" if brief.when else ""),
            f"Read {brief.as_of}" + (f", kept {brief.stored_at}" if brief.stored_at else "")]
+    subject_sources = getattr(brief, "subject_sources", None) or ()
+    handles = [s.handle for s in subject_sources if getattr(s, "handle", None)]
+    if handles:
+        out.append("Subject handle: " + " ".join(handles[:3]))
     if brief.parties:
         out.append("With: " + ", ".join(f"{p.label} ({p.object_id})" for p in brief.parties))
     for s in brief.sections:
@@ -43,9 +69,16 @@ def lines(backend: Any, reader: Any, request: Any) -> list[str]:
         otype = getattr(ctx, "object_type", None) or "CalendarEvent"
         oid = getattr(ctx, "meeting_id", None) or getattr(ctx, "object_id", None)
     else:
-        return []
+        ported = _ported_meeting_oid(getattr(request, "question", None))
+        if not ported:
+            return []
+        otype, oid = "CalendarEvent", ported
     if not otype or not oid:
-        return ["The person asked this from a meeting brief, but the app did not say which."]
+        ported = _ported_meeting_oid(getattr(request, "question", None))
+        if ported:
+            otype, oid = otype or "CalendarEvent", ported
+        else:
+            return ["The person asked this from a meeting brief, but the app did not say which."]
     try:
         text = render(backend.meeting_brief(reader, otype, oid))
     except Exception as error:  # noqa: BLE001 - said to the model, the question still answers

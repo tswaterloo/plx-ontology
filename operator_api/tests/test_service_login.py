@@ -174,9 +174,10 @@ class PeopleStayOnMicrosoft(ServiceLoginFixture):
         self.assertIn('"event": "service_login"', "\n".join(logs.output))
         self.assertNotIn(person, "\n".join(logs.output))
         # not used up: the person's link still works where a person's link is served
+        import hashlib
         claims = si.verify_session_ticket(person, SECRET)
         self.assertFalse(self.guard.used_ref(
-            __import__("hashlib").sha256(claims["jti"].encode()).hexdigest()))
+            hashlib.sha256(claims["jti"].encode()).hexdigest()))
         # nor is a person's ticket a session through the cookie path, nor dev-login served
         self.assertEqual(client.post("/api/auth/dev-login", json={"ticket": person},
                                      headers=PROXIED).status_code, 404)
@@ -256,13 +257,11 @@ class WalkReachesNothingOutside(ServiceLoginFixture):
     every value of its enum fields, called as the walk, reaches no outside-acting code."""
 
     def test_no_write_route_reaches_outside_acting_code(self):
-        import importlib
         reached = []
         patches = []
         for module, cls, name in DEEP_SINKS:
-            owner = getattr(importlib.import_module(module), cls)
-            patches.append(mock.patch.object(
-                owner, name, autospec=True,
+            patches.append(mock.patch(
+                f"{module}.{cls}.{name}", autospec=True,
                 side_effect=lambda *a, _n=f"{cls}.{name}", **k: reached.append(_n)))
         patches.append(mock.patch("integrations.teams_delegated.begin",
                                   side_effect=lambda *a, **k: reached.append("teams.begin")))

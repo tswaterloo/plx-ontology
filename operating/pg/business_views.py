@@ -752,6 +752,9 @@ class View:
     # the declared version of what the view's rows are (speed specs P4): bumped by hand when
     # its output can change; the print hashes it, never the code's text
     version: int = 1
+    # False for a view that reads no ontology links (e.g. ``staff``): link-only change_feed
+    # rows (``kind = 'l'``) on its read types do not dirty it
+    reads_links: bool = True
 
     def col(self, name: str) -> Col | None:
         return next((c for c in self.cols if c.name == name), None)
@@ -772,7 +775,7 @@ SYSTEMS_DOC = ("the systems holding a copy of this row, sorted and comma separat
 
 def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Sequence[str],
          memos: Sequence[str] = (), covers: bool = True,
-         version: int = 1) -> Callable[[Callable], Callable]:
+         version: int = 1, reads_links: bool = True) -> Callable[[Callable], Callable]:
     def wrap(fn: Callable) -> Callable:
         made: list[Col] = []
         for cname, kind, cdoc in cols:
@@ -782,7 +785,7 @@ def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Seque
                                 f"ISO currency of {cname}; sums never mix currencies"))
         made.append(Col(SYSTEMS_COL, "text", SYSTEMS_DOC))
         VIEWS[name] = View(name, doc, made, fn, tuple(reads), tuple(memos), covers=covers,
-                           version=version)
+                           version=version, reads_links=reads_links)
         return fn
     return wrap
 
@@ -903,10 +906,26 @@ def customer_row(thing: Thing) -> Row:
 AR_OPEN = "RelSageArOpenDocument"
 AR_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "datedue",
             "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr", "idorder", "idcustpo")
+AR_HISTORY_PROPS = AR_PROPS + ("datepaid",)
 # Sage AR document types (trxtypetxt): 1 invoice, 2 debit note, 3 credit note, 4 interest,
 # 5 unapplied cash, 10 prepayment, 11 receipt
 SAGE_AR_DOC = {"1": "invoice", "2": "debit note", "3": "credit note", "4": "interest",
                "5": "unapplied cash", "10": "prepayment", "11": "receipt"}
+
+
+def ar_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
+                                      dict[str, Any], dict[str, list[tuple[str, str]]]]:
+    """All held Sage AR documents, customer things, chains and AR->Customer links,
+    memoised under ``'ar_open'`` so ``customer_balances`` and ``receivable_documents``
+    scan ``RelSageArOpenDocument`` once when co-located."""
+    def make() -> tuple[dict[str, Rec], dict[str, Thing],
+                        dict[str, Any], dict[str, list[tuple[str, str]]]]:
+        docs = rd.records(AR_OPEN, AR_HISTORY_PROPS)
+        customers, things = customer_things(rd)
+        chains = customer_chains(rd)
+        owner = rd.linked(f"{AR_OPEN}.customer", docs, customers)
+        return docs, things, chains, owner
+    return rd.memo("ar_open", make)
 
 
 def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
@@ -940,13 +959,10 @@ def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
        ("customer_po", "text", "customer PO, when stated"),
        ("as_of", "date", "the day the aging was computed"), CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
-      reads=(AR_OPEN, "Customer"), memos=("customers", "chains"),
+      reads=(AR_OPEN, "Customer"), memos=("customers", "chains", "ar_open"),
       covers=False, version=2)   # the open documents only: every AR document stays in records
 def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs = rd.records(AR_OPEN, AR_PROPS)
-    customers, things = customer_things(rd)
-    chains = customer_chains(rd)
-    owner = rd.linked(f"{AR_OPEN}.customer", docs, customers)
+    docs, things, chains, owner = ar_open_docs(rd)
     for oid in sorted(docs):
         rec = docs[oid]
         paid = rec.cell("swpaid")
@@ -2380,8 +2396,8 @@ def _ddl(v: View, table: str) -> str:
 
 
 from operating.pg.business_views_access import (  # noqa: E402,F401  (split out for size)
-    _indexes, access_ids, access_pattern, build_view, col_class_ids, excluded_objects,
-    feed_head, stale_views, sweep_leftovers)
+    _indexes, access_ids, access_pattern, build_many, build_view, col_class_ids,
+    excluded_objects, feed_head, stale_views, sweep_leftovers)
 
 
 def _guarded_views() -> Any:
@@ -2642,7 +2658,7 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
             print(json.dumps({"parties_failed": out["parties_failed"]}), file=sys.stderr,
                   flush=True)
     if tracked:
-        vs.seen(meta, SCHEMA, vs.newest_source(meta, {n: v.reads for n, v in VIEWS.items()}))
+        vs.seen(meta, SCHEMA, vs.live_newest(meta))
         from operating.pg import column_health
         unmeasured = {r[0] for r in meta.execute(
             f"SELECT s.view FROM {SCHEMA}.state s WHERE NOT EXISTS (SELECT 1 FROM "
@@ -2799,52 +2815,11 @@ def drop_scratch_schema(dsn: str) -> str:
 
 def build(dsn: str, names: Sequence[str] | None = None, *, schema: Any = None,
           as_of: dt.date | None = None, digest: str | None = None) -> list[dict[str, Any]]:
-    import psycopg
-    from operating.pg.sqlite_compat import PgCompatConnection
-    if schema is None:
-        from ontology.schema import load_schema
-        schema = load_schema()
-    unknown = sorted(set(names or ()) - set(VIEWS))
-    if unknown:
-        raise ValueError(f"unknown views: {', '.join(unknown)}")
-    conn = PgCompatConnection(dsn, statement_timeout_ms=BUILD_STATEMENT_MS)
-    try:
-        reader = Reader(conn, schema)
-        if digest is None:
-            digest = stamp(conn)
-        with psycopg.connect(dsn, autocommit=True) as write:
-            # the writes (a comms table's chunks, flags, indexes) are capped as a refresh's
-            # are: one stuck statement fails its view, it never holds the build for hours
-            write.execute(f"SET statement_timeout = {BUILD_STATEMENT_MS}")
-            if SCHEMA != SERVED_SCHEMA:
-                ensure_scratch_schema(write)
-            if write.execute(f"SELECT to_regclass('{SCHEMA}.state')").fetchone()[0] is None:
-                raise RuntimeError("schema biz is missing: apply migration "
-                                   "0041_business_views first (python3 -m operating.pg.migrate)")
-            todo = list(names or list(VIEWS))
-            out, failed = [], []
-            seen = feed_head(write)   # before the reads: a change during the build rebuilds
-            for i, n in enumerate(todo):
-                try:   # one view failing (old table kept) never stops the views after it
-                    out.append(build_view(n, reader, write, as_of=as_of or today(),
-                                          digest=digest))
-                    write.execute(f"UPDATE {SCHEMA}.state SET notes = notes || %s::jsonb "
-                                  "WHERE view = %s", (json.dumps({"feed": seen}), n))
-                except Exception as exc:  # noqa: BLE001 - reported below, the build fails
-                    from operating.pg.build_pause import BuildPaused   # a quiet retry
-                    if isinstance(exc, BuildPaused):
-                        out.append({"view": n, "paused": str(exc)[:200]})
-                    else:
-                        failed.append(f"{n}: {type(exc).__name__}: {str(exc)[:200]}")
-                # what no later view shares is let go (bounded memory over a whole build)
-                later = {k for m in todo[i + 1:] for k in VIEWS[m].memos}
-                for key in [k for k in reader._memo if k not in later]:
-                    del reader._memo[key]
-            if failed:
-                raise RuntimeError("views not built (old tables kept): " + "; ".join(failed))
-            return out
-    finally:
-        conn.close()
+    out, failed = build_many(dsn, names, schema=schema, as_of=as_of, digest=digest)
+    if failed:
+        raise RuntimeError("views not built (old tables kept): " + "; ".join(
+            f"{n}: {r[:200]}" for n, r in failed.items()))
+    return out
 
 
 def _number_indexes(write: Any) -> list[str]:

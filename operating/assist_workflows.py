@@ -29,7 +29,7 @@ from __future__ import annotations
 from operating.crypto.comms import relation as _comms_rel
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import datetime as dt
 import json
 import logging
@@ -39,9 +39,10 @@ import re
 import sqlite3
 import sys
 import uuid
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from operating import assist_job as aj
+from operating.assist_workflow_door import WorkflowDoor, _subtx, workflow_door
 from operating.card_text import mask_served
 from operating.recurring_instructions import EASTERN, WEEKDAYS
 from operating.crypto import app_seal
@@ -1244,8 +1245,6 @@ def append(pg: Any, workflow_id: str, person: str, what: str, detail: Optional[M
         f"INSERT INTO {TABLE} (workflow_id, person, what, detail) VALUES (%s, %s, %s, %s)",
         (workflow_id, person, what, json.dumps(dict(detail or {}), default=str)),
     )
-    if not getattr(pg, "autocommit", True):
-        pg.commit()
 
 
 def create(
@@ -1472,10 +1471,23 @@ def routines_of(pg: Any, person_ids: Sequence[str]) -> list[dict[str, Any]]:
     return out
 
 
-def _tx(pg: Any) -> Any:
-    """Wrap multi-statement workflow operations in one atomic transaction on real psycopg connections."""
+@contextmanager
+def _tx(pg: Any) -> Iterator[None]:
+    """Wrap multi-statement workflow operations atomically without committing a caller's
+    non-autocommit transaction: on autocommit connections this opens a transaction; on
+    non-autocommit connections it ensures the caller's transaction is open and uses a
+    savepoint so the caller retains full commit/rollback control."""
     tx = getattr(pg, "transaction", None)
-    return tx() if callable(tx) else nullcontext()
+    if not callable(tx):
+        yield
+        return
+    if not getattr(pg, "autocommit", True):
+        info = getattr(pg, "info", None)
+        status = getattr(info, "transaction_status", None)
+        if getattr(status, "name", None) == "IDLE" or status == 0:
+            pg.execute("SELECT 1")
+    with tx():
+        yield
 
 
 WF_LOCK_NS = 41051   # two-arg pg_advisory_xact_lock(ns, key) namespace (objsubid=2, disjoint from 1-arg locks)
@@ -1551,8 +1563,6 @@ def update_workflow(
             "trigger": clean_trig,
             "autonomy_mode": clean_autonomy,
         })
-    if not callable(getattr(pg, "transaction", None)) and not getattr(pg, "autocommit", True):
-        pg.commit()
 
 
 def stop_workflow(pg: Any, wf: Mapping[str, Any], *, deleted: bool = False) -> list[str]:
@@ -1578,8 +1588,6 @@ def stop_workflow(pg: Any, wf: Mapping[str, Any], *, deleted: bool = False) -> l
             if state["status"] in ("queued", "running") and not state["stop_asked"]:
                 _insert_job(pg, jid, person, "stop", {"by": "workflow_stop", "workflow_id": wid})
                 stopped_jobs.append(jid)
-    if not callable(getattr(pg, "transaction", None)) and not getattr(pg, "autocommit", True):
-        pg.commit()
     return stopped_jobs
 
 
@@ -1604,8 +1612,6 @@ def trigger_run_now(pg: Any, wf: Mapping[str, Any]) -> str:
             "trigger_note": "Run on demand",
         })
         _insert_wf(pg, wid, person, "run_now", {"job_id": jid, "trigger_note": "Run on demand"})
-    if not callable(getattr(pg, "transaction", None)) and not getattr(pg, "autocommit", True):
-        pg.commit()
     return jid
 
 
@@ -1661,13 +1667,11 @@ def _reconcile_one(pg: Any, wf: dict[str, Any], states: Mapping[str, dict[str, A
 
 def _person_mailboxes(pg: Any, person: str) -> list[str]:
     """The person's own mailbox addresses/keys for scoping ``mail_from`` events.
-    Each optional table probe runs in a savepoint when supported so a permission denial
+    Each optional table probe runs in a savepoint when inside a transaction so a permission denial
     (e.g. ``plx_api`` on ``biz.mailbox_owners``) never aborts the surrounding transaction."""
-    from contextlib import nullcontext
-    tx_fn = getattr(pg, "transaction", None)
     found = {person.lower()}
     try:
-        with (tx_fn() if callable(tx_fn) else nullcontext()):
+        with _subtx(pg):
             rows = pg.execute("SELECT mailbox, addrs FROM biz.mailbox_owners WHERE lower(mailbox) = lower(%s)",
                               (person,)).fetchall()
         for mb, addrs in rows:
@@ -1680,7 +1684,7 @@ def _person_mailboxes(pg: Any, person: str) -> list[str]:
         if not is_missing_table(exc):
             LOG.debug("assist workflows: mailbox_owners read skipped (%s)", type(exc).__name__)
     try:
-        with (tx_fn() if callable(tx_fn) else nullcontext()):
+        with _subtx(pg):
             staff_rows = pg.execute(
                 "SELECT person_id, email FROM biz.staff "
                 "WHERE lower(coalesce(person_id, '')) = lower(%s) OR lower(coalesce(email, '')) = lower(%s)",
@@ -1755,87 +1759,23 @@ def _teams_history_allows(
     return bool(identities & allowed)
 
 
-_EXEC_TITLE_RE = re.compile(
-    r"\b(?:chief\s+executive|ceo|president|founder|co-founder|owner)\b", re.I
-)
-_EXEC_DEPT_RE = re.compile(r"^(?:executive|exec)$", re.I)
-_EVENT_ALLOWED_ROLES: dict[str, frozenset[str]] = {
-    "po_late": frozenset({"purchasing", "production_planning", "finance", "payables"}),
-    "receipt_posted": frozenset({"purchasing", "production_planning", "finance", "payables", "quality"}),
-    "qc_hold": frozenset({"quality", "production_planning"}),
-    "batch_released": frozenset({"quality", "production_planning", "customer_service"}),
-    "supplier_invoice_received": frozenset({"finance", "payables"}),
-    "invoice_overdue": frozenset({"finance", "receivables", "customer_service"}),
-    "customer_change": frozenset({"customer_service", "finance", "receivables", "production_planning"}),
-    "metric_threshold": frozenset({"customer_service", "finance", "receivables"}),
-    "sales_order_created": frozenset({"customer_service", "production_planning", "finance", "receivables"}),
-    "shipment_posted": frozenset({"customer_service", "production_planning", "finance", "receivables"}),
-}
+BUSINESS_EVENT_KINDS: frozenset[str] = frozenset({
+    "po_late",
+    "receipt_posted",
+    "qc_hold",
+    "batch_released",
+    "supplier_invoice_received",
+    "invoice_overdue",
+    "customer_change",
+    "metric_threshold",
+    "sales_order_created",
+    "shipment_posted",
+})
 
 
-def _person_access_profile(pg: Any, person: str) -> tuple[bool, bool, set[str], bool]:
-    """Return ``(has_org_directory, is_full_leader, matched_roles, is_non_op)`` for ``person``."""
-    identities = {
-        str(person or "").strip().lower(),
-        *(str(x).strip().lower() for x in _person_mailboxes(pg, str(person or "")) if x),
-    }
-    identities.discard("")
-    from operating import employee_permissions as ep
-    full_readers = ep.full_readers_from(os.environ.get(ep.FULL_READERS_ENV, ""))
-    is_full = bool(identities & full_readers)
-    has_org_dir = False
-    roles: set[str] = set()
-    is_non_op = False
-    try:
-        has_staff = bool(pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0])
-    except Exception:  # noqa: BLE001 - non-pg fixture without biz.staff
-        has_staff = False
-    if not has_staff:
-        return False, is_full, roles, False
-    from operating import autopilot_roster as ar_roster
-    try:
-        rows = pg.execute(
-            "SELECT lower(coalesce(person_id, '')), lower(coalesce(email, '')), "
-            "coalesce(to_jsonb(s)->>'department', ''), coalesce(to_jsonb(s)->>'title', '') "
-            "FROM biz.staff s WHERE person_id IS NOT NULL OR email IS NOT NULL"
-        ).fetchall()
-    except Exception:  # noqa: BLE001 - optional metadata columns
-        return False, is_full, roles, False
-    matched_any_staff = False
-    for pid, email, dept, title in rows or ():
-        if dept.strip() or title.strip():
-            has_org_dir = True
-        row_ids = {x for x in (str(pid).strip().lower(), str(email).strip().lower()) if x}
-        if not (identities & row_ids):
-            continue
-        matched_any_staff = True
-        if _EXEC_DEPT_RE.match(dept.strip()) or (title.strip() and _EXEC_TITLE_RE.search(title.strip())):
-            is_full = True
-            continue
-        if ar_roster.is_non_operational_staff(dept, title):
-            is_non_op = True
-            continue
-        for role in ar_roster.DEPARTMENT_RULES:
-            if ar_roster.staff_matches_role(role, dept, title):
-                roles.add(role)
-    if has_org_dir and not is_full and not matched_any_staff:
-        is_non_op = True
-    return has_org_dir, is_full, roles, is_non_op
-
-
-def _workflow_dept_allowed(pg: Any, person: str, event: str) -> bool:
-    """Enforce departmental + leader scoping on company-wide business/alert workflow triggers."""
-    allowed_roles = _EVENT_ALLOWED_ROLES.get(event)
-    if allowed_roles is None:
-        return True
-    has_org_dir, is_full, roles, is_non_op = _person_access_profile(pg, person)
-    if is_full:
-        return True
-    if not has_org_dir:
-        return True
-    if is_non_op:
-        return False
-    return bool(roles & allowed_roles)
+def _door_for(pg: Any, person: str, *, state_dir: Optional[str | Path] = None) -> WorkflowDoor:
+    """Resolve the person's real business-event access door (owner 11-17 rule + ``biz.access_classes``)."""
+    return workflow_door(pg, person, mailboxes=_person_mailboxes(pg, person), state_dir=state_dir)
 
 
 def _match_alert_events(
@@ -1847,8 +1787,13 @@ def _match_alert_events(
     dk_prefix: str,
     note_prefix: str,
     instr: str,
+    door: WorkflowDoor,
 ) -> list[tuple[str, str, str]]:
-    """Query open, non-private, non-excluded business alerts matching ``rule`` (mirrors ``operating/pg/alerts.py``)."""
+    """Query open, non-private, non-excluded business alerts matching ``rule`` through the person's door."""
+    if not door.authorized:
+        return []
+    cols = _table_columns(pg, "biz", "alerts")
+    door_sql, door_params = door.alert_sql(cols, alias="a")
     sql = (
         "SELECT a.handle, a.why, a.first_seen FROM biz.alerts a "
         "WHERE a.rule = %s AND a.state = 'open' "
@@ -1858,8 +1803,9 @@ def _match_alert_events(
         "SELECT 1 FROM unnest(a.objects) o(id) "
         "JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
         ") AND a.first_seen >= %s"
+        + door_sql
     )
-    params: list[Any] = [rule, since]
+    params: list[Any] = [rule, since, *door_params]
     if filter_text:
         sql += " AND lower(a.why) LIKE %s ESCAPE '\\'"
         params.append(_like_contains(filter_text))
@@ -1876,10 +1822,11 @@ def _match_alert_events(
 
 def _table_columns(pg: Any, schema: str, table: str) -> set[str]:
     try:
-        rows = pg.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
-            (schema, table),
-        ).fetchall()
+        with _subtx(pg):
+            rows = pg.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s",
+                (schema, table),
+            ).fetchall()
         return {str(r[0]) for r in rows}
     except Exception:  # noqa: BLE001 - non-pg fixture falls back to base columns
         return set()
@@ -1956,8 +1903,11 @@ def _match_metric_threshold_events(
     trig: Mapping[str, Any],
     since: dt.datetime,
     instr: str,
+    door: WorkflowDoor,
 ) -> list[tuple[str, str, str]]:
     """Evaluate a user-configured ``metric_threshold`` trigger against ``biz.measure_values``."""
+    if not door.authorized:
+        return []
     metric_raw = str(trig.get("metric") or "").strip()
     measure = _resolve_measure_name(metric_raw)
     thresh, is_pct = _parse_threshold_value(trig.get("threshold"))
@@ -1973,12 +1923,14 @@ def _match_metric_threshold_events(
         else ("sum(sum)" if "sum" in cols else "sum(n)::numeric")
     )
     dims_expr = "coalesce(dims, '{}'::jsonb)" if "dims" in cols else "'{}'::jsonb"
+    door_sql, door_params = door.table_sql(cols)
     sql = (
         f"SELECT measure, {dims_expr} AS d, period, {val_expr}, max(as_of) AS last_as_of "
         f"FROM biz.measure_values "
         f"WHERE measure = %s AND as_of >= %s"
+        + door_sql
     )
-    params: list[Any] = [measure, since]
+    params: list[Any] = [measure, since, *door_params]
     if flt and "dims" in cols:
         sql += " AND lower(coalesce(dims::text, '')) LIKE %s ESCAPE '\\'"
         params.append(_like_contains(flt))
@@ -2014,11 +1966,16 @@ def _match_events(
     wf: Mapping[str, Any],
     *,
     chat_acls: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    state_dir: Optional[str | Path] = None,
+    door: Optional[WorkflowDoor] = None,
 ) -> list[tuple[str, str, str]]:
     """Return ``[(dedupe_key, trigger_note, job_text), ...]`` for new events matching ``wf``."""
     trig = wf["trigger"]
     ev = str(trig.get("event") or "")
-    if not _workflow_dept_allowed(pg, str(wf["person"]), ev):
+    person = str(wf["person"])
+    needs_door = ev in BUSINESS_EVENT_KINDS or ev == "sharepoint_updated"
+    resolved_door = (door or _door_for(pg, person, state_dir=state_dir)) if needs_door else door
+    if needs_door and (resolved_door is None or not resolved_door.authorized):
         return []
     since = wf["active_since"]
     instr = str(wf["instruction"])
@@ -2111,10 +2068,11 @@ def _match_events(
                 text = f"{note} [record {handle}]. {instr}"
                 out.append((dk, note, text))
         elif ev == "po_late":
+            assert resolved_door is not None
             supplier = str(trig.get("supplier") or "").strip()
             return _match_alert_events(
                 pg, rule="po_late", since=since, filter_text=supplier,
-                dk_prefix="po_late", note_prefix="PO went late", instr=instr,
+                dk_prefix="po_late", note_prefix="PO went late", instr=instr, door=resolved_door,
             )
         elif ev == "mc_question":
             rows = pg.execute(
@@ -2130,19 +2088,22 @@ def _match_events(
                 text = f"{note} [{skey}]. {instr}"
                 out.append((dk, note, text))
         elif ev == "qc_hold":
+            assert resolved_door is not None
             product = str(trig.get("product") or "").strip()
             return _match_alert_events(
                 pg, rule="lot_on_hold", since=since, filter_text=product,
-                dk_prefix="qc_hold", note_prefix="Batch on QC hold", instr=instr,
+                dk_prefix="qc_hold", note_prefix="Batch on QC hold", instr=instr, door=resolved_door,
             )
         elif ev == "sales_order_created":
+            assert resolved_door is not None
             customer = str(trig.get("customer") or "").strip()
             cols = _table_columns(pg, "biz", "sales_orders")
             ts_col = "order_date" if "order_date" in cols else ("created_at" if "created_at" in cols else None)
             if ts_col:
                 cust_col = "customer" if "customer" in cols else ("customer_name" if "customer_name" in cols else "''")
                 num_col = "order_number" if "order_number" in cols else "handle"
-                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.sales_orders WHERE {ts_col} >= %s"
+                door_sql, door_params = resolved_door.table_sql(cols)
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.sales_orders WHERE {ts_col} >= %s" + door_sql
                 if "ai_ok" in cols:
                     sql += " AND ai_ok IS TRUE"
                 if "excluded" in cols:
@@ -2151,7 +2112,7 @@ def _match_events(
                     sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.sales_orders.object_id)"
                 if "object_ids" in cols:
                     sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
-                params = [since.date() if ts_col == "order_date" else since]
+                params = [since.date() if ts_col == "order_date" else since, *door_params]
                 if customer and cust_col != "''":
                     sql += f" AND lower(coalesce({cust_col}, '')) LIKE %s ESCAPE '\\'"
                     params.append(_like_contains(customer))
@@ -2161,13 +2122,15 @@ def _match_events(
                     note = f"Sales order {num} created" + (f" for {cust}" if cust else "")
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "shipment_posted":
+            assert resolved_door is not None
             customer = str(trig.get("customer") or "").strip()
             cols = _table_columns(pg, "biz", "shipments")
             ts_col = "ship_date" if "ship_date" in cols else ("posting_date" if "posting_date" in cols else None)
             if ts_col:
                 cust_col = "customer" if "customer" in cols else ("customer_name" if "customer_name" in cols else "''")
                 num_col = "shipment_number" if "shipment_number" in cols else "handle"
-                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.shipments WHERE {ts_col} >= %s"
+                door_sql, door_params = resolved_door.table_sql(cols)
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), {ts_col} FROM biz.shipments WHERE {ts_col} >= %s" + door_sql
                 if "ai_ok" in cols:
                     sql += " AND ai_ok IS TRUE"
                 if "excluded" in cols:
@@ -2176,7 +2139,7 @@ def _match_events(
                     sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.shipments.object_id)"
                 if "object_ids" in cols:
                     sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
-                params = [since.date()]
+                params = [since.date(), *door_params]
                 if customer and cust_col != "''":
                     sql += f" AND lower(coalesce({cust_col}, '')) LIKE %s ESCAPE '\\'"
                     params.append(_like_contains(customer))
@@ -2186,6 +2149,7 @@ def _match_events(
                     note = f"Shipment {num} posted" + (f" for {cust}" if cust else "")
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "supplier_invoice_received":
+            assert resolved_door is not None
             supplier = str(trig.get("supplier") or "").strip()
             cols = _table_columns(pg, "biz", "supplier_invoices")
             ts_col = (
@@ -2199,7 +2163,8 @@ def _match_events(
                     "document_number" if "document_number" in cols
                     else ("invoice_number" if "invoice_number" in cols else "handle")
                 )
-                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.supplier_invoices WHERE {ts_col} >= %s"
+                door_sql, door_params = resolved_door.table_sql(cols)
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.supplier_invoices WHERE {ts_col} >= %s" + door_sql
                 if "ai_ok" in cols:
                     sql += " AND ai_ok IS TRUE"
                 if "excluded" in cols:
@@ -2208,7 +2173,7 @@ def _match_events(
                     sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.supplier_invoices.object_id)"
                 if "object_ids" in cols:
                     sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
-                params = [since.date()]
+                params = [since.date(), *door_params]
                 if supplier and sup_col != "''":
                     sql += f" AND lower(coalesce({sup_col}, '')) LIKE %s ESCAPE '\\'"
                     params.append(_like_contains(supplier))
@@ -2218,6 +2183,7 @@ def _match_events(
                     note = f"Supplier invoice {num} received" + (f" from {sup}" if sup else "")
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "invoice_overdue":
+            assert resolved_door is not None
             customer = str(trig.get("customer") or trig.get("keyword") or "").strip()
             cols = _table_columns(pg, "biz", "customer_balances")
             if "days_overdue" in cols and "amount_due" in cols:
@@ -2226,13 +2192,15 @@ def _match_events(
                 ccy_col = "amount_due_currency" if "amount_due_currency" in cols else "''"
                 due_col = "due_date" if "due_date" in cols else "NULL"
                 date_filter_col = "as_of" if "as_of" in cols else ("due_date" if "due_date" in cols else None)
+                door_sql, door_params = resolved_door.table_sql(cols)
                 sql = (
                     f"SELECT handle, coalesce({num_col}, handle), coalesce({cust_col}, ''), "
                     f"amount_due, coalesce({ccy_col}, ''), days_overdue, {due_col} "
                     f"FROM biz.customer_balances "
                     f"WHERE coalesce(days_overdue, 0) > 0 AND coalesce(amount_due, 0) > 0"
+                    + door_sql
                 )
-                params: list[Any] = []
+                params: list[Any] = [*door_params]
                 if date_filter_col:
                     if date_filter_col == "as_of" and "due_date" in cols:
                         sql += " AND coalesce(as_of, due_date) >= %s"
@@ -2261,6 +2229,7 @@ def _match_events(
                     )
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "receipt_posted":
+            assert resolved_door is not None
             supplier = str(trig.get("supplier") or "").strip()
             cols = _table_columns(pg, "biz", "receipts")
             ts_col = (
@@ -2271,7 +2240,8 @@ def _match_events(
             if ts_col:
                 sup_col = "supplier" if "supplier" in cols else ("supplier_name" if "supplier_name" in cols else "''")
                 num_col = "receipt_number" if "receipt_number" in cols else "handle"
-                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.receipts WHERE {ts_col} >= %s"
+                door_sql, door_params = resolved_door.table_sql(cols)
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({sup_col}, ''), {ts_col} FROM biz.receipts WHERE {ts_col} >= %s" + door_sql
                 if "ai_ok" in cols:
                     sql += " AND ai_ok IS TRUE"
                 if "excluded" in cols:
@@ -2280,7 +2250,7 @@ def _match_events(
                     sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.receipts.object_id)"
                 if "object_ids" in cols:
                     sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
-                params = [since.date()]
+                params = [since.date(), *door_params]
                 if supplier and sup_col != "''":
                     sql += f" AND lower(coalesce({sup_col}, '')) LIKE %s ESCAPE '\\'"
                     params.append(_like_contains(supplier))
@@ -2290,6 +2260,7 @@ def _match_events(
                     note = f"Receipt {num} posted" + (f" from {sup}" if sup else "")
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "batch_released":
+            assert resolved_door is not None
             product = str(trig.get("product") or "").strip()
             cols = _table_columns(pg, "biz", "batches")
             ts_col = (
@@ -2303,7 +2274,8 @@ def _match_events(
                     "batch_code" if "batch_code" in cols
                     else ("batch_number" if "batch_number" in cols else "handle")
                 )
-                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({prod_col}, ''), {ts_col} FROM biz.batches WHERE {ts_col} >= %s"
+                door_sql, door_params = resolved_door.table_sql(cols)
+                sql = f"SELECT handle, coalesce({num_col}, handle), coalesce({prod_col}, ''), {ts_col} FROM biz.batches WHERE {ts_col} >= %s" + door_sql
                 if "ai_ok" in cols:
                     sql += " AND ai_ok IS TRUE"
                 if "excluded" in cols:
@@ -2312,7 +2284,7 @@ def _match_events(
                     sql += " AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px WHERE px.object_id = biz.batches.object_id)"
                 if "object_ids" in cols:
                     sql += " AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(object_ids, '{}')) o(id) JOIN ontology.people_excluded_objects px ON px.object_id = o.id)"
-                params = [since if ts_col.endswith("_at") else since.date()]
+                params = [since if ts_col.endswith("_at") else since.date(), *door_params]
                 if product and prod_col != "''":
                     sql += f" AND lower(coalesce({prod_col}, '')) LIKE %s ESCAPE '\\'"
                     params.append(_like_contains(product))
@@ -2322,14 +2294,17 @@ def _match_events(
                     note = f"Batch {num} released" + (f" ({prod})" if prod else "")
                     out.append((dk, note, f"{note} [record {handle}]. {instr}"))
         elif ev == "customer_change":
+            assert resolved_door is not None
             customer = str(trig.get("customer") or trig.get("keyword") or "").strip()
             return _match_alert_events(
                 pg, rule="customer_demand_drop", since=since, filter_text=customer,
-                dk_prefix="cust_change", note_prefix="Customer order change", instr=instr,
+                dk_prefix="cust_change", note_prefix="Customer order change", instr=instr, door=resolved_door,
             )
         elif ev == "metric_threshold":
-            return _match_metric_threshold_events(pg, trig=trig, since=since, instr=instr)
+            assert resolved_door is not None
+            return _match_metric_threshold_events(pg, trig=trig, since=since, instr=instr, door=resolved_door)
         elif ev == "sharepoint_updated":
+            assert resolved_door is not None
             kw = str(trig.get("keyword") or trig.get("folder") or "").strip()
             cols = _table_columns(pg, "biz", "sharepoint_files")
             ts_col = (
@@ -2338,8 +2313,8 @@ def _match_events(
                       else ("updated_at" if "updated_at" in cols else None))
             )
             if ts_col:
-                _has_dir, is_full, _roles, _non_op = _person_access_profile(pg, str(wf["person"]))
-                identities = _person_mailboxes(pg, str(wf["person"]))
+                is_full = resolved_door.is_full
+                identities = sorted(resolved_door.identities)
                 if "audience_keys" not in cols and not is_full:
                     return []
                 title_col = "name" if "name" in cols else ("title" if "title" in cols else "handle")
@@ -2444,8 +2419,6 @@ def _fire_once(pg: Any, wf: Mapping[str, Any], dedupe_key: str, trigger_note: st
             "text": mask_served(job_text), "workflow_id": wid, "workflow_name": fresh["name"],
             "trigger_note": trigger_note, "dedupe_key": dedupe_key,
         })
-    if not callable(getattr(pg, "transaction", None)) and not getattr(pg, "autocommit", True):
-        pg.commit()
     return jid
 
 
@@ -2458,7 +2431,8 @@ def tick(
     """Evaluate every active workflow once: reconcile completed runs (with backoff/auto-pause on failure),
     then enqueue one job per due schedule slot or new matching event. Safe to run repeatedly."""
     now_utc = _as_utc(now or dt.datetime.now(dt.timezone.utc))
-    counts = {"checked": 0, "fired": 0, "skipped_backoff": 0, "skipped_running": 0, "auto_paused": 0}
+    counts = {"checked": 0, "fired": 0, "skipped_backoff": 0, "skipped_running": 0, "auto_paused": 0,
+              "held_by_access": 0}
     workflows = all_workflows(pg)
     all_jids = [r["job_id"] for wf in workflows for r in wf["runs"]]
     states = _job_states(pg, all_jids)
@@ -2467,6 +2441,7 @@ def tick(
         for wf in workflows
     )
     chat_acls = _load_teams_chat_acls(state_dir) if has_teams else None
+    doors: dict[str, WorkflowDoor] = {}
     for wf in workflows:
         counts["checked"] += 1
         was_active = wf["status"] == "active"
@@ -2498,7 +2473,20 @@ def tick(
         elif wf["trigger_kind"] == "event":
             if not in_active_window(wf["trigger"], now_utc):
                 continue
-            for dk, note, job_text in _match_events(pg, wf, chat_acls=chat_acls):
+            ev = str(wf["trigger"].get("event") or "")
+            person = str(wf["person"])
+            wf_door: Optional[WorkflowDoor] = None
+            if ev in BUSINESS_EVENT_KINDS or ev == "sharepoint_updated":
+                wf_door = doors.get(person)
+                if wf_door is None:
+                    wf_door = _door_for(pg, person, state_dir=state_dir)
+                    doors[person] = wf_door
+                if not wf_door.authorized:
+                    counts["held_by_access"] += 1
+                    LOG.warning("assist workflows: %s (%s) held by access door for %s (%s)",
+                                wf["workflow_id"], person, ev, wf_door.deny_reason)
+                    continue
+            for dk, note, job_text in _match_events(pg, wf, chat_acls=chat_acls, state_dir=state_dir, door=wf_door):
                 if dk in wf["fired_keys"]:
                     continue
                 if _fire_once(pg, wf, dk, note, job_text):
@@ -2548,7 +2536,7 @@ def dry_run_workflow(
             else None
         )
         try:
-            raw_matches = _match_events(pg, fake_wf, chat_acls=chat_acls)
+            raw_matches = _match_events(pg, fake_wf, chat_acls=chat_acls, state_dir=state_dir)
             for _dk, note, _text in raw_matches[:5]:
                 matches.append({"note": note, "detail": clean_instr[:140]})
         except Exception as exc:  # noqa: BLE001 - dry-run never crashes on minimal/missing event store

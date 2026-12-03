@@ -941,9 +941,16 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
     # first business read. Same rule: every key and every marking set of a class held.
     # Avoid per-row set() allocations over ~38k classes and hoist token_set once.
     key_held, set_held, token_set = set(keys), set(sets), set(tokens)
-    for cid, aks, rms, dms in pg.execute(
+    from operating.pg import meta_cache
+    cached_door = meta_cache.load_door_classes(pg, schema)
+    if cached_door is not None:
+        ac_rows, cc_rows = cached_door
+    else:
+        ac_rows = pg.execute(
             f"SELECT id, audience_keys, rec_marks, doc_marks FROM {schema}.{CLASSES} "
-            "WHERE NOT blocked ORDER BY 1").fetchall():
+            "WHERE NOT blocked ORDER BY 1").fetchall()
+        cc_rows = None
+    for cid, aks, rms, dms in ac_rows:
         if aks and not all(k in key_held for k in aks):
             continue
         if rms and not all(m in set_held for m in rms):
@@ -968,8 +975,10 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
     held_sets, key_set = set_held, key_held
     masks: dict[str, list[int]] = {}
     marked: dict[int, frozenset[str]] = {}
-    for cid, marks, needs in pg.execute(
-            f"SELECT id, marks, needs FROM {schema}.{COL_CLASSES}").fetchall():
+    if cc_rows is None:
+        cc_rows = pg.execute(
+            f"SELECT id, marks, needs FROM {schema}.{COL_CLASSES}").fetchall()
+    for cid, marks, needs in cc_rows:
         marks = marks if isinstance(marks, dict) else json.loads(marks)
         needs = needs if isinstance(needs, dict) else json.loads(needs or "{}")
         marked[cid] = frozenset(marks) | frozenset(needs)

@@ -423,6 +423,29 @@ class StandbyTest(unittest.TestCase):
             "standby_missing:plx_old": ("breach", "critical")})
         self.assertIn("past the WAL budget's 8 GB pause line", found["standby:past"]["detail"])
 
+    def test_expected_intervals_registers_assist_workflows_and_mail_links_timers(self) -> None:
+        table = timers.load_table({})
+        box_sys = table["timers"]["box"]["system"]
+        for timer_name in ("plx-assist-workflows.timer", "plx-mail-links.timer"):
+            self.assertIn(timer_name, box_sys)
+            self.assertGreater(box_sys[timer_name]["late_h"], 0)
+        svc_done = dict(LoadState="loaded", ActiveState="inactive", Result="success",
+                        ExecMainStatus="0", ExecMainExitTimestamp=at(T0 - timedelta(minutes=5)),
+                        InactiveEnterTimestamp=at(T0 - timedelta(minutes=5)))
+        text = snapshot(system=(
+            show(Id="plx-assist-workflows.timer", LoadState="loaded", ActiveState="active",
+                 Unit="plx-assist-workflows.service")
+            + show(Id="plx-assist-workflows.service", **svc_done)
+            + show(Id="plx-mail-links.timer", LoadState="loaded", ActiveState="active",
+                   Unit="plx-mail-links.service")
+            + show(Id="plx-mail-links.service", **svc_done)
+        ))
+        found = timers.box_checks(lambda: text, table, {}, T0)
+        unlisted = [c["name"] for c in found if c["name"].startswith("timer_unlisted:")]
+        breaches = [c["name"] for c in found if c["state"] == "breach"]
+        self.assertEqual(unlisted, [])
+        self.assertEqual(breaches, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,8 +43,12 @@ BATCH = 1000
 COLUMNS = ["hop", "direction", "link_type", "tier", "via", "type", "handle", "label",
            "record_date", "system", "facts", "known"]
 # the catalog's field kinds a record's ``facts`` show (record_types.fields[].kind), beside
-# the fields the catalog lists as category-like (record_types.kinds)
-FACT_KINDS = frozenset(gv.NUMERIC_KINDS) | frozenset(gv.DATE_KINDS) | {"enum", "boolean"}
+# the fields the catalog lists as category-like (record_types.kinds). ``identifier``: every
+# number the record goes by beside its label (a BC purchase invoice labelled by BC's own
+# number 108002 is the supplier's INVOICETEST2; an order's supplier or customer reference),
+# so an answer names the record by what it holds, never by one number alone
+FACT_KINDS = frozenset(gv.NUMERIC_KINDS) | frozenset(gv.DATE_KINDS) | {"enum", "boolean",
+                                                                        "identifier"}
 VIEWS = ["records", "record_links"]
 
 

@@ -16,7 +16,7 @@ from operating.pg.business_views import (
     Cell, Reader, Rec, Row, Thing, _binds, _marks, _marks_size, _rep_handle, _text,
     binding_rank, customer_things, fill, money, name_linked, party_handle, pick,
     pilot_binding, to_date, view)
-from operating.pg.business_views_chain import _fill_num, _single_linked
+from operating.pg.business_views_chain import _fill_num, _single_linked, lot_things
 from operating.pg.business_views_supply import PO_PROPS, product_things
 
 DOC_SCHEMES = BUSINESS_SCHEMES + ("graph-mail", "sharepoint")
@@ -181,8 +181,8 @@ RECEIPT_PO_LINK = "Receipt.receives"
        ("product_handle", "text", "handle of linked item (join products on handle)"),
        ("lot_handle", "text", "handle of linked lot (join lots on handle)")],
       reads=("ReceiptLine", "Receipt", "PurchaseOrder", "Product", "Lot"),
-      memos=("products",),
-      covers=False)
+      memos=("products", "lots"),
+      covers=False, version=2)
 def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("ReceiptLine", RECEIPT_LINE_PROPS)
     if not recs:
@@ -203,9 +203,7 @@ def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
     for_item = rd.linked(RL_ITEM_LINK, recs, products)
 
-    lot_recs = rd.records("Lot", ("lot_number", "lot_text"))
-    lot_things = rd.clusters("Lot", lot_recs)
-    lot_by_id = {r.object_id: t for t in lot_things for r in t.members}
+    lot_recs, _lot_things, lot_by_id = lot_things(rd)
     rl_to_lot = rd.linked(RL_LOT_LINK, recs, lot_recs)
 
     for thing in rl_things:

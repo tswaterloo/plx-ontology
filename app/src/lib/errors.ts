@@ -105,7 +105,8 @@ function generic(incident?: string): string {
 }
 
 /** Server states shown as a plain banner rather than an error. */
-export type NoticeKind = "busy" | "off";
+/** "withheld": a saved answer not shown now (a source no longer open, or not checkable): its reason, and Ask it again. */
+export type NoticeKind = "busy" | "off" | "withheld";
 
 export function noticeKind(err: unknown): NoticeKind | undefined {
   const code = err && typeof err === "object" && "code" in err ? (err as { code: unknown }).code : undefined;

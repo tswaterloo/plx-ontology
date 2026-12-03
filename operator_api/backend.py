@@ -187,7 +187,7 @@ from .cli import (  # noqa: F401 - re-exported
 from .backend_common import (
     _clean_text, _iso, GRANT_SCREENS, REWARM_FLOOR_SECONDS, SCREENS_AGAIN_MOST,
     AHEAD_LATER, SCREENS_AGAIN_SECONDS, SCREENS_AHEAD, SHAPE_SECONDS, SHAPE_WAIT_FACTOR, STOP_JOIN_SECONDS,
-    FRESHNESS_SECONDS, UNSERVABLE_STATUSES)
+    FRESHNESS_SECONDS, UNSERVABLE_STATUSES, is_unservable_page)
 from .recurring_api import RecurringMixin
 from .backend_warm import DIRECTORY_ROUND, WarmMixin  # noqa: F401 - re-export
 from .backend_ask import AskMixin  # noqa: F401 - re-export
@@ -343,8 +343,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         # the margin reads each order on its own plan run, waiting on the store: here its
         # orders spread over the Ask pool's workers (``_spread``), on a pool slot one by one
         spread = section in SPREAD_SECTIONS and len(self.ask_workers) >= 2
+        applies = _section_applies(section, object_type)
         slot = pool.slot_for(section, m.PAGE_SECTIONS) if pool is not None and not spread \
-            else None
+            and applies else None
         if slot is not None:
             future = pool.submit(slot, reader.key, (reader, object_type, object_id, section))
             try:
@@ -1211,8 +1212,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 return self._refused(reader, key, held, before, read, error, refresh=started)
         except (TimeoutError, errors.UserFacing) as error:
             return self._refused(reader, key, held, before, read, error, refresh=started)
-        if held is not None and isinstance(getattr(value, "status", None), str) \
-                and getattr(value, "status") in UNSERVABLE_STATUSES:
+        if held is not None and is_unservable_page(value):
             stale = self._stale_copy(key, held, before)
             if stale is not None:
                 if started:
@@ -3681,6 +3681,10 @@ def kept_plan_run(backend: WorkspaceBackend, view: Any, kind: str, oid: str, fam
             # here (a plan takes seconds, cold)
             plan_section_door.answer_not_run(oid, family, plan_section_door.last_miss())
             return {}
+        if family == "late_po" and kind not in plan_section_door.KINDS:
+            # Supplier late_po fans out across up to 15 POs live (>150 s, starving slot 0).
+            plan_section_door.answer_not_precomputed(family)
+            return {}
     with view._request():
         key = page_key(view, ("plan", family, oid))
 
@@ -4147,9 +4151,10 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
 
     # Fast door-scoped SQL path for PurchaseOrder (returns accurate ordered/received/expected in ~5 ms)
     if kind == "PurchaseOrder":
-        po_num = _po_number_of(page["object_id"], "", values)
+        page_oid = page.get("object_id") or ""
+        po_num = _po_number_of(page_oid, "", values) if page_oid else ""
         if po_num:
-            po_handle = plx_page_resolve(view, "purchase_orders", page["object_id"]) or ""
+            po_handle = plx_page_resolve(view, "purchase_orders", page_oid) or ""
             got = plx_page_rows(view, [{
                 "name": "po_lines_by_number",
                 "params": {"number": po_num, "po_handle": po_handle, "limit": 50},
@@ -4550,6 +4555,9 @@ def _page_model(backend: WorkspaceBackend, view: Any, page: Mapping[str, Any]) -
     if kind in ("Batch", "AssemblyOrder"):
         facts, timeline = _batch_and_ao_enrich(
             backend, view, kind, oid, label, values, facts, related, timeline)
+    if kind == "Lot":
+        from .page_core import lot_enrich
+        facts = lot_enrich(backend, view, label, values, facts, related=related)
     return m.ObjectPage(object_id=oid, type=kind, type_label=type_label,
                         label=label[:200], summary=str(summary)[:600],
                         status=status, facts=facts, timeline=timeline[:50], linked=linked,

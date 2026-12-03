@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
 import json
 import re
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from . import models as m
 from .errors import UserFacing
@@ -706,6 +706,118 @@ def core_page(backend: Any, view: Any, object_type: str, object_id: str) -> m.Ob
                                    copy=lambda model: model.model_copy(deep=True))
 
 
+def lot_enrich(
+    backend: Any,
+    view: Any,
+    label: str,
+    values: Any,
+    facts: list[m.Fact],
+    related: Optional[list[m.ObjectRef]] = None,
+) -> list[m.Fact]:
+    """Enrich Lot pages with human product name and received date from the reader-scoped
+    ``lots`` business view (``biz_page.lots``), keeping exact source citations and failing
+    closed when a lot number is ambiguous across different products."""
+    from . import presentation
+    from .backend import citation_handle, plain
+    from .page_parts import plx_page_rows
+
+    lot_number = ""
+    handle = ""
+    for v in values or ():
+        if not isinstance(v, Mapping):
+            continue
+        prop = str(v.get("property") or "").lower()
+        val = plain(v.get("value"))
+        if not lot_number and val and prop in ("lot_number", "lot", "lot_no"):
+            lot_number = str(val).strip()
+        if not handle:
+            h = citation_handle(v.get("citation"))
+            if isinstance(h, str) and h:
+                handle = h
+    if not lot_number:
+        lot_number = re.sub(r"^Lot\s*[:#\-\s]+", "", (label or "").strip(), flags=re.I).strip()
+    if not handle:
+        for f in facts:
+            for src in f.sources or ():
+                if getattr(src, "handle", None):
+                    handle = str(src.handle)
+                    break
+            if handle:
+                break
+    if not handle and not lot_number:
+        return list(facts)
+
+    got = plx_page_rows(view, [{
+        "name": "lot_by_handle_or_number",
+        "params": {"handle": handle, "lot_number": lot_number},
+    }])
+    rows = (got[0].get("lot_by_handle_or_number") or []) if got is not None else []
+    if not rows:
+        return list(facts)
+
+    row: Optional[Mapping[str, Any]] = None
+    if handle:
+        row = next((r for r in rows if str(r.get("handle") or "") == handle), None)
+    if row is None and related:
+        rel_codes = {
+            (r.label or "").strip().lower()
+            for r in related
+            if r.type in ("Product", "Item", "FgItem") and (r.label or "").strip()
+        }
+        if rel_codes:
+            matched = [r for r in rows if str(r.get("item_code") or "").strip().lower() in rel_codes]
+            if len(matched) == 1:
+                row = matched[0]
+    if row is None and len(rows) == 1:
+        row = rows[0]
+    if row is None:
+        return list(facts)
+
+    rhandle = str(row.get("handle") or "")
+    if not rhandle:
+        return list(facts)
+
+    out_facts = list(facts)
+    have_heads = {(f.text or "").split(":", 1)[0].strip().lower() for f in out_facts}
+
+    received_raw = row.get("received_date")
+    if received_raw not in (None, "") and not any(
+        k in have_heads for k in ("received date", "received", "receipt date", "date received")
+    ):
+        rd = presentation.date_words(str(received_raw))
+        if rd:
+            out_facts.insert(0, m.Fact(
+                text=f"Received date: {rd}",
+                sources=[backend._source(view, rhandle, fields={"received_date": rd})],
+                check="read_from_record",
+            ))
+            have_heads.add("received date")
+
+    prod_name = str(row.get("product") or "").strip()
+    item_code = str(row.get("item_code") or "").strip()
+    if prod_name:
+        full_prod = (
+            f"{prod_name} ({item_code})"
+            if item_code and item_code.lower() not in prod_name.lower()
+            else prod_name
+        )
+        has_prod = "product" in have_heads or any(
+            prod_name.lower() in (f.text or "").lower() for f in out_facts
+        )
+        if not has_prod:
+            out_facts.insert(0, m.Fact(
+                text=f"Product: {full_prod}",
+                sources=[backend._source(view, rhandle, fields={"product": full_prod})],
+                check="read_from_record",
+            ))
+        if related is not None:
+            for idx, ref in enumerate(related):
+                if ref.type in ("Product", "Item", "FgItem") and prod_name.lower() not in (ref.label or "").lower():
+                    related[idx] = ref.model_copy(update={"label": full_prod[:200]})
+
+    return out_facts
+
+
 def read_core(backend: Any, view: Any, oid: str) -> m.ObjectPage:
     """The card's title and facts, each citing a source this reader may open; nothing the
     walk decides (status, timeline, links, documents, what was not found, conflicts) is
@@ -720,7 +832,9 @@ def read_core(backend: Any, view: Any, oid: str) -> m.ObjectPage:
         raise CoreUnread(oid)
     kind = str(((page.get("card") or {}).get("object") or {}).get("object_type") or "Object")
     with view._request():
-        label, facts, _values, _currency = card_facts(backend, view, page, core=True)
+        label, facts, values, _currency = card_facts(backend, view, page, core=True)
+        if kind == "Lot":
+            facts = lot_enrich(backend, view, label, values, facts)
         type_label = raw_type_label(kind)
         clean_lbl = clean_subject(label, fallback=type_label or clean_enum(kind, "object_type") or kind, max_len=200)
         model = m.ObjectPage(

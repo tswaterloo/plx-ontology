@@ -96,6 +96,18 @@ class QueryStore:
         out["measure"] = json.loads(out["measure"]) if out.get("measure") else None
         return out
 
+    def door_parts(self, mark: str) -> Optional[dict[str, Any]]:
+        """The door's parts kept under ``mark`` (``ask_reopen_door``), or None."""
+        with self._lock:
+            got = self._conn.execute("SELECT reader, body FROM door_parts WHERE mark = ?",
+                                     (mark,)).fetchone()
+        return dict(got) if got is not None else None
+
+    def put_door_parts(self, mark: str, reader: str, body: bytes) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR IGNORE INTO door_parts (mark, reader, at, body) "
+                               "VALUES (?, ?, ?, ?)", (mark, reader, _iso_now(), body))
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -612,8 +624,13 @@ def _records(backend: Any, reader: Any, trace: Mapping[str, Any], sql: str, offs
     else:
         columns, feed = shown, {}
     handles = [(cell(r, "opens") or cell(r, "handle")) for r in rows]
+    from .ask_evidence import fill_portal_ids
+    from .portal_ids import finder as portal_ids_finder
+    asked = [{"handle": h, "_fields": {}} for h in dict.fromkeys(h for h in handles if h)]
+    fill_portal_ids(asked, portal_ids_finder(backend))   # a Portal row's live-Portal id
     links = resolve_external_links_batch(
-        [{"handle": h} for h in handles if h], state_dir=getattr(backend, "state_dir", None))
+        [{"handle": a["handle"], "fields": a["_fields"]} for a in asked],
+        state_dir=getattr(backend, "state_dir", None))
     records = []
     for r, target in zip(rows, handles):
         if not target:

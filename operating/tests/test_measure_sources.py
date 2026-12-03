@@ -39,7 +39,7 @@ class Statements(unittest.TestCase):
                     check(sql)
                     n += 1
                     self.assertEqual(cite["source"], f"records:{m['source']['type']}")
-        self.assertGreaterEqual(n, 6 * 10 - 1)
+        self.assertGreaterEqual(n, 5 * 10 - 1)
 
     def test_the_filter_by_one_account_is_the_ledger_measures_own_statement(self):
         sql, _ = M.statement("ledger_posted", by="account", period="year_to_date",

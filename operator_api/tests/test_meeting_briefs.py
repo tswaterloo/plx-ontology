@@ -158,6 +158,35 @@ class AskedFromABrief(unittest.TestCase):
         self.assertIn("They asked for net 60", got[0])
         self.assertIn("graph-mail://a/1@1", got[0])
 
+    def test_ported_meeting_prompt_extracts_handle_when_context_missing_and_renders_subject_handle(self):
+        from types import SimpleNamespace as NS
+        from operator_api import brief_context as bc, models as m
+
+        json_oid = 'CalendarEvent:meetings.calendar_events:{"id":"AAMkSYNTH==","mailbox":"mbx-1"}'
+        stored = "calendar-event://mbx-1/AAMkSYNTH%3D%3D@g1-9"
+        seen = []
+
+        class Backend:
+            def meeting_brief(self, reader, t, i):
+                seen.append((t, i))
+                b = AskedFromABrief._brief(self_)
+                return b.model_copy(update={"subject_sources": [
+                    m.Source(system="Calendar", handle=stored, label="Weekly sync")
+                ]})
+
+        self_ = self
+        ported_q = (
+            "[Ported context: Meeting - Weekly sync]\n"
+            "Linked records:\n"
+            f"- Weekly sync (CalendarEvent: {json_oid})\n"
+            "---\n"
+            "Prepare a meeting brief."
+        )
+        got = bc.lines(Backend(), None, NS(context=None, question=ported_q))
+        self.assertEqual(seen, [("CalendarEvent", json_oid)])
+        self.assertEqual(len(got), 1)
+        self.assertIn(f"Subject handle: {stored}", got[0])
+
 
 class DoorMeetingBriefRouting(unittest.TestCase):
     def test_uses_fast_postgres_door_when_available(self):

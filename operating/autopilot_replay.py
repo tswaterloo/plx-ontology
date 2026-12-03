@@ -221,8 +221,7 @@ def mail_sent(st: Any, people: Any, who: set[str], since: str, until: str
                         **autopilot_events.routine_note(subject, body,
                                           sender, to, addresses_of.get(box, set()), domains,
                                           oid),
-                        "workflow": wf.classify(subject, body,
-                                                side),
+                        "workflow": wf.classify((autopilot_events._handles_of(r) or [""])[0]),
                         "conversation": autopilot_records._v(r, "conversation_id") or None,
                         "to": sorted(set(to)), "records": sorted(links.get(oid, ())),
                         "object_id": oid})
@@ -403,7 +402,7 @@ def teams_sent(st: Any, people: Any, who: set[str], since: str, until: str
                 out.append({"person": sender,
                             "at": autopilot_records._v(row, "created_at"), "kind": "teams_sent",
                             "workflow": TEAMS_WORKFLOW,
-                            "topic": wf.classify("", text, "internal"),
+                            "topic": wf.classify((autopilot_events._handles_of(row) or [""])[0]),
                             "conversation": conversation,
                             "other_at": ap._iso(max(others)) if others else None,
                             "to": [], "records": [], "object_id": oid})
@@ -1061,6 +1060,9 @@ def replay(st: Any, people: Any, *, role: str, out: Path, since: datetime, until
     result["gate"] = {"precision": str(autopilot_engine.GATE_PRECISION), "min_judged": autopilot_engine.GATE_MIN_JUDGED,
                       "on": "held_out" if splits else "window",
                       "passed": sorted(f for f, v in gated.items() if v["passes_gate"])}
+    # how many of the window's messages had a model-read work type (the rest are ``unclassified``)
+    from . import work_types
+    result["work_types"] = work_types.status()
     (root / "result.json").write_text(json.dumps(result, indent=1, sort_keys=True))
     write_gate(out / autopilot_engine.GATE_FILE, role, sorted(who), gated)
     return result

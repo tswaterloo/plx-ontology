@@ -27,10 +27,29 @@ class _CallBound:
         self.live: dict[tuple, Any] = {}
         self.live_decided: set[tuple] = set()
         self.down: dict[str, str] = {}
-        # True while a search tool runs (SEARCH_TOOLS): no live re-read is started.
-        self.search = False
         # Per-call decisions of the search mail gate (``_mail_search_gate``).
         self.memo: dict[Any, Any] = {}
+
+    @property
+    def search(self) -> bool:
+        """True while a search tool runs (SEARCH_TOOLS) on this context: no live re-read is
+        started. Kept per context (``_SEARCHING``), not on the shared bound: the legs of
+        one ``plx.search`` share the call's bound on threads of their own, and the
+        documents leg (a search tool) must not turn the mail and Teams leg's gate into a
+        search gate while both run, nor turn it back mid-gate when it ends; each leg
+        decides as it did when they ran one after the other."""
+        return id(self) in _SEARCHING.get()
+
+    @search.setter
+    def search(self, on: bool) -> None:
+        now = _SEARCHING.get()
+        _SEARCHING.set(now | {id(self)} if on else now - {id(self)})
+
+
+# The bounds (by id) a search tool runs under on this context (``_CallBound.search``); a
+# context copied for a thread (``contextvars.copy_context``) carries it there.
+_SEARCHING: ContextVar[frozenset[int]] = ContextVar("plx_capture_searching",
+                                                    default=frozenset())
 
 
 # Reads a documents search's SharePoint lookup beside its projected search

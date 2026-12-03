@@ -321,6 +321,14 @@ def _graph_argv(command: str) -> Callable[[Path, Mapping[str, Any]], list[str]]:
             args += ["--only-mailboxes", ",".join(options["mailboxes"])]
         if command == "mail-capture" and options.get("skip_mailboxes"):
             args += ["--skip-mailboxes", ",".join(options["skip_mailboxes"])]
+        if command == "mail-capture" and options.get("cold_folder_interval_seconds"):
+            args += ["--cold-folder-interval-seconds", str(options["cold_folder_interval_seconds"])]
+        if command == "mail-capture" and options.get("cold_folders_per_mailbox"):
+            args += ["--cold-folders-per-mailbox", str(options["cold_folders_per_mailbox"])]
+        if command == "mail-capture" and options.get("hot_folder_days"):
+            args += ["--hot-folder-days", str(options["hot_folder_days"])]
+        if command == "mail-capture" and options.get("skip_read_back") is True:
+            args += ["--skip-read-back"]
         if options.get("page_size"):
             args += ["--page-size", str(options["page_size"])]
         if options.get("registry"):
@@ -644,7 +652,9 @@ SOURCES: dict[str, SourceSpec] = {spec.name: spec for spec in (
                writes=_state_store("bc"), unlisted=_bc_unlisted),
     SourceSpec("mail", "microsoft-graph", _graph_argv("mail-capture"), summarize_mail,
                {**_GRAPH_FIELDS, "page_size": "int", "principal": "str",
-                "skip_mailboxes": "strs"},
+                "skip_mailboxes": "strs", "cold_folder_interval_seconds": "seconds",
+                "cold_folders_per_mailbox": "int", "hot_folder_days": "int",
+                "skip_read_back": "flag"},
                frozenset({"live_audience"}),
                GRAPH_ENV, projected="graph_mail", writes=_state_store("graph_mail")),
     # The Assist readers' narrow mail scope, polled on its own fast cadence beside the
@@ -652,7 +662,9 @@ SOURCES: dict[str, SourceSpec] = {spec.name: spec for spec in (
     # (``partition_mail_priority``); the capture's per-mailbox locks still make any
     # accidental overlap skip rather than race a cursor.
     SourceSpec("mail_priority", "microsoft-graph", _graph_argv("mail-capture"), summarize_mail,
-               {**_GRAPH_FIELDS, "page_size": "int", "principal": "str", "mailboxes": "strs"},
+               {**_GRAPH_FIELDS, "page_size": "int", "principal": "str", "mailboxes": "strs",
+                "cold_folder_interval_seconds": "seconds", "cold_folders_per_mailbox": "int",
+                "hot_folder_days": "int", "skip_read_back": "flag"},
                frozenset({"scope", "live_audience", "mailboxes", "budget_seconds"}),
                GRAPH_ENV, projected="graph_mail", writes=_state_store("graph_mail")),
     # The mail store's backlogs (attachments the OCR backlog deferred, the fast path's

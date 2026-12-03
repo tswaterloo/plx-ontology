@@ -5,7 +5,7 @@ import { useFeedbackDialog } from "@/components/feedback-dialog";
 import { workflowLabel } from "@/lib/autopilot";
 import { AUTOPILOT_STEPS, FEEDBACK_STEPS, type RoleGuide as Guide } from "@/lib/onboarding";
 
-/** Autopilot workflow names as people see them on the Autopilot page (registry labels). */
+/** Assist workflow names as people see them on the Assist page (registry labels). */
 const AUTOPILOT_NAMES: Record<string, string> = {
   customer_po: "Customer PO received",
   customer_request: "Customer asks for status or documents",
@@ -74,7 +74,7 @@ export function RoleGuide({ guide }: { guide: Guide }) {
         </ul>
       </Section>
 
-      <Section id="guide-autopilot" title="Autopilot">
+      <Section id="guide-autopilot" title="Assist">
         <ul className={list} data-testid="guide-autopilot">
           {AUTOPILOT_STEPS.map((s) => (
             <li key={s}>{s}</li>
@@ -92,8 +92,8 @@ export function RoleGuide({ guide }: { guide: Guide }) {
         )}
         <p className="text-[12px] text-muted">
           A workflow shows a Turn on switch only once it has passed its check for you. See{" "}
-          <Link href="/assist?tab=switches" className="underline">
-            Autopilot
+          <Link href="/assist?tab=automations" className="underline">
+            Assist
           </Link>
           .
         </p>

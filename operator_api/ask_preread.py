@@ -41,9 +41,31 @@ def reads_for(question: str, *, context_record: Optional[str] = None
     return session_prefetch.sql_reads(question, context_record=context_record)
 
 
+def bundle_for(question: str, *, context_record: Optional[str] = None,
+               allow_records: bool = True, allow_search: bool = True,
+               allow_po_lifecycle: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    """Turn-0 parallel pre-fetch bundle for ``question`` (delegates to the one shared
+    definition ``operating.session_prefetch.entity_bundle``): ``plx.sql`` record/name
+    reads plus parallel ``plx.po_lifecycle`` (for PO codes) and ``plx.search``."""
+    from operating import session_prefetch
+    return session_prefetch.entity_bundle(
+        question, context_record=context_record, allow_records=allow_records,
+        allow_search=allow_search, allow_po_lifecycle=allow_po_lifecycle)
+
+
+def _is_valid_result(tool: str, parsed: Mapping[str, Any]) -> bool:
+    if tool == "plx.search":
+        return isinstance(parsed.get("documents"), list)
+    if tool == "plx.po_lifecycle":
+        return parsed.get("ok") is True and isinstance(parsed.get("pos"), list)
+    rid = parsed.get("result")
+    return isinstance(rid, str) and rid.startswith("sql://")
+
+
 def valid_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Pre-read ``tool_call`` events that returned a non-error result stored under a
-    result id (``sql://...``)."""
+    """Pre-read ``tool_call`` events that returned a non-error usable result (``sql://...``
+    for ``plx.sql``, ``documents`` for ``plx.search``, ``ok=True`` + ``pos`` for
+    ``plx.po_lifecycle``)."""
     kept: list[dict[str, Any]] = []
     for event in events:
         if event.get("type") != "tool_call" or event.get("is_error"):
@@ -51,8 +73,7 @@ def valid_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         parsed = _parsed(event.get("result"))
         if not isinstance(parsed, Mapping) or parsed.get("error"):
             continue
-        rid = parsed.get("result")
-        if isinstance(rid, str) and rid.startswith("sql://"):
+        if _is_valid_result(str(event.get("name") or ""), parsed):
             kept.append(dict(event))
     return kept
 
@@ -72,9 +93,8 @@ def error_reason(event: Mapping[str, Any]) -> Optional[str]:
         if isinstance(err, Mapping):
             return f"{err.get('code') or 'error'}: {err.get('message') or 'failed'}"
         return str(err)
-    rid = parsed.get("result") if isinstance(parsed, Mapping) else None
-    if not (isinstance(rid, str) and rid.startswith("sql://")):
-        return "no result id returned"
+    if not isinstance(parsed, Mapping) or not _is_valid_result(str(event.get("name") or ""), parsed):
+        return "no usable result returned"
     return None
 
 
@@ -87,10 +107,69 @@ class PrereadBatch:
     job: Any = None
 
 
-def _compact_result(parsed: Mapping[str, Any], max_chars: int) -> str:
+def _compact_search(parsed: Mapping[str, Any], max_chars: int) -> str:
+    """Compact ``plx.search`` pre-read for Turn 1 prompt: shorten long snippets and strip
+    redundant own-origin envelopes (same rules as ``operating.model_view``) without
+    mutating the stored event, and trim trailing documents only if still over ``max_chars``."""
+    from operating import model_view as mv
+    docs_in = parsed.get("documents")
+    compact_docs: list[Any] = []
+    if isinstance(docs_in, list):
+        for item in docs_in:
+            if not isinstance(item, Mapping):
+                compact_docs.append(item)
+                continue
+            own = mv._own_handles(item, "plx.search")
+            clean = mv._without_own_origin(dict(item), own)
+            for field_name in ("snippet", "title"):
+                if field_name in clean:
+                    clean[field_name], _ = mv._cut_text(clean[field_name])
+            compact_docs.append(clean)
+    body = {**parsed, "documents": compact_docs}
+    text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= max_chars:
+        return text
+    meta = {k: parsed[k] for k in ("searched", "coverage", "completeness", "gaps",
+                                   "egress_withheld", "unchecked") if k in parsed}
+    kept_docs: list[Any] = []
+    for doc in compact_docs:
+        trial = {**meta, "documents": [*kept_docs, doc], "prompt_truncated": True}
+        if len(json.dumps(trial, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            break
+        kept_docs.append(doc)
+    return json.dumps({**meta, "documents": kept_docs, "prompt_truncated": True},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_po_lifecycle(parsed: Mapping[str, Any], max_chars: int) -> str:
+    text = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= max_chars:
+        return text
+    trimmed = {k: v for k, v in parsed.items() if k not in ("rows", "columns")}
+    text = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= max_chars:
+        return text
+    pos = parsed.get("pos") if isinstance(parsed.get("pos"), list) else []
+    meta = {k: parsed[k] for k in ("ok", "as_of", "po", "found", "note", "row_count")
+            if k in parsed}
+    kept: list[Any] = []
+    for entry in pos:
+        trial = {**meta, "pos": [*kept, entry], "prompt_truncated": True}
+        if len(json.dumps(trial, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            break
+        kept.append(entry)
+    return json.dumps({**meta, "pos": kept, "prompt_truncated": True},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_result(parsed: Mapping[str, Any], max_chars: int, tool: str = "plx.sql") -> str:
     """Compact JSON for one pre-read result; if the full rows exceed ``max_chars``, keep
     its result id, scope, profile, columns, chain and card summary and point to paging so
     the result id is always usable."""
+    if tool == "plx.search":
+        return _compact_search(parsed, max_chars)
+    if tool == "plx.po_lifecycle":
+        return _compact_po_lifecycle(parsed, max_chars)
     text = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= max_chars:
         return text
@@ -115,9 +194,10 @@ def prompt_section(events: Sequence[Mapping[str, Any]], *,
         parsed = _parsed(event.get("result"))
         if not isinstance(parsed, Mapping):
             continue
+        name = str(event.get("name") or "")
         called = event.get("arguments") or {}
-        body = _compact_result(parsed, max_chars)
-        shown.append(f"{event.get('name')} {json.dumps(called, ensure_ascii=False)} returned:\n{body}")
+        body = _compact_result(parsed, max_chars, tool=name)
+        shown.append(f"{name} {json.dumps(called, ensure_ascii=False)} returned:\n{body}")
     if shown:
         sections.append(HEADING + "\n\n" + "\n\n".join(shown))
     notes: list[str] = []

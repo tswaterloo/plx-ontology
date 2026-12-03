@@ -146,5 +146,11 @@ describe("The question box: one box, one Deep switch, sample questions by team",
     expect(firstGroup([], true).id).toBe("leadership");
     expect(firstGroup(undefined, false).id).toBe("leadership");
     expect(firstGroup(["purchasing"], false).id).toBe("purchasing");
+    // Non-Finance roles & View-As hints default to the viewer's own department instead of Leadership (P1-4)
+    expect(firstGroup(["Operations / Shipping"], false).id).toBe("customer_service");
+    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_late_purchase_orders", "supplier_lead_time"] }).id).toBe("purchasing");
+    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_open_orders", "measure_late_orders"] }).id).toBe("customer_service");
+    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_batches_on_hold", "complaints_latest"] }).id).toBe("quality");
+    expect(firstGroup(undefined, undefined, { homeBasis: "company", itemIds: ["measure_revenue"] }).id).toBe("leadership");
   });
 });

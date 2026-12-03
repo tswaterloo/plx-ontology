@@ -59,7 +59,7 @@ class EvalPrincipalHostTest(th.HostCase):
         super().setUp()
         from integrations.tests import test_capture_sharepoint as sp_t
         policy, portal = tsi.identity_files(self.root / "config" / "readers", users=[
-            tsi.user_row(tsi.OID_A, sp_t.RICARDO), tsi.user_row(tsi.OID_B, th.mail_t.UPN_A)])
+            tsi.user_row(tsi.OID_A, sp_t.RICARDO), tsi.user_row(th.mail_t.BOX_A, th.mail_t.UPN_A)])
         self.write("reader-audience.json", {
             "schema": "plx-live-source-audience/v1", "tenant": "plx",
             "default_classification": "internal",
@@ -70,8 +70,8 @@ class EvalPrincipalHostTest(th.HostCase):
         self.config = self.write_config(live_audience="reader-audience.json",
                                         employee_policy=str(policy), portal_access=str(portal))
         self.run_cycle()
-        self.owner = {"uid": "cmuser" + tsi.OID_B[-7:], "email": th.mail_t.UPN_A,
-                      "entraTenantId": tsi.TID, "entraObjectId": tsi.OID_B}
+        self.owner = {"uid": "cmuser" + th.mail_t.BOX_A[-7:], "email": th.mail_t.UPN_A,
+                      "entraTenantId": tsi.TID, "entraObjectId": th.mail_t.BOX_A}
         self.environ = {si.SESSION_TICKET_SECRET_ENV: th.SECRET,
                         era.STATE_ENV: str(self.state), era.HOST_CONFIG_ENV: str(self.config)}
         self.started: list[list[str]] = []

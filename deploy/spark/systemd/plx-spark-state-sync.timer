@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the Sparks' state copies within a day of the box (spark_run refuses a copy older than 30 h)
+
+[Timer]
+# 2:20 AM and 2:20 PM Eastern (07:20 and 19:20 UTC)
+OnCalendar=*-*-* 07,19:20:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

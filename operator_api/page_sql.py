@@ -1641,6 +1641,11 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
             code = r.get("code")
             if isinstance(code, str) and code and code.strip().lower() != title.strip().lower():
                 sub.append(code)
+        elif kind == "customer":
+            for key in ("code", "status", "context"):
+                v = r.get(key)
+                if isinstance(v, str) and v.strip() and v.strip().lower() != title.strip().lower():
+                    sub.append(v.strip())
         elif kind == "staff":
             for key in ("context", "code"):
                 v = r.get(key)
@@ -1649,30 +1654,16 @@ def search(backend: Any, reader: Any, q: str, limit: int) -> list[m.Suggestion]:
             if not sub:
                 sub.append("Team")
         else:
-            is_dup_order = (
-                kind in ("purchase_order", "sales_order")
-                and isinstance(handle, str)
-                and title_counts.get((kind, clean_title.lower()), 0) > 1
-            )
-            order_status = (
-                clean_enum(r["status"], "status")
-                if isinstance(r.get("status"), str) and kind in ("sales_order", "purchase_order")
-                else None
-            )
+            is_dup_order = kind in ("purchase_order", "sales_order") and isinstance(handle, str) and title_counts.get((kind, clean_title.lower()), 0) > 1
+            order_status = clean_enum(r["status"], "status") if isinstance(r.get("status"), str) and kind in ("sales_order", "purchase_order") else None
             if is_dup_order:
-                sys_tag = system_of(handle)
-                if sys_tag:
-                    sub.append(sys_tag)
-                if order_status:
-                    sub.append(order_status)
+                for tag in (system_of(handle), order_status):
+                    if tag:
+                        sub.append(tag)
             for key in ("context", "code"):
                 v = r.get(key)
                 if isinstance(v, str) and v.strip() and v.strip().lower() != title.strip().lower():
-                    sub.append(
-                        _numbered("PO", v)
-                        if kind in ("sales_order", "sales_invoice") and key == "code"
-                        else v
-                    )
+                    sub.append(_numbered("PO", v) if kind in ("sales_order", "sales_invoice") and key == "code" else v)
             if order_status and not is_dup_order:
                 sub.append(order_status)
         sub_filtered = [s for s in sub if clean_text(s).lower() != clean_title.lower()]
@@ -1938,10 +1929,10 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
         if _od_pos:
             _od_s = " + ".join(f"${amt:,.2f} {c}".strip() for c, amt in _od_pos)
             facts.append(m.BizFact(label="Overdue", value=m.BizCell(text=_od_s)))
-        # the code is the account (298 names are 838 accounts, each its own Sage code):
-        # in the header, so two accounts of one name are never read as one
-        subtitle = " · ".join(x for x in ("Customer", clean_text(head.get("customer_code")))
-                              if x)
+        # the code and currency identify the account (298 names are 838 accounts, often CAD/USD
+        # Sage twins): in the header, so two accounts of one name are never read as one
+        subtitle = " · ".join(x for x in ("Customer", clean_text(head.get("customer_code")),
+                                          clean_text(head.get("currency"))) if x)
     else:
         title = chain
         subtitle = f"Chain of {len(accounts)} accounts"

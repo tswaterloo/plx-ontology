@@ -76,7 +76,8 @@ from operating.ontology_tools_traverse import with_leads
 
 SVC = "svc:workbench-host"
 OPS = "staff:operations"
-ENV = {**SOURCE_ENV, "SHAREPOINT_SITE_ID": sp_t.SITE_ID, "PLX_WORKBENCH_API_KEY": KEY}
+ENV = {**SOURCE_ENV, "SHAREPOINT_SITE_ID": sp_t.SITE_ID, "PLX_WORKBENCH_API_KEY": KEY,
+       "PLX_STAFF_SCOPE": "off"}
 MAN = tb.CO[0]
 PO_NUMBER, VENDOR, ITEM, SUPPLIER_NUMBER = "PO-8840", "V-311", "ITEM-K7", "PI-77310"
 PO_ID = f'PurchaseOrder:bc.purchase_orders:{{"id":"{gid(1, 1)}"}}'
@@ -223,6 +224,8 @@ class AcceptanceJourney(unittest.TestCase):
         for patcher in (patch("socket.socket.connect", side_effect=AssertionError("network")),
                         patch("socket.create_connection",
                               side_effect=AssertionError("network")),
+                        # audience-map mode: this journey tests live-audience.json department grants
+                        patch.dict(os.environ, {"PLX_STAFF_SCOPE": "off"}),
                         # synthetic mailboxes (the test opt-out of test_capture_mail)
                         patch.object(MailScope, "builtin", return_value=mail_t.SYNTHETIC)):
             patcher.start()
@@ -321,7 +324,7 @@ class AcceptanceJourney(unittest.TestCase):
         # ``mcp_server`` reads the people exclusion from its process environment.
         excluded = "PLX_EXCLUDED_PEOPLE_OIDS"
         with patch.dict(os.environ, {"T": ticket, si.SESSION_TICKET_SECRET_ENV: SECRET,
-                                     excluded: ENV[excluded]}):
+                                     excluded: ENV[excluded], "PLX_STAFF_SCOPE": "off"}):
             code, _out, err = self.host(
                 "mcp", "--state-dir", str(self.state), "--config", str(self.config),
                 "--session-ticket-env", "T", sender=self.directory,

@@ -156,9 +156,20 @@ def passes_bar(precision: Mapping[str, Any] | None) -> bool:
     return (value >= BAR and checked >= MIN_CHECKED) or (value >= 1.0 and checked >= 1)
 
 
+_PRECISION_KEYS = ("value", "checked", "correct", "on", "source", "commit", "note")
+
+
+def _public_precision(precision: Any) -> dict[str, Any] | None:
+    """Project internal precision metadata to the public AlertPrecision schema."""
+    if not isinstance(precision, Mapping):
+        return None
+    return {k: precision[k] for k in _PRECISION_KEYS if k in precision}
+
+
 def public() -> dict[str, Any]:
     """The active registry as the app reads it (Watching's per-kind list; retired excluded)."""
     return {"rule": registry()["rule"], "kinds": registry()["kinds"],
-            "types": [{k: t.get(k) for k in ("type", "kind", "label", "precision",
-                                              "actionable", "default", "home", "roles")}
+            "types": [{k: (_public_precision(t.get(k)) if k == "precision" else t.get(k))
+                       for k in ("type", "kind", "label", "precision",
+                                 "actionable", "default", "home", "roles")}
                       for t in registry()["types"] if not t.get("retired")]}

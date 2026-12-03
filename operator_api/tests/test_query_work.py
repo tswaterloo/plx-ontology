@@ -35,15 +35,17 @@ class Statements(unittest.TestCase):
                 for f in work.filters:
                     self.assertIn(f.text, spec.sql)
                     out = check(ins.filtered_sql(spec.sql, [{"index": f.index, "text": None}]))
-                    self.assertEqual(out.count("TRUE") - spec.sql.count("TRUE"), 1)
+                    self.assertEqual(out.count("TRUE") - spec.sql.count("TRUE"),
+                                     1 - f.text.count("TRUE"))
                 with_filters += bool(work.filters)
         self.assertGreater(with_filters, 40)
         sql, _ = ms.statement("late_orders")
         texts = [f.text for f in ins.work_of(sql).filters]
         self.assertEqual(texts, [
             "status = 'open'", "days_late > 0",
-            "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') = 'live'",
-            "order_type IS DISTINCT FROM 'quote'", "of_record IS NOT NULL"])
+            "order_type IS DISTINCT FROM 'quote'", "of_record IS NOT NULL",
+            "NOT (coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live')",
+            "NOT (coalesce(source_systems, '') = 'filemaker')"])
         self.assertEqual(ins.work_of(sql).views, ["sales_orders"])
 
     def test_and_inside_between_case_and_a_subquery_stays_in_its_filter(self):

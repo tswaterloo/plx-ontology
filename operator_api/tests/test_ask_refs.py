@@ -61,6 +61,39 @@ class Refs(unittest.TestCase):
                      "not summed", "division by zero", "no USD sum"):
             self.assertIn(part, why)
 
+    def test_count_of_a_one_row_aggregate_result_is_refused_never_printed_as_1(self):
+        """Live 12-03 (release 0ee929a862): "1 open purchase orders are late" over a 4-row
+        table: the headline was count() of the late measure's one row (value 4). A result
+        that is one row by construction (a measure read with no breakdown, a statement of
+        aggregates and no GROUP BY) has no row count to print: count() of it goes back for
+        repair saying which cell to cite; a listing's count and a grouped count print."""
+        def ev(rid, args, got):
+            e = sql(rid, ["value", "row_count", "unread_cells"], [["4", "4", "0"]],
+                    {"rows": 1, "exact": True})
+            body = json.loads(e["result"])
+            body.update(got)
+            return dict(e, result=json.dumps(body), input=args)
+        cases = (
+            (ev(B, {"measure": "late_purchase_orders"}, {"measure": {"id": "late"}}), True),
+            (ev(B, {"measure": "late_purchase_orders", "by": "supplier"},
+                {"measure": {"id": "late"}}), False),
+            (ev(B, {"sql": "SELECT count(*) AS n, max(days_late) FROM purchase_orders "
+                           "WHERE verdict = 'late'"}, {}), True),
+            (ev(B, {"sql": "SELECT supplier, count(*) FROM purchase_orders GROUP BY 1"}, {}),
+             False),
+            (ev(B, {"sql": "SELECT po_number FROM purchase_orders WHERE x"}, {}), False),
+            (ev(B, {"sql": "not sql at all ((("}, {}), False))
+        for event, refused in cases:
+            got = render(f"{{{{count({B})}}}} open purchase orders are late; "
+                         f"{{{{{B}#row=0.value}}}} by the measure", [event])
+            if refused:
+                self.assertTrue(got.text.startswith("[?]"), event["input"])
+                self.assertIn("cite the cell that holds the count", got.bad[0])
+                self.assertTrue(got.text.endswith("4 by the measure"))
+            else:
+                self.assertEqual(got.text, "1 open purchase orders are late; 4 by the measure",
+                                 event["input"])
+
     def test_a_measures_stated_exclusion_is_printed_by_reference(self):
         late = json.loads(LATE["result"])
         # S2: the reference prints how many records the parameter leaves out (n), never
@@ -275,6 +308,30 @@ class Form(unittest.TestCase):
                      f"{{{{sum({B}.owed, CAD)}}}}", events=[self.sql()])
         self.assertEqual(got.text, "873,195.75 | 114.21 | 3.1235 | 12.5 | 873,195.75")
         self.assertEqual(got.bad, [])
+
+    def test_a_whole_number_stored_at_a_scale_prints_whole(self):
+        """h16 (12-03): avg() over integers came back 26.0000000000000000 and printed so;
+        a stored number never keeps trailing zeros, whole or not."""
+        ev = sql(B, ["avg_days_late", "n"], [["26.0000000000000000", "1000"]],
+                 {"rows": 1, "exact": True, "columns": [
+                     {"column": "avg_days_late", "nulls": 0, "distinct": 1,
+                      "sum": "26.0000000000000000", "max": "26.0000000000000000"},
+                     {"column": "n", "nulls": 0, "distinct": 1, "sum": "1000"}]})
+        got = render(f"{{{{{B}#row=0.avg_days_late}}}} days | {{{{{B}#row=0.n}}}} | "
+                     f"{{{{max({B}.avg_days_late)}}}}", events=[ev])
+        self.assertEqual((got.text, got.bad), ("26 days | 1,000 | 26", []))
+
+    def test_a_header_that_is_no_plain_name_never_breaks_printing(self):
+        """h18 (12-03): a TypeError ("expected string ..., got 'dict'") in printing ended the
+        Ask with no answer. A result whose header holds a wrapped name, a blank or a number
+        (a document's sheet) prints its references; the wrapped name is matched as text."""
+        ev = sql(B, [{"untrusted_text": "Customer name"}, None, 2026, "total"],
+                 [["Luvo", "x", "y", "21631.18"]],
+                 {"rows": 1, "exact": True, "columns": [
+                     {"column": "total", "nulls": 0, "distinct": 1, "sum": "21631.18"}]})
+        got = render(f"{{{{{B}#row=0.total}}}} | {{{{{B}#row=0.\"Customer name\"}}}}",
+                     events=[ev])
+        self.assertEqual((got.text, got.bad), ("21,631.18 | Luvo", []))
 
     def test_a_column_the_profile_does_not_call_money_is_never_rounded_to_cents(self):
         ev = sql(B, ["x"], [["1.23456"]], {"rows": 1, "exact": True, "columns": [

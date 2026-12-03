@@ -125,6 +125,19 @@ class SqlDoor(unittest.TestCase):
                          sorted(h for h in shown if "portal" in (stored[h] or "")))
         self.assertEqual(self.column(both), [str(len(self.column(both_seen)))])
 
+    def test_dates_in_a_statement_are_the_companys_day_never_utcs(self):
+        """HARD20 h10 (12-03): "yesterday" was counted as a UTC day (193 mails of 1,305).
+        Every plx.sql statement reads in the business zone: a timestamp at 03:00 UTC on 3 Dec
+        is 2 Dec, and a bare '2026-12-02' bound starts at the company's midnight."""
+        out = self.sql("SELECT (timestamptz '2026-12-03 03:00:00+00')::date AS day, "
+                       "timestamptz '2026-12-02' AS starts, "
+                       "date_trunc('day', timestamptz '2026-12-03 03:00:00+00') AS trunc")
+        self.assertNotIn("error", out, out)
+        day, starts, trunc = (_cell(c) for c in out["rows"][0]["cells"])
+        self.assertEqual(day, "2026-12-02")
+        self.assertEqual(starts, "2026-12-02T00:00:00-05:00")
+        self.assertEqual(trunc, "2026-12-02T00:00:00-05:00")
+
     def test_a_columns_meaning_comes_with_its_first_result_then_not_again(self):
         """Column meanings (A19): the result says what each column read from a view means,
         from the view's own documentation (what describe gives), once to a reader in a
@@ -143,6 +156,64 @@ class SqlDoor(unittest.TestCase):
         with mock.patch.object(sqlt.SqlTool, "MEANING_WINDOW", -1):
             self.assertIn("meanings", self.sql("SELECT name FROM customers"))
 
+    def test_a_read_by_hand_is_told_the_measures_exclusions_it_did_not_decide(self):
+        """HARD20 h18 (12-03): a revenue sum written by hand over sales_invoice_lines held
+        970,679.49 CAD of BC pilot invoices the revenue measure leaves out (CAD 7,726,412.12
+        against the governed 6,755,732.63); h19 left the two pilot late POs out unnamed. A
+        statement over a view the measures govern that decides none of their stated
+        exclusions is told each one, from the measure registry (one definition): the
+        condition, what it says, the measures and what to do. A statement whose WHERE names
+        the column has decided it and is told nothing; the note comes once in the window;
+        an unreadable registry is said, never silent; a restricted reader gets the same
+        rule and no row of data in it."""
+        from operating import measures
+        sqlt.SqlTool._told.clear()
+        sql = "SELECT revenue_currency, sum(revenue) AS v FROM sales_invoice_lines GROUP BY 1"
+        got = self.sql(sql)
+        self.assertNotIn("error", got, got)
+        said = {(g["view"], g["leaves_out"]): g for g in got.get("governed") or ()}
+        pilot = said[("sales_invoice_lines", "pilot")]
+        rule = [p for m in ("revenue", "gross_margin")
+                for p in measures.parameters_of(measures.measures()[m])
+                if p["excludes_where"] == "pilot"]
+        self.assertTrue(rule)
+        self.assertEqual(pilot["says"], rule[0]["says"])
+        self.assertTrue({"revenue", "gross_margin"} <= set(pilot["measures"]), pilot)
+        self.assertIn("NOT (pilot)", pilot["note"])
+        self.assertIn("beside", pilot["note"])
+        # told once in the window; a statement that decides it is told nothing either way
+        self.assertNotIn("governed", self.sql(sql))
+        sqlt.SqlTool._told.clear()
+        for decided in (sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"),
+                        sql.replace(" GROUP BY", " WHERE l.pilot IS TRUE GROUP BY")
+                           .replace("sales_invoice_lines", "sales_invoice_lines l")):
+            out = self.sql(decided)
+            self.assertNotIn("error", out, out)
+            self.assertFalse([g for g in out.get("governed") or ()
+                              if g.get("leaves_out") == "pilot"], decided)
+        # a view no measure governs: nothing said
+        self.assertNotIn("governed", self.sql("SELECT name FROM customers"))
+        # the registry unreadable: said on the result, the rows still served
+        sqlt.SqlTool._told.clear()
+        with mock.patch.object(measures, "governed_exclusions", side_effect=OSError("gone")):
+            out = self.sql(sql)
+        self.assertTrue(out["rows"])
+        self.assertEqual([(g["view"], g["status"]) for g in out["governed"]],
+                         [("sales_invoice_lines", "unknown")])
+        # a statement the reader cannot read for its conditions decides nothing: told
+        sqlt.SqlTool._told.clear()
+        from operating import sql_work
+        with mock.patch.object(sql_work, "work", return_value=None):
+            out = self.sql(sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"))
+        self.assertIn("pilot", {g.get("leaves_out") for g in out.get("governed") or ()})
+        # a restricted reader: the same rule, and no value of any row in it
+        sqlt.SqlTool._told.clear()
+        ops = sqlt.SqlTool(self.base()).call("plx.sql", {"sql": sql}, OPS)
+        theirs = {g["leaves_out"] for g in ops.get("governed") or ()}
+        self.assertIn("pilot", theirs)
+        cells = {str(c) for r in got["rows"] for c in r["cells"] if c is not None}
+        self.assertFalse(cells & {str(v) for g in ops["governed"] for v in g.values()})
+
     def test_names_runs_on_the_real_views_and_counts_what_a_name_names(self):
         """``{"names": ...}`` (``operating.name_finder``) read as the door reads any statement:
         the state columns it groups by are text in the views (the first version took them for
@@ -153,7 +224,11 @@ class SqlDoor(unittest.TestCase):
             for col in (*status, *blocked, *active):
                 self.assertEqual(bv.VIEWS[view].col(col).kind, "text", (view, col))
         word = sorted(self.names())[0].split()[0]
-        out = sqlt.SqlTool(self.base()).call("plx.sql", {"names": word}, FULL)
+        # each kind's matches are read from its own table first (12-02: every match's
+        # '%word%' was read as a placeholder there, so every names call fell back to
+        # reading through the door alone, 17 s live; said only in a warning)
+        with self.assertNoLogs("operating.ontology_tools_sql", level="WARNING"):
+            out = sqlt.SqlTool(self.base()).call("plx.sql", {"names": word}, FULL)
         self.assertNotIn("error", out, out)
         self.assertEqual(out["columns"],
                          ["kind", "status", "blocked", "active", "n", "kind_total", "example"])
@@ -1624,3 +1699,24 @@ class SqlDoorV2(SqlDoor):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchDayBound(unittest.TestCase):
+    """A plx.search ``since``/``until`` day is the company's day too (h10, 12-03): its
+    midnight in ``bv.BUSINESS_TZ``, the whole day for ``until``; an instant stays as sent."""
+
+    def test_a_day_bound_is_the_business_days_midnight(self):
+        import datetime as dt
+        from operating.pg import comms_search as cs
+        since, until = cs.instant("2026-12-02"), cs.instant("2026-12-02", end=True)
+        self.assertEqual(since.astimezone(dt.timezone.utc).isoformat(),
+                         "2026-12-02T05:00:00+00:00")
+        self.assertEqual(until.astimezone(dt.timezone.utc).isoformat(),
+                         "2026-12-03T05:00:00+00:00")
+        # summer: EDT, four hours
+        self.assertEqual(cs.instant("2026-07-15").astimezone(dt.timezone.utc).hour, 4)
+        self.assertEqual(cs.instant("2026-12-02T10:00:00Z").isoformat(),
+                         "2026-12-02T10:00:00+00:00")
+        with self.assertRaises(cs.SearchInputError):
+            cs.instant("2026-13-02")
+

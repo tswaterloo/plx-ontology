@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from types import SimpleNamespace
 from decimal import Decimal
 
 from operator_api import charts as ch
@@ -626,3 +627,91 @@ class DocumentChartsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DocumentShapes(unittest.TestCase):
+    """HARD20 h18 (12-03): plx.make_document with dict-shaped inputs. A slide outline sent
+    as an object for ``content`` or ``name``, an object as a table's title or a citation's
+    words, is refused with
+    what to send, never written into the file as its Python form; a table whose cells come
+    wrapped (``untrusted_text``) and a citation with an object beside its words make the file."""
+
+    def backend(self):
+        from operator_api.assistant_tools import AssistantToolsMixin
+        from operator_api.instruct_api import InstructMixin
+        wrapped = lambda s: {"untrusted_text": s}
+        out = {"result": "sql://" + "c" * 20, "columns": ["customer", "currency", "total"],
+               "rows": [{"cite": "c0", "cells": [wrapped("Luvo Medical"), "CAD", "21631.18"]},
+                        {"cite": "c1", "cells": [wrapped("LTF Club"), "CAD", "13970.71"]}],
+               "row_count": 2, "as_of": "2026-12-03", "profile": {"rows": 2, "exact": True}}
+        made = []
+
+        class Worker:
+            def run(self, reader, job, timeout=0, **_how):
+                view = type("V", (), {})()
+                view._call = lambda tool, args: out
+                return job(view)
+
+        class Uploads:
+            def prepare(self, key, **kw):
+                made.append(kw)
+                return {"size": len(kw["data"]), "digest": "d", "upload_id": "u",
+                        "file_id": "f_1"}
+
+        class B(AssistantToolsMixin, InstructMixin):
+            reads = Worker()
+
+            def __init__(self):
+                pass
+
+            def _instruct_guard(self):
+                return object()
+
+            def _uploads(self):
+                return Uploads()
+        return B(), made
+
+    def call(self, **args):
+        from unittest import mock
+        b, made = self.backend()
+        base = {"name": "Sales", "kind": "pptx",
+                "content": "# Sales 2026\n[chart 1]\n[table 1]\n- point",
+                "charts": [{"sql": "SELECT 1", "type": "bar", "x": "customer",
+                            "y": ["total"], "title": "Top"}],
+                "tables": [{"sql": "SELECT 1", "title": "Top customers"}],
+                "citations": [{"sql": "SELECT 1", "label": "Top customers",
+                               "as_of": "2026-12-03", "row": {"a": 1}}]}
+        with mock.patch("operator_api.feedback.clean",
+                        lambda text, guard, limit: str(text)[:limit]):
+            got = b._document_call(SimpleNamespace(key="k", session=None),
+                                   {**base, **args})
+        return got, made
+
+    def test_objects_for_text_are_refused_with_what_to_send(self):
+        for key in ("content", "name"):
+            for value in ({"slides": [{"title": "Top"}]}, [{"title": "Top"}]):
+                got, made = self.call(**{key: value})
+                self.assertIn("refused", got, (key, value))
+                self.assertIn(f"{key} is text", got["refused"])
+                self.assertEqual(made, [])
+        got, made = self.call(citations=[{"sql": "SELECT 1", "label": {"untrusted_text": "x"},
+                                          "as_of": {"a": 1}}])
+        self.assertEqual(got["refused"], "Citation 1: label, as_of must be text: send it "
+                         "again with each as text.")
+        self.assertEqual(made, [])
+        got, made = self.call(tables=[{"sql": "SELECT 1", "title": {"a": "b"}}])
+        self.assertIn("Table 1 is not a table", got["refused"])
+        self.assertEqual(made, [])
+
+    def test_wrapped_cells_and_object_citations_make_the_file(self):
+        for kind in ("pptx", "docx", "pdf", "xlsx"):
+            got, made = self.call(kind=kind)
+            self.assertNotIn("refused", got, (kind, got))
+            self.assertEqual(len(made), 1)
+            data = made[0]["data"]
+            if data[:2] == b"PK":   # an Office file: every part of it
+                import io, zipfile
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    data = b"".join(z.read(n) for n in z.namelist())
+            self.assertIn(b"Luvo Medical", data) if kind != "pdf" else None
+            self.assertNotIn(b"untrusted_text", data)

@@ -23,9 +23,11 @@ class CoverTests(unittest.TestCase):
         self.assertNotIn("SECRET-ROW-CELL", text)
 
     def test_the_prompt_is_the_probes_and_a_flag_of_another_kind_is_refused(self):
-        self.assertIn("Find only these three kinds of statement", ac.PROMPT)
+        self.assertIn("Find only these four kinds of statement", ac.PROMPT)
         with self.assertRaises(ac.Unreadable):
-            ac.parse('{"flags": [{"kind": "D", "sentence": "s"}]}')
+            ac.parse('{"flags": [{"kind": "E", "sentence": "s"}]}')
+        with self.assertRaises(ac.Unreadable):
+            ac.parse('{"flags": [{"kind": "d", "sentence": "s"}]}')
         with self.assertRaises(ac.Unreadable):
             ac.parse("no json")
         self.assertEqual(ac.parse('{"flags": []}'), [])
@@ -607,3 +609,59 @@ class CoverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SelfContradiction(unittest.TestCase):
+    """h16 (HARD20 12-03): the opening said one of four figures could be checked while the
+    answer's own table verified two. The cover pass reads the answer against itself (kind D),
+    the flag goes back as an inconsistency, and the patch turn asks for agreement with the
+    table, not only for narrowing."""
+
+    ANSWER = ("Only one of their four numbers can be fully checked, and it's wrong.\n\n"
+              "| Their figure | Ours | Verdict |\n|---|---|---|\n| 31 | 51 | Too low |\n"
+              "| 4 | 18 | Too low |\n| 2 | ? | Can't confirm |\n| 97% | ? | Can't confirm |")
+
+    def test_a_headline_the_table_contradicts_is_flagged_and_sent_back_as_inconsistent(self):
+        self.assertIn("SELF-CONTRADICTION", ac.PROMPT)
+        reply = json.dumps({"flags": [{"kind": "D", "sentence": "Only one of their four "
+                                       "numbers can be fully checked, and it's wrong.",
+                                       "why": "the table marks two figures too low",
+                                       "would_settle": ""}]})
+        got = ac.check(object(), "are their numbers right?", self.ANSWER, [sql_event(1)],
+                       call=lambda p: reply)
+        self.assertEqual((got.status, [f["kind"] for f in got.flags]), ("checked", ["D"]))
+        self.assertEqual(ac.as_claims(got.flags)[0]["verdict"], "inconsistent")
+        patched, unplaced = ac.patches(self.ANSWER, self.ANSWER, got)
+        self.assertEqual((len(patched), unplaced), (1, []))
+        said = ac.patch_message(patched)
+        self.assertIn("own table or list", said)
+        self.assertIn("the table marks two figures too low", said)
+
+
+
+class HeadlineAgainstTableRunsInTime(unittest.TestCase):
+    """Live 12-03 (release 0ee929a862): "1 open purchase orders are late today" over the
+    answer's own 4-row table went out unchecked. Kind D runs in the covering pass, and the
+    smart mode ran that pass before the answer only on its risk words, none of which the
+    sentence held: the check ran after the answer had gone. An opening line whose whole
+    numbers are none of a table's row counts now makes it run first; an opening that
+    agrees with its table, one with no number, or no table leaves the mode as it was."""
+
+    TABLE = ("| PO | Supplier | Days late |\n|---|---|---|\n| PO5482 | Atlas | 55 |\n"
+             "| PO5508 | Actera | 23 |\n| PO5483 | Azelis | 6 |\n| PO5634 | Flavex | 1 |")
+
+    def test_a_count_the_table_does_not_hold_makes_the_check_run_before_the_answer(self):
+        events = [sql_event(4)]
+        cases = {"**1 open purchase orders are late today.**": True,
+                 "Two suppliers, 3 open POs late.": True,
+                 "**4 open purchase orders are late today.**": False,
+                 "Late POs worth 12,176.07 CAD.": False,
+                 "These purchase orders are late.": False}
+        for head, sync in cases.items():
+            answer = head + "\n\n" + self.TABLE
+            self.assertEqual(ac.headline_vs_table(answer), sync, head)
+            if sync:
+                self.assertEqual(ac.needs_sync_check(answer, events),
+                                 (True, "headline_count_vs_table"), head)
+        self.assertFalse(ac.headline_vs_table("1 open purchase order is late."))
+        self.assertFalse(ac.headline_vs_table(""))

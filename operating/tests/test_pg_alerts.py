@@ -28,7 +28,7 @@ EMAIL_COLS = ("handle text, unit integer, ai_ok boolean, excluded boolean, mailb
               "mailbox_shared boolean, bulk_sender boolean, is_bulk boolean, "
               "owner_role text, owner_replied_at timestamptz, sender text, sender_domain text, "
               "subject text, records text[], object_ids text[], "
-              "to_addresses text[], cc_addresses text[], thread text, message_id text, "
+              "to_addresses text[], cc_addresses text[], addresses text[], thread text, message_id text, "
               "received_at timestamptz, sent_at timestamptz")
 ME = "ann@ours.example"
 # per mailbox id its owner's addresses (the mail capture's, in production): ann's mailbox
@@ -119,15 +119,18 @@ class AlertRules(unittest.TestCase):
             self.sent("k-" + handle, to=[values["sender"]], mailbox=values["mailbox"],
                       days_ago=60)
 
-    def sent(self, handle, to, mailbox=ME, days_ago=0.0, thread=None, cc=()):
+    def sent(self, handle, to, mailbox=ME, days_ago=0.0, thread=None, cc=(), sender=None):
         """A message the mailbox owner sent ``days_ago`` before DAY noon."""
         at = (dt.datetime(2026, 11, 17, 12, tzinfo=dt.timezone.utc)
               - dt.timedelta(days=days_ago))
+        from_addr = sender or mailbox
+        addrs = sorted({a for a in (from_addr, *to, *cc) if a})
         self._insert(dict(handle=handle, unit=7, ai_ok=True, excluded=False, mailbox=mailbox,
                           mailbox_shared=False, bulk_sender=False, is_bulk=False,
-                          owner_role="none", sender=mailbox,
-                          sender_domain=mailbox.rpartition("@")[2],
+                          owner_role="none", sender=from_addr,
+                          sender_domain=from_addr.rpartition("@")[2],
                           subject="sent", to_addresses=list(to), cc_addresses=list(cc),
+                          addresses=addrs,
                           thread=thread or "t-" + handle, message_id="<" + handle + ">",
                           received_at=at, sent_at=at))
 
@@ -1109,6 +1112,31 @@ class AlertRules(unittest.TestCase):
         self.fire("needs_my_reply")
         self.assertEqual(set(self.rows("needs_my_reply")),
                          {"m_known", "m_cc_known", "m_thread"})
+
+    def test_needs_my_reply_historic_correspondent_and_boundary_order(self):
+        # Correspondent written to >180 days ago (hits old_corr GIN path), both To and Cc,
+        # plus secondary owner alias from OWNERS[ME][-1].
+        self.mail("m_old_to", known=False, sender="old@client.example")
+        self.sent("s_old_to", to=["old@client.example"], days_ago=400)
+        self.mail("m_old_cc", known=False, sender="old_cc@client.example")
+        self.sent("s_old_cc", to=["other@client.example"], cc=["old_cc@client.example"],
+                  days_ago=365, sender=OWNERS[ME][-1])
+        # Same sender sends two threads: owner first wrote to them BETWEEN the two messages.
+        # Only the later message (after the owner's write) is owed.
+        self.mail("m_before", known=False, sender="split@client.example", hours_ago=96,
+                  thread="t-split-1")
+        self.sent("s_between", to=["split@client.example"], days_ago=2, thread="t-split-mid")
+        self.mail("m_after", known=False, sender="split@client.example", hours_ago=6,
+                  thread="t-split-2")
+        # Cold sender with multiple messages in window stays excluded.
+        self.mail("m_cold_1", known=False, sender="cold2@vendor.example", hours_ago=72,
+                  thread="t-cold-1")
+        self.mail("m_cold_2", known=False, sender="cold2@vendor.example", hours_ago=6,
+                  thread="t-cold-2")
+        out = self.fire("needs_my_reply")["needs_my_reply"]
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(set(self.rows("needs_my_reply")),
+                         {"m_old_to", "m_old_cc", "m_after"})
 
     def test_reply_eval_scores_the_rule_against_what_the_owner_did(self):
         from operating.pg import reply_eval

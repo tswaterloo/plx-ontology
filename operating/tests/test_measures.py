@@ -334,6 +334,7 @@ class MeasureDoor(unittest.TestCase):
             off = self.call({"measure": m["id"]}, FULL)
             on = self.call({"measure": m["id"], "parameters": {"one_system": True}}, FULL)
             bad = self.call({"measure": m["id"], "parameters": {"nope": True}}, FULL)
+            kept_where = measures.where_sql(m["id"])
         if off.get("error", {}).get("code") in ("unknown_view", "not_ready"):
             self.skipTest(f"{m['view']} not in the fixture")
         self.assertIn("error", bad)
@@ -346,6 +347,21 @@ class MeasureDoor(unittest.TestCase):
         self.assertIsInstance(ex["n"], int)
         self.assertEqual(rows(on), rows(off) + ex["n"])
         self.assertEqual(on["excluded"], [])
+        # each record it leaves out is one statement away (h19 12-03: "2 pilot POs left out"
+        # unnamed): the records statement lists exactly the n records, every one outside the
+        # figure's own rows, and the read says to name them where the answer lists records
+        if ex["n"]:
+            self.assertIn("by number", ex["say"])
+            listed = self.call({"sql": ex["records"]}, FULL)
+            self.assertNotIn("error", listed, listed)
+            handles = {str(tsql._cell(r["cells"][listed["columns"].index("handle")]))
+                       for r in listed["rows"]}
+            self.assertEqual(len(handles), ex["n"])
+            kept = self.call({"sql": f"SELECT handle FROM {m['view']} WHERE {kept_where}"},
+                             FULL)
+            self.assertFalse(handles & {str(tsql._cell(r["cells"][0])) for r in kept["rows"]})
+        else:
+            self.assertNotIn("records", ex)
 
     def test_a_moving_period_reads_what_today_s_dates_read_and_names_no_date(self):
         """this_month, year_to_date ... are statements on now(), never today's dates (a

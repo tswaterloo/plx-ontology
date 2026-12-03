@@ -162,3 +162,37 @@ export function poNumberOf(label: string | null | undefined): string | null {
   const m = /(?:\bPO\b\s*#?\s*)?([A-Z]{0,3}\d{3,}(?:-\d+)?)/i.exec(label ?? "");
   return m ? m[1] : null;
 }
+
+/** Format a PO heading without double-prefixing ("PO100610" -> "PO100610", "100610" -> "PO 100610"). */
+export function formatPoRef(poNumber: string): string {
+  const trimmed = poNumber.trim();
+  if (!trimmed) return "PO";
+  if (/^PO(?:\s|#|-|\d)/i.test(trimmed)) return trimmed.replace(/^po/i, "PO");
+  return `PO ${trimmed}`;
+}
+
+const LIFECYCLE_SYSTEM_LABEL: Readonly<Record<string, string>> = {
+  filemaker: "FileMaker",
+  fm: "FileMaker",
+  portal: "Portal",
+  bc: "Business Central",
+  business_central: "Business Central",
+  sage: "Sage 300",
+  mc: "Mission Control",
+};
+
+/** Humanize raw system lists in lifecycle step details ("Open in filemaker,portal" -> "Open in FileMaker, Portal"). */
+export function formatLifecycleDetail(detail: string): string {
+  if (!detail) return detail;
+  return detail.replace(
+    /\b(Open|Closed|Received|Recorded|Entered|Posted|Issued)\s+in\s+([a-z][a-z0-9_]*(?:\s*,\s*[a-z][a-z0-9_]*)*)\b/gi,
+    (_m, verb: string, rawSystems: string) => {
+      const parts = rawSystems
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => LIFECYCLE_SYSTEM_LABEL[s.toLowerCase()] ?? s);
+      return `${verb} in ${parts.join(", ")}`;
+    },
+  );
+}

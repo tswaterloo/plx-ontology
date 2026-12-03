@@ -8,7 +8,7 @@ import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudBu
 import { AskDisplaySwitcher } from "./ask-display-switcher";
 import { EvidenceList } from "./evidence-list";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
-import { chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
+import { amountColumns, groupAmountCell, chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, plural } from "@/lib/format";
@@ -84,11 +84,14 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     () => (written ? head.map(() => false) : head.map((h, j) => isMonthStartColumn(h, rows, j))),
     [head, rows, written],
   );
+  const amountCols = useMemo(() => (written ? amountColumns(head, rows) : head.map(() => false)), [head, rows, written]);
   const cell = (text: string, j: number) =>
     ids[j] && isRecordNumber(text)
       ? <RecordCell value={text.replace(/\*\*/g, "").trim()} kind={labels[j]} />
       : written
-        ? text.includes("\n")
+        ? amountCols[j]
+          ? <Inlines xs={inlines(groupAmountCell(text))} />
+          : text.includes("\n")
           ? text.split("\n").map((part, k) => <Fragment key={k}>{k > 0 && <br />}<Inlines xs={inlines(part)} /></Fragment>)
           : <Inlines xs={inlines(text)} />
         : checked(formatCellValue(text, head[j], { monthOnly: monthCols[j] }));

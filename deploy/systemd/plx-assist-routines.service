@@ -1,5 +1,6 @@
 # PLX Assist mined routines refresh (reads assist.actions / assist.matters in Postgres; writes assist.routines).
-# Runs Python directly with --days 60 (no bash/date subshell forks, avoiding systemd Result=resources).
+# Runs Python directly with --days 180 (no bash/date subshell forks, avoiding systemd Result=resources):
+# On the live log 180 days found a usual weekly act of a kind of work for 10 people, 60 days for 3.
 [Unit]
 Description=PLX Assist mined routines refresh
 After=postgresql.service
@@ -14,7 +15,7 @@ EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
-ExecStart=/data/venv/bin/python3 -m operating.assist_routines mine --days 60
+ExecStart=/data/venv/bin/python3 -m operating.assist_routines mine --days 180
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

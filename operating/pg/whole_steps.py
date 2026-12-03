@@ -173,10 +173,16 @@ def _touched(cur: Any, through: int | None, *, limit: int | None = None) -> list
     cur.execute("SELECT to_regclass('ontology.applied_owned') IS NOT NULL")
     if not cur.fetchone()[0]:
         return []
-    cur.execute("SELECT DISTINCT object_id FROM ontology.applied_owned WHERE seq > %s AND "
+    since = int(through or 0)
+    if since > 0:
+        cur.execute("SELECT coalesce(max(seq), 0) FROM ontology.applied_owned")
+        if since >= int(cur.fetchone()[0]):
+            return []
+    head = "SELECT object_id" if limit == 1 else "SELECT DISTINCT object_id"
+    cur.execute(f"{head} FROM ontology.applied_owned WHERE seq > %s AND "
                 "NOT starts_with(layer, %s) AND split_part(object_id, ':', 1) = ANY(%s)"
                 + (f" LIMIT {int(limit)}" if limit else ""),
-                (int(through or 0), LAYER_PREFIX, _types()))
+                (since, LAYER_PREFIX, _types()))
     return [r[0] for r in cur.fetchall()]
 
 

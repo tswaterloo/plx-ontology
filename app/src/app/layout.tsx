@@ -27,7 +27,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // proxy's fresh CSP nonce (src/proxy.ts).
   const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
-    <html lang="en-CA" data-theme="light" style={{ colorScheme: "light" }} suppressHydrationWarning>
+    <html lang="en-CA" data-theme="light" suppressHydrationWarning>
       <head>
         {/* Signals glisse that glisse/styles.css is already bundled under CSP 'self' (prevents runtime nonceless <style> injection). */}
         <meta id="glisse-styles" />

@@ -57,7 +57,7 @@ import {
 import { assistItemPortPayload, peekAssistPort, portToAsk } from "@/lib/ask-port";
 import { NO_FILTERS } from "@/lib/autopilot";
 import { noticeKind, plainError } from "@/lib/errors";
-import { formatPersonName, humanizeIsoTimestamps, objectHref, safeHref } from "@/lib/format";
+import { formatInlineMoney, formatPersonName, humanizeIsoTimestamps, objectHref, safeHref } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useStaleRefresh } from "@/lib/stale-refresh";
 import type { ActionsLog, AutopilotArea, CardActionOffer, ProactiveSuggestion, SuggestionDraft, WorkLogPage } from "@/lib/types";
@@ -579,7 +579,7 @@ function WAssistInner() {
             data-lg-glide-host=""
             role="tablist"
             aria-label="Work"
-            className="queues relative overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            className="queues relative flex-wrap md:flex-nowrap md:overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             <LiquidGlidePill
               containerRef={queuesRef}
@@ -1269,7 +1269,7 @@ function SuggestionDetailCard({
   const recipient = resolveSugRecipient(s.draft?.to as SuggestionDraft["to"] | string | string[] | null | undefined);
   const [draftTo, setDraftTo] = useState(recipient.email);
   const [draftSubject, setDraftSubject] = useState(s.draft?.subject ?? "");
-  const [draftBody, setDraftBody] = useState(s.draft?.body ?? "");
+  const [draftBody, setDraftBody] = useState(() => formatInlineMoney(s.draft?.body ?? ""));
   const [copied, setCopied] = useState(false);
   const [creatingWf, setCreatingWf] = useState(false);
   const [createdWfIds, setCreatedWfIds] = useState<Record<string, string>>({});
@@ -1279,7 +1279,7 @@ function SuggestionDetailCard({
   useEffect(() => {
     setDraftTo(recipient.email);
     setDraftSubject(s.draft?.subject ?? "");
-    setDraftBody(s.draft?.body ?? "");
+    setDraftBody(formatInlineMoney(s.draft?.body ?? ""));
     setWorkflowError(null);
     setActiveOffer(null);
   }, [s.id, recipient.email, s.draft?.subject, s.draft?.body]);

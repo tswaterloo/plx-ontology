@@ -119,7 +119,7 @@ class ExcelVisionErpTruthTests(unittest.TestCase):
         # per PILOT-1202), never fixed in the prompt; FX from the session's own reads
         self.assertNotIn("canonical active ERP", simple_ask.METHOD)
         self.assertIn("read each system's newest dates for that kind", simple_ask.METHOD)
-        self.assertIn("For FX, take the rate and its date from the invoices", simple_ask.METHOD)
+        self.assertIn("For FX, take the rate and its date from invoices", simple_ask.METHOD)
         self.assertIn("plx.read_document", simple_ask.METHOD)
 
 

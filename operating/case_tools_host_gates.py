@@ -52,7 +52,12 @@ class _GatesMixin:
                 # newer); one recorded since, or not served, goes through the gate below.
                 container = _member_container(handle)
                 versions, held = self._set_kept(fast, handle, container)
-                if fast.covered(handle, container, versions):
+                if versions is None and self._set_memo_active():
+                    if not self._set_ahead(actor, [handle]):
+                        versions = False   # unreadable or not covered: skip repeat PG lookup
+                    else:
+                        versions, held = self._set_kept(fast, handle, container)
+                if versions is not False and fast.covered(handle, container, versions):
                     withheld = fast.withholds(handle, container, held)
                     if withheld is not None:   # None: unreadable, the gate decides
                         return not withheld
@@ -105,24 +110,25 @@ class _GatesMixin:
             return citations.read(cited, actor, content=False).get("status") in _READ_OK
 
         def prefetch(actor: Any, handles: Iterable[str]) -> None:
-            """Read ahead, in batches, what a search's mail gate reads of each mail
-            citation of ``handles`` (``_mail_facts``: the rows one gate call reads alone,
-            kept in this call's memo), so the gate's per-candidate calls find them read.
-            Decides nothing and records nothing: every candidate is still gated one by
-            one, exactly as before. Outside a search call, or without a mail capture,
-            nothing is read."""
+            """Read ahead, in batches, what the people exclusion set (every active call) and
+            a search/page-build mail gate read of ``handles``, kept in this call's memo so
+            per-candidate calls find them read. Decides nothing and records nothing: every
+            candidate is still gated one by one, exactly as before."""
             bound = self._call_bound
-            if not (bound.search or _PAGE_BUILD.get()):
+            if not self._set_memo_active():
                 return
             handles = [str(h) for h in handles]
             if self._set_ahead(actor, handles):
                 return   # the set decides them all: no capture read ahead
+            if not (bound.search or _PAGE_BUILD.get()):
+                return
             handles = [_member_container(h) or h for h in handles]
             files = [h for h in handles if h.startswith("sharepoint://")]
             if files and self.sharepoint_capture_dir is not None and bound.search:
                 self._sharepoint_ahead(files)   # a page build gates its files as before
+            from integrations.capture_mail import store_exists
             mail = [h for h in handles if h.startswith("graph-mail://")]
-            if not mail or self.mail_capture_dir is None:
+            if not mail or self.mail_capture_dir is None or not store_exists(self.mail_capture_dir):
                 return
             memo = bound.memo.setdefault(("host", id(self)), {"host": self})
             with _mail_store(self.runtime, Path(self.mail_capture_dir)) as store:
@@ -171,13 +177,20 @@ class _GatesMixin:
         gate.runtime = getattr(runtime_gate, "runtime", None)  # type: ignore[attr-defined]
         return gate
 
+    def _set_memo_active(self) -> bool:
+        """Whether this context has a per-call memo scope where people-exclusion set lookups
+        may be batched and reused (search, page build, or any active ``per_call()`` tool
+        call — outside all three, standalone gate calls never retain state across calls)."""
+        return bool(self._call_bound.search or _PAGE_BUILD.get()
+                    or getattr(self, "_in_call", False) or _ACTIVE_CALL.get() is not None)
+
     def _set_kept(self, fast: Any, handle: str, container: str | None) -> tuple[Any, Any]:
         """(the served version numbers ``fast.covered`` reads, the set's handles
         ``fast.withholds`` reads) for ``handle``: from this call's memo when a read ahead
         (``_set_ahead``) kept them all, else (None, None) (they read for themselves)."""
-        bound = self._call_bound
-        if not (bound.search or _PAGE_BUILD.get()):
+        if not self._set_memo_active():
             return None, None
+        bound = self._call_bound
         from operating.pg.people_excluded import related, withhold_names
         kept = bound.memo.get(_set_key(fast))
         if kept is None:
@@ -243,7 +256,7 @@ class _GatesMixin:
             # the runtime gate's (``key_material``, ``full_reader_tag``), never the set's
             return None
         bound = self._call_bound
-        if (bound.search or _PAGE_BUILD.get()) and (self._in_call or _ACTIVE_CALL.get() is not None):
+        if getattr(self, "_in_call", False) or _ACTIVE_CALL.get() is not None:
             # one decision per reader in a call: the set, the reader's gate and its level
             # are read once, not once per handle (a list of 1,100 matters decided in 0.8 s of
             # them); a call is seconds long and ``_set_ahead`` keeps its versions the same way
@@ -265,7 +278,7 @@ class _GatesMixin:
             full = bool(entitlement is not None and entitlement.full_mail())
         except Exception:  # noqa: BLE001 - undecidable: the full gate decides
             full = False
-        if bound.search or _PAGE_BUILD.get():
+        if self._set_memo_active():
             bound.memo[key] = full
         return full
 

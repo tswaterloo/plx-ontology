@@ -381,7 +381,7 @@ class ChainOfCustodyExtractionAndRankingTest(unittest.TestCase):
         ]
         agg_items = ask_evidence.evidence_items(events_agg, answer_text="Overdue AR is 442,021.08 CAD and 88,100.00 USD.")
         self.assertEqual(len(agg_items), 1)
-        self.assertEqual(agg_items[0]["system"], "BC")
+        self.assertEqual(agg_items[0]["system"], "Sage")
         self.assertTrue(agg_items[0]["opened"])
         self.assertIn("Customer balances", agg_items[0]["title"])
         self.assertIsNone(agg_items[0]["open_url"])

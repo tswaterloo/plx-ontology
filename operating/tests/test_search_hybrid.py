@@ -1438,6 +1438,46 @@ class StaleClusterTests(unittest.TestCase):
         cls.db.__exit__(None, None, None)
         cls.env.stop()
 
+    def test_a_template_cluster_is_decided_without_reading_it_whole_same_copies(self):
+        """``copies.lookup`` reads a cluster whole only when it can be a copy cluster (at
+        most ``MAX_HANDLES`` readable items): its answer equals the rule read over every
+        readable chunk, for a template (more items), a cluster of many chunks from few
+        items (read through by pages), one past the bound only in chunks a reader cannot
+        read, and a template of mixed chunk counts (12-03: a footer's 86,342 chunks were
+        read whole, 4-20 s, past the ranking's statement limit)."""
+        import psycopg
+        from operating.search import copies as cp
+        body = ("The pallets for the Maple Suds castile order were held at the dock while "
+                "the screen print artwork for the labels waited on approval from quality. ")
+
+        def copy(group, item, n, unit=PURCHASING):
+            return dict(chunk_id=f"{group}-{item}#{n}", source_handle=f"h://{group}/{item}",
+                        object_id=f"Doc:{group}:{item}", kind="mail", title=f"{group} {item}",
+                        author_role="buyer", occurred_at=_t(3), header="Email.",
+                        body=body + f"{group} {item} {n}", audience_key=unit, authority=1,
+                        dup_group=group)
+        rows = ([copy("tmpl", i, 0) for i in range(5)]                     # 5 items
+                + [copy("multi", i, n) for i in range(2) for n in range(4)]  # 8 chunks, 2 items
+                + [copy("mixed", 0, n) for n in range(4)] + [copy("mixed", i, 0)
+                                                             for i in (1, 2, 3)]
+                + [copy("hidden", i, 0, unit=FINANCE if i > 1 else PURCHASING)
+                   for i in range(5)])                                       # 2 readable
+        groups = ["tmpl", "multi", "mixed", "hidden", "none"]
+        scope = {"allowed": [PURCHASING], "held": [], "kinds": None}
+        with FixtureDb() as db, mock.patch.object(cp, "MAX_HANDLES", 3), \
+                mock.patch.object(cp, "OVER_PAGE", 2):
+            db.add(rows)
+            with psycopg.connect(db.dsn) as conn:
+                got = cp.lookup(conn, scope, groups)
+        readable = {}
+        for r in rows:
+            if r["audience_key"] in scope["allowed"]:
+                readable.setdefault(r["dup_group"], set()).add(r["source_handle"])
+        want = {g: (sorted(readable.get(g, ())) if 0 < len(readable.get(g, ())) <= 3 else [])
+                for g in groups}
+        self.assertEqual({g: sorted(m["handle"] for m in v) for g, v in got.items()}, want)
+        self.assertEqual([g for g, v in want.items() if v], ["multi", "hidden"])
+
     def test_clusters_are_read_from_their_own_table_and_a_stale_row_counts_for_nothing(self):
         """Migration 0037: search reads the clusters from search.chunk_groups (the fixture
         leaves search.chunks.dup_group empty), joined on the chunk's content_sha: a chunk
@@ -1649,6 +1689,35 @@ class ToolPathTests(unittest.TestCase):
                         tools.call("plx.documents", {"query": question,
                                                      "sources": ["graph_mail"]}, fx.OPS))
         self.assertEqual(off["documents"], [])
+
+    def test_an_originals_only_documents_search_starts_no_ranking_it_never_reads(self):
+        """plx.search's documents leg for a reader whose mail, Teams and files the comms leg
+        searched asks plx.documents for operator originals alone, which read no ranking
+        (``_query_documents``): it starts none (live: a second full ranking of every kind
+        on each such search, beside the mail and Teams leg's own), and answers the same;
+        a stored family searched still starts its ranking."""
+        from operating.search import plug
+        fx = self.fx
+        tools = self.tools(stored=False)
+        question = "why are the pallets late"
+        started = []
+        real = plug.submit_rank
+
+        def counted(*args, **kwargs):
+            started.append(kwargs.get("kinds"))
+            return real(*args, **kwargs)
+        args = {"query": question, "sources": ["original"]}
+        with mock.patch.dict(os.environ, {"PLX_SEARCH": ""}):
+            off = tools.call("plx.documents", args, fx.FULL)   # no ranking at all
+        with mock.patch.object(plug, "submit_rank", counted):
+            on = tools.call("plx.documents", args, fx.FULL)
+            self.assertEqual(started, [])
+            fx.ok(self, "plx.documents", tools.call(
+                "plx.documents", {"query": question, "sources": ["graph_mail", "original"]},
+                fx.FULL))
+        self.assertEqual(on.get("documents"), off.get("documents"))
+        self.assertEqual(len(started), 1)
+        self.assertIn("mail", started[0])
 
     def test_find_quotes_the_stored_version_never_the_query(self):
         fx = self.fx

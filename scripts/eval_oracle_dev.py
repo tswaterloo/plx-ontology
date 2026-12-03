@@ -444,12 +444,12 @@ class LiveDocuments:
                  mail_blocked: Sequence[tuple[str, str]] = (), drive_reader: Any = None,
                  drive_paths: Sequence[str] = (), guard: Guard = _no_guard,
                  max_drive_depth: int = MAX_DRIVE_DEPTH, max_drive_folders: int | None = None,
-                 max_text_bytes: int = MAX_TEXT_BYTES) -> None:
+                 max_text_bytes: int | None = MAX_TEXT_BYTES) -> None:
         self._guard = self._root_guard = guard
         self._shares: dict[str, Deadline] = {}
         self._max_depth = min(max_drive_depth, MAX_DRIVE_DEPTH)
         self._max_folders = max_drive_folders
-        self._max_bytes = min(max_text_bytes, MAX_TEXT_BYTES)
+        self._max_bytes = MAX_TEXT_BYTES if max_text_bytes is None else min(max_text_bytes, MAX_TEXT_BYTES)
         self._actor = actor
         self._mail, self._mailbox, self._folder = mail_reader, mailbox, folder
         if (mail_units or mail_blocked) and (mailbox or folder):

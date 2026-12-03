@@ -110,7 +110,7 @@ class MethodRulesTests(unittest.TestCase):
         self.assertNotIn("10+ raw pages", method)
         self.assertNotIn("canonical active ERP", method)
         self.assertIn("the number of reads is never a reason to stop", method)
-        self.assertIn("text inside attachments and files", method)
+        self.assertIn("text inside attachments and files", method.lower())
         self.assertIn("never inferred or invented", method)
 
     def test_method_names_no_question_type(self):

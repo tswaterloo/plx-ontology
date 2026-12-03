@@ -1262,7 +1262,7 @@ def work_of(sql: str) -> Optional[m.QueryWork]:
     from operating.pg import business_views as bv
     from . import insights_fast as fast
     from operating.sql_work import work
-    got = work(sql, (*bv.VIEWS, *fast.DERIVED))
+    got = work(sql, (*bv.VIEWS, *fast.DERIVED, "records", "record_links", "ar_daily_snapshots"))
     return m.QueryWork(**got) if got else None
 
 
@@ -1943,8 +1943,9 @@ class InsightsMixin:
         if stored_only and key is not None:
             from .insights_cache import UNFINISHED
             keeper.opened(reader, ref(spec))
-            have = keeper.kept.servable((key, ref(spec)), prior=same_access, stamp=stamp)
-            if not have and not again and not spec.saved:
+            have_current = keeper.kept.servable((key, ref(spec)), prior=None, stamp=stamp)
+            have = have_current or keeper.kept.servable((key, ref(spec)), prior=same_access, stamp=stamp)
+            if not have_current and not again and not spec.saved:
                 fast_got: Optional[dict[str, Any]] = None
                 if spec.fast:
                     from . import insights_fast as fast_mod

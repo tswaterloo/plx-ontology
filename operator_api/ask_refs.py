@@ -153,6 +153,9 @@ class Result:
     rows: dict[int, list[Any]] = field(default_factory=dict)
     profile: dict[str, Any] = field(default_factory=dict)
     excluded: list[dict[str, Any]] = field(default_factory=list)
+    # one row by construction (a measure read with no breakdown, a statement of aggregates
+    # with no GROUP BY): its row count is 1 whatever it counts (``one_aggregate_row``)
+    aggregate: bool = False
 
     def col(self, name: str) -> int:
         name = name[1:-1] if name.startswith('"') else name
@@ -195,11 +198,18 @@ def results(events: Sequence[Mapping[str, Any]]) -> dict[str, Result]:
         if str(event.get("name")) == DOC_TOOL and not got["result"].startswith("doc://"):
             continue
         rid = got["result"]
-        kept = out.setdefault(rid, Result(list(got.get("columns") or [])))
+        # a column is its name as text: a document's header cell comes wrapped (its
+        # ``untrusted_text``), a blank or numbered one as None or a number; every reader of
+        # ``columns`` (a name match, a quoted-alias scan) reads text, never a TypeError
+        kept = out.setdefault(rid, Result([
+            "" if c is None else str(_plain(c)) if isinstance(_plain(c), (str, int, float))
+            else json.dumps(_plain(c), default=str)
+            for c in got.get("columns") or []]))
         if isinstance(got.get("profile"), Mapping):
             kept.profile = dict(got["profile"])
         if isinstance(got.get("excluded"), list):
             kept.excluded = [x for x in got["excluded"] if isinstance(x, Mapping)]
+        kept.aggregate = kept.aggregate or one_aggregate_row(got, _event_args(event))
         for row in got.get("rows") or ():
             if not isinstance(row, Mapping):
                 continue
@@ -207,6 +217,63 @@ def results(events: Sequence[Mapping[str, Any]]) -> dict[str, Result]:
             if m and isinstance(row.get("cells"), list):
                 kept.rows[int(m.group(1))] = row["cells"]
     return out
+
+
+def _event_args(event: Mapping[str, Any]) -> Mapping[str, Any]:
+    args = event.get("arguments") or event.get("input") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return {}
+    return args if isinstance(args, Mapping) else {}
+
+
+_AGGREGATES = frozenset({"count", "sum", "avg", "min", "max", "bool_and", "bool_or",
+                         "every", "string_agg", "array_agg", "json_agg", "jsonb_agg",
+                         "percentile_cont", "percentile_disc", "stddev", "variance"})
+
+
+def one_aggregate_row(got: Mapping[str, Any], args: Mapping[str, Any]) -> bool:
+    """Whether a plx.sql result is one row by construction: a measure read with no
+    breakdown (``by``), or a statement whose top-level SELECT list is aggregate calls only,
+    with no top-level GROUP BY (read by SQL grammar from ``sql_work.tokens``, never from
+    words of the question). Unreadable: not one (count() stands as the row count)."""
+    if isinstance(got.get("measure"), Mapping):
+        return not any(args.get(k) for k in ("by", "compare", "why", "unusual", "forecast"))
+    sql = args.get("sql")
+    if not isinstance(sql, str):
+        return False
+    from operating import sql_work
+    toks = sql_work.tokens(sql) or []
+    depth, top, items, cur = 0, [], [], []
+    for t in toks:
+        if t.kind == "punct" and t.text == ")":
+            depth -= 1
+        if depth == 0:
+            top.append(t)
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+    words = [t.text.lower() for t in top if t.kind == "word"]
+    if "select" not in words or "from" not in words or "union" in words \
+            or ("group" in words and "by" in words[words.index("group"):][:2]):
+        return False
+    # the outermost SELECT's list: from the last top-level SELECT to its FROM
+    start = max(i for i, t in enumerate(top) if t.kind == "word" and t.text.lower() == "select")
+    end = next((i for i in range(start + 1, len(top))
+                if top[i].kind == "word" and top[i].text.lower() == "from"), None)
+    if end is None:
+        return False
+    for t in top[start + 1:end]:
+        if t.kind == "punct" and t.text == ",":
+            items.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    items.append(cur)
+    return bool(items) and all(
+        item and item[0].kind == "word" and item[0].text.lower() in _AGGREGATES
+        for item in items)
 
 
 def returned(events: Sequence[Mapping[str, Any]]) -> int:
@@ -399,7 +466,14 @@ class _Parser:
             if kind != "rid":
                 raise RefError("count() takes a result: count(sql://<id>)")
             self.take(")")
-            rows = self.result(m.group("rid")).profile.get("rows")
+            res = self.result(m.group("rid"))
+            if res.aggregate:
+                # live 12-03: "1 open purchase orders are late" was count() of the late
+                # measure's one row (value 4): the count is in a cell of that row
+                raise RefError("this result is one row of aggregates, so count() of it is "
+                               "always 1: cite the cell that holds the count "
+                               "({{sql://<id>#row=0.<column>}})")
+            rows = res.profile.get("rows")
             if not isinstance(rows, int) or isinstance(rows, bool):
                 raise RefError("this result's exact row count is not known: count with a query")
             return Value(number=Decimal(rows))
@@ -489,9 +563,11 @@ def show(value: Value, places: Optional[int]) -> str:
             n = n.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
         elif value.money:
             n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)   # money: 2 decimals
-        elif value.exact and n != n.to_integral_value():
-            # another stored number: no trailing zeros, no more than 4 decimals
-            n = n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        elif value.exact:
+            # another stored number: no trailing zeros, no more than 4 decimals (a whole
+            # number stored at a scale, avg() = 26.0000000000000000, prints 26)
+            if n != n.to_integral_value():
+                n = n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             n = n.normalize() if n != n.to_integral_value() else n.to_integral_value()
         elif not value.exact and n != n.to_integral_value():
             n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -503,8 +579,30 @@ def show(value: Value, places: Optional[int]) -> str:
     return str(value.text)
 
 
+# A source mark: the refs of the messages, chats, meetings, files or rows a statement comes
+# from, written by the session right after the statement ({{graph-mail://r.abcdefghij}},
+# {{<ref>, <ref>}}, {{sql://<id>#row=3}}). The host prints nothing for it; the answer's
+# evidence lists each one as the source of that statement (``ask_evidence``).
+_MARK_ONE = (r"(?:(?:%s)://[A-Za-z0-9_.:/@+=!,%%~-]{4,}?|%s#row=[0-9]{1,5})"
+             % ("|".join(("graph-mail", "teams-chat", "teams-channel", "calendar-event",
+                          "meeting-transcript", "sharepoint", "original", "planner-task")), _RID))
+_MARK = re.compile(rf"^\s*{_MARK_ONE}(?:\s*[,;]\s*{_MARK_ONE})*\s*$")
+_MARK_ITEM = re.compile(rf"{_MARK_ONE}(?=\s*(?:[,;]|$))")
+
+
+def source_mark(body: str) -> Optional[list[str]]:
+    """The refs a reference body names when it is a source mark (else None)."""
+    text = str(body or "").strip()
+    if not _MARK.match(text):
+        return None
+    return [m.group(0) for m in _MARK_ITEM.finditer(text)]
+
+
 def evaluate(body: str, found: Mapping[str, Result], today: dt.date) -> str:
-    """One reference's text (between the braces) as the host prints it."""
+    """One reference's text (between the braces) as the host prints it (a source mark:
+    nothing)."""
+    if source_mark(body) is not None:
+        return ""
     expr, places = body, None
     # Markdown tables often escape the pipe inside ``{{expr \| 1}}``; accept both ``| N`` and ``\| N``.
     m = re.search(r"\\?\|\s*([0-9])\s*$", body)
@@ -832,6 +930,12 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                 continue
             pieces.append(part[last:m.start()])
             last = m.end()
+            if source_mark(m.group(1)) is not None:
+                # nothing printed, and no space left before the punctuation that follows
+                if pieces and part[m.end():m.end() + 1] in (".", ",", ";", ":", ")", "!", "?", "",
+                                                            " ", "\t", "\n"):
+                    pieces[-1] = pieces[-1].rstrip(" \t")
+                continue
             try:
                 shown = evaluate(m.group(1), found, today)
                 shown = _pad_currency_cents(shown, m.group(1), part[:m.start()], part[m.end():])

@@ -541,9 +541,17 @@ def portal_page(handle: str, fields: Optional[Mapping[str, Any]] = None,
     if page.get("key"):
         raw = key.get(page["key"])
         value = str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else None
+    elif isinstance(page.get("twin"), Mapping):
+        # the FileMaker row that is the same record (``portal_ids``): its id, when one row is it
+        from .portal_ids import twin_key
+        value = _field_value(fields, twin_key(str(page["twin"].get("binding") or "")))
     else:
         value = _field_value(fields, str(page.get("field") or ""))
     if not value:
+        from .portal_ids import UNREAD
+        if isinstance(fields, Mapping) and fields.get(UNREAD):
+            return None, ("The Portal id of this record could not be read just now, so it "
+                          "opens here.")
         return None, ("This Portal record has no id the live Portal shares with the copy read "
                       "here, so it opens here.")
     path = page["path"].replace("{value}", quote(value, safe=""))

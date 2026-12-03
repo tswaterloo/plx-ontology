@@ -23,6 +23,7 @@ The calendar is the ``meetings`` view (plx.sql); this tool does not read it.
 Evidence: isolated-fixture (``operator_api/tests/test_open_work_tool.py``)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -190,7 +191,8 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
     result: Optional[dict[str, Any]] = None
     try:
         try:
-            with pool.connection() as pg:
+            with contextlib.ExitStack() as pg_stack:
+                pg = pg_stack.enter_context(pool.connection())
                 routes._list_read_limits(pg)
                 effective_shown = shown
                 # Operators with open assist.matter_items in Postgres see their own door-checked
@@ -200,7 +202,8 @@ def store(backend: Any, reader: Any, *, person: str = "") -> dict[str, Any]:
                     effective_shown = True
                 result = am.as_items(pg, ids | pools, shown=effective_shown, owner_view=owner,
                                      everyone=False, all_ages=True, door=routes._door(backend, reader),
-                                     names_of=routes._names_of(backend))
+                                     names_of=routes._names_of(backend),
+                                     pg_release=pg_stack.close)
         except Exception as exc:  # noqa: BLE001
             if not routes.list_read_failed(exc):
                 raise

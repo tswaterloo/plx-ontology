@@ -79,14 +79,15 @@ def need_sql(schema: str) -> str:
         f"false FROM {t} f WHERE f.payload ->> 'failed' IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "
         "open o WHERE o.record_id = f.record_id)) "
         "SELECT o.record_id, f.section, CASE WHEN t.handle IS NULL THEN 'missing' "
-        f"WHEN {due} THEN 'failed' WHEN "
+        f"WHEN {due} THEN 'failed' WHEN t.payload ->> 'failed' IS NULL AND "
         "(t.built_at::timestamptz AT TIME ZONE 'America/New_York')::date <> "
         "(now() AT TIME ZONE 'America/New_York')::date THEN 'day' ELSE 'moved' END, "
         "COALESCE((t.payload ->> 'attempts')::int, 0) "
         f"FROM scope o CROSS JOIN fam f LEFT JOIN {t} t ON t.record_id = "
         f"o.record_id AND t.section = f.section WHERE {due} OR (o.is_open AND (t.handle IS NULL OR "
+        "(t.payload ->> 'failed' IS NULL AND "
         "(t.built_at::timestamptz AT TIME ZONE 'America/New_York')::date <> "
-        f"(now() AT TIME ZONE 'America/New_York')::date OR NOT ({ps.deps_ddl('t').replace('{s}', schema)})))")
+        f"(now() AT TIME ZONE 'America/New_York')::date) OR NOT ({ps.deps_ddl('t').replace('{s}', schema)})))")
 
 
 def moved_past(pg: Any, schema: str, record_id: str, section: str, ver: int, link: int,

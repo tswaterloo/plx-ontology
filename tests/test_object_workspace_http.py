@@ -842,14 +842,21 @@ class ObjectWorkspaceHttpTest(unittest.TestCase):
         self.assertTrue(hidden, "the full reader sees the PO lines")
         self.assertFalse(seen_narrow & hidden, sorted(seen_narrow & hidden)[:3])
         self.assertTrue(seen_narrow <= seen_wide, sorted(seen_narrow - seen_wide)[:3])
-        # Monotone process: a decided stage or comparison for the narrow reader is the
-        # full reader's decision, never a different one.
-        wide_stages = {s["stage"]: s["state"] for s in wide["process"]["result"]["stages"]}
-        for stage in narrow["process"]["result"]["stages"]:
-            if stage["state"] != "missing" or stage["missing"]["state"] != "unknown":
-                self.assertEqual(stage["state"], wide_stages[stage["stage"]])
-        for check in narrow["process"]["result"].get("quantity_checks") or []:
-            self.assertIsNone(check["agree"])
+        # Monotone process: PO5447's REVISED header is an issued word whose openness
+        # depends on the withheld PO lines, so an unnamed workspace process call fails
+        # closed (ambiguous_process) rather than picking a graph a fuller reader would not
+        # get; when a process is read, every decided stage agrees with the full reader.
+        self.assertEqual(wide["process"]["status"], "read", wide["process"])
+        if narrow["process"].get("status") == "error":
+            self.assertEqual(narrow["process"]["error"]["code"], "ambiguous_process",
+                             narrow["process"])
+        else:
+            wide_stages = {s["stage"]: s["state"] for s in wide["process"]["result"]["stages"]}
+            for stage in narrow["process"]["result"]["stages"]:
+                if stage["state"] != "missing" or stage["missing"]["state"] != "unknown":
+                    self.assertEqual(stage["state"], wide_stages[stage["stage"]])
+            for check in narrow["process"]["result"].get("quantity_checks") or []:
+                self.assertIsNone(check["agree"])
         # The PO lines' source row is not readable for the narrow reader either.
         line = next(item for item in sorted(hidden) if item.startswith("PurchaseOrderLine:"))
         line_handle = self.open(full, line)["card"]["values"][0]["citation"]["l1_handle"]

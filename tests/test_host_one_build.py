@@ -80,7 +80,10 @@ class HostOneBuildTests(HostCase):
         invoice = pdf([["PROFORMA INVOICE", f"PI No: {NUMBER}", "Date: 2026-09-14",
                         f"Buyer PO: {PO_NUMBER}", "Total Amount: USD 1,200.00"]])
         received = self.router.mail.received
-        self.router.mail.put(mail_t.BOX_A, "m-pi", "ck1", received=received,
+        self.router.mail.users[OID_A] = {**self.router.mail.users.pop(mail_t.BOX_A), "id": OID_A}
+        self.router.mail.folders[OID_A] = self.router.mail.folders.pop(mail_t.BOX_A)
+        self.router.mail.messages[OID_A] = self.router.mail.messages.pop(mail_t.BOX_A)
+        self.router.mail.put(OID_A, "m-pi", "ck1", received=received,
                              subject=f"Proforma invoice {NUMBER} for {PO_NUMBER}",
                              body="Please find our PI attached.",
                              attachments=[mail_t.file_attachment("ATT-PI", invoice, "pi.pdf")])
@@ -170,7 +173,7 @@ class HostOneBuildTests(HostCase):
         conn.close()
 
         # A later mail naming only the confirmed supplier number links to the PO.
-        self.router.mail.put(mail_t.BOX_A, "m-later", "ck1", received=self.router.mail.received,
+        self.router.mail.put(OID_A, "m-later", "ck1", received=self.router.mail.received,
                              subject=f"Booking for {NUMBER}", body="Cargo ready next week.")
         self.clock.advance(900)
         cycle = self.run_cycle()

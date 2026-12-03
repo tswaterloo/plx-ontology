@@ -56,8 +56,9 @@ held markings, as `retrievers.PERM`).
 
 `enable` turns RLS on only where it costs no read any time (owner bar 11-30: every compared
 read at or below today's p50 and p90, same rows): the class-guarded `biz` tables, `search.*`
-and (12-01) the six comms tables. The comms rule is `unit OPERATOR(plx_rls.<@) <held units as an
-int4multirange>`: an operator whose planner estimate is a constant (0.995), so a reader's
+and (12-01) the six comms tables. The comms rule is `unit OPERATOR(plx_guard.<@) <held units as an
+int4multirange>` (`operating/pg/comms_unit_op.py`, the same operator the AI's guarded comms
+views use, kept outside `plx_rls` so `rls drop` never removes it): an operator whose planner estimate is a constant (0.995), so a reader's
 statement keeps the plan the API's role gets (the 11-30 form, `unit = ANY(int4[])`, let the
 planner size the reader's share and a staff mail search read all text fields: minutes instead
 of seconds). What the search reads of the whole table (date floors, whether a handle is a
@@ -176,3 +177,19 @@ ontology), with the read check after: the 9 ontology tables still the superuser'
 (objects, object_versions, value_sources, link_rows, link_skeletons, link_texts,
 schema_migrations, load_state, store_meta) - re-run the role file. Only then add the unit
 drop-ins. One-command undo of everything: `psql -X -d plx -f deploy/pg/plx_loader_role_undo.sql`.
+
+## The guarded comms views' unit operator (12-03)
+
+The AI's guarded comms views (`biz_sql.emails`, `teams_messages`, `attachments` ...: plx.sql and
+the Ask's comms search and open) test a row's unit with `OPERATOR(plx_guard.<@)` against the
+reader's held units as one int4multirange (planner estimate a constant 0.995, no index serves
+it); a person's own views (`biz_person.*`) keep `unit = ANY(...)`. The operator, its function
+`plx_guard.unit_held(integer, int4multirange)` and the schema are made by whoever makes the
+views (`comms_unit_op.ensure_unit_op`, called from `sql_views.make` and `record_comms`): a
+superuser's statement (the `plx_no_code` trigger refuses anyone else). After a deploy that
+changes a guarded view's DDL, run as a superuser:
+
+    python3 -m operating.pg.sql_views install
+
+It makes the operator when missing and re-makes only the views whose DDL hash changed, each
+step lock-bounded (`LOCK_TIMEOUT_MS`). No reader role needs a grant on `plx_guard`.

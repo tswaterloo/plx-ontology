@@ -232,7 +232,7 @@ def pypdf_reads_no_text():
 def poppler_reads(texts: list[str]):
     """poppler's text layer reads ``texts``, one per page, without running poppler."""
     return patch("integrations.document_understanding._pdftotext_pages",
-                 lambda content, source, max_pages, first_pages: du._paged(
+                 lambda content, source, max_pages, first_pages, max_text=None: du._paged(
                      source, "pdftotext-text",
                      [du.Page(n, t, "pdftotext-text") for n, t in enumerate(texts, 1)]))
 
@@ -628,7 +628,8 @@ class ConvertedClaimsTest(ConverterTestCase):
                    return_value=(None, "pdf_parse_error", ("pdf_parse_error:PdfReadError",))):
             with patch("integrations.document_understanding._poppler_page_count",
                        return_value=None):
-                document = self.extract(b"%PDF-1.4", "application/pdf", backend=backend)
+                document = self.extract(b"%PDF-1.4", "application/pdf", backend=backend,
+                                        max_pages=du.MAX_PAGES)
             self.assertEqual((document.status, document.method, document.failure,
                               document.warnings, FakeMarkItDown.calls),
                              ("unsupported", "none", "pdf_parse_error",
@@ -637,11 +638,13 @@ class ConvertedClaimsTest(ConverterTestCase):
             with patch("integrations.document_understanding._poppler_page_count",
                        return_value=du.MAX_PAGES + 1), \
                     self.assertRaisesRegex(ValidationError, "^PDF page count exceeds bound$"):
-                self.extract(b"%PDF-1.4", "application/pdf", backend=backend)
+                self.extract(b"%PDF-1.4", "application/pdf", backend=backend,
+                             max_pages=du.MAX_PAGES)
             self.assertEqual(FakeMarkItDown.calls, [])
             with patch("integrations.document_understanding._poppler_page_count",
                        return_value=1):  # counted and within the bound: converted, paged
-                document = self.extract(b"%PDF-1.4", "application/pdf", backend=backend)
+                document = self.extract(b"%PDF-1.4", "application/pdf", backend=backend,
+                                        max_pages=du.MAX_PAGES)
         self.assertEqual((document.method, [p["page"] for p in document.pages]),
                          ("markitdown", [1]))
 

@@ -110,7 +110,8 @@ class Layout(unittest.TestCase):
         ana = reader("ana")
         standard = self.ids(ana)
         self.b.insight_layout(ana, m.InsightLayout(order=[standard[4]], hidden=[standard[0]]))
-        with mock.patch.object(ins.Store, "layout", side_effect=RuntimeError("down")):
+        with mock.patch.object(ins.Store, "list_and_layout", side_effect=RuntimeError("down")), \
+                mock.patch.object(ins.Store, "layout", side_effect=RuntimeError("down")):
             got = self.b.insights_list(ana)
         self.assertEqual([i.id for i in got.items], standard)
         self.assertIn("could not be read", got.layout_problem)
@@ -126,9 +127,15 @@ class Layout(unittest.TestCase):
             got = list(self.b.insights_stream(ana, eager))
             self.assertEqual([i["id"] for i in got[0]["list"]["items"]], want)
             tiles = got[1:]
-            self.assertEqual([t["id"] for t in tiles], want, eager)   # one line each, in order
-            if eager is not None:
+            # Eager tiles stream in parallel completion order, then non-eager ``later``
+            # tiles follow in the arranged order; every tile appears once.
+            self.assertEqual(len(tiles), len(want), eager)
+            if eager is None:
+                self.assertEqual(sorted(t["id"] for t in tiles), sorted(want), eager)
+            else:
                 n = max(0, eager)
+                self.assertEqual(sorted(t["id"] for t in tiles[:n]), sorted(want[:n]), eager)
+                self.assertEqual([t["id"] for t in tiles[n:]], want[n:], eager)
                 self.assertTrue(all(t.get("later") and "result" not in t and "error" not in t
                                     for t in tiles[n:]), eager)
                 self.assertTrue(all(t.keys() & {"result", "waiting", "error"} for t in tiles[:n]))

@@ -147,7 +147,8 @@ class Activity(unittest.TestCase):
             "SELECT m.subject_key FROM assist.worker_runs w JOIN assist.matters m USING (matter_id) "
             "ORDER BY w.seq").fetchall()]
         self.assertEqual(order, ["PT-new", "t1", "PT-old"])      # the capture's first version is not a touch
-        self.assertEqual((out["waiting"], out["planned"], out["still_open"]), (3, 3, 2))
+        # PT-old is past due with no later touch; PT-new is due after NOW; t1 has no stated due date
+        self.assertEqual((out["waiting"], out["planned"], out["still_open"]), (3, 3, 1))
         # a later captured version of the old task is a touch: it moves up, and is not "still open"
         self.pg.execute("INSERT INTO ontology.object_versions VALUES (2, 'PT-old', '2026-11-20T00:00:00Z')")
         self.cycle()

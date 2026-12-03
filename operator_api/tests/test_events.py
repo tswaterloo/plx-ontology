@@ -75,7 +75,7 @@ class RouteTests(unittest.TestCase):
                     break
         text = "\n".join(lines)
         self.assertIn("event: release", text)
-        self.assertIn(json.dumps({"release": code_version()}), text)
+        self.assertIn(json.dumps({"release": code_version()}, separators=(",", ":")), text)
         self.assertIn("event: door", text)
 
     def test_the_stream_needs_a_reader(self):

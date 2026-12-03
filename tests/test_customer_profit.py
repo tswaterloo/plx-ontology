@@ -978,6 +978,6 @@ class RepeatLossActionTests(unittest.TestCase):
         # more than five losses: the count and the five named agree, the rest counted
         self.assertEqual(self.text(["-1"] * 7), (
             head + "the last 7 orders with it ran below item cost (5 of 7: SO7, SO6, SO5, "
-            "SO4, SO3).", ["o7", "o6", "o5", "o4", "o3"]))
+            "SO4, SO3).", ["o7", "o6", "o5", "o4", "o3", "o2", "o1"]))
         # one loss is no repeat
         self.assertIsNone(self.text(["10", "-10"])[0])

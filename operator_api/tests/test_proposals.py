@@ -48,7 +48,7 @@ class ProposalBoundaryTests(unittest.TestCase):
         chase = got[0]
         self.assertEqual((chase.kind, chase.to, chase.to_name),
                          ("vendor_chase", "bob@vendor.example", "Bob"))
-        for said in ("PO 1", "Thu 15 Jan 2099", "ITEM-1: 18 KG", "Wed 28 Jan 2099",
+        for said in ("PO 1", "Thu 15 Jan 2099", "ITEM-1 - 18 KG", "Wed 28 Jan 2099",
                      "confirm the date these items will ship"):
             self.assertIn(said, chase.body)
         # the body stays within the staff's p75 length: the last message is a cited figure

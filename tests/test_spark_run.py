@@ -3,6 +3,7 @@ what of the caller's environment goes with a run, and what spark_run.sh refuses 
 checked without a Spark (every refusal happens before any connection)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +51,12 @@ class StatePlan(unittest.TestCase):
                     "host/api-token.json", "mail-capture/blobs/ab/abcd",
                     "mail-capture/capture.db-wal", "mail-capture/capture.db.new",
                     "app-data/known-readers.json", "projection/delta/work-20261119T0552/x",
+                    "projection/delta/.store-facts-66306-8781899.json",
+                    "projection/.chunk-runs-66305-8534773.json",
+                    "projection/ontology.sqlite.gap-inbox.sqlite.st-01e69c2697813ffefa0cf95ef3401a02.sqlite",
+                    "host/notify-wake/teams.json",
+                    "mail-capture/people_prep_cache.json",
+                    "mail-capture/mailbox-locks/abc.lock",
                     "sharepoint-capture/.lookup.sqlite.lock", "autopilot/queue.json",
                     "answer-bank/bank.json", "host/logs/a.log", "case-runtime/cases.sqlite"):
             self.put(rel)
@@ -116,6 +124,48 @@ class StatePlan(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sync.main(["--host", "s7d3d", "--dest", dest, "--dry-run",
                            "--state", str(self.root)])
+
+    def test_vanished_wal_and_plain_files_skip_or_retry_while_real_errors_still_fail(self):
+        from unittest import mock
+
+        # sync_wal skips when the store disappeared between plan() and sqlite3_rsync
+        with mock.patch.object(sync, "_run", return_value=(1, "no such file")):
+            res = sync.sync_wal(self.root, "projection/gone.sqlite", "s7d3d", "dest", "/bin/ssh")
+        self.assertEqual(res, {"state": "skipped", "why": "gone_since_listed"})
+
+        # sync_wal still fails when the store still exists on disk
+        _db(self.root / "projection" / "present.sqlite", wal=True)
+        with mock.patch.object(sync, "_run", return_value=(1, "ssh broken")):
+            res = sync.sync_wal(self.root, "projection/present.sqlite", "s7d3d", "dest", "/bin/ssh")
+        self.assertEqual(res["state"], "failed")
+        self.assertIn("ssh broken", res["error"])
+
+        # sync_files retries once when rsync exits 23 because a listed file vanished mid-run
+        self.put("host/keep.json", "{}")
+        calls = []
+
+        def fake_run(cmd, *, timeout):
+            lst_path = cmd[cmd.index("--files-from") + 1]
+            batch = Path(lst_path).read_text().splitlines()
+            calls.append(batch)
+            return (23, "link_stat failed") if len(calls) == 1 else (0, "")
+
+        with mock.patch.object(sync, "_run", side_effect=fake_run):
+            res = sync.sync_files(self.root, ["host/keep.json", "host/vanished.json"], "s7d3d", "dest")
+        self.assertEqual(res, {"state": "ok", "files": 1, "vanished": 1})
+        self.assertEqual(calls, [["host/keep.json", "host/vanished.json"], ["host/keep.json"]])
+
+        # sync_files still fails when rsync exits 23 and every listed file still exists
+        with mock.patch.object(sync, "_run", return_value=(23, "permission denied")):
+            res = sync.sync_files(self.root, ["host/keep.json"], "s7d3d", "dest")
+        self.assertEqual(res["state"], "failed")
+        self.assertIn("permission denied", res["error"])
+
+        # sync_files accepts rsync exit 24 (vanished source files warning) as ok
+        with mock.patch.object(sync, "_run", return_value=(24, "file has vanished")):
+            res = sync.sync_files(self.root, ["host/keep.json"], "s7d3d", "dest")
+        self.assertEqual(res["state"], "ok")
+        self.assertTrue(res.get("vanished_warning"))
 
 
 class RunEnvironment(unittest.TestCase):
@@ -191,6 +241,77 @@ class Metering(unittest.TestCase):
                 "OTEL_RESOURCE_ATTRIBUTES": "plx.source=spark-run,plx.host=s7d3d,plx.run=bench_a"})
             path.write_text("CLAUDE_CODE_ENABLE_TELEMETRY=0\nOTEL_LOGS_EXPORTER=otlp\n")
             self.assertEqual(remote.telemetry_env("x", path), {})
+
+
+class VanishedStore(unittest.TestCase):
+    def test_a_store_gone_since_the_listing_is_skipped_and_a_broken_one_fails(self):
+        """12-03: a projection's staged store removed mid-sync failed the whole sync (and
+        would fail its timer); a store that is still there and cannot be read still fails."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(root)]))
+        got = sync.sync_rollback(root, "projection/gone.sqlite", "h", "d", 10, str(root))
+        self.assertEqual(got, {"state": "skipped", "why": "gone_since_listed"})
+        (root / "projection").mkdir()
+        (root / "projection" / "bad.sqlite").write_bytes(b"not sqlite" * 100)
+        got = sync.sync_rollback(root, "projection/bad.sqlite", "h", "d", 10, str(root))
+        self.assertEqual(got["state"], "failed")
+
+
+class StateCopyAge(unittest.TestCase):
+    """A run on the state copy reads the captures as the last sync left them: a copy that
+    fell behind the box made a bench refuse the files Postgres indexes (12-03: s7d3d's
+    SharePoint copy was 14 days old, 81,480 of 356,145 indexed files absent, one plx.search
+    326 s). Such a copy refuses the run, unless the run says it reads it anyway."""
+
+    def setUp(self):
+        self.copy = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.copy)]))
+        self.now = 2_000_000_000.0
+
+    def put(self, store: str, hours: float) -> None:
+        db = self.copy / store / "capture.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_bytes(b"")
+        os.utime(db, (self.now - hours * 3600, self.now - hours * 3600))
+
+    def check(self, spec_: dict):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            said = remote.state_copy_checked(spec_, self.copy, self.now)
+        return said, err.getvalue()
+
+    def test_a_fresh_copy_runs_and_its_age_is_said(self):
+        for store in remote.LIVE_CAPTURES:
+            self.put(store, 2)
+        said, err = self.check({"state": "copy"})
+        self.assertIn("sharepoint-capture 2.0", said)
+        self.assertIn("state copy age", err)
+
+    def test_a_stale_or_missing_capture_refuses_the_run(self):
+        self.put("mail-capture", 2)
+        self.put("teams-capture", 2)
+        self.put("sharepoint-capture", 24 * 14)
+        for missing in (False, True):
+            if missing:
+                self.put("sharepoint-capture", 1)
+                (self.copy / "teams-capture" / "capture.db").unlink()
+            with self.assertRaises(SystemExit) as ctx, redirect_stderr(io.StringIO()) as err:
+                remote.state_copy_checked({"state": "copy"}, self.copy, self.now)
+            self.assertEqual(ctx.exception.code, 96)
+            self.assertIn("teams-capture" if missing else "sharepoint-capture", err.getvalue())
+            self.assertIn("spark_state_sync.py", err.getvalue())
+
+    def test_stale_ok_runs_and_says_so_and_no_state_is_not_checked(self):
+        self.put("sharepoint-capture", 100)
+        said, err = self.check({"state": "copy", "stale_ok": True})
+        self.assertIn("STALE", said)
+        self.assertIn("mail-capture missing", err)
+        self.assertEqual(self.check({"state": "none"}), ("", ""))
+
+    def test_the_launcher_flag_reaches_the_run(self):
+        env = {**RunEnvironment.ENV, "SPEC_STALE_OK": "1"}
+        self.assertTrue(spec.build(["0", "0", "0", "true"], env)["stale_ok"])
+        self.assertFalse(spec.build(["0", "0", "0", "true"], RunEnvironment.ENV)["stale_ok"])
 
 
 class Sandbox(unittest.TestCase):

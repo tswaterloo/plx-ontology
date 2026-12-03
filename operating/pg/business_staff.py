@@ -144,7 +144,7 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
         "manager) or not_known (withheld or not read: never guess one)"),
        ("reports", "list", "display names of the people who report directly to them"),
        ("reports_count", "integer", "how many people report directly to them")],
-      reads=("Person",), covers=False)   # staff only: every Person stays in records
+      reads=("Person",), covers=False, reads_links=False)   # staff only: every Person stays in records; reads no links
 def _staff(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from integrations.capture_org import current_rows
     org = current_rows(org_db())

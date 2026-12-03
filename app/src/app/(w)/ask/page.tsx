@@ -397,7 +397,7 @@ function Ask() {
       })
       .then((t) =>
         seed(
-          (t.resume.turns ?? []).map((x) => ({ question: x.question, answer: (x.answer ?? null) as unknown as Answer | null, withheld: x.withheld })),
+          (t.resume.turns ?? []).map((x) => ({ question: x.question, answer: (x.answer ?? null) as unknown as Answer | null, withheld: x.withheld, rechecked: x.rechecked })),
           { conversationId: resumeId, activeRun: t.resume.active_run ?? null },
         ),
       )
@@ -429,6 +429,7 @@ function Ask() {
           question: x.question,
           answer: (x.answer ?? null) as unknown as Answer | null,
           withheld: x.withheld,
+          rechecked: x.rechecked,
         }));
         if (prior.length > 0 || t.resume.active_run) {
           seed(prior, { conversationId: savedId, activeRun: t.resume.active_run ?? null });

@@ -1735,14 +1735,14 @@ def upcoming_meetings_pg(pg: Any, held: Iterable[str], *,
     kept_rows: list[tuple[Any, ...]] = []
     cust_handles: set[str] = set()
     supp_handles: set[str] = set()
+    from . import calendar_filter as _cf
     for r in rows:
         (handle, object_ids, start_at, end_at, subject, organizer_addr, attendees_raw,
          location, is_cancelled, is_online, is_organizer, is_all_day, ical_uid,
          mailbox, audience_keys, rec_marks, customers, suppliers) = r
-        if is_cancelled or start_at is None:
-            continue
-        subj_low = str(subject or "").strip().lower()
-        if subj_low.startswith(("canceled:", "cancelled:")):
+        if is_cancelled or start_at is None or not _cf.is_business_meeting(
+            subject, organizer=organizer_addr, attendees=attendees_raw, is_all_day=bool(is_all_day),
+            is_online=bool(is_online), location=location, customers=customers, suppliers=suppliers):
             continue
         auds = [str(a) for a in (audience_keys or ()) if a]
         if not auds or not all(may_read(a) for a in auds):
@@ -1827,15 +1827,16 @@ def upcoming_meetings_pg(pg: Any, held: Iterable[str], *,
                 parties.append(dict(info))
         if uid:
             seen[(uid, start_iso or "")] = len(out) if twin is None else twin
+        clean_loc = None if private else _cf.clean_location(location)
         entry = {
             "object_id": oid,
             "label": _clip(subject) or "(no subject)",
             "start": start_iso,
             "end": end_iso,
             "all_day": bool(is_all_day),
-            "location": None if private else _clip(location, 200),
+            "location": _clip(clean_loc, 200),
             "online": bool(is_online),
-            "join_url": None if private else _pg_join_url(location),
+            "join_url": _pg_join_url(clean_loc),
             "agenda": None,
             "organizer": organizer if show_people else None,
             "attendees": attendees if show_people else [],

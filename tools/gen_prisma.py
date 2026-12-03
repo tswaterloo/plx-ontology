@@ -285,7 +285,7 @@ _SCALAR = {  # pg type name -> (prisma type, native attribute)
     "jsonb": ("Json", None), "json": ("Json", "@db.Json"), "bytea": ("Bytes", None),
     "uuid": ("String", "@db.Uuid"), "date": ("DateTime", "@db.Date"),
 }
-_UNSUPPORTED = frozenset({"tsvector", "halfvec", "vector", "tsquery"})
+_UNSUPPORTED = frozenset({"tsvector", "halfvec", "vector", "tsquery", "bit"})
 _INDEX_TYPES = {"btree": None, "gin": "Gin", "gist": "Gist", "hash": "Hash",
                 "spgist": "SpGist", "brin": "Brin", "hnsw": None, "ivfflat": None}
 _SQL_TEXT_DEFAULT = re.compile(r"^'((?:[^']|'')*)'::(?:text|character varying|jsonb|json)$")

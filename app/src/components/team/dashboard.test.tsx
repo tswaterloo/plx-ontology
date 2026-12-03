@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetKeptReads } from "@/lib/use-read";
 import { getInsight, getTeamPerson } from "@/lib/api";
 import type { TeamPerson, TeamView } from "@/lib/types";
-import { PLANNER_INSIGHT, readPlannerAhead, TeamDashboard, WeekTracker, busiest, minutes } from "./dashboard";
+import { PLANNER_INSIGHT, plannerByKey, rankNeedsSupport, readPlannerAhead, TeamDashboard, WeekTracker, busiest, minutes } from "./dashboard";
 
 const planner = vi.hoisted(() => ({ rows: [] as string[][], people: [] as (string | null)[] }));
 vi.mock("@/lib/api", async (orig) => ({
@@ -81,6 +81,35 @@ describe("Team dashboard", () => {
     expect(within(table).getByTitle("2 past due").textContent).toBe("5");
     planner.rows = [];
     planner.people = [];
+  });
+
+  it("separates >90-day stale Planner tasks from active workload while showing them transparently (TA9)", async () => {
+    // Legacy 6-column shape (open_tasks includes overdue_90_days): 216 total, 189 >90d -> 27 active
+    planner.rows = [["Avery Lindqvist", "Purchasing", "216", "190", "189", "p1"]];
+    planner.people = ["k1"];
+    render(<TeamDashboard data={view} />);
+    await waitFor(() => expect(screen.getByTestId("team-planner-total").textContent).toBe("27"));
+    expect(screen.getByTestId("team-planner-stale").textContent).toContain("+189 >90d");
+    expect(screen.getByTestId("team-row-stale-tasks").textContent).toContain("+189 >90d");
+    planner.rows = [];
+    planner.people = [];
+
+    // New 7-column shape with explicit total_open column (open_tasks is already active count)
+    const parsed = plannerByKey({
+      id: PLANNER_INSIGHT,
+      title: "Open Planner tasks per person",
+      about: "",
+      group: "Waiting",
+      saved: false,
+      schedule: null,
+      notify: false,
+      columns: ["person", "department", "open_tasks", "overdue", "overdue_90_days", "total_open", "person_id"],
+      rows: [["Luis M. Garcia", "IT", "27", "1", "189", "216", "p1"]],
+      people: ["k1"],
+      row_count: 1,
+      truncated: false,
+    } as never);
+    expect(parsed.get("k1")).toEqual({ open: 27, overdue: 1, overdue90: 189, totalOpen: 216 });
   });
 
   it("uses the planner read the Team page started beside its people read, once", async () => {
@@ -344,5 +373,65 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
 
     resolveDetail({ person: person("k1", "Avery Lindqvist", { team: "Purchasing" }), items: [], withheld: 0, truncated: false, timeline: [], partners: [] });
     await waitFor(() => expect(sheet).not.toHaveTextContent("Reading open items..."));
+  });
+
+  it("never ranks 0-activity staff #1 in Needs support above active colleagues with open work", () => {
+    const st = (role: string, of: number, output_rank: number, need_rank: number, closed: number, waiting: number, why: string) => ({
+      role,
+      compared_with: role,
+      of,
+      output_rank,
+      need_rank,
+      closed,
+      replies: 0,
+      handled: 0,
+      reply_minutes: null,
+      waiting,
+      why,
+    });
+    const zeroActivity = person("k-zero", "Casey Idle", {
+      d28: {},
+      awaiting_reply: 1,
+      standing: st("No role", 12, 4, 1, 0, 1, "Closed 0 asks, 1 currently waiting"),
+    });
+    const activeBusy = person("k-busy", "Morgan Active", {
+      d28: { mail_sent: 40, teams: 20 },
+      awaiting_reply: 14,
+      standing: st("Operations", 6, 2, 1, 9, 14, "Closed 9 asks, 14 currently waiting"),
+    });
+    const rankedList = rankNeedsSupport([zeroActivity, activeBusy]);
+    expect(rankedList[0].key).toBe("k-busy");
+    expect(rankedList[1].key).toBe("k-zero");
+
+    render(<TeamDashboard data={{ ...view, people: [zeroActivity, activeBusy] }} />);
+    const watchlist = screen.getByTestId("team-watchlist");
+    const firstRow = within(watchlist).getAllByRole("button")[0];
+    expect(firstRow).toHaveTextContent("Morgan Active");
+    expect(firstRow).not.toHaveTextContent("Casey Idle");
+  });
+
+  it("replaces MC steps jargon with Tasks in the person drilldown drawer and pads Busiest hours", async () => {
+    const withMc = person("k1", "Avery Lindqvist", {
+      team: "Quality",
+      d7: { mail_sent: 10 },
+      d28: { mail_sent: 20, mc_tasks: 3 },
+    });
+    vi.mocked(getTeamPerson).mockResolvedValueOnce({
+      person: withMc,
+      items: [],
+      withheld: 0,
+      truncated: false,
+      timeline: [],
+      partners: [],
+    } as never);
+    render(<TeamDashboard data={{ ...view, people: [withMc] }} />);
+
+    const hoursHeader = within(screen.getByTestId("team-table")).getByRole("columnheader", { name: "Busiest hours" });
+    expect(hoursHeader.className).toContain("pr-4");
+
+    fireEvent.click(screen.getAllByTestId("team-row")[0]);
+    const sheet = await screen.findByTestId("team-person");
+    expect(sheet).toHaveTextContent("Tasks");
+    expect(sheet).not.toHaveTextContent("MC steps");
   });
 });

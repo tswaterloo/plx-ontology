@@ -10,15 +10,15 @@ import { Toolbar } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
 import { cn } from "@/lib/cn";
 import { desktopBridge } from "@/lib/desktop";
-import { GUIDES, guideFor, guideLabel, roleKey, type GuideRole } from "@/lib/onboarding";
+import { GUIDES, defaultRoleForViewer, guideFor, guideLabel, roleKey, type GuideRole } from "@/lib/onboarding";
 
 // Help: the first-week guide per role (what the Workbench does for you, how to ask, how
-// autopilot opt-in works, how to give feedback) with the week-one checklist. The role comes
-// from ?role=, else the one this reader picked last time in this browser.
+// Assist opt-in works, how to give feedback) with the week-one checklist. The role comes
+// from ?role=, else the one this reader picked last time in this browser, else their own role.
 /** What a person can tell the Ask to do, one line each, in the words they would type. */
 const TELL = [
   "From now on, keep answers short. Memory keeps it; correct or forget it there.",
-  "Stop drafting replies to news@supplier.com. Always cc ana@company.com on supplier emails. The Autopilot follows both.",
+  "Stop drafting replies to news@supplier.com. Always cc ana@company.com on supplier emails. Assist follows both.",
   "Save a template for chasing a late PO. Use my late PO template for the oldest late PO.",
   "Write a one-page memo of our late POs and email it to Ana as a Word file.",
   "Make that a Word document and save it beside the March price list in SharePoint.",
@@ -35,20 +35,29 @@ export default function HelpPage() {
 
 function Help() {
   const { state } = useAuth();
-  const principal = state.status === "signed-in" ? state.me.principal : null;
+  const me = state.status === "signed-in" ? state.me : null;
+  const principal = me?.principal ?? null;
   const router = useRouter();
   const asked = useSearchParams().get("role");
   const [role, setRole] = useState<GuideRole | null>(null);
   useEffect(() => {
-    if (asked && guideFor(asked)) return setRole(asked as GuideRole);
-    if (!principal) return;
+    if (asked && guideFor(asked)) {
+      setRole(asked as GuideRole);
+      return;
+    }
+    if (!me || !principal) return;
     try {
       const kept = window.localStorage.getItem(roleKey(principal));
-      if (kept && guideFor(kept)) setRole(kept as GuideRole);
+      if (kept && guideFor(kept)) {
+        setRole(kept as GuideRole);
+        return;
+      }
     } catch {
       /* private mode: pick again */
     }
-  }, [asked, principal]);
+    const inferred = defaultRoleForViewer(me);
+    if (inferred) setRole(inferred);
+  }, [asked, me, principal]);
   const pick = (r: GuideRole) => {
     setRole(r);
     if (principal) {

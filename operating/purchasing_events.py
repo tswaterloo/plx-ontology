@@ -881,11 +881,15 @@ def load(dsn: str, path: Path) -> dict[str, int]:
 def events_sql(schema: str) -> str:
     """The events of the POs ``%(po)s`` (handles), one row per copy the reader's guarded view
     shows (``view_ddl``)."""
+    # the view is read whole and the POs picked after it (OFFSET 0: the condition is not
+    # pushed into the view). Pushed in, a few POs made the planner join the reader's guarded
+    # mail view row by row (12-02, one PO: 7.4-11.7 s on a standby, ~15 s live per
+    # plx.po_lifecycle call); the whole view, every PO's events, reads in ~50 ms.
     return (f"SELECT message_key, n, po_handle, kind, event_date, eta_means, supplier_ref, "
             "carrier, tracking, bol, invoice_number, amount, currency, quote, cited_in, "
             "attachment, attachment_handle, confidence, said_at, handle, mailbox, sender, "
-            f"subject FROM {schema}.{VIEW} WHERE po_handle = ANY(%(po)s::text[]) "
-            "ORDER BY said_at, message_key, n, handle")
+            f"subject FROM (SELECT * FROM {schema}.{VIEW} OFFSET 0) ev "
+            "WHERE po_handle = ANY(%(po)s::text[]) ORDER BY said_at, message_key, n, handle")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

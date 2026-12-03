@@ -121,8 +121,13 @@ class AskErrorMappingTests(unittest.TestCase):
                 with client.stream("POST", "/api/ask", json={"question": "test?"}) as resp:
                     self.assertEqual(resp.status_code, 200)
                     body = "".join(resp.iter_text())
-                self.assertIn('"code": "internal"', body)
-                self.assertNotIn('"code": "invalid_request"', body)
+                data_lines = [
+                    json.loads(line[len("data:"):].strip())
+                    for line in body.splitlines()
+                    if line.startswith("data:")
+                ]
+                self.assertTrue(any(d.get("code") == "internal" for d in data_lines), body)
+                self.assertFalse(any(d.get("code") == "invalid_request" for d in data_lines), body)
                 self.assertNotIn("wasn't understood", body)
 
 

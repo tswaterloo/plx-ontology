@@ -141,6 +141,39 @@ class ApiReads(unittest.TestCase):
             api.get("object/X/1", settled=lambda b: not b.get("reading"))
         self.assertEqual(len(app.calls), calls)
 
+    def test_stale_snapshot_is_waited_until_refreshed_and_never_compared_stale(self):
+        # After a biz.state rebuild, _serving returns a stale-while-revalidate copy with
+        # stale_since set while refreshing in the background. numbers_check must poll until
+        # stale_since clears rather than comparing the pre-rebuild snapshot against fresh SQL.
+        seen = {"n": 0}
+
+        def refreshing(_p):
+            seen["n"] += 1
+            if seen["n"] < 3:
+                return (200, {
+                    "stale_since": "2026-12-03T06:00:00Z",
+                    "supplier": {"last_message": {"at": "2026-12-01T17:00:00+00:00", "source": {"handle": "m1"}}},
+                })
+            return (200, {
+                "stale_since": None,
+                "supplier": {"last_message": {"at": "2026-12-02T21:08:51+00:00", "source": {"handle": "m2"}}},
+            })
+
+        clock = iter(range(0, 1000))
+        app = FakeApp({
+            "object/Supplier/V1?quick=1": refreshing,
+            "object/Customer/C1?quick=1": {"stale_since": "2026-12-03T06:00:00Z", "customer": {"open_orders": 1}},
+        })
+        api = nc.Api(send=app.send, mint=lambda: "t", sleep=lambda s: None, pause_s=0,
+                     wait_s=5, clock=lambda: next(clock))
+        got = api.get("object/Supplier/V1?quick=1")
+        self.assertIsNone(got["stale_since"])
+        self.assertEqual(got["supplier"]["last_message"]["at"], "2026-12-02T21:08:51+00:00")
+        self.assertEqual(seen["n"], 3)
+        with self.assertRaises(nc.ApiError) as ctx:
+            api.get("object/Customer/C1?quick=1")
+        self.assertEqual(ctx.exception.code, "still_stale")
+
 
 class Sender(unittest.TestCase):
     def test_only_loopback_gets_and_the_login_post(self):
@@ -626,6 +659,31 @@ class StatusAndAlarm(unittest.TestCase):
             self.assertEqual(truth_check.main(["numbers", "run", "--only", "tile"]), 7)
         m.assert_called_once_with(["run", "--only", "tile"])
 
+    def test_default_dsn_uses_plx_eval_role_for_po_events_access(self):
+        self.assertIn("user=plx_eval", nc.DEFAULT_DSN)
+        self.assertNotIn("user=plx_api", nc.DEFAULT_DSN)
+
+    def test_weekly_waits_while_brief_is_still_reading(self):
+        routes, answers = world()
+        ready_body = routes["brief/weekly"]
+        calls = {"n": 0}
+
+        def send(method, url, headers, body, timeout):
+            if url.endswith("auth/service-login"):
+                return 200, {"set-cookie": "s=1"}, b"{}"
+            path = url.split("/api/", 1)[1]
+            if path == "brief/weekly":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return 200, {}, json.dumps({"kind": "weekly", "reading": True, "sections": []}).encode()
+                return 200, {}, json.dumps(ready_body).encode()
+            return 200, {}, json.dumps(routes[path]).encode()
+
+        api = nc.Api(send=send, mint=lambda: "t", sleep=lambda _s: None, wait_s=30.0)
+        res = {r.id: r for r in nc.run_checks(nc.Ctx(api, FakeDb(answers), NOW), only="weekly")}
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res["weekly.late_pos"].status, "match")
+
 
 
 
@@ -640,3 +698,30 @@ class WeeklyInvoicedIsNetOfTax(unittest.TestCase):
         sql = ctx.db.sqls["weekly_invoiced"]
         self.assertIn("sum(subtotal)", sql)
         self.assertNotIn("sum(total)", sql)
+
+
+class ExactParityRegressions(unittest.TestCase):
+    """Regression guard: numbers_check must stay strict and flag missing late POs,
+    undated/delivered-not-received drift, and missing newly-overdue CAD customers."""
+
+    def test_missing_late_po_dating_shift_and_missing_cad_customers_are_all_mismatches(self):
+        routes, answers = world()
+        answers["late_pos"] = [("106001", "DSM"), ("5634", "Flavex Naturextrake")]
+        answers["po_dating"] = [(132, 117, 5, 79)]
+        routes["late?offset=0&limit=1"]["dating"] = {
+            "open": 132, "undated": 119, "delivered": 3, "status_unknown": 79,
+        }
+        answers["receivables_by_customer"].append(
+            ("Movati Athletic", "CAD", Decimal("2253.50"), Decimal("0")),
+        )
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW,
+                     invoice_reader=lambda _dsn: (10, []))
+        got = {r.id: r for r in nc.run_checks(ctx)}
+        for cid in (
+            "late_pos.home_total", "late_pos.sidebar_total", "late_pos.list_total",
+            "late_pos.list_members", "late_pos.dating_undated", "late_pos.dating_delivered",
+            "tile.receivables_to_chase.overdue", "tile.receivables_to_chase.overdue_over_60",
+        ):
+            self.assertEqual(got[cid].status, "mismatch", (cid, got[cid].detail))
+        self.assertIn("5634", got["late_pos.list_members"].detail)
+        self.assertIn("Movati Athletic|CAD", got["tile.receivables_to_chase.overdue"].detail)

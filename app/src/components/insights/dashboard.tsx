@@ -133,6 +133,7 @@ import {
   extractKpiSummary,
   formatResizeBadge,
   isBentoCustomized,
+  isInsightResultWithheld,
   isPercentageMetric,
   loadBentoState,
   moveIdStep,
@@ -3059,14 +3060,47 @@ export function InsightsDashboard({
     return distinctGroups.size > 1;
   }, [visibleItems]);
 
+  // Tiles whose feed payload returned 403 or all-redacted/withheld cells are skipped from default
+  // My charts pins so non-Finance viewers never land on empty withheld Finance cards.
+  const withheldIds = useMemo(() => {
+    const out = new Set<string>();
+    if (!feed) return out;
+    for (const [id, entry] of Object.entries(feed)) {
+      if (entry?.error?.status === 403 || entry?.error?.code === "forbidden") {
+        out.add(id);
+      } else if (entry?.result && isInsightResultWithheld(entry.result)) {
+        out.add(id);
+      }
+    }
+    const financeBlocked = list.home?.basis === "work" || out.has("measure_revenue") || out.has("measure_gross_margin");
+    if (financeBlocked && feed.receivables_to_chase?.result && (feed.receivables_to_chase.result.rows?.length ?? 0) === 0) {
+      out.add("receivables_to_chase");
+    }
+    return out;
+  }, [feed, list.home?.basis]);
+
+  const roleCanvasOpts = useMemo(
+    () => ({ homeFit: list.home, withheldIds }),
+    [list.home, withheldIds],
+  );
+
   // the reader's work roles (given by the page) pick the starting canvas until they arrange their own
   const effectiveCanvasIds = useMemo(() => {
-    if (bento.canvasIds !== undefined) {
+    if (!viewing && bento.canvasIds !== undefined) {
       const validIds = new Set(visibleItems.map((it) => it.id));
       return bento.canvasIds.filter((id) => validIds.has(id));
     }
-    return roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
-  }, [bento.canvasIds, visibleItems, roles]);
+    return roleCanvasIds(viewing ? undefined : roles, visibleItems, DEFAULT_CANVAS_TILES, roleCanvasOpts);
+  }, [viewing, bento.canvasIds, visibleItems, roles, roleCanvasOpts]);
+
+  const sampleHint = useMemo(
+    () => ({
+      homeBasis: list.home?.basis ?? null,
+      itemIds: list.home?.measures?.length ? list.home.measures : visibleItems.map((it) => it.id),
+      withheldIds,
+    }),
+    [list.home?.basis, list.home?.measures, visibleItems, withheldIds],
+  );
 
   const canvasIdSet = useMemo(() => new Set(effectiveCanvasIds), [effectiveCanvasIds]);
   const canvasItems = useMemo(() => {
@@ -3130,7 +3164,7 @@ export function InsightsDashboard({
       updateBento((prev) => {
         const current = prev.canvasIds !== undefined
           ? prev.canvasIds
-          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
+          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES, roleCanvasOpts);
         const exists = current.includes(item.id);
         const nextCanvas = exists
           ? current.filter((x) => x !== item.id)
@@ -3138,7 +3172,7 @@ export function InsightsDashboard({
         return { ...prev, canvasIds: nextCanvas };
       });
     },
-    [updateBento, visibleItems, roles],
+    [updateBento, visibleItems, roles, roleCanvasOpts],
   );
 
   const handleRemoveFromCanvas = useCallback(
@@ -3146,11 +3180,11 @@ export function InsightsDashboard({
       updateBento((prev) => {
         const current = prev.canvasIds !== undefined
           ? prev.canvasIds
-          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES);
+          : roleCanvasIds(roles, visibleItems, DEFAULT_CANVAS_TILES, roleCanvasOpts);
         return { ...prev, canvasIds: current.filter((x) => x !== id) };
       });
     },
-    [updateBento, visibleItems, roles],
+    [updateBento, visibleItems, roles, roleCanvasOpts],
   );
 
   // Clear asks first and can be undone (12-01 walk: one click wiped the canvas, no way back)
@@ -3738,6 +3772,7 @@ export function InsightsDashboard({
           onSubmitPrompt={handleGeniePrompt}
           roles={authState.status === "signed-in" && !viewing ? authState.me.roles : undefined}
           owner={authState.status === "signed-in" && !viewing ? authState.me.owner : undefined}
+          hint={sampleHint}
           seed={boxSeed}
         />
       )}

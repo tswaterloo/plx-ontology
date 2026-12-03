@@ -102,6 +102,10 @@
      "late_h": 1,
      "why": "every 15 s after the last run"
     },
+    "plx-assist-workflows.timer": {
+     "late_h": 1,
+     "why": "every 2 min after the last run: evaluates scheduled and event workflows"
+    },
     "pg-oom-protect.timer": {
      "late_h": 1,
      "why": "every 15 s: keeps Postgres out of the OOM killer's way"
@@ -133,6 +137,10 @@
     "plx-spark-cred-sync.timer": {
      "late_h": 1,
      "why": "every 5 min"
+    },
+    "plx-spark-state-sync.timer": {
+     "late_h": 26,
+     "why": "every 12 h: the Sparks' state copies (spark_run refuses a capture copy older than 30 h)"
     },
     "plx-claude-cred-sync.timer": {
      "late_h": 1,
@@ -263,6 +271,10 @@
      "late_h": 24,
      "skip_h": 6,
      "why": "10 min after the last run; a full build when the delta allows; exit 75 = not started"
+    },
+    "plx-mail-links.timer": {
+     "late_h": 4,
+     "why": "every 10 min (first backfill may run up to 3 h): translates captured mail immutable ids to Outlook REST ids"
     },
     "plx-truth-check.timer": {
      "late_h": 10,

@@ -13,17 +13,19 @@ from operating.pg import sql_views
 
 
 RULES = (
-    "One SELECT per call over these views (bare names); a long result comes back cut and says "
-    "so. Each row is "
+    "One SELECT per call over these views (bare names). Each row is "
     "one real thing (its Portal, Sage, BC and FileMaker copies joined); records deleted at "
     "the source are left out; money columns sit beside a <column>_currency column (CAD and "
     "USD rows exist). Dates are business dates (America/"
-    "New_York). sales_invoices.pilot = true marks Business Central invoices; "
-    "purchase_orders.pilot = true marks Business Central pilot orders (test and migration "
-    "orders no other system issued: leave them out unless asked). Text compares "
+    "New_York). pilot = true: a Business Central pilot record (BC issued it, no other system "
+    "did). Where a row is held is only its source_systems, every system named, never "
+    "inferred. The measures' exclusions (a result's governed) hold in "
+    "every read unless asked, said beside; a named or linked record is reported in full. "
+    "Text compares "
     "case-sensitively: ILIKE '%word%' for names. Array columns (addresses, domains, "
     "customers, suppliers, records): domains @> ARRAY['univar.com'] (exact, lower case) uses "
-    "the index; unnest() with ILIKE reads every row. emails.said is a mail's first 255 chars; "
+    "the index; unnest()+ILIKE reads every row. Mail per list row: LATERAL "
+    "(...LIMIT 1); a JOIN reads all mail. emails.said is a mail's first 255 chars; "
     "a mail, Teams message or attachment with words anywhere in its text: handle = "
     "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). A column in a row's withheld list is one you may not read (NULL). "
     "Each row has a handle: select it to cite the record. A result row's cells line up "
@@ -421,6 +423,14 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
     ('purchase_orders', 'status'):
         "text: open, closed, draft, or unknown. Open POs are status = 'open' ONLY — never "
         "lump status = 'unknown' or 'draft' into open counts",
+    # live 12-03 (0ee929a862): "held in BC and issued by no other system" was said as "exist
+    # only in the Business Central pilot" of 106001, which the Portal holds too
+    ('purchase_orders', 'pilot'):
+        'boolean: true: a Business Central pilot order: BC issued it and no other system did '
+        '(another copy, if any, a never-sent draft). Where it is held is its source_systems, '
+        'never this flag. Whether one is a test is what its records say, never this flag. '
+        'Left out of late lists, alerts and purchase measures unless asked for (filter on '
+        'pilot)',
     ('purchase_orders', 'promised_date'):
         'date: vendor promised delivery date (~0% filled across POs; sparse)',
     ('purchase_orders', 'purchaser'):

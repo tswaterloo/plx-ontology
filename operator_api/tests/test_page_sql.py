@@ -1141,6 +1141,58 @@ class PageDoor(unittest.TestCase):
                           "('lot_on_hold', 'customer_order_at_risk', 'customer_order_late')")
                 al.run(self.dsn, rules, schema=bv.SCHEMA, owners={})
 
+    def test_alerts_late_po_includes_newly_late_po_when_view_is_newer_than_alert_run(self):
+        """When ``purchase_orders`` rebuilds (e.g. midnight ET rollover) before the 15-min
+        ``po_late`` alert timer runs, ``alerts_late_po_*`` includes newly-late rows from
+        the reader's guarded ``purchase_orders`` view while ``po_late`` is fresh, and still
+        fails closed once ``po_late`` goes stale."""
+        import psycopg
+        from operating.pg import alerts as al
+        al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
+        late_handles, _ = self.alerts(FULL)
+        self.assertTrue(late_handles)
+        dropped = sorted(late_handles)[0]
+        with psycopg.connect(self.dsn, autocommit=True) as c, \
+                mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
+            old_built = c.execute(
+                f"SELECT built_at FROM {bv.SCHEMA}.state WHERE view = 'purchase_orders'"
+            ).fetchone()[0]
+            try:
+                # Simulate purchase_orders rebuilding after po_late's last run with a newly
+                # late PO not yet present in biz.alerts.
+                c.execute(
+                    f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule = 'po_late' AND handle = %s",
+                    (dropped,),
+                )
+                c.execute(
+                    f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval '10 minutes' "
+                    "WHERE rule = 'po_late'"
+                )
+                c.execute(
+                    f"UPDATE {bv.SCHEMA}.state SET built_at = %s WHERE view = 'purchase_orders'",
+                    (dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),),
+                )
+                screens, reader = self.screens(FULL)
+                total, items, _as_of = ps.alert_late_pos(screens, reader, limit=200)
+                self.assertEqual(total, len(late_handles))
+                self.assertIn(dropped, {i.sources[0].handle for i in items if i.sources})
+                sup_total, _by_sup, _n_sup = ps.late_suppliers(screens, reader)
+                self.assertEqual(sup_total, len(late_handles))
+                # Once po_late goes stale (> STALE_MINUTES), fail closed as before.
+                c.execute(
+                    f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval '3 days' "
+                    "WHERE rule = 'po_late'"
+                )
+                with self.assertRaises(Exception) as ctx:
+                    ps.alert_late_pos(screens, reader, limit=200)
+                self.assertEqual(getattr(ctx.exception, "code", None), "alerts_stale")
+            finally:
+                c.execute(
+                    f"UPDATE {bv.SCHEMA}.state SET built_at = %s WHERE view = 'purchase_orders'",
+                    (old_built,),
+                )
+                al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
+
     def test_at_risk_card_is_visible_through_the_page_door_and_follows_the_exclusion(self):
         """customer_order_at_risk rests on a late PO's chain but its alert is a row of
         sales_orders: the page view must show it (sources = the order's own handle) to a

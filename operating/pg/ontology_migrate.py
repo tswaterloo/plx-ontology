@@ -205,7 +205,8 @@ def _whole(cur: Any) -> str | None:
     row = cur.fetchone()
     if row is None:
         return None
-    cur.execute("SELECT substr(name, 7) FROM ontology.load_state WHERE name LIKE 'table:%%'")
+    cur.execute("SELECT substr(name, 7) FROM ontology.load_state "
+                "WHERE name >= 'table:' AND name < 'table;'")
     done = {r[0] for r in cur.fetchall()}
     needed = set(ORDER) - set((row[0] or {}).get("deferred") or ())
     return (row[0] or {}).get("content_digest") if needed <= done else None

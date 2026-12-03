@@ -1764,9 +1764,12 @@ class EvidenceTools:
                     sources = ["graph_mail"]
                 families = sorted(_FAMILY_OF_SOURCE[s] for s in sources if s in _FAMILY_OF_SOURCE)
                 store_families = [f for f in families if f != "original"]
-                kinds = _hybrid_kinds(store_families)
-                plug.prefetch(self.traverse.policy, actor, self.base._item_allowed, query,
-                              kinds=kinds)
+                # operator originals alone read no ranking (``_query_documents`` returns
+                # first): one started anyway ranked every kind for nothing, beside the
+                # mail and Teams leg's own ranking (a full reader's every plx.search)
+                if store_families:
+                    plug.prefetch(self.traverse.policy, actor, self.base._item_allowed, query,
+                                  kinds=_hybrid_kinds(store_families))
             return self._documents_paged(arguments, actor, search_state)
 
     def _documents_paged(self, arguments: Mapping[str, Any], actor: Actor,

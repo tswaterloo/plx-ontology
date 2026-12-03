@@ -148,8 +148,8 @@ export interface DecisionBotPanelProps {
 
 const MODE_META: readonly { id: DecisionBotMode; label: string; hint: string }[] = [
   { id: "decide", label: "Decide", hint: "Direct verdict + A/B/C/D options with Why & source proof" },
-  { id: "lease", label: "Launch Agent", hint: "Delegate a task to Assist with live job status" },
-  { id: "relay", label: "Relay", hint: "Editable Outlook & Teams draft (never auto-sent)" },
+  { id: "lease", label: "Delegate", hint: "Delegate a task to Assist with live job status" },
+  { id: "relay", label: "Draft message", hint: "Editable Outlook & Teams draft (never auto-sent)" },
 ];
 
 function stageLabel(stage: AssistJobStage): string {
@@ -1233,7 +1233,7 @@ export function DecisionBotPanel({
             ) : (
               <ArrowUpRight className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
             )}
-            <span>{mode === "decide" ? "Decide" : mode === "lease" ? "Launch Agent" : "Draft Relay"}</span>
+            <span>{mode === "decide" ? "Decide" : mode === "lease" ? "Delegate" : "Draft message"}</span>
           </button>
         )}
       </form>

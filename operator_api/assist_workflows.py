@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any, Callable, Mapping, Sequence
+import os
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from fastapi import Depends
 
@@ -94,27 +95,72 @@ _ROLE_TEMPLATE_PRIORITY: dict[str, tuple[str, ...]] = {
     ),
     "quality": (
         "qc-hold-impact", "qa-coa-followup", "daily-morning-brief",
-        "mc-question-prep",
     ),
     "production": (
         "qc-hold-impact", "late-pos-weekly", "customer-order-status-digest",
-        "daily-morning-brief", "mc-question-prep",
+        "daily-morning-brief",
     ),
     "engineering": (
-        "daily-morning-brief", "mc-question-prep", "teams-from-sender",
-        "mail-from-sender",
+        "daily-morning-brief", "teams-from-sender", "mail-from-sender",
     ),
 }
+
+_INTERNAL_MC_TEMPLATE_IDS = frozenset({"mc-question-prep"})
+
+
+def _is_internal_mc_template(tpl: Mapping[str, Any]) -> bool:
+    if str(tpl.get("template_id") or "") in _INTERNAL_MC_TEMPLATE_IDS:
+        return True
+    trig = tpl.get("trigger")
+    return isinstance(trig, Mapping) and str(trig.get("event") or "") == "mc_question"
+
+
+def _is_workflow_admin(backend: Any, reader: Optional[Reader]) -> bool:
+    """True only when the effective viewer is the owner, an admin, or an ops reader
+    (never while viewing as someone else via View-As)."""
+    if reader is None:
+        return False
+    session = getattr(reader, "session", None)
+    if getattr(session, "view_as", False):
+        return False
+    for attr in ("_apa_sees_opt_ins", "_apa_is_owner", "_is_owner"):
+        fn = getattr(backend, attr, None)
+        if callable(fn):
+            try:
+                if fn(reader):
+                    return True
+            except Exception:  # noqa: BLE001 - undecidable: fail closed
+                pass
+    try:
+        from .feedback import is_admin
+        if is_admin(reader):
+            return True
+    except Exception:  # noqa: BLE001 - undecidable: fail closed
+        pass
+    named = {
+        v.strip().lower()
+        for v in (os.environ.get("PLX_TEAM_VIEW_READERS") or "").split(",")
+        if v.strip()
+    }
+    if named and session is not None:
+        held = {str(v).lower() for v in getattr(session, "identities", ()) or ()}
+        employee = getattr(session, "employee", None)
+        if getattr(employee, "object_id", None):
+            held.add(str(employee.object_id).lower())
+        if held & named:
+            return True
+    return False
 
 
 def _templates(backend: Any = None, reader: Optional[Reader] = None) -> list[m.AssistWorkflowTemplate]:
     from operating import assist_workflows as aw
+    allow_internal_mc = reader is None or _is_workflow_admin(backend, reader)
     items = [m.AssistWorkflowTemplate(
         template_id=t["template_id"], name=t["name"], description=t["description"],
         trigger_kind=t["trigger_kind"], trigger=dict(t["trigger"]),
         trigger_summary=aw.describe_trigger(t["trigger_kind"], t["trigger"]),
         instruction=t["instruction"],
-    ) for t in aw.TEMPLATES]
+    ) for t in aw.TEMPLATES if allow_internal_mc or not _is_internal_mc_template(t)]
     if reader is None:
         return items
     try:
@@ -332,6 +378,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                     source_kind=source_kind, source_ref=source_ref,
                     autonomy_mode=autonomy_mode,
                 )
+                pg.commit()
         except ValueError as exc:
             raise UserFacing("invalid_request", str(exc), 422) from None
         except Exception as exc:  # noqa: BLE001 - missing migration surfaced cleanly
@@ -415,6 +462,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                     trigger=body.trigger,
                     autonomy_mode=body.autonomy_mode,
                 )
+                pg.commit()
         except ValueError as exc:
             msg = str(exc)
             status = 409 if "stopped" in msg.lower() else 422
@@ -433,6 +481,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         if wf["status"] != "paused":
             with _pool(backend).connection() as pg:
                 aw.append(pg, workflow_id, wf["person"], "paused", {"by": "person", "reason": "paused_by_person"})
+                pg.commit()
         return _one_shown(_pool(backend), workflow_id)
 
     @app.post("/api/assist/workflows/{workflow_id}/resume", response_model=m.AssistWorkflow, tags=["actions"],
@@ -446,6 +495,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         if wf["status"] != "active":
             with _pool(backend).connection() as pg:
                 aw.append(pg, workflow_id, wf["person"], "resumed", {"by": "person"})
+                pg.commit()
         return _one_shown(_pool(backend), workflow_id)
 
     @app.post("/api/assist/workflows/{workflow_id}/stop", response_model=m.AssistWorkflow, tags=["actions"],
@@ -456,6 +506,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         wf, _ids = _mine(backend, who, workflow_id)
         with _pool(backend).connection() as pg:
             aw.stop_workflow(pg, wf)
+            pg.commit()
         return _one_shown(_pool(backend), workflow_id)
 
     @app.delete("/api/assist/workflows/{workflow_id}", response_model=m.AssistWorkflow, tags=["actions"],
@@ -466,6 +517,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         wf, _ids = _mine(backend, who, workflow_id)
         with _pool(backend).connection() as pg:
             aw.delete_workflow(pg, wf)
+            pg.commit()
         return _one_shown(_pool(backend), workflow_id)
 
     @app.post("/api/assist/workflows/{workflow_id}/run", response_model=m.AssistWorkflowRunResult, tags=["actions"],
@@ -479,5 +531,6 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
             raise UserFacing("action_refused", "A stopped workflow cannot be run.", 409)
         with _pool(backend).connection() as pg:
             jid = aw.trigger_run_now(pg, wf)
+            pg.commit()
             job = aj_api.shown(aj.fold(aj.rows_of(pg, jid)))
         return m.AssistWorkflowRunResult(workflow=_one_shown(_pool(backend), workflow_id), job=job)

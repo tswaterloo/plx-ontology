@@ -308,6 +308,18 @@ Changed:
 - Ask SQL: text and array filters on mail, Teams and attachments run as index lookups (narrow, read once per statement)
 - mentions for words anywhere in mail, Teams and attachment text
 
+## Update 2026-12-03
+Changed:
+- Mail links: Graph 503 defers one mailbox, run succeeds, nothing skipped
+- Ask speed: tool calls wait for the first free host (no head-of-line) and up to 5 helpers while held
+- po_lifecycle one PO 7-15 s -> 0.1-0.3 s (guarded events view read whole, planner nested loop)
+- names fast path ran never (percent as placeholder)
+- host wait logged per call
+- Ask search: documents leg beside mail and Teams (one call state for every leg)
+- comms passes' catalog facts and planner estimates pipelined (3 round trips, not ~13)
+- Data trust & accuracy: numbers_check plx_eval+delivered_no_receipt, trust.files artifact filter & mail date hydration, customer Sage code+currency disambiguation, register assist-workflows & mail-links timers
+- Fast priority mail capture: cold-folder cadence/rotation and skip-read-back option for pilot instant mail latency
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

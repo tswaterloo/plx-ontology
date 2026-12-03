@@ -132,6 +132,10 @@ class _FakeReadOnlyPG:
                     "pilot",
                 ),
             )
+        if "to_regclass('biz_sql.suppliers')" in low:
+            return _FakeCursor([(False,)], ("there",))
+        if "to_regclass('biz_sql.po_events')" in low:
+            return _FakeCursor([(False,)], ("there",))
         if "from biz_sql.emails" in low:
             return _FakeCursor(
                 [

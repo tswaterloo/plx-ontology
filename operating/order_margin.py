@@ -594,7 +594,7 @@ def _unattributed(run: _Run) -> tuple[int, list[str]]:
     loose = {memo for memo, _ in run.links.get("customer_link", ())
              if _binding(memo).startswith("bc.")}
     open_ = sorted(loose - set(run.targets("credit_link")))
-    return len(open_), open_
+    return len(open_), open_[:CITED_MEMOS]  # guard-ok: count is len(open_) (exact); basis cites at most CITED_MEMOS examples so the answer fits one response
 
 
 def _credit_coverage(run: _Run, complete: bool,

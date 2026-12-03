@@ -26,6 +26,11 @@ import time
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import quote
+import logging
+
+from integrations.http import SourceUnavailable
+
+LOG = logging.getLogger("integrations.mail_links")
 
 LINK_PREFIX = "https://outlook.office365.com/owa/?ItemID="
 LINK_SUFFIX = "&exvsurl=1&viewmodel=ReadMessageItem"
@@ -60,7 +65,12 @@ def open_store(state_dir: str | Path, *, create: bool = False) -> sqlite3.Connec
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path, timeout=30)
-        conn.execute("PRAGMA journal_mode=WAL")
+        # a rollback journal, not WAL: the API reads as another user, and a WAL reader creates
+        # the -shm file under its own owner, which then refuses this writer
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")
+        except sqlite3.OperationalError:     # a reader holds it now: the next run switches it
+            pass
         conn.executescript(_SCHEMA)
         return conn
     if not path.is_file() or path.stat().st_size == 0:
@@ -109,13 +119,20 @@ def sync(api, capture: sqlite3.Connection, store: sqlite3.Connection, *,
                 stats["already"] += 1
             else:
                 todo.setdefault(mailbox, {})[message] = None
+        deferred = False
         for mailbox, ids in todo.items():
             ordered = list(ids)
             for i in range(0, len(ordered), BATCH):
                 if max_batches is not None and stats["batches"] >= max_batches:
                     return stats
                 part = ordered[i:i + BATCH]
-                got = api.translate_immutable_ids(mailbox, part)
+                try:
+                    got = api.translate_immutable_ids(mailbox, part)
+                except SourceUnavailable as error:   # Graph busy (503/429): this mailbox waits for the next run
+                    stats["deferred"] = stats.get("deferred", 0) + 1
+                    LOG.warning("mail links: %s deferred to the next run (%s)", mailbox[:8], error)
+                    deferred = True
+                    break
                 stats["batches"] += 1
                 now = _now()
                 with store:
@@ -126,6 +143,8 @@ def sync(api, capture: sqlite3.Connection, store: sqlite3.Connection, *,
                 stats["not_found"] += sum(1 for m in part if not got.get(m))
                 if pause:
                     time.sleep(pause)
+        if deferred:     # the checkpoint stays: the deferred mailbox's rows are read again next run
+            return stats
         last = rows[-1][0]
         with store:
             store.execute("INSERT OR REPLACE INTO progress VALUES ('version_id', ?)", (str(last),))

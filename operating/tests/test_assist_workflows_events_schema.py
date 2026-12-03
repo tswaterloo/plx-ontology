@@ -28,7 +28,7 @@ LIVE_BIZ_SCHEMA: dict[str, set[str]] = {
     "alerts": {
         "rule", "kind", "record_table", "handle", "topic", "concerns",
         "private", "mailbox", "why", "since", "first_seen", "last_seen",
-        "state", "units", "objects",
+        "state", "units", "objects", "access_class", "needs", "col_needs", "ai_ok",
     },
     "sales_orders": {
         "order_number", "customer", "customer_code", "order_date",
@@ -109,6 +109,14 @@ class _SchemaValidatingPg:
             return _Cursor([(c,) for c in cols])
         if "to_regclass('biz.staff')" in low:
             return _Cursor([(False,)])
+        if "to_regclass('biz.access_classes')" in low or "to_regclass('biz.col_classes')" in low:
+            return _Cursor([(True,)])
+        if "to_regclass('search.audience_units')" in low:
+            return _Cursor([(False,)])
+        if "from biz.access_classes" in low:
+            return _Cursor([(1, ["bc:po"], ["[]"], [], False)])
+        if "from biz.col_classes" in low:
+            return _Cursor([(0, {}, {})])
         if "from biz.mailbox_owners" in low:
             return _Cursor([(["owner@petralab.com"],)])
         if "from biz.staff" in low:

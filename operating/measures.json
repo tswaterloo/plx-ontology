@@ -677,7 +677,7 @@
      "id": "bc_pilot",
      "default": false,
      "excludes_where": "pilot",
-     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible)"
     }
    ]
   },
@@ -723,7 +723,7 @@
      "id": "bc_pilot",
      "default": false,
      "excludes_where": "pilot",
-     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible)"
     }
    ]
   },
@@ -755,7 +755,7 @@
      "id": "bc_pilot",
      "default": false,
      "excludes_where": "pilot",
-     "says": "Business Central pilot purchase orders (held in BC and issued by no other system: BC's test and migration orders)"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible)"
     }
    ],
    "grain": "handle",

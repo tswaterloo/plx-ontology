@@ -1,89 +1,179 @@
 {
-  "schema": "plx-workflows/v1",
-  "note": "The company's recurring workflows (the work graph's section 1) as keyword families over a message's or task's subject and text. A prepared autopilot item and a person's real action are both put in one workflow, so the replay scores each workflow of each role on its own. No entry names a record, a party or a person; the order of 'workflows' is the priority order (the first that holds wins).",
-  "families": {
-    "po": "\\b(?:purchase order|p\\.?\\s?o\\.?\\s?#|po\\s?#?\\s?\\d{3,}|new order|order placed|place (?:an|the|this) order|blanket order|release order)",
-    "order_ack": "order (?:confirmation|acknowledg|received|entered)|sales order|\\bso\\s?#?\\s?\\d{3,}|order #|confirm(?:ing|ation of)? (?:the |your )?order",
-    "status_q": "what'?s the status|status (?:update|of|on)|any update|\\beta\\b|where is (?:my|our|the)|when will|expected (?:date|delivery|ship)|tracking (?:number|info)",
-    "ship": "\\bshipped\\b|shipping (?:notice|confirmation|docs|documents)|tracking|\\bbol\\b|bill of lading|\\basn\\b|pick ?up|delivery appointment|dispatch|freight (?:quote|booking)|\\bltl\\b|carrier|pallet|packing (?:slip|list)",
-    "invoice": "\\binvoice",
-    "pay_ar": "past due|overdue|statement of account|account statement|payment reminder|outstanding (?:balance|invoice)|credit hold|collections?\\b",
-    "remit": "remittance|payment advice|\\beft\\b|\\bach\\b|wire (?:transfer|confirmation)|payment (?:sent|received|confirmation)|cheque|check run|payment run",
-    "quote": "\\bquot(?:e|ation)|\\brfq\\b|pricing|price (?:list|increase|change|request)",
-    "rnd": "\\bsamples?\\b|formula|stability|tech(?:nical)? transfer|\\bbrief\\b|prototype|r&d|\\brnd\\b|new product development|\\bnpd\\b|fragrance|reformulat",
-    "qc": "\\bcoa\\b|c of a|certificate of analysis|lab results?|test results?|\\bqc\\b|\\bqa\\b|on hold|quality hold|deviation|\\bncr\\b|non-?conform|spec(?:ification)? sheet|\\bsds\\b",
-    "cert": "certificat|audit|questionnaire|kosher|halal|organic|\\bgmp\\b|\\bsqf\\b|\\bbrc\\b|\\bcoi\\b",
-    "prod": "production (?:schedule|plan|run|update)|\\bbatch(?:es)?\\b|work order|assembly order|\\bblend|filling|manufactur",
-    "materials": "shortage|short (?:on|of)|backorder|back order|stock[- ]?out|out of stock|component|allocation|inventory|on hand|materials?\\b",
-    "sup_eta": "\\bcontainer\\b|booking|vessel|arrival|in transit|lead time|ready (?:date|to ship)|ship date|delivery date|\\beta\\b",
-    "receive": "\\breceived\\b|receiving|delivered|\\bgrn\\b|goods receipt|put ?away|delivery (?:note|receipt)",
-    "label": "artwork|\\blabels?\\b|proof|\\bupc\\b|barcode|die ?line|print(?:er)? (?:proof|approval)",
-    "approval": "\\bapprov(?:e|al|ed)\\b|sign[- ]off|authori[sz]",
-    "report": "\\breport\\b|\\bkpi\\b|dashboard|weekly (?:update|summary)|daily (?:update|summary)|month[- ]end|week ending|forecast",
-    "meeting": "^(?:re: |fw: )?(?:invitation|accepted|declined|tentative|updated invitation|canceled|cancelled)[: ]|meeting|teams meeting"
+ "schema": "plx-workflows/v2",
+ "note": "The company's recurring workflows (the work graph's section 1): one name for what a message, a task, a prepared autopilot item or a person's real action is about, so the replay scores each workflow of each role on its own and Assist mines each person's routines per kind of work. A message's work type is READ BY A MODEL from its reading (operating.work_types: the meanings below are the model's whole vocabulary); nothing here is a keyword, a pattern or a priority order. No entry names a record, a party or a person.",
+ "workflows": [
+  {
+   "id": "cash_remittance",
+   "label": "payments made or received",
+   "means": "a payment made or received: remittance advice, wire/EFT/cheque sent or received, payment confirmation"
   },
-  "workflows": [
-    {"id": "cash_remittance", "any": ["remit"]},
-    {"id": "ar_collections", "any": ["pay_ar"]},
-    {"id": "ap_supplier_invoice", "any": ["invoice"], "side_in": ["supplier"]},
-    {"id": "ar_invoice_send", "any": ["invoice"], "side_in": ["customer", "internal_out"]},
-    {"id": "rnd_sample_project", "any": ["rnd"]},
-    {"id": "label_artwork", "any": ["label"]},
-    {"id": "coa_cert_doc_request", "any": ["qc", "cert"], "external": true},
-    {"id": "customer_order_intake", "any": ["po", "order_ack"], "side_in": ["customer"]},
-    {"id": "customer_status_inquiry", "any": ["status_q"], "side_in": ["customer"]},
-    {"id": "quote_pricing", "any": ["quote"], "external": true},
-    {"id": "purchase_order_to_supplier", "any": ["po"], "side_in": ["supplier", "internal_out"]},
-    {"id": "supplier_eta_receiving", "any": ["sup_eta", "receive", "materials"], "external": true},
-    {"id": "shipping_freight", "any": ["ship"], "external": true},
-    {"id": "qc_hold_release_internal", "any": ["qc"], "external": false},
-    {"id": "production_materials_internal", "any": ["prod", "materials"], "external": false},
-    {"id": "internal_approval", "any": ["approval"], "external": false},
-    {"id": "external_approval", "any": ["approval"], "external": true},
-    {"id": "reporting", "any": ["report"]},
-    {"id": "meeting_admin", "any": ["meeting"]}
-  ],
-  "fallback": {"external": "other_external", "internal": "other_internal"},
-  "system_workflows": ["message_todos", "follow_ups", "mc_question", "teams_chat", "teams_group", "mail_thread", "routine_update", "rnd_status_update",
-                       "ar_invoice_entry",
-                       "shipment_posting", "cash_application", "ap_invoice_entry"],
-  "scored_by_records": ["ar_invoice_entry", "shipment_posting", "cash_application",
-                        "ap_invoice_entry"],
-  "autopilot_workflow": {"mc_question": "mc_question", "teams_reply": "teams_chat",
-    "teams_group_turn": "teams_group", "message_work": "message_todos", "chase": "follow_ups", "mail_thread_turn": "mail_thread",
-    "customer_po": "customer_order_intake",
-    "po_followup": "purchase_order_to_supplier",
-    "invoice_send": "ar_invoice_send",
-    "routine_update": "routine_update",
-    "job_recurring": "routine_update", "assistant_look": "routine_update",
-    "rd_status_update": "rnd_status_update",
-    "invoice_entry": "ar_invoice_entry",
-    "shipment_posting": "shipment_posting",
-    "cash_application": "cash_application",
-    "ap_invoice_entry": "ap_invoice_entry",
-    "collection_draft": "ar_collections",
-    "supplier_eta": "supplier_eta_receiving",
-    "supplier_delay": "supplier_eta_receiving",
-    "qc_hold": "qc_hold_release_internal",
-    "approval_request": "internal_approval",
-    "meeting_followup": "meeting_admin",
-    "payment_question": "ar_collections"
+  {
+   "id": "ar_collections",
+   "label": "collecting customer payments",
+   "means": "chasing a customer to pay: overdue or past-due invoices, statements, credit hold"
   },
-  "record_workflow": {
-    "SalesOrder": "customer_order_intake",
-    "CustomerPurchaseOrder": "customer_order_intake",
-    "PurchaseOrder": "purchase_order_to_supplier",
-    "Receipt": "supplier_eta_receiving",
-    "SupplierConfirmation": "supplier_eta_receiving",
-    "Shipment": "shipping_freight",
-    "SalesInvoice": "ar_invoice_send",
-    "SupplierInvoice": "ap_supplier_invoice",
-    "Payment": "cash_remittance",
-    "Quote": "quote_pricing",
-    "Batch": "qc_hold_release_internal",
-    "CertificateOfAnalysis": "coa_cert_doc_request",
-    "AssemblyOrder": "production_materials_internal",
-    "MCApproval": "internal_approval",
-    "Meeting": "meeting_admin"
+  {
+   "id": "ap_supplier_invoice",
+   "label": "supplier invoices",
+   "means": "a supplier's invoice to us: receiving, querying, approving or disputing it"
+  },
+  {
+   "id": "ar_invoice_send",
+   "label": "customer invoices",
+   "means": "our invoice to a customer: sending, correcting or explaining it"
+  },
+  {
+   "id": "rnd_sample_project",
+   "label": "R&D and samples",
+   "means": "R&D and new product work: samples, formulas, stability, prototypes, briefs, fragrance, reformulation"
+  },
+  {
+   "id": "label_artwork",
+   "label": "labels and artwork",
+   "means": "labels and artwork: proofs, dielines, barcodes/UPC, print approvals, label revisions"
+  },
+  {
+   "id": "coa_cert_doc_request",
+   "label": "quality and compliance documents",
+   "means": "quality or compliance documents to or from an outside party: CoA, certificates, audits, questionnaires, spec sheets"
+  },
+  {
+   "id": "customer_order_intake",
+   "label": "customer orders",
+   "means": "a customer's order: a new PO from a customer, order entry, order confirmation or acknowledgement"
+  },
+  {
+   "id": "customer_status_inquiry",
+   "label": "customer order status",
+   "means": "a customer asking or being told where their order stands: status, ship date, ETA, tracking"
+  },
+  {
+   "id": "quote_pricing",
+   "label": "quotes and pricing",
+   "means": "prices and quotes with an outside party: RFQ, quote, price list, price change"
+  },
+  {
+   "id": "purchase_order_to_supplier",
+   "label": "purchase orders to suppliers",
+   "means": "our purchase order to a supplier: placing, changing or confirming a PO"
+  },
+  {
+   "id": "supplier_eta_receiving",
+   "label": "inbound goods and receiving",
+   "means": "inbound goods from suppliers: lead times, ready dates, containers, arrival, receiving, delivered goods"
+  },
+  {
+   "id": "shipping_freight",
+   "label": "shipping and freight",
+   "means": "outbound shipping and freight: pickups, carriers, BOL, freight quotes and bookings, delivery appointments"
+  },
+  {
+   "id": "qc_hold_release_internal",
+   "label": "QC holds and releases",
+   "means": "internal quality work: lab or test results, QC holds and releases, deviations, NCRs"
+  },
+  {
+   "id": "production_materials_internal",
+   "label": "production and materials",
+   "means": "internal production and materials: schedules, batches, work/assembly orders, shortages, inventory, components"
+  },
+  {
+   "id": "internal_approval",
+   "label": "internal approvals",
+   "means": "asking for or giving an approval or sign-off inside the company"
+  },
+  {
+   "id": "external_approval",
+   "label": "approvals with outside parties",
+   "means": "asking an outside party for, or giving them, an approval or sign-off"
+  },
+  {
+   "id": "reporting",
+   "label": "reports and regular updates",
+   "means": "reports and regular updates: KPI, dashboards, weekly/daily/month-end summaries, forecasts"
+  },
+  {
+   "id": "meeting_admin",
+   "label": "arranging meetings",
+   "means": "arranging meetings: invitations, scheduling, rescheduling, agendas"
+  },
+  {
+   "id": "other_external",
+   "label": "other work with outside parties",
+   "means": "anything else with an outside party (none of the above)"
+  },
+  {
+   "id": "other_internal",
+   "label": "other internal messages",
+   "means": "anything else inside the company (none of the above), including chat, thanks, social talk"
   }
+ ],
+ "fallback": {
+  "external": "other_external",
+  "internal": "other_internal"
+ },
+ "unread": "unclassified",
+ "system_workflows": [
+  "message_todos",
+  "follow_ups",
+  "mc_question",
+  "teams_chat",
+  "teams_group",
+  "mail_thread",
+  "routine_update",
+  "rnd_status_update",
+  "ar_invoice_entry",
+  "shipment_posting",
+  "cash_application",
+  "ap_invoice_entry"
+ ],
+ "scored_by_records": [
+  "ar_invoice_entry",
+  "shipment_posting",
+  "cash_application",
+  "ap_invoice_entry"
+ ],
+ "autopilot_workflow": {
+  "mc_question": "mc_question",
+  "teams_reply": "teams_chat",
+  "teams_group_turn": "teams_group",
+  "message_work": "message_todos",
+  "chase": "follow_ups",
+  "mail_thread_turn": "mail_thread",
+  "customer_po": "customer_order_intake",
+  "po_followup": "purchase_order_to_supplier",
+  "invoice_send": "ar_invoice_send",
+  "routine_update": "routine_update",
+  "job_recurring": "routine_update",
+  "assistant_look": "routine_update",
+  "rd_status_update": "rnd_status_update",
+  "invoice_entry": "ar_invoice_entry",
+  "shipment_posting": "shipment_posting",
+  "cash_application": "cash_application",
+  "ap_invoice_entry": "ap_invoice_entry",
+  "collection_draft": "ar_collections",
+  "supplier_eta": "supplier_eta_receiving",
+  "supplier_delay": "supplier_eta_receiving",
+  "qc_hold": "qc_hold_release_internal",
+  "approval_request": "internal_approval",
+  "meeting_followup": "meeting_admin",
+  "payment_question": "ar_collections"
+ },
+ "record_workflow": {
+  "SalesOrder": "customer_order_intake",
+  "CustomerPurchaseOrder": "customer_order_intake",
+  "PurchaseOrder": "purchase_order_to_supplier",
+  "Receipt": "supplier_eta_receiving",
+  "SupplierConfirmation": "supplier_eta_receiving",
+  "Shipment": "shipping_freight",
+  "SalesInvoice": "ar_invoice_send",
+  "SupplierInvoice": "ap_supplier_invoice",
+  "Payment": "cash_remittance",
+  "Quote": "quote_pricing",
+  "Batch": "qc_hold_release_internal",
+  "CertificateOfAnalysis": "coa_cert_doc_request",
+  "AssemblyOrder": "production_materials_internal",
+  "MCApproval": "internal_approval",
+  "Meeting": "meeting_admin"
+ }
 }

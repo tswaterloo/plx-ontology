@@ -205,6 +205,29 @@ export function SearchSheet({
   }, [onOpen]);
   const [q, setQ] = useState(initialQuery);
   const [voiceInterim, setVoiceInterim] = useState("");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (open && initialQuery) {
+      setQ(initialQuery);
+    }
+  }, [open, initialQuery]);
+  useEffect(() => {
+    if (!open || sheetMode !== "find") return;
+    const focusInput = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        /* ignore non-selectable inputs */
+      }
+    };
+    focusInput();
+    const raf = window.requestAnimationFrame(focusInput);
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, sheetMode, initialQuery]);
   const { hits, searching } = useRecordSearch(q);
   const recent = useRecentRecords();
   // files by name or folder, beside the records: slower than the record search, so they join the list when they arrive
@@ -317,17 +340,34 @@ export function SearchSheet({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[rgb(15_23_42/0.34)] backdrop-blur-[3px]" />
-        <Dialog.Content ref={glass} data-dir="w" className="wn glass fixed top-[10vh] left-1/2 z-50 w-[720px] max-w-[calc(100%-32px)] -translate-x-1/2 overflow-clip rounded-[var(--r-sheet)] border border-[var(--w-line-2)] !bg-[var(--w-canvas)]/95 shadow-[var(--w-shadow-2)]">
+        <Dialog.Content
+          ref={glass}
+          data-dir="w"
+          className="wn glass fixed top-[10vh] left-1/2 z-50 w-[720px] max-w-[calc(100%-32px)] -translate-x-1/2 overflow-clip rounded-[var(--r-sheet)] border border-[var(--w-line-2)] !bg-[var(--w-canvas)]/95 shadow-[var(--w-shadow-2)]"
+          onOpenAutoFocus={(e) => {
+            if (sheetMode !== "find") return;
+            e.preventDefault();
+            const el = inputRef.current;
+            if (!el) return;
+            el.focus();
+            const len = el.value.length;
+            try {
+              el.setSelectionRange(len, len);
+            } catch {
+              /* ignore */
+            }
+          }}
+        >
           <Dialog.Title className="sr-only">Search or ask</Dialog.Title>
-          <Dialog.Description className="sr-only">Search records, get a fast Decision Brief, lease an Assist agent, or draft a 2-line Outlook or Teams relay.</Dialog.Description>
+          <Dialog.Description className="sr-only">Search records, get a fast Decision Brief, delegate a task to Assist, or draft a quick Outlook or Teams message.</Dialog.Description>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--w-line)] px-4 py-2" role="tablist" aria-label="Command bar modes" data-testid="cmdk-mode-strip">
             <div className="inline-flex items-center gap-1">
               {(
                 [
                   { id: "find", label: "Find", icon: Search },
                   { id: "decide", label: "Decide", icon: Zap },
-                  { id: "lease", label: "Lease Agent", icon: Workflow },
-                  { id: "relay", label: "Relay", icon: Send },
+                  { id: "lease", label: "Delegate", icon: Workflow },
+                  { id: "relay", label: "Draft message", icon: Send },
                 ] as const
               ).map((tab) => {
                 const active = sheetMode === tab.id;
@@ -397,6 +437,8 @@ export function SearchSheet({
             <div className="palette-field flex items-center gap-3 px-4">
               <Search className="size-5 text-[var(--w-ink-3)]" strokeWidth={2} />
               <Cmdk.Input
+                ref={inputRef}
+                autoFocus
                 aria-label="Search or ask"
                 value={q}
                 onValueChange={(next) => {
@@ -493,7 +535,7 @@ export function SearchSheet({
                 </Cmdk.Group>
               )}
               {q.trim() && (
-                <Cmdk.Group key="group-do" heading="Do it" className={head}>
+                <Cmdk.Group key="group-do" heading="Actions" className={head}>
                   <Cmdk.Item value={`ask ${q}`} onSelect={() => go(`/ask?q=${encodeURIComponent(q.trim())}`)} className={row}><MessageSquareText className="size-[18px] text-[var(--w-teal)]" strokeWidth={2} />Ask “{q.trim()}”</Cmdk.Item>
                   <Cmdk.Item
                     value={`decide ${q}`}

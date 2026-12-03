@@ -269,13 +269,21 @@ def _recipients(work: Mapping[str, Any], event: Mapping[str, Any], owner: str, p
     withheld or no address, and the draft is dropped (a gap says so); asked only (an
     automated address), it is kept with no To, so it cannot be sent."""
     from . import assist
+    from .assist_plan_hygiene import clean_draft_subject
     cite = next((h for h in event.get("handles") or () if isinstance(h, str) and h), None) \
         or event.get("object_id")
     gaps: list[str] = []
+    has_your_call = isinstance(work.get("your_call"), Mapping) and bool(
+        str((work.get("your_call") or {}).get("ask") or "").strip()
+        or (work.get("your_call") or {}).get("options")
+    )
 
     def decide(draft: Any) -> Any:
         if not isinstance(draft, Mapping) or draft.get("channel") not in ("email", "mail"):
             return draft
+        if not str(draft.get("body") or "").strip() and not has_your_call:
+            gaps.append("empty_draft_body")
+            return None
         to = [t.get("address") if isinstance(t, Mapping) else t for t in draft.get("to") or ()]
         cc = [t.get("address") if isinstance(t, Mapping) else t for t in draft.get("cc") or ()]
         thread = {str(a).lower() for a in [*to, *cc] if isinstance(a, str)}
@@ -295,6 +303,8 @@ def _recipients(work: Mapping[str, Any], event: Mapping[str, Any], owner: str, p
             if got.basis.get(address) == "cc":
                 got.basis[address] = "stated_cc"
         new = {k: v for k, v in draft.items() if k not in ("to", "cc", "source")}
+        if new.get("subject"):
+            new["subject"] = clean_draft_subject(new.get("subject"), is_reply=bool(new.get("in_reply_to")))
         new["to"] = [{"address": a} for a in got.to]
         if got.cc:
             new["cc"] = [{"address": a} for a in got.cc]

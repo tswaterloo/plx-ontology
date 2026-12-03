@@ -679,7 +679,7 @@ def _governed_entry_from_candidate(
                 "id": "bc_pilot",
                 "default": False,
                 "excludes_where": "pilot",
-                "says": "records held only in Business Central",
+                "says": "Business Central pilot records (the view's pilot)",
             })
         if "of_record" in vcols and "of_record" not in where:
             where = f"({where}) AND of_record" if where else "of_record"

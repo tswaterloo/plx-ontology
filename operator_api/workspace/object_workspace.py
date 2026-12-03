@@ -3966,7 +3966,7 @@ def _hop_with_timeline(object_id: str, item: Mapping[str, Any],
     return result, timeline
 
 
-def _timeline_dedupe_key(event: Mapping[str, Any]) -> tuple[str, str, str]:
+def _timeline_dedupe_key(event: Mapping[str, Any]) -> tuple[str, str, str, str]:
     """Semantic deduplication key for repeated timeline rows with distinct event_ids."""
     when = str(event.get("at") or event.get("occurred_at") or event.get("time") or "").strip()
     etype = str(event.get("event_type") or event.get("type") or "").strip().lower()
@@ -3974,8 +3974,10 @@ def _timeline_dedupe_key(event: Mapping[str, Any]) -> tuple[str, str, str]:
         str(o.get("object_id")) for o in (event.get("objects") or ())
         if isinstance(o, Mapping) and o.get("object_id")
     ))
-    obj_sig = ",".join(objs) if objs else str(event.get("citation") or "")
-    return (when, etype, obj_sig)
+    cite = event.get("citation")
+    cite_sig = str(cite.get("l1_handle") or "") if isinstance(cite, Mapping) else str(cite or "")
+    obj_sig = ",".join(objs) if objs else cite_sig
+    return (when, etype, obj_sig, cite_sig)
 
 
 def _timeline_of(roots: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:

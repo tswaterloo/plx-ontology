@@ -302,7 +302,8 @@ class WarmMixin:
             return self.reads.run(reader, job, timeout=None, long=True)
         from concurrent.futures import CancelledError
         from .serving import submit as submit_job
-        future = submit_job(self.weekly_jobs, self.reads.stopped, reader, job, 0, None, None)
+        # Interactive weekly requests jump ahead of queued background warm-up builds (0).
+        future = submit_job(self.weekly_jobs, self.reads.stopped, reader, job, -1, None, None)
         try:
             return future.result()
         except CancelledError:
@@ -395,13 +396,16 @@ class WarmMixin:
         return worker
 
     def _sections_ahead(self, reader: Reader, object_type: str, object_id: str) -> None:
-        """Start every section of the page on its slot of the section pool (for this
-        reader, as their own request would; what it reads is kept in that slot for the
+        """Start every applicable section of the page on its slot of the section pool (for
+        this reader, as their own request would; what it reads is kept in that slot for the
         app's own section calls). Nothing without a pool."""
         pool = self.sections
         if pool is None or getattr(reader.session, "warm_ahead", False):
             return
+        from .backend import _section_applies
         for section in m.PAGE_SECTIONS:
+            if not _section_applies(section, object_type):
+                continue
             slot = pool.slot_for(section, m.PAGE_SECTIONS)
             if slot is not None:
                 pool.submit(slot, reader.key, (reader, object_type, object_id, section))

@@ -340,7 +340,7 @@
     "correct": 68,
     "on": "2026-11-30",
     "source": "live Postgres biz.alerts + biz.sales_orders + biz.sales_order_lines audit 2026-11-30: 68/69 open late orders verified (47/47 of_record=True live open orders + 21/22 distinct live FileMaker orders; 1 FM twin duplicate)",
-    "note12_02": "12-02 resample of 12 live: 5 already invoiced in full (still open in Sage), 7 true; the rule now leaves out an order its own-currency invoices bill to 90% of its value (33 -> 24 open)"
+    "note": "12-02 resample of 12 live: 5 already invoiced in full (still open in Sage), 7 true; the rule now leaves out an order its own-currency invoices bill to 90% of its value (33 -> 24 open)"
    },
    "actionable": true,
    "default": "on",
@@ -1263,9 +1263,8 @@
     "correct": 14,
     "on": "2026-11-12",
     "source": "/data/scratch/alerts-fresh-judged-1112.tsv (seed 1114, fresh days, evidence outside 10-26..11-05)",
-    "note": "after 66dc81ba0a: judged against the customer's own price list; 1 reseller on the standard list still slips through",
-    "commit": "66dc81ba0a",
-    "note12_02": "12-02 sample of 10: 10 true on recompute, 7 with a last sale over 60 days back; now only a newest line within 60 days (40 -> 17 open)"
+    "note": "after 66dc81ba0a: judged against the customer's own price list; 1 reseller on the standard list still slips through 12-02 sample of 10: 10 true on recompute, 7 with a last sale over 60 days back; now only a newest line within 60 days (40 -> 17 open)",
+    "commit": "66dc81ba0a"
    },
    "actionable": true,
    "default": "on",
@@ -1285,9 +1284,8 @@
     "checked": 15,
     "on": "2026-11-10",
     "source": "/data/scratch/alert-precision-1110.md",
-    "note": "15/15 after cd707fb4de (13/15 before: a labour code and a non-stock code its system never costed)",
-    "commit": "cd707fb4de",
-    "note12_02": "12-02 sample of 10: 10 true on recompute, 6 with a last sale over 60 days back; now only a newest line within 60 days (23 -> 8 open)"
+    "note": "15/15 after cd707fb4de (13/15 before: a labour code and a non-stock code its system never costed) 12-02 sample of 10: 10 true on recompute, 6 with a last sale over 60 days back; now only a newest line within 60 days (23 -> 8 open)",
+    "commit": "cd707fb4de"
    },
    "actionable": true,
    "default": "on",
@@ -1308,8 +1306,7 @@
     "checked": 15,
     "on": "2026-11-10",
     "source": "/data/scratch/alert-precision-1110.md",
-    "note": "15/15: each line's net price under the cost its own system booked for that line, same item, unit and currency",
-    "note12_02": "12-02 sample of 10: 10 true on recompute, but 7 had a last sale 2 to 6 months back; now only a customer whose newest line is within 60 days (68 -> 36 open)"
+    "note": "15/15: each line's net price under the cost its own system booked for that line, same item, unit and currency 12-02 sample of 10: 10 true on recompute, but 7 had a last sale 2 to 6 months back; now only a customer whose newest line is within 60 days (68 -> 36 open)"
    },
    "actionable": true,
    "default": "on",

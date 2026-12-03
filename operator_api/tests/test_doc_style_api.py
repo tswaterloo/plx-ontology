@@ -43,6 +43,17 @@ class StyleWorld(World):
 
 
 class DocStyleApi(ti.InstructApi):
+    def client(self, who):
+        session = ti.fixture_session("plx", [f"staff:{who[0].split('@')[0]}"],
+                                     channel=ti.CHANNEL_CONSOLE,
+                                     subject_email=who[0], subject_oid=who[1])
+        # Test doc_style's own parse cache and fail-closed guard directly without HTTP SWR masking.
+        client = ti.TestClient(ti.create_app(self.backend, ti.DevAuth(lambda: session, mode="mock"),
+                                             secure_cookie=False, response_cache=False),
+                               base_url="http://testserver")
+        self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
+        return client
+
     def setUp(self):
         super().setUp()
         self.backend.__class__ = StyleWorld

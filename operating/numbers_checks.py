@@ -608,7 +608,10 @@ def weekly_figure(body: Mapping[str, Any], label: str) -> Any:
 
 @check("weekly", "Weekly review headline numbers")
 def weekly(ctx: Ctx):
-    body = ctx.api.get("brief/weekly")
+    body = ctx.api.get(
+        "brief/weekly",
+        settled=lambda b: isinstance(b, Mapping) and not b.get("reading") and "when" in b,
+    )
     start = date.fromisoformat(str(body["when"])[:10])
     end = start + timedelta(days=6)
     p = {"a": start, "b": end}
@@ -729,8 +732,8 @@ def _last_message_check(ctx: Ctx, id: str, label: str, panel: Callable[[], Mappi
     return ctx.compare(id, label, route, "text", page, truth)
 
 
-# a purchase order placed: not a draft, and not a Business Central pilot order (``pilot``: BC's
-# test and migration orders, issued by no other system)
+# a purchase order placed: not a draft, and not a Business Central pilot order (``pilot``: issued
+# by no other system; where it is held is its source_systems)
 PO_PLACED = "po.status IS DISTINCT FROM 'draft' AND po.pilot IS NOT TRUE"
 
 

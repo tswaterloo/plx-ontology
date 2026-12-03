@@ -23,12 +23,13 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import tuple_row
 
+from operating import pg_migrate as _leaf
 from operating.pg import config
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
-_NAME = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
-_PLACEHOLDER = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
-LOCK_KEY = 0x504C58_5047  # "PLXPG": one migrate at a time per database
+_NAME = _leaf._NAME
+_PLACEHOLDER = _leaf._PLACEHOLDER
+LOCK_KEY = _leaf.LOCK_KEY  # "PLXPG": one migrate at a time per database
 
 # search.chunks' bit-quantized HNSW index (migration 0034); the embedding switch below
 # rebuilds it at the new dimension. operating.pg.bulk re-exports both.
@@ -83,41 +84,16 @@ def drop_chunks_kind_hnsw(conn: Any) -> None:
             (CHUNKS_KIND_HNSW_PREFIX.replace("_", r"\_") + "%",)).fetchall():
         conn.execute(sql.SQL("DROP INDEX IF EXISTS search.{}").format(sql.Identifier(name)))
 
-LEDGER = "plx_meta"
-_META_DDL = """
-CREATE SCHEMA IF NOT EXISTS {schema};
-CREATE TABLE IF NOT EXISTS {schema}.migrations (
-    version    integer PRIMARY KEY,
-    name       text NOT NULL,
-    sha256     text NOT NULL,
-    params     jsonb NOT NULL DEFAULT '{{}}',
-    applied_at timestamptz NOT NULL DEFAULT now()
-);
-"""
-
-
-def _meta_ddl(ledger: str) -> sql.Composed:
-    return sql.SQL(_META_DDL).format(schema=sql.Identifier(ledger))
-
-
-class MigrationError(RuntimeError):
-    pass
+LEDGER = _leaf.LEDGER
+_META_DDL = _leaf._META_DDL
+_meta_ddl = _leaf._meta_ddl
+MigrationError = _leaf.MigrationError
+_sha = _leaf._sha
+applied = _leaf.applied
 
 
 def migration_files(directory: Path = MIGRATIONS_DIR) -> list[tuple[int, str, Path]]:
-    out, seen = [], set()
-    for path in sorted(directory.iterdir()):
-        if path.suffix != ".sql":
-            continue
-        match = _NAME.match(path.name)
-        if not match:
-            raise MigrationError(f"migration_name_invalid:{path.name}")
-        version = int(match.group(1))
-        if version in seen:
-            raise MigrationError(f"migration_version_duplicate:{version}")
-        seen.add(version)
-        out.append((version, path.stem, path))
-    return out
+    return _leaf.migration_files(directory)
 
 
 def params(model: str | None = None, dim: int | None = None) -> dict[str, Any]:
@@ -126,52 +102,12 @@ def params(model: str | None = None, dim: int | None = None) -> dict[str, Any]:
 
 
 def render(template: str, values: dict[str, Any]) -> str:
-    def sub(match: re.Match[str]) -> str:
-        name = match.group(1)
-        if name == "embed_dim":
-            dim = values["embed_dim"]
-            if not isinstance(dim, int) or isinstance(dim, bool) or not (
-                    1 <= dim <= config.MAX_HALFVEC_INDEX_DIM):
-                raise MigrationError(f"embed_dim_invalid:{dim!r}")
-            return str(dim)
-        if name == "embed_model":
-            model = values["embed_model"]
-            if not isinstance(model, str) or not model:
-                raise MigrationError("embed_model_invalid")
-            return "'" + model.replace("'", "''") + "'"
-        raise MigrationError(f"migration_parameter_unknown:{name}")
-    return _PLACEHOLDER.sub(sub, template)
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def applied(conn: psycopg.Connection, ledger: str = LEDGER) -> dict[int, dict[str, Any]]:
-    cur = conn.cursor(row_factory=tuple_row)
-    row = cur.execute("SELECT to_regclass(%s)", (f'"{ledger}".migrations',)).fetchone()
-    if row[0] is None:
-        return {}
-    return {v: {"name": n, "sha256": s, "params": p, "applied_at": a}
-            for v, n, s, p, a in cur.execute(
-                sql.SQL("SELECT version, name, sha256, params, applied_at FROM {}.migrations "
-                        "ORDER BY version").format(sql.Identifier(ledger))).fetchall()}
+    return _leaf.render(template, values, max_dim=config.MAX_HALFVEC_INDEX_DIM)
 
 
 def status(conn: psycopg.Connection, directory: Path = MIGRATIONS_DIR,
            ledger: str = LEDGER) -> dict[str, Any]:
-    with conn.transaction():  # read-only; leaves the connection as it found it
-        done = applied(conn, ledger)
-    files = migration_files(directory)
-    drift = [name for version, name, path in files
-             if version in done and done[version]["sha256"] != _sha(path.read_text("utf-8"))]
-    known = {version for version, _, _ in files}
-    return {
-        "applied": [done[v]["name"] for v in sorted(done)],
-        "pending": [name for version, name, _ in files if version not in done],
-        "drift": drift,
-        "unknown_applied": [done[v]["name"] for v in sorted(done) if v not in known],
-    }
+    return _leaf.status(conn, directory, ledger=ledger)
 
 
 def migrate(conn: psycopg.Connection, *, values: dict[str, Any] | None = None,
@@ -182,28 +118,8 @@ def migrate(conn: psycopg.Connection, *, values: dict[str, Any] | None = None,
     ``migrations`` record; ``values`` defaults to the embedding parameters (``{}`` for a
     directory whose templates take none)."""
     values = params() if values is None else values
-    ran: list[str] = []
-    if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
-        raise MigrationError("migrate_needs_idle_connection")
-    cur = conn.cursor(row_factory=tuple_row)   # whatever row factory the connection has
-    for version, name, path in migration_files(directory):
-        template = path.read_text("utf-8")
-        with conn.transaction():
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
-            cur.execute(_meta_ddl(ledger))
-            row = cur.execute(sql.SQL("SELECT sha256 FROM {}.migrations WHERE version = %s")
-                              .format(sql.Identifier(ledger)), (version,)).fetchone()
-            if row is not None:
-                if row[0] != _sha(template):
-                    raise MigrationError(f"migration_drift:{name}")
-                continue
-            cur.execute(render(template, values))
-            cur.execute(
-                sql.SQL("INSERT INTO {}.migrations (version, name, sha256, params) "
-                        "VALUES (%s, %s, %s, %s)").format(sql.Identifier(ledger)),
-                (version, name, _sha(template), json.dumps(values, sort_keys=True)))
-            ran.append(name)
-    return ran
+    return _leaf.migrate(conn, values=values, directory=directory, ledger=ledger,
+                         lock_key=lock_key, max_dim=config.MAX_HALFVEC_INDEX_DIM)
 
 
 def set_embedding(conn: psycopg.Connection, model: str, dim: int | None = None) -> dict[str, Any]:

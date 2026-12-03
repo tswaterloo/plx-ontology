@@ -192,6 +192,24 @@ class SlowCalls(unittest.TestCase):
         self.assertIn("slow_calls", sa.session_phases(SimpleNamespace(events=ev, usage={},
                                                                       seconds=50, check=None)))
 
+    def test_a_calls_wait_for_a_host_is_its_time_beyond_the_hosts_own(self):
+        # 12-02: a 35.9 s plx.search whose legs took 2 s had waited 34 s for a host; the
+        # host now says its own time (host.call), so the log says the wait, not "slow search"
+        from operator_api import simple_ask as sa
+        ev = [{"type": "tool_call", "name": "plx.search", "arguments": {"query": "q"},
+               "elapsed_ms": 35900, "start_ms": 3,
+               "phases": {"host.call": [1, 2000], "comms": [1, 1900]}},
+              {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "s"},
+               "elapsed_ms": 6000, "start_ms": 4, "phases": {"host.call": [1, 5990]}},
+              {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "t"},
+               "elapsed_ms": 7000, "start_ms": 5}]   # an older host: no wait said
+        got = sa.slow_calls(ev)
+        self.assertEqual([c["waited_ms"] for c in got], [33900, 10, None])
+        phases = sa.session_phases(SimpleNamespace(events=ev, usage={}, seconds=50, check=None))
+        self.assertEqual(phases["host_wait_calls_ms"], 33910)
+        self.assertIsNone(sa.session_phases(SimpleNamespace(
+            events=ev[2:], usage={}, seconds=9, check=None))["host_wait_calls_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()

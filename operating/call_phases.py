@@ -12,9 +12,12 @@ from __future__ import annotations
 import contextvars
 import time
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 META_KEY = "phases"
+# one call's whole time inside its host (``mcp_server``): what a gate's elapsed time adds
+# to it is the wait for a free host
+HOST_CALL = "host.call"
 _CURRENT: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
     "plx_call_phases", default=None)
 
@@ -41,3 +44,23 @@ def phase(name: str) -> Iterator[None]:
             entry = held.setdefault(str(name)[:40], [0, 0])
             entry[0] += 1
             entry[1] += round((time.perf_counter() - started) * 1000)
+
+
+def waited(event: Mapping[str, Any]) -> Optional[int]:
+    """How long one call event (``type`` tool_call) waited for a free tool host: its elapsed
+    time at the gate less its time in the host (``HOST_CALL``); None when the host did not
+    say it."""
+    phases = event.get("phases") if isinstance(event.get("phases"), Mapping) else {}
+    took = phases.get(HOST_CALL)
+    if not (isinstance(took, (list, tuple)) and len(took) == 2
+            and isinstance(took[1], (int, float)) and isinstance(event.get("elapsed_ms"), int)):
+        return None
+    return max(0, int(event["elapsed_ms"] - took[1]))
+
+
+def waited_total(events: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    """A session's calls' waits for a free tool host, summed (``waited``); None when no call
+    said its host time."""
+    got = [w for e in events if e.get("type") == "tool_call" for w in (waited(e),)
+           if w is not None]
+    return sum(got) if got else None

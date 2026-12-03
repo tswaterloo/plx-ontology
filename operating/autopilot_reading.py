@@ -124,15 +124,23 @@ def visible_one(queue: Queue, item_id: str, *, reader: str, may_read: Callable[[
     return item if may_show(item, may_read=may_read, held=set(held), refused=refused, cited=cited) else None
 
 
-def audiences_readable(audiences: Iterable[Any], may_read: Callable[[str], bool]) -> bool:
+def audiences_readable(
+    audiences: Iterable[Any],
+    may_read: Callable[[str], bool],
+    *,
+    mail_handle_groups: Optional[Sequence[Sequence[str]]] = None,
+) -> bool:
     """True when a reader satisfies an item's audience list (fail closed).
 
     Non-mail audiences (Teams chats, Mission Control scopes, record audiences) are
-    conjunctive: every one must be readable. ``mail:*`` audiences on an email record
-    represent the set of participating mailboxes (any participant may read the email,
-    matching ``biz.emails.audience_keys`` overlap semantics), so at least one ``mail:*``
-    audience must be readable. Individual cited handles are still checked one-by-one by
-    ``decide(cited)`` in ``may_show`` so no unreadable mail handle can pass."""
+    always conjunctive: every one must be readable. ``mail:*`` audiences are disjunctive
+    (``any``) ONLY when ``mail_handle_groups`` is present and non-empty (meaning
+    ``citations_readable`` enforces every individual email reading group across
+    co-recipient copies); without ``mail_handle_groups`` (e.g. multi-email queue items),
+    every ``mail:*`` audience must be readable (fail closed)."""
+    has_groups = bool(mail_handle_groups and any(g for g in mail_handle_groups))
+    if not has_groups:
+        return all(may_read(a) for a in audiences)
     mail_auds: list[str] = []
     other_auds: list[str] = []
     for a in audiences:
@@ -185,7 +193,11 @@ def may_show(item: Mapping[str, Any], *, may_read: Callable[[str], bool], held: 
     every marking held, and every cited source decided readable (``refused`` maps each
     handle to None); anything else, or anything undecidable, is not shown (fail closed)."""
     try:
-        if not audiences_readable(item["audiences"], may_read):
+        if not audiences_readable(
+            item["audiences"],
+            may_read,
+            mail_handle_groups=item.get("mail_handle_groups"),
+        ):
             return False
         if not set(item["markings"]) <= set(held):
             return False

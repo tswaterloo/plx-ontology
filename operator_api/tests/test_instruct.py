@@ -83,7 +83,7 @@ class World(MockBackend):
     withheld: set = set()          # handles the read policy withholds now (ask_withheld)
     po_open = True                 # whether Ana still opens PO 90412's page
 
-    def ask_withheld(self, reader, handles):
+    def ask_withheld(self, reader, handles, **_kw):
         return "withheld" if self.withheld & set(handles) else None
 
     def source(self, reader, handle, text_offset):

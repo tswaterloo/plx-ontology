@@ -259,10 +259,29 @@ describe("SearchSheet Cmd+K re-query stability & duplicate order subtitles", () 
     }
   });
 
-  it("opens with the search text an old list address carried", async () => {
-    render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} initialQuery="COA" />);
+  it("opens with the search text an old list address carried, auto-focuses the input, and uses plain-English mode tabs", async () => {
+    const onRecord = vi.fn();
+    render(<SearchSheet open onOpen={vi.fn()} onRecord={onRecord} tell={vi.fn()} nav={NAV} initialQuery="960780" />);
     const input = await screen.findByRole("combobox", { name: "Search or ask" });
-    expect((input as HTMLInputElement).value).toBe("COA");
+    expect((input as HTMLInputElement).value).toBe("960780");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+
+    const strip = screen.getByTestId("cmdk-mode-strip");
+    expect(strip).toHaveTextContent("Find");
+    expect(strip).toHaveTextContent("Decide");
+    expect(strip).toHaveTextContent("Delegate");
+    expect(strip).toHaveTextContent("Draft message");
+    expect(strip).not.toHaveTextContent("Lease Agent");
+    expect(strip).not.toHaveTextContent("Relay");
+
+    expect(await screen.findByText("BC · Posted")).toBeInTheDocument();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(onRecord).toHaveBeenCalledWith(
+        "SupplierInvoice:bc:960780",
+        "/object/SupplierInvoice/SupplierInvoice%3Abc%3A960780",
+      );
+    });
   });
 });
 

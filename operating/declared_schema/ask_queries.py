@@ -11,5 +11,12 @@ CREATE TABLE IF NOT EXISTS query (
 CREATE INDEX IF NOT EXISTS query_reader ON query (reader, at);
 """
 
+# the reader's permission door in its parts under each door mark an answer was read with
+# (``operator_api.ask_reopen_door``): zlib-compressed JSON, one row per mark
+_DOOR_PARTS = """
+CREATE TABLE IF NOT EXISTS door_parts (
+  mark TEXT PRIMARY KEY, reader TEXT NOT NULL, at TEXT NOT NULL, body BLOB NOT NULL);
+"""
+
 STORE = "ask_queries"
-STEPS = ((1, "initial", (_DDL,)),)
+STEPS = ((1, "initial", (_DDL,)), (2, "door_parts", (_DOOR_PARTS,)))

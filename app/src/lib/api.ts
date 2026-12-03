@@ -521,6 +521,7 @@ export function peekFresh<T>(path: string): T | undefined {
 export function peekSessionFresh<T>(path: string, ttlMs = 120_000): T | undefined {
   const mem = peekFresh<T>(path);
   if (mem !== undefined) return mem;
+  if (isSsrHydratingInBrowser()) return undefined;
   const entry = readSessionFreshEntry<T>(path, ttlMs);
   if (!entry) return undefined;
   seedFresh(path, entry.got, Math.max(1000, ttlMs - (Date.now() - entry.at)), entry.at);

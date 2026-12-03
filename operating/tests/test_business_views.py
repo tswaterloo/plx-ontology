@@ -1524,7 +1524,7 @@ class BusinessViews(unittest.TestCase):
         inflated total and unreceived draft lines never speak for it."""
         from operating import measures
         cols = ["po_number", "pilot", "verdict", "status", "status_reason", "total",
-                "line_count"]
+                "line_count", "source_systems"]
         out = self.call({"view": "purchase_orders", "select": cols, "limit": 200, "where": [
             {"field": "pilot", "op": "in", "value": [True, False]}]})
         rows = {self.text(r["values"]["po_number"]["value"]): {
@@ -1534,6 +1534,10 @@ class BusinessViews(unittest.TestCase):
             {"PO100-PL": (True, "late"), "PO100-MG": (True, "late"),
              "PO-DR": (False, "neither"), "PO-RC": (False, "neither"),
              "PO-BT": (False, "neither"), "PO-1": (False, "late")})
+        # pilot is who issued the order, never where it is held: PO100-MG's Portal draft is a
+        # copy the Portal holds (HARD20 r7 h13/h14: 106001, bc,portal, said "only in BC")
+        self.assertEqual({n: self.text(rows[n]["source_systems"]) for n in ("PO100-PL", "PO100-MG")},
+                         {"PO100-PL": "bc", "PO100-MG": "bc,portal"})
         bt = rows["PO-BT"]
         self.assertEqual((bt["status"], bt["status_reason"], bt["total"], bt["line_count"]),
                          ("closed", "received_in_full", "120", "1"))
@@ -2517,6 +2521,7 @@ def po_identity_store():
     # no record dates these two; their suppliers' mail does (rows below)
     purchase(s, "eta", "PO-ETA", act, None, [("1", "0")])
     purchase(s, "dlv", "PO-DLV", act, None, [("1", "0")])
+    purchase(s, "dlvu", "PO-DLVU", act, None, [("1", "0")])
     purchase(s, "none", "PO-NONE", act, None, [("1", "0")])
     purchase(s, "shp", "PO-SHIP", act, None, [("1", "0")])
     return s
@@ -2555,6 +2560,8 @@ class PurchaseOrderIdentity(unittest.TestCase):
              dt.datetime(2026, 10, 20, 15), "graph-mail://box/m3", mail.format("m3"), "arrive"),
             (_api("portal.app_purchase_order", "dlv"), "delivered", None,
              dt.datetime(2026, 11, 3, 15), "graph-mail://box/m4", mail.format("m4"), ""),
+            (_api("portal.app_purchase_order", "dlvu"), "delivered", None,
+             dt.datetime(2026, 11, 4, 15), "graph-mail://box/m8", mail.format("m8"), ""),
             # served 12-02 (Spacekraft PO5553): only ship dates, 11-12 then 11-19: the goods
             # leave then, nothing says when they arrive; never late, said beside the order
             (_api("portal.app_purchase_order", "shp"), "eta", "2026-11-12",
@@ -2585,9 +2592,10 @@ class PurchaseOrderIdentity(unittest.TestCase):
         by = {(r["po_number"], r["supplier"]): r for r in rows}
         # one row per order: the posted order under the Portal's number, and the Portal's
         # own PO100-39 once, at its own supplier
-        self.assertEqual(sorted(by), [("PO-DLV", "Actera"), ("PO-ETA", "Actera"),
-                                      ("PO-NONE", "Actera"), ("PO-SHIP", "Actera"),
-                                      ("PO100-39", "Actera"), ("PO100-53", "MMP")])
+        self.assertEqual(sorted(by), [("PO-DLV", "Actera"), ("PO-DLVU", "Actera"),
+                                      ("PO-ETA", "Actera"), ("PO-NONE", "Actera"),
+                                      ("PO-SHIP", "Actera"), ("PO100-39", "Actera"),
+                                      ("PO100-53", "MMP")])
         posted = by[("PO100-53", "MMP")]
         self.assertEqual((posted["status"], posted["pilot"]), ("open", False))
         self.assertEqual((posted["verdict"], posted["verdict_reason"]),
@@ -2602,6 +2610,17 @@ class PurchaseOrderIdentity(unittest.TestCase):
         dlv = by["PO-DLV"]
         self.assertEqual((dlv["verdict"], dlv["verdict_reason"], dlv["days_late"]),
                          ("unknown", "delivered_no_receipt", None))
+        # an undated open PO whose mail says delivered is delivered_no_receipt, not undated
+        dlvu = by["PO-DLVU"]
+        self.assertEqual((dlvu["verdict"], dlvu["verdict_reason"], dlvu["days_late"]),
+                         ("unknown", "delivered_no_receipt", None))
+        from operating.pg import business_views as bv, business_views_code as bvc
+        from operating.pg import business_views_supply as bvs
+        self.assertIn("e.message_id = p.message_key", bvs.MAIL_ETA_SQL)
+        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 5)
+        self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 5)
+        self.assertNotEqual(bvc.fingerprint(bv.VIEWS["purchase_orders"]),
+                            "v1:107de154cbe183d579afac1bac4ce")
         self.assertEqual((by["PO-NONE"]["verdict"], by["PO-NONE"]["verdict_reason"],
                           by["PO-NONE"]["note"]), ("unknown", "no_requested_date", None))
 

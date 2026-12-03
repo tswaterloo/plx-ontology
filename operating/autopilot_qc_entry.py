@@ -32,7 +32,7 @@ from typing import Any, Mapping, Sequence
 from . import autopilot as ap
 from . import autopilot_handlers
 from . import autopilot_records
-from .autopilot_receivables import _day, _due_ids, _event, _spec
+from .autopilot_receivables import _day, _due_ids, _event, _ids_with_event, _spec
 
 HANDLER = "qc_entry"
 HEAD = ("batch_code", "lot_number", "status", "quality_status", "scheduled_date",
@@ -136,12 +136,12 @@ def due_events(st: Any, registry: Mapping[str, Any], as_of: date, people: Any = 
     window = _kind(spec)
     lo, far = as_of - timedelta(days=window - 1), as_of - timedelta(days=HISTORY_DAYS)
     ctx = autopilot_handlers.Ctx(st, as_of, float("inf"), ())
-    tested = set(_due_ids(st, "Batch.tested", "Batch", far, as_of))
-    released = set(_due_ids(st, "Batch.released", "Batch", far, as_of))
-    todo = [("test", b, "qc_test") for b in _due_ids(st, "Batch.manufactured", "Batch", lo, as_of)
-            if b not in tested]
-    todo += [("release", b, "qc_release") for b in _due_ids(st, "Batch.tested", "Batch", lo, as_of)
-             if b not in released]
+    made = _due_ids(st, "Batch.manufactured", "Batch", lo, as_of)
+    just_tested = _due_ids(st, "Batch.tested", "Batch", lo, as_of)
+    tested = _ids_with_event(st, made, "Batch.tested", far, as_of)
+    released = _ids_with_event(st, just_tested, "Batch.released", far, as_of)
+    todo = [("test", b, "qc_test") for b in made if b not in tested]
+    todo += [("release", b, "qc_release") for b in just_tested if b not in released]
     heads = ctx.read([b for _k, b, _s in todo], HEAD)
     out = []
     for kind, batch, _stage in todo:

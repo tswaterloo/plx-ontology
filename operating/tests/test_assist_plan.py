@@ -201,6 +201,83 @@ class Planned(unittest.TestCase):
             counts[n] = statements - n       # each plan is written as it is made (one statement each)
         self.assertEqual(len(set(counts.values())), 1, counts)
 
+    def test_run_plans_persists_opened_handles_and_unread_sources_from_matter_meta(self):
+        self.thread(ANN, "t-handles")
+        self.cycle()
+        mid = self.pg.execute("SELECT matter_id FROM assist.matters").fetchone()[0]
+        meta_map = {
+            mid: {
+                "text": "Matter text with Laura's 2026-12-01 reply",
+                "opened_handles": [
+                    "graph-mail://m1/basis@1",
+                    "graph-mail://m1/laura-1201@1",
+                    "graph-mail://m1/laura-1201@1",
+                ],
+                "unread_sources": [{"source": "Attachment", "reason": "text unavailable"}],
+            }
+        }
+        answer = json.dumps({
+            "acts": [{"act": "reply", "about": "invoices"}],
+            "why": "Laura's 2026-12-01 reply already covered the glitch.",
+        })
+        out, _calls, _ = self.go(answer, matter_meta=lambda m: meta_map[m["matter_id"]])
+        self.assertEqual(out["planned"], 1)
+        stored = self.pg.execute("SELECT plan FROM assist.matters WHERE matter_id = %s", (mid,)).fetchone()[0]
+        self.assertEqual(stored["opened_handles"], ["graph-mail://m1/basis@1", "graph-mail://m1/laura-1201@1"])
+        self.assertEqual(stored["unread_sources"], [{"source": "Attachment", "reason": "text unavailable"}])
+
+    def test_matter_inputs_hydrates_planner_task_record_and_handle(self):
+        from unittest import mock
+        from operating import assist_readings as ar
+
+        self.pg.execute(
+            "CREATE TABLE IF NOT EXISTS biz.records ("
+            "record_id text PRIMARY KEY, type text, label text, fields jsonb, handle text)"
+        )
+        task_rid = 'PlannerTask:meetings.planner_tasks:{"id":"t-1","plan_id":"p-1"}'
+        task_handle = "planner-task://p-1/t-1@v1"
+        self.pg.execute(
+            "INSERT INTO biz.records (record_id, type, label, fields, handle) VALUES (%s, %s, %s, %s::jsonb, %s)",
+            (
+                task_rid,
+                "PlannerTask",
+                "The Everyday Balm Dandylion",
+                json.dumps({
+                    "title": "The Everyday Balm Dandylion",
+                    "plan_title": "VB Account Management",
+                    "bucket_name": "Quotes",
+                    "assignees": json.dumps([ANN]),
+                    "created_by": BOB,
+                    "percent_complete": 0,
+                    "description": "Need retail boxes to quote inners + masters at $0.80 tentative.",
+                }),
+                task_handle,
+            ),
+        )
+        self.pg.execute(
+            "INSERT INTO assist.matters (matter_id, owner_person, kind, subject_key, state, basis_at, "
+            "title, detail, sources, next_act, audiences, markings) VALUES "
+            "(%s, %s, 'task', %s, 'open', %s, %s, %s, %s::jsonb, 'ask_person', '[\"a\"]'::jsonb, '[]'::jsonb)",
+            (
+                "m-task-1",
+                ANN,
+                task_rid,
+                NOW,
+                "The Everyday Balm Dandylion",
+                "Planner task in VB Account Management",
+                json.dumps({"records": [task_rid]}),
+            ),
+        )
+        with mock.patch.object(ar, "_covered", lambda pg, env: None):
+            got = plan.matter_inputs(self.pg, [{"matter_id": "m-task-1"}])["m-task-1"]
+        self.assertIn("VB Account Management / Quotes", got["text"])
+        self.assertIn("Need retail boxes to quote inners + masters", got["text"])
+        self.assertIn("assigned to: p-ann", got["text"])
+        self.assertIn("created by: p-bob", got["text"])
+        self.assertNotIn("earlier messages: not shown", got["text"])
+        self.assertEqual(got["opened_handles"], [task_handle])
+        self.assertEqual(got["unread_sources"], [])
+
 
 def keyed(i, person="p", **over):
     return precedent(i, action_key=f"{person}:{i:04d}", **over)

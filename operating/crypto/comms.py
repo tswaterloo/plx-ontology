@@ -154,6 +154,9 @@ BY_NAME = {c.name: c for c in COLUMNS}
 _BIZ_DIRECT = (   # read biz.<comms table> text in their own SQL without ``relation``
     "operating.pg.message_parties",
     "operating.assist_workflows",        # added on main 12-01 (T3 work): reads mail text directly
+    "operating.purchasing_events",       # reads biz.emails.subject directly
+    "operating.record_evidence",         # reads biz.sharepoint_files.name directly
+    "operator_api.file_finder",          # reads biz.attachments/sharepoint_files/emails text directly
 )
 PENDING: Mapping[str, tuple[str, ...]] = {
     "ontology.text_chunks.body": (

@@ -117,13 +117,23 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _prefix_upper(prefix: str) -> str:
+    """Tight exclusive upper bound for a B-tree prefix range scan (``col >= lo AND col < hi``)
+    in ``C`` / ``C.UTF-8`` collation without falling back to a full-table ``LIKE`` scan."""
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
 def _calendar_event_handle_prefix(object_id: str) -> str | None:
     """Return ``calendar-event://<mailbox>/<quoted-id>@`` for a ``calendar-event://``
-    handle or JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}`` object_id."""
+    handle or JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}`` object_id
+    (including ported-context forms like ``CalendarEvent: CalendarEvent:...``)."""
     if not isinstance(object_id, str):
         return None
-    if object_id.startswith("calendar-event://"):
-        rest = object_id[len("calendar-event://"):]
+    raw = object_id.strip().strip("`\"'()")
+    while raw.startswith("CalendarEvent: CalendarEvent:"):
+        raw = raw[len("CalendarEvent: "):].strip()
+    if raw.startswith("calendar-event://"):
+        rest = raw[len("calendar-event://"):]
         mbx, sep, tail = rest.partition("/")
         if not sep or not mbx or not tail:
             return None
@@ -131,15 +141,18 @@ def _calendar_event_handle_prefix(object_id: str) -> str | None:
         if not ev_id:
             return None
         return f"calendar-event://{mbx}/{quote(unquote(ev_id), safe='')}@"
-    if object_id.startswith("CalendarEvent:"):
-        _, _, rest = object_id.partition(":")
-        _, _, raw_key = rest.partition(":")
-        raw_key = raw_key.strip()
-        if raw_key.startswith("{") and raw_key.endswith("}"):
+    if raw.startswith("CalendarEvent:"):
+        brace = raw.find("{")
+        end_brace = raw.rfind("}")
+        if brace != -1 and end_brace > brace:
+            raw_key = raw[brace:end_brace + 1].strip()
             try:
                 parsed = json.loads(raw_key)
             except ValueError:
-                return None
+                try:
+                    parsed = json.loads(raw_key.replace('\\"', '"'))
+                except ValueError:
+                    return None
             if isinstance(parsed, Mapping):
                 mbx = parsed.get("mailbox")
                 ev_id = parsed.get("id")
@@ -173,9 +186,9 @@ def _resolve_subject_handle(pg: Any, otype: str, object_id: str, biz_schema: str
             pg.execute(f"SET LOCAL statement_timeout = {int(DOOR_SECONDS * 1000)}")
             row = pg.execute(
                 "SELECT l1_handle FROM ontology.object_versions "
-                "WHERE l1_handle LIKE %s ESCAPE '\\' AND superseded_at IS NULL "
+                "WHERE l1_handle >= %s AND l1_handle < %s AND superseded_at IS NULL "
                 "ORDER BY l1_handle DESC LIMIT 1",
-                (_escape_like(prefix) + "%",),
+                (prefix, _prefix_upper(prefix)),
             ).fetchone()
             return row[0] if row and isinstance(row[0], str) else prefix
     with pg.transaction():
@@ -193,9 +206,9 @@ def _resolve_subject_handle(pg: Any, otype: str, object_id: str, biz_schema: str
             if prefix is not None:
                 row = pg.execute(
                     "SELECT l1_handle FROM ontology.object_versions "
-                    "WHERE l1_handle LIKE %s ESCAPE '\\' AND superseded_at IS NULL "
+                    "WHERE l1_handle >= %s AND l1_handle < %s AND superseded_at IS NULL "
                     "ORDER BY l1_handle DESC LIMIT 1",
-                    (_escape_like(prefix) + "%",),
+                    (prefix, _prefix_upper(prefix)),
                 ).fetchone()
                 return row[0] if row and isinstance(row[0], str) else prefix
             return None
@@ -221,6 +234,18 @@ def _built_relations(pg: Any, schema: str, names: Sequence[str]) -> set[str]:
 def _has_relation(pg: Any, qualified: str) -> bool:
     row = pg.execute("SELECT to_regclass(%s) IS NOT NULL", (qualified,)).fetchone()
     return bool(row and row[0])
+
+
+def _relation_has_column(pg: Any, schema: str, rel: str, col: str) -> bool:
+    row = pg.execute(
+        "SELECT 1 FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = %s AND c.relname = %s AND a.attname = %s "
+        "  AND a.attnum > 0 AND NOT a.attisdropped LIMIT 1",
+        (schema, rel, col),
+    ).fetchone()
+    return row is not None
 
 
 def _match_clause(
@@ -305,9 +330,9 @@ def _read_comms_phase(
                     f"SELECT subject, start_at, end_at, organizer, attendees, location, is_online, "
                     f"ical_uid, customers, suppliers, records, handle "
                     f"FROM {person_schema}.meetings "
-                    f"WHERE handle LIKE %(pfx)s ESCAPE '\\' "
+                    f"WHERE handle >= %(lo)s AND handle < %(hi)s "
                     f"ORDER BY handle DESC LIMIT 1",
-                    {"pfx": _escape_like(prefix) + "%"},
+                    {"lo": prefix, "hi": _prefix_upper(prefix)},
                 ).fetchone()
         if row is None:
             raise br.BriefRefused("not_found")
@@ -519,42 +544,56 @@ def _read_comms_phase(
         from operating.pg import comms_findings as _cf
         # each finding's words opened in the statement when sealed (off: exactly as before)
         _elements, _summary, _who = _cf.items_sql("f")
+        ctes: list[str] = []
         if "emails" in built:
             w_em, p_em = _match_clause(customers, suppliers, counterparty_addrs, alias="e")
             if w_em != "false":
                 f_params.update(p_em)
+                ctes.append(
+                    f"matched_e AS MATERIALIZED ("
+                    f"  SELECT e.handle, e.subject FROM {person_schema}.emails e "
+                    f"  WHERE {w_em} AND e.received_at >= %(since)s"
+                    f")"
+                )
                 union_parts.append(
                     f"SELECT f.said_at, i.item->>'kind' AS kind, i.item->>'topic' AS topic, "
                     f"  {_summary} AS summary, coalesce({_who}, '') AS who, "
                     f"  e.handle, e.subject AS title, 'email' AS channel "
-                    f"FROM assist.findings_feed f "
-                    f"JOIN {person_schema}.emails e ON f.source = 'emails' AND e.handle = ANY(f.handles) "
+                    f"FROM matched_e e "
+                    f"JOIN assist.findings_feed f ON f.source = 'emails' AND f.handles @> ARRAY[e.handle] "
                     f"CROSS JOIN LATERAL {_elements} "
-                    f"WHERE {w_em} AND e.received_at >= %(since)s AND f.said_at >= %(since)s "
+                    f"WHERE f.said_at >= %(since)s "
                     f"  AND (i.item->>'kind') IN ('decision', 'request', 'complaint')"
                 )
         if "teams_messages" in built:
             w_tm, p_tm = _match_clause(customers, suppliers, counterparty_addrs, alias="t")
             if w_tm != "false":
                 f_params.update(p_tm)
+                ctes.append(
+                    f"matched_t AS MATERIALIZED ("
+                    f"  SELECT t.handle, COALESCE(NULLIF(t.subject, ''), NULLIF(t.chat_topic, ''), 'Teams') AS title "
+                    f"  FROM {person_schema}.teams_messages t "
+                    f"  WHERE {w_tm} AND t.created_at >= %(since)s"
+                    f")"
+                )
                 union_parts.append(
                     f"SELECT f.said_at, i.item->>'kind' AS kind, i.item->>'topic' AS topic, "
                     f"  {_summary} AS summary, coalesce({_who}, '') AS who, "
-                    f"  t.handle, COALESCE(NULLIF(t.subject, ''), NULLIF(t.chat_topic, ''), 'Teams') AS title, "
-                    f"  'teams' AS channel "
-                    f"FROM assist.findings_feed f "
-                    f"JOIN {person_schema}.teams_messages t ON f.source = 'teams_messages' "
-                    f"  AND t.handle = f.handles[1] "
+                    f"  t.handle, t.title, 'teams' AS channel "
+                    f"FROM matched_t t "
+                    f"JOIN assist.findings_feed f ON f.source = 'teams_messages' "
+                    f"  AND f.handles @> ARRAY[t.handle] "
                     f"CROSS JOIN LATERAL {_elements} "
-                    f"WHERE {w_tm} AND t.created_at >= %(since)s AND f.said_at >= %(since)s "
+                    f"WHERE f.said_at >= %(since)s "
                     f"  AND (i.item->>'kind') IN ('decision', 'request', 'complaint')"
                 )
         if union_parts:
+            cte_prefix = (", ".join(ctes) + ", ") if ctes else ""
             f_rows = _run_optional(
                 pg,
                 "findings",
                 lambda: pg.execute(
-                    f"WITH raw AS ({' UNION ALL '.join(union_parts)}), "
+                    f"WITH {cte_prefix}raw AS ({' UNION ALL '.join(union_parts)}), "
                     f"dedup AS ("
                     f"  SELECT DISTINCT ON (kind, summary) "
                     f"    said_at, kind, topic, summary, who, handle, title, channel "
@@ -781,32 +820,41 @@ def _read_business_phase(
     )
     concern_keys = sorted(set(counterparty_addrs + staff_person_ids + staff_names_lower))
     if "alerts" in built and (alert_handles or concern_keys):
+        has_concerns = _relation_has_column(pg, page_schema, "alerts", "concerns")
         a_parts, a_params = [], {"lim": MAX_ALERTS_FETCH}
         if alert_handles:
             a_parts.append("handle = ANY(%(ah)s::text[])")
             a_params["ah"] = alert_handles
-        if concern_keys:
+        if concern_keys and has_concerns:
             a_parts.append("lower(concerns) = ANY(%(ck)s::text[])")
             a_params["ck"] = concern_keys
-        for r in pg.execute(
-            "SELECT rule, kind, record_table, handle, topic, why, since, concerns, "
-            "  count(*) OVER () AS total_rows "
-            "FROM alerts "
-            f"WHERE state = 'open' AND ({' OR '.join(a_parts)}) "
-            "ORDER BY since ASC NULLS LAST, rule, handle LIMIT %(lim)s",
-            a_params,
-        ).fetchall():
-            alerts_total = int(r[8])
-            alerts_rows.append({
-                "rule": r[0],
-                "kind": r[1],
-                "record_table": r[2],
-                "handle": r[3],
-                "topic": r[4],
-                "why": r[5],
-                "since": r[6],
-                "concerns": r[7],
-            })
+        if a_parts:
+            concerns_expr = "concerns" if has_concerns else "NULL::text AS concerns"
+            fetched_alerts = _run_optional(
+                pg,
+                "alerts",
+                lambda: pg.execute(
+                    f"SELECT rule, kind, record_table, handle, topic, why, since, {concerns_expr}, "
+                    "  count(*) OVER () AS total_rows "
+                    "FROM alerts "
+                    f"WHERE state = 'open' AND ({' OR '.join(a_parts)}) "
+                    "ORDER BY since ASC NULLS LAST, rule, handle LIMIT %(lim)s",
+                    a_params,
+                ).fetchall(),
+                [],
+            ) or []
+            for r in fetched_alerts:
+                alerts_total = int(r[8])
+                alerts_rows.append({
+                    "rule": r[0],
+                    "kind": r[1],
+                    "record_table": r[2],
+                    "handle": r[3],
+                    "topic": r[4],
+                    "why": r[5],
+                    "since": r[6],
+                    "concerns": r[7],
+                })
 
     # 6. Aged balances (ONLY when reader holds finance)
     balances: list[dict[str, Any]] = []

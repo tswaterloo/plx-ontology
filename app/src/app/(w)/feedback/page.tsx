@@ -334,7 +334,7 @@ export default function FeedbackPage() {
         <label className="sr-only" htmlFor="fb-page">
           Page
         </label>
-        <input id="fb-page" value={page} onChange={(e) => setPage(e.target.value)} placeholder="Page, e.g. /records" className={cn(SELECT, "w-36 cursor-text placeholder:text-faint")} />
+        <input id="fb-page" value={page} onChange={(e) => setPage(e.target.value)} placeholder="Page, e.g. /assist" className={cn(SELECT, "w-36 cursor-text placeholder:text-faint")} />
         <label className="sr-only" htmlFor="fb-order">
           Order
         </label>

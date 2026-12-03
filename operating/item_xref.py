@@ -134,7 +134,7 @@ def open_pos_for_items(ctx: Any, suppliers: Iterable[str], items: Iterable[str]
     from . import autopilot_work as aw
     suppliers = set(suppliers)
     lines = ctx.linked_many(items, (autopilot_queue.PO_LINE_ITEM,))
-    lines = [x for x in lines if x.startswith("PurchaseOrderLine:")][:autopilot_queue.MAX_LINES * 4]
+    lines = [x for x in lines if x.startswith("PurchaseOrderLine:")]
     pos = sorted({b for _lt, a, b in ctx.touching(lines, (autopilot_queue.PO_LINE_OF,))
                   if b.startswith("PurchaseOrder:")})
     if not pos:

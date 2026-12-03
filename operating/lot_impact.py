@@ -69,12 +69,48 @@ from typing import Any, Callable, Container, Iterable, Mapping, Sequence
 
 from operating.impact_chain import (FIRM_TIERS, LEAD_TIERS, MAX_GAP_SUBJECTS,
                                     Edge, Graph, _dec_str, _digest, _number, _type_of)
+from operating.limits import cut as _cut_text, cut_list as _cut_list
 from operating.prose_style import some_of
 
 ENGINE = "lot_impact"
 MAX_ORDERS = 100        # order entries one answer carries (the answer holds 200 entries)
 MAX_TWINS_WALKED = 32
+MAX_STEP_CHARS = 400    # plx.investigate output contract bounds
+MAX_STEPS = 40
+MAX_INPUTS = 50
+MAX_BASIS = 100
+MAX_GAPS = 50
 ARG_KEYS = {"lot", "ordered"}
+
+
+def _bound_step(text: str) -> str:
+    if len(text) <= MAX_STEP_CHARS:
+        return text
+    c = _cut_text(text, MAX_STEP_CHARS, say="contract")
+    suffix = f" ({c.note})"
+    keep = max(0, MAX_STEP_CHARS - len(suffix))
+    return _cut_text(text, keep, say="contract").text + suffix
+
+
+def _fit_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Fit a computed entry to plx.investigate's output contract with explicit cut notes."""
+    out = dict(entry)
+    steps = list(out.get("steps") or ())
+    inputs = list(out.get("inputs") or ())
+    if len(inputs) > MAX_INPUTS:
+        ci = _cut_list(inputs, MAX_INPUTS, say="contract", noun="inputs")
+        out["inputs"] = ci.items
+        steps.append(ci.note)
+    basis = list(out.get("basis") or ())
+    if len(basis) > MAX_BASIS:
+        cb = _cut_list(basis, MAX_BASIS, say="contract", noun="basis records")
+        out["basis"] = cb.items
+        steps.append(cb.note)
+    if len(steps) > MAX_STEPS:
+        cs = _cut_list(steps, MAX_STEPS - 1, say="contract", noun="steps")
+        steps = cs.items + [cs.note]
+    out["steps"] = [_bound_step(s) for s in steps]
+    return _digest(out)
 
 RECEIVED_LOT = "ReceiptLine.received_lot"
 LOT_RECEIPT = "Lot.received_in"
@@ -491,7 +527,7 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
         steps += [f"supplier {s}: crossed {e.cited()}" for s, e in sorted(w.suppliers.items())]
         basis = list(dict.fromkeys([w.lot, *(r for _po, _p, recs in w.supply for r in recs),
                                     *(po for po, _p, _r in w.supply), *sorted(w.suppliers)]))
-        entries.append(_digest({
+        entries.append(_fit_entry({
             "name": f"{name}_supply_{n}"[:64], "kind": "computed", "value": len(w.supply),  # guard-ok: derived entry identifier, fixed shape, not content
             "inputs": [], "steps": steps,
             "basis": basis, "check": "not_applicable"}))
@@ -499,13 +535,16 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
         if not w.batches:
             continue
         keys = sorted(w.orders)
+        other_batches = [b for b in w.batches if b != w.lot]
         steps = [f"batch {w.lot}"
-                 + (f" (with its same-batch records {', '.join(b for b in w.batches if b != w.lot)})"
-                    if len(w.batches) > 1 else "")
+                 + (f" (with its same-batch records {some_of(other_batches, 5)})"
+                    if other_batches else "")
                  + f" reaches {len(keys)} customer order(s) over recorded firm-tier links"]
-        steps += [f"its QC calibration schedule names bulk product {p}: crossed "
-                  + "; ".join(e.cited() for e in path) for p, path in sorted(w.products.items())]
-        entries.append(_digest({
+        for p, path in sorted(w.products.items()):
+            if path:
+                steps.append(f"its QC calibration schedule names bulk product {p}: crossed {path[0].cited()}")
+                steps += [f"crossed {e.cited()}" for e in path[1:]]
+        entries.append(_fit_entry({
             "name": f"{name}_batch_{n}"[:64], "kind": "computed", "value": len(keys),  # guard-ok: derived entry identifier, fixed shape, not content
             "inputs": [], "steps": steps,
             "basis": list(dict.fromkeys([*w.batches, *sorted(w.products), *keys])),
@@ -533,9 +572,10 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
             steps.append("the batch names the order as a whole (its OE list), not its lines")
             steps += [f"crossed {e.cited()}" for e in hit.direct]
         if hit.shipments:
-            steps += [f"shipment {s} recorded for the order: crossed "
-                      + "; ".join(e.cited() for e in path)
-                      for s, path in sorted(hit.shipments.items())]
+            for s, path in sorted(hit.shipments.items()):
+                if path:
+                    steps.append(f"shipment {s} recorded for the order: crossed {path[0].cited()}")
+                    steps += [f"crossed {e.cited()}" for e in path[1:]]
             steps.append("which lot a shipment carried is not recorded")
         else:   # the shipment_not_found gap names the order
             steps.append("no shipment found on the records read")
@@ -564,7 +604,7 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
                                     *sorted(hit.customers)]))
         entry.update(steps=steps, basis=basis,
                      check="not_applicable")
-        entries.append(_digest(entry))
+        entries.append(_fit_entry(entry))
         order_names.append(entry["name"])
     if unstated:
         reasons.append("order_quantity_not_stated")
@@ -572,7 +612,7 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
     for w in walks:
         for comp, e in w.candidates:
             k += 1
-            entries.append(_digest({
+            entries.append(_fit_entry({
                 "name": f"{name}_candidate_{k}"[:64], "kind": "computed", "value": comp,  # guard-ok: derived entry identifier, fixed shape, not content
                 "inputs": [], "lead_basis": True,
                 "steps": [f"candidate only: {e.cited()} is a lead-tier match by lot number, "
@@ -601,13 +641,13 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
         for g, (sups, ws) in enumerate(sorted(groups.items()), start=1):
             keys = sorted({key for w in ws for key in w.orders})
             linked = [] if sups[0].startswith(("unlinked:", "batch:")) else list(sups)
-            entries.append(_digest({
+            entries.append(_fit_entry({
                 "name": f"{name}_by_supplier_{g}"[:64], "kind": "computed",  # guard-ok: derived entry identifier, fixed shape, not content
                 "value": len(keys), "inputs": [],
                 "steps": [s for s in (
                     f"{len(keys)} customer order(s) touched by the lot record(s) "
-                    f"{', '.join(w.lot for w in ws)} "
-                    + (f"of supplier(s) {', '.join(linked)}" if linked
+                    f"{some_of([w.lot for w in ws], 5)} "
+                    + (f"of supplier(s) {some_of(linked, 5)}" if linked
                        else "(a production batch)" if sups[0].startswith("batch:")
                        else "with no linked supplier"),
                     "counted apart from the other supplier groups' lots of this number")],
@@ -631,14 +671,14 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
     for ckey, c in sorted(clusters.items()):
         shipped = sorted(c["shipped"])
         only = sorted(c["ordered"] - c["shipped"])
+        other_members = sorted(c["members"] - {ckey})
         customer_steps.append(
             f"customer {ckey}"
-            + (f" (same customer: {', '.join(sorted(c['members'] - {ckey}))})"
-               if len(c["members"]) > 1 else "")
-            + (f": shipped on order(s) {', '.join(shipped)}" if shipped else "")
-            + (f"{';' if shipped else ':'} ordered order(s) {', '.join(only)} with no shipment "
+            + (f" (same customer: {some_of(other_members, 5)})" if other_members else "")
+            + (f": shipped on order(s) {some_of(shipped, 5)}" if shipped else "")
+            + (f"{';' if shipped else ':'} ordered order(s) {some_of(only, 5)} with no shipment "
                "to it found" if only else ""))
-    entries.append(_digest({
+    entries.append(_fit_entry({
         "name": f"{name}_customers"[:64], "kind": "computed",  # guard-ok: derived entry identifier, fixed shape, not content
         "value": None if split else len(clusters), "inputs": [],
         "steps": [s for s in (
@@ -647,14 +687,20 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
              "the order names them"] + customer_steps)],
         "basis": sorted({m for c in clusters.values() for m in c["members"]}),
         "check": "not_applicable"}))
-    entries.append(_digest({
+    gap_notes: list[str] = []
+    if len(gaps) > MAX_GAPS:
+        cg = _cut_list(gaps, MAX_GAPS, say="contract", noun="gaps")
+        gaps = cg.items
+        gap_notes.append(cg.note)
+    entries.append(_fit_entry({
         "name": name, "kind": "computed", "value": None if split else len(hits),
         "inputs": order_names,
         "steps": head_steps
         + [f"{k} candidate consumption(s) by lot number only, "
            "not walked"]
         + ([] if complete and not cut else
-           ["the run was cut, so other orders may be touched"]),
+           ["the run was cut, so other orders may be touched"])
+        + gap_notes,
         "basis": sorted(hits), "check": "not_applicable"}))
     return {"entries": entries, "gaps": gaps, "reasons": reasons}
 

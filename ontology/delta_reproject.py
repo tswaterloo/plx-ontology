@@ -31,13 +31,19 @@ def reproject_requests(state: "State", base: "Base", environ: Mapping[str, str],
     exclusion, decided as ``discover`` decides changed mail): with no guard every mail
     record stays queued (fail closed)."""
     from ontology.delta import SOURCES, _chunks, _order, _tuple, record_of_handle
-    # the delta's own Postgres (Base(postgres=...), set from operating.pg.config by the
-    # delta's entry point): this module stays below the operating layer
-    if not base.postgres:
+    # the delta's own Postgres (Base(postgres=...) stores the DSN in ``base._dsn`` while
+    # ``base.postgres`` is a bool; also honor PLX_DELTA_PG=1 + PLX_PG_DSN for SQLite-base
+    # runs, keeping this module below the operating layer).
+    dsn = getattr(base, "_dsn", None)
+    if not dsn and isinstance(base.postgres, str):
+        dsn = base.postgres
+    if not dsn and (base.postgres or environ.get("PLX_DELTA_PG") == "1"):
+        dsn = environ.get("PLX_PG_DSN")
+    if not dsn:
         return 0
     try:
         import psycopg
-        with psycopg.connect(base.postgres, connect_timeout=5) as pg:
+        with psycopg.connect(dsn, connect_timeout=5) as pg:
             if not pg.execute("SELECT to_regclass('ontology.reproject') IS NOT NULL"
                               ).fetchone()[0]:
                 return 0

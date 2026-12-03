@@ -581,3 +581,28 @@ describe("Ask chart placement and streaming", () => {
     expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-1002");
   });
 });
+
+describe("answer table amounts", () => {
+  it("groups a column of amounts, keeps decimals, right-aligns, and leaves the text the copy uses raw", () => {
+    render(<AnswerText text={"| Customer | Owed |\n|---|---|\n| Three Ships (NIU BODY INC.) | 1168912.90 |\n| PHILLIP ADAM INC (NA) | 672270.44 |\n| Small Co | 950.5 |\n| Zero Co | – |"} />);
+    expect(screen.getByText("1,168,912.90").closest("td")?.className).toContain("text-right");
+    expect(screen.getByText("1,168,912.90").closest("td")?.className).toContain("tabular-nums");
+    expect(screen.getByText("672,270.44")).toBeTruthy();
+    expect(screen.getByText("950.5")).toBeTruthy();
+  });
+
+  it("never groups identifiers: PO numbers, 6-digit codes, years, even beside an amount column", () => {
+    render(<AnswerText text={"| PO | Item | Year | Amount |\n|---|---|---|---|\n| PO5482 | 106001 | 2026 | 12345.60 |\n| PO5483 | 106002 | 2025 | 9000.00 |"} />);
+    expect(screen.getByText("PO5482")).toBeTruthy();
+    expect(screen.getByText("106001")).toBeTruthy();
+    expect(screen.getByText("2026")).toBeTruthy();
+    expect(screen.getByText("12,345.60")).toBeTruthy();
+    expect(screen.getByText("9,000.00")).toBeTruthy();
+  });
+
+  it("does not group a column of whole numbers, or a mixed column where amounts are not the majority", () => {
+    render(<AnswerText text={"| Order | Ref |\n|---|---|\n| 1 | 1234567 |\n| 2 | 7654321 |\n| 3 | 12.50 |"} />);
+    expect(screen.getByText("1234567")).toBeTruthy();
+    expect(screen.getByText("7654321")).toBeTruthy();
+  });
+});

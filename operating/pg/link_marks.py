@@ -98,6 +98,7 @@ PARTS = "ontology.link_marks_parts"
 NEXT = "ontology.link_marks_next"
 CATCHUP = "ontology.link_marks_catchup"
 RANGES = "ontology.link_marks_ranges"
+SKEL = "ontology.link_marks_skel"
 
 # the build record: migration 0032 makes it; this text only for a database without 0032
 # (``_ensure_build``), the same columns
@@ -119,6 +120,7 @@ INSERT INTO {BUILD} (one) VALUES (true) ON CONFLICT DO NOTHING;
 """
 
 UNDO_SQL = f"""
+DROP TABLE IF EXISTS {SKEL};
 DROP TABLE IF EXISTS {RANGES};
 DROP TABLE IF EXISTS {PARTS};
 DROP TABLE IF EXISTS {NEXT};
@@ -168,6 +170,48 @@ _ADD = ("INSERT INTO {table} AS k (link_type, markings, handle, until) " + _GROU
         "SET until = GREATEST(k.until, EXCLUDED.until)")
 # into the staging table: plain appends, nothing for two workers to wait on
 _STAGE = (f"INSERT INTO {PARTS} (link_type, markings, handle, until) " + _GROUPED)
+_STAGE_DEFAULT = _STAGE
+
+
+def _stage_range_sql(c: str) -> str:
+    """Single-pass staging query over one ``link_id`` range using the pre-parsed
+    ``ontology.link_marks_skel`` table and ``c`` (``key_collate``) so Postgres uses
+    ``link_rows_*_pkey`` instead of 4x full partition scans and 3x skeleton parses."""
+    return (
+        f"INSERT INTO {PARTS} (link_type, markings, handle, until) "
+        "WITH rows_u AS MATERIALIZED ("
+        "SELECT l.link_type AS name, l.markings, "
+        "CASE WHEN l.superseded_at IS NULL THEN '~' "
+        "WHEN ontology.sq_l9_time(l.superseded_at) IS NULL THEN '~' "
+        "ELSE ontology.sq_l9_time(l.superseded_at) END AS until, "
+        "l.evidence_id, l.evidence_handles, l.slots, l.ek, l.link_id, k.lit AS k_lit, "
+        "(l.evidence_id IS NOT NULL AND k.ok IS TRUE "
+        "AND k.holes = cardinality(l.slots[1:l.ek]) "
+        "AND NOT (l.link_id = ANY(%(odd)s::text[]))) AS plain_packed "
+        f"FROM ontology.link_rows l LEFT JOIN {SKEL} k ON k.id = l.evidence_id "
+        f"WHERE (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
+        f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)) "
+        "SELECT name, markings, handle, max(until COLLATE \"C\") FROM ("
+        "SELECT name, markings, ''::text AS handle, max(until COLLATE \"C\") AS until "
+        "FROM rows_u GROUP BY 1, 2 "
+        "UNION ALL "
+        "SELECT r.name, r.markings, h.handle, max(r.until COLLATE \"C\") "
+        "FROM rows_u r CROSS JOIN LATERAL json_array_elements_text("
+        "ontology.sq_l9_gated(%(schemes)s::text[], "
+        "coalesce(r.evidence_handles, ontology.link_text(r.evidence_id, r.slots, 1, r.ek)))::json) h(handle) "
+        "WHERE (r.evidence_id IS NOT NULL OR r.evidence_handles IS NOT NULL) AND NOT r.plain_packed "
+        "GROUP BY 1, 2, 3 "
+        "UNION ALL "
+        "SELECT r.name, r.markings, t.text, max(r.until COLLATE \"C\") "
+        "FROM rows_u r CROSS JOIN LATERAL unnest(r.slots[1:r.ek]) u(id) "
+        "JOIN ontology.link_texts t ON t.id = u.id AND strpos(t.text, '://') > 0 "
+        "AND split_part(t.text, '://', 1) = ANY(%(schemes)s::text[]) "
+        "WHERE r.plain_packed GROUP BY 1, 2, 3 "
+        "UNION ALL "
+        "SELECT r.name, r.markings, h.handle, max(r.until COLLATE \"C\") "
+        "FROM rows_u r CROSS JOIN LATERAL json_array_elements_text(r.k_lit::json) h(handle) "
+        "WHERE r.plain_packed AND r.k_lit IS NOT NULL GROUP BY 1, 2, 3) u GROUP BY 1, 2, 3"
+    )
 
 
 def present(cur: Any) -> bool:
@@ -261,6 +305,7 @@ def _take_writers(cur: Any) -> None:
 
 
 def _drop_work(cur: Any) -> None:
+    cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
     cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
     cur.execute(f"DROP TABLE IF EXISTS {PARTS}")
     cur.execute(f"DROP TABLE IF EXISTS {NEXT}")
@@ -412,8 +457,9 @@ def _fail(dsn: str, why: str, seconds: float, *, keep_checkpoint: bool = False) 
 def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
            say: Any) -> None:
     import psycopg
+    from ontology.pg_byte_order import key_collate
     from operating.pg.ontology_reader import LINK_ODD_CAP, LINK_ODD_ROWS_SQL, LINK_ODD_SQL, \
-        link_slice_sql
+        _LINK_SKELETONS
     began = time.monotonic()
     resumed = False
     done_before = 0
@@ -490,14 +536,17 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         elif texts:
             cur.execute(LINK_ODD_ROWS_SQL, {"texts": texts})
             odd = list(cur.fetchone()[0] or [])
-    if odd is None or len(odd) > LINK_ODD_CAP:
-        # too many odd evidence texts for the joined read: every row composed
-        slice_sql = (_ROW_SLICE + "WHERE (%(lo)s::text IS NULL OR l.link_id COLLATE "
-                     "\"C\" >= %(lo)s) AND (%(hi)s::text IS NULL OR l.link_id "
-                     "COLLATE \"C\" < %(hi)s)")
+    c = key_collate(conn)
+    if odd is None or len(odd) > LINK_ODD_CAP or _STAGE != _STAGE_DEFAULT:
+        # too many odd evidence texts (or custom ``_STAGE`` override): compose via ``_STAGE``
+        stage_sql = _STAGE.format(
+            slice=(_ROW_SLICE + f"WHERE (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
+                   f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)"))
+        use_skel = False
         odd = []
     else:
-        slice_sql = link_slice_sql(ranged=True)
+        stage_sql = _stage_range_sql(c)
+        use_skel = True
     if not resumed:
         cuts = _bounds(conn, workers * 4)
         spans = list(zip(cuts, cuts[1:]))
@@ -508,6 +557,14 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                 f"INSERT INTO {RANGES} (span_idx, lo, hi) VALUES (%s, %s, %s)",
                 remaining,
             )
+    if remaining and use_skel:
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
+            cur.execute(f"CREATE UNLOGGED TABLE {SKEL} (id bigint PRIMARY KEY, "
+                        "holes integer, ok boolean, lit text)")
+            cur.execute(f"INSERT INTO {SKEL} (id, holes, ok, lit) {_LINK_SKELETONS}",
+                        {"schemes": schemes})
+            cur.execute(f"ANALYZE {SKEL}")
     stop = threading.Event()
 
     def add(item: tuple[int, str | None, str | None]) -> int:
@@ -517,9 +574,12 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         try:
             with psycopg.connect(dsn, autocommit=True) as part:
                 with part.transaction(), part.cursor() as cur:
-                    cur.execute("SET LOCAL enable_nestloop = off")
-                    cur.execute("SET LOCAL enable_sort = off")
-                    cur.execute(_STAGE.format(slice=slice_sql),
+                    if use_skel:
+                        cur.execute("SET LOCAL work_mem = '256MB'")
+                    else:
+                        cur.execute("SET LOCAL enable_nestloop = off")
+                        cur.execute("SET LOCAL enable_sort = off")
+                    cur.execute(stage_sql,
                                 {"schemes": schemes, "odd": odd, "lo": lo, "hi": hi})
                     staged = cur.rowcount
                     cur.execute(f"UPDATE {RANGES} SET done = true, rows_staged = %s, "
@@ -575,6 +635,7 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         cur.execute(f"ANALYZE {NEXT}")
         cur.execute(f"DROP TABLE {PARTS}")
         cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
+        cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
         _copy_owner_and_grants(cur)
     say(f"merged, {time.monotonic() - began:.0f} s")
     _catch_up(conn, schemes)

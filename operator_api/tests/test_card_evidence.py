@@ -337,5 +337,65 @@ class ChoicesTest(unittest.TestCase):
         self.assertEqual(len(got), 2)
 
 
+class PlanOpenedHandlesAndWhyCitationTest(unittest.TestCase):
+    def test_plan_handles_keeps_planner_and_prepared_reads_only(self) -> None:
+        plan = {
+            "opened_handles": [
+                "graph-mail://m1/laura-1201@1",
+                "https://example.com/not-a-record",
+                "teams-chat://r.abcdefghij",
+            ],
+            "prepared": {"reads": ["planner-task://p1/t1@v1"]},
+        }
+        self.assertEqual(
+            card_evidence._plan_handles(plan),
+            ["graph-mail://m1/laura-1201@1", "planner-task://p1/t1@v1"],
+        )
+
+    def test_rank_surfaces_message_cited_by_author_and_date_in_plan_why(self) -> None:
+        why = (
+            "Laura's 2026-12-01 reply already covers the PO#5675 requisition glitch, "
+            "so only the two unacknowledged invoices need a reply."
+        )
+        sources = [
+            {
+                "handle": "graph-mail://m1/laura-1201@1", "system": "Email", "kind": "Email",
+                "title": "Re: Filemaker Glitch - PO#5675", "who": "laura@petrasoap.com",
+                "when": "2026-12-01 23:50:44+00:00",
+                "text": "Hi, This was messier than expected because requisitions get deleted once moved.",
+                "open_url": "/source?handle=x", "external_url": "https://outlook.office.com/mail/id/1",
+                "external_label": "Open in Outlook",
+            },
+            {
+                "handle": "graph-mail://m1/ooo@1", "system": "Email", "kind": "Email",
+                "title": "Automatic reply: Filemaker Glitch - PO#5675", "who": "jesse@petrasoap.com",
+                "when": "2026-11-30 22:19:10+00:00",
+                "text": "Thank you for your message. I am out of the office until Thursday.",
+                "open_url": "/source?handle=y", "external_url": "https://outlook.office.com/mail/id/2",
+                "external_label": "Open in Outlook",
+            },
+        ]
+        ev, not_used, repeated = card_evidence.rank([why], sources)
+        self.assertEqual([e["handle"] for e in ev], ["graph-mail://m1/laura-1201@1"])
+        self.assertIn("messier than expected", ev[0]["excerpt"])
+        self.assertEqual((not_used, repeated), (1, 0))
+
+    def test_prefer_reader_copies_maps_foreign_mail_to_reader_mailbox(self) -> None:
+        lr = source_links.LinkReader(
+            mailboxes=frozenset({"ross-box"}),
+            find_copies=lambda hs, boxes: {
+                "graph-mail://laura-box/m1@1": "graph-mail://ross-box/m1@1"
+            },
+        )
+        got = card_evidence._prefer_reader_copies(
+            ["graph-mail://laura-box/m1@1", "graph-mail://laura-box/only-laura@1", "planner-task://p/t@1"],
+            lr,
+        )
+        self.assertEqual(
+            got,
+            ["graph-mail://ross-box/m1@1", "graph-mail://laura-box/only-laura@1", "planner-task://p/t@1"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

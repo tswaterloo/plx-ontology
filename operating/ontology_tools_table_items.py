@@ -203,13 +203,15 @@ class MailRules:
                 chunk = wanted[i:i + _CHUNK]
                 marks = ",".join("?" * len(chunk))
                 # the gate's version of each handle: its latest (``MailCaptureStore._latest``)
-                for handle, record in store.db.execute(
-                        "SELECT l1_handle, record FROM messages WHERE version_id IN ("
+                for handle, mailbox_id, record in store.db.execute(
+                        "SELECT l1_handle, mailbox_id, record FROM messages WHERE version_id IN ("
                         "SELECT max(version_id) FROM messages WHERE l1_handle IN "
                         f"({marks}) GROUP BY l1_handle)", chunk):
-                    found[handle] = record
+                    found[handle] = (mailbox_id, record)
+        from operating.excluded_people import participants_withheld
         for handle in wanted:
-            record = found.get(handle)
+            pair = found.get(handle)
+            mailbox_id, record = pair if pair is not None else (None, None)
             try:
                 rec = json.loads(record) if isinstance(record, str) else None
             except ValueError:
@@ -218,7 +220,11 @@ class MailRules:
                 self.bcc_deny.add(handle)   # not held (or unreadable): the gate serves nothing
                 continue
             bcc = [s for s in strings(rec.get("bcc")) if isinstance(s, str)]
-            if any(self.category(s) == DENY for s in bcc):
+            if any(self.category(s) == DENY for s in bcc) or participants_withheld(
+                self.directory, bcc,
+                sender=[rec.get("from"), rec.get("sender")],
+                sender_required=True, mailbox=mailbox_id,
+            ):
                 self.bcc_deny.add(handle)
             else:
                 self.bcc_ok.add(handle)
@@ -275,13 +281,14 @@ class MailRules:
                  f"WHERE {own} AND {rcpts} "
                  f"UNION ALL SELECT 'rcpt', NULL, true {src} WHERE {own} AND {rcpts} "
                  f"AND NOT {array}")
-        parts = (f"SELECT 'from'::text AS role, c.value AS s, c.value IS NULL AS bad {src} "
-                 f"WHERE {own} AND {sender} UNION ALL {lists}")
+        parts = (f"SELECT 'from'::text AS role, c.value AS s, false AS bad {src} "
+                 f"WHERE {own} AND {sender} AND c.value IS NOT NULL AND btrim(c.value) <> '' "
+                 f"UNION ALL {lists}")
         return (
             "LEFT JOIN LATERAL (SELECT "
             "COALESCE(bool_or(t.cat = 'deny'), false) "
-            "OR NOT COALESCE(bool_or(t.role = 'from' AND t.cat IN ('ok', 'pend')), false) "
-            "OR COALESCE(count(*) FILTER (WHERE t.role = 'from'), 0) <> 1 AS deny, "
+            "OR COALESCE(count(*) FILTER (WHERE t.role = 'from'), 0) > 1 "
+            "OR COALESCE(bool_or(t.role = 'from' AND t.cat NOT IN ('ok', 'pend')), false) AS deny, "
             "COALESCE(array_agg(DISTINCT t.s) FILTER (WHERE t.cat = 'pend'), '{}') AS pend, "
             "COALESCE(bool_or(t.bad), false) AS bad, "
             "NOT COALESCE(bool_or(t.role = 'from' AND t.ext), false) AS mb "

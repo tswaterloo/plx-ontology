@@ -378,9 +378,14 @@ class OriginalStore:
         if media_type_of(content) == TEXT_MEDIA_TYPE:
             return _text_extraction(content)
         try:
+            import inspect
+            params = inspect.signature(self._extract).parameters
+            accepts_pages = ("max_pages" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+            extra = {"max_pages": MAX_PAGES} if accepts_pages else {}
             document = self._extract(content, PDF_MEDIA_TYPE,
                                      original_url=_PROVENANCE_BASE + original_id,
-                                     filename=filename, local_pdf_ocr=self.local_ocr)
+                                     filename=filename, local_pdf_ocr=self.local_ocr, **extra)
         except ValidationError as exc:
             return {"status": "failed", "error": str(exc)[:200], "method": None,
                     "text": "", "pages": [], "ocr_pages": [], "warnings": []}

@@ -32,7 +32,9 @@ from operating.crypto.comms import relation as _comms_rel
 
 import argparse
 import collections
+import datetime as dt
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -43,6 +45,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from operating.pg import business_views as bv
 
 LINKS = "biz.teams_file_links"
+STATE_VIEW = "teams_file_links"
 VIEW = "teams_message_files"
 SOURCES = ("teams_messages", "sharepoint_files")
 CAPTURE = Path("/data/plx-state/sharepoint-capture/capture.db")
@@ -86,17 +89,88 @@ def capture_addresses(capture_db: Path | str) -> tuple[dict, dict]:
     return exact, rebuilt
 
 
-def shared_addresses(conn: Any, only_new: bool = False) -> dict[str, set]:
+def _has_value_cells(conn: Any) -> bool:
+    """Whether the normalized ontology value tables exist (skipped in minimal test fixtures
+    that mock ``ontology.object_values`` as a plain table)."""
+    row = conn.execute(
+        "SELECT to_regclass('ontology.value_cells') IS NOT NULL "
+        "AND to_regclass('ontology.value_fields') IS NOT NULL "
+        "AND to_regclass('ontology.value_sources') IS NOT NULL "
+        "AND to_regclass('ontology.object_versions') IS NOT NULL").fetchone()
+    return bool(row and row[0])
+
+
+def _max_sharepoint_attachment_src(conn: Any) -> int | None:
+    """Highest ``value_cells.src`` of an ``attachments`` cell mentioning ``sharepoint.com``,
+    read via index-only scan on ``value_cells_sharepoint_val (field, src)``."""
+    row = conn.execute(
+        "SELECT max(c.src) FROM ontology.value_fields f "
+        "JOIN ontology.value_cells c ON c.field = f.field "
+        "WHERE f.property = 'attachments' AND c.value LIKE '%%sharepoint.com%%'").fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _capture_sig(capture_db: Path | str) -> list[int] | None:
+    """Cheap mtime+size signature of ``capture_db`` (and its ``-wal`` file when present);
+    any SharePoint capture write changes this without opening SQLite."""
+    p = Path(capture_db)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    wal = Path(str(p) + "-wal")
+    try:
+        wst = os.stat(wal)
+        wal_sig = [wst.st_mtime_ns, wst.st_size]
+    except OSError:
+        wal_sig = [0, 0]
+    return [st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1]]
+
+
+def _read_watermark(conn: Any) -> dict[str, Any] | None:
+    if conn.execute(f"SELECT to_regclass('{bv.SCHEMA}.state') IS NOT NULL").fetchone()[0]:
+        row = conn.execute(
+            f"SELECT notes FROM {bv.SCHEMA}.state WHERE view = %s", (STATE_VIEW,)).fetchone()
+        if row and isinstance(row[0], dict):
+            return row[0]
+    return None
+
+
+def _write_watermark(conn: Any, rows_n: int, notes: Mapping[str, Any]) -> None:
+    if not conn.execute(f"SELECT to_regclass('{bv.SCHEMA}.state') IS NOT NULL").fetchone()[0]:
+        return
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        f"INSERT INTO {bv.SCHEMA}.state (view, built_at, rows, notes) VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (view) DO UPDATE SET built_at = EXCLUDED.built_at, rows = EXCLUDED.rows, "
+        "notes = EXCLUDED.notes",
+        (STATE_VIEW, now, int(rows_n), json.dumps(dict(notes), sort_keys=True)))
+
+
+def shared_addresses(conn: Any, only_new: bool = False, *, since_src: int | None = None
+                     ) -> dict[str, set]:
     """Teams message object id -> the decoded addresses of its attachments; ``only_new``:
     only messages with no link row yet (a message whose file is not captured yet is read
-    again each run until it links)."""
+    again each run until it links). ``since_src``: when normalized value tables are present,
+    read only ``value_cells.src > since_src`` via ``value_cells_sharepoint_val (field, src)``."""
     out: dict[str, set] = {}
     fresh = (f" AND NOT EXISTS (SELECT 1 FROM {LINKS} l WHERE l.message_object_id = "
              "v.object_id)") if only_new else ""
-    cur = conn.execute(
-        "SELECT v.object_id, v.value FROM ontology.object_values v WHERE v.property = "
-        "'attachments' AND v.object_id LIKE 'TeamsChatMessage:%%' AND v.value LIKE "
-        "'%%sharepoint.com%%'" + fresh)
+    if _has_value_cells(conn):
+        since = " AND c.src > %(since_src)s" if since_src is not None else ""
+        sql = (
+            "SELECT v.object_id, c.value FROM ontology.value_fields f "
+            "JOIN ontology.value_cells c ON c.field = f.field "
+            "JOIN ontology.value_sources s ON s.src = c.src "
+            "JOIN ontology.object_versions v ON v.ver = s.ver "
+            "WHERE f.property = 'attachments' AND c.value LIKE '%%sharepoint.com%%'"
+            + since + " AND v.object_id LIKE 'TeamsChatMessage:%%'" + fresh)
+        cur = conn.execute(sql, {"since_src": since_src}) if since_src is not None else conn.execute(sql)
+    else:
+        cur = conn.execute(
+            "SELECT v.object_id, v.value FROM ontology.object_values v WHERE v.property = "
+            "'attachments' AND v.object_id LIKE 'TeamsChatMessage:%%' AND v.value LIKE "
+            "'%%sharepoint.com%%'" + fresh)
     for oid, raw in cur:
         try:
             items = json.loads(raw)
@@ -236,15 +310,47 @@ def run(dsn: str, capture_db: Path | str = CAPTURE, new: bool = False, **guard_k
         ) -> dict[str, Any]:
     """One pass: derive from the capture and the served attachments, write, report counts.
     ``new``: only messages not linked yet, nothing removed (after each comms refresh); a
-    full pass also drops links no longer derived."""
+    full pass also drops links no longer derived. When ``new`` and neither the SharePoint
+    capture nor any Teams SharePoint attachment changed since the watermark in ``biz.state``,
+    the full scan and SQLite capture read are skipped cleanly with exact parity."""
     import psycopg
-    exact, rebuilt = capture_addresses(capture_db)
+    from operating.pg import sql_views
+    sig = _capture_sig(capture_db)
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute("SET statement_timeout = '600s'")
-        links, stats = derive(shared_addresses(pg, new), exact, rebuilt)
-        stats["written"] = write_links(pg, links, keep=new, **guard_kw)
+        has_cells = _has_value_cells(pg)
+        has_table = pg.execute("SELECT to_regclass(%s) IS NOT NULL", (LINKS,)).fetchone()[0]
+        cur_src = _max_sharepoint_attachment_src(pg) if has_cells else None
+        since_src: int | None = None
+        if new and has_cells and has_table and sig is not None:
+            mark = _read_watermark(pg)
+            dst = sql_views.guarded_schema(None)
+            view_ok = bool(pg.execute(
+                "SELECT to_regclass(%s) IS NOT NULL", (f"{dst}.{VIEW}",)).fetchone()[0])
+            cur_links = int(pg.execute(f"SELECT count(*) FROM {LINKS}").fetchone()[0])
+            if (mark is not None and view_ok
+                    and mark.get("capture_sig") == sig
+                    and isinstance(mark.get("max_src"), int)
+                    and cur_links >= int(mark.get("links_count", 0))):
+                if cur_src is None or cur_src <= mark["max_src"]:
+                    return {"addresses": 0, "matched": 0, "ambiguous": 0, "links": 0,
+                            "unmatched": 0, "written": 0, "view": True, "skipped": True}
+                since_src = mark["max_src"]
+        messages = shared_addresses(pg, new, since_src=since_src)
+        if new and not messages and has_table:
+            stats: dict[str, Any] = {"addresses": 0, "matched": 0, "ambiguous": 0,
+                                     "links": 0, "unmatched": 0, "written": 0}
+        else:
+            exact, rebuilt = capture_addresses(capture_db)
+            links, stats = derive(messages, exact, rebuilt)
+            stats["written"] = write_links(pg, links, keep=new, **guard_kw)
         with pg.transaction():
             stats["view"] = create_view(pg)
+            if (has_cells and has_table and sig is not None and cur_src is not None
+                    and stats.get("written", 0) >= stats.get("links", 0)):
+                total_links = int(pg.execute(f"SELECT count(*) FROM {LINKS}").fetchone()[0])
+                _write_watermark(pg, total_links, {
+                    "max_src": cur_src, "capture_sig": sig, "links_count": total_links})
     return stats
 
 

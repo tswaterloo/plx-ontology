@@ -502,9 +502,13 @@ def start_mark(cur: Any) -> None:
 def _touched(cur: Any, through: int, types: Sequence[str], *, limit: int | None = None
              ) -> list[str]:
     """The objects of ``types`` a layer (no whole-step run's) replaced after ``through``."""
-    if _newest(cur) is None:
+    newest = _newest(cur)
+    if newest is None or int(through) >= newest:
         return []
-    cur.execute("SELECT DISTINCT object_id FROM ontology.applied_owned WHERE seq > %s AND "
+    # ``limit=1`` (``pending()``) needs only one row: ``SELECT DISTINCT ... LIMIT 1`` built a
+    # HashAggregate over every matching row after ``through`` before stopping (32k seq scans).
+    head = "SELECT object_id" if limit == 1 else "SELECT DISTINCT object_id"
+    cur.execute(f"{head} FROM ontology.applied_owned WHERE seq > %s AND "
                 "NOT starts_with(layer, %s) AND split_part(object_id, ':', 1) = ANY(%s)"
                 + (f" LIMIT {int(limit)}" if limit else ""),
                 (int(through), whole_steps.LAYER_PREFIX, list(types)))

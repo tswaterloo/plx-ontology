@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider, ThemeToggle } from "@/components/theme";
 import { cleanLeadingHandle, formatPersonName } from "@/lib/format";
-import { GLASS_PRESETS, Glass, LiquidGlidePill, PageBar, SlideSeg, Switch, glassOptsToShape, useGlass } from "./glass";
+import { GLASS_PRESETS, Glass, LiquidGlidePill, PageBar, SegmentedControl, SlideSeg, Switch, glassOptsToShape, useGlass } from "./glass";
 
 afterEach(() => {
   cleanup();
@@ -205,6 +206,21 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
     const layoutSrc = readFileSync(join(process.cwd(), "src/app/layout.tsx"), "utf8");
     expect(layoutSrc).toContain('@zakisheriff/liquid-glass/styles.css');
     expect(layoutSrc).not.toContain('import "glisse/styles.css"');
+    // P2-1: no inline style attribute on <html> in SSR HTML (violates strict nonce-only style-src CSP)
+    expect(layoutSrc).not.toMatch(/<html[^>]*style=/);
+
+    // P2-1: SegmentedControl SSR markup emits zero inline style="..." attributes (no CSP console error)
+    const ssrHtml = renderToStaticMarkup(
+      <SegmentedControl
+        aria-label="Mode"
+        value="ask"
+        items={[
+          { value: "ask", label: "Ask" },
+          { value: "job", label: "Give Assist a job" },
+        ]}
+      />,
+    );
+    expect(ssrHtml).not.toMatch(/\bstyle=/i);
 
     const wLayoutSrc = readFileSync(join(process.cwd(), "src/app/(w)/layout.tsx"), "utf8");
     expect(wLayoutSrc).not.toContain("CompanionBot");

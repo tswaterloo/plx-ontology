@@ -74,7 +74,8 @@ def pg_only(env: Any = None) -> bool:
 # Whether Postgres holds an ontology whole for serving it alone: (tables recorded loaded,
 # the generation record, whether both word indexes are built and valid).
 _WHOLE_SQL = (
-    "SELECT ARRAY(SELECT substr(name, 7) FROM ontology.load_state WHERE name LIKE 'table:%%'), "
+    "SELECT ARRAY(SELECT substr(name, 7) FROM ontology.load_state "
+    "WHERE name >= 'table:' AND name < 'table;'), "
     "(SELECT value FROM ontology.load_state WHERE name = 'generation'), "
     "(SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'ontology' "
@@ -239,7 +240,8 @@ def ready(target: str | None = None, *, digest: str | None = None) -> bool:
         from operating.pg.ontology_load import OPTIONAL, ORDER
         with _probe(target) as pg:
             done = {row[0] for row in pg.execute(
-                "SELECT substr(name, 7) FROM ontology.load_state WHERE name LIKE 'table:%%'")}
+                "SELECT substr(name, 7) FROM ontology.load_state "
+                "WHERE name >= 'table:' AND name < 'table;'")}
             generation = pg.execute("SELECT value FROM ontology.load_state WHERE name = "
                                     "'generation'").fetchone()
         if generation is None:

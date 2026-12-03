@@ -74,8 +74,10 @@ class LargeWorkbookTests(unittest.TestCase):
         content = workbook([("Ledger", rows(20_000)), ("Summary", rows(3, label="TOTAL")),
                             ("Broken", "<row r='1'><c r='A1'><v>1</v></c>"),
                             ("Gone", None)], chart="Chart1")
-        doc = extract_document(content, XLSX, original_url=URL, filename="ledger.xlsx")
-        again = extract_document(content, XLSX, original_url=URL, filename="ledger.xlsx")
+        doc = extract_document(content, XLSX, original_url=URL, filename="ledger.xlsx",
+                               max_text=MAX_TEXT)
+        again = extract_document(content, XLSX, original_url=URL, filename="ledger.xlsx",
+                                 max_text=MAX_TEXT)
         self.assertEqual((doc.status, doc.text), ("extracted", again.text))  # deterministic
         self.assertLessEqual(len(doc.text), MAX_TEXT)
         # The small sheet keeps every row; the big one is cut, and says where.

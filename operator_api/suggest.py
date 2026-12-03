@@ -408,8 +408,8 @@ def sublabel_tell(s: m.Suggestion) -> Optional[str]:
 _TYPE_PREFIX_RE: dict[str, re.Pattern[str]] = {
     "salesorder": re.compile(r"^(?:SO|Sales\s*Order)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
     "purchaseorder": re.compile(r"^(?:PO|Purchase\s*Order)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
-    "salesinvoice": re.compile(r"^(?:INV|Invoice|Sales\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
-    "supplierinvoice": re.compile(r"^(?:INV|Invoice|Supplier\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
+    "salesinvoice": re.compile(r"^(?:INV|Invoice|Sales\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),  # guard-ok: strips redundant type prefix for known object_type URL resolution
+    "supplierinvoice": re.compile(r"^(?:INV|Invoice|Supplier\s*Invoice)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),  # guard-ok: strips redundant type prefix for known object_type URL resolution
     "batch": re.compile(r"^(?:Batch|Lot)\s*[:#\-\s]\s*(.+)$", re.IGNORECASE),
 }
 
@@ -467,6 +467,71 @@ def _prefer_priced_sales_order(view: Any, candidate: str) -> Optional[str]:
     return None
 
 
+def _po_number_variants(candidate: str) -> list[str]:
+    """Canonical uppercase PO number lookup variants (e.g. ``5482`` -> ``5482, PO5482, PO-5482``)."""
+    raw = candidate.strip().upper()
+    if not raw or len(raw) > 60 or "," in raw:
+        return []
+    bare = re.sub(r"^(?:PURCHASE\s*ORDER|PO)\s*[:#\-\s]*", "", raw, flags=re.IGNORECASE).strip()
+    variants: list[str] = [raw]
+    if bare:
+        for alt in (bare, f"PO{bare}", f"PO-{bare}"):
+            if alt not in variants:
+                variants.append(alt)
+    return variants
+
+
+def _prefer_purchase_order(view: Any, candidate: str) -> Optional[str]:
+    """Resolve a PurchaseOrder business reference (including bare FileMaker/Portal PO numbers
+    such as ``5482`` / ``PO5482``) via the guarded ``purchase_orders`` view before falling back
+    to identifier lookups that can collide with internal ``fm_generated_po_id`` row keys."""
+    variants = _po_number_variants(candidate)
+    if not variants:
+        return None
+    from .page_parts import plx_page_rows
+    got = plx_page_rows(view, [{
+        "name": "purchase_orders_by_numbers",
+        "params": {"numbers": ",".join(variants)},
+    }], ids=True)
+    if got is None:
+        return None
+    rows = got[0].get("purchase_orders_by_numbers") or []
+    ids_map = got[1]
+    if not rows:
+        return None
+    non_pilot = [r for r in rows if not r.get("pilot")] or rows
+    raw = variants[0]
+    var_set = set(variants)
+
+    def _oid_of(matches: list[dict[str, Any]]) -> Optional[str]:
+        oids = []
+        for r in matches:
+            oid = (ids_map.get(str(r.get("handle") or "")) or {}).get("object_id")
+            if isinstance(oid, str) and oid not in oids:
+                oids.append(oid)
+        return oids[0] if len(oids) == 1 else None
+
+    exact_po = [r for r in non_pilot if str(r.get("po_number") or "").strip().upper() == raw]
+    if exact_po:
+        oid = _oid_of(exact_po)
+        if oid:
+            return oid
+    by_po = [r for r in non_pilot if str(r.get("po_number") or "").strip().upper() in var_set]
+    if by_po:
+        oid = _oid_of(by_po)
+        if oid:
+            return oid
+    by_supplier_po = [
+        r for r in non_pilot
+        if str(r.get("supplier_po_number") or "").strip().upper() in var_set
+    ]
+    if by_supplier_po:
+        oid = _oid_of(by_supplier_po)
+        if oid:
+            return oid
+    return None
+
+
 def resolve_object(view: Any, object_type: str, object_id: str) -> str:
     """The object id a page asks for: given whole (``<Type>:...``), else the one record of
     that type a business reference finds for the reader; several or none: not found."""
@@ -474,7 +539,16 @@ def resolve_object(view: Any, object_type: str, object_id: str) -> str:
                              == object_type.replace("_", "").lower()
                              or re.fullmatch(r"[A-Z][A-Za-z0-9]{1,63}:[a-z][\w.]*:\{.*\}",
                                              object_id)):
-        # a whole object id names its own type ("item" links once opened Product ids)
+        # a whole object id names its own type ("item" links once opened Product ids).
+        # Sage ontology keys store trailing fixed-width padding as literal "%20" in object_id,
+        # which HTTP path decoding turns into spaces; match the stored "%20" form when needed.
+        if " " in object_id:
+            pct = object_id.replace(" ", "%20")
+            vis = getattr(getattr(view, "access", None), "visible_objects", None)
+            if callable(vis):
+                found = vis((object_id, pct))
+                if object_id not in found and pct in found:
+                    return pct
         return object_id
     # a bare business code (``/customer/AQUIS12``): the identifier table first; one record
     # of the type the reader may read is the page; several (a number two suppliers' orders
@@ -487,6 +561,10 @@ def resolve_object(view: Any, object_type: str, object_id: str) -> str:
             priced = _prefer_priced_sales_order(view, candidate)
             if priced:
                 return priced
+        if wanted == "purchaseorder":
+            po_oid = _prefer_purchase_order(view, candidate)
+            if po_oid:
+                return po_oid
         named = lookup(candidate, object_type) if callable(lookup) else None
         if named:
             if len(named) != 1:

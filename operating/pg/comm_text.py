@@ -90,12 +90,19 @@ def hold(pg: Any) -> None:
     pg.execute(f"SELECT pg_advisory_lock({COMM_TEXT_LOCK})")
 
 
+STATE_EXISTS_SQL = "SELECT to_regclass('biz.comm_text_state')"
+STATE_SQL = ("SELECT view, covered_from, built_field_id, built_at, rows, no_text, notes "
+             "FROM biz.comm_text_state")
+
+
 def state(pg: Any) -> dict[str, dict[str, Any]]:
     """The sidecar's coverage per view (empty before migration 0074 or the first build)."""
-    if pg.execute("SELECT to_regclass('biz.comm_text_state')").fetchone()[0] is None:
+    if pg.execute(STATE_EXISTS_SQL).fetchone()[0] is None:
         return {}
-    rows = pg.execute("SELECT view, covered_from, built_field_id, built_at, rows, no_text, "
-                      "notes FROM biz.comm_text_state").fetchall()
+    return state_rows(pg.execute(STATE_SQL).fetchall())
+
+
+def state_rows(rows: Any) -> dict[str, dict[str, Any]]:
     return {r[0]: {"covered_from": r[1], "built_field_id": r[2], "built_at": r[3],
                    "rows": r[4], "no_text": r[5], "notes": r[6]} for r in rows}
 

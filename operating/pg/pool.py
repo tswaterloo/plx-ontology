@@ -506,7 +506,9 @@ class Pool:
 
     @contextmanager
     def connection(self) -> Iterator[psycopg.Connection]:
-        conn = self._take()
+        from operating.call_phases import phase
+        with phase("pool.wait"):   # a tool call's wait for a free connection (its _meta)
+            conn = self._take()
         if conn is None:
             try:
                 conn = self._new()

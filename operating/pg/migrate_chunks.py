@@ -1095,11 +1095,6 @@ def apply_chunked(layer: str | Path | None, dsn: str, *, steps: str | Path | Non
     report["totals"] = _totals(report["chunks"])
     if write and applied_now:
         report["vacuum"] = vacuum_after_apply(dsn)
-        if not units_first or "final" in applied_now:
-            from operating.pg import link_marks
-            lm = link_marks.after_apply(dsn, "migrate_chunks")
-            if lm is not None:
-                report["link_marks"] = lm
     if units_first:   # committed units; the schema and step code switch with the steps
         report["units_first"] = True
     return {**report, "applied": write}
@@ -1479,6 +1474,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                                workers=max(1, args.workers), stop_file=args.stop_file,
                                units_first=args.units_first, undo_log=args.undo_log,
                                rehearse=args.rehearse)
+        if report.get("applied") and not args.units_first and "final" in (report.get("chunks") or {}):
+            from operating.pg import link_marks
+            lm = link_marks.after_apply(args.dsn or config.dsn(), "migrate_chunks")
+            if lm is not None:
+                report["link_marks"] = lm
     except ChunkRefused as why:
         report = {"applied": False, "reason": str(why)}
     text = json.dumps(report, sort_keys=True, default=str)

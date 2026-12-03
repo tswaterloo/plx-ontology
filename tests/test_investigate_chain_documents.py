@@ -532,8 +532,15 @@ class DerivedDocumentLinksTest(unittest.TestCase):
                     else "mail" if handle else "gold_native_staging"}
 
         def obj(arguments, actor):
+            counts = []
+            if arguments["object_id"] == self.PO:
+                for link_type, found in documents.items():
+                    visible = [item for item in found if self.shown(item[1], actor.principals)]
+                    if visible:
+                        counts.append({"link_type": link_type, "direction": "reverse",
+                                       "count": len(visible), "tiers": {"lead": len(visible)}})
             return {"object": ref(arguments["object_id"]), "values": [], "conflicts": [],
-                    "identity": [], "linked_counts": [], "gaps": [], "completeness": done,
+                    "identity": [], "linked_counts": counts, "gaps": [], "completeness": done,
                     "meta": meta}
 
         def around(arguments, actor):
@@ -581,7 +588,7 @@ class DerivedDocumentLinksTest(unittest.TestCase):
                 shown = {link for link, found in self.documents().items()
                          if any(self.shown(handle, principals) for _oid, handle in found)}
                 self.assertEqual(Counter(c for c in calls if c in hops),
-                                 {link: 2 if link in shown else 1 for link in hops})
+                                 {link: 2 for link in shown})
                 self.assertFalse({c for c in calls if ".mentions_" in c}, calls)
                 reached = {ref["object_id"] for ref in result["chain"]["objects"]}
                 self.assertEqual(self.NOTICE in reached, "staff:mail" in principals)

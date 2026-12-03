@@ -387,8 +387,8 @@ export default function CommandPalette({ open, onOpenChange }: { open: boolean; 
                 [
                   { id: "find", label: "Find", icon: Search },
                   { id: "decide", label: "Decide", icon: Zap },
-                  { id: "lease", label: "Launch Agent", icon: Workflow },
-                  { id: "relay", label: "Relay", icon: Send },
+                  { id: "lease", label: "Delegate", icon: Workflow },
+                  { id: "relay", label: "Draft message", icon: Send },
                 ] as const
               ).map((tab) => {
                 const isOn = paletteMode === tab.id;

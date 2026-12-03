@@ -30,16 +30,21 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from . import judge as jd
 
 PRECISION_SYSTEM = """You audit one item that a work assistant put on a person's "Needs you" list \
-at PLX, a contract manufacturer. Read the item, the message it came from and the later messages \
-of the same thread. Reply with JSON only:
+at PLX, a contract manufacturer. Read the item, the message or task it came from and the later \
+messages of the same thread. Reply with JSON only:
 {"real_ask": true|false, "right_owner": true|false, "still_open": true|false|null, \
 "action_sensible": true|false|null, "why": "<at most 25 words>"}
-- real_ask: the message really asks or needs something done (a reply, a decision, a document, \
-a task, a promise to keep); false for newsletters, notices, FYIs, thanks, automated mail, or \
-when the item misreads the message.
-- right_owner: it is this person who has to act (not the sender, not someone else on the thread).
-- still_open: nothing in the later messages shows it was done, answered or dropped; null when \
-there is no way to tell.
+- real_ask: the source really asks or needs something done (a reply, a decision, a document, \
+an assigned task, a promise to keep, or for a "wait" item a real question/request this person \
+sent that still awaits the counterpart's answer); false for newsletters, notices, FYIs, thanks, \
+automated mail, status updates, expired optional offers, or when the item misreads the source.
+- right_owner: it is this person who owns the next step — for inbound asks, this person must \
+act (not the sender, not someone else on the thread); for assigned tasks, this person is listed \
+among the task's assignees; for "wait" items ("Waiting on others"), this person is the requester \
+who asked the counterpart and would chase for an answer (false if a different colleague owns the \
+wait, or if the counterpart was actually asking THIS person to act instead).
+- still_open: nothing in the later messages or task status shows it was done, answered or dropped; \
+null when there is no way to tell.
 - action_sensible: the item's suggested next step fits what is asked; null when none is given."""
 
 RECALL_SYSTEM = """You read one email a person at PLX, a contract manufacturer, received. Reply \

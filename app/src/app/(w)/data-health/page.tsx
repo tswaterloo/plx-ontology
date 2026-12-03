@@ -186,14 +186,14 @@ function alertsSentence(on: number, off: number, unmeasured: number, total: numb
 }
 
 function autopilotSentence(rows: AutopilotWorkflowRow[]): string {
-  if (rows.length === 0) return "No autopilot workflow is set up on this server yet.";
+  if (rows.length === 0) return "No Assist workflow is set up on this server yet.";
   const drafted = rows.filter((r) => r.draft).length;
   const live = rows.filter((r) => r.state === "live").length;
-  if (!drafted && !live) return "The autopilot sends and changes nothing yet.";
+  if (!drafted && !live) return "Assist sends and changes nothing yet.";
   const parts: string[] = [];
   if (drafted) parts.push(`prepares drafts for a person to confirm in ${plural(drafted, "kind of work", "kinds of work")}`);
   if (live) parts.push(`acts on a person's approval in ${live}`);
-  return `The autopilot ${parts.join(" and ")}; nothing goes out without that person's click.`;
+  return `Assist ${parts.join(" and ")}; nothing goes out without that person's click.`;
 }
 
 function AlertRow({ a }: { a: TrustAlert }) {
@@ -346,7 +346,7 @@ export default function DataHealthPage() {
                 </dd>
               </div>
               <div className="bg-bg px-5 py-3.5 tabular-nums">
-                <dt className="text-[12px] font-medium text-muted">Autopilot workflows</dt>
+                <dt className="text-[12px] font-medium text-muted">Assist workflows</dt>
                 <dd className="mt-1 flex items-baseline gap-1.5">
                   <span className="text-[22px] leading-7 font-semibold tracking-[-0.02em] text-fg">{rows.length}</span>
                   <span className="text-[12.5px] text-muted">
@@ -531,7 +531,7 @@ export default function DataHealthPage() {
               className="order-4 space-y-2.5 rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs"
             >
               <div className="border-b border-border pb-2">
-                <h2 id="trust-autopilot" className="text-[14px] font-semibold tracking-[-0.01em] text-fg">What the autopilot may do</h2>
+                <h2 id="trust-autopilot" className="text-[14px] font-semibold tracking-[-0.01em] text-fg">What Assist may do</h2>
                 <p className="mt-0.5 text-[13.5px] text-fg">{autopilotSentence(rows)}</p>
                 <p className="mt-0.5 text-[12.5px] text-muted">
                   Practice score: replayed days the rules were tuned on.{" "}

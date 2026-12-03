@@ -41,8 +41,18 @@ role, no Entra directory read), so the briefing routes it by department as it ro
 non-admin employee; without it a role reader is the SUPER_ADMIN the scoreboard measures.
 
 ``--full-read`` adds the declared full-read grant (``employee_policy.json`` ``full_read``):
-the reader opens every captured mailbox, SharePoint item and Teams conversation and holds
-the finance and price markings, still under the people exclusion and the host audiences.
+the reader opens every SharePoint item and Teams conversation and holds the finance and price
+markings, still under the people exclusion and the host audiences. Its mail is scoped as a
+full reader's (``operating.employee_mail_audience.mail_reach``):
+its own mailbox, its org-chart reports' and the shared mailboxes staff read, unless the
+run's ``PLX_FULL_MAIL_READERS`` names it.
+
+``--owner`` (implies ``--full-read``) marks that grant as THE owner's (``owner: true``,
+``EmployeeEntitlement.owner``), as the live host marks the owner's own grant: the reader
+opens every captured mailbox, and what is the owner's alone. Use it when the named reader is
+the owner the bench stands for (the scoreboard's owner reader); without it the bench reads
+only the scoped full reader's mail and every mail and calendar figure it reports is low.
+The printed summary states the reader's mail reach either way.
 """
 from __future__ import annotations
 
@@ -121,14 +131,29 @@ def registry_repositories(registry: Mapping[str, Any]) -> list[str]:
 
 
 def full_read_grant(claims: Mapping[str, str], granted_at: str,
-                    granted_by: str = "workbench owner") -> dict[str, Any]:
-    """The declared full-read grant for the named reader: every scope, every mailbox
-    (``operating.employee_permissions.FullReadGrant``)."""
+                    granted_by: str = "workbench owner", owner: bool = False
+                    ) -> dict[str, Any]:
+    """The declared full-read grant for the named reader: every scope, ``mail_scope``
+    ``all`` (``operating.employee_permissions.FullReadGrant``); ``owner``: marked as THE
+    owner's grant (``owner: true``), the one that reads every mailbox."""
     from operating.employee_permissions import FULL_READ_SCOPES
-    return {"object_id": claims["entraObjectId"].lower(), "granted_by": granted_by,
-            "granted_at": granted_at, "scopes": list(FULL_READ_SCOPES), "mail_scope": "all",
-            "reason": "The demo, its live checks and scoreboard read as the named reader, "
-                      "who may view everything captured."}
+    grant = {"object_id": claims["entraObjectId"].lower(), "granted_by": granted_by,
+             "granted_at": granted_at, "scopes": list(FULL_READ_SCOPES), "mail_scope": "all",
+             "reason": "The demo, its live checks and scoreboard read as the named reader, "
+                       "who may view everything captured."}
+    if owner:
+        grant["owner"] = True
+    return grant
+
+
+def mail_reach(files: Mapping[str, Any]) -> str:
+    """What mail the generated reader opens, from its own grant: ``every_mailbox`` (THE
+    owner's grant), ``own_reports_shared`` (another full reader's, unless the run's
+    ``PLX_FULL_MAIL_READERS`` names it) or ``own_and_shared`` (no full read)."""
+    grants = files["employee_policy.json"].get("full_read") or []
+    if any(g.get("owner") is True for g in grants):
+        return "every_mailbox"
+    return "own_reports_shared" if grants else "own_and_shared"
 
 
 def directory_read(full_read: bool, department_member: bool) -> bool:
@@ -144,7 +169,7 @@ def directory_read(full_read: bool, department_member: bool) -> bool:
     return not (full_read or department_member)
 
 
-def build(claims: Mapping[str, str], *, full_read: bool = False,
+def build(claims: Mapping[str, str], *, full_read: bool = False, owner: bool = False,
           granted_at: str = "2026-10-30",
           granted_by: str = "workbench owner", role: str | None = None,
           department_member: bool = False,
@@ -154,6 +179,7 @@ def build(claims: Mapping[str, str], *, full_read: bool = False,
     if read_at is None:
         read_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat() \
             .replace("+00:00", "Z")
+    full_read = full_read or owner
     if role is not None and (role not in ROLES or full_read):
         raise ValueError("role_unknown" if role not in ROLES else "role_with_full_read")
     if department_member and role is None:
@@ -183,7 +209,7 @@ def build(claims: Mapping[str, str], *, full_read: bool = False,
         "service_principal_object_ids": [],
     }
     if full_read:
-        policy["full_read"] = [full_read_grant(claims, granted_at, granted_by)]
+        policy["full_read"] = [full_read_grant(claims, granted_at, granted_by, owner=owner)]
     access = {
         "schema": "plx-portal-access-snapshot/v1",
         "source": "scripts/eval_owner_host.py (the named reader's own claims)",
@@ -289,8 +315,12 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     parser.add_argument("--reader-env", default=None,
                         help="the variable holding the reader's claims (default PLX_EVAL_READER)")
     parser.add_argument("--full-read", action="store_true",
-                        help="write a declared full-read grant for the reader (all scopes, "
-                             "every mailbox); the people exclusion still wins")
+                        help="write a declared full-read grant for the reader (all scopes; "
+                             "mail: own, reports' and shared mailboxes); the people "
+                             "exclusion still wins")
+    parser.add_argument("--owner", action="store_true",
+                        help="mark the full-read grant as THE owner's (implies --full-read): "
+                             "every mailbox, as the live owner reads")
     parser.add_argument("--role", choices=sorted(ROLES),
                         help="a restricted reader: only this role's staff principals and "
                              "its marking")
@@ -303,6 +333,7 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     try:
         files = build(reader_claims(os.environ if environ is None else environ,
                                     args.reader_env), full_read=args.full_read,
+                      owner=args.owner,
                       granted_by=args.granted_by, role=args.role,
                       department_member=args.department_member)
     except (ValueError, OSError, KeyError) as error:
@@ -311,7 +342,8 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     write(args.out, files)
     directory = files["host.json"]["entra_directory"]
     print(json.dumps({"host_config": str(args.out / "host.json"), "files": sorted(files),
-                      "full_read": args.full_read, "role": args.role,
+                      "full_read": args.full_read or args.owner, "owner": args.owner,
+                      "mail_reach": mail_reach(files), "role": args.role,
                       "department_member": args.department_member,
                       "entra_directory": directory}))
     from operating.agent_session import GRAPH_ENV   # presence only, never a value

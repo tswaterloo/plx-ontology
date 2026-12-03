@@ -165,15 +165,33 @@ def _insert(pg: Any, s: str, t: str, deny_hdr: list[str], deny_line: list[str],
         f"JOIN {s}.purchase_orders p ON p.handle = m.hdr JOIN rp_cellc rc ON "
         "rc.src = l.col_class", (as_of,))
     # the records the order's copies link to (a link between two copies of one order is
-    # said once, from the copy that is its from-end)
+    # said once, from the copy that is its from-end; contradictory lead CustomerPoDocument
+    # links whose PO number differs from every PO number on this order are omitted)
+    contradicts_po = (
+        "k.link_type = 'CustomerPoDocument.for_purchase_order' AND k.tier = 'lead' "
+        "AND substring(COALESCE(o.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') IS NOT NULL "
+        "AND COALESCE("
+        "substring(COALESCE(r_self.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+        "substring(COALESCE(r_self.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+        "substring(COALESCE(r_self.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
+        "substring(COALESCE(r_self.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})')"
+        ") IS NOT NULL "
+        "AND substring(COALESCE(o.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') NOT IN ("
+        "COALESCE(substring(COALESCE(r_self.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+        "COALESCE(substring(COALESCE(r_self.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+        "COALESCE(substring(COALESCE(r_self.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
+        "COALESCE(substring(COALESCE(r_self.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), '')"
+        ")"
+    )
     link = (f"SELECT m.hdr, m.record_id, k.handle, k.link_type, k.tier, o.type, o.label, "
             "o.record_id AS other, k.access_class, k.ai_ok, k.ver, k.biz, '{d}' AS dir "
-            f"FROM rp_map m JOIN {s}.record_links k ON k.{{a}}_rid = m.rid JOIN {s}.records o "
+            f"FROM rp_map m JOIN {s}.records r_self ON r_self.rid = m.rid "
+            f"JOIN {s}.record_links k ON k.{{a}}_rid = m.rid JOIN {s}.records o "
             f"ON o.rid = k.{{b}}_rid {{extra}}")
     out = link.format(d="out", a="from", b="to", extra="")
     inn = link.format(d="in", a="to", b="from",
-                      extra="WHERE NOT EXISTS (SELECT 1 FROM rp_map m2 WHERE m2.hdr = m.hdr "
-                            "AND m2.rid = o.rid)")
+                      extra=f"WHERE NOT EXISTS (SELECT 1 FROM rp_map m2 WHERE m2.hdr = m.hdr "
+                            f"AND m2.rid = o.rid) AND NOT ({contradicts_po})")
     pg.execute(
         f"INSERT INTO {s}.{t} {cols} SELECT q.record_id, 'linked', (row_number() OVER ("
         "PARTITION BY q.record_id ORDER BY q.link_type, q.other, q.dir, q.handle) - 1)::int, "

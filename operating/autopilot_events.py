@@ -217,10 +217,13 @@ def _mail_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, st
                                    mine, domains, oid)})
             continue
         subject, text = _v(row, "subject"), pt._own(raw_body)
-        if machine(sender, text, subject):
+        to, cc = _addresses(_v(row, "to_addresses")), _addresses(_v(row, "cc_addresses"))
+        from .assist_readings import is_automated_system_alert
+        if machine(sender, text, subject) or is_automated_system_alert(
+            sender=sender, subject=subject, message=text[:2000], recipients=[*to, *cc]
+        ):
             skipped["automated"] += 1
             continue
-        to, cc = _addresses(_v(row, "to_addresses")), _addresses(_v(row, "cc_addresses"))
         participants = [a for a in [sender, *to, *cc] if _internal(a, domains)]
         cleared = all(people.identity_clear(a) for a in participants)
         links = _linked(st, oid)

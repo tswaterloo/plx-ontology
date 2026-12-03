@@ -1542,10 +1542,28 @@ function factSources(obj: ObjectPage, recordTitle?: string | null): Source[] {
   return out;
 }
 
-/** The system a record's id names ("Customer:portal.app_customer:…" -> Portal). */
-function systemOfId(id: string): string | null {
-  const binding = id.split(":")[1] ?? "";
-  return binding.startsWith("bc.") ? SYSTEM_LABEL.BC : binding.startsWith("portal.") ? SYSTEM_LABEL.Portal : null;
+/** The system a record's id names ("Customer:portal.sage_ar_customer:…" -> Sage 300,
+ *  "Customer:bc.customers:…" -> Business Central, "Customer:portal.app_customer:…" -> Customer Portal). */
+export function systemOfId(id: string): string | null {
+  const binding = (id.split(":")[1] ?? "").toLowerCase();
+  if (binding.startsWith("sage.") || binding.startsWith("gen.sage.") || binding.includes(".sage_")) return "Sage 300";
+  if (binding.startsWith("bc.")) return SYSTEM_LABEL.BC;
+  if (binding.startsWith("fm.") || binding.includes(".fm_")) return SYSTEM_LABEL.FileMaker;
+  if (binding.startsWith("portal.")) return SYSTEM_LABEL.Portal;
+  return null;
+}
+
+/** Human-readable record type label for breadcrumbs & badges (replaces raw ERP jargon like "AP open document"). */
+export function resolveRecordTypeLabel(type: string, rawTypeLabel?: string | null, invoiceDoor = false): string {
+  const cleaned = rawTypeLabel ? fixBrokenSingular(rawTypeLabel).trim() : "";
+  if (
+    invoiceDoor ||
+    /^(?:SupplierInvoice|PurchaseInvoice|RelSageApOpenDocument)$/i.test(type) ||
+    /^ap\s+open\s+document$/i.test(cleaned)
+  ) {
+    return "Supplier invoice";
+  }
+  return cleaned || typeLabel(type);
 }
 
 /** "3 other records in Business Central and Portal look like the same customer. Nothing in the records confirms they are one, so their figures are not combined; this page shows the Portal record." with a link to each one. Never merged here: only a confirmed link combines records. */
@@ -1706,6 +1724,13 @@ export function withDoor(head: RecordHead, door: BizPage | null | undefined): Re
           : head.counterpart;
     return { ...head, title: door.title || head.title, counterpart, stats: stats.slice(0, 4), badges };
   }
+  if (door.kind === "customer") {
+    const codesText = door.facts.find((f) => /^codes?$/i.test(f.label) && f.value.text)?.value.text ?? "";
+    const firstCode = /^([A-Za-z0-9_-]+)/.exec(codesText.trim())?.[1] ?? null;
+    const currency = door.facts.find((f) => /^currency$/i.test(f.label) && f.value.text)?.value.text?.trim() ?? null;
+    const tag = [firstCode, currency].filter(Boolean).join(" · ") || null;
+    return { ...head, title: door.title || head.title, subline: head.subline ?? tag };
+  }
   if (door.kind === "product") {
     const onHand = door.facts.find((f) => f.label === "On hand" && f.value.number);
     const code = door.facts.find((f) => f.label === "Item code" && f.value.text)?.value.text;
@@ -1738,7 +1763,14 @@ export function withDoor(head: RecordHead, door: BizPage | null | undefined): Re
 
 const PRIMARY_SECTIONS = new Set<SectionName>(["late", "trail"]);
 const ORDER_TRAIL_TYPES = new Set(["PurchaseOrder", "SalesOrder", "AssemblyOrder", "ManufacturingOrder"]);
-const LATE_PRIMARY_TYPES = new Set(["PurchaseOrder", "SalesOrder", "Supplier", "Vendor"]);
+const LATE_PRIMARY_TYPES = new Set(["PurchaseOrder"]);
+
+/** True when a section response is terminal `not_run` (not queued / not precomputed for this record kind). */
+export function isSectionTerminalNotRun(sec: ObjectSection | null | undefined): boolean {
+  const nr = sec?.not_run;
+  if (!nr) return false;
+  return nr.status === "not_run" && nr.requested === false;
+}
 
 // Module-level ref-counted in-flight deduplication PLUS a 15-second bounded LRU response memo
 // cache (max 64 entries, keyed by viewer + key) so concurrent mounts, StrictMode cycles, and
@@ -2078,10 +2110,14 @@ export function ObjectView({
       // a quiet read asks again only for the sections the server last answered stale
       const ask = quiet ? names.filter((n) => staleSecRef.current.has(n)) : names;
       // a quiet read states the sections' age once they have all landed, so the "refreshing"
-      // note does not blink off between reads (that would restart the retry budget)
+      // note does not blink off between reads (that would restart the retry budget);
+      // clear any leftover pending sections from a superseded first load so spinners never freeze.
       let waiting = ask.length;
       let oldest: string | null = null;
-      if (quiet && waiting === 0) setSectionStale(null);
+      if (quiet) {
+        setPending(new Set(ask));
+        if (waiting === 0) setSectionStale(null);
+      }
       for (const name of ask) {
         requestedSecRef.current.add(name);
         const secKey = `${name}\0${first.type}\0${first.object_id}`;
@@ -2090,28 +2126,31 @@ export function ObjectView({
         sub.promise
           .then((sec) => {
             if (cancelled) return;
-            if (sec.stale_since) {
+            const terminalNotRun = isSectionTerminalNotRun(sec) || sec.applies === false;
+            if (sec.stale_since && !terminalNotRun) {
               oldest = !oldest || sec.stale_since < oldest ? sec.stale_since : oldest;
               if (!quiet) setSectionStale((t) => (!t || sec.stale_since! < t ? sec.stale_since! : t));
             }
             landed.push(sec);
             landedRef.current.set(name, sec);
-            if (sec.stale_since) staleSecRef.current.add(name);
+            if (sec.stale_since && !terminalNotRun) staleSecRef.current.add(name);
             else staleSecRef.current.delete(name);
-            setObj((o) => (o ? mergeSection(o, sec) : o));
+            if (!terminalNotRun) {
+              setObj((o) => (o ? mergeSection(o, sec) : o));
+            }
           })
           .catch(() => {
             if (!cancelled) setFailed((f) => new Set(f).add(name));
           })
           .finally(() => {
             if (cancelled) return;
-            if (!quiet)
-              setPending((p) => {
-                const n = new Set(p);
-                n.delete(name);
-                return n;
-              });
-            else if (--waiting === 0) setSectionStale(oldest);
+            setPending((p) => {
+              if (!p.has(name)) return p;
+              const n = new Set(p);
+              n.delete(name);
+              return n;
+            });
+            if (quiet && --waiting === 0) setSectionStale(oldest);
           });
       }
     };
@@ -2196,12 +2235,17 @@ export function ObjectView({
     getObjectSection(name, page.type, page.object_id, signal)
       .then((sec) => {
         if (signal?.aborted) return;
+        const terminalNotRun = isSectionTerminalNotRun(sec) || sec.applies === false;
         landedRef.current.set(name, sec);
-        if (sec.stale_since) {
+        if (sec.stale_since && !terminalNotRun) {
           staleSecRef.current.add(name);
           setSectionStale((t) => (!t || sec.stale_since! < t ? sec.stale_since! : t));
+        } else {
+          staleSecRef.current.delete(name);
         }
-        setObj((o) => (o ? mergeSection(o, sec) : o));
+        if (!terminalNotRun) {
+          setObj((o) => (o ? mergeSection(o, sec) : o));
+        }
       })
       .catch(() => {
         if (signal?.aborted) return;
@@ -2242,10 +2286,13 @@ export function ObjectView({
       getObjectSection(name, page.type, page.object_id, signal)
         .then((sec) => {
           if (signal?.aborted) return;
+          const terminalNotRun = isSectionTerminalNotRun(sec) || sec.applies === false;
           landedRef.current.set(name, sec);
-          if (sec.stale_since) staleSecRef.current.add(name);
+          if (sec.stale_since && !terminalNotRun) staleSecRef.current.add(name);
           else staleSecRef.current.delete(name);
-          setObj((o) => (o ? mergeSection(o, sec) : o));
+          if (!terminalNotRun) {
+            setObj((o) => (o ? mergeSection(o, sec) : o));
+          }
           setSectionStale(() => {
             const left = [...staleSecRef.current].map((n) => landedRef.current.get(n)?.stale_since).filter((x): x is string => !!x).sort()[0];
             return left ?? null;
@@ -2543,6 +2590,8 @@ export function ObjectView({
   const neededIso = trailNeeded ?? doorNeeded?.iso ?? null;
   const neededFromLines = !trailNeeded && !!doorNeeded?.fromLines;
   const needed = isPo ? dayOf(neededIso) : (so?.needed ?? null);
+  const doorStatus = door?.facts.find((x) => /^status$/i.test(x.label.trim()))?.value.text ?? "";
+  const isClosedOrder = isClosedOrderRecord(f.get("status")?.value ?? doorStatus, got, doorLines);
   // a supplier whose lateness was not established is not said to have none late
   const unknownLate = isSupplier && obj.status?.state === "not_established" && !(obj.late_lines ?? []).length;
   const statStem = (label: string) => label.trim().toLowerCase().replace(/\s+(?:quantity|qty|amount|value)$/, "");
@@ -2551,9 +2600,36 @@ export function ObjectView({
   const otherStats = rawOtherStats.filter((s) => !factStems.has(statStem(s.label)));
   const revenue = isCustomer ? (obj.customer?.revenue ?? []) : [];
 
-  // a supplier is known by its code under its name; never repeat the title verbatim as its own subline
+  // a customer is identified by its Sage account code + currency beside its name so CAD/USD twins
+  // sharing a customer name (e.g. ALLS11 vs ALLS11USD) are never confused
+  const customerAccountTag = (() => {
+    if (!isCustomer) return null;
+    const doorCodes = door?.facts.find((x) => /^codes?$/i.test(x.label) && x.value.text)?.value.text ?? "";
+    const doorCode = /^([A-Za-z0-9_-]+)/.exec(doorCodes.trim())?.[1] ?? null;
+    const factCode =
+      f.get("customer_code")?.value?.trim() ||
+      f.get("code")?.value?.trim() ||
+      f.get("erp_code")?.value?.trim() ||
+      f.get("idcust")?.value?.trim() ||
+      null;
+    const code = doorCode || factCode;
+    if (!code) return null;
+    const cur =
+      door?.facts.find((x) => /^currency$/i.test(x.label) && x.value.text)?.value.text?.trim() ||
+      f.get("currency")?.value?.trim() ||
+      f.get("currency_code")?.value?.trim() ||
+      null;
+    return cur ? `${code} · ${cur}` : code;
+  })();
+
+  // a supplier is known by its code under its name; never repeat the title or account tag verbatim as its own subline
   const rawSubline = head.subline ?? (isSupplier ? (head.keyFacts.find((k) => k.label === "Code")?.value || null) : null);
-  const subline = rawSubline && rawSubline.trim().toLowerCase() !== head.title.trim().toLowerCase() ? rawSubline : null;
+  const subline =
+    rawSubline &&
+    rawSubline.trim().toLowerCase() !== head.title.trim().toLowerCase() &&
+    (!customerAccountTag || rawSubline.trim().toLowerCase() !== customerAccountTag.trim().toLowerCase())
+      ? rawSubline
+      : null;
   const askQ = isAo ? `Why did ${head.askLabel} fall short?` : `What's the latest on ${head.askLabel}?`;
   const recordPortMeta = facts.slice(0, 8).map((k) => ({ label: k.label, value: k.value }));
   const recordPortSummary = [
@@ -2594,7 +2670,7 @@ export function ObjectView({
       </Link>
       {BRIEF_TYPES.includes(type) && (
         <Link
-          href={`/meetings/brief/${encodeURIComponent(type)}/${encodeURIComponent(obj.object_id)}`}
+          href={`/meetings/brief/${encodeURIComponent(type)}/${encodeURIComponent(obj.object_id)}${head.title ? `?name=${encodeURIComponent(head.title)}` : ""}`}
           className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
           title="Prepare a meeting brief"
           data-testid="prepare-brief"
@@ -2628,8 +2704,8 @@ export function ObjectView({
     </>
   );
 
-  const cleanTypeLabel = obj.type_label ? fixBrokenSingular(obj.type_label) : null;
-  const kindBadgeLabel = cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : typeLabel(obj.type));
+  const resolvedTypeLabel = resolveRecordTypeLabel(obj.type, obj.type_label, Boolean(invoiceDoor));
+  const kindBadgeLabel = resolvedTypeLabel;
   const resolvedLinked: LinkedItem[] = (obj.linked ?? []).map((item) => {
     const at = resolveLinkedDate(item, obj.timeline);
     return at && at !== item.at ? { ...item, at } : item;
@@ -2650,6 +2726,14 @@ export function ObjectView({
         <span className="sr-only" data-testid="record-kind-badge">{kindBadgeLabel}</span>
         <h1 className="flex flex-wrap items-baseline gap-x-2.5 break-words" data-testid="object-title">
           <span className={cn("font-semibold tracking-[-0.025em] tabular-nums", isParty ? "text-[26px] leading-[32px]" : "text-[24px] leading-[30px]")}>{head.title}</span>
+          {customerAccountTag && (
+            <span
+              data-testid="customer-account-tag"
+              className="inline-flex items-center rounded border border-border bg-bg-subtle px-1.5 py-0.5 font-mono text-[12px] leading-4 font-medium tracking-normal text-muted tabular-nums"
+            >
+              {customerAccountTag}
+            </span>
+          )}
           {counterpart && (
             <span className="text-[17px] leading-[22px] font-normal tracking-[-0.01em] text-muted">
               <span className="sr-only">· </span>
@@ -2800,8 +2884,9 @@ export function ObjectView({
             ordered={ordered}
             needed={needed}
             neededLabel={neededFromLines ? "Needed by (from lines)" : undefined}
-            daysLate={isPo && trail?.state === "late" ? trail.days_late : null}
+            daysLate={isPo && !isClosedOrder && trail?.state === "late" ? trail.days_late : null}
             saidAbove={isPo && badges.some((b) => b.status === "late")}
+            closed={isClosedOrder}
           />
         </div>
       )}
@@ -2859,7 +2944,7 @@ export function ObjectView({
   if (tab === "history")
     return (
       <Frame
-        crumb={<Crumb type={obj.type} typeName={cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />}
+        crumb={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />}
         actions={actions}
         pin={head.askLabel || head.title}
         main={
@@ -3357,7 +3442,7 @@ export function ObjectView({
     </>
   );
 
-  return <Frame crumb={<Crumb type={obj.type} typeName={cleanTypeLabel ?? (invoiceDoor ? "Supplier invoice" : null)} title={head.title} />} actions={actions} pin={head.askLabel || head.title} main={main} inspector={inspector} />;
+  return <Frame crumb={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />} actions={actions} pin={head.askLabel || head.title} main={main} inspector={inspector} />;
 }
 
 /** "2505" -> "2,505"; anything that is not a bare number as given. */
@@ -3467,4 +3552,41 @@ export function doorNeededOf(door: BizPage | null | undefined): { iso: string; f
   if (chosen.length === 0) return null;
   chosen.sort();
   return { iso: chosen[0], fromLines: true };
+}
+
+/** True when a purchase/sales order is closed, cancelled, or fully received across its lines
+ * so the order timeline never displays an active red "N days late" banner. */
+export function isClosedOrderRecord(
+  statusText: string | null | undefined,
+  received: ReturnType<typeof receivedAcrossLines>,
+  doorLines: BizTable | null | undefined,
+): boolean {
+  if (/^(?:closed|complete|completed|cancelled|canceled|received|invoiced|void|done)\b/i.test((statusText ?? "").trim())) {
+    return true;
+  }
+  if (received && received.pct != null && received.pct >= 100 && !received.lines) {
+    return true;
+  }
+  if (doorLines && doorLines.rows.length > 0) {
+    const ordIdx = doorLines.columns.findIndex((c) => /^ordered$/i.test(c.trim()));
+    const recIdx = doorLines.columns.findIndex((c) => /^received$/i.test(c.trim()));
+    if (ordIdx >= 0 && recIdx >= 0) {
+      let counted = 0;
+      let allReceived = true;
+      for (const row of doorLines.rows) {
+        const oRaw = row[ordIdx]?.number ?? row[ordIdx]?.text;
+        const rRaw = row[recIdx]?.number ?? row[recIdx]?.text;
+        const o = oRaw != null ? Number(String(oRaw).replace(/,/g, "")) : NaN;
+        const r = rRaw != null ? Number(String(rRaw).replace(/,/g, "")) : NaN;
+        if (!Number.isFinite(o) || o <= 0) continue;
+        counted += 1;
+        if (!Number.isFinite(r) || r < o) {
+          allReceived = false;
+          break;
+        }
+      }
+      if (counted > 0 && allReceived) return true;
+    }
+  }
+  return false;
 }

@@ -192,7 +192,9 @@ class AskDraftsMixin:
     work_log: Any = None
 
     def ask_withheld(self, reader: Any, handles: list[str], *,
-                     sql_door_mark: Optional[str] = None) -> Optional[str]:
+                     answer: Optional[Mapping[str, Any]] = None,
+                     rechecked: Optional[list[str]] = None,
+                     budget: Any = None) -> Optional[str]:
         return None
 
     def kept_answer(self, reader: Any, answer_id: str) -> Optional[dict[str, Any]]:
@@ -217,14 +219,7 @@ class AskDraftsMixin:
         if answer is None or draft is None:
             return None
         try:
-            handles = cited_handles(answer)
-            if any(h.startswith("sql://") for h in handles):
-                try:
-                    held = self.ask_withheld(reader, handles, sql_door_mark=answer.get("_door_mark"))
-                except TypeError:
-                    held = self.ask_withheld(reader, handles)
-            else:
-                held = self.ask_withheld(reader, handles)
+            held = self.ask_withheld(reader, cited_handles(answer), answer=answer)
             if held:
                 return None
             # an instruction's meetings are re-checked by their own rule

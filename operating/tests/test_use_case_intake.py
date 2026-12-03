@@ -1040,13 +1040,18 @@ class CliTests(UseCaseIntakeTestCase):
         # parser_panicked (2); over the page bound only the
         # pages past it (1).
         from integrations import document_understanding
+        real_read_pages = document_understanding.read_pages
         for bound, expected in (
                 ("MAX_PAGES", [("po.pdf!/page/1", "extracted", None, None),
                                ("po.pdf!/page/2", "skipped_by_cap", "pages", 1),
                                ("po.pdf#structure", "unread", None, None)]),
                 ("MAX_TEXT", [("po.pdf", "skipped_by_cap", "text_chars", 1)])):
+            extra = (mock.patch.object(
+                document_understanding, "read_pages",
+                side_effect=lambda *a, _r=real_read_pages, **kw: _r(*a, **{**kw, "max_text": 1}))
+                if bound == "MAX_TEXT" else contextlib.nullcontext())
             with mock.patch.dict(sys.modules, {"pypdf": pypdf}), \
-                    mock.patch.object(document_understanding, bound, 1):
+                    mock.patch.object(document_understanding, bound, 1), extra:
                 parts = use_case_parts.account(pdf, "po.pdf")["parts"]
             self.assertEqual([(p["path"], p["state"], p.get("cap"), p.get("limit"))
                               for p in parts], expected)

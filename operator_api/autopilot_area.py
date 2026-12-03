@@ -1122,9 +1122,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 except (OSError, ValueError, sqlite3.Error):
                     replaced = {}
             hands, mine_ids = self._apa_handed(state, replaced=replaced), self._apa_me(reader)
-            from operating.assist_matters import mc_approval_workflows
+            from operating.assist_matters import mc_approval_autopilots
             from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
-            no_mc = mc_approval_workflows() | frozenset({"job_approval", "approval_request", "mc_approval_pending"})
+            no_mc = mc_approval_autopilots()
             # every queue trigger's own cards stay here until L1 deletes the triggers (ASSIST specs 5;
             # open-assist3-l1-draft-executor): a draft already prepared is never taken off the list.
             # A matter made from a queue item is listed as that item (``assist_routes``)
@@ -1299,19 +1299,52 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     if job is not None:
                         out.append(job)
                     continue
+                from operating import assist_plan_hygiene as aph
                 card = prepared.get("your_call")
                 envelope = prepared.get("draft") or prepared.get("teams_draft") or {}
-                body = str(envelope.get("body") or "")
+                body = str(envelope.get("body") or "").strip()
                 again_drafted = redrafts.get(item["item_id"])
                 if again_drafted:     # prepared again after it was found stale: that reply stands
                     if isinstance(again_drafted.get("card"), Mapping):   # or the choices it found:
                         card = again_drafted["card"]                     # the stale reply never shows
-                        body = str(again_drafted.get("body") or "")
+                        body = str(again_drafted.get("body") or "").strip()
                     else:
-                        body = str(again_drafted.get("body") or body)
+                        body = str(again_drafted.get("body") or body).strip()
                 if again and dec.get("text"):
-                    body = str(dec["text"])
-                if not body and not isinstance(card, Mapping):
+                    body = str(dec["text"]).strip()
+                reader_emails = {
+                    e for e in (
+                        aph.extract_email(getattr(reader, "email", None)),
+                        *(aph.extract_email(x) for x in mine_ids),
+                    ) if e
+                }
+                raw_to = [str(t.get("address") if isinstance(t, Mapping) else t)
+                          for t in envelope.get("to") or ()]
+                raw_cc = [str(t.get("address") if isinstance(t, Mapping) else t)
+                          for t in envelope.get("cc") or ()]
+                if body and raw_to and reader_emails and aph.is_self_addressed_draft(
+                    body, raw_to, owner_emails=reader_emails,
+                ):
+                    body = ""
+                clean_to = aph.sanitize_to_list(raw_to, owner_emails=reader_emails) if raw_to else []
+                clean_cc = aph.sanitize_to_list(raw_cc, owner_emails=reader_emails) if raw_cc else []
+                card_opts = [
+                    m.AutopilotOption(label=str(o.get("label") or ""),
+                                      reply=str(o["reply"]),
+                                      why=str(o.get("why") or "") or None,
+                                      risk=str(o.get("risk") or "") or None,
+                                      recommended=o.get("recommended") is True)
+                    for o in (card or {}).get("options") or ()
+                    if isinstance(o, Mapping) and isinstance(o.get("reply"), str)
+                    and o["reply"].strip()
+                ] if isinstance(card, Mapping) else []
+                card_ask = str((card or {}).get("ask") or "").strip() if isinstance(card, Mapping) else ""
+                if body:
+                    is_stub, body, card_ask = aph.downgrade_stub_draft(body, ask=card_ask)
+                else:
+                    is_stub = False
+                has_call = bool(is_stub) or (isinstance(card, Mapping) and bool(card_ask or card_opts))
+                if not body and not has_call:
                     alert = alert_of(item, shown)
                     if alert is not None:
                         out.append(passed(alert, hands, mine_ids))
@@ -1340,33 +1373,26 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     stale = bool(run) and " ".join(written_from.split()) != " ".join(said.split())
                     if stale:
                         body = ""
+                raw_subj = str(envelope.get("subject") or happened.get("subject") or "")
+                clean_subj = own if run else aph.clean_draft_subject(raw_subj)
                 out.append(m.AutopilotPrepared(
                     item_id=item["item_id"], sender=str(happened.get("sender") or ""),
                     channel="teams" if teams else "mail",
                     # a chat card with a run is titled by the ask itself (the message's own words),
                     # never by the first page of the run
-                    subject=own if run else str(envelope.get("subject") or happened.get("subject") or ""),
+                    subject=clean_subj,
                     message=shown_message(said),
-                    kind="your_call" if isinstance(card, Mapping) and not body and not stale else "reply",
+                    kind="your_call" if has_call and not body and not stale else "reply",
                     **({"plan_status": "stale"} if stale else {}),
                     redo=bool(body) and isinstance(kept.get("redo"), Mapping),
-                    to=[str(t.get("address") if isinstance(t, Mapping) else t)
-                        for t in envelope.get("to") or ()],
-                    cc=[str(t.get("address") if isinstance(t, Mapping) else t)
-                        for t in envelope.get("cc") or ()],
+                    to=clean_to,
+                    cc=clean_cc,
                     body=body, edited=bool(again and dec.get("text")),
                     note=STALE_NOTE if stale else clean_note_spacing(str(prepared.get("warning") or "")),
-                    ask=str((card or {}).get("ask") or "") if isinstance(card, Mapping) else "",
+                    ask=card_ask,
                     facts=[str(f) for f in (card or {}).get("facts") or ()]
                     if isinstance(card, Mapping) else [],
-                    options=[m.AutopilotOption(label=str(o.get("label") or ""),
-                                               reply=str(o["reply"]),
-                                               why=str(o.get("why") or "") or None,
-                                               risk=str(o.get("risk") or "") or None,
-                                               recommended=o.get("recommended") is True)
-                             for o in (card or {}).get("options") or ()
-                             if isinstance(o, Mapping) and isinstance(o.get("reply"), str)
-                             and o["reply"].strip()] if isinstance(card, Mapping) else [],
+                    options=card_opts,
                     used_for_draft=self._apa_used(reader, item, used_cache),
                     learned=learning.describe_edit(str(envelope.get("body") or ""), body)
                     if again and dec.get("text") else [],

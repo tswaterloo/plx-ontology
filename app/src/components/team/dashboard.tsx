@@ -25,7 +25,7 @@ const CHANNELS: { key: Channel; short: string; head: string; title: string; syst
   { key: "meetings", short: "Meetings", head: "Mtgs", title: "Meetings organised or attended", system: "meetings" },
   { key: "mc_approvals", short: "MC approvals", head: "MC appr", title: "Mission Control approvals requested or decided", system: "mc" },
   { key: "mc_questions", short: "MC questions", head: "MC Q&A", title: "Mission Control questions asked or answered", system: "mc" },
-  { key: "mc_tasks", short: "MC steps", head: "MC steps", title: "Other Mission Control task steps", system: "mc" },
+  { key: "mc_tasks", short: "Tasks", head: "Tasks", title: "Mission Control tasks completed or updated", system: "mc" },
   { key: "planner", short: "Planner tasks", head: "Planner", title: "Planner tasks created, assigned or completed", system: "planner" },
   { key: "sharepoint", short: "SharePoint files", head: "Files", title: "SharePoint files created or changed", system: "sharepoint" },
   { key: "bc", short: "BC records", head: "BC", title: "Business Central records created or changed", system: "bc" },
@@ -141,7 +141,7 @@ function OutputBar({
   maxTotal: number;
   thick?: boolean;
 }) {
-  const heightCls = thick ? "h-3 w-full" : "h-2 w-16";
+  const heightCls = thick ? "h-3 w-full" : "h-2 w-12";
   if (mix.sum <= 0 || maxTotal <= 0) {
     return (
       <div className={cn(heightCls, "overflow-hidden rounded-xs bg-surface-2")} aria-hidden>
@@ -166,7 +166,7 @@ function OutputBar({
 }
 
 function Spark({ values, className }: { values: number[]; className?: string }) {
-  const w = 68, h = 18;
+  const w = 56, h = 18;
   const max = Math.max(1, ...values);
   const step = values.length > 1 ? w / (values.length - 1) : w;
   const pts = values.map((v, i) => `${(i * step).toFixed(1)},${(h - 1 - (v / max) * (h - 3)).toFixed(1)}`).join(" ");
@@ -206,6 +206,37 @@ function standingShare(p: TeamPerson, which: "output" | "need"): number {
   const s = p.standing;
   if (!s || s.of <= 1) return 1;
   return ((which === "output" ? s.output_rank : s.need_rank) - 1) / (s.of - 1);
+}
+
+function hasSupportActivity(p: TeamPerson): boolean {
+  if (total(p, 28) > 0) return true;
+  const s = p.standing;
+  return Boolean(s && (s.closed ?? 0) + (s.replies ?? 0) + (s.handled ?? 0) > 0);
+}
+
+function supportWaitingCount(p: TeamPerson): number {
+  return Math.max(p.standing?.waiting ?? 0, (p.awaiting_reply ?? 0) + (p.alerts ?? 0) + (p.tasks ?? 0));
+}
+
+/** Rank people for "Needs support": active staff with real open/waiting work always come before
+ *  zero-activity rows so inactive staff are never ranked #1 above active colleagues. */
+export function rankNeedsSupport(rows: readonly TeamPerson[]): TeamPerson[] {
+  return [...rows]
+    .filter((p) => p.standing && (hasSupportActivity(p) || supportWaitingCount(p) > 0))
+    .sort((a, b) => {
+      const aActive = hasSupportActivity(a) ? 0 : 1;
+      const bActive = hasSupportActivity(b) ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aWait = supportWaitingCount(a);
+      const bWait = supportWaitingCount(b);
+      const aHasNeed = aWait > 0 || a.standing?.reply_minutes != null ? 0 : 1;
+      const bHasNeed = bWait > 0 || b.standing?.reply_minutes != null ? 0 : 1;
+      if (aHasNeed !== bHasNeed) return aHasNeed - bHasNeed;
+      const shareDiff = standingShare(a, "need") - standingShare(b, "need");
+      if (shareDiff !== 0) return shareDiff;
+      if (bWait !== aWait) return bWait - aWait;
+      return (a.name ?? "").localeCompare(b.name ?? "");
+    });
 }
 
 /** Everyone, in the order given, each with their place in their role and why (team_rank). */
@@ -272,16 +303,33 @@ const FIRST: ReadonlySet<Channel> = new Set<Channel>(["mail_sent", "teams", "mee
 
 export const PLANNER_INSIGHT = "planner_open";
 
-export function plannerByKey(result: InsightResult | null): Map<string, { open: number; overdue: number }> {
-  const out = new Map<string, { open: number; overdue: number }>();
+export function plannerByKey(
+  result: InsightResult | null,
+): Map<string, { open: number; overdue: number; overdue90: number; totalOpen: number }> {
+  const out = new Map<string, { open: number; overdue: number; overdue90: number; totalOpen: number }>();
   if (!result || !Array.isArray(result.columns) || !Array.isArray(result.rows)) return out;
-  const [o, d] = [result.columns.indexOf("open_tasks"), result.columns.indexOf("overdue")];
+  const o = result.columns.indexOf("open_tasks");
+  const d = result.columns.indexOf("overdue");
+  const d90 = result.columns.indexOf("overdue_90_days");
+  const tot = result.columns.indexOf("total_open");
   if (o < 0) return out;
+  const hasSeparatedActive = tot >= 0;
   result.rows.forEach((r, i) => {
     const key = result.people?.[i];
     if (!key) return;
-    const was = out.get(key) ?? { open: 0, overdue: 0 };
-    out.set(key, { open: was.open + (Number(r[o]) || 0), overdue: was.overdue + (d < 0 ? 0 : Number(r[d]) || 0) });
+    const rawOpen = Number(r[o]) || 0;
+    const rawOverdue = d < 0 ? 0 : Number(r[d]) || 0;
+    const overdue90 = d90 < 0 ? 0 : Number(r[d90]) || 0;
+    const activeOpen = hasSeparatedActive ? rawOpen : Math.max(0, rawOpen - overdue90);
+    const activeOverdue = hasSeparatedActive ? rawOverdue : Math.max(0, rawOverdue - overdue90);
+    const totalOpen = hasSeparatedActive ? (Number(r[tot]) || activeOpen + overdue90) : rawOpen;
+    const was = out.get(key) ?? { open: 0, overdue: 0, overdue90: 0, totalOpen: 0 };
+    out.set(key, {
+      open: was.open + activeOpen,
+      overdue: was.overdue + activeOverdue,
+      overdue90: was.overdue90 + overdue90,
+      totalOpen: was.totalOpen + totalOpen,
+    });
   });
   return out;
 }
@@ -341,6 +389,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
   const { data: plannerResult } = useRead<InsightResult>(PLANNER_PATH, plannerRead);
   const planner = useMemo(() => (plannerResult ? plannerByKey(plannerResult) : null), [plannerResult]);
   const tasksOf = (p: TeamPerson) => planner?.get(p.key)?.open ?? 0;
+  const staleTasksOf = (p: TeamPerson) => planner?.get(p.key)?.overdue90 ?? 0;
   const people = useMemo(() => (data.people ?? []).filter((p) => !p.shared), [data.people]);
   const accounts = useMemo(
     () => (data.people ?? []).filter((p) => p.shared).sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "")),
@@ -427,7 +476,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
   const has = {
     week: period === 28 && people.some((p) => (thisWeek(p)?.done ?? 0) > 0),
     awaiting_reply: people.some((p) => p.awaiting_reply > 0),
-    tasks: people.some((p) => tasksOf(p) > 0),
+    tasks: people.some((p) => tasksOf(p) > 0 || staleTasksOf(p) > 0),
     alerts: people.some((p) => p.alerts + p.tasks > 0),
     reply: people.some((p) => replyOf(p, period) != null),
     trend: people.some((p) => (p.trend ?? []).some((n) => n > 0)),
@@ -464,11 +513,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
 
 
   const watchlist = useMemo(
-    () =>
-      // needs support within their role: most waiting on them and slowest to reply first
-      [...rows]
-        .filter((p) => p.standing)
-        .sort((a, b) => standingShare(a, "need") - standingShare(b, "need") || (a.name ?? "").localeCompare(b.name ?? "")),
+    () => rankNeedsSupport(rows),
     [rows],
   );
 
@@ -642,6 +687,15 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <span data-testid="team-planner-total" className="font-medium text-fg">
                 {planner ? sum(tasksOf).toLocaleString("en-US") : "-"}
               </span>
+              {planner && sum(staleTasksOf) > 0 && (
+                <span
+                  data-testid="team-planner-stale"
+                  className="ml-1 text-faint"
+                  title="Planner tasks overdue more than 90 days, kept separate from active workload"
+                >
+                  (+{sum(staleTasksOf).toLocaleString("en-US")} &gt;90d)
+                </span>
+              )}
             </span>
           </dd>
         </div>
@@ -795,7 +849,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
           <table className="w-full border-collapse text-[12.5px]" data-testid="team-table">
             <thead className="sticky top-0 z-10 bg-bg-subtle text-left text-[11.5px] text-muted">
               <tr className="border-b border-border/70">
-                {head("name", "Person", "Name", "min-w-[136px] max-w-[192px] pl-2.5")}
+                {head("name", "Person", "Name", "min-w-[128px] max-w-[172px] pl-2.5")}
                 {teams.length > 0 && head("team", "Team", "Team, from the owner's assignment, the directory or the role the work shows")}
                 {head("total", "All", "Everything they did in the period except mail received", "text-right")}
                 <th scope="col" className="h-9 whitespace-nowrap px-1.5 py-2 font-medium" title="Output mix across Comms, Docs/Planner, and ERP/Ops">
@@ -808,8 +862,8 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 {has.tasks && head("tasks", "Tasks", "Open Planner tasks assigned to them", "text-right")}
                 {has.alerts && head("alerts", "Alerts", "Other open alerts on them, stuck or overdue tasks among them", "text-right")}
                 {has.reply && head("reply", "Median", "Median time to reply to a message addressed to them", "text-right")}
-                {has.trend && <th scope="col" className="h-9 min-w-[74px] whitespace-nowrap px-1.5 py-2 font-medium" title="Everything they did per day, last 28 days">28-day trend</th>}
-                {has.hours && <th scope="col" className="h-9 min-w-[82px] whitespace-nowrap px-1.5 py-2 pr-2.5 font-medium" title="Messages sent per hour of the day, Eastern time, last 28 days">Busiest hours</th>}
+                {has.trend && <th scope="col" className="h-9 min-w-[64px] whitespace-nowrap px-1.5 py-2 font-medium" title="Everything they did per day, last 28 days">28-day trend</th>}
+                {has.hours && <th scope="col" className="h-9 min-w-[96px] whitespace-nowrap px-1.5 py-2 pr-4 font-medium" title="Messages sent per hour of the day, Eastern time, last 28 days">Busiest hours</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
@@ -827,7 +881,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                   onFocus={() => readAhead(p.key)}
                   className="cursor-pointer transition-colors duration-150 hover:bg-row-on"
                 >
-                  <td className="max-w-[192px] py-2 pl-2.5 pr-1.5">
+                  <td className="max-w-[172px] py-2 pl-2.5 pr-1.5">
                     <div className="flex min-w-0 items-center gap-2">
                       <span
                         className={cn(
@@ -866,7 +920,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                     </div>
                   </td>
                   {teams.length > 0 && (
-                    <td className="max-w-[168px] truncate whitespace-nowrap px-1.5 py-2 text-[12px] text-muted" title={cleanCsv(p.team) || undefined}>
+                    <td className="max-w-[136px] truncate whitespace-nowrap px-1.5 py-2 text-[12px] text-muted" title={cleanCsv(p.team) || undefined}>
                       {cleanCsv(p.team) || <span className="text-muted" aria-label="none">-</span>}
                     </td>
                   )}
@@ -911,16 +965,30 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                       )}
                     </td>
                   )}
-                  {has.tasks && (
-                    <td className="px-1.5 py-2 text-right" title={planner?.get(p.key)?.overdue ? `${planner.get(p.key)!.overdue} past due` : undefined}>
-                      <Figure n={tasksOf(p)} />
-                    </td>
-                  )}
+                  {has.tasks && (() => {
+                    const pl = planner?.get(p.key);
+                    const overdue = pl?.overdue ?? 0;
+                    const stale = pl?.overdue90 ?? 0;
+                    const tipParts = [
+                      overdue ? `${overdue} past due` : "",
+                      stale ? `${stale} overdue more than 90 days (not counted in active workload)` : "",
+                    ].filter(Boolean);
+                    return (
+                      <td className="whitespace-nowrap px-1.5 py-2 text-right" title={tipParts.length ? tipParts.join("; ") : undefined}>
+                        <Figure n={tasksOf(p)} />
+                        {stale > 0 && (
+                          <span className="ml-1 num text-[11px] text-faint" data-testid="team-row-stale-tasks">
+                            +{stale.toLocaleString("en-US")} &gt;90d
+                          </span>
+                        )}
+                      </td>
+                    );
+                  })()}
                   {has.alerts && <td className="px-1.5 py-2 text-right"><Figure n={p.alerts + p.tasks} /></td>}
                   {has.reply && <td className="whitespace-nowrap px-1.5 py-2 text-right num text-fg">{minutes(replyOf(p, period)) || <span className="text-muted" aria-label="none">-</span>}</td>}
                   {has.trend && <td className="px-1.5 py-2"><Spark values={p.trend ?? []} /></td>}
                   {has.hours && (
-                    <td className="min-w-[82px] whitespace-nowrap px-1.5 py-2 pr-2.5" title={busiest(p.hours) ? `Busiest: ${busiest(p.hours)}` : undefined}>
+                    <td className="min-w-[96px] whitespace-nowrap px-1.5 py-2 pr-4" title={busiest(p.hours) ? `Busiest: ${busiest(p.hours)}` : undefined}>
                       <span className="inline-flex flex-col items-start gap-0.5">
                         <Hours hours={p.hours} />
                         <span className="num text-[11px] leading-3 text-muted">{busiest(p.hours)}</span>

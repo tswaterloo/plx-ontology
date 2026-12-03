@@ -1,10 +1,75 @@
 // The first-week guide's words per role and the onboarding checklist's steps (pure, so the
-// help page and the checklist are tested without a page). The role ids are the autopilot
-// roster's (operating/autopilot_roster.py); each `autopilots` id is an enabled entry of
+// help page and the checklist are tested without a page). The role ids are the roster's
+// (operating/autopilot_roster.py); each `autopilots` id is an enabled entry of
 // operating/autopilot_registry.json (copy.test-style check in onboarding.test.ts).
 import { roleLabel } from "./autopilot";
+import type { Me } from "./types";
 
 export type GuideRole = "owner" | "customer_service" | "purchasing" | "receivables" | "rnd" | "quality" | "production_planning" | "finance";
+
+const ROLE_ALIASES: Record<string, GuideRole> = {
+  owner: "owner",
+  executive: "owner",
+  leadership: "owner",
+  management: "owner",
+  admin: "owner",
+  customer_service: "customer_service",
+  customer_care: "customer_service",
+  cs: "customer_service",
+  sales: "customer_service",
+  account_management: "customer_service",
+  purchasing: "purchasing",
+  procurement: "purchasing",
+  buyer: "purchasing",
+  supply_chain: "purchasing",
+  receivables: "receivables",
+  ar: "receivables",
+  accounts_receivable: "receivables",
+  billing: "receivables",
+  collections: "receivables",
+  rnd: "rnd",
+  r_d: "rnd",
+  r_and_d: "rnd",
+  research: "rnd",
+  research_and_development: "rnd",
+  development: "rnd",
+  quality: "quality",
+  qa: "quality",
+  qc: "quality",
+  qa_qc: "quality",
+  quality_control: "quality",
+  quality_assurance: "quality",
+  production_planning: "production_planning",
+  planning: "production_planning",
+  production: "production_planning",
+  operations: "production_planning",
+  warehouse: "production_planning",
+  shipping: "production_planning",
+  receiving: "production_planning",
+  logistics: "production_planning",
+  manufacturing: "production_planning",
+  inventory: "production_planning",
+  finance: "finance",
+  payables: "finance",
+  ap: "finance",
+  accounts_payable: "finance",
+  accounting: "finance",
+};
+
+/** Resolve a signed-in reader's default /help role from their known work roles or owner grant. */
+export function defaultRoleForViewer(me: Pick<Me, "owner" | "roles"> | null | undefined): GuideRole | null {
+  if (!me) return null;
+  for (const raw of me.roles ?? []) {
+    const key = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    if (!key) continue;
+    if (key in ROLE_ALIASES) return ROLE_ALIASES[key];
+    for (const part of raw.split(/[,;/]+/)) {
+      const sub = part.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+      if (sub && sub in ROLE_ALIASES) return ROLE_ALIASES[sub];
+    }
+  }
+  return me.owner ? "owner" : null;
+}
 
 export type RoleGuide = {
   role: GuideRole;
@@ -132,11 +197,11 @@ export const GUIDES: RoleGuide[] = [
 export const guideFor = (role: string): RoleGuide | null => GUIDES.find((g) => g.role === role) ?? null;
 export const guideLabel = (role: GuideRole) => roleLabel(role);
 
-/** How autopilot opt-in works, the same for every role. The bar is the gate's precision in
+/** How Assist automation opt-in works, the same for every role. The bar is the gate's precision in
  * operating/autopilot_write_rules.json (0.9). */
 export const AUTOPILOT_STEPS: string[] = [
-  "Autopilot is off for you when you start. Nobody else can turn it on for you, the owner included.",
-  "Each workflow is switched on one at a time, by you, on the Autopilot page under Your autopilot.",
+  "Assist automation is off for you when you start. Nobody else can turn it on for you, the owner included.",
+  "Each workflow is switched on one at a time, by you, on the Assist page under Automations.",
   "A workflow can be turned on only after it matched what you did yourself on enough of your past items, at least 90% of them.",
   "Once on, it handles routine items only. Money, prices, credit, permissions and new customers or suppliers always come to you.",
   "If its score drops below 90%, it turns itself off and tells you why. You can turn it on again once it passes.",
@@ -160,7 +225,7 @@ export function checklistFor(role: GuideRole | null): Step[] {
     { id: "my_work", label: "Read today's Home", hint: "Open an item to see why it is listed.", href: "/" },
     { id: "look_up", label: "Look up a record", hint: `Type ${g ? g.lookUp : "an order, PO, lot or invoice number"} into Search.` },
     { id: "ask", label: "Ask one question", hint: g ? `For example: ${g.asks[0]}` : "Ask in your own words. The answer lists its sources.", href: "/ask" },
-    { id: "autopilot", label: "Look at your switches", hint: "They decide what is prepared for you on Home. Nothing goes out without your click.", href: "/assist?show=switches" },
+    { id: "autopilot", label: "Look at your switches", hint: "They decide what is prepared for you in Assist. Nothing goes out without your click.", href: "/assist?show=switches" },
     { id: "feedback", label: "Send one feedback note", hint: "Tell us one thing that was wrong, missing or slow." },
   ];
 }

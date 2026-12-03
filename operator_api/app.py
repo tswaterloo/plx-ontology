@@ -2301,6 +2301,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                         "stream_ms": stream_ms,
                         **({"cost": spent} if spent else {})},
                         door_mark=dmark)
+                    # the door's parts under that mark, so a reopen tells a widened door from
+                    # a narrowed one (``ask_reopen_door``); off the answer's path
+                    from .ask_reopen_door import remember
+                    threading.Thread(target=remember, args=(backend, who, dmark),
+                                     name="ask-door-parts", daemon=True).start()
                 emit(event, payload)
             if cancelled() and not answered:
                 emit("error", m.ErrorBody(
@@ -2407,7 +2412,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         run_body = (body if body.conversation_id == conversation_id
                     else body.model_copy(update={"conversation_id": conversation_id}))
 
+        machine = request.headers.get(wl.MACHINE_ASK_HEADER) is not None
+
         def runner(run: ar.AskRun) -> None:
+            wl.MACHINE_ASK.set(machine)   # this run's own thread: its Ask event is kept off the chats list
             _run_ask_events(
                 who,
                 run_body,
@@ -4873,31 +4881,29 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     def kept_turns(who: Reader, resumed: dict) -> dict:
-        """An Ask session's kept turns as this reader may see them now: a turn whose
-        cited source is no longer open to them (or cannot be decided) is withheld."""
+        """An Ask session's kept turns as this reader may see them now: a turn whose cited
+        source is no longer open to them (or cannot be decided) is withheld with the one
+        line why; one whose query results were read again under their access now says so
+        (``ask_reopen``)."""
+        from . import ask_reopen
+        budget = ask_reopen.Budget()     # the page's time for every turn's re-checks
         for turn in resumed.get("turns") or ():
+            rechecked: list[str] = []
             try:
                 ans = turn["answer"] or {}
-                handles = cited_handles(ans)
-                if any(h.startswith("sql://") for h in handles):
-                    try:
-                        held = backend.ask_withheld(
-                            who, handles,
-                            sql_door_mark=ans.get("_door_mark") if isinstance(ans, Mapping) else None,
-                        )
-                    except TypeError:
-                        held = backend.ask_withheld(who, handles)
-                else:
-                    held = backend.ask_withheld(who, handles)
+                held = backend.ask_withheld(who, cited_handles(ans), answer=ans,
+                                            rechecked=rechecked, budget=budget)
                 again = getattr(backend, "instruction_withheld", None)
                 held = held or (again(who, ans) if again else None)
-            except Exception:  # noqa: BLE001 - undecidable: withheld
-                held = "undecided"
+            except Exception as error:  # noqa: BLE001 - undecidable: withheld, said so
+                log.warning("kept turn not decided: %s", type(error).__name__)
+                held = ask_reopen.UNDECIDED
             if held:
                 turn["answer"] = None
-                turn["withheld"] = ("A source of this answer is no longer open to you. Ask "
-                                    "again to see what you can open now.")
+                turn["withheld"] = ask_reopen.reason(held)
             elif isinstance(turn.get("answer"), dict):
+                if rechecked:
+                    turn["rechecked"] = ask_reopen.RECHECKED
                 if turn["answer"].get("outcome") is None:
                     turn["answer"]["outcome"] = "answered"
                 if not isinstance(turn["answer"].get("latency_ms"), int):

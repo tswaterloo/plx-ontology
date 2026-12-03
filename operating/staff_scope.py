@@ -361,17 +361,35 @@ _UNITS: dict[Any, tuple[int, dict[str, Unit]]] = {}
 def load_units(reader: Any, generation: int | None = None) -> Mapping[str, Unit] | None:
     """``search.audience_units`` read through a Postgres store reader's own connection
     (``operating.pg.ontology_reader.PgStoreReader``), kept per search write generation
-    (one read per generation, not per session). ``generation``: the one the caller's
-    request already read on this connection (``PgStoreReader.whole_stamp``); None: read
-    it here. None: no Postgres reader, or the table or the generation cannot be read
-    (the caller decides as before)."""
+    (one read per generation across all readers, not per session). ``generation``: the one
+    the caller's request already read on this connection (``PgStoreReader.whole_stamp``);
+    None: read it here. None: no Postgres reader, or the table or the generation cannot be
+    read (the caller decides as before)."""
     conn = getattr(reader, "conn", None)
     pg = getattr(conn, "_pg", None)
     if pg is None:
         return None
+    from operating.pg import meta_cache
     from operating.pg.permissions import write_generation
+
+    def _build(rows: list[tuple[Any, ...]]) -> dict[str, Unit]:
+        return {str(key): Unit(str(sharing or ""),
+                               frozenset(str(p).strip().lower() for p in people or ()
+                                         if isinstance(p, str) and p.strip()))
+                for key, sharing, people in rows}
+
+    has_db_id = meta_cache.db_identity(pg) is not None
     try:
         with reader.lock, conn._lock:
+            if has_db_id:
+                shared = meta_cache.load_audience_units(pg, generation=generation)
+                if shared is not None:
+                    return shared
+                # Watermark unreadable, missing trigger, or dirty write tx: fail closed
+                # to a live uncached read without storing in any shared cache.
+                rows = pg.execute("SELECT audience_key, sharing, people "
+                                  "FROM search.audience_units").fetchall()
+                return _build(rows)
             if generation is None:
                 generation = write_generation(pg)
             with _UNITS_LOCK:
@@ -386,10 +404,7 @@ def load_units(reader: Any, generation: int | None = None) -> Mapping[str, Unit]
         except Exception:  # noqa: BLE001
             pass
         return None
-    units = {str(key): Unit(str(sharing or ""),
-                            frozenset(str(p).strip().lower() for p in people or ()
-                                      if isinstance(p, str) and p.strip()))
-             for key, sharing, people in rows}
+    units = _build(rows)
     with _UNITS_LOCK:
         held = _UNITS.get(id(reader))
         if held is not None and held[1] == units:

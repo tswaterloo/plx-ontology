@@ -1042,7 +1042,8 @@ class CaseHostTools:
         self._bc_lookup: Any = None
         self._reader: StoreReader | None = None
         self._store_identity: tuple[int, int] | None = None  # the file the reader opened
-        self._depth = 0  # requests in progress (``request``)
+        self._depth = 0  # requests in progress (``request``); moved under the lock (a
+        self._depth_lock = threading.Lock()   # plx.search's legs nest theirs on threads)
         # the search write generation read with the request's Postgres check (None: none)
         self._search_generation: int | None = None
         self._pg_checked = 0.0   # when ``_store_moved`` last asked Postgres
@@ -1095,7 +1096,7 @@ class CaseHostTools:
         The newer generation is opened here, before the call runs (``open_generation``),
         so the call does not pay the store-wide reads. A missing store file keeps the
         generation open. Requests are not concurrent (one connection, one serving
-        thread). The mail reader's directory lookups (a mailbox's identity set, never
+        thread; a plx.search's legs nest theirs in its own). The mail reader's directory lookups (a mailbox's identity set, never
         mail content) are shared for the request (``GraphMailReader.directory_cache``):
         an item gate that re-reads many messages of one mailbox asks the directory once,
         not once per message; every audience, owner ACL and message decision is still
@@ -1120,16 +1121,18 @@ class CaseHostTools:
         block = getattr(mail, "directory_cache", None)
         if self._depth == 0:
             self._overlay_checked = False   # the pointer is read again by this request
-        self._depth += 1
+        with self._depth_lock:
+            self._depth += 1
         try:
             with block() if callable(block) else nullcontext():
                 if swapped:
                     self._open_table()
                 yield self
         finally:
-            self._depth -= 1
-            if self._depth == 0:
-                self._search_generation = None
+            with self._depth_lock:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._search_generation = None
 
     def _check_postgres(self) -> None:
         """At each request when Postgres is the only store (``PLX_ONTOLOGY_PG=only``):

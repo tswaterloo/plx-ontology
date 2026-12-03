@@ -281,9 +281,17 @@ def audience_keys_in(conn: psycopg.Connection,
 
 
 def units_in(conn: psycopg.Connection) -> dict[str, Unit]:
-    return {key: Unit(sharing, label, tuple(people)) for key, sharing, label, people in
-            conn.execute("SELECT audience_key, sharing, label, people "
-                         "FROM search.audience_units")}
+    from operating.pg import meta_cache
+
+    def _build(rows: list[tuple[Any, ...]]) -> dict[str, Unit]:
+        return {key: Unit(sharing, label, tuple(people))
+                for key, sharing, label, people in rows}
+
+    cached = meta_cache.load_audience_units_full(conn, build=_build)
+    if cached is not None:
+        return cached
+    return _build(conn.execute("SELECT audience_key, sharing, label, people "
+                               "FROM search.audience_units").fetchall())
 
 
 def write_generation(conn: psycopg.Connection) -> int:

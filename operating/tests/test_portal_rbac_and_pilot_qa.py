@@ -363,8 +363,10 @@ class TestPilotQaGate(unittest.TestCase):
             self.assertEqual(report["failed"], 0)
             self.assertEqual(report["warned"], 0)
 
+            from unittest import mock
             buf = io.StringIO()
-            with redirect_stdout(buf):
+            with mock.patch.object(pilot_qa_gate, "_utc_now", return_value=self.now), \
+                    redirect_stdout(buf):
                 code = pilot_qa_gate.main(["--state-dir", str(root), "--skip-systemd", "--json"])
             self.assertEqual(code, 0)
             parsed = json.loads(buf.getvalue())

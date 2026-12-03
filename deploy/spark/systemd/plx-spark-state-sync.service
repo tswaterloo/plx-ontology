@@ -1,0 +1,21 @@
+[Unit]
+Description=PLX Spark runs: bring each Spark's state copy (captures, readings, text of captured files) up to the box's
+# A run with --state copy reads these stores as the last sync left them; a capture copy older
+# than spark_run_remote.STATE_MAX_AGE_H (30 h) refuses the run (s7d3d's SharePoint copy
+# was 14 days old and a bench plx.search refused 7,659 indexed files it did not hold).
+# Each Spark in turn; one that cannot be reached or fails makes the run fail (timer_late,
+# unit_failed alarms), the other is still synced. Only pages and files that changed move
+# (sqlite3_rsync, rsync): measured: the SharePoint store and its text 53 s; all of
+# s7d3d's copy (150 GB listed, mail 2 weeks behind) 673 s.
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+ExecStart=/bin/sh -c 'rc=0; for h in s7d3d sb4ec; do /usr/bin/python3 /data/plx-releases/current/deploy/spark/spark_state_sync.py --host "$h" --text-blobs >/dev/null || rc=1; done; exit $rc'
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=2G
+TimeoutStartSec=3h
+NoNewPrivileges=true

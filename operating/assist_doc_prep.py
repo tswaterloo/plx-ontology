@@ -34,14 +34,53 @@ DOC_KINDS: tuple[str, ...] = ("xlsx", "pptx", "docx", "pdf", "csv", "fill_form")
 WORKBOOK_OPERATIONS: tuple[str, ...] = ("create", "add_sheet", "append_rows")
 
 _ORDER_REF_RE = re.compile(
-    r"\b((?:PO|SO|WO|MO|INV|QT|QUOTE|LOT|BATCH)[-\s#]*[A-Z0-9][A-Z0-9-]{1,20})\b",
+    r"\b("
+    r"(?:PO|SO|WO|MO|INV|QT|QUOTE|LOT|BATCH)[-#]?\d{3,}[A-Z0-9-]{0,12}"
+    r"|"
+    r"(?:PO|SO|WO|MO|INV|QT|QUOTE|LOT|BATCH)(?:[\s#-]+|#\s*)(?=[A-Z0-9-]*\d{3,})[A-Z0-9][A-Z0-9-]{2,20}"
+    r")\b",
     re.I,
 )
-_QTY_ITEM_RE = re.compile(
-    r"\b(\d{1,3}(?:,\d{3})+|\d+)\s+"
-    r"((?:\d+(?:\.\d+)?\s*(?:oz|ml|g|kg|lb|lbs|l|gal)\s+)?"
-    r"[a-zA-Z][a-zA-Z0-9/\-]{1,30}(?:\s+[a-zA-Z][a-zA-Z0-9/\-]{1,30}){0,3})",
+_QTY_UNITS = (
+    r"units?|pcs?|pieces?|cases?|cs|bottles?|jars?|tubes?|pumps?|caps?|closures?|"
+    r"boxes?|cartons?|drums?|pails?|totes?|pallets?|skids?|bags?|pouches?|rolls?|"
+    r"sheets?|labels?|sleeves?|sprayers?|droppers?|dispensers?|containers?|"
+    r"kg|kgs|g|grams?|mg|lb|lbs|oz|fl\s*oz|ml|l|liters?|litres?|gal|gallons?|ea"
 )
+_QTY_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9#$.\-/])\b(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s+"
+    r"((?:[a-zA-Z][a-zA-Z0-9/\-]{1,20}\s+)?(?:" + _QTY_UNITS + r")"
+    r"(?:\s+(?:of\s+)?[a-zA-Z][a-zA-Z0-9/\-]{1,30}(?:\s+[a-zA-Z][a-zA-Z0-9/\-]{1,30}){0,2})?)\b",
+    re.I,
+)
+_QTY_SIZE_ITEM_RE = re.compile(
+    r"(?<![A-Za-z0-9#$.\-/])\b(\d{1,3}(?:,\d{3})+|\d+)\s+"
+    r"(\d+(?:\.\d+)?\s*(?:oz|fl\s*oz|ml|g|kg|lb|lbs|l|gal)\s+"
+    r"[a-zA-Z][a-zA-Z0-9/\-]{1,30}(?:\s+[a-zA-Z][a-zA-Z0-9/\-]{1,30}){0,2})\b",
+    re.I,
+)
+_QTY_LABEL_RE = re.compile(
+    r"\b(?:qty|quantity)\s*[:=]\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+    r"(?:\s+([a-zA-Z][a-zA-Z0-9/\-]{1,30}(?:\s+[a-zA-Z][a-zA-Z0-9/\-]{1,30}){0,2}))?",
+    re.I,
+)
+_QTY_PRECEDE_REJECT_RE = re.compile(
+    r"(?:\b(?:suite|ste|apt|unit|room|floor|bldg|po|so|wo|mo|inv|lot|batch|fax|tel|phone|ext|page|line|ref)\s*[:#.-]?|"
+    r"\d{3}[-.\s])\s*$",
+    re.I,
+)
+_QTY_ITEM_REJECT_RE = re.compile(
+    r"\b(?:street|st|ave|avenue|road|rd|blvd|boulevard|drive|dr|court|ct|lane|ln|way|"
+    r"pkwy|parkway|hwy|highway|ste|suite|floor|fl|bldg|building|toronto|ontario|canada|usa|"
+    r"fax|tel|phone|ext|x\d+|www|http|https|days?|weeks?|months?|years?|hours?|mins?|minutes?|"
+    r"jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|"
+    r"sep|sept|september|oct|october|nov|november|dec|december|message|messages)\b",
+    re.I,
+)
+_QTY_TRAILING_STOPWORDS = frozenset({
+    "and", "or", "for", "to", "of", "the", "a", "an", "with", "in", "on", "at",
+    "by", "from", "is", "are", "was", "were", "asks", "ask", "again", "please",
+})
 _PERIOD_RE = re.compile(
     r"\b((?:Q[1-4](?:\s+20\d{2})?)|(?:FY\s*20\d{2})|(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+20\d{2}))\b",
     re.I,
@@ -486,6 +525,27 @@ def detect_document_requests(
     return found
 
 
+_QTY_CLAUSE_BREAKS = frozenset({
+    "and", "or", "for", "to", "with", "in", "on", "at", "by", "from",
+    "is", "are", "was", "were", "that", "which", "asks", "ask", "again",
+    "please", "qty", "quantity", "po", "so", "wo", "mo", "inv",
+    "referencing", "regarding", "per", "via", "about", "under",
+})
+
+
+def _clean_qty_item(raw_item: str) -> str:
+    tokens = [t.strip(" .,;:") for t in _clean(raw_item).split() if t.strip(" .,;:")]
+    out: list[str] = []
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        if idx > 0 and low in _QTY_CLAUSE_BREAKS:
+            break
+        out.append(tok)
+    while out and out[-1].lower() in _QTY_TRAILING_STOPWORDS:
+        out.pop()
+    return " ".join(out)
+
+
 def extract_grounded_facts(
     matter: Optional[Mapping[str, Any]] = None,
     matter_text: str = "",
@@ -498,22 +558,39 @@ def extract_grounded_facts(
         for part in (m.get("title"), m.get("detail"), matter_text)
         if _clean(part)
     )
-    order_refs = list(dict.fromkeys(
-        re.sub(r"\s+", "-", match.group(1).strip().upper())
-        for match in _ORDER_REF_RE.finditer(combined)
-    ))
+    order_refs_raw: list[str] = []
+    for match in _ORDER_REF_RE.finditer(combined):
+        raw_tok = match.group(1).strip()
+        # Reject lowercase English conjunctions/words ("so 2026", "mo 100") separated by space.
+        if " " in raw_tok and raw_tok.split(None, 1)[0] in ("so", "mo", "wo", "po", "qt"):
+            continue
+        norm_tok = re.sub(r"\s+", "-", raw_tok.upper())
+        if norm_tok not in order_refs_raw:
+            order_refs_raw.append(norm_tok)
+    order_refs = order_refs_raw
+
     quantities: list[dict[str, str]] = []
     seen_qty: set[str] = set()
-    for match in _QTY_ITEM_RE.finditer(combined):
-        qty = match.group(1).strip()
-        item = _clean(match.group(2)).strip(" .,;:")
-        # Skip plain calendar years or dates like "2026-11-25" or "2026 margin".
-        if re.fullmatch(r"20\d{2}", qty) and item.lower().startswith(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "q1", "q2", "q3", "q4")):
-            continue
+
+    def _add_qty(qty_str: str, item_str: str, start_idx: int) -> None:
+        prefix = combined[max(0, start_idx - 24):start_idx]
+        if _QTY_PRECEDE_REJECT_RE.search(prefix):
+            return
+        qty = qty_str.strip()
+        item = _clean_qty_item(item_str)
+        if not qty or not item:
+            return
+        if _QTY_ITEM_REJECT_RE.search(item):
+            return
         key = f"{qty}|{item.lower()}"
         if key not in seen_qty:
             seen_qty.add(key)
             quantities.append({"quantity": qty, "item": item})
+
+    for pat in (_QTY_SIZE_ITEM_RE, _QTY_UNIT_RE, _QTY_LABEL_RE):
+        for match in pat.finditer(combined):
+            item_part = match.group(2) if match.lastindex and match.lastindex >= 2 and match.group(2) else "units"
+            _add_qty(match.group(1), item_part, match.start())
 
     periods = list(dict.fromkeys(_clean(m_p.group(1)) for m_p in _PERIOD_RE.finditer(combined)))
     dates = list(dict.fromkeys(m_d.group(1) for m_d in _DATE_RE.finditer(combined)))

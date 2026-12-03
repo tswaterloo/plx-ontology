@@ -15,6 +15,8 @@ import {
   GROUP_LABEL,
   GROUPS,
   STEP_LABEL,
+  formatLifecycleDetail,
+  formatPoRef,
   sourceOf,
   type GroupKey,
   type LifecycleCitation,
@@ -67,7 +69,7 @@ function StepRow({ st }: { st: LifecycleStep }) {
         {st.date ? <span className="block tabular-nums text-fg">{formatDate(st.date)}</span> : null}
       </span>
       <span className="min-w-0">
-        <span className={st.state === "missing" ? "text-muted" : ""}>{st.detail}</span>
+        <span className={st.state === "missing" ? "text-muted" : ""}>{formatLifecycleDetail(st.detail)}</span>
         {st.state === "found" && st.confidence ? <span className="ml-2 text-[12px] text-muted">{st.confidence} confidence</span> : null}
         {quote ? <span className="block text-[12px] text-muted">“{quote}”</span> : null}
         {st.citations.length ? (
@@ -154,7 +156,7 @@ export function LifecycleOfPo({ po, showUpdates = true }: { po: LifecyclePo; sho
   return (
     <div data-testid="po-lifecycle-item">
       <p className="mb-1 text-[12px] text-muted">
-        PO {po.po_number}
+        {formatPoRef(po.po_number)}
         {po.supplier_po_number && po.supplier_po_number !== po.po_number ? ` (${po.supplier_po_number})` : ""} · {po.supplier} · {po.status}
       </p>
       <ol>
@@ -248,7 +250,7 @@ function PoLine({ po, group }: { po: LifecyclePo; group: GroupKey }) {
     <li className="border-t border-border/60 py-2 text-[13px]" data-testid="my-po">
       <div className="flex flex-wrap items-baseline gap-x-3">
         <Link href={po.open_url} className="font-medium hover:underline">
-          PO {po.po_number}
+          {formatPoRef(po.po_number)}
         </Link>
         <span className="text-muted">{po.supplier}</span>
         <span className="tabular-nums">{why}</span>

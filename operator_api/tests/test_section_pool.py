@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -133,15 +134,41 @@ class PoolTest(unittest.TestCase):
         self.addCleanup(backend.reads.stop)
         someone = reader("staff:operations")
         page = m.ObjectPage.model_construct(type="PurchaseOrder", object_id="PO-1")
+        expected = [
+            (n, someone.key, s)
+            for n, s in enumerate(m.PAGE_SECTIONS)
+            if be._section_applies(s, "PurchaseOrder")
+        ]
         with mock.patch.object(be, "object_page", lambda *a, **k: page), \
                 mock.patch.object(backend, "_labelled", lambda r, p, path: p):
             backend.object_page(someone, "PurchaseOrder", "PO-1", quick=True)
             backend.object_page(someone, "PurchaseOrder", "PO-1")   # the full page: none
-        deadline = threading.Event()
-        while len(seen) < len(m.PAGE_SECTIONS) and not deadline.wait(0.02):
-            pass
-        self.assertEqual(sorted(seen), sorted(
-            (n, someone.key, s) for n, s in enumerate(m.PAGE_SECTIONS)))
+        deadline = time.monotonic() + 5.0
+        while len(seen) < len(expected) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(sorted(seen), sorted(expected))
+        queued_sections = {s for _, _, s in seen}
+        for skipped in ("knows", "formula", "margin"):
+            self.assertNotIn(skipped, queued_sections)
+
+        # Customer quick-read must not queue PO/Product-only sections (late, landed_cost, formula)
+        seen.clear()
+        cust_page = m.ObjectPage.model_construct(type="Customer", object_id="CUST-1")
+        expected_cust = [
+            (n, someone.key, s)
+            for n, s in enumerate(m.PAGE_SECTIONS)
+            if be._section_applies(s, "Customer")
+        ]
+        with mock.patch.object(be, "object_page", lambda *a, **k: cust_page), \
+                mock.patch.object(backend, "_labelled", lambda r, p, path: p):
+            backend.object_page(someone, "Customer", "CUST-1", quick=True)
+        deadline = time.monotonic() + 5.0
+        while len(seen) < len(expected_cust) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(sorted(seen), sorted(expected_cust))
+        cust_sections = {s for _, _, s in seen}
+        for skipped in ("late", "landed_cost", "formula", "knows"):
+            self.assertNotIn(skipped, cust_sections)
 
 
 def main_serve(conn, argv, settings, fixtures):
@@ -248,8 +275,15 @@ class FixtureChildTest(unittest.TestCase):
             slot = self.section(ops, name)
             main = self.main.submit(self.main.slots[0], ops.key, (
                 ops, "PurchaseOrder", self.fixtures.PO_NUMBER, name)).result(120)
-            self.assertEqual(slot.model_dump(mode="json"), main.model_dump(mode="json"),
-                             name)
+            slot_dump = slot.model_dump(mode="json")
+            main_dump = main.model_dump(mode="json")
+            if name == "trail":
+                # Cold section slots build trail over core_page (no quick_page walk), so
+                # not_found stays None (the initial quick page owns not_found); every other
+                # trail field, step and proposal must match the full main read verbatim.
+                self.assertIsNone(slot_dump.pop("not_found"))
+                main_dump.pop("not_found")
+            self.assertEqual(slot_dump, main_dump, name)
 
 
 class FinanceFixtureChildTest(FixtureChildTest):

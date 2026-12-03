@@ -263,6 +263,59 @@ class Table(unittest.TestCase):
         self.pg.execute("UPDATE biz.sharepoint_files SET hidden = true")
         self.assertEqual(shared(), [])
 
+    def test_watermark_skips_unchanged_and_scans_only_new_src_until_capture_changes(self):
+        self.pg.execute(self.migration)
+        self.seed(2)
+        self.pg.execute("CREATE TABLE IF NOT EXISTS biz.state ("
+                        "view text PRIMARY KEY, built_at text NOT NULL, digest text, "
+                        "rows bigint NOT NULL, seconds double precision, "
+                        "notes jsonb NOT NULL DEFAULT '{}')")
+        self.pg.execute("DELETE FROM biz.state WHERE view = 'teams_file_links'")
+        self.pg.execute("CREATE SCHEMA IF NOT EXISTS ontology")
+        for stmt in (
+            "DROP TABLE IF EXISTS ontology.value_cells, ontology.value_sources, "
+            "ontology.object_versions, ontology.value_fields",
+            "CREATE TABLE ontology.value_fields (field int PRIMARY KEY, property text)",
+            "CREATE TABLE ontology.object_versions (ver bigint PRIMARY KEY, object_id text)",
+            "CREATE TABLE ontology.value_sources (src bigint PRIMARY KEY, ver bigint)",
+            "CREATE TABLE ontology.value_cells (src bigint, field int, value text)",
+            "INSERT INTO ontology.value_fields VALUES (1, 'attachments')",
+            "INSERT INTO ontology.object_versions VALUES (10, 'TeamsChatMessage:TM1')",
+            "INSERT INTO ontology.value_sources VALUES (100, 10)",
+            "INSERT INTO ontology.value_cells VALUES (100, 1, "
+            "'[{\"content_url\":\"https://t.sharepoint.com/a.docx\"}]')",
+        ):
+            self.pg.execute(stmt)
+        self.addCleanup(lambda: self.pg.execute(
+            "DROP TABLE IF EXISTS ontology.value_cells, ontology.value_sources, "
+            "ontology.object_versions, ontology.value_fields"))
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "capture.db"
+            make_capture(db, [("F0", "/f0", "https://t.sharepoint.com/a.docx", False)])
+            first = tfl.run(self.dsn, db, new=True, min_free_gb=0)
+            self.assertEqual(first["written"], 1)
+            # Second run with nothing changed skips SQLite capture read completely
+            with mock.patch.object(tfl, "capture_addresses",
+                                   side_effect=AssertionError("should skip capture")):
+                second = tfl.run(self.dsn, db, new=True, min_free_gb=0)
+            self.assertTrue(second.get("skipped"))
+            # New Teams message arrives pointing to an uncaptured file: incremental since_src
+            self.pg.execute("INSERT INTO ontology.object_versions VALUES (11, 'TeamsChatMessage:TM2')")
+            self.pg.execute("INSERT INTO ontology.value_sources VALUES (101, 11)")
+            self.pg.execute("INSERT INTO ontology.value_cells VALUES (101, 1, "
+                            "'[{\"content_url\":\"https://t.sharepoint.com/b.docx\"}]')")
+            third = tfl.run(self.dsn, db, new=True, min_free_gb=0)
+            self.assertEqual(third["written"], 0)
+            self.assertEqual(third["unmatched"], 1)
+            # Capture changes to include b.docx: previously-unmatched TM2 is linked immediately
+            db.unlink()
+            make_capture(db, [("F0", "/f0", "https://t.sharepoint.com/a.docx", False),
+                              ("F1", "/f1", "https://t.sharepoint.com/b.docx", False)])
+            fourth = tfl.run(self.dsn, db, new=True, min_free_gb=0)
+            self.assertEqual(fourth["written"], 1)
+            self.assertEqual(self.pg.execute("SELECT count(*) FROM biz.teams_file_links"
+                                             ).fetchone()[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

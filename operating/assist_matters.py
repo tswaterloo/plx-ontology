@@ -126,6 +126,16 @@ def mc_approval_workflows() -> frozenset[str]:
     from operating import autopilot as ap
     return frozenset(a["id"] for a in ap.load_registry()["autopilots"]
                      if a.get("on") == MC_APPROVAL_EVENT)
+
+
+def mc_approval_autopilots() -> frozenset[str]:
+    """Every autopilot that prepares a Mission Control approval (the registry's approval
+    workflows and the standing ones that digest MC gates). MC approvals are decided in Mission
+    Control and stay out of every Workbench list (owner 11-24); one definition for the lists that
+    leave them out and for the outcome measure that sets them aside."""
+    return mc_approval_workflows() | frozenset({"job_approval", "approval_request", "mc_approval_pending"})
+
+
 KINDS = ("conversation", "approval", "task", "record", "routine", "meeting", "promise", "wait")
 LIST_DAYS = 14            # a list's default window by basis; the rest is counted and reachable
 LOCK = 41049              # one matters cycle at a time
@@ -2015,58 +2025,29 @@ def _prepared_writes_list(plan: Any, prepared: Any) -> list[dict[str, Any]]:
 
 
 def _prepared_documents_list(plan: Any, prepared: Any) -> list[dict[str, Any]]:
-    """Extract normalized prepared reports/documents from ``plan.prepared.documents`` /
-    ``plan.prepared.prepared_documents`` / ``plan.prepared_documents``."""
-    raw_items: list[Mapping[str, Any]] = []
-    if isinstance(prepared, Mapping):
-        for key in ("documents", "prepared_documents"):
-            vals = prepared.get(key)
-            if isinstance(vals, (list, tuple)):
-                raw_items.extend(v for v in vals if isinstance(v, Mapping))
-    if isinstance(plan, Mapping):
-        for key in ("prepared_documents", "documents"):
-            vals = plan.get(key)
-            if isinstance(vals, (list, tuple)):
-                raw_items.extend(v for v in vals if isinstance(v, Mapping))
-    out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for d in raw_items:
-        file_id = str(d.get("file_id") or d.get("artifact_id") or d.get("id") or "").strip()
-        name = clean_user_text(d.get("name") or d.get("filename") or d.get("title") or "")
-        kind = str(d.get("kind") or d.get("doc_type") or "").strip().lower()
-        download_url = str(d.get("download_url") or "").strip()
-        if not download_url and file_id:
-            download_url = f"/api/instruct/files/{file_id}"
-        summary = clean_user_text(d.get("summary") or d.get("title") or "")
-        if not (file_id or name or download_url):
-            continue
-        sig = (file_id, name, download_url)
-        if sig in seen:
-            continue
-        seen.add(sig)
-        out.append({
-            "file_id": file_id,
-            "name": name,
-            "kind": kind,
-            "download_url": download_url,
-            "summary": summary,
-        })
-    return out
+    """Extract normalized, non-corrupt prepared reports/documents (suppressing legacy
+    entries with ``[TBD`` slots or regex-garbage ``grounded_facts``)."""
+    from operating.assist_plan_hygiene import clean_prepared_documents
+    return clean_prepared_documents(plan, prepared, clean_text=clean_user_text)
 
 
-def _planned_details(plan: Mapping[str, Any], names: Optional[Mapping[str, str]] = None
+def _planned_details(plan: Mapping[str, Any], names: Optional[Mapping[str, str]] = None,
+                     owner_emails: Iterable[str] = (), directory: Optional[Mapping[str, str]] = None,
+                     owner_name: str = "",
                      ) -> tuple[list[str], list[dict[str, str]], list[str]]:
     """Extract concise human-readable facts, system to-dos, and recipients from ``plan.acts``
     when no full draft exists yet, so planned matters show Assist's recommended next step."""
-    acts = plan.get("acts")
-    if not isinstance(acts, list) or not acts:
+    from operating import assist_plan_hygiene as aph
+    raw_acts = plan.get("acts")
+    acts = aph.sanitize_plan_acts(
+        raw_acts, owner_emails=owner_emails, directory=directory, owner_name=owner_name,
+    ) if isinstance(raw_acts, list) else []
+    if not acts:
         return [], [], []
     facts: list[str] = []
     todos: list[dict[str, str]] = []
     recipients: list[str] = []
     for a in acts[:3]:
-        if not isinstance(a, Mapping):
-            continue
         act_kind = str(a.get("act") or "").strip()
         if act_kind == "nothing":
             continue
@@ -2414,29 +2395,41 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
     else:
         note = base
     note = clean_note_spacing(note)
-    body = clean_user_text((draft or {}).get("body") or "", strip_opener=True) if isinstance(draft, Mapping) else ""
+    from operating import assist_plan_hygiene as aph
+    owner_emails, recipient_dir = aph.item_recipient_context(row, names, addresses)
+    owner_display = person_label(row["owner_person"], names)
+    body = clean_user_text((draft or {}).get("body") or "", strip_opener=True).strip() if isinstance(draft, Mapping) else ""
+    if body and isinstance(draft, Mapping) and aph.is_self_addressed_draft(
+        body, draft.get("to"), owner_emails=owner_emails,
+        owner_name=owner_display, directory=recipient_dir,
+    ):
+        body = ""
     call = (prepared or {}).get("your_call") if isinstance(prepared, Mapping) else None
     ask = clean_user_text(call.get("ask") or "") if isinstance(call, Mapping) else ""
+    if body:
+        _is_stub, body, ask = aph.downgrade_stub_draft(body, ask=ask)
+    from operating.assist_plan import clean_why_text, decisions_of
     raw_options = (call.get("options") or []) if isinstance(call, Mapping) else []
     options = [
         {"label": clean_user_text(o.get("label") or ""), "reply": clean_user_text(o.get("reply") or "", strip_opener=True),
-         "why": clean_user_text(o.get("why") or ""), "risk": clean_user_text(o.get("risk") or ""),
+         "why": clean_why_text(clean_user_text(o.get("why") or "")), "risk": clean_user_text(o.get("risk") or ""),
          "recommended": o.get("recommended") is True}
         for o in raw_options
         if isinstance(o, Mapping) and str(o.get("reply") or "").strip()
     ]
-    planned_facts: list[str] = []
-    planned_todos: list[dict[str, str]] = []
-    planned_to: list[str] = []
+    planned_facts, planned_todos, planned_to = [], [], []
     prepared_todos = _prepared_write_todos(prepared) if isinstance(prepared, Mapping) else []
     if isinstance(plan, Mapping):
         if not body and not ask and row["plan_status"] == "planned":
-            planned_facts, planned_todos, planned_to = _planned_details(plan, names)
+            planned_facts, planned_todos, planned_to = _planned_details(
+                plan, names, owner_emails, recipient_dir, owner_name=owner_display,
+            )
         elif not prepared_todos and row["plan_status"] in ("planned", "drafted", "needs_you"):
-            _, planned_todos, _ = _planned_details(plan, names)
+            _, planned_todos, _ = _planned_details(
+                plan, names, owner_emails, recipient_dir, owner_name=owner_display,
+            )
     todos = prepared_todos or planned_todos
-    from operating.assist_plan import decisions_of
-    decisions = decisions_of(plan, clean=clean_user_text) if isinstance(plan, Mapping) and not ask else []
+    decisions = decisions_of(plan, clean=lambda t: clean_why_text(clean_user_text(t))) if isinstance(plan, Mapping) and not ask else []
     sender = _sender(row, names)
     # who wrote the quoted message: a wait's (or any matter's) basis may be the owner's own message,
     # which is never shown as the other person's words (walk 12-01)
@@ -2453,13 +2446,14 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
             inferred = _infer_wait_person(raw_detail)
             if inferred:
                 sender = inferred
-    to_list = ([str(t) for t in (draft or {}).get("to") or ()]
-               if isinstance(draft, Mapping) and (draft or {}).get("to")
+    to_list = (aph.sanitize_to_list((draft or {}).get("to"), owner_emails=owner_emails, directory=recipient_dir)
+               if isinstance(draft, Mapping) and (draft or {}).get("to") and (body or ask or options)
                else planned_to)
+    subj_text = aph.clean_draft_subject(clean_user_text(row["subject"] or raw_title or ""))
     return {
         "item_id": row["matter_id"], "owner": row["owner_person"], "kind_of_matter": row["kind"],
         "sender": sender, "channel": _channel(row["source"]),
-        "subject": clean_user_text(row["subject"] or raw_title or ""),
+        "subject": subj_text,
         "message": clean_user_text(row["quote"] or ""),
         "message_from": message_from, "message_mine": message_mine,
         "kind": ("your_call" if ask else "todo") if row["kind"] == "task" else (
@@ -2480,7 +2474,7 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         "prepared_documents": _prepared_documents_list(plan, prepared),
         "options": options,
         "decisions": decisions,
-        "why": clean_user_text(plan.get("why") or "") if isinstance(plan, Mapping) else "",
+        "why": clean_why_text(clean_user_text(plan.get("why") or "")) if isinstance(plan, Mapping) else "",
         "redo": bool(body),
         # a matter made from a queue item is listed as that item's own card
         "queue_card": bool(row["legacy_item_id"]),
@@ -2507,7 +2501,8 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
              extra_ids: Iterable[str] = (),
              door: Callable[[Sequence[Mapping[str, Any]]], set] = lambda _items: set(),
              names_of: Optional[Callable[[Iterable[str]], Mapping[str, str]]] = None,
-             now: Optional[dt.datetime] = None) -> dict[str, Any]:
+             now: Optional[dt.datetime] = None,
+             pg_release: Optional[Callable[[], None]] = None) -> dict[str, Any]:
     """A person's open and unverified matters as the C1 list envelope ``{items, total,
     next, status, as_of, older, reason}`` (``stale`` when the newest cycle is older than
     ``STALE_MINUTES``: F7), newest basis first: those of the last ``LIST_DAYS`` days
@@ -2544,6 +2539,9 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
                 kl = str(k or "").strip().lower()
                 if kl and kl not in names and v:
                     names[kl] = str(v)
+    last = pg.execute(f"SELECT last_cycle_at FROM {HEARTBEAT_VIEW}").fetchone()[0]
+    if pg_release is not None:
+        pg_release()
     candidates = [item_of(r, mark_unshown=owner_view and not shown,
                           theirs=owner_view and str(r["owner_person"] or "").strip().lower() not in mine,
                           names=names, addresses=addresses, now=now)
@@ -2558,7 +2556,9 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
             older += 1
             continue
         items.append(item)
-    last = pg.execute(f"SELECT last_cycle_at FROM {HEARTBEAT_VIEW}").fetchone()[0]
+    if matter_id is None:
+        from operating.assist_plan_hygiene import dedupe_list_items
+        items = dedupe_list_items(items)
     stale = last is None or last < now - dt.timedelta(minutes=STALE_MINUTES)
     return {"items": items, "total": len(items) + older, "next": None, "older": older,
             "status": "stale" if stale else "ok", "as_of": last,
@@ -2620,7 +2620,7 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
         out["cross_channel"] = reverify_cross_channel_replies(pg, people=people)
         from operating import assist_activity
         out["activity"] = assist_activity.cycle(pg)
-        out["waits_closed"] = assist_waits.reverify(pg)
+        out["waits_closed"] = assist_waits.reverify(pg, now=now)
         out["still_true"] = reverify_still_true(pg)
         pg.execute(f"INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail) VALUES "
                    "('_cycle', 'verified', %s)", (json.dumps({"cycle": out}, default=str),))

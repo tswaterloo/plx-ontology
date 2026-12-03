@@ -277,5 +277,45 @@ class EvalRoleTests(unittest.TestCase):
             reader.close()
 
 
+class AllowStateSubdirsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.live = self.tmp / "live"
+        self.live.mkdir()
+
+    def test_scoped_subdir_allows_plain_writes_and_blocks_escapes_and_sqlite(self):
+        env = {"HOME": str(self.tmp / "home"), "PLX_EVAL_PROTECT": str(self.live),
+               g.ALLOW_SUBDIRS_ENV: json.dumps(["quality-watch"])}
+        # Without explicit allow_state_subdirs, caller env var is stripped and ignored
+        info_default = g.check([], dict(env), entry="other", probe=lambda d: ("plx_eval", False, "on"))
+        self.assertEqual(info_default["allow_roots"], ())
+        env_after = dict(env)
+        g.check([], env_after, entry="other", probe=lambda d: ("plx_eval", False, "on"))
+        self.assertNotIn(g.ALLOW_SUBDIRS_ENV, env_after)
+
+        # With explicit allow_state_subdirs=("quality-watch",), only that subtree is writable
+        info = g.check([], dict(env), entry="nightly", probe=lambda d: ("plx_eval", False, "on"),
+                       allow_state_subdirs=("quality-watch",))
+        roots, allow = info["roots"], info["allow_roots"]
+        # Permitted: mkdir/open inside <live>/quality-watch/...
+        g._check("os.mkdir", (str(self.live / "quality-watch" / "runs" / "2026-12-03"), 0o700),
+                 roots, False, allow)
+        g._check("open", (str(self.live / "quality-watch" / "status.json"), "w"),
+                 roots, False, allow)
+        # Refused: sibling files, ../ traversal, symlink escape, and RW sqlite inside subdir
+        with self.assertRaises(g.Refused):
+            g._check("open", (str(self.live / "app-sessions.json"), "w"), roots, False, allow)
+        with self.assertRaises(g.Refused):
+            g._check("open", (str(self.live / "quality-watch" / ".." / "app-sessions.json"), "w"),
+                     roots, False, allow)
+        with self.assertRaises(g.Refused):
+            g._check("sqlite3.connect", (str(self.live / "quality-watch" / "bad.sqlite"),),
+                     roots, False, allow)
+        # Invalid subdir names refuse
+        with self.assertRaises(g.Refused):
+            g._allowed_roots(roots, ("../escape",))
+
+
 if __name__ == "__main__":
     unittest.main()

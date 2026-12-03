@@ -3792,9 +3792,11 @@ PRODUCTION: dict[str, Any] = {"workers": 4, "pages_per_turn": 2, "defer_ocr": Tr
 
 # What a run reads first: integrations/capture_mail_priority.py.
 from integrations.capture_mail_priority import (  # noqa: E402,F401
-    BAND_NAMES, BULK, BULK_AUTOMATED, BULK_SAMPLE, BULK_TOP_SENDER, FIRST_HISTORY, FIRST_RECENT,
-    FRESH, FRESH_DUE, FRESH_SECONDS, LAST, MailPriority, OTHER_HISTORY, OTHER_RECENT,
-    _AUTOMATED, automated_sender,)
+    BAND_NAMES, BULK, BULK_AUTOMATED, BULK_SAMPLE, BULK_TOP_SENDER, DEFAULT_HOT_FOLDER_DAYS,
+    FIRST_HISTORY, FIRST_RECENT, FRESH, FRESH_DUE, FRESH_SECONDS, LAST, MailPriority,
+    OTHER_HISTORY, OTHER_RECENT, PEOPLE_PREP_CACHE_TTL_SECONDS, _AUTOMATED,
+    add_priority_cli_arguments, automated_sender, cold_deferred_result, fast_repair_due,
+    mark_fast_repair, partition_cold_folders, people_prep_cache_context, validate_cold_folder_args,)
 
 
 # ---------------------------------------------------------------- inside one mailbox
@@ -5004,7 +5006,13 @@ class MailCapture:
                  workers: int = 1, pages_per_turn: int | None = None,
                  defer_ocr: bool = False, ocr_workers: int = 0,
                  max_pending_ocr_bytes: int | None = MAX_PENDING_OCR_BYTES,
-                 lanes: int = 1, extract_workers: int = 0) -> None:
+                 lanes: int = 1, extract_workers: int = 0,
+                 cold_folder_interval: float | None = None,
+                 cold_folders_per_mailbox: int | None = None,
+                 hot_folder_days: int = DEFAULT_HOT_FOLDER_DAYS,
+                 skip_coverage: bool = False,
+                 people_prep_cache_ttl: float = 0.0,
+                 people_prep_environ: Mapping[str, str] | None = None) -> None:
         if page_budget is not None and (isinstance(page_budget, bool)
                                         or not isinstance(page_budget, int) or page_budget < 1):
             raise CaptureError("page_budget_invalid")
@@ -5060,8 +5068,13 @@ class MailCapture:
         self.defer_ocr = defer_ocr
         self.ocr_workers = ocr_workers
         self._ocr: _OcrQueue | None = None
-        self.lanes = lanes
-        self.extract_workers = extract_workers
+        self.lanes, self.extract_workers = lanes, extract_workers
+        (self.cold_folder_interval, self.cold_folders_per_mailbox,
+         self.hot_folder_days) = validate_cold_folder_args(
+             cold_folder_interval, cold_folders_per_mailbox, hot_folder_days)
+        self.skip_coverage = bool(skip_coverage)
+        self.people_prep_cache_ttl = float(people_prep_cache_ttl or 0.0)
+        self._people_prep_environ = people_prep_environ
         self._pools: dict[int, ThreadPoolExecutor] = {}   # per lane thread
         self._pools_lock = threading.Lock()
         self._extractor: _Extractors | None = None
@@ -5180,21 +5193,22 @@ class MailCapture:
                              metadata={**row["metadata"]}, text_status=row["text_status"],
                              text_sha256=row["text_sha256"], reused=True)
                 return entry
-        # While the OCR backlog is at its bound a PDF is still read and its text layer
-        # extracted now; only a scan's OCR is put off, its bytes dropped and re-read from
-        # Graph by the ``ocr-deferred`` pass (``hold_ocr``), so the bound gates OCR work,
-        # never the download of a born-digital PDF (2026-11-06: 303k PDFs had waited
-        # undownloaded behind a full backlog). ``deferred:ocr_backlog`` rows stored
-        # before are read by ``deferred-attachments`` (:func:`deferred_attachments_pass`).
-        hold = self._backlog_full and is_paged_file({"mime_type": meta.get("content_type"),
-                                                     "name": meta.get("name")})
+        # Full OCR backlog: still read PDF text layers; only defer scan OCR (hold_ocr) so
+        # born-digital PDFs are never held back (2026-11-06; prior deferred rows: deferred_attachments_pass).
+        hold = self._backlog_full and is_paged_file({"mime_type": meta.get("content_type"), "name": meta.get("name")})
         try:
             read = (self.reader.get_item_attachment(
                         self.actor, mailbox_id, message["id"], meta["id"],
-                        max_bytes=self.max_attachment_bytes, name=meta.get("name"),
-                        message=message) if item else self.reader.get_attachment(
-                self.actor, mailbox_id, message["id"], meta["id"],
-                max_bytes=self.max_attachment_bytes, message=message))
+                        max_bytes=self.max_attachment_bytes, name=meta.get("name"), message=message)
+                    if item else self.reader.get_attachment(
+                        self.actor, mailbox_id, message["id"], meta["id"],
+                        max_bytes=self.max_attachment_bytes, message=message))
+        except NotVisible:
+            if not item:
+                raise
+            # Graph 404s /$value on non-email itemAttachments: keep message, mark metadata-only.
+            entry["content_status"] = "not_file_attachment"
+            return entry
         except SourceUnavailable as exc:
             if _transient(unavailable_detail(exc)):
                 raise
@@ -5859,14 +5873,15 @@ class MailCapture:
                             counts["absent_after_resync"] += store.reconcile_round(
                                 mailbox_id, folder_id, done["round_started_at"],
                                 done["received_since"])
-                        if (mailbox_id, folder_id) not in self._repaired:
+                        if (mailbox_id, folder_id) not in self._repaired and (
+                                not self.skip_coverage or fast_repair_due(store, mailbox_id, folder_id)):
                             recovered = sum(counts[k] for k in _RECOVERED)
                             self._repair_degraded(mailbox_id, folder_id, counts)
                             if sum(counts[k] for k in _RECOVERED) == recovered:
-                                # Nothing recovered: not again this run (a retry that
-                                # recovers goes on at the folder's next turn).
                                 self._repaired.add((mailbox_id, folder_id))
-                        if (mailbox_id, folder_id, "text") not in self._repaired:
+                                if self.skip_coverage:
+                                    mark_fast_repair(store, mailbox_id, folder_id)
+                        if not self.skip_coverage and (mailbox_id, folder_id, "text") not in self._repaired:
                             self._repaired.add((mailbox_id, folder_id, "text"))
                             self._reextract(mailbox_id, folder_id, counts)
                         self._retry_undecided(mailbox_id, folder_id, counts)
@@ -6600,7 +6615,12 @@ class MailCapture:
                 people.remember_group_domains(self.store.group_domains())
             prepare = getattr(self.reader, "prepare_people", None)
             if prepare is not None:
-                prepare()
+                with people_prep_cache_context(
+                    self.reader, getattr(self.store, "root", None),
+                    ttl_seconds=self.people_prep_cache_ttl,
+                    environ=self._people_prep_environ,
+                ):
+                    prepare()
         except ExclusionUnavailable as exc:
             return self._people_blocked(scope, exc)
         # A later exclusion: what the store holds of it is purged before anything is read;
@@ -6730,15 +6750,26 @@ class MailCapture:
             self._priority = (MailPriority(self.store, scope, opened,
                                            disabled=self.disabled_mailboxes)
                               if scope.prioritized else None)
+            deferred_cold: list[tuple[str, str]] = []
+            if self.cold_folder_interval is not None:
+                units, deferred_cold = partition_cold_folders(
+                    self.store, units, cold_interval_seconds=self.cold_folder_interval,
+                    hot_days=self.hot_folder_days,
+                    cold_per_mailbox=self.cold_folders_per_mailbox)
             real = self.store
             if self.lanes > 1:
                 self.store = _LockedStore(real)   # one writer for every lane
             try:
                 done = self._turns(schedule_units(
                     units, lambda unit: folder_standing(real.folder_state(*unit))))
+                for unit in deferred_cold:
+                    done[unit] = cold_deferred_result(unit[1], _new_counts)
                 # Graph's own folder counts against the store's; short folders re-listed
-                # (bounded, after the rounds; AUD-09).
-                coverage = self._coverage(list(opened))
+                # (bounded, after the rounds; AUD-09). Skipped on fast skip-read-back passes.
+                coverage = ({"folders_counted": 0, "rows_read": 0, "relisted_folders": 0,
+                             "relist_pages": 0, "relists_finished": 0, "recovered": 0,
+                             "skipped": True}
+                            if self.skip_coverage else self._coverage(list(opened)))
                 self._ocr_tail()
             finally:
                 self.store = real
@@ -6958,10 +6989,14 @@ CAPTURE_PRINCIPAL = "svc:mail-capture"
 
 
 def _runs_summary(last: Mapping[str, Any], folders: list[Mapping[str, Any]],
-                  store: "MailCaptureStore", resumes: int) -> dict[str, Any]:
+                  store: "MailCaptureStore", resumes: int, *,
+                  skip_store_bytes: bool = False) -> dict[str, Any]:
     """``run_cli``'s summary from the last run alone (``--runs-only``): its mailboxes and
     folders, the store bound; the store-wide counts are not read (None)."""
     mailboxes = last["mailboxes"]
+    store_bytes = None if skip_store_bytes else store.store_bytes()
+    store_full = ("store_full" in (last.get("incomplete_reasons") or ())
+                  if skip_store_bytes else store.store_full())
     return {"mailboxes": len(mailboxes),
             "mailboxes_complete": sum(1 for m in mailboxes if m.get("complete")),
             "folders": len(folders),
@@ -6971,7 +7006,7 @@ def _runs_summary(last: Mapping[str, Any], folders: list[Mapping[str, Any]],
             "truncated_attachment_lists": None, "mismatched_attachments": None,
             "complete_bound": last["complete_bound"], "bound_total": last["bound_total"],
             "purge_undecided": last.get("purge_undecided", 0),
-            "store_bytes": store.store_bytes(), "store_full": store.store_full(),
+            "store_bytes": store_bytes, "store_full": store_full,
             "runs_only": True}
 
 
@@ -7017,32 +7052,12 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-store-bytes", type=int, default=None,
                         help="bound on the capture store (SQLite + blobs); a folder that "
                              "would pass it stops incomplete with reason store_full")
+    add_priority_cli_arguments(parser)
 
 
 def add_backlog_arguments(parser: argparse.ArgumentParser) -> None:
-    """The ``backlog`` command's passes (:func:`backlog_cli`), each its own seconds within
-    the command's one ``--budget-seconds``."""
-    parser.add_argument("--deferred-attachments-seconds", type=float, default=None,
-                        help="read the attachments deferred by the OCR "
-                             "backlog for this long, newest first (deferred-attachments)")
-    parser.add_argument("--deferred-workers", type=int, default=MAX_WORKERS,
-                        help="download threads of that pass")
-    parser.add_argument("--deferred-extract-workers", type=int, default=None,
-                        help="text extraction processes of that pass (0: on its "
-                             "download threads; default: every core but one)")
-    parser.add_argument("--deferred-min-free-gb", type=float,
-                        default=DEFERRED_MIN_FREE_BYTES / (1 << 30),
-                        help="that pass stops before the store's file system has less free")
-    parser.add_argument("--apply-fetched-seconds", type=float, default=None,
-                        help="apply what the attachment fast path fetched "
-                             "and read (integrations.attach_fetch) for this long")
-    parser.add_argument("--apply-fetched-dir", default=None,
-                        help="the fast path's store (--fetch-dir of attach_fetch)")
-    parser.add_argument("--image-ocr-seconds", type=float, default=None,
-                        help="OCR the images stored unread for this long "
-                             "(image-ocr), from the stored bytes")
-    parser.add_argument("--image-ocr-workers", type=int, default=1,
-                        help="OCR processes of that pass")
+    from . import capture_mail_cli
+    capture_mail_cli.add_backlog_arguments(parser)
 
 
 _FOLDER_COUNTS = ("pages", "messages_seen", "versions_new", "versions_superseded",
@@ -7171,7 +7186,7 @@ class _ReadBackCut(Exception):
 
 def _drained_report(runs: list[dict[str, Any]], last_run: Mapping[str, Any],
                     transport: Any, store: MailCaptureStore, carried: bool,
-                    refused: list[Any]) -> dict[str, Any]:
+                    refused: list[Any], *, skip_store_bytes: bool = False) -> dict[str, Any]:
     """A drained capture's report: its runs as far as they went (each folder cut at its
     next check, ``time_budget``, its cursor stored), no read-back and never ``ok``."""
     last = runs[-1]
@@ -7184,30 +7199,15 @@ def _drained_report(runs: list[dict[str, Any]], last_run: Mapping[str, Any],
             "runs": runs,
             "blocked_upstream": refused[-1] if all(refused) else budget_cut_block(
                 mail_cut_units(last_run), carried=carried),
-            "summary": _runs_summary(last, folders, store, resumes),
+            "summary": _runs_summary(last, folders, store, resumes,
+                                     skip_store_bytes=skip_store_bytes),
             "requests_sent": transport.requests_sent,
             "operations_read": sorted(transport.operations_read)}
 
 
 def check_after(args: argparse.Namespace) -> None:
-    """Refuse a backlog pass setting no pass could run with (before any capture)."""
-    if (getattr(args, "apply_fetched_seconds", None) is None) != (
-            getattr(args, "apply_fetched_dir", None) is None):
-        raise ValueError("apply_fetched_seconds and apply_fetched_dir go together")
-    for name in ("deferred_attachments_seconds", "image_ocr_seconds", "apply_fetched_seconds"):
-        value = getattr(args, name, None)
-        if value is not None and not (value > 0 and value != float("inf")):
-            raise ValueError(f"{name} must be positive")
-    workers = getattr(args, "deferred_workers", 1)
-    if isinstance(workers, bool) or not 1 <= workers <= MAX_WORKERS:
-        raise ValueError(f"deferred_workers must be 1..{MAX_WORKERS}")
-    extract = getattr(args, "deferred_extract_workers", None)
-    if extract is not None and not 0 <= extract <= MAX_WORKERS:   # 0: inline
-        raise ValueError(f"deferred_extract_workers must be 0..{MAX_WORKERS}")
-    if not 1 <= getattr(args, "image_ocr_workers", 1) <= MAX_WORKERS:
-        raise ValueError(f"image_ocr_workers must be 1..{MAX_WORKERS}")
-    if not getattr(args, "deferred_min_free_gb", 1) >= 0:
-        raise ValueError("deferred_min_free_gb must be 0 or more")
+    from . import capture_mail_cli
+    capture_mail_cli.check_after(args)
 
 
 def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = None,
@@ -7252,13 +7252,22 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         actor = Actor(audience.tenant, frozenset({args.principal}), "restricted")
         withheld = Actor(audience.tenant, frozenset({args.withheld_principal}), "restricted")
         ocr_workers = getattr(args, "ocr_workers", 0)
-        capture = MailCapture(store, reader, actor, page_size=args.page_size, sleep=sleep,
-                              budget_seconds=getattr(args, "budget_seconds", None),
-                              workers=getattr(args, "workers", 1),
-                              pages_per_turn=getattr(args, "pages_per_turn", None),
-                              defer_ocr=bool(ocr_workers), ocr_workers=ocr_workers,
-                              lanes=getattr(args, "lanes", 1),
-                              extract_workers=getattr(args, "extract_workers", 0))
+        skip_read_back = bool(getattr(args, "skip_read_back", False))
+        use_prep_cache = skip_read_back or bool(getattr(args, "runs_only", False))
+        capture = MailCapture(
+            store, reader, actor, page_size=args.page_size, sleep=sleep,
+            budget_seconds=getattr(args, "budget_seconds", None),
+            workers=getattr(args, "workers", 1),
+            pages_per_turn=getattr(args, "pages_per_turn", None),
+            defer_ocr=bool(ocr_workers), ocr_workers=0 if skip_read_back else ocr_workers,
+            lanes=getattr(args, "lanes", 1),
+            extract_workers=getattr(args, "extract_workers", 0),
+            cold_folder_interval=getattr(args, "cold_folder_interval_seconds", None),
+            cold_folders_per_mailbox=getattr(args, "cold_folders_per_mailbox", None),
+            hot_folder_days=getattr(args, "hot_folder_days", DEFAULT_HOT_FOLDER_DAYS),
+            skip_coverage=skip_read_back,
+            people_prep_cache_ttl=PEOPLE_PREP_CACHE_TTL_SECONDS if use_prep_cache else 0.0,
+            people_prep_environ=env)
         runs, refused = [], []
         for number in range(1, args.runs + 1):
             run = capture.run(scope, directory=lambda: directory_mailboxes(
@@ -7272,11 +7281,13 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
             if drain.requested():   # the host asked this child to stop: no further run
                 break
         if drain.requested():
-            # Asked to drain (SIGTERM from the ingest host): the runs ended at their next
-            # safe point with every cursor kept; the report is the runs alone, now (the
-            # offline read-back below reads up to 1000 messages and their bytes).
-            return _drained_report(runs, last_run, transport, store, carried,
-                                   refused)
+            return _drained_report(runs, last_run, transport, store, carried, refused)
+        if skip_read_back:
+            report = _drained_report(runs, last_run, transport, store, carried, refused,
+                                     skip_store_bytes=True)
+            report.update(drained=False, read_back="skipped",
+                          ok=not report["blocked_upstream"] and all(r["complete"] for r in runs))
+            return report
         # Offline resolution of what was captured (no source read). Under the host
         # (``--runs-only``) it is held to READ_BACK_SECONDS: 2026-11-14 2:02 AM ET a mail
         # child whose capture had ended inside its 900 s budget sat 51 min in this

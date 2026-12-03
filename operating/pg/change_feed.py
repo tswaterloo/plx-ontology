@@ -261,21 +261,127 @@ def record_ids(cur: Any, name: str, source: str, gen: str | None,
                          (sorted(set(ids)),), kind)
 
 
+# Cross-type links whose target (``to_object``) does NOT need a ``kind = 'l'`` feed row
+# when the link changes. Emitting ``from_object`` alone is complete for every consumer:
+#   - Every business view that reads one of these link types lists ``from_object``'s type
+#     in ``View.reads`` (verified across all 28 views in ``business_views.VIEWS``).
+#   - ``proactive_incremental`` expands both current links and prior neighbors
+#     (``before[oid]``) from ``from_object``.
+#   - Comms views (``business_comms``), ``ai_watcher``, ``vendor_watch``, ``bare_mentions``
+#     and ``autopilot`` key on ``from_object`` (exceptions kept BOTH-ENDS below).
+# Links intentionally KEPT both-ends (NOT listed here):
+#   - ``Attachment.attached_to`` (``emails`` reads it targeting ``Email``)
+#   - ``MCTaskEvent.event_of`` / ``MCApproval.gate_of`` (``autopilot`` keys on ``MCTask``)
+#   - ``Shipment.ships``, ``SalesInvoice.bills``, ``SalesInvoice.posted_for_order``
+#     (``sales_order_lines`` reads them via ``sales_orders_model`` without listing
+#     ``Shipment`` / ``SalesInvoice`` in ``reads``)
+#   - ``ReceiptLine.receives_line``, ``ReceiptLine.received_lot`` (``purchase_orders`` /
+#     ``purchase_order_lines`` read them via ``po_status`` without listing ``ReceiptLine``)
+#   - All same-type / identity / twin links (``*.same_record_as``, ``*.bc_posted_as``,
+#     ``Customer.billed_to``, ``SalesOrder.erp_order``, etc.)
+#   - All ``*.mentions_*`` links are additionally matched by ``strpos(..., '.mentions_')``.
+FROM_ONLY_LINK_TYPES: tuple[str, ...] = (
+    # Comms / meeting -> party / person links (``sender_scope.py`` already emits from-end only)
+    "Email.sent_by_customer",
+    "Email.sent_by_supplier",
+    "Email.sent_by_person",
+    "Email.addressed_to_person",
+    "CalendarEvent.with_customer",
+    "CalendarEvent.with_supplier",
+    "CalendarEvent.with_person",
+    "Meeting.with_customer",
+    "Meeting.with_supplier",
+    "Meeting.with_person",
+    "TeamsChatMessage.sent_by_person",
+    # Task / approval -> person links (``staff`` reads no links)
+    "MCTask.assigned_to",
+    "MCTask.reported_by",
+    "MCTask.with_person",
+    "MCApproval.decided_by_person",
+    "MCApproval.requested_by_person",
+    "MCApproval.with_person",
+    # Extracted-document / auxiliary -> ERP target links (never read by the target's views)
+    "CertificateOfAnalysis.for_assembly_order",
+    "CertificateOfAnalysis.for_batch",
+    "CustomerPoDocument.for_purchase_order",
+    "CustomerPoDocument.for_sales_order",
+    "FreightBill.for_purchase_order",
+    "FreightBill.for_sales_order",
+    "ForwarderQuote.for_sales_order",
+    "PackingSlip.for_purchase_order",
+    "PackingSlip.for_sales_order",
+    "SupplierConfirmation.for_batch",
+    "SupplierConfirmation.for_sales_order",
+    "SupplierInvoice.for_sales_order",
+    "Product.label_customer",
+    "Product.owned_by",
+    "Product.owned_by_customer",
+    "AssemblyOrderComponent.uses_item",
+    "AssemblyOrderComponent.of_finished_product",
+    "ProductComponent.component_of_product",
+    "SupplierItem.for_item",
+    "SupplierItem.offered_by",
+    # Cross-type ERP FK links targeting shared hub entities (Customer, Supplier, Product,
+    # Batch) where every view reading the link lists the source type in ``View.reads``
+    "AssemblyOrder.fills_from",
+    "AssemblyOrder.for_batch",
+    "AssemblyOrder.makes",
+    "Batch.makes_bulk",
+    "BatchSchedule.for_bulk_product",
+    "Lot.of_item",
+    "PurchaseInvoice.billed_by",
+    "PurchaseOrder.ordered_from",
+    "PurchaseOrderLine.for_item",
+    "Quote.for_customer",
+    "Receipt.supplied_by",
+    "ReceiptLine.for_item",
+    "RelSageApVendor.bc_vendor",
+    "RelSageApVendor.portal_supplier",
+    "RelSageApVendor.portal_supplier_by_sage_id",
+    "RelSageArOpenDocument.customer",
+    "SalesInvoice.billed_to",
+    "SalesInvoiceLine.for_item",
+    "SalesOrder.ordered_by",
+    "SalesOrderLine.for_item",
+    "Shipment.shipped_to",
+)
+_FROM_ONLY_SET = frozenset(FROM_ONLY_LINK_TYPES)
+
+
+def target_end_emitted(link_type: str) -> bool:
+    """Whether a changed link of ``link_type`` also emits its ``to_object`` into the feed."""
+    if ".mentions_" in link_type:
+        return False
+    return link_type not in _FROM_ONLY_SET
+
+
+def _target_end_sql(alias: str) -> str:
+    """SQL predicate matching links whose ``to_object`` should be emitted (mirrors
+    :func:`target_end_emitted`)."""
+    excluded = ", ".join("'" + t.replace("'", "''") + "'" for t in FROM_ONLY_LINK_TYPES)
+    return (f"strpos({alias}.link_type, '.mentions_') = 0 "
+            f"AND {alias}.link_type NOT IN ({excluded})")
+
+
 def link_ends_sql(schema: str, step_column: str = "step", part: bool = False) -> str:
-    """Both ends of the links an undo-kept apply deleted (``undo_deleted``, the rows as
-    they were) and inserted (``undo_inserted`` joined to the served rows): one column of
-    ids. Parameters: the step (and the part) four times."""
+    """The affected ends of the links an undo-kept apply deleted (``undo_deleted``, the
+    rows as they were) and inserted (``undo_inserted`` joined to the served rows): one
+    column of ids. ``from_object`` is always emitted; ``to_object`` is emitted only when
+    :func:`target_end_emitted` holds for ``link_type`` (so comms mentions and cross-type
+    reference links never falsely dirty unrelated ERP views). Parameters: the step (and
+    the part) four times."""
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema) or step_column not in ("step",
                                                                              "link_type"):
         raise ValueError(f"change_feed_stage_schema:{schema}")
     where = f"{{a}}.{step_column} = %s" + (f" AND {{a}}.part = %s" if part else "")
     d, u = where.format(a="d"), where.format(a="u")
+    td, tl = _target_end_sql("d"), _target_end_sql("l")
     return (f"SELECT d.from_object FROM {schema}.undo_deleted d WHERE {d} "
-            f"UNION SELECT d.to_object FROM {schema}.undo_deleted d WHERE {d} "
+            f"UNION SELECT d.to_object FROM {schema}.undo_deleted d WHERE {d} AND {td} "
             f"UNION SELECT l.from_object FROM {schema}.undo_inserted u JOIN "
             f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u} "
             f"UNION SELECT l.to_object FROM {schema}.undo_inserted u JOIN "
-            f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u}")
+            f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u} AND {tl}")
 
 
 def record_link_ends(cur: Any, name: str, schema: str, key: Sequence[Any], *,

@@ -237,6 +237,7 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         mail = v.name == "emails"
         links = v.name in teams_file_links.SOURCES   # Teams message -> shared file view
         from operating.pg import write_stamp
+        business_comms.ensure_unit_op(write)   # the operator the view's unit rule reads
         # the write stamp shown where the table has it (the train's): the candidate watermark
         stamp = write_stamp.stamped(write, f"{src}.{v.name}")
         remade = put(write, f"{dst}.{v.name}", business_comms.view_ddl(v, src, dst, stamp=stamp),

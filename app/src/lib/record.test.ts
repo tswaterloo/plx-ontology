@@ -403,3 +403,67 @@ describe("linked documents read by what they are", () => {
     expect(t[0].subject).toBe("Invoice 106093");
   });
 });
+
+describe("Wave 5 record head polish: Lot fields, Batch quantities, inline money, and phone cleanup", () => {
+  it("surfaces Received date and Product name on Lot pages when present in facts", async () => {
+    const { recordHead } = await import("./record");
+    const lot = {
+      object_id: 'Lot:portal.fm_receipt_raw_material.lotnoqc:{"id":12503}',
+      type: "Lot",
+      label: "Lot 1009828033",
+      summary: "",
+      status: { state: "read", text: "Read", sources: [] },
+      freshness: {},
+      complete: true,
+      related: [{ object_id: "Product:portal:R-1623", type: "Product", label: "R-1623", open_url: "/object/Product/R-1623" }],
+      facts: [
+        { text: "Lot number: 1009828033", sources: [{ system: "Portal", handle: "api://p", label: "Lot", fields: { lot_number: "1009828033" } }] },
+        { text: "Product name: Citrus Fragrance Oil 464934 (CS)", sources: [{ system: "Portal", handle: "api://p", label: "Lot", fields: { product_name: "Citrus Fragrance Oil 464934 (CS)" } }] },
+        { text: "Received date: 2026-12-02", sources: [{ system: "Portal", handle: "api://p", label: "Lot", fields: { received_date: "2026-12-02" } }] },
+        { text: "Expiry date: 2028-04-20", sources: [{ system: "Portal", handle: "api://p", label: "Lot", fields: { expiry_date: "2028-04-20" } }] },
+        { text: "QC status: Quarantine", sources: [{ system: "Portal", handle: "api://p", label: "Lot", fields: { qc_status: "Quarantine" } }] },
+      ],
+    } as never;
+    const h = recordHead(lot);
+    expect(h.stats.find((s) => s.label === "Product")?.value).toBe("Citrus Fragrance Oil 464934 (CS)");
+    expect(h.stats.find((s) => s.label === "Received")?.value).toContain("2 Dec 2026");
+    expect(h.stats.find((s) => s.label === "Expires")?.value).toContain("20 Apr 2028");
+  });
+
+  it("formats Batch planned/produced quantities with commas, SalesOrder subtitle money, and trims trailing phone dots", async () => {
+    const { recordHead } = await import("./record");
+    const batch = {
+      object_id: 'Batch:portal.app_batch_record:{"id":"b1"}',
+      type: "Batch",
+      label: "BC-26329A",
+      summary: "",
+      status: { state: "read", text: "Read", sources: [] },
+      freshness: {},
+      complete: true,
+      facts: [
+        { text: "Planned quantity: 4000.00 kg", sources: [{ system: "Portal", handle: "api://b", label: "Batch", fields: { planned_quantity: "4000.00 kg" } }] },
+        { text: "Produced quantity: 3999.56 kg", sources: [{ system: "Portal", handle: "api://b", label: "Batch", fields: { produced_quantity: "3999.56 kg" } }] },
+        { text: "Status: Realized", sources: [{ system: "Portal", handle: "api://b", label: "Batch", fields: { status: "Realized" } }] },
+      ],
+    } as never;
+    const bh = recordHead(batch);
+    expect(bh.stats.find((s) => s.label === "Planned")?.value).toBe("4,000 kg");
+    expect(bh.stats.find((s) => s.label === "Produced")?.value).toBe("3,999.56 kg");
+
+    const so = {
+      object_id: 'SalesOrder:portal.sage_oe_order_header:{"orduniq":"1"}',
+      type: "SalesOrder",
+      label: "OR1000154584",
+      summary: "Customer order OR1000154584 for Northwind Trading; ordered 2026-12-02; total 1645 CAD.",
+      status: { state: "read", text: "Read", sources: [] },
+      freshness: {},
+      complete: true,
+      facts: [
+        { text: "Phone: (416) 743-1347 .", sources: [{ system: "Sage", handle: "api://s", label: "SO", fields: { phone: "(416) 743-1347 ." } }] },
+      ],
+    } as never;
+    const sh = recordHead(so);
+    expect(sh.subline).toContain("total CA$1,645.");
+    expect(sh.keyFacts.find((k) => k.label === "Phone")?.value).toBe("(416) 743-1347");
+  });
+});

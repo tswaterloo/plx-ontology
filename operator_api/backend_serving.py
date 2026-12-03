@@ -20,7 +20,7 @@ from .suggest import (
 )
 from .page_parts import shown_objects
 
-from .backend_common import UNSERVABLE_STATUSES
+from .backend_common import UNSERVABLE_STATUSES, is_unservable_page
 from .backend_pages import (
     _kept_good_model, _portable_model, _ReadByOtherCode, exclusion_set_moved
 )
@@ -323,8 +323,14 @@ class ServingMixin:
                             rows += [(len(kw_parts), *row) for row in kw_found]
                 for words, needle in iter_phrases:
                     plain_needle = needle.replace("%", "").replace("_", "")
+                    po_alts: set[str] = set()
+                    m_po = re.fullmatch(r"(?:(?:purchase\s*order|po)\s*[:#\-\s]*)?(\d{2,}[a-z0-9-]*)", needle, re.I)
+                    if m_po:
+                        bare_po = m_po.group(1).upper()
+                        po_alts.update((bare_po, f"PO{bare_po}", f"PO-{bare_po}", f"PO {bare_po}",
+                                        bare_po.lower(), f"po{bare_po.lower()}", f"po-{bare_po.lower()}"))
                     codes = sorted({needle, needle.upper(),
-                                    *raw_by_folded.get(needle, ())})
+                                    *raw_by_folded.get(needle, ()), *po_alts})
                     raw_lowers = sorted({c.lower() for c in codes})
                     p_pat = plain_needle + "%"
                     w_pat = "% " + plain_needle + "%"
@@ -651,15 +657,22 @@ class ServingMixin:
         return listed(self.data_dir)
 
     def _pg_load_stamp(self) -> Any:
-        """Over Postgres: the load state rows' count and newest write (None without one;
-        an unreadable one raises)."""
+        """Over Postgres: the load state rows' count and newest write, plus the business
+        views' newest ``built_at`` when ``biz.state`` exists (a midnight-rollover rebuild
+        moves ``biz.state`` even when ``ontology.load_state`` did not move). None without
+        one; an unreadable one raises."""
         pool = self.pg() if self.pg_dsn else None
         if pool is None:
             return None
+        from operating.pg import business_views as bv
         with pool.connection() as conn:
             row = conn.execute("SELECT count(*), max(updated_at) FROM ontology.load_state"
                                ).fetchone()
-        return (int(row[0]), str(row[1]))
+            biz_built = None
+            if conn.execute("SELECT to_regclass(%s)", (f"{bv.SCHEMA}.state",)).fetchone()[0]:
+                biz_built = conn.execute(
+                    f"SELECT max(built_at) FROM {bv.SCHEMA}.state").fetchone()[0]
+        return (int(row[0]), str(row[1]), str(biz_built) if biz_built is not None else "")
 
     def _inputs_of(self, reader: Reader, inputs_of: Optional[Callable[[], Any]] = None,
                    screen: Any = None) -> Any:
@@ -819,7 +832,8 @@ class ServingMixin:
         if not (isinstance(value, tuple) and len(value) == 4
                 and isinstance(value[0], float) and isinstance(value[2], tuple)
                 and hasattr(value[1], "model_copy")
-                and getattr(value[1], "stale_since", None) is None):
+                and getattr(value[1], "stale_since", None) is None
+                and not is_unservable_page(value[1])):
             return None   # not a kept page of this shape: never served
         held = value[:3]
         if value[3] != store.code:
@@ -855,8 +869,7 @@ class ServingMixin:
             return   # never a page served stale (or one still being read) kept as fresh
         if cancelled():
             return   # read for a request dropped meanwhile: it may have stopped early
-        status = getattr(value, "status", None)   # a record page's is an ObjectStatus
-        if isinstance(status, str) and status in UNSERVABLE_STATUSES:
+        if is_unservable_page(value):
             return   # API-012: a page that could not be read is no last good page
         store = getattr(getattr(self, "page_cache", None), "store", None)
         from .backend_pages import same_access

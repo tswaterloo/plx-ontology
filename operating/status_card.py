@@ -379,7 +379,7 @@ class _Card:
                 self.unknown(f"Whether there is a {label.lower()} depends on evidence outside "
                              f"your access; {_and(who_words([stage['owner_role']]))} can "
                              "check it.")
-            elif seen and reasons <= UNDECIDED_STATUS:
+            elif seen and (reasons & UNDECIDED_STATUS) and reasons <= (UNDECIDED_STATUS | {"staging_root"}):
                 # its record is held but its status word decides nothing (an unmapped PO
                 # header word, or any status stage's unread word): not established, never
                 # absent. The later steps still read

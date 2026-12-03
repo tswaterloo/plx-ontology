@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from ontology import tmp_root
-from operating import handle_aliases, host_peers, open_refs, tool_results
+from operating import handle_aliases, host_peers, model_view, open_refs, tool_results
 from operating.handle_aliases import Aliases
 from operating.agent_environment import agent_environment
 from operating.answer_contract import (ACTION_TOOL, ANSWER_FORMAT, ANSWERABILITY, _JSON_FENCE,
@@ -318,54 +318,15 @@ def allowed_tools(catalog: Sequence[Mapping[str, Any]], *, case_tools: bool = Fa
 GATE_REFUSAL = "tool_not_allowed"
 
 
-# The helper hosts one session may run beside its own (``operating.host_peers``), and how
-# long past a tool's own limit (``call_limits``) the gate waits for a call before it
-# answers the agent itself that the call timed out (a helper still serving it is stopped).
-HOST_HELPERS = 2
+from operating.agent_session_hosts import (  # noqa: F401 - re-exported
+    HOST_HELPER_STARTS, HOST_HELPERS, HOST_HELPERS_MOST, HOST_HELPERS_MOST_ENV, HOST_RSS_CAP_ENV,
+    HOST_RSS_CAP_MB, HostPool, PrereadJob, _Peer, _read_key, host_helpers_most, host_rss_cap_mb,
+    over_rss_cap, process_rss_mb)
+# how long past a tool's own limit (``call_limits``) the gate waits for a call before it
+# answers the agent itself that the call timed out (a helper still serving it is stopped)
 POOL_GRACE_SECONDS = 15.0
-# How many helpers one session may start in all (one stopped is replaced, up to this).
-HOST_HELPER_STARTS = 4
-# A host child (an idle helper, a spare not yet taken) whose resident memory is above this
-# many MB is stopped instead of serving again (GA-F10): an idle helper is replaced by a
-# fresh one (within ``HOST_HELPER_STARTS``), a spare is never taken (its session starts
-# its own host). A host holds ~164 MB once the SharePoint index is shared per box (was
-# ~981 MB with a copy in every host); one past this has grown in serving, not started big.
-# ``HOST_RSS_CAP_ENV`` sets it (0: off). A session's primary is never stopped for it: it
-# holds the session's state.
-HOST_RSS_CAP_MB = 1024.0
-HOST_RSS_CAP_ENV = "PLX_HOST_RSS_CAP_MB"
 
 
-def host_rss_cap_mb(environ: Mapping[str, str] | None = None) -> float | None:
-    """The RSS cap in MB (``HOST_RSS_CAP_ENV``, else ``HOST_RSS_CAP_MB``); None: off."""
-    raw = (os.environ if environ is None else environ).get(HOST_RSS_CAP_ENV)
-    try:
-        cap = HOST_RSS_CAP_MB if raw is None or not raw.strip() else float(raw)
-    except ValueError:
-        cap = HOST_RSS_CAP_MB
-    return cap if cap > 0 else None
-
-
-def process_rss_mb(pid: int) -> float | None:
-    """A process's resident memory in MB (``/proc/<pid>/status`` VmRSS); None when it
-    cannot be read (gone, or no /proc)."""
-    try:
-        with open(f"/proc/{int(pid)}/status", encoding="ascii", errors="replace") as status:
-            for line in status:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024.0
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
-
-
-def over_rss_cap(pid: int, cap_mb: float | None,
-                 rss: Callable[[int], float | None] = process_rss_mb) -> float | None:
-    """The process's RSS in MB when it is above ``cap_mb``, else None."""
-    if cap_mb is None:
-        return None
-    held = rss(pid)
-    return held if held is not None and held > cap_mb else None
 _SET_HANDLE = re.compile(r"(?:set:[A-Za-z0-9_-]{16,}|sql://[0-9a-f]{20})")
 OPEN_TOOL = "plx.open"   # its ``citation`` may be a short ref (``open_refs``)
 OPEN_REF_TOOLS = frozenset({OPEN_TOOL, "plx.read_document"})
@@ -407,70 +368,6 @@ def repeated_result(result: Mapping[str, Any]) -> dict[str, Any]:
         told = {}
     return {"content": [{"type": "text", "text": call_limits.repeated_timeout_text(
         told.get("tool"), told.get("limit_seconds"))}], "isError": True}
-
-
-class _Peer:
-    """One host process of a session as the gate writes to it: in a pooled session every
-    line goes through one writer thread (a host busy in a long call never blocks the gate
-    on a full pipe), else straight to its stdin as before; ``open``: its requests not yet
-    answered (request key -> started (monotonic), tool name)."""
-
-    def __init__(self, child: "subprocess.Popen", role: str, *, queued: bool) -> None:
-        import queue
-        import threading
-        self.child, self.role = child, role
-        self.lock = threading.Lock()
-        self.open: dict[str, tuple[float, Any]] = {}
-        self.dead = False
-        self._queue: "queue.Queue[str | None] | None" = queue.Queue() if queued else None
-        if self._queue is not None:
-            threading.Thread(target=self._write, daemon=True).start()
-
-    def _write(self) -> None:
-        while True:
-            line = self._queue.get()
-            if line is None:
-                return
-            try:
-                self.child.stdin.write(line)
-                self.child.stdin.flush()
-            except (OSError, ValueError):
-                self.dead = True
-
-    def send(self, message: Mapping[str, Any]) -> None:
-        line = json.dumps(message) + "\n"
-        if self._queue is not None:
-            if self.dead:
-                raise OSError("host_stopped")
-            self._queue.put(line)
-            return
-        with self.lock:
-            self.child.stdin.write(line)
-            self.child.stdin.flush()
-
-    def close(self) -> None:
-        """End its input once every line sent before is written."""
-        if self._queue is not None:
-            self._queue.put(None)
-
-    def alive(self) -> bool:
-        return not self.dead and self.child.poll() is None
-
-
-@dataclass
-class HostPool:
-    """The helper hosts a session's gate may start (``operating.host_peers``): ``start``
-    starts one (the session's server command, a fresh ticket of the same reader, the
-    helper role); ``pooled``: the read-only evidence tools a helper may serve; ``key``:
-    the primary's import key; ``most``: helpers running at once; ``rss_cap_mb``: an idle
-    helper above it is stopped and replaced (``HOST_RSS_CAP_MB``; None: off); ``rss``:
-    reads a process's RSS in MB."""
-    start: Callable[[], "subprocess.Popen"]
-    pooled: frozenset
-    key: str
-    most: int = HOST_HELPERS
-    rss_cap_mb: float | None = field(default_factory=host_rss_cap_mb)
-    rss: Callable[[int], float | None] = process_rss_mb
 
 
 def _host_process(server: Sequence[str], env: Mapping[str, str] | None, cwd: str | None, *,
@@ -724,7 +621,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                on_ready: Callable[[Callable[..., Any] | None], None] | None = None,
                preread_lookup: Callable[[str, Any], "tuple[threading.Event, Callable[[], Any]] | None"] | None = None,
                loop_guard: "ReadLoopGuard | bool | None" = None,
-               refs: "dict[str, str] | None" = None) -> int:
+               refs: "dict[str, str] | None" = None,
+               view: "model_view.ModelView | None" = None) -> int:
     """The tool gate: relay MCP stdio between a client (the agent) and ``server`` (the case
     host), listing only ``allowed`` tools and refusing a ``tools/call`` of any other name
     with a tool error, never forwarded; each refusal appends its tool name to ``log``. A
@@ -799,6 +697,14 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     helpers: list[_Peer] = []
     owners: dict[str, _Peer] = {}      # result set handle -> the host holding it
     abandoned: set[str] = set()        # calls the gate answered timed out itself
+    # pooled calls that found every host busy: they wait HERE, in arrival order, and each
+    # goes to the first host that comes free (``dispatch``/``drain``). Bound to a busy
+    # host's own line instead, a call waited for every call queued before it on that host
+    # however many others were idle (12-02: a 2 s search waited 34 s behind one slow
+    # statement while two hosts sat idle).
+    import collections
+    held: "collections.deque[dict[str, Any]]" = collections.deque()
+    assigning = threading.RLock()      # which host serves a call: decided under this one
     started = [0]                      # helpers started (``HOST_HELPER_STARTS``)
     finished = threading.Event()
     lock, listing, calls = threading.Lock(), set(), set()
@@ -816,6 +722,10 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     # a short ref the results showed -> its handle; ``refs``: the caller's own map, so what the
     # session wrote by ref can be kept as full handles after it ends (``HostGate.refs``)
     refs = refs if refs is not None else {}
+    # what the model is shown of each tool result (``model_view``): a compact copy, the
+    # whole result kept by ``view`` for the run (``HostGate.view``, ``_turn_record``);
+    # None (a gate whose run nobody restores): every result as the host sent it
+    tool_of: dict[str, str] = {}       # the client's tools/call -> its tool's name
     names: dict[str, str] = {}         # the client's forwarded call -> its tool's name
     call_args: dict[str, Any] = {}     # the client's forwarded call -> its arguments
     guard_loop: ReadLoopGuard | None = (
@@ -830,10 +740,17 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             out.write(json.dumps({**entry, "at": time.time()}) + "\n")
 
     def emit(message: Mapping[str, Any]) -> None:
+        shown = message
+        if "id" in message and "method" not in message \
+                and isinstance(message.get("result"), Mapping):
+            with lock:
+                tool = tool_of.pop(json.dumps(message.get("id")), None)
+            if tool is not None and view is not None:
+                shown = {**message, "result": view.result(tool, message["result"])}
         with lock:
             if not gone.is_set():
                 try:
-                    outbound.write(json.dumps(message) + "\n")
+                    outbound.write(json.dumps(shown) + "\n")
                     outbound.flush()
                 except (OSError, ValueError):
                     gone.set()
@@ -877,15 +794,21 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 # its calls still open are answered, never left waiting
                 for key in list(peer.open):
                     peer.open.pop(key, None)
-                    if key in calls and key not in abandoned:
+                    if key in asked:
+                        asked[key][0].set()
+                    elif key in calls and key not in abandoned:
                         answer_error(json.loads(key), PEER_GONE,
                                      "The host serving this call stopped; make the call "
                                      "again.")
+                if held:
+                    drain()   # the calls held for a free host go to another one
 
     def deliver(peer: _Peer, message: dict[str, Any]) -> None:
         key = json.dumps(message.get("id"))
         if "id" in message and "method" not in message:
             peer.open.pop(key, None)
+            if held:
+                drain()   # the host that answered (or another one) takes a held call
             if peer is not primary and key == json.dumps(HELPER_INIT_ID):
                 return
         result = message.get("result")
@@ -995,8 +918,22 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         emit(message)
 
     def answer_local(ident: Any, tool: "LocalTool", arguments: Any) -> None:
+        tool_name = str(tool.spec.get("name") or "")
+        args = dict(arguments) if isinstance(arguments, Mapping) else {}
+        if preread_lookup is not None and not getattr(tool, "sees_results", False):
+            in_flight = preread_lookup(tool_name, args)
+            if in_flight is not None:
+                done_ev, get_raw = in_flight
+                done_ev.wait(PREFETCH_CALL_SECONDS)
+                raw_hit = get_raw()
+                if isinstance(raw_hit, dict) and not raw_hit.get("isError"):
+                    with lock:
+                        open_refs.learn(json.dumps(raw_hit), refs)
+                    emit({"jsonrpc": "2.0", "id": ident, "result": json.loads(json.dumps(raw_hit))})
+                    with lock:
+                        local_open.discard(json.dumps(ident))
+                    return
         try:
-            args = dict(arguments) if isinstance(arguments, Mapping) else {}
             if getattr(tool, "sees_results", False):
                 with lock:
                     so_far = list(seen)
@@ -1011,11 +948,13 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             # said where it broke (no silent failure): the tool, the type and the frames
             # (file, line, function), never the message, which can carry a record's value
             logging.getLogger("operating.agent_session").warning(json.dumps({
-                "local_tool_failed": str(tool.spec.get("name") or ""),
+                "local_tool_failed": tool_name,
                 "kind": type(error).__name__, "frames": failure_frames(error)}))
         mcp_result: dict[str, Any] = {"content": content, "isError": failed}
+        if not failed:
+            with lock:
+                open_refs.learn(json.dumps(mcp_result), refs)
         if guard_loop is not None and not failed:
-            tool_name = str(tool.spec.get("name") or "")
             nudge = guard_loop.observe(tool_name, args, mcp_result)
             if nudge:
                 mcp_result = inject_nudge(mcp_result, nudge)
@@ -1029,24 +968,36 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     def ask(name: str, arguments: Mapping[str, Any], seconds: float) -> Any:
         if name not in allowed or child.poll() is not None:
             return None
-        with lock:
-            ident = f"plx-host-{len(asked) + 1}"
-            key = json.dumps(ident)
-            asked[key] = [threading.Event(), None]
-            primary.open[key] = (time.monotonic(), name)
+        params = {"name": name, "arguments": dict(arguments)}
+        with assigning:
+            target = route(params) if pool is not None else primary
+            with lock:
+                ident = f"plx-host-{len(asked) + 1}"
+                key = json.dumps(ident)
+                asked[key] = [threading.Event(), None]
+                target.open[key] = (time.monotonic(), name)
         note({"event": "start", "id": ident, "name": name, "arguments": dict(arguments)})
+        msg = {"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": params}
         try:
-            send({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
-                  "params": {"name": name, "arguments": dict(arguments)}})
+            target.send(msg)
         except (OSError, ValueError):
-            return None
+            target.open.pop(key, None)
+            if target is primary:
+                return None
+            target.dead = True
+            primary.open[key] = (time.monotonic(), name)
+            try:
+                primary.send(msg)
+            except (OSError, ValueError):
+                primary.open.pop(key, None)
+                return None
         return asked[key][1] if asked[key][0].wait(seconds) else None
 
     def start_helper() -> _Peer | None:
         # A helper of the same reader, initialized before its first call (lines are
         # served in order, so the call waits for nothing but the helper's start-up).
         from operating.mcp_server_evidence import PROTOCOL_VERSION
-        if started[0] >= HOST_HELPER_STARTS or finished.is_set():
+        if started[0] >= max(HOST_HELPER_STARTS, pool.most + 2) or finished.is_set():
             return None
         started[0] += 1
         try:
@@ -1064,16 +1015,20 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                          daemon=True).start()
         return helper
 
-    def route(params: Mapping[str, Any]) -> _Peer:
-        """The host to serve one client tools/call (``pool``)."""
+    def route(params: Mapping[str, Any], hold: bool = False,
+              waiting_calls: int = 1) -> "_Peer | None":
+        """The host to serve one client tools/call (``pool``); with ``hold``, None when
+        the call is pooled and every host it may go to is busy (it then waits in
+        ``held`` for the first one free, never in a busy host's line)."""
         recycled: list[float] = []   # RSS (MB) of idle helpers stopped over the cap
         try:
-            return choose(params, recycled)
+            return choose(params, recycled, hold, waiting_calls)
         finally:
             for grown in recycled:   # noted once the lock is released
                 note({"event": "helper_recycled", "rss_mb": grown})
 
-    def choose(params: Mapping[str, Any], recycled: list[float]) -> _Peer:
+    def choose(params: Mapping[str, Any], recycled: list[float],
+               hold: bool = False, waiting_calls: int = 1) -> "_Peer | None":
         if pool is None or params.get("name") not in pool.pooled:
             return primary
         with lock:
@@ -1099,15 +1054,66 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                     _kill_group(helper.child)
                     recycled.append(round(grown, 1))
             live = [helper for helper in helpers if helper.alive()]
-            idle = next((helper for helper in live
-                         if not set(helper.open) - {json.dumps(HELPER_INIT_ID)}), None)
+            # held calls go only to a host ready now: one still starting takes its call
+            # when its start-up is answered (``drain``), unless another came free first
+            idle = next((helper for helper in live if not (
+                helper.open if hold else set(helper.open) - {json.dumps(HELPER_INIT_ID)})),
+                None)
             if idle is not None:
                 return idle
-            if len(live) < pool.most:
+            # held: one helper starting per call waiting, never more (a call whose host
+            # is about to be ready starts no other)
+            starting = sum(1 for helper in live if json.dumps(HELPER_INIT_ID) in helper.open)
+            if len(live) < pool.most and (not hold or starting < waiting_calls):
                 helper = start_helper()
                 if helper is not None:
-                    return helper
+                    return None if hold else helper
+            if hold:
+                return None
             return min([primary, *live], key=lambda peer: len(peer.open))
+
+    def dispatch(message: dict[str, Any], params: Mapping[str, Any]) -> None:
+        """One client tools/call sent to its host (``route``), or held until a host is
+        free when every host it may go to is busy (``held``, in arrival order)."""
+        key = json.dumps(message["id"])
+        with assigning:
+            if held and pool is not None and params.get("name") in pool.pooled:
+                held.append(message)   # those held before it go first
+                drain()
+                return
+            target = route(params, hold=True, waiting_calls=1)
+            if target is None:
+                held.append(message)
+                return
+            sent(target, message, key, params)
+
+    def sent(target: _Peer, message: dict[str, Any], key: str,
+             params: Mapping[str, Any]) -> None:
+        # under ``assigning``: the call is the host's from now (its limit counts from here)
+        target.open[key] = (time.monotonic(), params.get("name"))
+        try:
+            target.send(message)
+        except (OSError, ValueError):
+            if target is primary:
+                raise
+            target.dead = True
+            target.open.pop(key, None)
+            primary.open[key] = (time.monotonic(), params.get("name"))
+            send(message)
+
+    def drain() -> None:
+        """Each held call, oldest first, to a host free now; stops at the first that
+        still finds none (the next answer or a stopped helper drains again)."""
+        with assigning:
+            while held:
+                message = held[0]
+                params = message.get("params") or {}
+                target = route(params, hold=True, waiting_calls=len(held))
+                if target is None:
+                    return
+                held.popleft()
+                note({"event": "dispatched", "id": message.get("id")})
+                sent(target, message, json.dumps(message["id"]), params)
 
     def watch() -> None:
         # A call past its tool's limit and the grace is answered timed out here, so the
@@ -1191,6 +1197,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             message = {**message, "params": params}
         if message.get("method") == "tools/call" and "id" in message:
             calls.add(json.dumps(message["id"]))
+            with lock:
+                tool_of[json.dumps(message["id"])] = str(params.get("name"))
             note({"event": "start", "id": message["id"], "name": params.get("name"),
                   "arguments": params.get("arguments")})
             if params.get("name") not in local:
@@ -1276,11 +1284,9 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                             deliver(primary, {"jsonrpc": "2.0", "id": msg["id"],
                                               "result": json.loads(json.dumps(raw_hit))})
                             return
-                        target_p = route(p)
                         with lock:
                             waiting.add(json.dumps(msg["id"]))
-                        target_p.open[json.dumps(msg["id"])] = (time.monotonic(), p.get("name"))
-                        target_p.send(msg)
+                        dispatch(msg, p)
                     threading.Thread(target=_join_preread, daemon=True).start()
                     continue
         if message.get("method") == "tools/call" and budget is not None and budget.active:
@@ -1312,10 +1318,13 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 waiting.add(json.dumps(message["id"]))
                 if aliases is not None and message.get("method") == "tools/call":
                     aliased.add(json.dumps(message["id"]))
-        target = route(params) if message.get("method") == "tools/call" else primary
         if cache_key is not None:
             with lock:
                 keeping[json.dumps(message["id"])] = cache_key
+        if message.get("method") == "tools/call" and "id" in message and pool is not None:
+            dispatch(message, params)
+            continue
+        target = route(params) if message.get("method") == "tools/call" else primary
         if "id" in message and "method" in message:
             target.open[json.dumps(message["id"])] = (
                 time.monotonic(), params.get("name")
@@ -1838,102 +1847,6 @@ def _client_bound(allowed: Iterable[str]) -> bool:
     return any(name in bound for name in allowed)
 
 
-class PrereadJob:
-    """In-flight background pre-reads for one turn (Ask spec 19 S2): started alongside
-    the model's first turn so fast reads enter the prompt directly while slower reads
-    continue concurrently and are joined by ``serve_gate`` if the model calls them."""
-
-    def __init__(self, reads: Sequence[tuple[str, Mapping[str, Any]]],
-                 cancel: Any = None) -> None:
-        self._lock = threading.Lock()
-        self._reads: list[tuple[str, dict[str, Any], str]] = [
-            (name, dict(args), _read_key(name, args)) for name, args in reads]
-        self._events: dict[str, dict[str, Any]] = {}
-        self._raw: dict[str, dict[str, Any]] = {}
-        self._failed: dict[str, str] = {}
-        self._skipped: dict[str, str] = {}
-        self._done_key: dict[str, threading.Event] = {
-            key: threading.Event() for _, _, key in self._reads}
-        self._done_all = threading.Event()
-        self._cancel = cancel
-
-    def record_ok(self, key: str, event: dict[str, Any], raw: Mapping[str, Any]) -> None:
-        with self._lock:
-            self._events[key] = event
-            self._raw[key] = dict(raw)
-        ev = self._done_key.get(key)
-        if ev is not None:
-            ev.set()
-
-    def record_fail(self, key: str, why: str) -> None:
-        with self._lock:
-            self._failed[key] = why
-        ev = self._done_key.get(key)
-        if ev is not None:
-            ev.set()
-
-    def record_skip(self, key: str, why: str) -> None:
-        with self._lock:
-            self._skipped[key] = why
-        ev = self._done_key.get(key)
-        if ev is not None:
-            ev.set()
-
-    def finish(self) -> None:
-        for ev in self._done_key.values():
-            ev.set()
-        self._done_all.set()
-
-    def lookup(self, name: str, arguments: Any
-               ) -> tuple[threading.Event, Callable[[], Any]] | None:
-        key = _read_key(name, arguments if isinstance(arguments, Mapping) else {})
-        ev = self._done_key.get(key)
-        if ev is None:
-            return None
-
-        def _get() -> Any:
-            with self._lock:
-                return self._raw.get(key)
-        return ev, _get
-
-    def wait(self, seconds: float, cancel: Any = None) -> bool:
-        """Wait up to ``seconds`` for all pre-reads to finish, waking immediately when
-        ``cancel`` is set. Returns True if all finished."""
-        stop = cancel or self._cancel
-        if seconds <= 0:
-            return self._done_all.is_set()
-        ends = time.monotonic() + seconds
-        while not self._done_all.is_set():
-            if stop is not None and stop.is_set():
-                return False
-            left = ends - time.monotonic()
-            if left <= 0:
-                return False
-            self._done_all.wait(min(0.02, left))
-        return True
-
-    def snapshot(self) -> tuple[list[dict[str, Any]],
-                                list[tuple[str, dict[str, Any], str]],
-                                list[tuple[str, dict[str, Any], str]]]:
-        """(completed valid events, failed (name, args, why), skipped/in-flight (name, args, why))."""
-        with self._lock:
-            events: list[dict[str, Any]] = []
-            failed: list[tuple[str, dict[str, Any], str]] = []
-            skipped: list[tuple[str, dict[str, Any], str]] = []
-            for name, args, key in self._reads:
-                if key in self._events:
-                    events.append(dict(self._events[key]))
-                elif key in self._failed:
-                    failed.append((name, dict(args), self._failed[key]))
-                elif key in self._skipped:
-                    skipped.append((name, dict(args), self._skipped[key]))
-                else:
-                    skipped.append((name, dict(args),
-                                    "still running in background (call directly if needed; "
-                                    "the host will reuse the in-flight read)"))
-            return events, failed, skipped
-
-
 class HostGate:
     """The tool gate (``serve_gate``) served by the host process itself, in front of the
     host's MCP server, for one agent session: the session's Claude Code reaches it through
@@ -1990,6 +1903,9 @@ class HostGate:
         # learns them from the results as the host sent them, before any client cut them):
         # the run carries them (``_turn_record``) so a caller resolves what the session wrote
         self.refs: dict[str, str] = {}
+        # the whole results whose model copy was shortened (``model_view``): the run gets
+        # them back (``_turn_record``), so every reader of it reads what the tools returned
+        self.view = model_view.ModelView()
         self.inbound, self.outbound = Path(work) / "gate.in", Path(work) / "gate.out"
         os.mkfifo(self.inbound, 0o600)
         os.mkfifo(self.outbound, 0o600)
@@ -2120,7 +2036,8 @@ class HostGate:
                        early=early, pool=self.pool, question=self.question,
                        entities=self.entities, local=self.local,
                        on_ready=self._set_live_ask,
-                       preread_lookup=self._lookup_preread, refs=self.refs)
+                       preread_lookup=self._lookup_preread, refs=self.refs,
+                       view=self.view)
         finally:
             self._set_live_ask(None)
             for stream in (inbound, outbound):
@@ -2148,13 +2065,26 @@ class HostGate:
         with self._preread_lock:
             self._active_preread = None
 
+    def _call_local(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+        tool = self.local.get(name)
+        if tool is None or getattr(tool, "sees_results", False):
+            return None
+        try:
+            return {"content": _local_content(tool.call(dict(arguments))), "isError": False}
+        except Exception as err:  # noqa: BLE001 - type only, never a value
+            logging.getLogger("operating.agent_session").warning(json.dumps({
+                "preread_local_failed": name, "kind": type(err).__name__}))
+            return {"content": [{"type": "text", "text": json.dumps(
+                {"ok": False, "error": "local_tool_failed", "kind": type(err).__name__})}],
+                "isError": True}
+
     def start_reads(self, reads: Sequence[tuple[str, Mapping[str, Any]]], *,
                     cancel: Any = None,
                     seconds: float = PREFETCH_CALL_SECONDS) -> PrereadJob:
         """Start deterministic pre-reads in the background on this session's reader host.
-        Releases the EarlyStart/serve_gate handover lock between reads, checks ``cancel``
-        before each read, records failures and skips explicitly, and registers the job so
-        ``serve_gate`` joins any read still in flight when the model calls it."""
+        Runs local tools and pooled host reads concurrently while keeping single-host /
+        EarlyStart host reads in priority order, learns short refs, and registers the job
+        so ``serve_gate`` joins any read still in flight when the model calls it."""
         job = PrereadJob(reads, cancel=cancel)
         with self._preread_lock:
             self._active_preread = job
@@ -2164,23 +2094,29 @@ class HostGate:
                 job.record_skip(key, "skipped (tool not allowed in this session)")
                 return
             began = time.monotonic()
-            reply = None
-            with self._handover:
-                if not self._handed_over and self._early is not None:
-                    self._early.done.wait(max(0.1, left))
-                    if self._early.init_result is not None:
-                        reply = self._early.request(name, arguments,
-                                                    min(PREFETCH_CALL_SECONDS, left))
-            if reply is None:
-                if self._live_ready.wait(min(5.0, max(0.1, left))):
+            raw: Any = None
+            if name in self.local:
+                raw = self._call_local(name, arguments)
+            else:
+                reply = None
+                with self._handover:
+                    if not self._handed_over and self._early is not None:
+                        self._early.done.wait(max(0.1, left))
+                        if self._early.init_result is not None:
+                            reply = self._early.request(name, arguments,
+                                                        min(PREFETCH_CALL_SECONDS, left))
+                if reply is None and self._live_ready.wait(min(5.0, max(0.1, left))):
                     ask_fn = self._live_ask
                     if ask_fn is not None:
                         reply = ask_fn(name, arguments, min(PREFETCH_CALL_SECONDS, left))
+                raw = reply.get("result") if isinstance(reply, Mapping) else None
             elapsed = round((time.monotonic() - began) * 1000)
-            raw = reply.get("result") if isinstance(reply, Mapping) else None
             if not isinstance(raw, Mapping):
                 job.record_fail(key, "no response from host")
                 return
+            if not raw.get("isError"):
+                with self._preread_lock:
+                    open_refs.learn(json.dumps(raw), self.refs)
             shown = raw if self.aliases is None else \
                 handle_aliases.shorten_result(self.aliases, raw)
             entry = {"name": name, "arguments": dict(arguments), "quiet": False,
@@ -2198,22 +2134,39 @@ class HostGate:
                 return
             job.record_ok(key, ev, raw)
 
-        def _worker() -> None:
+        def _run_batch(items: Sequence[tuple[str, dict[str, Any], str]], ends: float) -> None:
+            for name, args, key in items:
+                if cancel is not None and cancel.is_set():
+                    job.record_skip(key, "skipped (cancelled)")
+                    continue
+                left = ends - time.monotonic()
+                if left <= 0:
+                    job.record_skip(key, "skipped (pre-read time budget elapsed)")
+                    continue
+                _one(name, args, key, left)
+
+        def _coordinator() -> None:
             ends = time.monotonic() + max(seconds, 0.1)
+            parallel_host = self._handed_over and self.pool is not None
+            host_serial: list[tuple[str, dict[str, Any], str]] = []
+            threads: list[threading.Thread] = []
             try:
-                for name, args, key in job._reads:
-                    if cancel is not None and cancel.is_set():
-                        job.record_skip(key, "skipped (cancelled)")
-                        continue
-                    left = ends - time.monotonic()
-                    if left <= 0:
-                        job.record_skip(key, "skipped (pre-read time budget elapsed)")
-                        continue
-                    _one(name, args, key, left)
+                for item in job._reads:
+                    if item[0] in self.local or parallel_host:
+                        t = threading.Thread(target=_run_batch, args=([item], ends),
+                                             daemon=True, name="ask-preread-item")
+                        t.start()
+                        threads.append(t)
+                    else:
+                        host_serial.append(item)
+                if host_serial:
+                    _run_batch(host_serial, ends)
+                for t in threads:
+                    t.join()
             finally:
                 job.finish()
 
-        threading.Thread(target=_worker, daemon=True, name="ask-preread").start()
+        threading.Thread(target=_coordinator, daemon=True, name="ask-preread").start()
         return job
 
     def run_reads(self, reads: Sequence[tuple[str, Mapping[str, Any]]], *,
@@ -2231,11 +2184,17 @@ class HostGate:
         if left <= 0:
             return
         began = time.monotonic()
-        reply = ask(name, arguments, min(PREFETCH_CALL_SECONDS, left))
+        if name in self.local:
+            raw = self._call_local(name, arguments)
+        else:
+            reply = ask(name, arguments, min(PREFETCH_CALL_SECONDS, left))
+            raw = reply.get("result") if isinstance(reply, Mapping) else None
         self.prefetch_ms.append((name, round((time.monotonic() - began) * 1000)))
-        raw = reply.get("result") if isinstance(reply, Mapping) else None
         if not isinstance(raw, Mapping):
             return
+        if not raw.get("isError"):
+            with self._preread_lock:
+                open_refs.learn(json.dumps(raw), self.refs)
         shown = raw if self.aliases is None else \
             handle_aliases.shorten_result(self.aliases, raw)
         # the call as the session is shown it: a handle a follow-up read names, aliased
@@ -3366,6 +3325,15 @@ class ClaudeCodeAgent:
         refs = getattr(gate, "refs", None)
         if isinstance(refs, dict) and refs:
             run.agent["refs"] = dict(refs)
+        # the results the model was shown shortened, back whole (``model_view``)
+        view = getattr(gate, "view", None)
+        if isinstance(view, model_view.ModelView):
+            run.usage["model_view"] = view.stats()   # the session so far, every turn
+            missed = model_view.restore(run.events, view.whole, _bounded)
+            if missed:
+                run.agent[model_view.RESTORE_MISSED] = missed
+                logging.getLogger("operating.agent_session").warning(
+                    "model view: %d shortened results no longer kept whole", missed)
         # Where the session's time went (milliseconds; tool names only): the first reads,
         # when the task reached the session, and each call the session made.
         run.agent["timing"] = {**(run.agent.get("timing") or {}),
@@ -3472,7 +3440,8 @@ class ClaudeCodeAgent:
             cwd = None if server.get("cwd") is None else str(server.get("cwd"))
             return _host_process([server["command"], *server.get("args", [])], env, cwd,
                                  own_group=True)
-        return HostPool(start, pooled, secrets.token_hex(32), most=self.helpers)
+        return HostPool(start, pooled, secrets.token_hex(32),
+                        most=host_helpers_most(self.helpers))
 
     def _server_env(self, server: Mapping[str, Any], deadline_file: Path | None
                     ) -> dict[str, str]:
@@ -3756,10 +3725,6 @@ def told_reads(text: str) -> list[tuple[str, dict[str, Any]]]:
         if len(out) >= MAX_TOLD_READS:
             break
     return out
-
-
-def _read_key(name: str, arguments: Mapping[str, Any]) -> str:
-    return json.dumps([name, dict(arguments)], sort_keys=True, default=str)
 
 
 def _prefetched_event(read: Mapping[str, Any]) -> dict[str, Any]:

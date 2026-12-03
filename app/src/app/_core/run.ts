@@ -359,6 +359,11 @@ const GENERIC_ACTION_LABELS = new Set([
   "approve",
   "answer",
   "do",
+  "do it",
+  "enter it",
+  "enter it in the system",
+  "write to them",
+  "forward it",
   "close",
 ]);
 
@@ -371,15 +376,16 @@ export const nextStep = (i: HomeNeedItem) => {
   if (label && !GENERIC_ACTION_LABELS.has(label.toLowerCase()) && !/^waiting\b/i.test(label)) {
     return label;
   }
-  return i.kind === "waiting"
-    ? `Nudge ${i.person ?? "them"}`
-    : i.object_type === "Customer"
-      ? "Draft a check-in"
-      : i.object_type === "Batch"
-        ? "Find what is holding it"
-        : i.kind === "reply"
-          ? "Draft the reply"
-          : "Hand to Assist";
+  const who = (i.person ?? "").trim();
+  const shortWho = who && !who.includes("@") && who.length <= 24 ? who : "";
+  if (i.kind === "waiting") return shortWho ? `Follow up with ${shortWho}` : "Send follow-up";
+  if (i.object_type === "Customer") return "Draft a check-in";
+  if (i.object_type === "Batch") return "Find what is holding it";
+  if (i.kind === "reply") return shortWho ? `Reply to ${shortWho}` : "Reply to message";
+  if (i.kind === "approve") return "Approve request";
+  if (i.kind === "late_po") return "Follow up on PO";
+  if (i.kind === "task") return shortWho ? `Confirm with ${shortWho}` : "Review task";
+  return "Review item";
 };
 
 export function useNeedActions(

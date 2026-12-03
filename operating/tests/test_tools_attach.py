@@ -229,7 +229,7 @@ class ToolsAttachTests(unittest.TestCase):
 
 class AskRefusalTests(unittest.TestCase):
     def test_an_ask_whose_tools_never_attach_is_busy_not_answered(self):
-        from operator_api import agent_ask, errors
+        from operator_api import agent_ask, errors, simple_ask
 
         class Agent:
             def run(self, prompt, host):
@@ -242,7 +242,7 @@ class AskRefusalTests(unittest.TestCase):
         ask = agent_ask.AgentAsk(host_for=lambda session: Host(),
                                  agent_for=lambda on_line: Agent())
         with self.assertRaises(errors.UserFacing) as raised:
-            ask.run(object(), "which orders are late?", lambda *a: None)
+            simple_ask.run(ask, object(), "which orders are late?")
         self.assertIs(raised.exception, errors.ASK_TOOLS_STARTING)
         self.assertEqual((raised.exception.code, raised.exception.status), ("busy", 503))
 

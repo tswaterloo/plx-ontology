@@ -50,6 +50,9 @@ ALLOWED_MODULES = frozenset({
     # Deferred mail attachments through the GET-only Graph mail reader; its JSON $batch
     # bodies carry GETs only (live_source_guard.check_batch_body); counts only.
     "integrations.attach_fetch",
+    # Outlook REST-id translation (translateExchangeIds, restImmutableEntryId -> restId,
+    # changes nothing) into the local mail-links sidecar; counts and seconds only.
+    "integrations.mail_links",
     "operating.sharepoint_originals",
     # Ingestion (GET only) and one purchase-order case opened offline through the generic
     # tools, then the oracle's own GET-only read of the same purchase order (evals/oracle via

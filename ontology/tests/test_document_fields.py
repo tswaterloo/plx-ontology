@@ -1405,10 +1405,19 @@ class PageCapReadersTests(unittest.TestCase):
             [f"Line item filler {n}"] for n in range(2, 251)]
         pages[229] = ["Required date: 2026-10-20"]   # page 230: past the bound
         cls.pages, cls.big = pages, pdf(pages)
+        from integrations import document_understanding as _du
+        real_extract = _du.extract_document
+
+        def capped_extract(*args, **kwargs):
+            kwargs.setdefault("max_pages", _du.MAX_PAGES)
+            return real_extract(*args, **kwargs)
+
         cls.patches = [mock.patch("integrations.doc_convert.installed_backend",
                                   return_value=None),
                        mock.patch("integrations.document_understanding.local_ocr_available",
-                                  return_value=False)]
+                                  return_value=False),
+                       mock.patch("integrations.document_understanding.extract_document",
+                                  side_effect=capped_extract)]
         for patch in cls.patches:
             patch.start()
         cls.tmp = tempfile.TemporaryDirectory()

@@ -16,9 +16,9 @@ import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-sys.path.insert(0, str(ROOT))
-import guardrails as g  # noqa: E402
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import guardrails as g  # noqa: E402
 from operating.limits import cut, cut_list  # noqa: E402
 
 

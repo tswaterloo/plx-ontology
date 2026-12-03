@@ -1325,8 +1325,8 @@ class DocumentOverlapTest(unittest.TestCase):
         contents = {r["handle"]: r.get("contents") for r in found["records"]}
         self.assertEqual((found["texts_read"], found["texts_unread"], found["texts_unread_by"],
                           found["pages_unread"]),
-                         (2, 2, {"skipped_by_cap": 1, "unread_scanned_pages": 1}, 6))
-        self.assertNotIn(self.closed[0].identifier, contents["sharepoint://d/capped@e"][0])
+                         (3, 1, {"unread_scanned_pages": 1}, 1))
+        self.assertIn(self.closed[0].identifier, contents["sharepoint://d/capped@e"][0])
         self.assertIn(self.closed[0].identifier, contents["sharepoint://d/part@e"][0])
         self.assertIn(self.closed[1].identifier, contents["sharepoint://d/table@e"][0])
         self.assertEqual(len(contents["sharepoint://d/long@e"][0]), dev.MAX_TEXT_CHARS)
@@ -1334,8 +1334,7 @@ class DocumentOverlapTest(unittest.TestCase):
         self.assertGreaterEqual(shared["candidates"], 1)
         self.assertEqual({k: v for k, v in shared["funnel"].items()
                           if k.startswith("texts_")},
-                         {"texts_read": 2, "texts_unread": 2,
-                          "texts_unread_skipped_by_cap": 1,
+                         {"texts_read": 3, "texts_unread": 1,
                           "texts_unread_unread_scanned_pages": 1})
         with mock.patch.object(du, "local_ocr_available", return_value=False), \
                 mock.patch.object(du, "pdf_page_count", return_value=None):

@@ -1,9 +1,10 @@
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { businessToday } from "@/lib/format";
+import { recordHead } from "@/lib/record";
 import { OrderLine } from "./parts";
-import { doorNeededOf } from "../object-view";
-import type { BizPage } from "@/lib/types";
+import { doorNeededOf, isClosedOrderRecord } from "../object-view";
+import type { BizPage, BizTable, ObjectPage } from "@/lib/types";
 
 afterEach(() => vi.useRealTimers());
 
@@ -64,5 +65,55 @@ describe("an order's line", () => {
       sources: [],
     } as unknown as BizPage;
     expect(doorNeededOf(withLinesOnly)).toEqual({ iso: "2026-06-24", fromLines: true });
+  });
+
+  it("never renders an active red days-late banner on a closed or fully received order", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    render(
+      <OrderLine
+        ordered={Date.parse("2026-09-30T12:00:00Z")}
+        needed={Date.parse("2026-10-21T12:00:00Z")}
+        closed
+      />,
+    );
+    const line = screen.getByTestId("order-line");
+    expect(line).not.toHaveTextContent(/days?\s*late/i);
+    expect(line.querySelector(".bg-late")).toBeNull();
+  });
+
+  it("detects closed, cancelled, and 100%-received orders cleanly", () => {
+    const fullLine: BizTable = {
+      key: "lines",
+      title: "Lines",
+      columns: ["Item", "Ordered", "Received"],
+      rows: [[{ text: "CHEM-1", hidden: false }, { number: "20", hidden: false }, { number: "20", hidden: false }]],
+      total: 1,
+    };
+    const partialLine: BizTable = {
+      key: "lines",
+      title: "Lines",
+      columns: ["Item", "Ordered", "Received"],
+      rows: [[{ text: "CHEM-1", hidden: false }, { number: "20", hidden: false }, { number: "5", hidden: false }]],
+      total: 1,
+    };
+    expect(isClosedOrderRecord("Closed", null, null)).toBe(true);
+    expect(isClosedOrderRecord("Complete", null, null)).toBe(true);
+    expect(isClosedOrderRecord("Cancelled", null, null)).toBe(true);
+    expect(isClosedOrderRecord("Open", null, fullLine)).toBe(true);
+    expect(isClosedOrderRecord("Open", null, partialLine)).toBe(false);
+
+    const closedPo = {
+      object_id: 'PurchaseOrder:portal.app_purchase_order:{"id":"cmunen9vd97d74a3359"}',
+      type: "PurchaseOrder",
+      label: "PO100390",
+      status: { state: "late", text: "Late by 43 days" },
+      facts: [{ text: "Status: Closed", sources: [] }],
+      related: [],
+      conflicts: [],
+    } as unknown as ObjectPage;
+    const head = recordHead(closedPo);
+    expect(head.badges.some((b) => b.status === "late")).toBe(false);
+    expect(head.lead).toBe("Closed.");
   });
 });

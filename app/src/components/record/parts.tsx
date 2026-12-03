@@ -174,14 +174,14 @@ const short = (t: number) => formatDate(new Date(t).toISOString().slice(0, 10), 
  * hatched; with no needed-by date the line after the order is left open. `saidAbove`: the page
  * header already says how late, so the label is read aloud only, never drawn a second time.
  */
-export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate, end: endLabel = "Today", saidAbove = false }: { ordered: number | null; needed: number | null; neededLabel?: string; daysLate?: number | null; end?: string; saidAbove?: boolean }) {
+export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate, end: endLabel = "Today", saidAbove = false, closed = false }: { ordered: number | null; needed: number | null; neededLabel?: string; daysLate?: number | null; end?: string; saidAbove?: boolean; closed?: boolean }) {
   const now = Date.now();
   if (ordered == null && needed == null) return null;
   const start = ordered ?? needed!;
   const end = Math.max(now, needed ?? now);
   const span = Math.max(1, end - start);
   const at = (t: number) => ((t - start) / span) * 100;
-  const late = needed != null && now > needed;
+  const late = !closed && needed != null && now > needed;
   const lateDays = late ? (daysLate ?? Math.round((now - needed!) / DAY)) : 0;
   const neededAt = needed != null ? at(needed) : null;
   return (

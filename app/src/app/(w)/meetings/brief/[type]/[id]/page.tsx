@@ -2,19 +2,20 @@
 
 import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
-import { notFound, useParams } from "next/navigation";
+import { notFound, useParams, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 
-import { BriefView } from "@/components/brief-view";
+import { BriefView, isGenericBriefTitle, resolveBriefTitle } from "@/components/brief-view";
 import { AddContext } from "@/components/brief-context";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar } from "@/components/ui/toolbar";
 import { LoadProblem } from "@/components/ui/notice";
-import { BRIEF_TYPES, getMeetingBrief } from "@/lib/api";
+import { BRIEF_TYPES, getMeetingBrief, getObjectCore, peekFresh } from "@/lib/api";
 import { meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { StoredAge } from "@/components/ui/stored-age";
 import { useRead } from "@/lib/use-read";
 import { noticeKind, plainError } from "@/lib/errors";
-import type { Brief } from "@/lib/types";
+import type { Brief, ObjectPage } from "@/lib/types";
 
 function safeDecode(s: string): string {
   try {
@@ -25,12 +26,43 @@ function safeDecode(s: string): string {
 }
 
 export default function BriefPage() {
+  return (
+    <Suspense>
+      <BriefPageInner />
+    </Suspense>
+  );
+}
+
+function BriefPageInner() {
   const { type, id } = useParams<{ type: string; id: string }>();
+  const searchParams = useSearchParams();
   // A type no brief is prepared for fails closed: no request is made.
   if (!BRIEF_TYPES.includes(type) || !id) notFound();
   const objectId = safeDecode(id);
+  const queryName = (searchParams.get("name") ?? searchParams.get("title") ?? "").trim();
   const { data: brief, error, retry, at } = useRead<Brief>(`/api/brief/${encodeURIComponent(type)}/${encodeURIComponent(objectId)}`, (signal) => getMeetingBrief(type, objectId, signal));
-  const title = brief?.title ?? "Meeting brief";
+  const [entityLabel, setEntityLabel] = useState<string | null>(() => {
+    if (queryName) return queryName;
+    const cached = peekFresh?.<ObjectPage>(`/api/object/${encodeURIComponent(type)}/${encodeURIComponent(objectId)}/core`);
+    return cached?.label && !isGenericBriefTitle(cached.label, type) ? cached.label : null;
+  });
+  const needsEntityName = !queryName && (!brief || isGenericBriefTitle(brief.title, type)) && !entityLabel;
+  useEffect(() => {
+    if (!needsEntityName) return;
+    if (type !== "Customer" && type !== "Supplier") return;
+    const ctl = new AbortController();
+    getObjectCore(type, objectId, ctl.signal)
+      .then((obj) => {
+        if (ctl.signal.aborted) return;
+        const label = (obj?.label ?? "").trim();
+        if (label && !isGenericBriefTitle(label, type)) setEntityLabel(label);
+      })
+      .catch(() => undefined);
+    return () => ctl.abort();
+  }, [needsEntityName, type, objectId]);
+  const fallbackName = queryName || entityLabel;
+  const title = resolveBriefTitle(brief, { type, fallbackName });
+  const toolbarTitle = brief || fallbackName ? title : "Brief";
   const openInAsk = () => {
     portToAsk(
       meetingPortPayload(
@@ -50,7 +82,7 @@ export default function BriefPage() {
     <div className="flex min-h-0 flex-1 flex-col bg-bg">
       <Toolbar
         heading={!brief}
-        title={brief?.title ?? "Brief"}
+        title={toolbarTitle}
         parent={{ label: "Meetings", href: "/meetings" }}
         actions={
           <Link
@@ -85,7 +117,7 @@ export default function BriefPage() {
           </div>
         ) : brief ? (
           <div className="space-y-6">
-            <BriefView brief={brief} />
+            <BriefView brief={brief} fallbackTitle={fallbackName} />
             <div className="border-t border-border pt-5">
               <AddContext brief={brief} onSaved={retry} />
             </div>

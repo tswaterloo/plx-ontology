@@ -128,6 +128,20 @@ class StepTest(unittest.TestCase):
                           nr.step_of("task", "", "ask_person"), nr.step_of("task", "", "system_write")),
                          ("chase", "do", "do", "do"))
         self.assertTrue(set(nr._FROM_READING.values()) | set(nr._FROM_NEXT_ACT.values()) <= set(nr.STEP_WORDS))
+        self.assertNotIn("Do it", nr.STEP_WORDS.values())
+
+    def test_concrete_step_label_replaces_vague_do_it_with_verb_plus_object(self):
+        self.assertEqual(nr.concrete_step_label("reply", person="Julie"), "Reply to Julie")
+        self.assertEqual(nr.concrete_step_label("do", next_act="reply", person="Cora"), "Reply to Cora")
+        self.assertEqual(nr.concrete_step_label("do", title="Approve pricing change", line="Please approve"), "Approve pricing")
+        self.assertEqual(nr.concrete_step_label("send", title="Send COA to customer"), "Send COA")
+        self.assertEqual(nr.concrete_step_label("write", person="Bushbalm"), "Follow up with Bushbalm")
+        self.assertEqual(nr.concrete_step_label("do", person="Vince", line="Confirm cover dates"), "Confirm with Vince")
+        self.assertEqual(nr.concrete_step_label("do", object_type="PurchaseOrder", line="Check late arrival"), "Review PO")
+        self.assertEqual(nr.concrete_step_label("enter", object_type="SalesOrder"), "Update order")
+        self.assertEqual(nr.concrete_step_label("do", kind="task", title="Misc item"), "Complete task")
+        for step in nr.STEP_WORDS:
+            self.assertNotEqual(nr.concrete_step_label(step), "Do it")
 
 
 class Rows:

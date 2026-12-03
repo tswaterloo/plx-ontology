@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, fitLayout, insightRowHref, kpiDeltas, monthFigure, NEEDS_ORDER, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
-import type { HomeNeedItem } from "@/lib/types";
+import type { HomeNeedItem, InsightInfo } from "@/lib/types";
 
 describe("home-modules presets and department defaults", () => {
   it("excludes customers ordering less from non-sales defaults (exec, finance, purchasing, quality, production)", () => {
@@ -186,13 +189,49 @@ describe("viewAsHomeMods department preset inference", () => {
 });
 
 describe("fitLayout: Home's start learned from the person's work", () => {
-  it("takes the server's measures as cards in order, three on top and the rest in the pulse", () => {
-    const l = fitLayout({ basis: "work", measures: ["measure_late_purchase_orders", "measure_po_count_and_value_by_supplier", "measure_purchases_ordered", "measure_purchase_orders_placed"] }, "sales");
-    expect(l?.mods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual(["measure_late_purchase_orders", "measure_po_count_and_value_by_supplier", "measure_purchases_ordered"]);
+  it("takes the server's scalar measures as cards in order, three on top and the rest in the pulse", () => {
+    const l = fitLayout({ basis: "work", measures: ["measure_late_purchase_orders", "measure_payables_open", "measure_purchases_ordered", "measure_purchase_orders_placed"] }, "sales");
+    expect(l?.mods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual(["measure_late_purchase_orders", "measure_payables_open", "measure_purchases_ordered"]);
     expect(l?.mods.find((m) => m.type === "pulse")?.metrics).toEqual(["measure_purchase_orders_placed"]);
     // no list panels or department sections from the org chart's department
     expect(l?.mods.some((m) => m.type === "insight" || m.type === "late")).toBe(false);
     expect(l?.mods.find((m) => m.type === "needs")?.sections).toEqual(["decisions", "waiting"]);
+  });
+  it("filters non-scalar grouped breakdown measures out of KPI cards and Pulse slots", () => {
+    const measures = [
+      { id: "late_purchase_orders", sql: "SELECT count(DISTINCT handle) AS value FROM purchase_orders" },
+      { id: "po_count_and_value_by_supplier", sql: "SELECT supplier, total_currency AS currency, count(DISTINCT handle) AS po_count, sum(total) AS po_value FROM purchase_orders GROUP BY supplier, total_currency" },
+      { id: "purchases_ordered", sql: "SELECT date_trunc('month', issued_at) AS month, sum(total) AS value FROM purchase_orders GROUP BY m" },
+      { id: "purchase_orders_placed", sql: "SELECT date_trunc('month', issued_at) AS month, count(DISTINCT handle) AS value FROM purchase_orders GROUP BY m" },
+      { id: "open_orders", sql: "SELECT count(DISTINCT handle) AS value FROM sales_orders" },
+      { id: "awaiting_reply_by_person", sql: "SELECT person, count(*) AS threads_waiting FROM emails GROUP BY person" },
+    ];
+    expect(isNonScalarMeasure("measure_po_count_and_value_by_supplier", measures)).toBe(true);
+    expect(isNonScalarMeasure("measure_awaiting_reply_by_person", measures)).toBe(true);
+    expect(isNonScalarMeasure("measure_purchases_ordered", measures)).toBe(false);
+    expect(isNonScalarMeasure("measure_purchases_by_category")).toBe(false);
+
+    const l = fitLayout(
+      {
+        basis: "work",
+        measures: [
+          "measure_late_purchase_orders",
+          "measure_po_count_and_value_by_supplier",
+          "measure_purchases_ordered",
+          "measure_purchase_orders_placed",
+          "measure_awaiting_reply_by_person",
+          "measure_open_orders",
+        ],
+      },
+      "purchasing",
+      measures,
+    );
+    expect(l?.mods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual([
+      "measure_late_purchase_orders",
+      "measure_purchases_ordered",
+      "measure_purchase_orders_placed",
+    ]);
+    expect(l?.mods.find((m) => m.type === "pulse")?.metrics).toEqual(["measure_open_orders"]);
   });
   it("keeps the company view for the company basis", () => {
     expect(fitLayout({ basis: "company" }, "production")?.mods).toEqual(presetLayout("exec").mods.map((m) => ({ ...m, key: m.key })));
@@ -251,5 +290,144 @@ describe("insightRowHref: Home list rows open customer/supplier pages cleanly", 
       "/supplier/Actera",
     );
     expect(insightRowHref(["topic", "requests"], ["Pricing", 9], "topic", "Pricing", "What customers asked us for")).toContain("/ask?q=");
+  });
+});
+
+describe("TA10: Customers gone quiet revenue ordering, column pick, and purchasing preset", () => {
+  const cols = [
+    "customer",
+    "customer_chain",
+    "currency",
+    "last_invoiced",
+    "days_since_last_invoice",
+    "revenue_in_the_year_before",
+    "invoice_days",
+    "chain_still_invoiced",
+  ];
+
+  it("ranks Customers gone quiet by revenue descending instead of alphabetically, and falls back to invoice frequency when revenue is masked", () => {
+    const rows = [
+      ["26DA9 Delta Hotels Toronto", null, "CAD", "2026-01-20", 317, 793.16, 3, false],
+      ["Sweat Houz", null, "USD", "2026-08-18", 107, 58190.98, 8, null],
+      ["Amazon Warehouse", "AMAZON.COM MARKETPLACE", "USD", "2026-04-09", 238, 227061.16, 4, false],
+    ];
+    const sorted = orderInsightListRows("customers_lost", cols, rows);
+    expect(sorted.map((r) => r[0])).toEqual(["Amazon Warehouse", "Sweat Houz", "26DA9 Delta Hotels Toronto"]);
+
+    const maskedRows = [
+      ["26DA9 Delta Hotels Toronto", null, null, "2026-01-20", 317, null, 2, false],
+      ["Glencoe Golf", null, null, "2026-08-14", 111, null, 13, false],
+      ["Sweat Houz", null, null, "2026-08-18", 107, null, 8, null],
+    ];
+    const sortedMasked = orderInsightListRows("customers_lost", cols, maskedRows);
+    expect(sortedMasked.map((r) => r[0])).toEqual(["Glencoe Golf", "Sweat Houz", "26DA9 Delta Hotels Toronto"]);
+  });
+
+  it("surfaces primary chart.y revenue column on Home and skips all-null finance-masked columns", () => {
+    const withRev = [["Amazon Warehouse", "AMAZON", "USD", "2026-04-09", 238, 227061.16, 4, false]];
+    expect(pickInsightListColumns(cols, withRev, ["revenue_in_the_year_before"], 2).map((x) => x.c)).toEqual([
+      "customer",
+      "revenue_in_the_year_before",
+      "last_invoiced",
+    ]);
+
+    const masked = [["Glencoe Golf", null, null, "2026-08-14", 111, null, 13, false]];
+    expect(pickInsightListColumns(cols, masked, ["revenue_in_the_year_before"], 2).map((x) => x.c)).toEqual([
+      "customer",
+      "last_invoiced",
+      "days_since_last_invoice",
+    ]);
+  });
+
+  it("keeps Customers gone quiet off the purchasing preset and migrates saved purchasing layouts once while preserving sales/exec/finance", () => {
+    expect(presetLayout("purchasing").mods.some((m) => m.insight === "customers_lost")).toBe(false);
+    expect(presetLayout("purchasing").mods.some((m) => m.insight === "supplier_lead_time")).toBe(true);
+    expect(presetLayout("sales").mods.some((m) => m.insight === "customers_lost")).toBe(true);
+
+    const savedBuyer = {
+      v: 2,
+      preset: "purchasing",
+      density: "comfortable",
+      mods: [{ key: "list", type: "insight", size: "l", insight: "customers_lost" }],
+    };
+    const cleaned = clean(savedBuyer, presetLayout("purchasing"));
+    expect(cleaned.mods.map((m) => m.insight)).toEqual(["supplier_lead_time"]);
+    // Manual re-add after migration sticks
+    const manual = { ...cleaned, mods: [...cleaned.mods, { key: "custom", type: "insight" as const, size: "m" as const, insight: "customers_lost" }] };
+    expect(clean(manual, presetLayout("purchasing")).mods.map((m) => m.insight)).toEqual(["supplier_lead_time", "customers_lost"]);
+  });
+});
+
+describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
+  it("formats share/rate/percent measures with a % suffix while keeping counts and currencies intact", () => {
+    const moneyStub = (n: number, c: string) => (c === "CAD" ? `$${n}` : `US$${n}`);
+    expect(formatHomeMetric(9, null, false, true, moneyStub)).toBe("9%");
+    expect(formatHomeMetric(9.2, null, false, true, moneyStub)).toBe("9.2%");
+    expect(formatHomeMetric(422, null, false, false, moneyStub)).toBe("422");
+    expect(formatHomeMetric(1200, "CAD", true, false, moneyStub)).toBe("CA$1200");
+
+    const lateShare = { id: "measure_late_order_share", title: "Share of open orders that are late" } as InsightInfo;
+    expect(isPercentageMetric(lateShare)).toBe(true);
+    const yieldItem = { id: "measure_batch_yield", title: "Batch yield" } as InsightInfo;
+    expect(isPercentageMetric(yieldItem)).toBe(true);
+    const openOrders = { id: "measure_open_orders", title: "Open sales orders" } as InsightInfo;
+    expect(isPercentageMetric(openOrders)).toBe(false);
+  });
+
+  it("allows .kpi-trend to grow vertically for multi-line exclusion notes without overlapping title or figure", () => {
+    const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
+    expect(wCss).not.toMatch(/\.kpi-trend\s*\{[^}]*(?:^|[;\s{])height:\s*44px/m);
+    expect(wCss).not.toMatch(/\.kpi-trend\s*\{[^}]*flex:\s*0\s+0\s+44px/);
+    expect(wCss).toMatch(/\.kpi-trend\s*\{[^}]*min-height:\s*44px[^}]*height:\s*auto/s);
+    expect(wCss).toContain(".kpi-trend-note");
+  });
+
+  it("deduplicates redacted KPI fallback selection against sibling KPIs and never duplicates Purchase orders placed (P1-1)", () => {
+    const catalog = [
+      { id: "measure_late_purchase_orders" },
+      { id: "measure_purchases_ordered" },
+      { id: "measure_purchase_orders_placed" },
+      { id: "measure_open_orders" },
+      { id: "measure_batches_produced" },
+      { id: "measure_po_by_supplier" },
+    ];
+    // Buyer has @late in kpi-1, redacted measure_purchases_ordered in kpi-2, measure_purchase_orders_placed in kpi-3
+    const fb = pickKpiFallbackId(
+      "kpi-2",
+      "measure_purchases_ordered",
+      ["@late", "measure_purchase_orders_placed"],
+      catalog,
+    );
+    expect(fb).toBe("measure_open_orders");
+    expect(fb).not.toBe("measure_purchase_orders_placed");
+    expect(fb).not.toBe("measure_late_purchase_orders");
+    expect(fb).not.toBe("measure_po_by_supplier");
+
+    // When no distinct scalar measure remains, returns undefined rather than duplicating a sibling
+    const tinyCatalog = [
+      { id: "measure_purchases_ordered" },
+      { id: "measure_purchase_orders_placed" },
+      { id: "measure_late_purchase_orders" },
+    ];
+    expect(
+      pickKpiFallbackId("kpi-2", "measure_purchases_ordered", ["@late", "measure_purchase_orders_placed"], tinyCatalog),
+    ).toBeUndefined();
+  });
+
+  it("uses extended bounded retry backoff (~40s) for cold HTTP 425 insight_filling (P1-2)", () => {
+    expect(FILLING_MAX_RETRIES).toBe(7);
+    expect(fillingRetryDelay(0)).toBe(1500);
+    expect(fillingRetryDelay(1)).toBe(3000);
+    expect(fillingRetryDelay(2)).toBe(5000);
+    expect(fillingRetryDelay(3)).toBe(8000);
+    expect(fillingRetryDelay(4)).toBe(10000);
+    expect(fillingRetryDelay(5)).toBe(12000);
+    expect(fillingRetryDelay(6)).toBe(12000);
+  });
+
+  it("keeps mobile Ask header and Assist tabs clear of the floating sidebar toggle at 390px (P2-1, P2-2)", () => {
+    const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
+    expect(wCss).toMatch(/header\.ask-bar\[data-toolbar\][\s\S]*margin:\s*12px 14px 0 60px !important/);
+    expect(wCss).toMatch(/\.assist-head \.queues\s*\{[^}]*flex-wrap:\s*wrap/);
   });
 });

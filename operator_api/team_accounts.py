@@ -88,6 +88,7 @@ def confirmed() -> frozenset[str]:
                      if _GUID.match(e.strip().lower()))
 
 
+# guard-ok: groups tenant station/department mailbox aliases on Team only (Entra types them as personal users; never affects ACLs)
 _FUNCTIONAL_LOCAL_RE = re.compile(
     r"^(?:info|admin|administrator|ship|shipping|compounding|label|labels|"
     r"petralab|petracustomlabels|warehouse|wh|[a-z]+wh|receiving|dispatch|"

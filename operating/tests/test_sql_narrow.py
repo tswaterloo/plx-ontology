@@ -103,8 +103,9 @@ class NarrowedMail(unittest.TestCase):
             ("SELECT handle FROM emails WHERE said ~* 'agree' OR subject ~* 'Order note'", True),
             ("SELECT handle FROM emails WHERE subject ILIKE ANY(ARRAY['%sales%', '%finance%'])",
              True),
+            # looked up only while the view cannot read it by its own index (migration 0051)
             ("SELECT handle FROM emails WHERE domains && ARRAY['vendor.example'] "
-             "AND received_at BETWEEN '2000-01-01' AND '2100-01-01'", True),
+             "AND received_at BETWEEN '2000-01-01' AND '2100-01-01'", None),
             ("SELECT e.handle FROM emails e JOIN emails f ON f.thread = e.thread "
              "WHERE e.subject ILIKE '%Bulk 10 %' AND (f.sender ILIKE '%bulk10%' OR "
              "f.sender ILIKE '%bulk1@%')", True),
@@ -113,8 +114,12 @@ class NarrowedMail(unittest.TestCase):
              False),
             ("SELECT handle FROM emails WHERE subject NOT ILIKE '%note%'", False),
         )
+        import psycopg
+        with psycopg.connect(self.dsn) as pg:
+            pushed = narrowing.indexed(pg, "biz", sql_views.guarded_schema()).pushed
         for actor in READERS:
             for sql, narrows in cases:
+                narrows = (not pushed) if narrows is None else narrows
                 with self.subTest(actor=sorted(actor.principals), sql=sql):
                     narrowing.forget()
                     got, sent = self.run_sql(actor, sql)
@@ -126,6 +131,53 @@ class NarrowedMail(unittest.TestCase):
         # the cases hold rows: a narrowed read that found nothing would prove nothing
         rows, _ = self.run_sql(tmp.OWNER, cases[0][0])
         self.assertGreater(len(rows), 60)
+
+    def test_an_array_condition_the_view_reads_by_its_index_gets_no_lookup(self):
+        """With migration 0051's LEAKPROOF text[] && / @> (``Indexed.pushed``) the planner reads
+        a view's array condition by the column's index below the guard: that item gets no
+        lookup (12-03 replay: lookups of 1.6-4.8 s beside a 0.1-0.25 s read), an item with
+        only text conditions keeps its lookups, and every reader's rows are the statement's."""
+        import psycopg
+        from operating.pg.migrate import MIGRATIONS_DIR
+        narrowing.forget()
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            if not narrowing.indexed(pg, "biz", sql_views.guarded_schema()).pushed:
+                if not pg.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+                                  ).fetchone()[0]:
+                    self.skipTest("migration 0051 needs a superuser")
+                pg.execute((MIGRATIONS_DIR / "0051_text_array_ops.sql").read_text(
+                    encoding="utf-8"))
+
+                def undo():
+                    with psycopg.connect(self.dsn, autocommit=True) as pg:
+                        pg.execute("ALTER OPERATOR FAMILY array_ops USING gin DROP OPERATOR 1 "
+                                   "(text[], text[]), OPERATOR 2 (text[], text[])")
+                        pg.execute("DROP SCHEMA plx_ops CASCADE")
+                    narrowing.forget()
+                self.addCleanup(undo)
+                narrowing.forget()
+            self.assertTrue(narrowing.indexed(pg, "biz", sql_views.guarded_schema()).pushed)
+        cases = (
+            ("SELECT handle FROM emails WHERE domains && ARRAY['vendor.example'] "
+             "AND received_at BETWEEN '2000-01-01' AND '2100-01-01'", False),
+            ("SELECT handle, subject FROM emails WHERE domains @> ARRAY['vendor.example'] "
+             "AND subject ILIKE '%note%'", False),
+            ("SELECT handle FROM emails WHERE domains && ARRAY['vendor.example'] "
+             "OR domains && ARRAY['nowhere.example']", False),
+            # an OR with a text arm: no index of the view's own reads it whole
+            ("SELECT handle FROM emails WHERE domains && ARRAY['vendor.example'] "
+             "OR subject ILIKE '%note%'", True),
+            ("SELECT handle, subject FROM emails WHERE subject ILIKE '%note%'", True),
+        )
+        for actor in READERS:
+            for sql, narrows in cases:
+                with self.subTest(actor=sorted(actor.principals), sql=sql):
+                    got, sent = self.run_sql(actor, sql)
+                    plain, _ = self.run_sql(actor, sql, narrowed=False)
+                    self.assertEqual(got, plain)
+                    self.assertEqual(".handle = ANY(" in sent[0], narrows, sent[0])
+        rows, _ = self.run_sql(tmp.OWNER, cases[1][0])
+        self.assertGreater(len(rows), 0)
 
     def test_senders_of_1_10_60_messages_are_counted_exactly(self):
         for n in (1, 10, 60):
@@ -270,6 +322,27 @@ class RewriteLeavesAlone(unittest.TestCase):
                                        "AND domains && ARRAY['x.com']) AND "), out)
         self.assertEqual(out.count("biz_sql.narrow("), 3, out)
         self.assertEqual(out.count("'2026-07-14'::timestamptz"), 3, out)
+
+    def test_an_item_with_a_pushed_array_condition_is_sent_as_written(self):
+        ix = narrowing.Indexed(self.IX.text, self.IX.array, True, True, pushed=True)
+        for sql in (
+                "SELECT handle FROM emails WHERE received_at >= '2026-07-14' AND "
+                "(subject ILIKE '%a%' OR said ~* 'b') AND domains && ARRAY['x.com']",
+                "SELECT handle FROM emails WHERE (domains && ARRAY['x.com'] AND subject "
+                "ILIKE '%a%') OR domains @> ARRAY['y.com']",
+                # a lateral's array condition on the outer row: read by the index per row
+                "WITH c(h) AS (VALUES ('x')) SELECT * FROM c CROSS JOIN LATERAL (SELECT * "
+                "FROM emails e WHERE e.domains @> ARRAY[c.h] AND e.subject ILIKE ANY "
+                "(ARRAY['%a%', '%b%']) ORDER BY e.received_at DESC LIMIT 1) e"):
+            with self.subTest(sql=sql):
+                self.assertEqual(narrowing.rewrite(sql, ix, "biz_sql"), sql)
+        # a text condition alone, or OR-ed with an array one, is still looked up
+        for sql, n in (("SELECT handle FROM emails WHERE subject ILIKE '%a%'", 1),
+                       ("SELECT handle FROM emails WHERE domains && ARRAY['x.com'] OR "
+                        "subject ILIKE '%a%'", 2)):
+            with self.subTest(sql=sql):
+                self.assertEqual(narrowing.rewrite(sql, ix, "biz_sql").count(
+                    "biz_sql.narrow("), n)
 
 
 if __name__ == "__main__":

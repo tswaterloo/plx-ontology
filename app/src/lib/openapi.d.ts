@@ -7897,6 +7897,13 @@ export type components = {
             };
             /** Items */
             items: number;
+            /**
+             * Not Listed
+             * @description Items set aside per autopilot because no Workbench list shows them (Mission Control approvals, decided in Mission Control): never judged.
+             */
+            not_listed?: {
+                [key: string]: number;
+            };
             /** Rejected */
             rejected: number;
             /** Shares */
@@ -20320,7 +20327,15 @@ export type components = {
             at: string;
             /** Question */
             question: string;
-            /** Withheld */
+            /**
+             * Rechecked
+             * @description Set when a result the answer read was read again under your access now and still returned what the answer showed: the quiet note.
+             */
+            rechecked?: string | null;
+            /**
+             * Withheld
+             * @description Why the answer is not shown, one line (null when it is); asking the question again reads it with your access now.
+             */
             withheld?: string | null;
         };
         /**

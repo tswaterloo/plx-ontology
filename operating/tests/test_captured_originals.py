@@ -120,7 +120,7 @@ class CapturedOriginalsCase(SharePointHostCase):
         super().setUp()
         self.case_state = self.root / "case-state"
         self.store = self.case_state / "case-originals"
-        brief = ("# Asset tracker brief\n\n" + "Context line about the tracker.\n" * 300
+        brief = ("# Asset tracker brief\n\n" + "Context line about the tracker.\n" * 700
                  + PAGE_TWO_FACT + "\n")
         self.add(BRIEF, BRIEF_NAME, brief.encode(), drive=DRIVE, item="01FILEC")
         self.add(CHAT, "Grants brief.md", b"# Grants\nchat attachment\n", teams=CHAT_URL)
@@ -130,7 +130,7 @@ class CapturedOriginalsCase(SharePointHostCase):
         # The SharePoint capture already serves these exact bytes as 01FILEB.
         self.add(DUPLICATE, "release.txt", TEXT_SECRET.encode(), drive=DRIVE, item="01FILEB",
                  status="discovered")
-        self.add(TERSE, TERSE_NAME, ("# v3\n" + "Background line.\n" * 600 + TERSE_FACT
+        self.add(TERSE, TERSE_NAME, ("# v3\n" + "Background line.\n" * 1300 + TERSE_FACT
                                      + "\n").encode(), drive=DRIVE, item="01FILEC")
         self.add(EXCLUDED, "excluded owner notes.txt", b"notes\n", drive=DRIVE, item="01FILEB",
                  url=("https://contoso-my.sharepoint.com/personal/excluded_person_example-plx"

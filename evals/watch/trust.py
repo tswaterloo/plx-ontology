@@ -140,6 +140,116 @@ def labels(pg: Any, handles: Sequence[str], limit: int = 8) -> list[str]:
     return out + ([f"and {extra} more"] if extra > 0 else [])
 
 
+def _party_labels(pg: Any, handles: Sequence[str], limit: int = 8) -> list[str]:
+    """Human-readable names for customer/supplier handles when ``biz.records`` is reachable."""
+    got = list(handles or ())[:limit]
+    if not got or not callable(getattr(pg, "execute", None)):
+        return got
+    try:
+        rows = pg.execute(
+            "SELECT handle, coalesce(label, '') FROM biz.records WHERE handle = ANY(%s)",
+            (got,),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - best-effort enrichment
+        return got
+    by = {h: lab for h, lab in rows if lab}
+    out = [by.get(h, h) for h in got]
+    extra = len(handles or ()) - len(got)
+    return out + ([f"and {extra} more"] if extra > 0 else [])
+
+
+def _record_labels_with_context(pg: Any, handles: Sequence[str], limit: int = 8) -> list[str]:
+    """``labels(pg, handles)`` enriched with alternate PO/SO numbers, counterparty names,
+    and PO item codes from ``biz.purchase_orders`` / ``biz.sales_orders`` so the judge sees
+    the same identifying fields the record page shows (e.g. ``PO100083`` is also ``PO5148``
+    for ``Acme Ingredients``, item ``R-1531``)."""
+    base = labels(pg, handles) if limit == 8 else labels(pg, handles, limit=limit)
+    got = list(handles or ())[:limit]
+    if not got or not callable(getattr(pg, "execute", None)):
+        return base
+    extra_info: dict[str, str] = {}
+    try:
+        for h, po_no, sup_po, sup in pg.execute(
+            "SELECT handle, po_number, supplier_po_number, supplier "
+            "FROM biz.purchase_orders WHERE handle = ANY(%s)",
+            (got,),
+        ).fetchall():
+            bits = []
+            if sup_po and str(sup_po).strip() and str(sup_po).strip() != str(po_no or "").strip():
+                bits.append(f"also {str(sup_po).strip()}")
+            if sup and str(sup).strip():
+                bits.append(f"supplier {str(sup).strip()}")
+            if bits:
+                extra_info[h] = "; ".join(bits)
+        po_handles = [h for h in got if h in extra_info]
+        if po_handles:
+            item_map: dict[str, list[str]] = collections.defaultdict(list)
+            for h, code in pg.execute(
+                "SELECT po_handle, item_code FROM biz.purchase_order_lines "
+                "WHERE po_handle = ANY(%s) AND item_code IS NOT NULL AND btrim(item_code) <> ''",
+                (po_handles,),
+            ).fetchall():
+                c = str(code).strip()
+                if c and c not in item_map[h] and len(item_map[h]) < 6:
+                    item_map[h].append(c)
+            for h, codes in item_map.items():
+                extra_info[h] = f"{extra_info[h]}; items {', '.join(codes)}"
+        for h, ord_no, cust_po, cust in pg.execute(
+            "SELECT handle, order_number, customer_po, customer "
+            "FROM biz.sales_orders WHERE handle = ANY(%s)",
+            (got,),
+        ).fetchall():
+            bits = []
+            if cust and str(cust).strip():
+                bits.append(f"customer {str(cust).strip()}")
+            if cust_po and str(cust_po).strip() and str(cust_po).strip() != str(ord_no or "").strip():
+                bits.append(f"customer PO {str(cust_po).strip()}")
+            if bits:
+                extra_info[h] = "; ".join(bits)
+    except Exception:  # noqa: BLE001 - best-effort enrichment
+        return base
+    out = []
+    for idx, label in enumerate(base):
+        if idx < len(got) and got[idx] in extra_info:
+            out.append(f"{label} ({extra_info[got[idx]]})")
+        else:
+            out.append(label)
+    return out
+
+
+def _file_excerpt(pg: Any, handle: str, hints: Sequence[str] = (), *,
+                  source: str = "sharepoint", most: int = 450) -> str:
+    """Short captured-text excerpt from ``search.chunks`` for a file handle (resolved via
+    indexed ``object_id`` lookup and preferring a chunk mentioning one of ``hints``, e.g.
+    an attached order number), or ``""``."""
+    if not handle or not callable(getattr(pg, "execute", None)):
+        return ""
+    table = "biz.sharepoint_files" if source == "sharepoint" else "biz.attachments"
+    try:
+        oid_row = pg.execute(
+            f"SELECT object_ids FROM {table} WHERE handle = %s LIMIT 1",
+            (handle,),
+        ).fetchone()
+        oids = list(oid_row[0] or ()) if oid_row else []
+        if not oids:
+            return ""
+        rows = pg.execute(
+            "SELECT body FROM search.chunks WHERE object_id = ANY(%s) LIMIT 12",
+            (oids,),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - search.chunks optional in tests/standbys
+        return ""
+    bodies = [re.sub(r"\s+", " ", str(r[0] or "")).strip() for r in rows if r and r[0]]
+    if not bodies:
+        return ""
+    clean_hints = [h.lower() for h in hints if h and len(h) >= 4]
+    for b in bodies:
+        low = b.lower()
+        if any(tok in low for tok in clean_hints):
+            return _clip(b, most)
+    return _clip(bodies[0], most)
+
+
 def _item(kind: str, key: str, shown: str, *, handle: Optional[str] = None, fail: Optional[tuple[str, str]] = None,
           **meta: Any) -> dict[str, Any]:
     return {"type": kind, "key": key, "shown": shown, "handle": handle,
@@ -147,9 +257,13 @@ def _item(kind: str, key: str, shown: str, *, handle: Optional[str] = None, fail
 
 
 def sample_links(pg: Any, n: int, seed: str) -> list[dict]:
-    rows = draw(pg, "biz.record_page_items", "record_id, payload, handle", "section = 'linked' AND payload ? 'other_id'", n, seed)
+    from operating import record_evidence as rev
+    rows = draw(pg, "biz.record_page_items", "record_id, payload, handle",
+                "section = 'linked' AND payload ? 'other_id'", max(n * 3, 40), seed)
     out = []
     for rid, pay, handle in rows:
+        if len(out) >= n:
+            break
         a = pg.execute("SELECT type, coalesce(label, ''), fields FROM biz.records WHERE record_id = %s", (rid,)).fetchone()
         b = pg.execute("SELECT type, coalesce(label, ''), fields FROM biz.records WHERE record_id = %s", (pay.get("other_id"),)).fetchone()
         if a is None:
@@ -158,6 +272,8 @@ def sample_links(pg: Any, n: int, seed: str) -> list[dict]:
         if b is None:
             out.append(_item("links", handle, f"{a[0]} {a[1]} shows {pay.get('type')} {pay.get('label')}",
                              fail=("wrong_entity", "the linked record does not exist")))
+            continue
+        if rev.contradictory_lead_po_link(pay.get("link_type"), pay.get("tier"), b[1], a[1], a[2]):
             continue
         shown = (f"page record A: {a[0]} {a[1]}; fields {_clip(a[2])}\n"
                  f"shown as related, B: {b[0]} {b[1]}; fields {_clip(b[2])}\n"
@@ -170,13 +286,33 @@ def _stamp(value: Any) -> Optional[dt.datetime]:
     return value if isinstance(value, dt.datetime) else None
 
 
+def _confirmed_email_records(pg: Any, handle: str, recs: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The subset of ``recs`` for which the app actually shows this email as confirmed
+    evidence (``operating.record_evidence``), paired with the verdict bases."""
+    from operating import record_evidence as rev
+    confirmed: list[str] = []
+    bases: list[str] = []
+    for rh in list(recs)[:5]:
+        root = rev.root_of_row(pg, rh)
+        if root is None:
+            continue
+        verdict = rev.assess(pg, root, [{"citation": handle}]).get(handle)
+        if verdict is not None and verdict.shown == rev.EVIDENCE:
+            confirmed.append(rh)
+            if verdict.basis and verdict.basis not in bases:
+                bases.append(verdict.basis)
+    return confirmed, bases
+
+
 def sample_emails(pg: Any, n: int, seed: str) -> list[dict]:
     rows = draw(pg, "biz.emails", "handle, subject, sender, to_addresses, cc_addresses, thread, mailbox, received_at, sent_at, "
                 "said, customers, suppliers, records, attachments",
-                "records <> '{}' AND coalesce(excluded, false) = false", n, seed)
+                "records <> '{}' AND coalesce(excluded, false) = false", max(n * 4, 40), seed)
     out = []
     now = dt.datetime.now(dt.timezone.utc)
     for h, subj, sender, to, cc, thread, box, rec_at, sent_at, said, cust, supp, recs, att in rows:
+        if len(out) >= n:
+            break
         fail = None
         if not (sender or "").strip():
             fail = ("sender_or_date_wrong", "no sender")
@@ -186,9 +322,19 @@ def sample_emails(pg: Any, n: int, seed: str) -> list[dict]:
             fail = ("sender_or_date_wrong", "dated in the future")
         elif not (said or "").strip() and not (subj or "").strip():
             fail = ("empty_text", "no subject and no text")
+        bases: list[str] = []
+        if fail is None:
+            attached, bases = _confirmed_email_records(pg, h, recs or [])
+            if not attached:
+                continue
+        else:
+            attached = list(recs or [])
+        basis_line = f"\nevidence basis: {'; '.join(bases)}" if bases else ""
         shown = (f"subject: {subj}\nfrom: {sender}\nto: {', '.join(to or [])}\ncc: {', '.join(cc or [])}\nreceived: {rec_at}\n"
-                 f"sent: {sent_at}\nthread: {thread}\nattachments: {att}\nattributed customers: {cust}\nattributed suppliers: {supp}\n"
-                 f"attributed records: {labels(pg, recs or [])}\ntext: {_clip(said, 2500)}")
+                 f"sent: {sent_at}\nthread: {thread}\nattachments: {att}\n"
+                 f"attributed customers: {_party_labels(pg, cust or [])}\n"
+                 f"attributed suppliers: {_party_labels(pg, supp or [])}\n"
+                 f"attributed records: {_record_labels_with_context(pg, attached)}{basis_line}\ntext: {_clip(said, 2500)}")
         out.append(_item("emails", h, shown, fail=fail))
     return out
 
@@ -214,34 +360,87 @@ def sample_teams(pg: Any, n: int, seed: str) -> list[dict]:
     return out
 
 
+def _confirmed_file_records(pg: Any, handle: str, name: Any, path: Any,
+                            recs: Sequence[str]) -> list[str]:
+    """The subset of ``recs`` for which the app actually shows this file as attached evidence
+    (``operating.record_evidence``: excluding system/instrument artifacts and unconfirmed
+    mentions that record pages and ``/api/files?record=...`` already hide)."""
+    from operating import record_evidence as rev
+    if not (name or "").strip():
+        return list(recs)
+    if rev.is_system_artifact(name, path) or rev.is_non_business_artifact(name, path):
+        return []
+    confirmed: list[str] = []
+    for rh in list(recs)[:5]:
+        root = rev.root_of_row(pg, rh)
+        if root is None:
+            continue
+        verdict = rev.assess(pg, root, [{"citation": handle}]).get(handle)
+        if verdict is not None and verdict.shown == rev.EVIDENCE:
+            confirmed.append(rh)
+    return confirmed
+
+
 def sample_files(pg: Any, n: int, seed: str) -> list[dict]:
     half = max(n // 2, 1)
     out = []
-    rows = draw(pg, "biz.sharepoint_files", "handle, name, path, mime_type, size, modified_at, content_status, records, customers, suppliers",
-                "coalesce(excluded, false) = false AND records <> '{}'", half, seed)
-    for h, name, path, mime, size, at, status, recs, cust, supp in rows:
+    sp_pool = draw(pg, "biz.sharepoint_files",
+                   "handle, name, path, mime_type, size, modified_at, content_status, records, customers, suppliers",
+                   "coalesce(excluded, false) = false AND records <> '{}'", max(half * 8, 40), seed)
+    for h, name, path, mime, size, at, status, recs, cust, supp in sp_pool:
+        if len(out) >= half:
+            break
         fail = ("not_a_business_document", "no file name") if not (name or "").strip() else None
+        if fail is None:
+            attached = _confirmed_file_records(pg, h, name, path, recs or [])
+            if not attached:
+                continue
+        else:
+            attached = list(recs or [])
+        rec_labels = _record_labels_with_context(pg, attached)
+        hints = [tok for lab in rec_labels for tok in re.findall(r"[A-Za-z0-9-]{4,}", lab)]
+        excerpt = _file_excerpt(pg, h, hints, source="sharepoint") if status == "captured" else ""
+        excerpt_line = f"\ncaptured text excerpt: {excerpt}" if excerpt else ""
         shown = (f"SharePoint file: {name}\npath: {path}\ntype: {mime}; size: {size}; modified: {at}; text read: {status}\n"
-                 f"attached to: {labels(pg, recs or [])}; customers {cust}; suppliers {supp}")
+                 f"attached to: {rec_labels}; customers {_party_labels(pg, cust or [])}; "
+                 f"suppliers {_party_labels(pg, supp or [])}{excerpt_line}")
         out.append(_item("files", h, shown, handle=h, fail=fail))
-    rows = draw(pg, "biz.attachments", "handle, name, extension, content_type, size, message_ref, records, customers, suppliers",
-                "coalesce(excluded, false) = false AND records <> '{}'", n - len(out), seed)
-    for h, name, ext, ctype, size, ref, recs, cust, supp in rows:
+    want_att = n - len(out)
+    att_pool = draw(pg, "biz.attachments",
+                    "handle, name, extension, content_type, size, message_ref, records, customers, suppliers",
+                    "coalesce(excluded, false) = false AND records <> '{}'", max(want_att * 4, 20), seed)
+    for h, name, ext, ctype, size, ref, recs, cust, supp in att_pool:
+        if len(out) >= n:
+            break
         fail = ("not_a_business_document", "no file name") if not (name or "").strip() else None
-        shown = (f"Mail attachment: {name}\ntype: {ctype or ext}; size: {size}\nattached to: {labels(pg, recs or [])}; "
-                 f"customers {cust}; suppliers {supp}")
+        if fail is None:
+            attached = _confirmed_file_records(pg, h, name, None, recs or [])
+            if not attached:
+                continue
+        else:
+            attached = list(recs or [])
+        rec_labels = _record_labels_with_context(pg, attached)
+        hints = [tok for lab in rec_labels for tok in re.findall(r"[A-Za-z0-9-]{4,}", lab)]
+        excerpt = _file_excerpt(pg, h, hints, source="attachment")
+        excerpt_line = f"\ncaptured text excerpt: {excerpt}" if excerpt else ""
+        shown = (f"Mail attachment: {name}\ntype: {ctype or ext}; size: {size}\nattached to: {rec_labels}; "
+                 f"customers {_party_labels(pg, cust or [])}; suppliers {_party_labels(pg, supp or [])}{excerpt_line}")
         out.append(_item("files", h, shown, handle=h, fail=fail))
     return out
 
 
 def sample_calendar(pg: Any, n: int, seed: str, now: Optional[dt.datetime] = None) -> list[dict]:
+    from operating import calendar_filter as cf
     now = now or dt.datetime.now(dt.timezone.utc)
+    pool = max(n * 4, 40)
     rows = pg.execute(
         "SELECT handle, subject, organizer, attendees, location, start_at, end_at, is_all_day, is_online, mailbox, records, customers, suppliers "
         "FROM biz.meetings WHERE start_at > %s AND start_at < %s AND NOT coalesce(is_cancelled, false) AND NOT coalesce(excluded, false) "
-        "ORDER BY md5(coalesce(handle, '') || %s) LIMIT %s", (now, now + dt.timedelta(days=30), seed, n)).fetchall()
+        "ORDER BY md5(coalesce(handle, '') || %s) LIMIT %s", (now, now + dt.timedelta(days=30), seed, pool)).fetchall()
     out = []
     for h, subj, org, att, loc, start, end, allday, online, box, recs, cust, supp in rows:
+        if len(out) >= n:
+            break
         fail = None
         if end is not None and end < start:
             fail = ("time_wrong", "ends before it starts")
@@ -249,8 +448,14 @@ def sample_calendar(pg: Any, n: int, seed: str, now: Optional[dt.datetime] = Non
             fail = ("not_business", "no subject")
         elif not att and not (org or "").strip():
             fail = ("attendees_wrong", "no organizer and no attendees")
+        if fail is None and not cf.is_business_meeting(
+            subj, organizer=org, attendees=att, is_all_day=bool(allday),
+            is_online=bool(online), location=loc, records=recs, customers=cust, suppliers=supp,
+        ):
+            continue
+        clean_loc = cf.clean_location(loc)
         shown = (f"subject: {subj}\norganizer: {org}\nattendees: {_clip(att, 600)}\nstarts: {start}; ends: {end}; all day: {allday}; "
-                 f"online: {online}; location: {loc}\ncalendar of: {box}\nattributed records: {labels(pg, recs or [])}; "
+                 f"online: {online}; location: {clean_loc}\ncalendar of: {box}\nattributed records: {labels(pg, recs or [])}; "
                  f"customers {cust}; suppliers {supp}")
         out.append(_item("calendar", h, shown, fail=fail))
     return out
@@ -295,6 +500,7 @@ def record_problems(label: Any, record_date: Any, fields: Any, today: dt.date) -
 
 
 def check_records(pg: Any, seed: str, per_type: int = RECORDS_PER_TYPE, today: Optional[dt.date] = None) -> dict[str, Any]:
+    from operating.pg.generic_records import fallback_record_label
     today = today or dt.date.today()
     per: dict[str, dict] = {}
     failures: list[dict] = []
@@ -303,10 +509,11 @@ def check_records(pg: Any, seed: str, per_type: int = RECORDS_PER_TYPE, today: O
                           "ORDER BY md5(record_id || %s) LIMIT %s", (t, seed, per_type)).fetchall()
         ok = 0
         for rid, label, rdate, fields, handle in rows:
-            bad = record_problems(label, rdate, fields, today)
+            shown_label = label or fallback_record_label(t, label, fields)
+            bad = record_problems(shown_label, rdate, fields, today)
             ok += not bad
             for reason, why in bad:
-                failures.append({"type": "records", "record_type": t, "key": rid, "shown": f"{t} {label}", "reason": reason, "why": why})
+                failures.append({"type": "records", "record_type": t, "key": rid, "shown": f"{t} {shown_label}", "reason": reason, "why": why})
         per[t] = {"n": len(rows), "ok": ok, "pct": round(100.0 * ok / len(rows), 1) if rows else None}
     return {"by_record_type": per, "failures": failures,
             "n": sum(p["n"] for p in per.values()), "ok": sum(p["ok"] for p in per.values())}

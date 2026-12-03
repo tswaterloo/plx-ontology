@@ -3,7 +3,7 @@
 # Postgres, capture and the app; the job's Python, its tool hosts and its Claude sessions use the
 # Spark's 20 cores).
 #   spark_run.sh [--host s7d3d|sb4ec] [--sha <commit>] [--ship <path>]... [--out <dir>]...
-#                [--env NAME]... [--state copy|none] [--pg box|standby] [--name <label>] [--spark-out <dir>]...
+#                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg box|standby] [--name <label>] [--spark-out <dir>]...
 #                [--cleanup-ship] -- <command> [args...]
 # Postgres: every run logs in as plx_eval, a FULL reader (read-only): fine for owner-level evals
 #   and benches. Evals as a staff or restricted reader stay on the box until a scoped Spark
@@ -16,7 +16,8 @@
 # Inside the job the box's paths hold (deploy/spark/spark_run_remote.py builds the sandbox):
 #   /data/OntologyProject and the caller's checkout path = <commit> (default: HEAD of the
 #   checkout you run from); /data/venv = the Spark's Python; /data/plx-state = the Spark's copy
-#   of the box's stores (spark_state_sync.py; --state none: empty); postgresql:///plx = the box's
+#   of the box's stores (spark_state_sync.py, kept by plx-spark-state-sync.timer; a capture
+#   copy older than 30 h refuses the run unless --state-stale-ok; --state none: empty); postgresql:///plx = the box's
 #   Postgres as plx_eval (read-only, enforced on the box by the relay's peer map, whatever user
 #   the job asks for); `claude` and the Workbench/autopilot Claude homes with the current access
 #   token (spark_cred_sync.sh); `sudo -n -u X cmd` runs cmd.
@@ -42,7 +43,7 @@
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
-host=${SPARK_HOST:-s7d3d} sha="" state=copy pg=${SPARK_PG:-box} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
+host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-box} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
 mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
@@ -50,7 +51,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --pg) pg=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
   --mem-cap) mem_cap=$2; shift 2 ;; --cpu-weight) cpu_weight=$2; shift 2 ;;
   --name) name=$2; shift 2 ;; --no-sandbox) sandbox=never; shift ;; --sandbox) sandbox=always; shift ;;
-  --cleanup-ship) cleanup_ship=1; shift ;; --) shift; break ;; -h|--help) sed -n 2,40p "$0"; exit 2 ;;
+  --cleanup-ship) cleanup_ship=1; shift ;; --state-stale-ok) stale_ok=1; shift ;; --) shift; break ;; -h|--help) sed -n 2,40p "$0"; exit 2 ;;
   *) echo "spark_run: unknown option $1 (the command goes after --)" >&2; exit 2 ;; esac; done
 [ $# -gt 0 ] || { echo "usage: spark_run.sh [options] -- <command> [args...]" >&2; exit 2; }
 case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&2; exit 2 ;; esac
@@ -143,7 +144,7 @@ for r in "${spark_out_paths[@]+"${spark_out_paths[@]}"}"; do
   $R "mkdir -p -m 700 ~/plx-run/files$r" || { echo "spark_run: creating $r on $host failed" >&2; exit 97; }
 done
 # the run description, one JSON line on stdin (variable values never on a command line)
-spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_PG=$pg SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
+spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_OK=$stale_ok SPEC_PG=$pg SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
   python3 "$here/spark_run_spec.py" "${#ship_paths[@]}" "${ship_paths[@]+"${ship_paths[@]}"}" \
   "$(( ${#out_paths[@]} + ${#spark_out_paths[@]} ))" "${out_paths[@]+"${out_paths[@]}"}" "${spark_out_paths[@]+"${spark_out_paths[@]}"}" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "$@") || exit 2
 # memory guard (as spark_test.sh): the run's scope holds MemoryMax = min(MemAvailable - reserve,

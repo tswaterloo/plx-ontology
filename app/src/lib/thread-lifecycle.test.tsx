@@ -331,4 +331,29 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.turns[0].question).toBe("What open orders should we discuss?");
     expect(result.current.turns[0].spaceLabel).toBe("Meeting · Weekly catchup");
   });
+
+  it("restores a re-checked saved answer with its note and a withheld one as a notice with its reason", () => {
+    const { result } = renderHook(() => useThread("ask"));
+    const why = "A source of this answer is no longer open to you.";
+    act(() => {
+      result.current.seed(
+        [
+          {
+            question: "What were our sales last month?",
+            answer: {
+              answer_id: "a_re_1", question: "What were our sales last month?", conversation_id: "conv_re_1",
+              outcome: "answered", latency_ms: 12, access_label: null, direct_answer: "1.31M CAD.",
+              facts: [], not_found: [], hidden: { count: 0, by_owner: [] }, conflicts: [], freshness: {},
+            },
+            rechecked: "Re-checked against your access now.",
+          },
+          { question: "Where is PO 5598?", answer: null, withheld: why },
+        ],
+        { conversationId: "conv_re_1" },
+      );
+    });
+    const [kept, held] = result.current.turns;
+    expect([kept.phase, kept.rechecked]).toEqual(["done", "Re-checked against your access now."]);
+    expect([held.phase, held.error, held.notice]).toEqual(["error", why, "withheld"]);
+  });
 });

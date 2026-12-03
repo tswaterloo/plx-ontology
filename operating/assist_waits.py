@@ -28,6 +28,8 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from operating.crypto import app_seal
 SCHEMA = "assist"
 SAME_EVENT_WINDOW_SECONDS = 120.0
+STALE_WAIT_PROMISE_DAYS = 30
+DUPLICATE_WINDOW_DAYS = 14
 
 _WAIT_LEAD_RE = re.compile(
     r"^(?:(?:still\s+)?waiting\s+(?:for|on)\s+|awaiting\s+|no\s+answer\s+yet\s+from\s+[^:]+:\s*)",
@@ -53,6 +55,10 @@ _WAIT_FROM_TRAILING_RE = re.compile(
 _WAIT_FROM_ANY_RE = re.compile(
     r"(?:\bfrom\s+([A-Z][A-Za-z0-9.'&-]+(?:\s+[A-Z][A-Za-z0-9.'&-]+){0,3})\b|"
     r"^([A-Z][A-Za-z0-9.'&-]+(?:\s+[A-Z][A-Za-z0-9.'&-]+){0,2})\s*:)"
+)
+_WAIT_FROM_SELF_RE = re.compile(  # guard-ok: English first-person pronouns in waiting_on text indicating a wait on ourselves
+    r"(?:\bfrom\s+(?:us|our\s+side|our\s+team|me)\b|\b(?:whether|if)\s+(?:we|i)\b)",
+    re.IGNORECASE,
 )
 _PROMISE_LEAD_RE = re.compile(r"^you\s+said\s*:\s*", re.IGNORECASE)
 _POSSESSIVE_RE = re.compile(r"(?:'s|\u2019s)\b", re.IGNORECASE)
@@ -199,6 +205,61 @@ def is_self_wait(
                 return True
             if len(full_words) >= 2 and set(full_words) <= set(cp_words):
                 return True
+    return False
+
+
+def _said_targets_owner(
+    owner_person: Any,
+    said: Any,
+    *,
+    staff_names: Mapping[str, str] = (),  # type: ignore[assignment]
+    mine_addrs: Iterable[str] = (),
+) -> bool:
+    """True when ``waiting_on`` text explicitly says the wait is on our own side
+    (``from us`` / ``from our side`` / ``whether we ...``) or on the owner themselves
+    (``Vince's decision``, ``Luis's answer``, ``from Vince``)."""
+    cleaned = _clean_text(said)
+    if not cleaned:
+        return False
+    if _WAIT_FROM_SELF_RE.search(cleaned):
+        return True
+    inferred = _infer_counterpart_from_said(cleaned)
+    if inferred and is_self_wait(owner_person, inferred, staff_names=staff_names, mine_addrs=mine_addrs):
+        return True
+    for m_poss in re.finditer(r"\b([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+)?)(?:'s|\u2019s)\b", cleaned):
+        if is_self_wait(owner_person, m_poss.group(1), staff_names=staff_names, mine_addrs=mine_addrs):
+            return True
+    return False
+
+
+def is_inverted_wait(
+    owner_person: Any,
+    said: Any,
+    counterpart: Any,
+    *,
+    raw_counterpart: Any = "",
+    needs_act: Any = None,
+    actor_person: Any = None,
+    promise: Any = "",
+    from_side: Any = "",
+    staff_names: Mapping[str, str] = (),  # type: ignore[assignment]
+    mine_addrs: Iterable[str] = (),
+) -> bool:
+    """True when a ``waiting_on`` reading is actually an inbound/self-directed ask rather
+    than an outbound wait where ``owner_person`` waits on another party."""
+    side = str(from_side or "").strip().lower()
+    if side in ("customer", "outside"):
+        return True
+    if is_self_wait(owner_person, counterpart, staff_names=staff_names, mine_addrs=mine_addrs):
+        return True
+    if raw_counterpart and is_self_wait(owner_person, raw_counterpart, staff_names=staff_names, mine_addrs=mine_addrs):
+        return True
+    if _said_targets_owner(owner_person, said, staff_names=staff_names, mine_addrs=mine_addrs):
+        return True
+    owner_low = str(owner_person or "").strip().lower()
+    actor_low = str(actor_person or "").strip().lower()
+    if bool(needs_act) and owner_low and actor_low == owner_low and not _clean_text(promise):
+        return True
     return False
 
 
@@ -475,7 +536,9 @@ SELECT n.sender_person, n.kind, n.tk, n.source, n.message_key, n.said_at, {said}
              WHERE n.source = 'teams_messages') y) z), '[]'::jsonb) AS markings,
        e_info.sender, e_info.subject, coalesce(e_info.to_addresses, '{{}}'::text[]),
        t_info.sender, t_info.subject,
-       coalesce((SELECT m.addrs FROM mine m WHERE m.mailbox = n.sender_person LIMIT 1), '{{}}'::text[])
+       coalesce((SELECT m.addrs FROM mine m WHERE m.mailbox = n.sender_person LIMIT 1), '{{}}'::text[]),
+       n.needs_act, n.actor_person, {app_seal.opened_sql("n.promise", "assist.readings", "promise", "n")},
+       coalesce(n.from_side, '')
 FROM newest n
 LEFT JOIN lag l ON l.person = n.sender_person AND l.kind = n.kind
 CROSS JOIN LATERAL (SELECT coalesce(((n.due + 1)::timestamp AT TIME ZONE %(tz)s),
@@ -619,6 +682,17 @@ lg AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
 SELECT count(*) FROM upd"""
 
 
+_CLOSE_INVERTED = f"""
+WITH x AS (SELECT * FROM jsonb_to_recordset(%(rows)s::jsonb) AS x(owner_person text, subject_key text)),
+upd AS (UPDATE {SCHEMA}.matters m SET state = 'done', done_reason = 'inverted_direction', done_at = now()
+        FROM x WHERE m.owner_person = x.owner_person AND m.kind = 'wait'
+          AND m.subject_key = x.subject_key AND m.state = 'open'
+        RETURNING m.matter_id),
+lg AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
+       SELECT matter_id, 'closed', jsonb_build_object('reason', 'inverted_direction') FROM upd RETURNING 1)
+SELECT count(*) FROM upd"""
+
+
 def _load_open_conversations(pg: Any) -> dict[str, list[dict[str, Any]]]:
     cols = ("matter_id", "owner_person", "subject_key", "sources", "basis_at", "title",
             "detail", "next_act", "due_at", "counterpart", "counterpart_party")
@@ -652,6 +726,7 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
     open_convs = _load_open_conversations(pg) if has_promises else {}
 
     upserts: list[dict[str, Any]] = []
+    inverted_waits: list[dict[str, str]] = []
     enrichments: dict[str, dict[str, Any]] = {}
     noise_skipped = 0
     self_skipped = 0
@@ -659,7 +734,8 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
 
     for (sender_person, kind, tk, source, message_key, said_at, said, raw_due, due_at,
          counterpart, counterpart_party, summary, act, quote, audiences, markings,
-         e_sender, e_subject, to_addrs, t_sender, t_subject, mine_addrs) in rows:
+         e_sender, e_subject, to_addrs, t_sender, t_subject, mine_addrs,
+         needs_act, actor_person, reading_promise, from_side) in rows:
         msg_sender = e_sender if source == "emails" else t_sender
         msg_subject = e_subject if source == "emails" else t_subject
         if is_automated_system_alert(
@@ -676,11 +752,20 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
         resolved_cp = resolve_wait_counterpart(
             counterpart, clean_said, to_addrs or (), mine_addrs or (), staff_names,
         )
-        if kind == "wait" and (
-            is_self_wait(sender_person, resolved_cp, staff_names=staff_names, mine_addrs=mine_addrs or ())
-            or is_self_wait(sender_person, counterpart, staff_names=staff_names, mine_addrs=mine_addrs or ())
+        if kind == "wait" and is_inverted_wait(
+            sender_person,
+            clean_said,
+            resolved_cp,
+            raw_counterpart=counterpart,
+            needs_act=needs_act,
+            actor_person=actor_person,
+            promise=reading_promise,
+            from_side=from_side,
+            staff_names=staff_names,
+            mine_addrs=mine_addrs or (),
         ):
             self_skipped += 1
+            inverted_waits.append({"owner_person": sender_person, "subject_key": tk})
             continue
         next_act = "ask_person" if due_at is None else ("new_message" if kind == "wait" else "nothing")
 
@@ -752,12 +837,19 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
         row = pg.execute(_upsert_waits_sql(), {"rows": json.dumps(upserts, default=str)}).fetchone()
         changed, opened = int(row[0]), int(row[1])
 
+    inverted_closed = 0
+    if inverted_waits:
+        inverted_closed = int(
+            pg.execute(_CLOSE_INVERTED, {"rows": json.dumps(inverted_waits)}).fetchone()[0]
+        )
+
     return {
         "changed": changed + enriched_count,
         "opened": opened,
         "merged_into_conversation": merged,
         "system_noise_skipped": noise_skipped,
         "self_wait_skipped": self_skipped,
+        "inverted_waits_closed": inverted_closed,
     }
 
 
@@ -825,6 +917,126 @@ def reconcile_duplicate_promises(pg: Any) -> dict[str, int]:
     return {"merged": len(verdicts)}
 
 
-def reverify(pg: Any) -> dict[str, int]:
-    """Close a wait someone answered and a promise the person kept (module text)."""
-    return {"closed": int(pg.execute(_CLOSE).fetchone()[0])}
+_AGE_STALE_SQL = f"""
+WITH upd AS (
+  UPDATE {SCHEMA}.matters m
+  SET state = 'done', done_reason = 'stale_aged_out', done_at = now()
+  WHERE m.kind IN ('wait', 'promise')
+    AND m.state = 'open'
+    AND coalesce(m.touched_at, m.basis_at) < %(cutoff)s
+    AND (m.due_at IS NULL OR m.due_at < %(cutoff)s)
+    AND NOT EXISTS (
+      SELECT 1 FROM {SCHEMA}.matter_log l
+      WHERE l.matter_id = m.matter_id AND l.what = 'requested' AND l.at >= %(cutoff)s
+    )
+  RETURNING m.matter_id
+),
+lg AS (
+  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
+  SELECT matter_id, 'closed', jsonb_build_object('reason', 'stale_aged_out')
+  FROM upd RETURNING 1
+)
+SELECT count(*) FROM upd"""
+
+
+def _open_waits_and_promises_sql() -> str:
+    return f"""
+SELECT matter_id, owner_person, kind, subject_key, sources, basis_at,
+       title, detail, counterpart, plan_status
+FROM {app_seal.relation(_MT, named=True)}
+WHERE kind IN ('wait', 'promise') AND state = 'open'"""
+
+
+def reconcile_duplicate_waits(
+    pg: Any,
+    *,
+    window_days: int = DUPLICATE_WINDOW_DAYS,
+) -> dict[str, int]:
+    """Conservatively close older exact-duplicate open ``promise`` / ``wait`` matters for the
+    same owner within ``window_days``, keeping the newest (or drafted) item and never merging
+    items referencing different order/PO/lot codes."""
+    from operating import assist_matters as am
+    from operating import assist_plan_hygiene as aph
+
+    cols = ("matter_id", "owner_person", "kind", "subject_key", "sources", "basis_at",
+            "title", "detail", "counterpart", "plan_status")
+    rows = [dict(zip(cols, r)) for r in pg.execute(_open_waits_and_promises_sql()).fetchall()]
+    if len(rows) < 2:
+        return {"closed": 0}
+
+    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        title_key = aph.canonical_title_key(row.get("title") or "")
+        if len(title_key) < 8:
+            continue
+        owner = str(row.get("owner_person") or "").strip().lower()
+        kind = str(row.get("kind") or "").strip().lower()
+        cp = re.sub(r"\s+", " ", str(row.get("counterpart") or "").strip().lower())
+        groups.setdefault((owner, kind, title_key, cp), []).append(row)
+
+    window_sec = max(0, int(window_days)) * 86400
+    verdicts: list[dict[str, str]] = []
+    min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        members.sort(
+            key=lambda r: (
+                r.get("plan_status") in ("drafted", "needs_you"),
+                r.get("basis_at") or min_dt,
+                str(r.get("matter_id") or ""),
+            ),
+            reverse=True,
+        )
+        kept: list[tuple[Optional[dt.datetime], frozenset[str], frozenset[str]]] = []
+        for item in members:
+            basis = item.get("basis_at")
+            codes = aph.distinct_codes(f"{item.get('title') or ''} {item.get('detail') or ''}")
+            srcs = item.get("sources") if isinstance(item.get("sources"), Mapping) else {}
+            recs = frozenset(str(x).strip().lower() for x in (srcs.get("records") or ()) if x)
+            is_dup = False
+            for prev_basis, prev_codes, prev_recs in kept:
+                if prev_codes != codes or prev_recs != recs:
+                    continue
+                if isinstance(basis, dt.datetime) and isinstance(prev_basis, dt.datetime):
+                    if abs((prev_basis - basis).total_seconds()) > window_sec:
+                        continue
+                is_dup = True
+                break
+            if is_dup:
+                verdicts.append({
+                    "matter": str(item["matter_id"]),
+                    "state": "done",
+                    "reason": "duplicate_superseded",
+                })
+            else:
+                kept.append((basis, codes, recs))
+
+    if verdicts:
+        am.set_states(pg, verdicts)
+    return {"closed": len(verdicts)}
+
+
+def age_stale_waits(
+    pg: Any,
+    *,
+    now: Optional[dt.datetime] = None,
+    days: int = STALE_WAIT_PROMISE_DAYS,
+) -> dict[str, int]:
+    """Age out unacted ``promise`` and ``wait`` matters older than ``days`` past their last
+    activity and due date (preserving any item with a recent draft request, and never touching
+    ``conversation`` / ``task`` / ``approval`` / ``record`` matters)."""
+    stamp = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = stamp - dt.timedelta(days=max(1, int(days)))
+    aged = int(pg.execute(_AGE_STALE_SQL, {"cutoff": cutoff}).fetchone()[0])
+    return {"aged_out": aged}
+
+
+def reverify(pg: Any, *, now: Optional[dt.datetime] = None) -> dict[str, int]:
+    """Close a wait someone answered and a promise the person kept, then deduplicate exact
+    within-14d duplicates and age out stale >30d unacted promises/waits."""
+    closed = int(pg.execute(_CLOSE).fetchone()[0])
+    dup = reconcile_duplicate_waits(pg)["closed"]
+    aged = age_stale_waits(pg, now=now)["aged_out"]
+    return {"closed": closed, "duplicates_closed": dup, "stale_aged_out": aged}

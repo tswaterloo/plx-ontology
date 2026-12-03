@@ -484,6 +484,7 @@ def _is_commitment_matter(item: Mapping[str, Any]) -> bool:
 
 
 def _matter_action(item: Mapping[str, Any], kind: str) -> tuple[str, str]:
+    from operating import needs_rank as nr
     if _is_commitment_matter(item):
         return "do", "Commitment"
     if kind == "reply":
@@ -498,9 +499,17 @@ def _matter_action(item: Mapping[str, Any], kind: str) -> tuple[str, str]:
         return "check", "Waiting"
     if kind == "alert":
         return "decide", "Decide"
-    if item.get("next_act") == "system_write":
-        return "do", "Enter it"
-    return "do", "Do it"
+    label = nr.concrete_step_label(
+        "enter" if item.get("next_act") == "system_write" else "do",
+        next_act=str(item.get("next_act") or ""),
+        kind=kind,
+        person=clean_person(item.get("counterpart") or item.get("sender")) or "",
+        title=str(item.get("subject") or ""),
+        line=str(item.get("summary") or item.get("note") or ""),
+        ask=str(item.get("ask") or ""),
+        object_type=str(item.get("object_type") or ""),
+    )
+    return "do", label
 
 
 def _item_section_and_badge(
@@ -1699,6 +1708,39 @@ def _matched_staff_rows(backend: Any, reader: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _snapshot_primary_role(backend: Any, reader: Any) -> Optional[str]:
+    """Primary functional role from the team-activity snapshot's learned work roles (e.g. a
+    Purchasing buyer listed under legacy AD dept Customer Service with no job title)."""
+    team_file_fn = getattr(backend, "_team_file", None)
+    my_oids_fn = getattr(backend, "_my_oids", None)
+    if not callable(team_file_fn) or not callable(my_oids_fn):
+        return None
+    try:
+        from . import team_view as tv
+        people = (tv.snapshot(team_file_fn()) or {}).get("people") or {}
+        mine = my_oids_fn(reader)
+        roles = {str(r).strip().lower() for oid in mine for r in ((people.get(oid) or {}).get("roles") or ())}
+    except Exception:  # noqa: BLE001  # guard-ok: best-effort role lookup from optional team snapshot
+        return None
+    if not roles:
+        return None
+    if "purchasing" in roles and "customer_service" not in roles:
+        return "purchasing"
+    if "quality" in roles:
+        return "quality"
+    if "payables" in roles and "receivables" not in roles and "finance" not in roles:
+        return "finance_ap"
+    if "finance" in roles or "receivables" in roles:
+        return "finance"
+    if "purchasing" in roles:
+        return "purchasing"
+    if "customer_service" in roles:
+        return "customer_service"
+    if "production" in roles or "production_planning" in roles:
+        return "production"
+    return None
+
+
 def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
     """Primary department/functional role for tailoring default Insights tiles and Assist
     workflow templates: one of ``owner``, ``executive``, ``purchasing``, ``customer_service``,
@@ -1712,7 +1754,7 @@ def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
         return "executive"
     matched = _matched_staff_rows(backend, reader)
     if not matched:
-        return None
+        return _snapshot_primary_role(backend, reader)
     for r in matched:
         dept = str(r.get("department") or "").strip()
         title = str(r.get("title") or "").strip()
@@ -1740,6 +1782,11 @@ def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
                 return "finance"
             if roster.staff_matches_role("production_planning", department="", title=title):
                 return "production"
+        # Learned work role from actual system activity overrides broad legacy AD department
+        # when no explicit title narrowed it (e.g. Purchasing buyer under AD Customer Service).
+        snap_role = _snapshot_primary_role(backend, reader)
+        if snap_role:
+            return snap_role
         if roster.staff_matches_role("quality", department=dept, title=title) or _QC_ROLE_RE.search(dept):
             return "quality"
         if roster.staff_matches_role("purchasing", department=dept, title=title):
@@ -2033,6 +2080,7 @@ def _place_matters(backend: Any, raw: list[Mapping[str, Any]], rows: list[m.Home
         LOG.info("home needs: no Assist pool; %d matter rows ordered by age", len(rows))
         return rows, "", None
     owner_of = {str(i.get("item_id") or ""): str(i.get("owner") or "").strip().lower() for i in raw}
+    next_act_of = {str(i.get("item_id") or ""): str(i.get("next_act") or "") for i in raw}
     promise = {str(i.get("item_id") or "") for i in raw if _is_commitment_matter(i)}
     try:
         with pool.connection() as pg:
@@ -2059,10 +2107,19 @@ def _place_matters(backend: Any, raw: list[Mapping[str, Any]], rows: list[m.Home
             # who asked, from the asking message itself (its sender as staff or party, by name)
             upd["person"] = clean_person(p.asker_name) or None
         if p.step == "chase":
-            upd["action"], upd["action_label"] = "check", f"Chase {row.person}" if row.person else "Chase"
+            upd["action"], upd["action_label"] = "check", f"Chase {row.person}" if row.person else "Chase thread"
         elif p.step in nr.STEP_WORDS and (row.matter_id or "") not in promise:
-            # the step the ask needs (needs_rank.step_of); a promise keeps its "Commitment" label
-            upd["action_label"] = nr.STEP_WORDS[p.step]
+            # concrete verb+object step label (never generic "Do it"); a promise keeps "Commitment"
+            upd["action_label"] = nr.concrete_step_label(
+                p.step,
+                next_act=next_act_of.get(row.matter_id or "", ""),
+                kind=row.kind,
+                person=str(upd.get("person") or row.person or ""),
+                title=row.title,
+                line=row.line,
+                ask=row.ask or "",
+                object_type=row.object_type or "",
+            )
         out.append(row.model_copy(update=upd))
     counts: dict[str, int] = {}
     for o in owner_of.values():

@@ -1180,7 +1180,7 @@ def profitability(call: Call, customer: str, *, today: date, question: str = "",
     # an order list not read whole gives its count as a lower bound.
     in_period = len(orders)
     if len(orders) > MAX_ORDERS:
-        orders = sorted(orders, key=lambda o: o.dates[0], reverse=True)
+        orders = sorted(orders, key=lambda o: o.dates[0], reverse=True)[:MAX_ORDERS]  # guard-ok: in_period and complete=False report the exact cut; past MAX_ORDERS totals are withheld
     # Within the time budget the order asked about is read first, then the most recent.
     key = re.sub(r"[^a-z0-9]", "", (focus or "").casefold())
     order_read = sorted(orders, key=lambda o: (

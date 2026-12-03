@@ -42,6 +42,7 @@ import {
   ArtifactsStudio,
   buildCreationPrompt,
   formatDeliverableChatTitle,
+  formatDeliverableTitle,
   inferChatArtifactType,
   isDeliverableChat,
   PINNED_IDS_KEY,
@@ -389,5 +390,24 @@ describe("ArtifactsStudio", () => {
         false,
       ),
     ).toBe("Q4_Landed_Cost_Tracker.xlsx");
+
+    // Meeting brief prompts, chart follow-ups, PO IDs, and long Assist job summaries never clip awkwardly
+    expect(
+      formatDeliverableChatTitle(
+        'Prepare a meeting brief for "Acme Goods" with key context, open items, and risks. Keep it structured.',
+        false,
+      ),
+    ).toBe("Meeting Brief: Acme Goods");
+    expect(
+      formatDeliverableChatTitle('For the chart "Late Sales Orders" break this down by customer', false),
+    ).toBe("Late Sales Orders");
+    expect(
+      formatDeliverableChatTitle("What's the chain of custody on PO 5482?", false),
+    ).toBe("Chain of custody on PO 5482");
+    expect(
+      formatDeliverableTitle(
+        'The flag is a false positive on the misc line MISC_NS ("Please see comments for the detailed billing explanation on this order")',
+      ),
+    ).toBe("The flag is a false positive on the misc line MISC_NS");
   });
 });

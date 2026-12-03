@@ -552,3 +552,94 @@ class LastGoodDiskAndStoredFallback(unittest.TestCase):
             "25 Nov 2026",
         )
         self.assertIsNone(ins.fixed_dates("SELECT * FROM sales WHERE d >= now() - interval '7 days'"))
+
+
+class FastFreshnessAndPriorParity(unittest.TestCase):
+    """Fast built-ins (such as ``receivables_to_chase``) invalidate immediately when any
+    business view they read rebuilds in ``biz.state``, and a fresh fast copy beats a stale
+    ``prior`` answer from an older door stamp."""
+
+    def test_fast_copy_invalidates_when_customer_balances_view_rebuilds(self):
+        from operator_api import insights as ins, insights_fast as f
+        from operator_api.tests import test_insights as ti
+        if ti.psycopg is None:
+            self.skipTest("psycopg not installed")
+        from operating.pg import business_views as bv
+        from operating.tests import pg_testdb
+        db, dsn = pg_testdb.create_db()
+        try:
+            s = bv.SCHEMA
+            with ti.psycopg.connect(dsn) as pg:
+                pg.execute(f"DROP SCHEMA IF EXISTS {s} CASCADE; DROP SCHEMA IF EXISTS ontology CASCADE; "
+                           f"CREATE SCHEMA {s}; CREATE SCHEMA ontology")
+                pg.execute(f"CREATE TABLE {s}.customer_balances (customer text, amount_due_currency text, "
+                           "amount_due numeric, days_overdue integer, handle text)")
+                pg.execute(f"CREATE TABLE {s}.state (view text, built_at text, rows bigint)")
+                pg.execute(f"INSERT INTO {s}.state VALUES ('customer_balances', '2026-12-02T05:44:00+00:00', 1)")
+                pg.execute("CREATE TABLE ontology.people_excluded_state (exclusion text, built_at text, "
+                           "updated_at text, covered_ver bigint)")
+                pg.execute("CREATE TABLE ontology.people_excluded_objects (object_id text)")
+                pg.execute("INSERT INTO ontology.people_excluded_state VALUES ('ids:x', 'b', 'u1', 100)")
+                pg.execute(f"INSERT INTO {s}.customer_balances VALUES ('Acme', 'CAD', 100.00, 5, 'h1')")
+            spec = ins.Spec(
+                id="receivables_to_chase", title="Overdue", about="a",
+                sql="SELECT customer, amount_due_currency AS currency, sum(amount_due) AS overdue "
+                    "FROM customer_balances WHERE days_overdue > 0 GROUP BY 1, 2 ORDER BY 1",
+                scope="everyone", fast=True,
+            )
+            now = [0.0]
+            maker = f.Fast(lambda: ti.psycopg.connect(dsn), lambda: [spec], fresh=300.0, clock=lambda: now[0])
+            first = maker.get(spec)["got"]["rows"]
+            self.assertEqual([ins._text(r["cells"][0]) for r in first], ["Acme"])
+            self.assertIsNotNone(maker.peek(spec))
+            # Midnight rollover rebuild of customer_balances adds newly-overdue CAD customers
+            # without touching people_excluded_state or waiting for fresh=300s to expire.
+            with ti.psycopg.connect(dsn) as pg:
+                pg.execute(f"INSERT INTO {s}.customer_balances VALUES ('Movati Athletic', 'CAD', 2253.50, 1, 'h2')")
+                pg.execute(f"UPDATE {s}.state SET built_at = '2026-12-03T05:44:13+00:00', rows = 2 "
+                           "WHERE view = 'customer_balances'")
+            self.assertIsNone(maker.peek(spec))
+            refreshed = maker.get(spec)["got"]["rows"]
+            self.assertEqual([ins._text(r["cells"][0]) for r in refreshed], ["Acme", "Movati Athletic"])
+        finally:
+            pg_testdb.drop_db(db)
+
+    def test_fresh_fast_peek_beats_stale_prior_after_door_stamp_moves(self):
+        from operator_api import insights as ins
+        from operator_api.tests import test_insights as ti
+        from operating.employee_permissions import FULL_READ_SCOPES
+        spec = next(s for s in ins.builtin() if s.id == "receivables_to_chase")
+        cols = ["customer", "currency", "overdue", "overdue_over_60"]
+        old_out = {"columns": cols, "rows": [{"cells": ["Acme", "CAD", "100.00", "0.00"]}],
+                   "truncated": False, "views": ["customer_balances"], "as_of": "2026-12-02T05:44:00+00:00"}
+        new_out = {"columns": cols, "rows": [{"cells": ["Acme", "CAD", "100.00", "0.00"]},
+                                             {"cells": ["Movati Athletic", "CAD", "2253.50", "0.00"]}],
+                   "truncated": False, "views": ["customer_balances"], "as_of": "2026-12-03T05:44:13+00:00"}
+        stamp = [7]
+        peek_val = [None]
+
+        class Maker:
+            def peek(self, s):
+                return peek_val[0] if s.id == spec.id else None
+
+            def get(self, s):
+                return {"got": old_out, "read_at": "2026-12-02T05:45:00+00:00"}
+
+        class B(ti.Backend):
+            def _insight_fast(self):
+                return Maker()
+
+        b = B(old_out, everyone=True)
+        keeper = ic.Keeper(ic.Kept(lambda: stamp[0], fresh=300.0),
+                           lambda r, sql: b._insight_read(r, sql), pool=ti.Later())
+        b._insight_keep = keeper
+        owner = ti.person("employee:owner")
+        owner.session.access = "full_read:" + "+".join(sorted(FULL_READ_SCOPES)) + ":mail_all"
+        # Seed Kept under stamp 7 with the 2026-12-02 answer.
+        seeded = b.insight_result(owner, "receivables_to_chase")
+        self.assertEqual([r[0] for r in seeded.rows], ["Acme"])
+        # customer_balances rebuilds -> door stamp moves to 8 and Fast already has the 2026-12-03 copy.
+        stamp[0] = 8
+        peek_val[0] = {"got": new_out, "read_at": "2026-12-03T05:44:23+00:00"}
+        got = b.insight_result(owner, "receivables_to_chase", stored_only=True)
+        self.assertEqual([r[0] for r in got.rows], ["Acme", "Movati Athletic"])

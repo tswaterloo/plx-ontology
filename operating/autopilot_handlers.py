@@ -404,9 +404,8 @@ def _greeting(sender: str) -> str:
 
 
 def _reply(event: Mapping[str, Any], lines: Sequence[str]) -> dict[str, Any]:
-    subject = event.get("subject") or ""
-    if subject and not re.match(r"^\s*re\s*:", subject, re.I):
-        subject = "RE: " + subject
+    from .assist_plan_hygiene import clean_draft_subject
+    subject = clean_draft_subject(event.get("subject") or "", is_reply=True)
     body = "\n".join([_greeting(event.get("sender") or ""), "", *lines, "",
                       "Best regards,"])
     sender = str(event.get("sender") or "")

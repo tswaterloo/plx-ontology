@@ -15,11 +15,11 @@ LOCK_KEY = 0x504C58_4A51  # "PLXJQ": one schema apply at a time per queue databa
 
 def apply(conn: Any) -> list[str]:
     """Apply the pending migrations on an idle connection; return the names applied."""
-    from operating.pg import migrate
+    from operating import pg_migrate as migrate
     return migrate.migrate(conn, values={}, directory=MIGRATIONS_DIR, ledger=LEDGER,
                            lock_key=LOCK_KEY)
 
 
 def status(conn: Any) -> dict[str, Any]:
-    from operating.pg import migrate
+    from operating import pg_migrate as migrate
     return migrate.status(conn, MIGRATIONS_DIR, ledger=LEDGER)

@@ -242,16 +242,19 @@ class ScreensMixin:
     def weekly_review(self, reader: Reader, week: Optional[date], *,
                       ahead: bool = False) -> m.Brief:
         from .briefs import LATE_ROWS, WEEKLY_FILE, late_from_home
+        from . import weekly_cache
         got = self._serving(reader, ("weekly", weekly_key(week)),
                             lambda: BriefsMixin.weekly_review(self, reader, week, ahead=ahead),
                             self._screen_inputs(files=(
                                 self.data_dir / WEEKLY_FILE if self.data_dir else None,)),
-                            reading=lambda: BriefsMixin.weekly_reading(self, reader))
-        if not getattr(got, "reading", False) and callable(getattr(self, "late_list", None)):
-            # Always reconcile the "Late purchase orders (open now)" section against the
-            # reader's live late list even when `_serving` returned a cached weekly review
-            # from an earlier day so `days late` matches Home, /late, /records, and /po/*.
-            return late_from_home(got, lambda: self.late_list(reader, limit=LATE_ROWS))
+                            reading=lambda: BriefsMixin.weekly_reading(self, reader, week))
+        if not getattr(got, "reading", False):
+            weekly_cache.clear_began(self, reader.key, week)
+            if callable(getattr(self, "late_list", None)):
+                # Always reconcile the "Late purchase orders (open now)" section against the
+                # reader's live late list even when `_serving` returned a cached weekly review
+                # from an earlier day so `days late` matches Home, /late, /records, and /po/*.
+                return late_from_home(got, lambda: self.late_list(reader, limit=LATE_ROWS))
         return got
 
     def _warm_home_list_tiles(self, reader: Reader) -> None:
@@ -1220,7 +1223,15 @@ class ScreensMixin:
             # mailbox's copy is dead for them, so it is replaced by the resolved one or dropped
             who = link_reader(self, reader)
             state = getattr(self, "state_dir", None)
-            ext_url, ext_label = resolve_external_link(h, fields=sv.fields, state_dir=state, reader=who)
+            fields = sv.fields
+            if h.startswith("api://"):
+                # a Portal row opens the live Portal by the id both databases hold
+                from .ask_evidence import fill_portal_ids
+                from .portal_ids import finder as portal_ids_finder
+                row = [{"handle": h, "_fields": dict(sv.fields or {})}]
+                fill_portal_ids(row, portal_ids_finder(self))
+                fields = row[0]["_fields"]
+            ext_url, ext_label = resolve_external_link(h, fields=fields, state_dir=state, reader=who)
             update: dict[str, Any] = {}
             if ext_url or h.startswith("graph-mail://"):
                 update = {"external_url": ext_url, "external_label": ext_label}
@@ -1561,9 +1572,10 @@ class ScreensMixin:
                         auth_codes=acct[1],
                         auth_currency=acct[2],
                     )
+            from operating.pg.generic_records import fallback_record_label
             return {
                 "type": row[0],
-                "label": row[1],
+                "label": row[1] or fallback_record_label(rec_type, row[1], fields),
                 "fields": fields,
                 "changed_at": row[3].isoformat() if hasattr(row[3], "isoformat") else row[3],
                 "handle": row[4],

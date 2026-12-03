@@ -163,6 +163,58 @@ class OwnerEvalHostTest(unittest.TestCase):
             self.assertEqual(tool.main(["--out", str(self.tmp / "on")], environ=fake), 0)
         self.assertEqual(errors.getvalue(), "")
 
+    def test_the_owner_reader_reads_every_mailbox_as_the_live_owner_does(self):
+        """HARD20 r5 (2026-12-03): the bench's --full-read reader was a scoped full reader
+        (Own, reports' and shared mail), so it saw 11 of 167
+        captured mailboxes while the live owner, whose grant is marked ``owner``, sees all
+        167, and mail questions scored as "no mail". --owner marks the grant as the live
+        host marks the owner's; --full-read alone stays scoped (no product rule loosened);
+        the summary states the reach; a role reader cannot be the owner."""
+        from unittest import mock
+        from integrations.people_exclusion import PeopleExclusion
+        excluded = "aaaaaaaa-bbbb-4ccc-8ddd-000000000000"
+
+        def reader(args):
+            out = self.tmp / "-".join(a.strip("-") for a in args)
+            with contextlib.redirect_stdout(io.StringIO()) as printed, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(tool.main(["--out", str(out), *args], environ=ENV), 0)
+            HostConfig.from_file(out / "host.json")   # loads as the host loads it
+            held = ep.EmployeePermissionResolver(
+                ep.EmployeePermissionPolicy.from_file(out / "employee_policy.json"),
+                ep.PortalAccessSnapshot(out / "portal_access.json"),
+                people_exclusion=PeopleExclusion([excluded])).resolve(
+                ep.EmployeePrincipal(TID, OID))
+            summary = json.loads(printed.getvalue())
+            return (summary["mail_reach"], summary["owner"], summary["full_read"],
+                    held.unrestricted(), held.owner(), held.full_mail())
+
+        with mock.patch.dict(os.environ, {ep.FULL_MAIL_READERS_ENV: ""}):
+            self.assertEqual(reader(["--owner"]),
+                             ("every_mailbox", True, True, True, True, True))
+            self.assertEqual(reader(["--full-read", "--owner"]),
+                             ("every_mailbox", True, True, True, True, True))
+            self.assertEqual(reader(["--full-read"]),
+                             ("own_reports_shared", False, True, True, False, False))
+            self.assertEqual(reader([])[:2], ("own_and_shared", False))
+        # an undecidable people guard: the owner mark grants nothing (fail closed)
+        files = tool.build(CLAIMS, owner=True)
+        tool.write(self.tmp / "undecided", files)
+        held = ep.EmployeePermissionResolver(
+            ep.EmployeePermissionPolicy.from_file(self.tmp / "undecided" / "employee_policy.json"),
+            ep.PortalAccessSnapshot(self.tmp / "undecided" / "portal_access.json"),
+            people_exclusion=PeopleExclusion(unavailable="excluded_people_unresolved")
+        ).resolve(ep.EmployeePrincipal(TID, OID))
+        self.assertFalse(held.owner())
+        self.assertFalse(held.full_mail())
+        with self.assertRaises(ValueError):
+            tool.build(CLAIMS, role="purchasing", owner=True)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tool.main(["--out", str(self.tmp / "ro"), "--role", "quality",
+                                        "--owner"], environ=ENV), 2)
+        self.assertFalse((self.tmp / "ro").exists())
+
     def test_a_department_member_is_routed_by_its_department_never_as_an_admin(self):
         from operating.briefing import Routing
         for role, (principals, marking) in tool.ROLES.items():

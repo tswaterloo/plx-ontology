@@ -599,6 +599,210 @@ class WorkflowPgCase(unittest.TestCase):
         self.assertNotIn("bot-99", j_bot["text"])
         self.assertNotIn("{", j_bot["text"])
 
+    def test_ordinary_staff_unlocked_and_access_class_finance_and_exclusions_enforced(self):
+        """AL1: replace dept/title regex with real door on biz.access_classes (owner 11-17 rule)."""
+        from unittest import mock
+        from operating.pg.access_classes import OWNER_KEY
+
+        vince = "11111111-1111-4111-8111-111111111111"
+        jesse = "22222222-2222-4222-8222-222222222222"
+        outsider = "33333333-3333-4333-8333-333333333333"
+        inactive = "44444444-4444-4444-8444-444444444444"
+        excluded_oid = "55555555-5555-4555-8555-555555555555"
+
+        self.pg.execute("""
+            CREATE TABLE biz.staff (
+              person_id text, email text, department text, title text, is_active boolean DEFAULT true);
+            CREATE TABLE biz.access_classes (
+              id integer PRIMARY KEY,
+              audience_keys text[] NOT NULL,
+              rec_marks text[] NOT NULL,
+              doc_marks text[] NOT NULL DEFAULT '{}',
+              blocked boolean NOT NULL DEFAULT false);
+            CREATE TABLE biz.col_classes (
+              id integer PRIMARY KEY,
+              marks jsonb NOT NULL DEFAULT '{}'::jsonb,
+              needs jsonb NOT NULL DEFAULT '{}'::jsonb);
+            ALTER TABLE biz.alerts
+              ADD COLUMN access_class integer,
+              ADD COLUMN needs integer[] NOT NULL DEFAULT '{}',
+              ADD COLUMN col_needs integer[] NOT NULL DEFAULT '{}',
+              ADD COLUMN ai_ok boolean NOT NULL DEFAULT true;
+            CREATE TABLE biz.sales_orders (
+              handle text PRIMARY KEY, order_number text, customer text, order_date date,
+              access_class integer, ai_ok boolean DEFAULT true);
+        """)
+        # Staff with blank/non-matching dept & title (previously blocked by broken regex!)
+        self.pg.execute(
+            "INSERT INTO biz.staff (person_id, email, department, title, is_active) VALUES "
+            "(%s, 'vince@co.example', '', '', true), "
+            "(%s, 'jesse@co.example', 'Operations', 'General Lead', true), "
+            "(%s, 'former@co.example', 'Operations', 'Coordinator', false), "
+            "(%s, 'excl@co.example', 'Executive', 'VP', true)",
+            (vince, jesse, inactive, excluded_oid),
+        )
+        # Access classes:
+        # 1 = ordinary unmarked business record (BC)
+        # 2 = finance-marked record
+        # 3 = purchasing_prices-marked record
+        # 4 = pii-marked record
+        # 5 = blocked class
+        # 6 = owner-only (people-excluded lineage)
+        self.pg.execute("""
+            INSERT INTO biz.access_classes (id, audience_keys, rec_marks, doc_marks, blocked) VALUES
+              (1, ARRAY['bc:po'], ARRAY['[]'], '{}', false),
+              (2, ARRAY['bc:po'], ARRAY['["finance"]'], '{}', false),
+              (3, ARRAY['bc:po'], ARRAY['["purchasing_prices"]'], '{}', false),
+              (4, ARRAY['bc:po'], ARRAY['["pii"]'], '{}', false),
+              (5, ARRAY['bc:po'], ARRAY['[]'], '{}', true),
+              (6, ARRAY[%s], ARRAY['[]'], '{}', false)
+        """, (OWNER_KEY,))
+        self.pg.execute("""
+            INSERT INTO biz.col_classes (id, marks, needs) VALUES
+              (0, '{}'::jsonb, '{}'::jsonb),
+              (1, '{"unit_cost": "[\\"finance\\"]"}'::jsonb, '{}'::jsonb)
+        """)
+
+        w_vince_qc = aw.create(self.pg, vince, name="QC hold", instruction="check affected orders",
+                               trigger_kind="event", trigger={"event": "qc_hold"})
+        w_vince_po = aw.create(self.pg, vince, name="Late PO", instruction="chase supplier",
+                               trigger_kind="event", trigger={"event": "po_late"})
+        w_vince_so = aw.create(self.pg, vince, name="New SO", instruction="review order",
+                               trigger_kind="event", trigger={"event": "sales_order_created"})
+        w_jesse_po = aw.create(self.pg, jesse, name="Finance PO", instruction="chase supplier",
+                               trigger_kind="event", trigger={"event": "po_late", "supplier": "FinOnly"})
+        w_outsider = aw.create(self.pg, outsider, name="Outsider QC", instruction="nope",
+                               trigger_kind="event", trigger={"event": "qc_hold"})
+        w_inactive = aw.create(self.pg, inactive, name="Inactive QC", instruction="nope",
+                               trigger_kind="event", trigger={"event": "qc_hold"})
+        w_excl = aw.create(self.pg, excluded_oid, name="Excluded QC", instruction="nope",
+                           trigger_kind="event", trigger={"event": "qc_hold"})
+
+        now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5)
+        self.pg.execute(
+            "INSERT INTO biz.alerts "
+            "(rule, handle, state, why, first_seen, private, mailbox, units, objects, access_class, needs, col_needs, ai_ok) VALUES "
+            "('lot_on_hold', 'batch://ok', 'open', 'Batch B1 is on quality hold.', %s, false, NULL, '{}', ARRAY['o1'], 1, ARRAY[1], ARRAY[0], true), "
+            "('po_late', 'po://ok', 'open', 'PO 100 from Croda is late.', %s, false, NULL, '{}', ARRAY['o2'], 1, ARRAY[1], ARRAY[0], true), "
+            "('po_late', 'po://fin', 'open', 'PO 200 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o3'], 2, ARRAY[2], ARRAY[0], true), "
+            "('po_late', 'po://price', 'open', 'PO 201 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o4'], 3, ARRAY[3], ARRAY[0], true), "
+            "('po_late', 'po://colfin', 'open', 'PO 202 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o5'], 1, ARRAY[1], ARRAY[1], true), "
+            "('po_late', 'po://needsfin', 'open', 'PO 203 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o6'], 1, ARRAY[1,2], ARRAY[0], true), "
+            "('po_late', 'po://pii', 'open', 'PO 204 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o7'], 4, ARRAY[4], ARRAY[0], true), "
+            "('po_late', 'po://blocked', 'open', 'PO 205 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o8'], 5, ARRAY[5], ARRAY[0], true), "
+            "('po_late', 'po://owner', 'open', 'PO 206 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o9'], 6, ARRAY[6], ARRAY[0], true), "
+            "('po_late', 'po://nullac', 'open', 'PO 207 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o10'], NULL, '{}', '{}', true)",
+            (now,) * 10,
+        )
+        self.pg.execute(
+            "INSERT INTO biz.sales_orders (handle, order_number, customer, order_date, access_class, ai_ok) VALUES "
+            "('so://ok', 'SO-1', 'Acme', %s, 1, true), "
+            "('so://fin', 'SO-2', 'FinCorp', %s, 2, true)",
+            (now.date(), now.date()),
+        )
+
+        # 1. With PLX_FULL_READERS unset and excluded_oid excluded:
+        #    - Ordinary staff (vince) fires on unmarked qc_hold, po_late, sales_order_created
+        #    - Ordinary staff (jesse) sees ZERO FinOnly alerts (finance/price/col_needs/needs/pii/blocked/owner/null)
+        #    - Outsider, inactive staff, and excluded person are all held_by_access & logged
+        env_staff = {"PLX_FULL_READERS": "", "PLX_EXCLUDED_PEOPLE_OIDS": excluded_oid}
+        with mock.patch.dict("os.environ", env_staff, clear=False), \
+                self.assertLogs("operating.assist_workflows", "WARNING") as logs:
+            c1 = aw.tick(self.pg, now=now + dt.timedelta(seconds=5))
+        self.assertEqual(c1["fired"], 3)
+        self.assertEqual(c1["held_by_access"], 3)
+        log_text = "\n".join(logs.output)
+        self.assertIn("not_staff", log_text)
+        self.assertIn("inactive_staff", log_text)
+        self.assertIn("excluded_person", log_text)
+
+        for wid, want in ((w_vince_qc, "batch://ok"), (w_vince_po, "po://ok"), (w_vince_so, "so://ok")):
+            wf = aw.fold(aw.rows_of(self.pg, wid))
+            self.assertEqual(len(wf["runs"]), 1)
+            self.assertIn(want, aj.fold(aj.rows_of(self.pg, wf["runs"][0]["job_id"]))["text"])
+        # Finish vince's sales_order job and tick again: so://fin must NEVER fire for ordinary staff
+        for wid in (w_vince_po, w_vince_so):
+            jid = aw.fold(aw.rows_of(self.pg, wid))["runs"][0]["job_id"]
+            aj.append(self.pg, jid, vince, "started", {})
+            aj.append(self.pg, jid, vince, "finished", {"summary": "done"})
+        with mock.patch.dict("os.environ", env_staff, clear=False):
+            c_again = aw.tick(self.pg, now=now + dt.timedelta(seconds=10))
+        self.assertEqual(c_again["fired"], 0)
+        for wid in (w_jesse_po, w_outsider, w_inactive, w_excl):
+            self.assertEqual(aw.fold(aw.rows_of(self.pg, wid))["runs"], [])
+
+        # 2. When jesse is explicitly granted full-read (PLX_FULL_READERS):
+        #    - jesse sees finance / purchasing_prices / col_needs-finance / needs-finance alerts (4 total)
+        #    - jesse STILL NEVER sees pii, blocked, plx:owner, or NULL access_class alerts
+        #    - Even if excluded_oid were in PLX_FULL_READERS, exclusion ALWAYS wins!
+        env_full = {
+            "PLX_FULL_READERS": f"{jesse},{excluded_oid}",
+            "PLX_EXCLUDED_PEOPLE_OIDS": excluded_oid,
+        }
+        fired_handles: list[str] = []
+        with mock.patch.dict("os.environ", env_full, clear=False):
+            for step in range(6):
+                c_f = aw.tick(self.pg, now=now + dt.timedelta(seconds=20 + step))
+                wf_j = aw.fold(aw.rows_of(self.pg, w_jesse_po))
+                if len(wf_j["runs"]) > len(fired_handles):
+                    jid = wf_j["runs"][0]["job_id"]
+                    fired_handles.append(aj.fold(aj.rows_of(self.pg, jid))["text"])
+                    aj.append(self.pg, jid, jesse, "started", {})
+                    aj.append(self.pg, jid, jesse, "finished", {"summary": "done"})
+                else:
+                    self.assertEqual(c_f["fired"], 0)
+                    break
+        joined = "\n".join(fired_handles)
+        for allowed_h in ("po://fin", "po://price", "po://colfin", "po://needsfin"):
+            self.assertIn(allowed_h, joined)
+        for forbidden_h in ("po://pii", "po://blocked", "po://owner", "po://nullac"):
+            self.assertNotIn(forbidden_h, joined)
+        self.assertEqual(aw.fold(aw.rows_of(self.pg, w_excl))["runs"], [])
+
+    def test_helpers_never_commit_caller_managed_transaction(self):
+        """AL2: append/create/update_workflow/stop_workflow/trigger_run_now never commit a caller tx."""
+        # 1. Create + update + pause + resume + run_now + stop inside one caller tx, then rollback.
+        with psycopg.connect(self.dsn, autocommit=False) as caller:
+            wid = aw.create(
+                caller, ANN, name="Draft wf", instruction="check late pos",
+                trigger_kind="manual", trigger={},
+            )
+            wf = aw.fold(aw.rows_of(caller, wid))
+            aw.update_workflow(caller, wf, name="Edited wf")
+            aw.append(caller, wid, ANN, "paused", {"by": "person"})
+            aw.append(caller, wid, ANN, "resumed", {"by": "person"})
+            jid = aw.trigger_run_now(caller, aw.fold(aw.rows_of(caller, wid)))
+            aw.stop_workflow(caller, aw.fold(aw.rows_of(caller, wid)))
+            # Visible inside caller's own transaction before rollback
+            self.assertEqual(aw.fold(aw.rows_of(caller, wid))["status"], "stopped")
+            self.assertEqual(aj.fold(aj.rows_of(caller, jid))["status"], "stopping")
+            caller.rollback()
+
+        # After rollback, a fresh connection must see ZERO persisted rows!
+        with psycopg.connect(self.dsn, autocommit=True) as fresh:
+            self.assertEqual(aw.rows_of(fresh, wid), [])
+            self.assertEqual(aj.rows_of(fresh, jid), [])
+
+        # 2. First statement on an IDLE non-autocommit connection (update/run_now/stop) must also roll back.
+        persisted = aw.create(self.pg, ANN, name="Kept", instruction="keep me", trigger_kind="manual", trigger={})
+        wf_kept = aw.fold(aw.rows_of(self.pg, persisted))
+        for fn in (
+            lambda c: aw.update_workflow(c, wf_kept, name="Rolled back"),
+            lambda c: aw.trigger_run_now(c, wf_kept),
+            lambda c: aw.stop_workflow(c, wf_kept),
+        ):
+            with psycopg.connect(self.dsn, autocommit=False) as idle_caller:
+                fn(idle_caller)
+                idle_caller.rollback()
+        wf_after = aw.fold(aw.rows_of(self.pg, persisted))
+        self.assertEqual((wf_after["name"], wf_after["status"], wf_after["runs"]), ("Kept", "active", []))
+
+        # 3. Explicit caller commit persists cleanly.
+        with psycopg.connect(self.dsn, autocommit=False) as committing:
+            aw.update_workflow(committing, wf_kept, name="Committed name")
+            committing.commit()
+        self.assertEqual(aw.fold(aw.rows_of(self.pg, persisted))["name"], "Committed name")
+
     def test_qc_hold_permissions_and_like_escaping(self):
         self.pg.execute("INSERT INTO biz.mailbox_owners VALUES (%s, ARRAY['ann@co.example'])", (ANN,))
         self.pg.execute("INSERT INTO ontology.people_excluded_objects VALUES ('obj-batch-excl')")

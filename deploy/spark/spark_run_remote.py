@@ -51,6 +51,13 @@ RUN = HOME / "plx-run"
 TESTS = HOME / "plx-tests"
 AI = HOME / "plx-ai"
 STATE_COPY = HOME / "plx-state-copy"
+# The capture stores the box writes every few minutes: a run on the state copy reads them as
+# the box held them at the last sync (spark_state_sync.py, plx-spark-state-sync.timer). A copy
+# older than STATE_MAX_AGE_H refuses the run (``state_copy_ages``): s7d3d's SharePoint
+# copy was 14 days old, 81,480 of the 356,145 files Postgres indexes were not in it, every one
+# was refused by the item gate and a bench plx.search re-read for 105-326 s.
+LIVE_CAPTURES = ("mail-capture", "sharepoint-capture", "teams-capture")
+STATE_MAX_AGE_H = 30.0
 # usage metering (operating/usage_meter.py): the Spark's exporter settings, KEY=VALUE lines;
 # its endpoint is the box receiver through the reverse tunnel (127.0.0.1:4318 on the Spark)
 OTEL_FILE = AI / "otel.env"
@@ -103,6 +110,42 @@ os.execvp(a[0], a)
 def _fail(msg: str, code: int = 97) -> None:
     print(f"spark_run (remote): {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def state_copy_ages(copy: Path, now: float | None = None) -> dict[str, float | None]:
+    """Hours since each ``LIVE_CAPTURES`` store of the state copy was last written (its
+    ``capture.db``: each sync writes the pages the box changed), None for a store the copy
+    does not hold."""
+    now = time.time() if now is None else now
+    out: dict[str, float | None] = {}
+    for store in LIVE_CAPTURES:
+        try:
+            out[store] = round((now - (copy / store / "capture.db").stat().st_mtime) / 3600, 1)
+        except OSError:
+            out[store] = None
+    return out
+
+
+def state_copy_checked(spec: dict, copy: Path, now: float | None = None) -> str:
+    """For a run on the state copy: the copy's age as said on stderr, or a refusal (``_fail``)
+    when a capture store is missing or older than ``STATE_MAX_AGE_H`` hours, unless the run
+    was started with ``--state-stale-ok`` (then said, never silent). Other runs: ""."""
+    if spec.get("state", "copy") != "copy":
+        return ""
+    ages = state_copy_ages(copy, now)
+    stale = {k: v for k, v in ages.items() if v is None or v > STATE_MAX_AGE_H}
+    said = "state copy age (hours): " + ", ".join(
+        f"{k} {'missing' if v is None else v}" for k, v in ages.items())
+    if stale and not spec.get("stale_ok"):
+        _fail(f"{said}; older than {STATE_MAX_AGE_H:g} h or missing: "
+              f"{', '.join(sorted(stale))}. The run would read captures the box has moved past "
+              "(files and messages Postgres indexes look absent and are refused). Sync first: "
+              "python3 deploy/spark/spark_state_sync.py --host <this Spark> --text-blobs; or "
+              "start the run with --state-stale-ok to read the copy as it is", code=96)
+    if stale:
+        said += f" (STALE, run with --state-stale-ok: {', '.join(sorted(stale))})"
+    print(f"spark_run (remote): {said}", file=sys.stderr)
+    return said
 
 
 def telemetry_env(name: str, path: Path = OTEL_FILE) -> dict[str, str]:
@@ -427,6 +470,7 @@ def main() -> int:
         # being a standby); the box's balancer stays the fallback when the standby guard fails
         spec = {**spec, "pg": "standby"}
     pg, pg_env = database(spec)
+    state_copy_checked(spec, STATE_COPY)
     binds = mounts(spec, wt, pg, sandbox=sandboxed)
     env = {k: v for k, v in os.environ.items()
            if k in ("HOME", "USER", "LOGNAME", "LANG", "TERM", "SHELL", "XDG_RUNTIME_DIR",

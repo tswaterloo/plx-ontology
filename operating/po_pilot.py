@@ -9,8 +9,9 @@ from __future__ import annotations
 
 SYSTEMS_OF_RECORD = ("sage", "filemaker")
 # what a pilot order is, said on its row wherever one is listed
-PILOT_WORDS = ("Business Central pilot order: held only in BC, which isn't the system of record "
-               "yet, so it is left out of late lists and counts.")
+PILOT_WORDS = ("Business Central pilot order: BC issued it and no other system did (where it is "
+               "held is its systems, a Portal copy possible), so it is left out of late lists "
+               "and counts.")
 
 
 def bc_pilot_po_sql(alias: str = "purchase_orders") -> str:

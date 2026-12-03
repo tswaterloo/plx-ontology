@@ -118,8 +118,15 @@ function Chooser({ type, refText }: { type: string; refText: string }) {
             <li key={s.object_id}>
               <Link href={safeHref(s.open_url) ?? "/"} className="flex items-center gap-3 rounded-[3px] px-3 py-2.5 hover:bg-hover">
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] leading-[18px] font-semibold">{recordLabel(s.type, s.label)}</span>
-                  <span className="block truncate text-[12px] leading-4 text-muted">{s.facts || typeLabel(s.type)}</span>
+                  <span className="flex items-baseline gap-2 truncate text-[13px] leading-[18px] font-semibold">
+                    <span className="truncate">{recordLabel(s.type, s.label)}</span>
+                    {found.length > 1 && s.facts && (
+                      <span className="shrink-0 font-mono text-[11.5px] font-normal text-muted tabular-nums">{s.facts}</span>
+                    )}
+                  </span>
+                  <span className="block truncate text-[12px] leading-4 text-muted">
+                    {found.length > 1 && s.facts ? typeLabel(s.type) : (s.facts || typeLabel(s.type))}
+                  </span>
                 </span>
                 {s.systems.length ? (
                   <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted">

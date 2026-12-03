@@ -37,6 +37,8 @@ from typing import Any, Mapping, Sequence
 
 from operating.crypto import cells as _cells
 from operating.pg import business_views as bv
+# the unit rule's operator (re-exported: callers read business_comms.UNIT_OP)
+from operating.pg.comms_unit_op import GUARD_SCHEMA, UNIT_OP, ensure_unit_op  # noqa: F401
 from operating.pg import mail_owners, mail_said, swap_dependents, swap_lock, write_stamp
 from operating.pg.mail_owners import capture_db, mailbox_addresses  # noqa: F401 (callers)
 from operating.pg.build_pause import before_build, check_write
@@ -276,7 +278,11 @@ _register(EMAIL, "Every captured email, one row per mailbox copy (count distinct
           "for messages): when, who (from/to/cc addresses and domains), the mailbox and "
           "whether it is shared, the thread, attachments, whether the sender is automated "
           "or bulk, the customers, suppliers and business records it is from or names (their "
-          "handles), what it itself says (said); open the handle for the body.", EMAIL_COLS)
+          "handles), what it itself says (said); open the handle for the body. The latest "
+          "mail per customer (supplier, record) of a list: CROSS JOIN LATERAL (SELECT ... FROM "
+          "emails e WHERE e.customers && c.party_handles ORDER BY e.received_at DESC LIMIT 1) "
+          "e reads each one's mail by index; a plain JOIN of a list reads every mail.",
+          EMAIL_COLS)
 
 
 def _sender_key(e: str, key: str) -> str:
@@ -1766,8 +1772,18 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     spec = SPECS.get(v.name)
     aud, marks = _setting("plx.reader_audience"), _setting("plx.reader_marks")
     tag = "current_setting('plx.reader_people', true)"
-    units = (f"ARRAY(SELECT u.unit FROM {src}.comms_units u WHERE "
-             f"u.audience_key = ANY({aud}) AND u.marks <@ {marks})")
+    # the units the reader holds (an InitPlan: once per statement). The AI's views (``ai``:
+    # plx.sql, the Ask's comms search and open) test the row's unit by ``UNIT_OP`` against them
+    # as one int4multirange (none held: the empty multirange, no row). A person's own views keep
+    # ``unit = ANY(<held units>)``, which the (unit, received_at) index serves: their pages list
+    # a staff reader's own few mailboxes newest first (12-03 Spark copy, a staff reader's
+    # unfiltered reads: 0.02-0.48 s that way, 0.08-1.1 s by ``UNIT_OP``), while the Ask's
+    # statements carry their own conditions (44 of 44 staff replays the same or faster).
+    held = (f"FROM {src}.comms_units u WHERE u.audience_key = ANY({aud}) AND "
+            f"u.marks <@ {marks})")
+    unit_rule = (f"{a}.unit {UNIT_OP} (SELECT coalesce(range_agg(int4range(u.unit, u.unit, "
+                 f"'[]')), '{{}}'::int4multirange) {held}" if ai
+                 else f"{a}.unit = ANY(ARRAY(SELECT u.unit {held})")
     covered = ("(SELECT pes.covered_ver FROM ontology.people_excluded_state pes WHERE "
                f"pes.exclusion = {tag} AND {tag} <> '')")
     current = (f"(SELECT s.notes->'marks'->'people' = jsonb_build_array(pes.exclusion, "
@@ -1791,7 +1807,7 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     people = (f"({a}.excluded IS FALSE AND {a}.ver <= {covered} AND (coalesce({current}, false) "
               "OR NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects peo WHERE "
               f"peo.object_id = {a}.object_ids[1])))")
-    where = [f"{a}.unit = ANY({units})", *([fc] if ai else []), f"({owner} OR {people})",
+    where = [unit_rule, *([fc] if ai else []), f"({owner} OR {people})",
              f"{a}.handle IS NOT NULL", hidden,
              # each setting checked once per statement (an InitPlan): bare, the check ran on
              # every rescan of the view, copying the setting each time (the hidden ids are

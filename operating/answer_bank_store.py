@@ -304,7 +304,7 @@ def _votes(domain: Mapping[str, Any], gate: dt.Gate, ans: Any
     best = max(tally, key=lambda c: (len(tally[c]), c))
     tied = sum(len(v) for v in tally.values())
     if len(tally[best]) >= 2 and len(tally[best]) >= bd.THREAD_SHARE * tied:
-        return best, sorted(tally[best])[:3]
+        return best, sorted(tally[best])
     return None, []
 
 

@@ -163,7 +163,7 @@ class AssistRoutes(unittest.TestCase):
         from operating import autopilot as ap
         q = ap.Queue(self.backend.autopilot_queue)
         with q.conn:
-            q.add_item(base.ReplyFromLine.card("ap_card_x", OWNER[1]))
+            q.add_item(base.reply_card("ap_card_x", OWNER[1]))
         q.close()
         got = self.listed()
         self.assertEqual(got["status"], "not_run")
@@ -195,9 +195,12 @@ class AssistRoutes(unittest.TestCase):
         owner = self.client(OWNER)
         edit = owner.post(f"/api/autopilot/items/{M_OK}/decision", json={"decision": "edit", "text": "x"})
         self.assertEqual(edit.status_code, 409)
-        for route, body in (("hand", {"to": "x"}), ("take", None)):
-            got = owner.post(f"/api/autopilot/items/{M_OK}/{route}", **({"json": body} if body else {}))
-            self.assertEqual(got.status_code, 409, got.text)
+        # Hand of a matter validates the target colleague fail-closed (unknown/unavailable -> 404);
+        # take of a non-legacy matter is still refused with 409.
+        hand_bad = owner.post(f"/api/autopilot/items/{M_OK}/hand", json={"to": "x"})
+        self.assertEqual(hand_bad.status_code, 404, hand_bad.text)
+        take = owner.post(f"/api/autopilot/items/{M_OK}/take")
+        self.assertEqual(take.status_code, 409, take.text)
         got = owner.post(f"/api/autopilot/items/{M_OK}/decision", json={"decision": "accept"})
         self.assertEqual(got.status_code, 200, got.text)
         self.assertEqual(got.json()["state"], "accepted")

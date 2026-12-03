@@ -4,7 +4,10 @@ the same record the day before) is a chain candidate; a weak coincidence is stil
 numbers (nothing is dropped by a threshold); a date-only kind's same-day earlier act is counted as
 ``same_day``, never as preceding; the last third of the window is counted apart (fired / acted /
 anticipated); a stored candidate is updated by a later mine, a live one never; 1/10/60 people give
-exactly one clock candidate each.
+exactly one clock candidate each. A sent message's kind carries the work type a model read from it
+(``mail_sent:reporting``): that is the person's own kind of work and is shown; the bare kind or the
+catch-all work type is everyone's messaging and is not; everyday work with no routine weekday is not
+a weekly routine (``p_even``), and the days it happened are the routine's evidence.
 Evidence label: isolated-fixture."""
 from __future__ import annotations
 
@@ -139,6 +142,53 @@ class Found(unittest.TestCase):
         self.assertEqual([len(batch) for batch in pg.upserts], [200, 50])
 
 
+def shown(cand, fired=4, acted=4):
+    return not ar.is_low_signal_routine({**cand, "status": "candidate", "description": "",
+                                         "validated": {"fired": fired, "acted": acted}})
+
+
+class Kinds(unittest.TestCase):
+    def test_a_message_kind_with_a_work_type_is_a_routine_and_a_bare_or_catch_all_one_is_not(self):
+        mondays = [START + dt.timedelta(days=7 * w, hours=2) for w in range(12)]
+        for key, want in (("mail_sent:reporting", True), ("mail_sent", False),
+                          ("mail_sent:other_internal", False), ("teams_sent:shipping_freight", True)):
+            rows = [act("p1", key, at) for at in mondays]
+            got = [c for c in ar.candidates(rows, START, END) if c["trigger"]["relation"] == "clock"]
+            self.assertEqual(len(got), 1)
+            self.assertEqual(shown(got[0]), want, key)
+            self.assertEqual(got[0]["mined"]["dates"], sorted(d.date().isoformat() for d in mondays))
+        self.assertEqual(ar.synthesize_description(got[0] | {"validated": {}}),
+                         "Regularly handles sending Teams messages about shipping and freight on Mondays "
+                         "(12 times across 12 days).")
+        self.assertEqual(ar.routine_title_label("mail_sent:quote_pricing"), "quotes and pricing")
+
+    def test_everyday_work_is_not_a_weekly_routine(self):
+        days = [START + dt.timedelta(days=d, hours=2) for d in range(84) if (START + dt.timedelta(days=d)).weekday() < 5]
+        rows = [act("p1", "mail_sent:customer_order_intake", at) for at in days]
+        got = [c for c in ar.candidates(rows, START, END) if c["trigger"]["relation"] == "clock"][0]
+        self.assertGreaterEqual(got["mined"]["p_even"], ar.EVEN_SPREAD_P)
+        self.assertFalse(shown(got))
+        weekly = [act("p1", "mail_sent:reporting", START + dt.timedelta(days=7 * w + 2, hours=2)) for w in range(12)]
+        busy = rows + weekly + [act("p1", "mail_sent:reporting", days[5])]
+        got = [c for c in ar.candidates(busy, START, END) if c["kind"] == "mail_sent:reporting"
+               and c["trigger"]["relation"] == "clock"][0]
+        self.assertLess(got["mined"]["p_even"], ar.EVEN_SPREAD_P)
+        self.assertTrue(shown(got))
+
+    def test_a_chain_the_person_usually_follows_is_kept_and_a_coincidence_is_not(self):
+        row = {"kind": "mail_sent:purchase_order_to_supplier", "status": "candidate", "description": "",
+               "trigger": {"relation": "chain", "event": "act:teams_sent:production_materials_internal"},
+               "mined": {"acts": 9, "preceded": 7}, "validated": {"fired": 3, "acted": 2}}
+        self.assertFalse(ar.is_low_signal_routine(row))
+        self.assertTrue(ar.is_low_signal_routine({**row, "trigger": {"relation": "chain",
+                                                                     "event": "act:teams_sent"},
+                                                  "kind": "mail_sent"}))
+        # once, or in half or fewer of their acts of the kind: not what they usually do
+        for preceded in (1, 4):
+            self.assertTrue(ar.is_low_signal_routine({**row, "mined": {"acts": 9 if preceded == 1 else 8,
+                                                                        "preceded": preceded}}))
+
+
 class Stored(unittest.TestCase):
     setUpClass = classmethod(base.Matters.setUpClass.__func__)
     setUp = base.Matters.setUp
@@ -163,6 +213,35 @@ class Stored(unittest.TestCase):
         ar.mine(self.pg, START, END)
         self.assertEqual(self.pg.execute("SELECT status, mined->>'acts' FROM assist.routines").fetchall(),
                          [("live", row[0][2])])                          # a live routine is left alone
+
+    def test_a_sent_message_is_mined_under_its_work_type_and_fires_and_closes_by_it(self):
+        from operating.pg.migrate import MIGRATIONS_DIR
+        self.pg.execute((MIGRATIONS_DIR / "0104_assist_work_types.sql").read_text(encoding="utf-8"))
+        for w in range(12):
+            at = START + dt.timedelta(days=7 * w, hours=3)
+            handle = f"graph-mail://p1/{w}"
+            self.pg.execute("INSERT INTO assist.actions (action_key, person, at, system, kind, message_key, "
+                            "fields, attributed_by) VALUES (%s, 'p1', %s, 'mail', 'mail_sent', %s, '{}', "
+                            "'store_who_field')", (f"m{w}", at, handle))
+            self.pg.execute("INSERT INTO assist.readings (source, message_key, handles, said_at, read_ver, "
+                            "summary, status) VALUES ('emails', %s, %s, %s, 2, 'Weekly report sent', 'ok')",
+                            (f"k{w}", [handle], at))
+            if w != 10:                                   # one message not labelled yet
+                self.pg.execute("INSERT INTO assist.work_types VALUES ('emails', %s, 'reporting', 'haiku', 1)",
+                                (f"k{w}",))
+        ar.mine(self.pg, START, END)
+        kinds = dict(self.pg.execute("SELECT kind, (mined->>'acts')::int FROM assist.routines "
+                                     "WHERE trigger->>'relation' = 'clock'").fetchall())
+        self.assertEqual(kinds, {"mail_sent:reporting": 8})          # the first two thirds: 8 Mondays
+        rid = self.pg.execute("SELECT routine_id FROM assist.routines").fetchone()[0]
+        self.pg.execute("UPDATE assist.routines SET status = 'live', updated_at = %s WHERE routine_id = %s",
+                        (START + dt.timedelta(days=77), rid))
+        now = START + dt.timedelta(days=91)
+        rows = self.pg.execute(ar._FIRE_CLOCK, {"now": now}).fetchall()
+        # the Mondays since it went live: 77 has the labelled act, 84 and 91 have none
+        self.assertEqual(sorted(r[3] for r in rows),
+                         [(START + dt.timedelta(days=84)).date().isoformat(),
+                          (START + dt.timedelta(days=91)).date().isoformat()])
 
 
 if __name__ == "__main__":

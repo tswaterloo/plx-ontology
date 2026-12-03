@@ -175,4 +175,27 @@ describe("record page parity across all business record kinds", () => {
     expect(head.title).toBe("SO-441");
     expect(head.title).not.toContain(guid);
   });
+
+  it("shows Sage account code and currency beside duplicate Customer names", async () => {
+    const cust = base("Customer", "ALL STAR CAR WASH", {
+      facts: [fact("Currency: USD", "currency")],
+    });
+    const door = {
+      kind: "customer",
+      title: "ALL STAR CAR WASH",
+      subtitle: "Customer · ALLS11USD · USD",
+      sources: "Sources: Sage",
+      facts: [
+        { label: "Codes", value: { text: "ALLS11USD. Same code in Sage" } },
+        { label: "Currency", value: { text: "USD" } },
+      ],
+      sections: [],
+    } as unknown as BizPage;
+    const merged = withDoor(recordHead(cust), door);
+    expect(merged.subline).toBe("ALLS11USD · USD");
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(json(cust))));
+    render(<ObjectView type="Customer" id="Customer:portal.sage_ar_customer:ALLS11USD" door={door} />);
+    expect(await screen.findByTestId("object-title")).toHaveTextContent("ALL STAR CAR WASH");
+    expect(screen.getByTestId("customer-account-tag")).toHaveTextContent("ALLS11USD · USD");
+  });
 });

@@ -1308,6 +1308,18 @@ class LiveCycleRepairTest(unittest.TestCase):
                          "vince@petrasoap.com,stephen@petrasoap.com")
         self.assertNotIn("--only-mailboxes", full_argv)
         self.assertNotIn("skip_mailboxes", sections["mail_priority"])
+        # Cold-folder cadence & skip_read_back options wire straight through to mail-capture
+        fast_opts = forever.section_options(spec, {
+            "scope": str(scope), "budget_seconds": 90,
+            "mailboxes": ["vince@petrasoap.com", "jesse@petrasoap.com"],
+            "cold_folder_interval_seconds": 900, "cold_folders_per_mailbox": 25,
+            "hot_folder_days": 7, "skip_read_back": True},
+            self.state, {"live_audience": audience})
+        fast_argv = spec.argv(self.state, fast_opts)
+        self.assertEqual(fast_argv[fast_argv.index("--cold-folder-interval-seconds") + 1], "900")
+        self.assertEqual(fast_argv[fast_argv.index("--cold-folders-per-mailbox") + 1], "25")
+        self.assertEqual(fast_argv[fast_argv.index("--hot-folder-days") + 1], "7")
+        self.assertIn("--skip-read-back", fast_argv)
 
     def test_mail_backlog_passes_are_their_own_child_never_the_mail_capture(self) -> None:
         # 2026-11-13: the backlog passes ran inside the mail child, so a 2 h 22 min

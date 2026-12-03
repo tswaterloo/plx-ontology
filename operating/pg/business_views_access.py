@@ -455,47 +455,169 @@ def feed_head(conn: Any) -> int | None:
     return max(int(pruned), int(head))
 
 
-def moved_since(conn: Any, seq: Any, types: Sequence[str]) -> bool:
+def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = None,
+               as_of: dt.date | None = None, digest: str | None = None
+               ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Build ``names`` in order on one shared ``Reader`` (so co-located views share
+    ``Reader._memo`` and evict memos no later view needs), isolating per-view errors:
+    returns ``(built, failed)`` where ``failed`` maps each failed view to
+    ``"<Type>: <message>"`` (its old table kept). One view's failure never drops the
+    views after it; if a failure breaks the read or write connection, fresh connections
+    are opened for the remaining views."""
+    import psycopg
+    from operating.pg.build_pause import BuildPaused
+    from operating.pg.sqlite_compat import PgCompatConnection
+    bv = _bv()
+    if schema is None:
+        from ontology.schema import load_schema
+        schema = load_schema()
+    unknown = sorted(set(names or ()) - set(bv.VIEWS))
+    if unknown:
+        raise ValueError(f"unknown views: {', '.join(unknown)}")
+    todo = list(names) if names is not None else list(bv.VIEWS)
+    if not todo:
+        return [], {}
+
+    def open_read() -> tuple[Any, Any]:
+        c = PgCompatConnection(dsn, statement_timeout_ms=bv.BUILD_STATEMENT_MS)
+        return c, bv.Reader(c, schema)
+
+    def open_write() -> Any:
+        w = psycopg.connect(dsn, autocommit=True)
+        w.execute(f"SET statement_timeout = {bv.BUILD_STATEMENT_MS}")
+        return w
+
+    conn, reader = open_read()
+    write = open_write()
+    try:
+        if digest is None:
+            digest = bv.stamp(conn)
+        if bv.SCHEMA != bv.SERVED_SCHEMA:
+            bv.ensure_scratch_schema(write)
+        if write.execute(f"SELECT to_regclass('{bv.SCHEMA}.state')").fetchone()[0] is None:
+            raise RuntimeError("schema biz is missing: apply migration "
+                               "0041_business_views first (python3 -m operating.pg.migrate)")
+        out: list[dict[str, Any]] = []
+        failed: dict[str, str] = {}
+        seen = feed_head(write)   # before the reads: a change during the build rebuilds
+        seen_po_events = _po_events_newest(write) if (PO_EVENTS_VIEWS & set(todo)) else None
+        when = as_of or bv.today()
+        for i, n in enumerate(todo):
+            try:   # one view failing (old table kept) never stops the views after it
+                out.append(build_view(n, reader, write, as_of=when, digest=digest))
+                stamp_note: dict[str, Any] = {"feed": seen}
+                if n in PO_EVENTS_VIEWS and seen_po_events is not None:
+                    stamp_note["po_events"] = seen_po_events.isoformat()
+                write.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb "
+                              "WHERE view = %s", (json.dumps(stamp_note), n))
+            except Exception as exc:  # noqa: BLE001 - reported per view to the caller
+                if isinstance(exc, BuildPaused):
+                    out.append({"view": n, "paused": str(exc)[:200]})
+                else:
+                    failed[n] = f"{type(exc).__name__}: {str(exc)[:800]}"
+                if i + 1 < len(todo):
+                    if getattr(write, "closed", False):
+                        write = open_write()
+                    if getattr(getattr(conn, "_conn", None), "closed", False):
+                        try:
+                            conn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        conn, reader = open_read()
+                        seen = feed_head(write)
+                        if PO_EVENTS_VIEWS & set(todo[i + 1:]):
+                            seen_po_events = _po_events_newest(write)
+            # what no later view shares is let go (bounded memory over a whole build)
+            later = {k for m in todo[i + 1:] for k in bv.VIEWS[m].memos}
+            for key in [k for k in reader._memo if k not in later]:
+                del reader._memo[key]
+        return out, failed
+    finally:
+        try:
+            write.close()
+        finally:
+            conn.close()
+
+
+def moved_since(conn: Any, seq: Any, types: Sequence[str], *, links: bool = True) -> bool:
     """Whether a record of ``types`` (or of no known type, or a migration's scope) changed
     after feed seq ``seq``; True when that cannot be told (no feed, no seq, rows past it
-    pruned): the view is rebuilt."""
+    pruned): the view is rebuilt. ``links=False`` (a view that reads no links, e.g.
+    ``staff``) ignores ``kind = 'l'`` rows for ``types``."""
     if not isinstance(seq, int) or isinstance(seq, bool) or feed_head(conn) is None:
         return True
     pruned = conn.execute("SELECT coalesce((SELECT position FROM ontology.change_cursors "
                           "WHERE consumer = '_pruned'), 0)").fetchone()[0]
     if seq < int(pruned):
         return True
+    match = "object_type = ANY(%s)" if links else "(object_type = ANY(%s) AND kind <> 'l')"
     return conn.execute(
-        f"SELECT EXISTS (SELECT 1 FROM {FEED} WHERE seq > %s AND (object_type = ANY(%s) OR "
+        f"SELECT EXISTS (SELECT 1 FROM {FEED} WHERE seq > %s AND ({match} OR "
         "object_type IS NULL OR kind = 'm'))", (seq, sorted(set(types)))).fetchone()[0]
+
+
+PO_EVENTS_VIEWS = frozenset({"purchase_orders", "purchase_order_lines"})
+
+
+def _parse_ts(raw: Any) -> dt.datetime | None:
+    if isinstance(raw, dt.datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=dt.timezone.utc)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _po_events_newest(conn: Any) -> dt.datetime | None:
+    """Newest ``assist.po_events`` row carrying a PO delivery/ETA event (``status = 'ok'``
+    and non-empty ``events``), or None when ``assist.po_events`` is not on this server."""
+    if conn.execute("SELECT to_regclass('assist.po_events')").fetchone()[0] is None:
+        return None
+    row = conn.execute(
+        "SELECT max(read_at) FROM assist.po_events "
+        "WHERE status = 'ok' AND events <> '[]'::jsonb"
+    ).fetchone()
+    return _parse_ts(row[0]) if row and row[0] is not None else None
 
 
 def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
                 force: bool = False) -> list[str]:
     """The views to rebuild: missing, built on another day (aging and lateness are by
     day), or (with the change feed) a record of a type the view reads changed since its
-    build; without the feed, any view whose store stamp moved.
+    build; without the feed, any view whose store stamp moved. ``purchase_orders`` and
+    ``purchase_order_lines`` also rebuild whenever ``assist.po_events`` records a newer
+    ``ok`` delivery/ETA event than the view's build.
     Order: missing views first, then those of another day, then those whose inputs moved
     (a communications table after the business views of its rank, whose rows it names), so
     a run stopped part way (its time limit) never spends the next run rebuilding the views
     it finished while a missing one waits. A view whose own code changed since its build
     (``business_views_code``) is rebuilt with the moved ones."""
-    built = {r[0]: (r[1], r[2]) for r in meta.execute(
-        f"SELECT view, digest, notes FROM {_bv().SCHEMA}.state")}
+    built = {r[0]: (r[1], r[2], r[3]) for r in meta.execute(
+        f"SELECT view, digest, notes, built_at FROM {_bv().SCHEMA}.state")}
     feed = feed_head(meta) is not None
     code = set(_code().code_changed(meta, _bv().SCHEMA, views))
+    po_ev_at = _po_events_newest(meta) if (PO_EVENTS_VIEWS & set(views)) else None
     out = []
     for at, (name, v) in enumerate(views.items()):
         comms = getattr(v, "fill", None) is not None
         if force or name not in built:
             out.append((0, comms, at, name))
             continue
-        digest, notes = built[name]
+        digest, notes, built_at = built[name]
         notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
         if notes.get("as_of") != when.isoformat():
             out.append((1, comms, at, name))
         elif name in code:   # the view's own code changed since its build
             out.append((2, comms, at, name))
-        elif digest != now and (not feed or moved_since(meta, notes.get("feed"), v.reads)):
+        elif name in PO_EVENTS_VIEWS and po_ev_at is not None and (
+            (seen_ev := _parse_ts(notes.get("po_events")) or _parse_ts(built_at)) is None
+            or po_ev_at > seen_ev
+        ):
+            out.append((2, comms, at, name))
+        elif digest != now and (not feed or moved_since(
+                meta, notes.get("feed"), v.reads, links=getattr(v, "reads_links", True))):
             out.append((2, comms, at, name))
     return [name for *_k, name in sorted(out)]

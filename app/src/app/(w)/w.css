@@ -353,13 +353,14 @@
 [data-dir="w"] .edit-bar .pick-select { width: auto; }
 /* metric tiles: same geometry across a row; they reflow by their own width */
 [data-dir="w"] .kpi { container-type: inline-size; }
-[data-dir="w"] .kpi-body { display: grid; grid-template-rows: 38px auto 44px auto; row-gap: 6px; padding: 14px 16px; }
+[data-dir="w"] .kpi-body { display: grid; grid-template-rows: auto auto minmax(44px, auto) auto; row-gap: 6px; padding: 14px 16px; }
 [data-dir="w"] .kpi-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 14px; line-height: 19px; font-weight: 600; color: var(--w-ink-2); }
 [data-dir="w"] .kpi-fig { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 [data-dir="w"] .kpi-num { font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -0.025em; white-space: nowrap; }
 [data-dir="w"] .kpi-other { font-size: 15px; font-weight: 600; color: var(--w-ink-2); white-space: nowrap; }
 [data-dir="w"] .kpi-trend { position: relative; color: var(--tone, var(--w-chart)); display: flex; align-items: flex-end; }
-[data-dir="w"] .kpi-note { font-size: 13px; line-height: 18px; color: var(--w-ink-3); }
+[data-dir="w"] .kpi-trend-note { align-items: flex-start; }
+[data-dir="w"] .kpi-note { font-size: 12.5px; line-height: 17px; color: var(--w-ink-3); overflow-wrap: break-word; }
 [data-dir="w"] .kpi-sub { margin: 0; font-size: 13px; line-height: 18px; color: var(--w-ink-3); white-space: normal; overflow-wrap: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 @container (max-width: 300px) { [data-dir="w"] .kpi-prev, [data-dir="w"] .kpi-other { display: none; } [data-dir="w"] .kpi-num { font-size: 24px; } }
 /* modules: width from their span once masonry runs (SSR respects .mod-s/.mod-m/.mod-l/.mod-xl) */
@@ -1910,7 +1911,7 @@
   vertical-align: 0;
 }
 [data-dir="w"] .kpi-fig {
-  flex: 1 0 auto;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   row-gap: 4px;
   column-gap: 8px;
@@ -1918,11 +1919,16 @@
   align-content: flex-start;
 }
 [data-dir="w"] .kpi-trend {
-  flex: 0 0 44px;
-  height: 44px;
+  flex: 1 0 auto;
+  min-height: 44px;
+  height: auto;
+}
+[data-dir="w"] .kpi-trend-note {
+  align-items: flex-start;
 }
 [data-dir="w"] .kpi-sub {
   flex: 0 0 auto;
+  margin-top: auto;
 }
 [data-dir="w"] .kpi-controls {
   top: 10px;
@@ -2067,6 +2073,39 @@
   :root[data-shell] [data-dir="w"] #wmain header[data-toolbar] {
     padding-left: 56px !important;
     padding-right: 14px !important;
+  }
+  /* Ask's grounded header card sits right beside the fixed mobile sidebar toggle (left:12px, width:40px) with zero overlap */
+  :root[data-shell] [data-dir="w"] #wmain .ask-main > header.ask-bar[data-toolbar],
+  :root[data-shell][data-scrolled] [data-dir="w"] #wmain .ask-main > header.ask-bar[data-toolbar],
+  :root[data-shell] [data-dir="w"] .ask-main[data-scrolled] > header.ask-bar[data-toolbar] {
+    margin: 12px 14px 0 60px !important;
+    padding: 8px 12px !important;
+  }
+  /* Assist mobile top bar clearance + clean multi-row tab wrap so "Assist is working" & "Done" never clip at 390px */
+  [data-dir="w"] .wn:has(> .assist-head) > .page-bar {
+    height: 52px;
+  }
+  [data-dir="w"] .assist-head .queues {
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 12px 0 0 0 !important;
+    padding-bottom: 8px;
+  }
+  [data-dir="w"] .assist-head .queues .lg-glide-tabs {
+    display: none;
+  }
+  [data-dir="w"] .assist-head .queues > button {
+    height: 34px;
+    padding: 0 10px;
+    font-size: 13.5px;
+    border-radius: 999px;
+  }
+  [data-dir="w"] .assist-head .queues > button[aria-selected="true"] {
+    background: var(--w-canvas);
+    box-shadow: 0 0 0 1px var(--w-line), var(--w-shadow-card);
+  }
+  [data-dir="w"] .assist-head .queues > button[aria-selected="true"]::after {
+    display: none;
   }
   [data-dir="w"] .desk {
     gap: 14px;

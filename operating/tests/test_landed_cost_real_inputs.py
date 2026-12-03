@@ -255,9 +255,11 @@ class SupplierRowInputsTest(unittest.TestCase):
                 self.assertEqual(Decimal(e["landed_cost_estimate"]["value"]),
                                  sum(goods) + Decimal("1000.01") + duty)
                 self.assertFalse(_estimate_gap(out, "hs_code_not_cited"))
-                for entry in out["entries"]:
-                    self.assertLessEqual(len(entry.get("steps") or ()), 40)
-                    self.assertLessEqual(len(entry.get("inputs") or ()), 50)
+                self.assertEqual(
+                    e["landed_cost_estimate"]["inputs"],
+                    ["landed_cost_estimate_subtotal"]
+                    + [f"landed_cost_estimate_line_{i}" for i in range(1, n + 1)],
+                )
 
 
 def _two_rows(first, second):

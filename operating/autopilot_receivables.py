@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+import json
 import re
 from typing import Any, Mapping, Sequence
 
@@ -86,14 +87,45 @@ def _day(raw: str) -> date | None:
 
 def _due_ids(st: Any, event_type: str, prefix: str, lo: date, hi: date) -> list[str]:
     """Records of ``prefix`` with an ``event_type`` event dated in [lo, hi]."""
-    # read by the event-objects index over the type's id range (the events table has no
-    # index on its type or time: a scan of it takes minutes on a whole store)
+    end = (hi + timedelta(days=1)).isoformat()
+    if getattr(st.conn, "postgres", False):
+        # Postgres has ``events_by_type (event_type, "time")``: ``starts_with`` keeps the
+        # planner driving from ``events_by_type`` -> ``event_objects_pkey`` instead of
+        # mis-estimating ``object_id >= prefix:`` (260x undercount on Batch: scanned 66k
+        # rows + 66k random probes into events_pkey: 19.1s -> 158ms, 100x fewer disk reads).
+        return sorted({r[0] for r in st.conn.execute(
+            "SELECT DISTINCT eo.object_id FROM events e JOIN event_objects eo ON "
+            "eo.event_id = e.event_id WHERE e.event_type = ? AND e.time >= ? AND "
+            "e.time < ? AND starts_with(eo.object_id, ?)",
+            (event_type, lo.isoformat(), end, prefix + ":"))})
+    # SQLite: read by the event-objects index over the type's id range (SQLite events has
+    # no index on its type or time: a scan of it takes minutes on a whole store)
     return sorted({r[0] for r in st.conn.execute(
         "SELECT DISTINCT eo.object_id FROM event_objects eo JOIN events e ON e.event_id = "
         "eo.event_id WHERE eo.object_id >= ? AND eo.object_id < ? AND e.event_type = ? AND "
         "e.time >= ? AND e.time < ?",
-        (prefix + ":", prefix + ";", event_type, lo.isoformat(),
-         (hi + timedelta(days=1)).isoformat()))})
+        (prefix + ":", prefix + ";", event_type, lo.isoformat(), end))})
+
+
+def _ids_with_event(st: Any, ids: Sequence[str], event_type: str, lo: date, hi: date
+                    ) -> set[str]:
+    """Those of ``ids`` that have an ``event_type`` event dated in [lo, hi], read by
+    ``event_objects_by_object`` for only the candidate ``ids`` instead of scanning all
+    events of ``event_type`` across the full history window."""
+    unique = sorted(set(ids))
+    if not unique:
+        return set()
+    lo_s, hi_s = lo.isoformat(), (hi + timedelta(days=1)).isoformat()
+    found: set[str] = set()
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        for (oid,) in st.conn.execute(
+                "SELECT DISTINCT eo.object_id FROM event_objects eo JOIN events e ON "
+                "e.event_id = eo.event_id WHERE eo.object_id IN (SELECT value FROM "
+                "json_each(:ids)) AND e.event_type = :et AND e.time >= :lo AND e.time < :hi",
+                {"ids": json.dumps(chunk), "et": event_type, "lo": lo_s, "hi": hi_s}):
+            found.add(oid)
+    return found
 
 
 def _event(handler: str, oid: str, otype: str, at: str, audience: str, handles: list[str],

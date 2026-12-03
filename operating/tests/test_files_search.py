@@ -44,7 +44,7 @@ class TheRule(unittest.TestCase):
         sql = _ddl()
         self.assertIn("current_setting('plx.reader_files', true) IN ('search', 'full')", sql)
         self.assertIn("t.ai_ok IS NOT FALSE", sql)
-        for held in ("t.unit = ANY(", "t.excluded IS FALSE", "plx.reader_hidden"):
+        for held in (f"t.unit {bc.UNIT_OP} (", "t.excluded IS FALSE", "plx.reader_hidden"):
             self.assertIn(held, sql)
         # mail keeps its text-only Freightcom rule
         mail = bc.view_ddl(bv.VIEWS["emails"], "biz", "biz_sql")

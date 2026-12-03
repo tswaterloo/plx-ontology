@@ -14,11 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def importable(name: str) -> bool:
-    try:
-        __import__(name)
-        return True
-    except ImportError:
-        return False
+    import importlib.util
+    return importlib.util.find_spec(name) is not None
 
 
 def worker() -> reader.Worker:

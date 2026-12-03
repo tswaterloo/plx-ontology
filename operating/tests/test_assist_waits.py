@@ -10,6 +10,7 @@ import datetime as dt
 import unittest
 
 from operating import assist_matters as am
+from operating.crypto import app_seal
 from operating.tests import test_assist_matters as base
 
 NOW, ANN, BOB, OUT = base.NOW, base.ANN, base.BOB, base.OUT
@@ -23,13 +24,34 @@ class Waits(unittest.TestCase):
     mail = base.Matters.mail
     cycle = base.Matters.cycle
 
-    def sent(self, thread, at, *, wait="", promise="", counterpart="Croda", due=None):
+    def sent(
+        self,
+        thread,
+        at,
+        *,
+        wait="",
+        promise="",
+        counterpart="Croda",
+        due=None,
+        needs_act=False,
+        actor_person=None,
+        actor_basis="",
+        act="",
+        summary="s",
+        quote="q",
+        from_side="",
+    ):
         h = self.mail(thread, "ann@ours.example", [OUT], at=at, box=ANN)
         self.pg.execute(
             "INSERT INTO assist.readings (source, message_key, handles, thread_key, said_at, read_ver, "
-            "needs_act, act, act_class, summary, quote, status, sender_person, actor_basis, waiting_on, "
-            "promise, counterpart, due) VALUES ('emails', %s, %s, %s, %s, 2, false, '', 'reply', 's', 'q', "
-            "'ok', %s, '', %s, %s, %s, %s)", (h, [h], thread, at, ANN, wait, promise, counterpart, due))
+            "needs_act, act, act_class, summary, quote, status, sender_person, actor_person, actor_basis, "
+            "waiting_on, promise, counterpart, due, from_side) VALUES ('emails', %s, %s, %s, %s, 2, %s, %s, "
+            "'reply', %s, %s, 'ok', %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                h, [h], thread, at, needs_act, act, summary, quote,
+                ANN, actor_person, actor_basis, wait, promise, counterpart, due, from_side,
+            ),
+        )
         return h
 
     def reply(self, thread, sender, at, box):
@@ -101,16 +123,127 @@ class Waits(unittest.TestCase):
         )
         # Self-wait and agent self-notifications must never open a wait matter
         self.sent("self-w", REAL - dt.timedelta(hours=2), wait="signed quote", counterpart="Ann")
-        h_agent = self.mail("agent-w", "ann@ours.example", [OUT], at=REAL - dt.timedelta(hours=2), box=ANN)
-        self.pg.execute(
-            "INSERT INTO assist.readings (source, message_key, handles, thread_key, said_at, read_ver, "
-            "needs_act, act, act_class, summary, quote, status, sender_person, actor_basis, waiting_on, "
-            "promise, counterpart, due) VALUES ('emails', %s, %s, 'agent-w', %s, 2, false, '', 'reply', "
-            "'Agent reports sync complete', 'Workbench can now run', 'ok', %s, '', 'follow up', '', 'Croda', NULL)",
-            (h_agent, [h_agent], REAL - dt.timedelta(hours=2), ANN),
+        self.sent(
+            "agent-w",
+            REAL - dt.timedelta(hours=2),
+            wait="follow up",
+            counterpart="Croda",
+            summary="Agent reports sync complete",
+            quote="Workbench can now run",
         )
         self.cycle()
         self.assertIsNone(self.row("wait"))
+
+    def test_inbound_or_self_directed_asks_never_create_inverted_wait_matters(self):
+        """NY1: when the reader is the one asked to confirm/reply/decide, never open a wait
+        matter ('Waiting for Bushbalm') — and close any already-open inverted wait."""
+        from operating import assist_waits as aw
+        from operating import assist_readings as ar
+
+        staff = {ANN: "Ann Patel", "ann@ours.example": "Ann Patel"}
+        # Inbound ask / self-directed asks are inverted waits
+        self.assertTrue(aw.is_inverted_wait(
+            ANN, "confirmation of dates", "Bushbalm",
+            needs_act=True, actor_person=ANN, promise="", from_side="us",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        self.assertTrue(aw.is_inverted_wait(
+            ANN, "current statement from us", "Life Time",
+            needs_act=False, actor_person=None, promise="", from_side="us",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        self.assertTrue(aw.is_inverted_wait(
+            ANN, "Ann's decision on the report", "",
+            needs_act=False, actor_person=None, promise="", from_side="us",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        self.assertTrue(aw.is_inverted_wait(
+            ANN, "confirmation whether we proceed this year", "Ryan Wang",
+            needs_act=False, actor_person=None, promise="", from_side="us",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        self.assertTrue(aw.is_inverted_wait(
+            ANN, "approval of pricing", "Customer Co",
+            needs_act=False, actor_person=None, promise="", from_side="customer",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        # Genuine outbound wait (other party owes the reply) stays valid
+        self.assertFalse(aw.is_inverted_wait(
+            ANN, "clean copy for signature", "Bushbalm",
+            needs_act=True, actor_person=None, promise="", from_side="us",
+            staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+        # Genuine third-party dependency wait alongside a promise stays valid
+        self.assertFalse(aw.is_inverted_wait(
+            ANN, "ETA from supplier", "Croda",
+            needs_act=True, actor_person=ANN, promise="Send ETA once supplier replies",
+            from_side="us", staff_names=staff, mine_addrs=["ann@ours.example"],
+        ))
+
+        # End-to-end on Postgres: inverted reading creates no wait, genuine outbound wait does
+        t = REAL - dt.timedelta(hours=2)
+        self.sent(
+            "inv-ask",
+            t,
+            wait="confirmation of cover dates",
+            counterpart="Bushbalm",
+            needs_act=True,
+            actor_person=ANN,
+            actor_basis="resolved",
+            act="confirm cover dates with Bushbalm",
+            summary="Bushbalm asks Ann to confirm dates",
+            quote="please confirm dates",
+            from_side="us",
+        )
+        # Pre-existing open inverted wait on the same thread gets closed automatically
+        am.prepare_keys(self.pg, [ANN])
+        self.pg.execute(
+            "WITH x(matter_id, owner_person, sources, basis_at, title, detail) AS ("
+            "  VALUES ('inv-existing'::text, %s::text, '{\"readings\":[]}'::jsonb, %s::timestamptz, "
+            "          'Waiting for Bushbalm'::text, 'stale'::text)"
+            ") "
+            "INSERT INTO assist.matters (matter_id, owner_person, kind, subject_key, sources, basis_at, "
+            "title, detail, next_act, state, counterpart) "
+            "SELECT x.matter_id, x.owner_person, 'wait', 'inv-ask', "
+            f"{app_seal.sealed_sql('x.sources', 'assist.matters', 'sources', 'x')}, x.basis_at, "
+            f"{app_seal.sealed_sql('x.title', 'assist.matters', 'title', 'x')}, "
+            f"{app_seal.sealed_sql('x.detail', 'assist.matters', 'detail', 'x')}, "
+            "'ask_person', 'open', 'Bushbalm' FROM x",
+            (ANN, t - dt.timedelta(hours=4)),
+        )
+        self.sent("gen-wait", t, wait="clean QA copy", counterpart="Bushbalm")
+        self.cycle()
+        inv_row = self.pg.execute(
+            "SELECT state, done_reason FROM assist.matters WHERE matter_id = 'inv-existing'"
+        ).fetchone()
+        self.assertEqual(inv_row, ("done", "inverted_direction"))
+        open_waits = self.pg.execute(
+            "SELECT subject_key, title FROM "
+            f"{app_seal.relation('assist.matters', named=True)} "
+            "WHERE kind = 'wait' AND state = 'open'"
+        ).fetchall()
+        self.assertEqual(open_waits, [("gen-wait", "Waiting for clean QA copy from Bushbalm")])
+
+        # Reading parser clears waiting_on when actor_person == sender_person and no promise
+        msg = {
+            "view": "emails",
+            "said": t,
+            "subject": "FW: Confirm dates",
+            "text": "Bushbalm asks Ann to confirm the cover dates.",
+            "people": [
+                {"label": "P1", "role": "sender", "side": "us", "name": "Ann Patel", "ident": "ann@ours.example", "persons": [ANN], "basis": "email"},
+                {"label": "P2", "role": "to", "side": "customer", "name": "Julie", "ident": OUT},
+            ],
+        }
+        reply_json = (
+            '[{"n": 1, "needs_act": true, "actor": "P1", "also": [], '
+            '"act": "confirm the cover dates", "act_class": "reply", "due": "", '
+            '"promise": "", "waiting_on": "confirmation of cover dates", '
+            '"counterpart": "Bushbalm", "records": [], "summary": "Confirm dates.", '
+            '"quote": "confirm the cover dates", "answers_earlier": false, "items": []}]'
+        )
+        parsed = ar.parse(reply_json, [msg])[0]
+        self.assertEqual(parsed["waiting_on"], "")
 
 
 if __name__ == "__main__":

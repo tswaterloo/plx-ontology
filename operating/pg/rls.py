@@ -156,18 +156,16 @@ def _listed(setting: str) -> str:
 # statement as a policy). A reader holding every unit never switches (``held_units``), so the
 # set is a staff reader's own units (Spark copy 11-30).
 UNITS_SETTING = "plx.reader_units"
-# The schema of the operator below (the dates views' own), made by ``apply``.
-OPS_SCHEMA = DATES_SCHEMA
-# ``unit <@ held`` for a comms row (``comms_rule``): the builtin element-in-multirange test
-# (``elem_contained_by_multirange``, a binary search of the reader's ranges) under an operator
-# of its own, so the planner sees a policy it can neither size nor serve by an index. Its
-# estimate is ``neqsel``'s constant for an operator with no negator (1 - 0.005): every comms
-# scan keeps the row estimate the API's role gets within half a percent, whatever the reader
-# holds, and the plan stays the API's (11-30: as ``unit = ANY(int4[])`` the planner sized the
-# reader's share, the estimates for the mail table dropped and a staff search read all 9M
-# text fields; builtin ``<@`` sizes it at 0.5%). No negator: nothing may rewrite a NOT of it.
-UNIT_FN = f"{OPS_SCHEMA}.unit_held(integer, int4multirange)"
-UNIT_OP = f"OPERATOR({OPS_SCHEMA}.<@)"
+# ``unit <@ held`` for a comms row (``comms_rule``): the guarded communications views' own
+# operator (``comms_unit_op.UNIT_OP``, one definition): the builtin element-in-multirange test
+# under an operator the planner can neither size nor serve by an index. Its estimate is
+# ``neqsel``'s constant for an operator with no negator (1 - 0.005): every comms scan keeps the
+# row estimate the API's role gets within half a percent, whatever the reader holds, and the
+# plan stays the API's (11-30: as ``unit = ANY(int4[])`` the planner sized the reader's share,
+# the estimates for the mail table dropped and a staff search read all 9M text fields; builtin
+# ``<@`` sizes it at 0.5%). No negator: nothing may rewrite a NOT of it. It lives outside
+# ``DATES_SCHEMA``, which ``drop`` removes: the views read it whether RLS is on or not.
+from operating.pg.comms_unit_op import GUARD_SCHEMA as OPS_SCHEMA, UNIT_OP  # noqa: E402
 
 
 def units_held_sql(schema: str) -> str:
@@ -188,17 +186,12 @@ def comms_rule(schema: str, name: str) -> str:
 
 
 def _put_ops(write: Any) -> None:
-    """The schema of ``UNIT_OP`` and the dates views, and the operator (superuser: the
-    ``plx_no_code`` trigger refuses anyone else)."""
-    write.execute(f"CREATE SCHEMA IF NOT EXISTS {OPS_SCHEMA}")
-    write.execute(f"REVOKE ALL ON SCHEMA {OPS_SCHEMA} FROM PUBLIC")
-    write.execute(f"CREATE OR REPLACE FUNCTION {UNIT_FN} RETURNS boolean LANGUAGE internal "
-                  "IMMUTABLE STRICT PARALLEL SAFE AS 'elem_contained_by_multirange'")
-    if not write.execute("SELECT 1 FROM pg_operator WHERE oprname = '<@' AND oprnamespace = "
-                         "%s::regnamespace AND oprleft = 'integer'::regtype AND oprright = "
-                         "'int4multirange'::regtype", (OPS_SCHEMA,)).fetchone():
-        write.execute(f"CREATE OPERATOR {OPS_SCHEMA}.<@ (LEFTARG = integer, RIGHTARG = "
-                      f"int4multirange, FUNCTION = {UNIT_FN.split('(')[0]}, RESTRICT = neqsel)")
+    """The dates views' schema and ``UNIT_OP`` (superuser: the ``plx_no_code`` trigger refuses
+    anyone else)."""
+    from operating.pg import comms_unit_op
+    write.execute(f"CREATE SCHEMA IF NOT EXISTS {DATES_SCHEMA}")
+    write.execute(f"REVOKE ALL ON SCHEMA {DATES_SCHEMA} FROM PUBLIC")
+    comms_unit_op.ensure_unit_op(write)
 
 
 _UNITS: "OrderedDict[tuple[str, str, str, int | None], tuple[str, bool]]" = OrderedDict()

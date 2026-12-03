@@ -160,11 +160,16 @@ _VERSIONS = (
     "IN (SELECT unnest(l.object_ids) FROM biz.lineage l WHERE l.view = ANY(%(views)s) AND "
     "l.handle = %(record)s UNION SELECT v2.object_id FROM ontology.object_versions v2 WHERE "
     "v2.l1_handle = %(record)s UNION SELECT %(record)s::text))")
+_VERSIONS_OID = (
+    "(SELECT array_agg(DISTINCT v.l1_handle) FROM ontology.object_versions v WHERE v.object_id "
+    "IN (SELECT unnest(l.object_ids) FROM biz.lineage l WHERE l.view = ANY(%(views)s) AND "
+    "l.object_ids @> ARRAY[%(record)s]::text[] UNION SELECT %(record)s::text))")
 
 
-def record_sql() -> str:
+def record_sql(by_object_id: bool = False) -> str:
     """Both kinds of file linked to one record (any version of it, see ``_VERSIONS``)."""
-    return _union(f"a.records && {_VERSIONS}", f"s.records && {_VERSIONS}", dated=True)
+    vers = _VERSIONS_OID if by_object_id else _VERSIONS
+    return _union(f"a.records && {vers}", f"s.records && {vers}", dated=True)
 
 
 def _union(mail_where: str, sp_where: str, dated: bool = False) -> str:
@@ -564,6 +569,66 @@ def _reader_mail_audiences(backend: Any, reader: Any) -> Optional[list[str]]:
     return mail_auds
 
 
+PRE_DATE_LIMIT = 200    # undated mail attachments dated via biz.emails before search ranking
+
+
+def _explicit_extensions(raw_query: str) -> set[str]:
+    """Lower-case extensions the user explicitly typed with a leading dot (e.g. ``.log``)."""
+    return {m.group(1).lower() for m in re.finditer(r"(?:^|\s)\.([a-z0-9]{1,12})\b", raw_query or "", re.I)}
+
+
+_INTERNAL_CI_FOLDER_RE = re.compile(
+    r"(?:^|/)plx mission control(?:/|$)|(?:^|/)prj-ci-[a-z0-9_-]+(?:/|$)", re.I,
+)
+
+
+def _is_internal_ci_artifact(name: str, path: Optional[str]) -> bool:
+    """Exclude internal ``/PLX Mission Control/`` dev/CI artifacts (e.g. ``PRJ-CI-V2-...``)
+    from business file search results."""
+    if path:
+        norm = str(path).replace("\\", "/")
+        if _INTERNAL_CI_FOLDER_RE.search(norm):
+            return True
+    return bool(_INTERNAL_CI_FOLDER_RE.search(str(name or "").replace("\\", "/")))
+
+
+def _is_business_candidate(c: Candidate, explicit_exts: set[str]) -> bool:
+    """Exclude build/config/code/log/instrument/personal/screenshot/CI/UUID-image artifacts
+    from ``/api/files`` search unless the user explicitly asked for that file extension."""
+    from operating import record_evidence as rev
+    path = c.place if c.kind == SHAREPOINT else None
+    if _is_internal_ci_artifact(c.name, path):
+        return False
+    base = c.name.rsplit("/", 1)[-1]
+    ext = base.rsplit(".", 1)[-1].lower() if "." in base.strip(".") else ""
+    if ext and ext in explicit_exts:
+        return True
+    return not (rev.is_system_artifact(c.name, path) or rev.is_non_business_artifact(c.name, path))
+
+
+def _hydrate_search_dates(backend: Any, reader: Any, cands: Sequence[Candidate],
+                          words: Sequence[str]) -> list[Candidate]:
+    """Populate ``received_at`` (plus subject/sender) from ``biz.emails`` for the top undated
+    mail attachments before ranking, so newest emailed COAs/SDSs are ordered properly by date
+    beside SharePoint files instead of trailing behind old dated SharePoint files."""
+    undated = [c for c in cands if c.kind == MAIL and c.at is None]
+    if not undated:
+        return list(cands)
+    ordered = sorted(undated, key=lambda c: (match_tier(c, words), -(c.ver or 0),
+                                             len(c.name), c.name.lower(), c.handle))
+    picked: list[Candidate] = []
+    seen_msgs: set[str] = set()
+    for c in ordered:
+        msg_h = c.handle.split("#attachment=", 1)[0]
+        if msg_h not in seen_msgs:
+            if len(seen_msgs) >= PRE_DATE_LIMIT:
+                break
+            seen_msgs.add(msg_h)
+        picked.append(c)
+    hydrated = {c.handle: c for c in _days(backend, reader, picked)}
+    return [hydrated.get(c.handle, c) for c in cands]
+
+
 def search(backend: Any, reader: Any, q: str, cursor: str = "", limit: int = 25) -> m.FileList:
     """The files this reader may open whose name holds every word of ``q`` (see the module)."""
     ws = words_of(q)
@@ -584,20 +649,44 @@ def search(backend: Any, reader: Any, q: str, cursor: str = "", limit: int = 25)
     else:
         sql = candidates_sql_for(ws)
         cache_key = ("q", tuple(ws))
-    cands = _candidates(backend, reader, cache_key, sql, params)
+    explicit_exts = _explicit_extensions(q)
+    cands = [c for c in _candidates(backend, reader, cache_key, sql, params)
+             if _is_business_candidate(c, explicit_exts)]
+    cands = _hydrate_search_dates(backend, reader, cands, ws)
     return _page(backend, reader, ranked(cands, ws), start, limit, words=ws)
+
+
+_MIRROR_LOG_RE = re.compile(
+    r"(?:^|[/_-])(?:po_gold_mirror|po_mirror|so_mirror|gold_etl|sync_log|mirror)[^/]*\.log$",
+    re.IGNORECASE,
+)
+
+
+def _is_internal_mirror_log(c: Candidate) -> bool:
+    """True for internal mirror/ETL ``.log`` dumps (e.g. ``po_gold_mirror_*.log``) that
+    must never pollute a record's files panel or its unconfirmed file count."""
+    name = (c.name or "").strip().lower()
+    if not name.endswith(".log"):
+        return False
+    place = (c.place or "").replace("\\", "/").lower()
+    if "/tmp/sync_logs" in place or "/sync_logs" in place or "/plx-customer-portal/" in place:
+        return True
+    return bool(_MIRROR_LOG_RE.search(name))
 
 
 def for_record(backend: Any, reader: Any, record: str, cursor: str = "", limit: int = 25
                ) -> m.FileList:
-    """The files that are the record ``record``'s (its handle) evidence, this reader may
-    open (``operating.record_evidence``: a firm link, or a mention with a second fact). A
-    file that only mentions it, or a system file, is not listed: the page says how many."""
+    """The files that are the record ``record``'s (its handle or object id) evidence, this
+    reader may open (``operating.record_evidence``: a firm link, or a mention with a second
+    fact). Internal mirror ``.log`` dumps are excluded before judging; a file that only
+    mentions it, or another system file, is not listed: the page says how many."""
     start = _cursor(cursor)
     limit = max(1, min(PAGE_MOST, int(limit)))
     from operating.page_reads import RESOLVABLE
-    cands = _candidates(backend, reader, ("record", record), record_sql(),
-                        {"record": record, "views": sorted(RESOLVABLE)})
+    by_oid = "://" not in (record or "")
+    raw_cands = _candidates(backend, reader, ("record", record), record_sql(by_object_id=by_oid),
+                            {"record": record, "views": sorted(RESOLVABLE)})
+    cands = [c for c in raw_cands if not _is_internal_mirror_log(c)]
     verdicts = _evidence(backend, reader, record, cands)
     kept = [c for c in cands if (verdicts.get(c.handle) or {}).get("shown") == "evidence"]
     page = _page(backend, reader, kept, start, limit)

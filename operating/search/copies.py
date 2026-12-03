@@ -28,7 +28,15 @@ def lookup(conn: Any, scope: Mapping[str, Any], groups: Sequence[str]
            ) -> dict[str, list[dict[str, Any]]]:
     """dup_group -> the readable copies (one row per source item: handle, kind, title,
     occurred_at, authority, audience_key, a body for the caller's same-text check) of
-    each substantive, non-boilerplate cluster; a cluster outside those bounds maps to []."""
+    each substantive, non-boilerplate cluster; a cluster outside those bounds maps to [].
+
+    A cluster is read whole only when it can be a copy cluster: one holding more than
+    ``MAX_HANDLES`` readable chunks is first checked for more than ``MAX_HANDLES`` readable
+    items (``_over``: pages of its handles until that many are seen or it is read through),
+    and such a template maps to [] unread. Reading a footer's cluster whole (86,342 chunks
+    for one ranking's hit, live 12-03) took 4-20 s a ranking and ran into the search
+    connection's statement limit (42 of 395 live rankings, 24 h: 3 s lost and no copies
+    listed). The same clusters map to the same copies either way."""
     groups = sorted({g for g in groups if g})
     if not groups:
         return {}
@@ -40,6 +48,16 @@ def lookup(conn: Any, scope: Mapping[str, Any], groups: Sequence[str]
                        "g.chunk_id AND c.content_sha = g.content_sha", "g.dup_group")
     else:
         source, key = "search.chunks c", "c.dup_group"
+    out: dict[str, list[dict[str, Any]]] = {g: [] for g in groups}
+    # each cluster's readable chunks, up to one past MAX_HANDLES of them (no more read):
+    # how many, and how many items they are from (all distinct: a template, decided)
+    sized = conn.execute(
+        f"SELECT x.grp, n.chunks, n.items FROM unnest(%(groups)s::text[]) x(grp) CROSS JOIN "
+        f"LATERAL (SELECT count(*) AS chunks, count(DISTINCT h) AS items FROM (SELECT "
+        f"c.source_handle AS h FROM {source} WHERE {key} = x.grp AND {PERM} LIMIT "
+        f"{MAX_HANDLES + 1}) f) n", dict(scope, groups=groups)).fetchall()
+    whole = [g for g, chunks, items in sized if chunks <= MAX_HANDLES
+             or (items <= MAX_HANDLES and not _over(conn, scope, source, key, g))]
     rows = conn.execute(
         f"""SELECT {key}, c.source_handle, min(c.kind), min(c.title),
                    min(c.occurred_at), max(c.authority), min(c.audience_key),
@@ -48,8 +66,7 @@ def lookup(conn: Any, scope: Mapping[str, Any], groups: Sequence[str]
             WHERE {key} = ANY(%(groups)s::text[]) AND {PERM}
             GROUP BY {key}, c.source_handle
             ORDER BY {key}, c.source_handle""",
-        dict(scope, groups=groups)).fetchall()
-    out: dict[str, list[dict[str, Any]]] = {g: [] for g in groups}
+        dict(scope, groups=whole)).fetchall() if whole else []
     for group, handle, kind, title, occurred, authority, key, length, body in rows:
         out[group].append({"handle": handle, "kind": kind, "title": title,
                            "occurred_at": occurred, "authority": authority,
@@ -60,6 +77,26 @@ def lookup(conn: Any, scope: Mapping[str, Any], groups: Sequence[str]
                 and max(m["length"] for m in members) < MIN_BODY):
             out[group] = []
     return out
+
+
+# the first page of a large cluster's handles ``_over`` reads; each next page is 4x
+OVER_PAGE = 1000
+
+
+def _over(conn: Any, scope: Mapping[str, Any], source: str, key: str, group: str) -> bool:
+    """Whether more than ``MAX_HANDLES`` readable items hold ``group``'s text: pages of its
+    readable chunks' handles, each 4x the last, until more than that many distinct items
+    are seen (True) or a page holds every chunk (the exact answer). A template shared by
+    thousands of messages answers on its first page."""
+    n = OVER_PAGE
+    while True:
+        got = conn.execute(f"SELECT c.source_handle FROM {source} WHERE {key} = %(grp)s "
+                           f"AND {PERM} LIMIT %(n)s", dict(scope, grp=group, n=n)).fetchall()
+        if len({r[0] for r in got}) > MAX_HANDLES:
+            return True
+        if len(got) < n:
+            return False
+        n *= 4
 
 
 def location(audience_key: str | None, units: Mapping[str, Any]) -> str | None:

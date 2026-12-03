@@ -622,7 +622,7 @@ function parseNumeric(v: string | number | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-const PCT_METRIC_RE = /(?:^|[_\s-])(?:pct|percent|percentage|rate|score|sla|attainment|on_time)(?:$|[_\s-])/i;
+const PCT_METRIC_RE = /(?:^|[_\s-])(?:pct|percent|percentage|rate|share|yield|score|sla|attainment|on_time)(?:$|[_\s-])/i;
 const DAYS_METRIC_RE = /(?:^|[_\s-])(?:days?|lead_time|cycle_time|turnaround|aging)(?:$|[_\s-])/i;
 
 /** True when a metric represents a duration measured in days (e.g. Supplier lead time). */
@@ -993,12 +993,79 @@ export function predictedCanvasIds(roles?: readonly string[]): string[] {
   return [...PREFERRED_DEFAULT_CANVAS_IDS.slice(0, DEFAULT_CANVAS_TILES)];
 }
 
-export function roleCanvasIds(roles: readonly string[] | undefined, items: readonly InsightInfo[], max = DEFAULT_CANVAS_TILES): string[] {
+/** Finance-restricted starter tiles that should never lead default My charts for non-Finance viewers. */
+export const FINANCE_STARTER_IDS: ReadonlySet<string> = new Set([
+  "measure_revenue",
+  "measure_gross_margin",
+  "receivables_to_chase",
+  "measure_receivables_overdue_net",
+]);
+
+/** True when a tile's result has all amount/value cells withheld by RBAC (`unread_cells === row_count` or all-null values). */
+export function isInsightResultWithheld(d: InsightResult | null | undefined): boolean {
+  if (!d || !d.columns || !d.rows || d.rows.length === 0) return false;
+  const u = d.columns.indexOf("unread_cells");
+  const n = d.columns.indexOf("row_count");
+  if (u >= 0 && n >= 0) {
+    const allUnread = d.rows.every((r) => {
+      const unread = Number(r[u]);
+      const count = Number(r[n]);
+      return Number.isFinite(unread) && Number.isFinite(count) && count > 0 && unread === count;
+    });
+    if (allUnread) return true;
+  }
+  const vi = d.columns.indexOf("value");
+  if (vi >= 0 && d.rows.every((r) => r[vi] == null)) return true;
+  return false;
+}
+
+export interface RoleCanvasOptions {
+  homeFit?: { basis: string; measures?: string[] | null } | null;
+  withheldIds?: ReadonlySet<string>;
+}
+
+export function roleCanvasIds(
+  roles: readonly string[] | undefined,
+  items: readonly InsightInfo[],
+  max = DEFAULT_CANVAS_TILES,
+  opts?: RoleCanvasOptions,
+): string[] {
+  const withheld = opts?.withheldIds;
+  const homeFit = opts?.homeFit;
+  const financeWithheld = Boolean(
+    withheld && (withheld.has("measure_revenue") || withheld.has("measure_gross_margin")),
+  );
+  const nonFinanceWork = homeFit?.basis === "work" || financeWithheld;
+
+  const isAllowed = (id: string) => {
+    if (withheld?.has(id)) return false;
+    if (nonFinanceWork && FINANCE_STARTER_IDS.has(id)) return false;
+    return true;
+  };
+
+  const readableItems = items.filter((it) => isAllowed(it.id));
+  const pool = readableItems.length > 0 ? readableItems : items;
+  const have = new Set(pool.map((i) => i.id));
+
+  const out: string[] = [];
+  const add = (id: string) => {
+    if (out.length >= max || out.includes(id) || !have.has(id)) return;
+    out.push(id);
+  };
+
+  // 1. Server-scoped work measures for the active viewer (covers both signed-in and View-As personas).
+  if (homeFit?.basis === "work" && homeFit.measures?.length) {
+    for (const id of homeFit.measures) add(id);
+  }
+
+  // 2. Department starter tiles from explicit work roles when available.
   const r = (roles ?? []).map((x) => x.toLowerCase());
   const pick = ROLE_CANVAS.find((p) => r.some((x) => p.re.test(x)));
-  if (!pick) return pickDefaultCanvasIds(items, max);
-  const have = new Set(items.map((i) => i.id));
-  const out = pick.ids.filter((id) => have.has(id));
-  for (const id of pickDefaultCanvasIds(items, max)) if (out.length < max && !out.includes(id)) out.push(id);
+  if (pick) {
+    for (const id of pick.ids) add(id);
+  }
+
+  // 3. Fill remaining slots from the readable (non-withheld, permission-appropriate) pool.
+  for (const id of pickDefaultCanvasIds(pool, max)) add(id);
   return out.slice(0, max);
 }

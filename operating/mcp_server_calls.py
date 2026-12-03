@@ -10,7 +10,7 @@ from ontology.core import Actor
 from . import (
     action_tools, agent_definitions, answer_gate, capability_guards, case_context_tools,
     host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_search,
-    open_refs, session_identity, tool_results
+    open_refs, search_whole, session_identity, tool_results
 )
 from .case_tools_host import PagedRead
 from .session_identity import SessionIdentity, SessionIdentityRefused
@@ -359,20 +359,42 @@ class CallsMixin:
             def fits(result: dict[str, Any]) -> bool:
                 return search_fits(ontology_tools_search.with_coverage(result, arguments))
 
+            def read(wanted: dict[str, Any]) -> Any:
+                return ontology_tools_search.run(
+                    lambda w: self._generic_call(ontology_tools_search.DOCUMENTS, w),
+                    wanted,
+                    call_read=lambda w: self._generic_call(ontology_tools_search.READ, w),
+                    call_comms=lambda w: self._generic_call(
+                        ontology_tools_search.COMMS_SEARCH, w),
+                    call_records=lambda w: self._generic_call(
+                        ontology_tools_search.RECORDS_SEARCH, w),
+                    # whether the mail and Teams leg searched the files for this session's
+                    # reader last time: the documents leg then starts beside it
+                    comms_files=getattr(self, "_comms_files", None),
+                    files_seen=lambda seen: setattr(self, "_comms_files", seen))
+
             def once(wanted: dict[str, Any]) -> Any:
-                return ontology_tools_search.with_coverage(ontology_tools_search.fitted(
-                    ontology_tools_search.run(
-                        lambda w: self._generic_call(ontology_tools_search.DOCUMENTS, w),
-                        wanted,
-                        call_read=lambda w: self._generic_call(ontology_tools_search.READ, w),
-                        call_comms=lambda w: self._generic_call(
-                            ontology_tools_search.COMMS_SEARCH, w),
-                        call_records=lambda w: self._generic_call(
-                            ontology_tools_search.RECORDS_SEARCH, w)),
-                    fits), wanted)
+                return ontology_tools_search.with_coverage(
+                    ontology_tools_search.fitted(read(wanted), fits), wanted)
             # a result too large for one reply is paged (a smaller page and the cursors that
-            # continue it), never refused
-            return self._refs().search(ontology_tools_search.paged(once, arguments, fits))
+            # continue it), never refused. One request and one tool call around every leg
+            # (``ontology_tools_search.run`` reads mail and Teams, documents and records on
+            # threads of their own, each a call nested in this one): one generation read
+            # once and one call state, never a leg's end resetting another's while it reads
+            host = self._ontology_host()
+            with host.request(), host.per_call():
+                # a period search is read whole here (``search_whole``: every page of every
+                # list it continues, one call), and its continuations come from that read
+                if search_whole.whole(arguments) or str(
+                        (arguments or {}).get("cursor") or "").startswith(search_whole.PREFIX):
+                    # one per host (``dict.setdefault`` is atomic: calls answer at once)
+                    held = self.__dict__.setdefault("_gathered", search_whole.Gathered())
+                    got = (search_whole.answer(read, arguments, held, fits)
+                           if search_whole.whole(arguments) else
+                           search_whole.continued(arguments, held, fits))
+                    return self._refs().search(ontology_tools_search.with_coverage(
+                        got, arguments))
+                return self._refs().search(ontology_tools_search.paged(once, arguments, fits))
         if name == ontology_tools_search.OPEN_NAME:
             # plx.read itself, as this session's reader; Freightcom never shown. A ref
             # (``open_refs``) opens the full handle this session's results showed for it,

@@ -273,6 +273,33 @@ class AListOfHandlesIsDecidedInBatchesTest(unittest.TestCase):
         for i, read in enumerate(reads):
             self.assertFalse(read & set().union(*reads[:i]))   # never a name read before
 
+    def test_active_call_without_page_build_batches_prefetch_and_memoizes_repeats(self):
+        """Non-search tool calls inside ``per_call()`` (without ``page_build()``) also batch
+        ``prefetch`` and memoize repeated single-handle lookups in the per-call bound."""
+        host = _host()
+        host._in_call = True
+        versions = mock.Mock(side_effect=_served)
+        handles = [f"graph-mail://box-ok/msg-{i}" for i in range(5)] + [MAIL_X]
+        unprefetched = "graph-mail://box-ok/msg-extra"
+        host.runtime.employee_gate = mock.Mock(return_value=mock.Mock(principals=frozenset({"p"})))
+        with mock.patch("operating.ontology_tools_evidence.RuntimeCitations"), \
+                mock.patch("operating.employee_permissions.reader_unrestricted", return_value=True), \
+                mock.patch("operating.employee_permissions.reader_owner", return_value=False), \
+                mock.patch.object(people_excluded, "excluded", return_value=SET), \
+                mock.patch.object(people_excluded, "latest_versions", versions), \
+                mock.patch.object(people_excluded.Excluded, "withheld", _held):
+            gate = host._item_gate(None)
+            gate.prefetch("who", handles)
+            out = {h: gate("who", h) for h in handles}
+            self.assertEqual(versions.call_count, 1)
+            self.assertFalse(out[MAIL_X])
+            self.assertTrue(all(v for h, v in out.items() if h != MAIL_X))
+            # Repeated checks of an un-prefetched handle hit PG once, not once per check
+            self.assertTrue(gate("who", unprefetched))
+            self.assertTrue(gate("who", unprefetched))
+            self.assertTrue(gate("who", unprefetched))
+            self.assertEqual(versions.call_count, 2)
+
 
 class SetTests(unittest.TestCase):
     def setUp(self):

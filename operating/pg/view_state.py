@@ -234,23 +234,38 @@ def release(conn: Any, schema: str, view: str) -> bool:
     return got is not None
 
 
-def newest_source(conn: Any, types_by_view: Mapping[str, Sequence[str]]
+def newest_source(conn: Any, types_by_view: Mapping[str, Sequence[str]], *,
+                  link_views: Iterable[str] | None = None
                   ) -> dict[str, dt.datetime | None]:
     """Per view, when the newest change of a type it reads was applied (the change feed's
     cycle time; a migration's change, ``kind = 'm'``, or one of no known type counts for
-    every view, as in ``business_views_access.moved_since``). None without the feed."""
+    every view, as in ``business_views_access.moved_since``). When ``link_views`` is given,
+    views not in it ignore ``kind = 'l'`` rows (matching ``View.reads_links = False``).
+    None without the feed."""
     if conn.execute("SELECT to_regclass('ontology.change_feed')").fetchone()[0] is None:
         return {n: None for n in types_by_view}
     got = conn.execute(
-        "SELECT CASE WHEN f.kind = 'm' THEN NULL ELSE f.object_type END, max(c.applied_at) "
+        "SELECT CASE WHEN f.kind = 'm' THEN NULL ELSE f.object_type END, "
+        "max(c.applied_at), max(c.applied_at) FILTER (WHERE f.kind <> 'l') "
         "FROM ontology.change_feed f JOIN ontology.change_cycles c USING (cycle_id) "
         "GROUP BY 1").fetchall()
-    by_type: dict[str | None, dt.datetime] = {t: at for t, at in got if at is not None}
-    every = by_type.get(None)
+    by_type_all: dict[str | None, dt.datetime] = {t: at for t, at, _ in got if at is not None}
+    by_type_val: dict[str | None, dt.datetime] = {t: at for t, _, at in got if at is not None}
+    every = by_type_all.get(None)
+    links_set = None if link_views is None else set(link_views)
     out: dict[str, dt.datetime | None] = {}
     for view, types in types_by_view.items():
-        times = [by_type[t] for t in types if t in by_type] + ([every] if every else [])
+        table = by_type_all if (links_set is None or view in links_set) else by_type_val
+        times = [table[t] for t in types if t in table] + ([every] if every else [])
         out[view] = max(times) if times else None
+    from operating.pg.business_views_access import PO_EVENTS_VIEWS, _po_events_newest
+    if PO_EVENTS_VIEWS & set(types_by_view):
+        po_ev_at = _po_events_newest(conn)
+        if po_ev_at is not None:
+            for view in PO_EVENTS_VIEWS & set(types_by_view):
+                cur = out.get(view)
+                if cur is None or po_ev_at > cur:
+                    out[view] = po_ev_at
     return out
 
 
@@ -298,7 +313,9 @@ def live_newest(conn: Any) -> dict[str, dt.datetime | None]:
     """Per business view, the newest change of a type it reads, from the change feed now
     (``business_views.VIEWS``' reads; :func:`newest_source`)."""
     from operating.pg.business_views import VIEWS
-    return newest_source(conn, {n: v.reads for n, v in VIEWS.items()})
+    return newest_source(
+        conn, {n: v.reads for n, v in VIEWS.items()},
+        link_views={n for n, v in VIEWS.items() if getattr(v, "reads_links", True)})
 
 
 def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:

@@ -490,6 +490,47 @@ export function countedWords(text: string): string {
   });
 }
 
+const INLINE_CURRENCY_PREFIX: Readonly<Record<string, string>> = {
+  CAD: "CA$",
+  USD: "US$",
+  EUR: "€",
+  GBP: "£",
+};
+
+function formatInlineAmount(numStr: string, cur: string): string {
+  const clean = numStr.replace(/,/g, "");
+  const neg = clean.startsWith("-");
+  const unsigned = neg ? clean.slice(1) : clean;
+  const [intPart, fracPart] = unsigned.split(".");
+  const grouped = intPart.replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const prefix = INLINE_CURRENCY_PREFIX[cur.toUpperCase()] ?? `${cur.toUpperCase()} `;
+  const frac = fracPart !== undefined ? `.${fracPart.length === 1 ? `${fracPart}0` : fracPart}` : "";
+  return `${neg ? "-" : ""}${prefix}${grouped}${frac}`;
+}
+
+/** Format bare inline currency amounts in prose ("1645 CAD" -> "CA$1,645", "2085.06 CAD" ->
+ *  "CA$2,085.06", "CAD 55,948.20" -> "CA$55,948.20") without touching already-formatted "$1,645.00 CAD". */
+export function formatInlineMoney(text: string): string {
+  if (!text || !/\b(?:CAD|USD|EUR|GBP)\b/.test(text)) return text;
+  return text
+    .replace(
+      /(?<![\w$€£.,])(-?\d+(?:,\d{3})*(?:\.\d{1,2})?)\s+(CAD|USD|EUR|GBP)\b/g,
+      (_m, amount: string, cur: string) => formatInlineAmount(amount, cur),
+    )
+    .replace(
+      /\b(CAD|USD|EUR|GBP)\s+(-?\d+(?:,\d{3})*(?:\.\d{1,2})?)(?![\w,]|\.\d)/g,
+      (_m, cur: string, amount: string) => formatInlineAmount(amount, cur),
+    );
+}
+
+/** Trim stray trailing periods/separators on phone numbers ("(416) 743-1347 ." -> "(416) 743-1347"),
+ *  preserving real extensions like "ext. 204". */
+export function cleanPhoneText(value: string): string {
+  const t = value.trim();
+  if (!t || !/\d/.test(t)) return t;
+  return t.replace(/(?<=\d)[\s\u00a0]*[.,;·]+$/, "").trim();
+}
+
 /**
  * A server sentence as a business reader reads it: escapes decoded (_x0020_), object keys
  * as their kind, codes (LINE_NOT_INVOICED) as words, ISO dates as dates, percent spacing tightened.

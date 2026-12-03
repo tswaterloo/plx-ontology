@@ -1005,7 +1005,23 @@ class AssistantToolsMixin:
         if guard is None:
             return {"refused": "This is paused right now; nothing was made. Try again in a few "
                     "minutes."}
-        kind = args.get("kind") if args.get("kind") in KINDS else "docx"
+        kind = args.get("kind") if isinstance(args.get("kind"), str) \
+            and args.get("kind") in KINDS else "docx"
+        # the file's text and name are words: an object or list sent for either (a slide
+        # outline as JSON) would be written into the file as its Python form, so it is
+        # refused with what to send instead, never made
+        for key in ("content", "name"):
+            if args.get(key) is not None and not isinstance(args.get(key), str):
+                return {"refused": f"{key} is text (the document's Markdown: a heading per "
+                        "slide or section, its bullets and [table N]/[chart N] lines), not "
+                        f"a {type(args.get(key)).__name__}: send it again as text."}
+        for n, c in enumerate(args.get("citations") if isinstance(args.get("citations"), list)
+                              else (), 1):
+            bad = [k for k in ("label", "title", "sql", "as_of") if isinstance(c, Mapping)
+                   and c.get(k) is not None and not isinstance(c.get(k), str)]
+            if bad:
+                return {"refused": f"Citation {n}: {', '.join(bad)} must be text: send it "
+                        "again with each as text."}
         if kind == "csv" and args.get("charts"):
             return {"refused": "A CSV file holds rows only, never a chart: make an xlsx "
                     "(Excel) for the chart, or the CSV without it."}
@@ -1051,7 +1067,8 @@ class AssistantToolsMixin:
         tables, held = [], []
         for n, item in enumerate(raw, 1):
             sql = item.get("sql") if isinstance(item, Mapping) else None
-            if not isinstance(sql, str) or not sql.strip() or set(item) - {"sql", "title"}:
+            if not isinstance(sql, str) or not sql.strip() or set(item) - {"sql", "title"} \
+                    or not isinstance(item.get("title") or "", str):
                 raise UserFacing("table", f"Table {n} is not a table of a statement "
                                  "(sql, title).", 422)
             try:

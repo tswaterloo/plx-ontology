@@ -17,6 +17,12 @@ killed, excluded, unavailable, rate limited, not routine or not performed) is no
 the person said yes and nothing went out, so the item is classed by its state as if they
 had not decided yet (never ``accepted``) and stays in their Prepared list.
 
+An item no Workbench list ever shows its person (a Mission Control approval: decided in Mission
+Control, kept off every list, ``assist_matters.mc_approval_autopilots``) is set aside like a
+superseded one and counted in ``not_listed`` per autopilot: its person could not have used it, so
+it is no evidence that they acted without it (12-03: 520 of the 1,254 "acted without it" were MC
+approvals no list showed).
+
 An unknown decision word or item state fails closed into ``ignored`` with the reason
 ``unknown`` (counted, never read as an accept). Every item lands in exactly one class, so
 the classes sum to the items; the shares are over the items decided (all but waiting).
@@ -141,14 +147,23 @@ def _counts(classes: Counter) -> dict[str, Any]:
 
 
 def measure(items: Iterable[Mapping[str, Any]],
-            decisions: Mapping[str, Mapping[str, Any]], now: datetime) -> dict[str, Any]:
+            decisions: Mapping[str, Mapping[str, Any]], now: datetime,
+            unlisted: Optional[frozenset[str]] = None) -> dict[str, Any]:
     """Counts only: overall and per autopilot, each class once per item; the reasons of
-    ``ignored`` beside them."""
+    ``ignored`` beside them; items of an ``unlisted`` autopilot (default: the MC approval ones)
+    set aside and counted in ``not_listed``."""
+    if unlisted is None:
+        from operating.assist_matters import mc_approval_autopilots
+        unlisted = mc_approval_autopilots()
     overall: Counter = Counter()
     per: dict[str, Counter] = {}
     reasons: Counter = Counter()
+    not_listed: Counter = Counter()
     for item in items:
         if item.get("state") == "superseded":      # set aside, never judged
+            continue
+        if str(item.get("autopilot") or "") in unlisted:
+            not_listed[str(item.get("autopilot"))] += 1
             continue
         cls, why = classify(item, decisions.get(str(item.get("item_id"))), now)
         overall[cls] += 1
@@ -156,7 +171,8 @@ def measure(items: Iterable[Mapping[str, Any]],
         if cls == "ignored":
             reasons[why] += 1
     return {**_counts(overall), "ignored_reasons": dict(sorted(reasons.items())),
-            "by_autopilot": {k: _counts(v) for k, v in sorted(per.items())}}
+            "by_autopilot": {k: _counts(v) for k, v in sorted(per.items())},
+            "not_listed": dict(sorted(not_listed.items()))}
 
 
 def read_decisions(path: Path) -> dict[str, dict[str, Any]]:

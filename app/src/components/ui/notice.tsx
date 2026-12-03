@@ -21,9 +21,12 @@ export function ErrorNotice({
   onRetry,
   className,
   tone: asked = "error",
+  retryLabel = "Try again",
 }: {
   message: string;
   onRetry?: () => void;
+  /** The retry button's words ("Ask it again" on a withheld saved answer). */
+  retryLabel?: string;
   className?: string;
   /** "notice": a server state (busy, switched off), a calm banner. "info": data age and access notes. */
   tone?: "error" | "notice" | "info";
@@ -54,7 +57,7 @@ export function ErrorNotice({
       </div>
       {retry && (
         <button type="button" onClick={retry} className="shrink-0 font-medium text-fg underline underline-offset-2 hover:no-underline cursor-pointer">
-          Try again
+          {retryLabel}
         </button>
       )}
     </div>

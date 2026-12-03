@@ -364,20 +364,11 @@ def derive(st: Any, people: Any, role: str, since: str, until: str, *,
             a, b = row[3], row[4]
             if a.startswith("Email:") and b.split(":", 1)[0] in kinds:
                 named[a].add(b)
-        props = ("sender", "to_addresses", "internet_message_id") + (
-            ("subject", "body_text", "body_preview") if wanted or unwanted else ())
-        rows = autopilot_records._read(st, sorted(named), props)
-        bodies = autopilot_records.body_texts(
-            st, [h for r in rows.values() for h in autopilot_events._handles_of(r)[:1]]
-        ) if wanted or unwanted else {}
+        rows = autopilot_records._read(st, sorted(named), ("sender", "to_addresses", "internet_message_id"))
         for oid, recs in named.items():
             r = rows.get(oid) or {}
             if wanted or unwanted:
-                flow = wf.classify(
-                    autopilot_records._v(r, "subject"),
-                    autopilot_records.message_body(r, bodies),
-                    "customer",
-                )
+                flow = wf.classify((autopilot_events._handles_of(r) or [""])[0])
                 if (wanted and flow not in wanted) or flow in unwanted:
                     continue
             sender = (autopilot_records._addresses(autopilot_records._v(r, "sender")) or [""])[0]
@@ -494,8 +485,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(merge_roles(out, role, found["members"]), indent=1))
             os.replace(tmp, out)
+        from . import work_types
         print(json.dumps({k: v for k, v in found.items() if k != "evidence"}
-                         | {"evidence": list(found.get("evidence", {}).values())}, indent=1))
+                         | {"evidence": list(found.get("evidence", {}).values()),
+                            "work_types": work_types.status()}, indent=1))
     return 0 if all(f["status"] == "complete" for f in results.values()) else 1
 
 

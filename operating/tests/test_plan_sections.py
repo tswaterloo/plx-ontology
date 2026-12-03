@@ -609,8 +609,9 @@ class PlanSections(Door):
             self.assertEqual(len(rows), 1, section)
             self.assertNotIn("no_answer", json.loads(rows[0]["payload_text"]), section)
         # the row's class check holds the opened records' real handles, never an object id
-        row = self.read(order, FULL)[0]
-        self.assertEqual(row["cites"], [mine])
+        cites = self.truth("SELECT cites FROM {biz}.plan_section_items "
+                           "WHERE record_id = %s AND section = 'late'", (order,))[0][0]
+        self.assertEqual(cites, [mine])
         self.assertIn(ids[theirs], self.deps(self.orders[1], "landed")[0])
 
     def test_a_row_that_opened_a_record_by_object_id_is_hidden_from_a_reader_who_may_not_open_it(self):
@@ -618,17 +619,18 @@ class PlanSections(Door):
         ids = dict(self.truth("SELECT handle, record_id FROM {biz}.records WHERE handle = ANY(%s)",
                               ([mine, theirs],)))
         self.load([entry(order, [mine], opened=[ids[mine]]),
-                   landed(self.orders[1], [mine], opened=[ids[mine]]),
-                   trail(self.orders[2], [mine], opened=[ids[theirs]]),
-                   people(self.orders[3], [mine], opened=[ids[mine], ids[theirs]])])
+                   landed(order, [mine], opened=[ids[mine]]),
+                   trail(order, [mine], opened=[ids[theirs]]),
+                   people(order, [mine], opened=[ids[mine], ids[theirs]])])
         # OPS reads the order; only the opens of what OPS may open are served to it
         self.assertEqual(len(self.read(order, OPS)), 1)
-        self.assertEqual(len(self.read(self.orders[1], OPS, "landed")), 1)
-        for oid, section in ((self.orders[2], "trail"), (self.orders[3], "people")):
-            self.assertEqual(self.read(oid, OPS, section), [], section)
-            self.assertEqual(len(self.read(oid, FULL, section)), 1, section)
-        row = self.read(self.orders[3], FULL, "people")[0]
-        self.assertEqual(sorted(row["cites"]), sorted([mine, theirs]))
+        self.assertEqual(len(self.read(order, OPS, "landed")), 1)
+        for section in ("trail", "people"):
+            self.assertEqual(self.read(order, OPS, section), [], section)
+            self.assertEqual(len(self.read(order, FULL, section)), 1, section)
+        cites = self.truth("SELECT cites FROM {biz}.plan_section_items "
+                           "WHERE record_id = %s AND section = 'people'", (order,))[0][0]
+        self.assertEqual(sorted(cites), sorted([mine, theirs]))
 
     def test_an_opened_object_id_no_view_knows_still_fails_closed(self):
         order, mine = self.an_order_ops_reads(), self.pick(True)
@@ -1095,10 +1097,18 @@ class Resident(Door):
         victim, dep = self.lonely(open_)
         self.moved("ver", dep)
         marks = self.marks()
-        memo = {(victim, "late"): (100.0, int(marks["ver"]), int(marks["link"]), int(marks["xmin"])),
-                (victim, "people"): (100.0, int(marks["ver"]), int(marks["link"]), int(marks["xmin"])),
-                (victim, "trail"): (100.0, int(marks["ver"]), int(marks["link"]), int(marks["xmin"])),
-                (victim, "landed"): (100.0, int(marks["ver"]), int(marks["link"]), int(marks["xmin"]))}
+        # On a shared Postgres cluster another test's open transaction can hold
+        # pg_snapshot_xmin behind the already-committed row from self.moved above; advance
+        # past that committed xmin so this test isolates memo deduplication.
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            row_xmin = c.execute("SELECT COALESCE(max(xmin::text::bigint), 0) FROM "
+                                 "ontology.object_versions WHERE object_id = %s",
+                                 (dep,)).fetchone()[0]
+        xmin = max(int(marks["xmin"]), (int(row_xmin) + 1) % 4294967296)
+        memo = {(victim, "late"): (100.0, int(marks["ver"]), int(marks["link"]), xmin),
+                (victim, "people"): (100.0, int(marks["ver"]), int(marks["link"]), xmin),
+                (victim, "trail"): (100.0, int(marks["ver"]), int(marks["link"]), xmin),
+                (victim, "landed"): (100.0, int(marks["ver"]), int(marks["link"]), xmin)}
         # the standby's copy of the row still shows the old watermark: the put has not replayed
         self.assertEqual(self.ask(memo), [])
         self.moved("ver", dep)                               # a newer change than the answer saw

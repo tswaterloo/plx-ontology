@@ -185,6 +185,82 @@ class Evidence(unittest.TestCase):
                 folders={"d1:/Documents/repo/public": ["a.pdf", "b.docx", "screen.png"]})
         self.assertEqual(assess(pg, ["sp://shot"])["sp://shot"].shown, rev.EVIDENCE)
 
+    def test_instrument_and_temp_artifacts_are_left_out(self):
+        opus = sp_file("sp://opus", "SharePointFile:opus", (2026, 10, 7),
+                       "/Bruker/OPUS_8.2.28/DATA/MEAS/CAB-O-SIL PO4301 (3 OF 4) Lot# 5910496.0")
+        xml = sp_file("sp://xml", "SharePointFile:xml", (2026, 10, 7),
+                      "/Documents/Advantage2016/PO0123.xml")
+        tmp = sp_file("sp://tmp", "SharePointFile:tmp", (2026, 10, 7),
+                      "/Documents/plx-customer-portal/portal/tmp/resync-po100022.pdf")
+        pg = Pg([opus, xml, tmp], [
+            ("SharePointFile:opus", "corroborated", "[]"),
+            ("SharePointFile:xml", "corroborated", "[]"),
+            ("SharePointFile:tmp", "corroborated", "[]"),
+        ])
+        got = assess(pg, ["sp://opus", "sp://xml", "sp://tmp"])
+        self.assertEqual(rev.file_kind("CAB-O-SIL.0"), "instrument")
+        self.assertEqual(rev.file_kind("PO0123.xml"), "config")
+        self.assertEqual(got["sp://opus"].shown, rev.LEFT_OUT)
+        self.assertEqual(got["sp://xml"].shown, rev.LEFT_OUT)
+        self.assertEqual(got["sp://tmp"].shown, rev.LEFT_OUT)
+
+    def test_personal_folders_portal_repo_sql_and_email_screenshots_are_left_out(self):
+        personal = sp_file("sp://personal", "SharePointFile:personal", (2026, 10, 7),
+                           "/Personal/_Archive/2025-05-14_INV_Alex Morgan Receipt.pdf")
+        sql_script = sp_file("sp://sql", "SharePointFile:sql", (2026, 10, 7),
+                             "/Documents/plx-customer-portal/migrations/backfill.sql")
+        portal_doc = sp_file("sp://portal", "SharePointFile:portal", (2026, 10, 7),
+                             "/Documents/plx-customer-portal/docs/notes.pdf")
+        email_shot = sp_file("sp://shot", "SharePointFile:shot", (2026, 10, 7),
+                             "/Quote Examples/VendorA/Jordan_Email.png")
+        label_img = sp_file("sp://label", "SharePointFile:label", (2026, 10, 7),
+                            "/Products/Bottle_Label_Front.png")
+        pg = Pg([personal, sql_script, portal_doc, email_shot, label_img], [
+            ("SharePointFile:personal", "corroborated", "[]"),
+            ("SharePointFile:sql", "corroborated", "[]"),
+            ("SharePointFile:portal", "corroborated", "[]"),
+            ("SharePointFile:shot", "corroborated", "[]"),
+            ("SharePointFile:label", "corroborated", "[]"),
+        ])
+        got = assess(pg, ["sp://personal", "sp://sql", "sp://portal", "sp://shot", "sp://label"])
+        self.assertEqual(rev.file_kind("backfill.sql"), "program")
+        self.assertEqual(got["sp://personal"].shown, rev.LEFT_OUT)
+        self.assertEqual(got["sp://sql"].shown, rev.LEFT_OUT)
+        self.assertEqual(got["sp://portal"].shown, rev.LEFT_OUT)
+        self.assertEqual(got["sp://shot"].shown, rev.LEFT_OUT)
+        # genuine product/packaging image stays business evidence
+        self.assertEqual(got["sp://label"].shown, rev.EVIDENCE)
+
+    def test_lead_with_contradicting_filename_or_short_po_number_is_possible_not_evidence(self):
+        wrong_po = attachment("gm://m1#a=1", "Attachment:wrong_po", (2026, 10, 2),
+                              "PO #PO30005587.PDF", "Email:m1",
+                              sender="orders@northfield.example", parties=[SUPPLIER])
+        matching_po = attachment("gm://m2#a=1", "Attachment:match_po", (2026, 10, 2),
+                                 "PO #PO5508.PDF", "Email:m2",
+                                 sender="orders@northfield.example", parties=[SUPPLIER])
+        short_po = attachment("gm://m3#a=1", "Attachment:short_po", (2026, 10, 2),
+                              "VENDOR 507971.pdf", "Email:m3",
+                              sender="orders@northfield.example", parties=[])
+        pg = Pg([wrong_po, matching_po, short_po], [
+            ("Attachment:wrong_po", "lead", mention("PO5508")),
+            ("Attachment:match_po", "lead", mention("PO5508")),
+            ("Attachment:short_po", "lead", mention("PO10")),
+        ], holders={
+            "PO5508": [(ROW, SUPPLIER, None, "portal")],
+            "PO10": [("api://po/short@v1", "bc://vendors/other@v1", None, "portal")],
+        })
+        got = assess(pg, ["gm://m1#a=1", "gm://m2#a=1", "gm://m3#a=1"])
+        self.assertEqual(got["gm://m1#a=1"].shown, rev.POSSIBLE)
+        self.assertIn("different purchase order", got["gm://m1#a=1"].basis)
+        self.assertEqual(got["gm://m2#a=1"].shown, rev.EVIDENCE)
+        self.assertEqual(got["gm://m3#a=1"].shown, rev.POSSIBLE)
+        self.assertIn("short number", got["gm://m3#a=1"].basis)
+        so_root = rev.Root(frozenset({"SalesOrder:1"}), "sales_order", {"order_number": "OR1000142532"})
+        self.assertIsNone(rev._filename_contradicts_root(
+            so_root, rev.Doc("sp://ok", name="OR1000142532 2.A Packing Slip.pdf")))
+        self.assertIsNotNone(rev._filename_contradicts_root(
+            so_root, rev.Doc("sp://bad", name="Order #OR1000999999.PDF")))
+
     def test_an_unknown_document_is_never_evidence(self):
         pg = Pg([], [])
         got = assess(pg, ["gm://gone"])
@@ -272,6 +348,111 @@ class Identity(unittest.TestCase):
                                    {"counterparty": "s1", "handle": "i3", "scope": "s1"}]))
         self.assertEqual(ri.kind_of(ROOT), "purchase_order")
         self.assertIsNone(ri.kind_of("Email:x"))
+
+
+class RootOfRowLookup(unittest.TestCase):
+    """``root_of_row`` always scopes ``biz.lineage`` by ``view = ANY(...)`` to hit the
+    ``(view, handle)`` primary key, and resolves ``object_id`` inputs via the
+    ``lineage_object_ids`` GIN index instead of returning ``None``."""
+
+    def test_handle_lookup_always_scopes_views_and_hits_pkey(self):
+        calls = []
+
+        class FakePg:
+            def execute(self, sql, params):
+                calls.append((sql, dict(params)))
+
+                class Cur:
+                    def fetchall(self_inner):
+                        if sql == rev.ROW_ROOT_SQL:
+                            return [("purchase_orders", [
+                                'PurchaseOrderLine:portal.line:{"id":"l1"}',
+                                'PurchaseOrder:portal.app_purchase_order:{"id":"synth-po-1"}',
+                            ])]
+                        return []
+                return Cur()
+
+        got = rev.root_of_row(FakePg(), "api://public.app_purchase_order/synth-po-1@v1")
+        self.assertEqual(got, 'PurchaseOrder:portal.app_purchase_order:{"id":"synth-po-1"}')
+        self.assertEqual(len(calls), 1)
+        sql, params = calls[0]
+        self.assertIn("view = ANY(%(views)s)", sql)
+        self.assertIn("purchase_orders", params["views"])
+
+    def test_object_id_lookup_uses_gin_index_and_resolves_root(self):
+        calls = []
+        oid = 'PurchaseOrder:portal.app_purchase_order:{"id":"synth-po-2"}'
+
+        class FakePg:
+            def execute(self, sql, params):
+                calls.append((sql, dict(params)))
+
+                class Cur:
+                    def fetchall(self_inner):
+                        if sql == rev.ROW_ROOT_OID_SQL:
+                            return [("purchase_orders", [oid])]
+                        return []
+                return Cur()
+
+        got = rev.root_of_row(FakePg(), oid)
+        self.assertEqual(got, oid)
+        self.assertEqual(len(calls), 1)
+        sql, params = calls[0]
+        self.assertEqual(sql, rev.ROW_ROOT_OID_SQL)
+        self.assertIn("object_ids @> ARRAY[%(h)s]::text[]", sql)
+        self.assertIn("view = ANY(%(views)s)", sql)
+        self.assertEqual(params["h"], oid)
+
+
+class ReceiptAndLeadPoLinkGuardTests(unittest.TestCase):
+    def test_personal_expense_receipts_are_non_business_unless_order_numbered(self):
+        self.assertTrue(rev.is_non_business_artifact(
+            "2026-02-11_Alex Morgan Receipt_v01.pdf",
+            "/Expenses/2026-02-11_Alex Morgan Receipt_v01.pdf",
+        ))
+        self.assertTrue(rev.is_non_business_artifact(
+            "Uber Receipt 2026-03-01.pdf",
+            "/01_Clients_Projects/Acme_Labs/Uber Receipt 2026-03-01.pdf",
+        ))
+        self.assertFalse(rev.is_non_business_artifact(
+            "OR1000152132 Receipt.pdf",
+            "/Expenses/OR1000152132 Receipt.pdf",
+        ))
+
+    def test_unnumbered_receipt_on_lead_link_cannot_promote_by_folder_alone(self):
+        lead_receipt = sp_file(
+            "sp://lead-rcpt", "SharePointFile:lead-rcpt", (2026, 10, 9),
+            "/Suppliers/Actera Ingredients/2026-02-11_INV_Alex Morgan Receipt_v01.pdf",
+        )
+        corroborated_receipt = sp_file(
+            "sp://corr-rcpt", "SharePointFile:corr-rcpt", (2026, 10, 9),
+            "/01_Clients_Projects/Other_Client/2026-02-11_INV_Jordan Casey Receipt_v01.pdf",
+        )
+        pg = Pg([lead_receipt, corroborated_receipt], [
+            ("SharePointFile:lead-rcpt", "lead", mention("PO5508")),
+            ("SharePointFile:corr-rcpt", "corroborated", mention("PO5508")),
+        ])
+        got = assess(pg, ["sp://lead-rcpt", "sp://corr-rcpt"])
+        self.assertEqual(got["sp://lead-rcpt"].shown, rev.POSSIBLE)
+        self.assertEqual(got["sp://corr-rcpt"].shown, rev.EVIDENCE)
+
+    def test_contradictory_lead_po_link_blocks_mismatched_customer_po_lead_only(self):
+        self.assertTrue(rev.contradictory_lead_po_link(
+            "CustomerPoDocument.for_purchase_order", "lead",
+            "PO30009804", "PO236", {"po_number": "PO236", "fm_po_number": "PO236"},
+        ))
+        self.assertFalse(rev.contradictory_lead_po_link(
+            "CustomerPoDocument.for_purchase_order", "corroborated",
+            "PO30009804", "PO236", {"po_number": "PO236"},
+        ))
+        self.assertFalse(rev.contradictory_lead_po_link(
+            "CustomerPoDocument.for_purchase_order", "lead",
+            "PO5148", "PO100083", {"po_number": "PO100083", "fm_po_number": "PO5148"},
+        ))
+        self.assertFalse(rev.contradictory_lead_po_link(
+            "CertificateOfAnalysis.for_purchase_order", "lead",
+            "PO30009804", "PO236", {"po_number": "PO236"},
+        ))
 
 
 if __name__ == "__main__":

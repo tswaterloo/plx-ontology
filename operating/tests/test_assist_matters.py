@@ -75,7 +75,7 @@ class Matters(unittest.TestCase):
         p.execute((MIGRATIONS_DIR / "0063_assist_work.sql").read_text(encoding="utf-8"))
         self.biz_tables()
         for name in ("0065_assist_api.sql", "0073_assist_items_view_columns.sql",
-                     "0076_assist_activity.sql"):
+                     "0076_assist_activity.sql", "0104_assist_work_types.sql"):
             p.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
         for pid, addr in ((ANN, "ann@ours.example"), (BOB, "bob@ours.example"),
                           (CY, "cy@ours.example")):

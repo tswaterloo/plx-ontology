@@ -119,6 +119,34 @@ export function formatCellValue(
   return cellText(s);
 }
 
+const BARE_AMOUNT = /^(-?)(\d+)(\.\d+)?$/;
+const strip = (c: string | null | undefined) => (c ?? "").replace(/\*\*/g, "").trim();
+
+/**
+ * Which columns of a table the answer wrote hold amounts, decided from the values alone: a column is
+ * an amount column when most of its filled cells are bare decimals with 2+ decimal places
+ * (1168912.90) and every other filled cell is a bare number or a placeholder. Identifier columns
+ * (PO5482, 106001, 2026) carry no decimals, so they never qualify; a header that names record
+ * numbers rules a column out as well.
+ */
+export function amountColumns(head: string[], rows: (string | null)[][]): boolean[] {
+  return head.map((h, j) => {
+    if (isIdColumn(h.replace(/\*\*/g, ""))) return false;
+    const cells = rows.map((r) => strip(r[j])).filter((c) => c !== "" && !/^(?:[-–]|n\/a)$/i.test(c));
+    if (cells.length === 0) return false;
+    const decimals = cells.filter((c) => /^-?\d+\.\d{2,}$/.test(c)).length;
+    return decimals * 2 > cells.length && cells.every((c) => BARE_AMOUNT.test(c));
+  });
+}
+
+/** A bare number in an amount column shown grouped ("1168912.90" -> "1,168,912.90"), decimals as given; bold markers are kept. */
+export function groupAmountCell(text: string): string {
+  const m = /^(\s*(?:\*\*)?)(-?)(\d+)(\.\d+)?((?:\*\*)?\s*)$/.exec(text);
+  if (!m) return text;
+  const [, pre, sign, int, dec, post] = m;
+  return `${pre}${sign}${int.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${dec ?? ""}${post}`;
+}
+
 const FOCUS_PREFIX_RE = /^Focus\s+on\s+([A-Za-z][A-Za-z &/-]{1,36}?)(?:\s*\([^)]{0,160}\))?\s*:\s*/i;
 
 /** Strip leaked internal Genie Space focus-mode prefixes ("Focus on Purchasing (...): ...") from saved questions or activity titles. */

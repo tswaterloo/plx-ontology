@@ -350,7 +350,13 @@ export function AskChatList({
   className?: string;
 }) {
   const [q, setQ] = useState("");
-  const [list, setList] = useState<AskChats | null>(() => peekAskChats?.() ?? null);
+  // Keep initial render identical between SSR and client hydration (skeleton); hydrate cached
+  // chats immediately on mount in useEffect to prevent React #418 hydration mismatches.
+  const [list, setList] = useState<AskChats | null>(null);
+  useEffect(() => {
+    const cached = peekAskChats?.();
+    if (cached) setList((cur) => cur ?? cached);
+  }, []);
   const [problem, setProblem] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);

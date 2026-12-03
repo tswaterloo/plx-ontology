@@ -42,7 +42,7 @@ export function ViewAsBar() {
   return (
     <div
       role="status"
-      className="flex items-center gap-2 border-b border-accent bg-accent-soft px-5 py-1 text-[12px] leading-4 text-fg"
+      className="flex min-h-[52px] items-center gap-2 border-b border-accent bg-accent-soft py-2 pr-3 pl-[60px] text-[12px] leading-4 text-fg md:min-h-0 md:px-5 md:py-1"
       data-testid="view-as-bar"
     >
       <Eye className="size-3.5 shrink-0 text-accent" strokeWidth={2} aria-hidden />

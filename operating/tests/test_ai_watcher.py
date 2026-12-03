@@ -740,15 +740,30 @@ class ReadTest(World):
                 rows = [tuple(r) for r in src.execute(f"SELECT * FROM {table}")]
                 marks = ",".join("?" * len(rows[0]))
                 ws.executemany(f"INSERT INTO {table} VALUES ({marks})", rows)
-        # the alert registry keeps watcher_attention off by default (billing paused), so a
-        # reader sees its items only with the type switched on, beside the watcher switch
+        # the alert registry keeps watcher_attention retired (billing paused), so it stays off
+        # even when passed in enabled; once unretired as an off-by-default type, a reader sees
+        # its items only with the type switched on, beside the watcher switch
+        import copy
+        from operating import alert_kinds as ak
         merged = aw.merge_briefing(found, self.served, **grant)
         routing = bf.Routing(departments=frozenset({"PROC"}))
         self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None)["items"], [])
-        brief = bf.build(merged, routing=routing, hidden=None, last_visit=None,
-                         enabled=("watcher_attention",))
-        self.assertEqual([i["event_type"] for i in brief["items"]], ["watcher_attention"])
-        self.assertEqual(brief["items"][0]["summary"], "PO moved")
+        self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None,
+                                  enabled=("watcher_attention",))["items"], [])
+        reg = copy.deepcopy(ak.registry())
+        for t in reg["types"]:
+            if t["type"] == "watcher_attention":
+                t.pop("retired", None)
+                t["default"] = "off"
+                t["home"] = False
+        by_type = {t["type"]: t for t in reg["types"]}
+        with mock.patch.multiple(ak, registry=mock.Mock(return_value=reg),
+                                 _types=mock.Mock(return_value=by_type)):
+            self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None)["items"], [])
+            brief = bf.build(merged, routing=routing, hidden=None, last_visit=None,
+                             enabled=("watcher_attention",))
+            self.assertEqual([i["event_type"] for i in brief["items"]], ["watcher_attention"])
+            self.assertEqual(brief["items"][0]["summary"], "PO moved")
 
     def test_feedback_on_an_item_suppresses_it_for_whom_it_covers(self) -> None:
         grant = {"may_read": lambda key: True, "held": ("finance",), "decide": admit}

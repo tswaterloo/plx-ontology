@@ -152,7 +152,7 @@ export function PassToTeammate({
           role="dialog"
           aria-label="Pass item to a colleague"
           data-testid="item-pass-popover"
-          className="absolute bottom-full left-0 z-30 mb-2 w-[280px] rounded-[12px] border border-[var(--w-line)] bg-[var(--w-surface)] p-3 shadow-lg"
+          className="absolute bottom-full left-0 z-30 mb-2 w-[280px] rounded-[12px] border border-[var(--w-line-2)] bg-[var(--w-canvas)] p-3 shadow-[var(--w-shadow-2)]"
         >
           <div className="flex items-center justify-between gap-2 pb-2">
             <span className="text-[13px] font-semibold text-[var(--w-ink)]">Pass to a colleague</span>

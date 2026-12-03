@@ -6,6 +6,7 @@ and the conversation in its task."""
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import unittest
@@ -1478,7 +1479,7 @@ class StreamTest(unittest.TestCase):
         rid = OCT["result"]["result"]
         with mock.patch.object(sa, "FLUSH_SECONDS", 0.0):   # every delta flushes on time
             for line, message in self._lines(
-                    start, _delta("Let me check 5 views."), call, back, start,
+                    start, _delta("Let me check the views."), call, back, start,
                     _delta("It was {{%s#row=0.total}} CAD " % rid), _delta("and {{%s#ro" % rid),
                     _delta("w=1.total}} USD.\n")):
                 stream.line(line, message)
@@ -1909,3 +1910,69 @@ class HistoryBudgetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NeverAnEmptyAnswer(unittest.TestCase):
+    """HARD20 h18 (12-03): making a document failed ("That read failed"), then a TypeError
+    ended the Ask with no answer at all. A step that fails says which step it was, and an Ask
+    whose own processing raises still answers, saying what broke and which steps failed."""
+
+    def ask(self, fake_run):
+        from concurrent.futures import Future
+
+        def drain(events, done: Future, timeout, cancel):
+            while not done.done():
+                time.sleep(0.01)
+            if False:
+                yield
+
+        backend = SimpleNamespace(_sessions=SessionSlots(1, available=lambda: None),
+                                  agent_ask=SimpleNamespace(), _drain=drain,
+                                  _memory_turn=lambda *a, **k: None)
+        reader = SimpleNamespace(session=SimpleNamespace(), key="r1")
+        req = SimpleNamespace(question="make a short powerpoint on this year's sales",
+                              history=[], clarified=None, deep=False)
+        gen = sa.ask(backend, reader, req, "conv-1", lambda: 1)
+        with mock.patch.object(sa, "run", side_effect=fake_run), \
+                mock.patch.object(sa, "stated", return_value=None), \
+                mock.patch.object(sa, "write_tools", return_value=[]), \
+                mock.patch.object(sa.brief_context, "lines", return_value=[]), \
+                mock.patch.object(sa, "_ask_freshness", return_value=None):
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                return stop.value
+
+    def test_a_failed_document_step_is_named_never_called_a_read(self):
+        failed = json.dumps({"ok": False, "error": "local_tool_failed", "kind": "TypeError"})
+        self.assertEqual(sa.result_step("plx.make_document", failed, False),
+                         "Making the document failed")
+        self.assertEqual(sa.result_step("plx.make_document", "{}", True),
+                         "Making the document failed")
+        self.assertEqual(sa.result_step("plx.sql", "{}", True), "That read failed")
+
+    def test_an_ask_whose_processing_raises_answers_what_broke(self):
+        def fake_run(asker, session, question, history, emit, *a, **k):
+            emit("result", {"tool": "plx.make_document", "error": False, "result": json.dumps(
+                {"ok": False, "error": "local_tool_failed", "kind": "TypeError"})})
+            emit("result", {"tool": "plx.sql", "error": False, "result": json.dumps(
+                {"result": "sql://" + "a" * 20, "row_count": 3})})
+            raise TypeError("expected string or bytes-like object, got 'dict'")
+        with self.assertLogs("operator_api.ask", "WARNING") as logged:
+            answer = self.ask(fake_run)
+        self.assertTrue(answer.direct_answer.strip())
+        self.assertIn("couldn't finish this answer", answer.direct_answer)
+        self.assertIn("(TypeError)", answer.direct_answer)
+        self.assertIn("making the document", answer.direct_answer)
+        self.assertNotIn("querying", answer.direct_answer.lower())   # a read that worked
+        self.assertNotIn("got 'dict'", answer.direct_answer)   # the message never shown
+        self.assertTrue(any("ask_broken" in line for line in logged.output))
+
+    def test_a_refusal_meant_for_the_person_still_raises(self):
+        from operator_api import errors
+
+        def fake_run(*a, **k):
+            raise errors.ASK_BUSY
+        with self.assertRaises(errors.UserFacing):
+            self.ask(fake_run)

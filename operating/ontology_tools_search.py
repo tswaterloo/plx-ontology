@@ -179,6 +179,10 @@ class _Leg:
                 self._done.set()
         threading.Thread(target=work, name="plx-search-leg", daemon=True).start()
 
+    def wait(self) -> None:
+        """Until the leg has ended (its answer or error kept for ``result``)."""
+        self._done.wait()
+
     def result(self) -> Any:
         self._done.wait()
         if self._error is not None:
@@ -189,7 +193,9 @@ class _Leg:
 def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
         call_read: Callable[[dict[str, Any]], Any] | None = None,
         call_comms: Callable[[dict[str, Any]], Any] | None = None,
-        call_records: Callable[[dict[str, Any]], Any] | None = None) -> dict[str, Any]:
+        call_records: Callable[[dict[str, Any]], Any] | None = None,
+        comms_files: bool | None = None,
+        files_seen: Callable[[bool], None] | None = None) -> dict[str, Any]:
     """One ``plx.search``: mail and Teams through ``call_comms`` (the host's internal
     ``plx.sql_comms_search`` for the session's reader: the guarded views), files and originals through
     ``call_documents`` (its ``plx.documents``). A participant searches mail only; a
@@ -198,7 +204,14 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
     Records (``call_records``, the host's internal ``plx.sql_records_search``: the
     structured records of every system through ``plx.sql``'s door, found by their label
     words): searched with query words, never for a participant; where they are not served
-    or the search would read too much, the other hits stand and a gap says so."""
+    or the search would read too much, the other hits stand and a gap says so.
+
+    The documents leg reads beside the others when its sources are known before the mail and
+    Teams leg answers: ``comms_files`` says whether that leg searches the files for this
+    reader (what ``files_seen`` was told by the session's last search; None: not known yet,
+    and the documents wait for it, as before). A guess the answer proves wrong is set aside
+    and the documents are searched again with the sources as decided, so the hits are always
+    those of reading the legs one after the other."""
     try:
         wanted = arguments_for_documents(arguments)
     except ValueError as exc:
@@ -238,10 +251,37 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
             return _error("invalid_input", "records are searched by query words only")
         docs = sources
     got = []
-    # mail/Teams text and records read together; each is waited for to its end
+    # mail/Teams text, the documents and records read together; each is waited for to its
+    # end (12-02 live: the documents waited for mail and Teams, 2-9 s a call, before they
+    # started). The documents' sources depend on the comms leg only through the files
+    # (``_spill``): known from the session's last search, the leg starts now with them
     comms_leg = _Leg(lambda: call_comms({**{k: v for k, v in wanted.items() if k != "sources"},
                                          "sources": comms})) if comms else None
     records_leg = _Leg(lambda: _records(call_records, wanted)) if records else None
+    spill = _spill(comms, wanted, cursor)
+    early = (list(docs) if not spill else
+             _with_files(sources, docs) if comms_files is False else
+             list(docs) if comms_files is True else None)
+    docs_leg = _Leg(lambda: _documents(call_documents, _docs_args(wanted, early), call_read)
+                    ) if early and comms else None
+    try:
+        return _joined(got, wanted, sources, cursor, comms, docs, records, early, comms_leg,
+                       records_leg, docs_leg, call_documents, call_read, files_seen)
+    finally:
+        # every leg started ends inside this call, also when an answer came before it
+        # (an error, or the documents searched again): none reads on into the next call
+        for leg in (comms_leg, records_leg, docs_leg):
+            if leg is not None:
+                leg.wait()
+
+
+def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str],
+            cursor: Any, comms: list[str], docs: list[str], records: bool,
+            early: list[str], comms_leg: Any, records_leg: Any, docs_leg: Any,
+            call_documents: Callable[[dict[str, Any]], Any],
+            call_read: Callable[[dict[str, Any]], Any] | None,
+            files_seen: Callable[[bool], None] | None = None) -> dict[str, Any]:
+    """``run``'s answer from its started legs (``run``)."""
     if comms:
         try:
             one = comms_leg.result()
@@ -256,8 +296,8 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
             one = compact(one)
             # files the comms leg did not search (a reader who is not a full reader, or the
             # statement failed) are searched the old way, as before files were a table
-            spill = ("sharepoint" in comms and not wanted.get("participant")
-                     and not isinstance(cursor, str))
+            spill = _spill(comms, wanted, cursor)
+            answered = "error" not in one
             if "error" in one:
                 code = one["error"].get("code")
                 if code in COMMS_OWN_ERRORS or not (docs or records or spill):
@@ -267,16 +307,17 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
                 rest = [x for x in comms if x != "sharepoint"]
                 one = _gap(rest, code, one["error"].get("message")) if rest else None
             served = ((one or {}).get("searched") or {}).get("sources") or []
+            if spill and answered and files_seen is not None:
+                files_seen("sharepoint" in served)   # the next search's documents start at once
             if spill and "sharepoint" not in served:
-                docs = [x for x in sources if x == "sharepoint" or x in docs]
+                docs = _with_files(sources, docs)
             if one is not None:
                 got.append(one)
     if docs:
-        # every non-record source and none named: the documents search's own default
-        whole = not wanted.get("sources") and set(docs) == set(ALL_SOURCES) - {RECORDS}
-        asked = ({k: v for k, v in wanted.items() if k != "sources"} if whole
-                 else {**wanted, "sources": docs})
-        one = _documents(call_documents, asked, call_read)
+        if docs_leg is not None and docs == early:
+            one = docs_leg.result()
+        else:
+            one = _documents(call_documents, _docs_args(wanted, docs), call_read)
         if "error" in one:
             return one
         got.append(one)
@@ -286,6 +327,24 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
             return one
         got.append(one)
     return _merged(got)
+
+
+def _spill(comms: Sequence[str], wanted: Mapping[str, Any], cursor: Any) -> bool:
+    """Whether the files go to the documents leg when the comms leg does not search them."""
+    return "sharepoint" in comms and not wanted.get("participant") and not isinstance(cursor, str)
+
+
+def _with_files(sources: Sequence[str], docs: Sequence[str]) -> list[str]:
+    """The documents leg's sources once the files are added to them (in ``sources``' order)."""
+    return [x for x in sources if x == "sharepoint" or x in docs]
+
+
+def _docs_args(wanted: Mapping[str, Any], docs: Sequence[str]) -> dict[str, Any]:
+    """The documents leg's arguments for ``docs``: every non-record source and none named is
+    the documents search's own default (no sources sent)."""
+    whole = not wanted.get("sources") and set(docs) == set(ALL_SOURCES) - {RECORDS}
+    return ({k: v for k, v in wanted.items() if k != "sources"} if whole
+            else {**wanted, "sources": list(docs)})
 
 
 def _timed(name: str, call: Any) -> Any:
@@ -403,6 +462,30 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
         if left:
             out[key] = left
     return out
+
+
+# the continuations a reader of a list need not follow: the widened streams (hits holding
+# some of the words or close in meaning, attachment-only mail) the exact list is complete
+# without
+WIDENED_REASONS = ("meaning_continue", "attachments_continue")
+WIDENED_PREFIXES = ("m1:", "a1:")
+
+
+def continuations(completeness: Any) -> list[str]:
+    """The cursors of a search result's ``completeness`` that continue its own lists (one
+    definition: the answer repair demands them, ``ask_legs.unfollowed``, and a period search
+    follows them on the host, ``search_whole``): each leg's cursor in ``continue``, else
+    ``next_cursor``; never a widened stream's (``WIDENED_REASONS`` / ``WIDENED_PREFIXES``)."""
+    comp = completeness if isinstance(completeness, Mapping) else {}
+    cont = [c for c in comp.get("continue") or () if isinstance(c, Mapping) and c.get("cursor")]
+    if cont:
+        return [str(c["cursor"]) for c in cont
+                if str(c.get("reason") or "") not in WIDENED_REASONS
+                and not str(c["cursor"]).startswith(WIDENED_PREFIXES)]
+    nc = comp.get("next_cursor")
+    reason = str(comp.get("reason") or "")
+    return ([str(nc)] if nc and reason not in WIDENED_REASONS
+            and not str(nc).startswith(WIDENED_PREFIXES) else [])
 
 
 def with_coverage(result: Any, arguments: Any) -> Any:
@@ -669,30 +752,36 @@ def open_coverage(got: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _normalize_meeting_citation(citation: str) -> str:
     """Normalize a meeting handle or JSON-keyed ``CalendarEvent:meetings.calendar_events:{...}``
-    object_id into a URL-encoded ``calendar-event://`` handle (with or without ``@version``).
+    object_id (including double-prefixed ported-context forms) into a URL-encoded
+    ``calendar-event://`` handle (with or without ``@version``).
     Never bypasses ACLs: the normalized handle still goes strictly through the reader's door."""
     if not isinstance(citation, str):
         return citation
-    raw = citation.strip()
+    raw = citation.strip().strip("`\"'()")
+    while raw.startswith("CalendarEvent: CalendarEvent:"):
+        raw = raw[len("CalendarEvent: "):].strip()
     if raw.startswith("calendar-event://"):
         rest = raw[len("calendar-event://"):]
         mbx, sep, tail = rest.partition("/")
         if not sep or not mbx or not tail:
-            return raw
+            return citation.strip()
         ev_id, at_sep, ver = tail.partition("@")
         if not ev_id:
-            return raw
+            return citation.strip()
         encoded = quote(unquote(ev_id), safe="")
         return f"calendar-event://{mbx}/{encoded}{at_sep}{ver}"
     if raw.startswith("CalendarEvent:"):
-        _, _, rest = raw.partition(":")
-        _, _, raw_key = rest.partition(":")
-        raw_key = raw_key.strip()
-        if raw_key.startswith("{") and raw_key.endswith("}"):
+        brace = raw.find("{")
+        end_brace = raw.rfind("}")
+        if brace != -1 and end_brace > brace:
+            raw_key = raw[brace:end_brace + 1].strip()
             try:
                 parsed = json.loads(raw_key)
             except ValueError:
-                return raw
+                try:
+                    parsed = json.loads(raw_key.replace('\\"', '"'))
+                except ValueError:
+                    return citation.strip()
             if isinstance(parsed, Mapping):
                 mbx = parsed.get("mailbox")
                 ev_id = parsed.get("id")
@@ -706,7 +795,7 @@ def _normalize_meeting_citation(citation: str) -> str:
                         f"calendar-event://{mbx.strip()}/"
                         f"{quote(unquote(ev_id.strip()), safe='')}"
                     )
-    return raw
+    return citation.strip()
 
 
 _SHEET_HEADING = re.compile(r"^\[Sheet:\s*([^\]]+?)\]\s*$", re.MULTILINE)

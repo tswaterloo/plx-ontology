@@ -246,6 +246,7 @@ class PurchasingGrantTest(unittest.TestCase):
         self.assertFalse(self.probe.count_members(depts[1:], [])["department_found"])
 
     def _graph(self, titles, *, complete=True):
+        from integrations.http import SourceUnavailable
         users = [{"id": oid, "accountEnabled": i % 7 != 6, "jobTitle": title}
                  for i, (oid, title) in enumerate(zip(self.OIDS, titles))]
 
@@ -255,6 +256,12 @@ class PurchasingGrantTest(unittest.TestCase):
             def get_pages(self, url, *, max_pages, max_items):
                 self.urls.append(url)
                 return users, {"complete": complete}
+
+            def get_all_pages(self, url, **_):
+                self.urls.append(url)
+                if not complete:
+                    raise SourceUnavailable("listing incomplete")
+                return users, {"complete": True}
         return Api()
 
     def test_job_title_counts_and_exclusion_across_n_1_10_60(self):

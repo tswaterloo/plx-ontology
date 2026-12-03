@@ -133,6 +133,15 @@ def answer_not_run(oid: str, family: str, why: str) -> None:
         seen.append({"family": family, "why": why, "requested": sent, "status": "not_run"})
 
 
+def answer_not_precomputed(family: str, why: str = "not_precomputed") -> None:
+    """Record that ``family`` is not precomputed for this record kind, avoiding an unbounded
+    live multi-record plan run inside a request/section slot."""
+    count("not_run")
+    seen = _NOT_RUN.get()
+    if seen is not None:
+        seen.append({"family": family, "why": why, "requested": False, "status": "not_run"})
+
+
 def _fallback(reason: str, kind: str, oid: str, family: str, exc: Optional[BaseException] = None,
               detail: str = "") -> None:
     _MISS.set(reason)

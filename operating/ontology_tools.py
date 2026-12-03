@@ -151,7 +151,7 @@ from operating.ontology_tools_policy import (
     _Scope, _TIER_RANK, _TIMESTAMP, _to_ms, DEFAULT_LIMIT, EMPTY_SCAN_MARGIN_SECONDS,
     GRAMMAR_LEAD_REASONS, LINK_BELOW_FLOOR, LINK_FILTER_TIER_FLOOR, LINK_TARGET_CAP,
     LINK_TARGETS_LEAD, LINK_TARGETS_PARTIAL, load_contracts, MARKED_REASON, MAX_BEYOND, MAX_SETS,
-    NEVER_AUTHORITY, pinned_clock, PLAN_READ_SCALE, ReadPolicy, REFERENCE_REASON,
+    NEVER_AUTHORITY, page_fits, pinned_clock, PLAN_READ_SCALE, ReadPolicy, REFERENCE_REASON,
     RELATED_REFERENCE_CAP, ROOT_REASONS, run_memo_for, SCAN_CURSOR_PREFIX, SCAN_MARGIN_SECONDS,
     SCAN_ROW_BUDGET, SCOPE_EXCLUDED, SET_TTL_SECONDS, TIER_ORDER, TOOL_NAMES)
 # operating/fast_answer.py (in flight tonight) still imports these through this module
@@ -1092,6 +1092,7 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
                 # under the lock (``_hybrid_matches``). A record type that holds no
                 # document text is found by its names and codes, never ranked by it.
                 plug.prefetch(self.policy, actor, self._item_allowed, query)
+            leads = None
             with self.store.lock:
                 result = self._find_store(arguments, actor)
                 if isinstance(query, str) and object_type is None \
@@ -1101,14 +1102,37 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
                     leads = self._structured_leads(self._scope(actor, self.clock()), query)
                     if leads:
                         result["structured"] = leads
+            entities, egaps = [], []
             if isinstance(query, str) and "as_known_at" not in arguments \
                     and result.get("status") in ("found", "ambiguous", "not_found") \
                     and arguments.get("cursor") is None and self.resolves_entities:
-                entities, gaps = self._entities(actor, query, object_type)
+                entities, egaps = self._entities(actor, query, object_type)
                 if entities:
                     result["entities"] = entities
-                result["gaps"] = list(result.get("gaps") or ()) + gaps
+                if egaps:
+                    result["gaps"] = list(result.get("gaps") or ()) + egaps
                 _fit_entities(result, result_limit(self.limits))
+            # If appending structured leads or entity gaps pushed an already-fitted page
+            # over max_result_bytes, re-fit candidates with exact headroom so next_cursor
+            # and returned stay exact instead of failing with result_too_large.
+            cap = result_limit(self.limits)
+            if (leads or entities or egaps) and len(result.get("candidates") or ()) > 2 \
+                    and _envelope_bytes(result) > cap:
+                extra = _envelope_bytes(result) - _envelope_bytes(
+                    {k: v for k, v in result.items() if k not in ("structured", "entities", "gaps")}) \
+                    + _envelope_bytes({"gaps": egaps})
+                prev = _PAGE_FITS.get()
+                with self.store.lock, page_fits(
+                        lambda out: _envelope_bytes(out) + extra <= cap
+                        and (prev is None or prev(out))):
+                    result = self._find_store(arguments, actor)
+                if leads:
+                    result["structured"] = leads
+                if entities:
+                    result["entities"] = entities
+                if egaps:
+                    result["gaps"] = list(result.get("gaps") or ()) + egaps
+                _fit_entities(result, cap)
             return self._find_after(arguments, actor, result)
 
     def _find_entities(self, arguments: Mapping[str, Any], actor: Actor) -> dict[str, Any]:
@@ -1327,7 +1351,7 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
             # whose scope excludes it (a cancelled order: the Portal never matches it).
             leads = [m for m in ranked if m.reason in GRAMMAR_LEAD_REASONS
                      or any(f.get("feature") == SCOPE_EXCLUDED for f in m.why_not)]
-            related = leads + references
+            related = leads + references[:RELATED_REFERENCE_CAP]  # guard-ok: every holder is counted in referenced_by gaps; RELATED_REFERENCE_CAP bounds inline leads
             led = {m.object_id for m in leads}
             ranked = [m for m in ranked if m.object_id not in led]
         total = len(ranked)
@@ -2164,7 +2188,7 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
                 raw["origin"]["sender_class"] = match.sender_class
             object_type = match.object_id.split(":", 1)[0]
             normalized, normalized_gap = identifier_out(
-                match.kind, match.normalized, f"{object_type}.{match.property}",
+                match.kind, match.normalized[:200], f"{object_type}.{match.property}",  # guard-ok: normalized match preview bounded to 200 chars; full text is in raw envelope
                 raw["origin"]["citation"], raw["origin"].get("field_path"), limit)
             matched = {"identifier_kind": match.kind, "normalized": normalized, "raw": raw,
                        "property": match.property, "binding": match.binding,
@@ -2180,7 +2204,7 @@ class OntologyTools(ScopeSteps, FindSteps, ObjectSteps):
             why_not = [dict(feature) for feature in match.why_not]
             why_not += (corroboration or {}).get(match.object_id, [])
             if why_not:
-                candidate["why_not"] = why_not
+                candidate["why_not"] = why_not[:16]  # guard-ok: frozen plx.find contract maxItems=16; full holder counts are carried in referenced_by gaps
             out.append(candidate)
         return out
 

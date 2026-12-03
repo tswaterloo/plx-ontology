@@ -183,7 +183,14 @@ class HostTest(unittest.TestCase):
         from operating.mcp_server_calls import CallsMixin
         calls = []
 
+        import contextlib
+        from types import SimpleNamespace
+
         class Host(CallsMixin):
+            def _ontology_host(self):
+                return SimpleNamespace(request=contextlib.nullcontext,
+                                       per_call=contextlib.nullcontext)
+
             def _generic_call(self, name, wanted):
                 calls.append((name, dict(wanted)))
                 if name == "plx.sql":

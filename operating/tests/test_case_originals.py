@@ -56,7 +56,7 @@ def ocr_scan(count, page_text=lambda number: f"Page marker M{number:03d}"):
     """The real extraction contract over a ``count``-page scan whose local OCR backend is a
     stand-in: it reads ``page_text(n)`` per page and, like the real backends, pages
     1-``max_pages`` only with ``first_pages`` (else the PDF is over the bound)."""
-    def read(content, *, ocr=True, max_pages=None, first_pages=False):
+    def read(content, *, ocr=True, max_pages=None, first_pages=False, max_text=None):
         pages = count if max_pages is None else min(count, max_pages)
         if pages < count and not first_pages:
             raise ValidationError("PDF page count exceeds bound")

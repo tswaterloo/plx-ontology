@@ -16,7 +16,7 @@ export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]
 /** Columns each width preset spans on the 12-column grid; a dragged width overrides it. */
 export const SPAN: Record<Size, number> = { s: 4, m: 6, l: 8, xl: 12 };
 export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" | "finance";
-export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean };
+export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean };
 
 // 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
 export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting"];
@@ -89,7 +89,108 @@ export function presetLayout(p: Preset): Layout {
     ...(p === "exec" ? [{ key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" } as Mod] : []),
     { key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) },
   ];
-  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true };
+  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true };
+}
+
+/** Whether a measure tile id represents a multi-row breakdown table rather than a single scalar
+ *  or by-month KPI figure (e.g. grouped custom-SQL measures lacking a scalar `value` column). */
+export function isNonScalarMeasure(
+  id: string | undefined | null,
+  measures?: readonly { id: string; sql?: string | null }[],
+): boolean {
+  if (!id || !id.startsWith("measure_")) return false;
+  const bare = id.slice("measure_".length);
+  if (measures && measures.length > 0) {
+    const info = measures.find((m) => m.id === bare);
+    if (info?.sql) {
+      // Standard scalar & by-month catalogue measures project `AS value`; custom grouped
+      // breakdowns (e.g. count & value by supplier, per-person queues) project entity columns.
+      if (!/\bAS\s+value\b/i.test(info.sql)) return true;
+      // Breakdown tiles (e.g. ledger_posted by account) group by a non-time, non-currency entity.
+      if (/\bGROUP\s+BY\s+account\b/i.test(info.sql)) return true;
+    }
+  }
+  return /_by_(?:supplier|person|customer|account|item|product|department|vendor)$/i.test(bare);
+}
+
+/** Bounded backoff delays (1.5s -> 3s -> 5s -> 8s -> 10s -> 12s, ~40s total) when retrying an HTTP 425 `insight_filling` tile. */
+export const FILLING_RETRY_DELAYS_MS = [1500, 3000, 5000, 8000, 10000, 12000] as const;
+export const FILLING_MAX_RETRIES = 7;
+
+export function fillingRetryDelay(attempt: number): number {
+  const idx = Math.max(0, Math.min(attempt, FILLING_RETRY_DELAYS_MS.length - 1));
+  return FILLING_RETRY_DELAYS_MS[idx];
+}
+
+export const KPI_SLOT_FALLBACK: Readonly<Record<string, readonly string[]>> = {
+  "kpi-1": ["measure_invoices_issued", "measure_orders_booked", "measure_open_orders", "measure_batches_produced", "measure_late_orders"],
+  "kpi-2": ["measure_open_orders", "measure_late_orders", "measure_purchase_orders_placed", "measure_batches_produced", "measure_stock_on_hand"],
+  "kpi-3": ["measure_orders_booked", "measure_invoices_issued", "measure_purchase_orders_placed", "measure_batches_on_hold", "measure_open_orders"],
+};
+
+const DEFAULT_KPI_FALLBACK: readonly string[] = [
+  "measure_open_orders",
+  "measure_late_orders",
+  "measure_invoices_issued",
+  "measure_orders_booked",
+  "measure_purchase_orders_placed",
+  "measure_batches_produced",
+  "measure_stock_on_hand",
+];
+
+/** Pick a distinct readable scalar fallback measure for a redacted or non-scalar Home KPI slot,
+ *  strictly excluding the slot's own id and every sibling KPI id already shown across the row. */
+export function pickKpiFallbackId(
+  slotKey: string,
+  currentId: string | undefined,
+  siblingIds: Iterable<string>,
+  catalog: readonly { id: string }[],
+  measures?: readonly { id: string; sql?: string | null }[],
+): string | undefined {
+  const taken = new Set<string>();
+  if (currentId) taken.add(currentId);
+  for (const s of siblingIds) {
+    if (!s) continue;
+    taken.add(s);
+    // `@late` renders the live Late purchase orders card; never duplicate it with measure_late_purchase_orders.
+    if (s === "@late") taken.add("measure_late_purchase_orders");
+    if (s === "measure_late_purchase_orders") taken.add("@late");
+  }
+  const catalogIds = new Set(catalog.map((c) => c.id));
+  const eligible = (id: string) =>
+    !taken.has(id) &&
+    catalogIds.has(id) &&
+    !isNonScalarMeasure(id, measures);
+
+  const preferred = KPI_SLOT_FALLBACK[slotKey] ?? DEFAULT_KPI_FALLBACK;
+  const hit = preferred.find(eligible);
+  if (hit) return hit;
+
+  // Fall back to any other distinct scalar measure in the viewer's catalog rather than duplicating.
+  for (const item of catalog) {
+    if (item.id.startsWith("measure_") && eligible(item.id)) return item.id;
+  }
+  return undefined;
+}
+
+/** Format a scalar Home KPI or Pulse number cleanly: currency with optional explicit `CA$`,
+ *  percentage/share measures with `%`, and plain numbers with Canadian locale grouping. */
+export function formatHomeMetric(
+  v: number,
+  cur: string | null,
+  explicitCad: boolean,
+  isPercent: boolean,
+  moneyFn: (n: number, c: string) => string,
+): string {
+  if (!cur) {
+    const num = new Intl.NumberFormat("en-CA", { maximumFractionDigits: Math.abs(v) < 10 ? 1 : 0 }).format(v);
+    return isPercent ? `${num}%` : num;
+  }
+  const out = moneyFn(v, cur);
+  if (explicitCad && cur.trim().toUpperCase() === "CAD" && /^-?\$/.test(out)) {
+    return out.replace(/^(-?)\$/, "$1CA$");
+  }
+  return out;
 }
 
 /** The start of a person's Home from what they work on (the server's ``home`` on the Insights
@@ -97,10 +198,14 @@ export function presetLayout(p: Preset): Layout {
  * the cards are the measures their work is over, in the server's order (three cards, the rest in
  * the pulse), with Needs you holding what people ask of them. Null when the server has no such
  * start (no measured work, or it could not be read): the org-chart start stands, as before. */
-export function fitLayout(fit: { basis: string; measures?: string[] | null } | null | undefined, fallback: Preset): Layout | null {
+export function fitLayout(
+  fit: { basis: string; measures?: string[] | null } | null | undefined,
+  fallback: Preset,
+  measures?: readonly { id: string; sql?: string | null }[],
+): Layout | null {
   if (!fit) return null;
   if (fit.basis === "company") return presetLayout("exec");
-  const cards = fit.basis === "work" ? (fit.measures ?? []) : [];
+  const cards = (fit.basis === "work" ? (fit.measures ?? []) : []).filter((id) => !isNonScalarMeasure(id, measures));
   if (cards.length === 0) return null;
   const base = presetLayout(fallback);
   const mods: Mod[] = [
@@ -254,7 +359,17 @@ export function clean(raw: unknown, fallback: Layout): Layout {
     const mod: Mod = { key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" };
     migratedMods = at >= 0 ? [...migratedMods.slice(0, at + 1), mod, ...migratedMods.slice(at + 1)] : [...migratedMods, mod];
   }
-  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true };
+  // Purchasing buyers focus on supplier/PO lists rather than customer churn; swap a saved
+  // customers_lost module to supplier_lead_time once on purchasing presets (manual re-add sticks)
+  if (o.quietBuyerCleaned !== true && preset === "purchasing") {
+    const hasSupplier = migratedMods.some((m) => m.type === "insight" && m.insight === "supplier_lead_time");
+    migratedMods = migratedMods
+      .map((m) => (m.type === "insight" && m.insight === "customers_lost"
+        ? (hasSupplier ? null : { ...m, insight: "supplier_lead_time" })
+        : m))
+      .filter((m): m is Mod => m !== null);
+  }
+  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true };
 }
 
 export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null) {
@@ -415,4 +530,74 @@ export function insightRowHref(
     }
   }
   return `/ask?q=${encodeURIComponent(`In "${displayTitle}", show me everything behind ${label}: what is open, how long, and what to do next.`)}`;
+}
+
+const parseListNum = (v: unknown): number | null => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v !== "string") return null;
+  const s = v.replace(/[,$%\s]/g, "");
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+};
+
+/** Pick the columns shown in a Home insight list card: label column first, then primary
+ *  chart-y metrics (skipping all-null masked columns) before secondary numeric/date columns. */
+export function pickInsightListColumns(
+  cols: readonly string[],
+  rows: readonly (readonly unknown[])[],
+  chartY: readonly string[] | null | undefined,
+  maxExtra: number,
+): { c: string; j: number }[] {
+  const sample = rows.slice(0, 8);
+  const hasValue = (j: number) => sample.some((row) => row[j] != null && String(row[j]).trim() !== "");
+  const isNum = (j: number) => hasValue(j) && sample.every((row) => row[j] == null || String(row[j]).trim() === "" || parseListNum(row[j]) != null);
+  const isDate = (j: number) => rows.slice(0, 5).some((row) => /^\d{4}-\d{2}-\d{2}/.test(String(row[j] ?? "")));
+  const keep = cols
+    .map((c, j) => ({ c, j }))
+    .filter(({ c }) => !/(^|_)(id|code|handle|chain|email|phone|row_count|unread_cells|currency)$/.test(c));
+  const head = keep[0];
+  if (!head) return [];
+  const ySet = new Set((chartY ?? []).map((x) => x.trim()).filter(Boolean));
+  const eligible = keep.slice(1).filter(({ j }) => isNum(j) || isDate(j));
+  const primary = eligible.filter(({ c }) => ySet.has(c));
+  const secondary = eligible.filter(({ c }) => !ySet.has(c));
+  return [head, ...primary, ...secondary].slice(0, 1 + Math.max(0, maxExtra));
+}
+
+/** Ensure "Customers gone quiet" rows on Home rank by revenue impact descending (matching
+ *  the Insights tile), falling back to invoice frequency and recency when revenue is masked. */
+export function orderInsightListRows<T extends readonly unknown[]>(
+  insightId: string | undefined,
+  cols: readonly string[],
+  rows: readonly T[],
+): T[] {
+  if (insightId !== "customers_lost" || rows.length < 2) return [...rows];
+  const revIdx = cols.indexOf("revenue_in_the_year_before");
+  const daysIdx = cols.indexOf("invoice_days");
+  const lastIdx = cols.indexOf("last_invoiced");
+  const custIdx = cols.indexOf("customer");
+  return [...rows].sort((a, b) => {
+    if (revIdx >= 0) {
+      const ra = parseListNum(a[revIdx]);
+      const rb = parseListNum(b[revIdx]);
+      if (ra != null && rb != null && ra !== rb) return rb - ra;
+      if (ra != null && rb == null) return -1;
+      if (ra == null && rb != null) return 1;
+    }
+    if (daysIdx >= 0) {
+      const da = parseListNum(a[daysIdx]);
+      const db = parseListNum(b[daysIdx]);
+      if (da != null && db != null && da !== db) return db - da;
+    }
+    if (lastIdx >= 0) {
+      const la = String(a[lastIdx] ?? "");
+      const lb = String(b[lastIdx] ?? "");
+      if (la !== lb) return lb.localeCompare(la);
+    }
+    if (custIdx >= 0) {
+      return String(a[custIdx] ?? "").localeCompare(String(b[custIdx] ?? ""));
+    }
+    return 0;
+  });
 }

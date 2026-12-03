@@ -7354,6 +7354,14 @@
             "title": "Items",
             "type": "integer"
           },
+          "not_listed": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Items set aside per autopilot because no Workbench list shows them (Mission Control approvals, decided in Mission Control): never judged.",
+            "title": "Not Listed",
+            "type": "object"
+          },
           "rejected": {
             "title": "Rejected",
             "type": "integer"
@@ -37615,6 +37623,18 @@
             "title": "Question",
             "type": "string"
           },
+          "rechecked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when a result the answer read was read again under your access now and still returned what the answer showed: the quiet note.",
+            "title": "Rechecked"
+          },
           "withheld": {
             "anyOf": [
               {
@@ -37624,6 +37644,7 @@
                 "type": "null"
               }
             ],
+            "description": "Why the answer is not shown, one line (null when it is); asking the question again reads it with your access now.",
             "title": "Withheld"
           }
         },

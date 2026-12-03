@@ -52,6 +52,7 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
@@ -334,6 +335,14 @@ def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = Fa
 clean_chat_title = _clean_chat_title
 
 
+# A script that asks through a person's own login (an agent's replay or audit) declares itself
+# with this request header; its asks are logged as always but kept off that person's chats list
+# (``thread_hidden``). A client's own label, not a permission: it can only hide what that same
+# reader asked, and a person's app never sends it. Service sessions (ops_canary, ops_measure)
+# write no work-log event at all (``WorkLog.record``).
+MACHINE_ASK_HEADER = "X-PLX-Machine-Ask"
+MACHINE_ASK: ContextVar[bool] = ContextVar("plx_machine_ask", default=False)
+
 class WorkLog:
     """One SQLite file (or memory) behind one lock."""
 
@@ -441,6 +450,12 @@ class WorkLog:
                     # asked again in a deleted chat: it is back on the chats list
                     self._conn.execute("DELETE FROM thread_hidden WHERE reader = ? AND "
                                        "thread = ?", (reader.key, thread))
+                    if MACHINE_ASK.get():
+                        # a script's ask (declared by its client, ``MACHINE_ASK_HEADER``):
+                        # kept in the log for the measurement, never a chat in the list
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO thread_hidden (reader, thread, at) "
+                            "VALUES (?, ?, ?)", (reader.key, thread, _iso(self.clock())))
             except BaseException as error:
                 self._conn.execute("ROLLBACK TO event")
                 self._conn.execute("RELEASE event")

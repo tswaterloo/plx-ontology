@@ -23,10 +23,10 @@ import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit, type C
 import { assistItemPortPayload, meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import { MC_TASKS, readableFields } from "../_core/records";
-import type { CurrencyAuditBucketModel, HomeNeedItem, HomeNeeds, InsightInfo, InsightList, InsightResult } from "@/lib/types";
+import type { CurrencyAuditBucketModel, HomeNeedItem, HomeNeeds, InsightInfo, InsightList, InsightResult, MeasureInfo } from "@/lib/types";
 import type { AssistJob, PreparedItem } from "@/lib/api";
 import { cellText, colLabel } from "@/components/answer-format";
-import { applyChartKindOverride, compatibleChartKinds, extractKpiSummary, pickDefaultCanvasIds, rowsToDrawnChart, type TileChartKind } from "@/components/insights/bento-layout";
+import { applyChartKindOverride, compatibleChartKinds, extractKpiSummary, isPercentageMetric, pickDefaultCanvasIds, rowsToDrawnChart, type TileChartKind } from "@/components/insights/bento-layout";
 import type { CreateInsightChartChoice, CreateInsightLayout } from "@/components/insights/create-insight-modal";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { Sheet, useHostDrawer } from "@/components/ui/sheet";
@@ -46,7 +46,7 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { fitLayout, insightRowHref, kpiDeltas, monthFigure, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Piece, Rich, smooth } from "./parts";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -255,22 +255,48 @@ function Desk() {
     fullRead: me.fullRead,
   });
   const insights = useLoad((s) => getInsights(s), [va?.key]);
+  const catalog = useMemo(() => insights.data?.items ?? [], [insights.data]);
+  const measures = useMemo(() => insights.data?.measures ?? [], [insights.data]);
   // the start learned from what the person (or the one viewed as) works on; their own saved
   // arrangement still wins (useHomeLayout)
   const homeFit = insights.data?.home ?? null;
-  const fitted = useMemo(() => fitLayout(homeFit, start), [homeFit, start]);
+  const fitted = useMemo(() => fitLayout(homeFit, start, measures), [homeFit, start, measures]);
   const lay = useHomeLayout(me.who, start, va ? null : fitted);
   const [editing, setEditing] = useState(false);
   const [gallery, setGallery] = useState(false);
   const [making, setMaking] = useState<{ mode: "measure" | "custom"; prompt: string; chartKind?: CreateInsightChartChoice } | null>(null);
   const [alertTarget, setAlertTarget] = useState<string | null>(null);
   const [drag, setDrag] = useState<string | null>(null);
+  const [kpiFallbacks, setKpiFallbacks] = useState<Record<string, string>>({});
+  const [hiddenKpiKeys, setHiddenKpiKeys] = useState<string[]>([]);
+  useEffect(() => {
+    setKpiFallbacks({});
+    setHiddenKpiKeys([]);
+  }, [va?.key]);
+  const onKpiFallback = useCallback((key: string, id: string | undefined) => {
+    setKpiFallbacks((prev) => {
+      if (!id) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      return prev[key] === id ? prev : { ...prev, [key]: id };
+    });
+  }, []);
+  const onDropRedactedKpi = useCallback((key: string, drop: boolean) => {
+    setHiddenKpiKeys((prev) => {
+      const has = prev.includes(key);
+      if (drop && !has) return [...prev, key];
+      if (!drop && has) return prev.filter((k) => k !== key);
+      return prev;
+    });
+  }, []);
   const { tell } = useW();
-  const catalog = useMemo(() => insights.data?.items ?? [], [insights.data]);
-  const measures = useMemo(() => insights.data?.measures ?? [], [insights.data]);
   const visibleMods = useMemo(() => {
-    const base = va ? (fitted ? fitted.mods : viewAsHomeMods(catalog, lay.l.mods)) : lay.l.mods;
-    if (editing) return base;
+    const rawBase = va ? (fitted ? fitted.mods : viewAsHomeMods(catalog, lay.l.mods)) : lay.l.mods;
+    if (editing) return rawBase;
+    const base = hiddenKpiKeys.length > 0 ? rawBase.filter((m) => !(m.type === "kpi" && hiddenKpiKeys.includes(m.key))) : rawBase;
     // Balance compact View-As / small-card layouts (1-4 non-Ask cards, e.g. Connie's desk) so
     // rows always fill all 12 grid columns cleanly without a 2-column blank void.
     const nonAsk = base.filter((m) => m.type !== "ask");
@@ -340,7 +366,22 @@ function Desk() {
       out.push(m);
     }
     return out;
-  }, [va, fitted, catalog, lay.l.mods, editing, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
+  }, [va, fitted, catalog, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
+  const kpiSiblingsByKey = useMemo(() => {
+    const kpiMods = visibleMods.filter((m) => m.type === "kpi");
+    const map = new Map<string, string[]>();
+    for (const m of kpiMods) {
+      const others: string[] = [];
+      for (const o of kpiMods) {
+        if (o.key === m.key) continue;
+        if (o.insight) others.push(o.insight);
+        const fb = kpiFallbacks[o.key];
+        if (fb) others.push(fb);
+      }
+      map.set(m.key, others);
+    }
+    return map;
+  }, [visibleMods, kpiFallbacks]);
   const layoutSig = useMemo(
     () => visibleMods.map((m) => `${m.key}:${m.size}:${m.cols ?? ""}:${m.h ?? ""}`).join("|"),
     [visibleMods],
@@ -423,7 +464,7 @@ function Desk() {
         {visibleMods.map((m, i) => (
           <Frame key={m.key} m={m} i={i} n={visibleMods.length} lay={lay} editing={editing} drag={drag} setDrag={setDrag}>
             <SafeBoundary label={m.title || MODULES.find((x) => x.type === m.type)?.title || "Module"} resetKey={m.key}>
-              <Module m={m} h={h} lay={lay} editing={editing} catalog={catalog} onSetAlert={(name) => setAlertTarget(name)} va={va} />
+              <Module m={m} h={h} lay={lay} editing={editing} catalog={catalog} measures={measures} onSetAlert={(name) => setAlertTarget(name)} va={va} siblingKpiIds={kpiSiblingsByKey.get(m.key)} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />
             </SafeBoundary>
           </Frame>
         ))}
@@ -734,13 +775,13 @@ function Frame({ m, i, n, lay, editing, drag, setDrag, children }: { m: Mod; i: 
   );
 }
 
-function Module({ m, h, lay, editing, catalog, onSetAlert, va }: { m: Mod; h: HomeData; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void; va: ViewingAs | null }) {
+function Module({ m, h, lay, editing, catalog, measures, onSetAlert, va, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; h: HomeData; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; va: ViewingAs | null; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
   switch (m.type) {
     case "ask": return <Composer va={va} />;
     case "needs": return <Inbox h={h} m={m} lay={lay} editing={editing} compact={lay.l.density === "compact"} va={va} />;
     case "today": return <Card><Today h={h} wide={m.size !== "s"} title={m.title} va={va} /></Card>;
-    case "pulse": return <Card><Pulse m={m} lay={lay} catalog={catalog} onSetAlert={onSetAlert} /></Card>;
-    case "kpi": return <Kpi m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} />;
+    case "pulse": return <Card><Pulse m={m} lay={lay} catalog={catalog} measures={measures} onSetAlert={onSetAlert} /></Card>;
+    case "kpi": return <Kpi m={m} lay={lay} editing={editing} catalog={catalog} measures={measures} onSetAlert={onSetAlert} siblingKpiIds={siblingKpiIds} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />;
     case "late": return <Card><Late wide={m.size !== "s"} title={m.title} onSetAlert={onSetAlert} /></Card>;
     case "assist": return <Card><AssistMod h={h} title={m.title} va={va} /></Card>;
     case "insight": return <Card><InsightList m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} /></Card>;
@@ -1431,6 +1472,7 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
 type Fig = {
   value: number;
   currency: string | null;
+  isPercent?: boolean;
   period: string;
   running: boolean;
   prev: { period: string; value: number } | null;
@@ -1448,9 +1490,18 @@ type Fig = {
   combinedNote?: string | null;
 };
 const NUM = (v: unknown) => (typeof v === "number" ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null);
+function measureIsPercent(item: InsightInfo, currency: string | null, measures?: readonly MeasureInfo[]): boolean {
+  if (currency) return false;
+  const bareId = item.measure?.id ?? (item.id.startsWith("measure_") ? item.id.slice("measure_".length) : null);
+  if (bareId && measures?.length) {
+    const info = measures.find((m) => m.id === bareId);
+    if (info) return info.unit.toLowerCase() === "percent";
+  }
+  return isPercentageMetric(item, null, currency);
+}
 /** One figure from an Insights result, honestly: a running month is never set against a finished
  *  one as a percentage, and a measure kept in two currencies shows both, never a sum of them. */
-function figure(item: InsightInfo, r: InsightResult): Fig | null {
+function figure(item: InsightInfo, r: InsightResult, measures?: readonly MeasureInfo[]): Fig | null {
   const cols = r.columns ?? [];
   const vi = cols.indexOf("value"), mi = cols.indexOf("month"), ci = cols.findIndex((c) => /(^|_)currency$/.test(c));
   if (vi >= 0 && (mi >= 0 || ci >= 0)) {
@@ -1460,8 +1511,9 @@ function figure(item: InsightInfo, r: InsightResult): Fig | null {
     const mf = monthFigure([...by.entries()].flatMap(([cur, pts]) => pts.map((x) => ({ currency: cur, month: x.month, value: x.value }))), `${curMonth()}-01`);
     if (!mf) return null;
     const p = monthName(mf.month);
+    const currency = mf.currency || null;
     return {
-      value: mf.value, currency: mf.currency || null, period: mi >= 0 ? p.name : "", running: mi >= 0 && mf.running,
+      value: mf.value, currency, isPercent: measureIsPercent(item, currency, measures), period: mi >= 0 ? p.name : "", running: mi >= 0 && mf.running,
       prev: mf.prev ? { period: monthName(mf.prev.month).name, value: mf.prev.value } : null,
       delta: mf.prev && !mf.running && mf.prev.value ? ((mf.value - mf.prev.value) / Math.abs(mf.prev.value)) * 100 : null,
       series: mf.series,
@@ -1473,23 +1525,17 @@ function figure(item: InsightInfo, r: InsightResult): Fig | null {
   if (vi >= 0 && mi < 0 && ci < 0) {
     const firstVal = (r.rows ?? []).map((row) => NUM(row[vi])).find((v) => v != null);
     if (firstVal != null) {
-      return { value: firstVal, currency: null, period: "", running: false, prev: null, delta: null, series: [], others: [] };
+      return { value: firstVal, currency: null, isPercent: measureIsPercent(item, null, measures), period: "", running: false, prev: null, delta: null, series: [], others: [] };
     }
   }
   const k = extractKpiSummary(item, r);
   if (!k) return null;
   const p = monthName(k.label);
   const prevLabel = k.sparkLabels?.at(-2), prevVal = k.sparkline.at(-2);
-  return { value: k.rawValue, currency: k.currency, period: /^\d{4}-\d{2}-01$/.test(k.label) ? p.name : "", running: p.running, prev: prevLabel && prevVal != null ? { period: monthName(prevLabel).name, value: prevVal } : null, delta: p.running ? null : k.deltaPct, series: k.sparkline, others: [] };
+  return { value: k.rawValue, currency: k.currency, isPercent: measureIsPercent(item, k.currency, measures), period: /^\d{4}-\d{2}-01$/.test(k.label) ? p.name : "", running: p.running, prev: prevLabel && prevVal != null ? { period: monthName(prevLabel).name, value: prevVal } : null, delta: p.running ? null : k.deltaPct, series: k.sparkline, others: [] };
 }
-const fmt = (v: number, cur: string | null, explicitCad = false) => {
-  if (!cur) return new Intl.NumberFormat("en-CA", { maximumFractionDigits: Math.abs(v) < 10 ? 1 : 0 }).format(v);
-  const out = money(v, cur);
-  if (explicitCad && cur.trim().toUpperCase() === "CAD" && /^-?\$/.test(out)) {
-    return out.replace(/^(-?)\$/, "$1CA$");
-  }
-  return out;
-};
+const fmt = (v: number, cur: string | null, explicitCad = false, isPercent = false) =>
+  formatHomeMetric(v, cur, explicitCad, isPercent, money);
 const short = (t: string) => t.replace(/^Measures?:\s*/i, "").replace(/,? last \d+ days?$/i, "");
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -1509,9 +1555,6 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
 
 /** A chart whose first read is still being stored answers 425 `insight_filling`: said as "updating", never an error. */
 const isFilling = (e: unknown) => e instanceof ApiError && (e.code === "insight_filling" || e.status === 425);
-/** How many times a metric still being prepared is asked again (each ask already waits for it), then it says so. */
-const FILLING_ASKS = 6;
-const FILLING_GAP_MS = 8000;
 
 /** One currency amount as the combined card says it: CAD as CA$ (the card shows two currencies). */
 const sayMoney = (v: number, cur: string) => fmt(v, cur, true);
@@ -1533,16 +1576,20 @@ function withCombined(f: Fig, field: CombinedField, months: readonly CurrencyAud
   };
 }
 
-function useFigure(id: string | undefined, catalog: InsightInfo[]) {
+function useFigure(id: string | undefined, catalog: InsightInfo[], measures?: readonly MeasureInfo[]) {
   const item = catalog.find((x) => x.id === id) ?? null;
   const vaKey = viewingAs()?.key ?? "";
   const [filling, setFilling] = useState(0);   // times in a row it was still being prepared
+  useEffect(() => { setFilling(0); }, [id, vaKey]);
   const r = useLoad(async (s) => {
     if (!id) return null;
+    const onStored = Object.assign(() => undefined, {
+      onFilling: () => { if (!s.aborted) setFilling((n) => Math.max(n, 1)); },
+    });
     const read = async () => {
       try {
-        const got = await getInsight(id, s);
-        setFilling(0);
+        const got = await getInsight(id, s, false, onStored);
+        if (!s.aborted) setFilling(0);
         return got;
       } catch (e) {
         if (isFilling(e) && !s.aborted) { setFilling((n) => n + 1); return null; }
@@ -1559,16 +1606,16 @@ function useFigure(id: string | undefined, catalog: InsightInfo[]) {
     }
   }, [id, vaKey]);
   const retry = r.retry;
-  const asking = filling > 0 && filling < FILLING_ASKS && !r.data;
+  const asking = filling > 0 && filling <= FILLING_MAX_RETRIES && !r.data;
   useEffect(() => {
     if (!asking || r.loading) return;
-    const t = setTimeout(retry, FILLING_GAP_MS);
+    const t = setTimeout(retry, fillingRetryDelay(filling - 1));
     return () => clearTimeout(t);
   }, [asking, r.loading, retry, filling]);
   const updating = filling > 0 && !r.data && !r.error;
   const field = combinedFieldOf(item?.measure?.id);
   const audit = useCombinedAudit(field != null);
-  const base = item && r.data ? figure(item, r.data) : null;
+  const base = item && r.data ? figure(item, r.data, measures) : null;
   const waiting = field != null && base != null && audit.loading && !audit.data;   // never the CAD-only figure first
   const f = base && field && !waiting ? withCombined(base, field, audit.data?.months ?? null) : waiting ? null : base;
   return { item, r, f, updating, stuck: updating && !asking, waiting };
@@ -1581,12 +1628,6 @@ function isAllRedacted(r: InsightResult | null | undefined): boolean {
   if (vi < 0) return false;
   return r.rows.every((row) => row[vi] == null);
 }
-
-const KPI_SLOT_FALLBACK: Record<string, string[]> = {
-  "kpi-1": ["measure_invoices_issued", "measure_orders_booked", "measure_batches_produced"],
-  "kpi-2": ["measure_purchase_orders_placed", "measure_open_orders", "measure_batches_produced"],
-  "kpi-3": ["measure_orders_booked", "measure_invoices_issued", "measure_purchase_orders_placed"],
-};
 
 const LIST_READABLE_FALLBACK = ["stock_vs_open_orders", "supplier_lead_time", "approvals_waiting", "planner_open"] as const;
 const PULSE_READABLE_FALLBACK = ["measure_open_orders", "measure_late_orders", "measure_invoices_issued", "measure_late_purchase_orders"] as const;
@@ -1618,9 +1659,9 @@ function Spark({ vals, h = 28, w = 80, fill = false }: { vals: number[]; h?: num
  *  currencies beside it, never wrapped under it), a trend band (or a quiet note when the measure
  *  keeps no history) and one period line. "@late" reads the live late-PO list, the same read as
  *  the Late module, so the two never show different counts. */
-function Kpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
+function Kpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
   if (m.insight === "@late") return <LateKpi m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} />;
-  return <MeasureKpi m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} />;
+  return <MeasureKpi m={m} lay={lay} editing={editing} catalog={catalog} measures={measures} onSetAlert={onSetAlert} siblingKpiIds={siblingKpiIds} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />;
 }
 /** Preserve #wmain vertical scroll position across local Home card view switches (Table -> Bar, + Metrics). */
 function preserveMainScroll(action: () => void) {
@@ -1722,19 +1763,38 @@ const TONE_KICKER: Record<string, string> = {
   insights: "Metrics",
 };
 
-function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
-  const primary = useFigure(m.insight, catalog);
-  const redacted = !primary.r.loading && (isAllRedacted(primary.r.data) || (catalog.length > 0 && !primary.item));
+function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
+  const nonScalar = isNonScalarMeasure(m.insight, measures);
+  const primary = useFigure(nonScalar ? undefined : m.insight, catalog, measures);
+  const redacted = nonScalar || (!primary.r.loading && (isAllRedacted(primary.r.data) || (catalog.length > 0 && !primary.item)));
   const fallbackId = useMemo(() => {
     if (!redacted) return undefined;
-    const candidates = KPI_SLOT_FALLBACK[m.key] ?? ["measure_invoices_issued", "measure_orders_booked", "measure_purchase_orders_placed", "measure_batches_produced"];
-    return candidates.find((id) => id !== m.insight && catalog.some((c) => c.id === id));
-  }, [redacted, m.key, m.insight, catalog]);
-  const fallback = useFigure(fallbackId, catalog);
-  const active = fallbackId ? fallback : primary;
+    return pickKpiFallbackId(m.key, m.insight, siblingKpiIds ?? [], catalog, measures);
+  }, [redacted, m.key, m.insight, siblingKpiIds, catalog, measures]);
+  const fallback = useFigure(fallbackId, catalog, measures);
+  const fallbackRedacted = Boolean(fallbackId && !fallback.r.loading && isAllRedacted(fallback.r.data));
+  const secondFallbackId = useMemo(() => {
+    if (!fallbackRedacted || !fallbackId) return undefined;
+    return pickKpiFallbackId(m.key, m.insight, [...(siblingKpiIds ?? []), fallbackId], catalog, measures);
+  }, [fallbackRedacted, fallbackId, m.key, m.insight, siblingKpiIds, catalog, measures]);
+  const secondFallback = useFigure(secondFallbackId, catalog, measures);
+  const effectiveFallbackId = fallbackRedacted ? secondFallbackId : fallbackId;
+  useEffect(() => {
+    onKpiFallback?.(m.key, effectiveFallbackId);
+  }, [m.key, effectiveFallbackId, onKpiFallback]);
+  const dropUnreadable = Boolean(
+    !editing &&
+    catalog.length > 0 &&
+    redacted &&
+    (!effectiveFallbackId || (secondFallbackId && !secondFallback.r.loading && isAllRedacted(secondFallback.r.data))),
+  );
+  useEffect(() => {
+    onDropRedactedKpi?.(m.key, dropUnreadable);
+  }, [m.key, dropUnreadable, onDropRedactedKpi]);
+  const active = fallbackRedacted ? (secondFallbackId ? secondFallback : primary) : (fallbackId ? fallback : primary);
   const { item, r, f, updating, stuck, waiting } = active;
   const missing = catalog.length > 0 && !item;
-  const displayTitle = (!fallbackId && m.title?.trim()) || (item ? short(item.title) : missing ? "Not in your metrics" : "Reading...");
+  const displayTitle = (!effectiveFallbackId && m.title?.trim()) || (item ? short(item.title) : missing ? "Not in your metrics" : "Reading...");
   const tone = toneOf((item as (InsightInfo & { group?: string }) | null)?.group);
   const kicker = TONE_KICKER[tone] ?? "Metrics";
   const chartKind = readHomeChartKind(m) ?? "kpi";
@@ -1754,14 +1814,14 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
     const shownChart = drawn && chartKind !== "table" ? capPieChart(applyChartKindOverride(drawn, chartKind as TileChartKind)) : null;
     return (
       <section className="card px-4 pt-3.5 pb-3.5">
-        {editing && <div className="-mx-5 -mt-1 mb-2"><MetricPick value={fallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /></div>}
+        {editing && <div className="-mx-5 -mt-1 mb-2"><MetricPick value={effectiveFallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /></div>}
         <Head title={displayTitle} tone={tone} icon={PhChart}>
           <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
           <More href={`/insights?i=${encodeURIComponent(item.id)}`}>Open</More>
         </Head>
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
-          {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0 || !!f.combined)}</span>}
+          {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0 || !!f.combined, !!f.isPercent)}</span>}
         </div>
         <div key={chartKind} className="chart-view-swap">
           {shownChart ? (
@@ -1803,20 +1863,20 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
   const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : "Right now") : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
   const prevParts = f?.prev && f.running
     ? [
-        `${f.prev.period} ${fmt(f.prev.value, f.currency, hasDualCur)}`,
+        `${f.prev.period} ${fmt(f.prev.value, f.currency, hasDualCur, !!f.isPercent)}`,
         ...f.others
           .filter((o) => o.prev != null)
           .map((o) => fmt(o.prev!.value, o.currency, true)),
       ]
     : [];
-  const sofar = f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur)).join(" · ")}` : null;
+  const sofar = f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
   const prev = prevParts.length > 0 ? prevParts.join(" · ") : sofar;
   // what the measure leaves out of this figure, in its own words and counts (as the Schedule says it)
   const leftOut = leftOutLines((r.data as { excluded?: LeftOut[] } | null)?.excluded);
   const scope = [...leftOut, ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].join(" · ") || null;
   return (
     <KpiFrame tone={tone} kicker={kicker} href={item ? `/insights?i=${encodeURIComponent(item.id)}` : "/insights"}
-      pick={editing ? <MetricPick value={fallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
+      pick={editing ? <MetricPick value={effectiveFallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={
         <div className="flex items-center gap-1">
           {chartOptions.length > 1 && <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact onChange={setKind} />}
@@ -1824,7 +1884,7 @@ function MeasureKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Lay
         </div>
       }
       title={displayTitle} loading={((r.loading || updating) && !f && !stuck) || waiting}
-      figure={f ? fmt(f.value, f.currency, hasDualCur) : "–"} others={f?.combined ? ["total"] : f?.others.map((o) => fmt(o.value, o.currency, true)) ?? []}
+      figure={f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"} others={f?.combined ? ["total"] : f?.others.map((o) => fmt(o.value, o.currency, true)) ?? []}
       deltas={f ? kpiDeltas(f) : []} series={f?.series ?? []} period={period} prev={prev} parts={parts} note={scope} />
   );
 }
@@ -1865,7 +1925,7 @@ function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, 
             })}
           </div>
           {(loading || series.length > 1 || note) && (
-            <div className="kpi-trend">{loading ? <span className="inline-block h-[40px] w-full rounded-[8px] bg-[var(--w-well)] opacity-60" aria-hidden /> : series.length > 1 ? <Spark vals={series} h={40} w={240} fill /> : <span className="kpi-note">{note}</span>}</div>
+            <div className={`kpi-trend${!loading && series.length <= 1 && note ? " kpi-trend-note" : ""}`}>{loading ? <span className="inline-block h-[40px] w-full rounded-[8px] bg-[var(--w-well)] opacity-60" aria-hidden /> : series.length > 1 ? <Spark vals={series} h={40} w={240} fill /> : <span className="kpi-note">{note}</span>}</div>
           )}
           <p className="kpi-sub" title={[period, vs, prev].filter(Boolean).join(" · ")}><span>{period}</span>{vs && <span className="kpi-prev" data-testid="kpi-vs"> · {vs}</span>}{prev && <span className="kpi-prev"> · {prev}</span>}</p>
           {parts && !loading && <p className="kpi-parts" data-testid="kpi-parts">{parts}</p>}
@@ -2034,20 +2094,21 @@ function PulseMetricsDrawer({
   );
 }
 
-function Pulse({ m, lay, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
+function Pulse({ m, lay, catalog, measures, onSetAlert }: { m: Mod; lay: LayoutApi; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void }) {
   const [library, setLibrary] = useState(false);
-  const baseIds = m.metrics ?? pickDefaultCanvasIds(catalog, 4);
+  const scalarCatalog = useMemo(() => catalog.filter((c) => !isNonScalarMeasure(c.id, measures)), [catalog, measures]);
+  const baseIds = (m.metrics ?? pickDefaultCanvasIds(scalarCatalog, 4)).filter((id) => !isNonScalarMeasure(id, measures));
   const ids = useMemo(() => {
     const out = [...baseIds];
-    if (out.length < 3 && catalog.length > 0) {
+    if (out.length < 3 && scalarCatalog.length > 0) {
       for (const fb of PULSE_READABLE_FALLBACK) {
         if (out.length >= 3) break;
-        if (!out.includes(fb) && catalog.some((c) => c.id === fb)) out.push(fb);
+        if (!out.includes(fb) && scalarCatalog.some((c) => c.id === fb)) out.push(fb);
       }
     }
     return out;
-  }, [baseIds, catalog]);
-  const picked = ids.map((id) => catalog.find((x) => x.id === id)).filter((x): x is InsightInfo => !!x);
+  }, [baseIds, scalarCatalog]);
+  const picked = ids.map((id) => scalarCatalog.find((x) => x.id === id)).filter((x): x is InsightInfo => !!x);
   const tiles = m.size !== "s";
   const displayTitle = m.title?.trim() || "Pulse";
   const alertMetricTitle = picked[0] ? short(picked[0].title) : displayTitle;
@@ -2059,37 +2120,37 @@ function Pulse({ m, lay, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; catalo
       </Head>
       {catalog.length === 0 && <div className="space-y-2">{[0, 1, 2].map((k) => <div key={k} className="h-12 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {catalog.length > 0 && picked.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Pick the measures you want to watch.</p>}
-      <ul className={tiles ? "pulse-tiles" : "divide-y divide-[var(--w-line)]"}>{picked.map((it) => <MetricRow key={it.id} item={it} catalog={catalog} tile={tiles} allowHideRedacted={picked.length > 1} />)}</ul>
+      <ul className={tiles ? "pulse-tiles" : "divide-y divide-[var(--w-line)]"}>{picked.map((it) => <MetricRow key={it.id} item={it} catalog={catalog} measures={measures} tile={tiles} allowHideRedacted={picked.length > 1} />)}</ul>
       {library && (
         <PulseMetricsDrawer
           open={library}
           onClose={() => preserveMainScroll(() => setLibrary(false))}
-          allItems={catalog}
+          allItems={scalarCatalog}
           selectedIds={new Set(picked.map((p) => p.id))}
           onToggle={(it) => lay.update(m.key, { metrics: ids.includes(it.id) ? ids.filter((x) => x !== it.id) : [...ids, it.id] })}
-          onReset={() => lay.update(m.key, { metrics: pickDefaultCanvasIds(catalog, 3) })}
+          onReset={() => lay.update(m.key, { metrics: pickDefaultCanvasIds(scalarCatalog, 3) })}
         />
       )}
     </div>
   );
 }
-function MetricRow({ item, catalog, tile, allowHideRedacted = false }: { item: InsightInfo; catalog: InsightInfo[]; tile: boolean; allowHideRedacted?: boolean }) {
-  const { r, f, updating, stuck, waiting } = useFigure(item.id, catalog);
+function MetricRow({ item, catalog, measures, tile, allowHideRedacted = false }: { item: InsightInfo; catalog: InsightInfo[]; measures: MeasureInfo[]; tile: boolean; allowHideRedacted?: boolean }) {
+  const { r, f, updating, stuck, waiting } = useFigure(item.id, catalog, measures);
   if (allowHideRedacted && !r.loading && !f && !waiting && isAllRedacted(r.data)) return null;
   const hasDualCur = (f?.others.length ?? 0) > 0 || !!f?.combined;
   const prevSummary = f?.prev && f.running
     ? [
-        `${f.prev.period}: ${fmt(f.prev.value, f.currency, hasDualCur)}`,
+        `${f.prev.period}: ${fmt(f.prev.value, f.currency, hasDualCur, !!f.isPercent)}`,
         ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true)),
       ].join(" · ")
-    : f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur)).join(" · ")}` : null;
+    : f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
   const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || "Right now" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
   return (
     <li>
       <Link href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
         <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span></span>
         <span className="flex flex-col items-end gap-0.5">
-          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur) : "–"}{f?.combined && <span className="ml-1 text-[12px] font-medium text-[var(--w-ink-3)]">total</span>}</span>
+          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}{f?.combined && <span className="ml-1 text-[12px] font-medium text-[var(--w-ink-3)]">total</span>}</span>
           {f && f.others.map((o) => (
             <span key={o.currency} className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(o.value, o.currency, true)}</span>
           ))}
@@ -2111,11 +2172,15 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
   const item = catalog.find((x) => x.id === resolvedId) ?? null;
   const vaKey = viewingAs()?.key ?? "";
   const [filling, setFilling] = useState(0);
+  useEffect(() => { setFilling(0); }, [resolvedId, vaKey]);
   const r = useLoad(async (s) => {
     if (!resolvedId || (catalog.length > 0 && !item)) return null;
+    const onStored = Object.assign(() => undefined, {
+      onFilling: () => { if (!s.aborted) setFilling((n) => Math.max(n, 1)); },
+    });
     try {
-      const got = await getInsight(resolvedId, s);
-      setFilling(0);
+      const got = await getInsight(resolvedId, s, false, onStored);
+      if (!s.aborted) setFilling(0);
       return got;
     } catch (e) {
       if (isFilling(e) && !s.aborted) {
@@ -2126,15 +2191,16 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
     }
   }, [resolvedId, vaKey, catalog.length > 0 && !item]);
   const retryList = r.retry;
-  const askingList = filling > 0 && filling < FILLING_ASKS && !r.data;
+  const askingList = filling > 0 && filling <= FILLING_MAX_RETRIES && !r.data;
   useEffect(() => {
     if (!askingList || r.loading) return;
-    const t = setTimeout(retryList, FILLING_GAP_MS);
+    const t = setTimeout(retryList, fillingRetryDelay(filling - 1));
     return () => clearTimeout(t);
   }, [askingList, r.loading, retryList, filling]);
   const listUpdating = filling > 0 && !r.data && !r.error;
   const cols = r.data?.columns ?? [];
-  const rows = r.data?.rows ?? [];
+  const rawRows = r.data?.rows ?? [];
+  const rows = useMemo(() => orderInsightListRows(resolvedId, cols, rawRows), [resolvedId, cols, rawRows]);
   const displayTitle = (resolvedId === m.insight && m.title?.trim()) || (item ? short(item.title).replace(/:.*$/, "") : "Saved view");
   const drawn = useMemo(() => (item && r.data ? rowsToDrawnChart(item, r.data) : null), [item, r.data]);
   const chartOptions = useMemo(() => {
@@ -2165,14 +2231,11 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
     () => (drawn && chartKind !== "table" && chartKind !== "kpi" ? capPieChart(applyChartKindOverride(drawn, chartKind as TileChartKind)) : null),
     [drawn, chartKind],
   );
-  // the first column names the row; then up to three figures and dates that matter most
-  const pick = useMemo(() => {
-    const isNum = (j: number) => rows.slice(0, 8).every((row) => row[j] == null || NUM(row[j]) != null);
-    const keep = cols.map((c, j) => ({ c, j })).filter(({ c }) => !/(^|_)(id|code|handle|chain|email|phone|row_count|unread_cells|currency)$/.test(c));
-    const head = keep[0];
-    const rest = keep.slice(1).filter(({ j }) => isNum(j) || rows.slice(0, 5).some((row) => /^\d{4}-\d{2}-\d{2}/.test(String(row[j] ?? "")))).slice(0, m.size === "xl" ? 4 : 2);
-    return head ? [head, ...rest] : [];
-  }, [cols, rows, m.size]);
+  // the first column names the row; then primary chart-y figures before secondary figures and dates
+  const pick = useMemo(
+    () => pickInsightListColumns(cols, rows, item?.chart?.y, m.size === "xl" ? 4 : 2),
+    [cols, rows, item?.chart?.y, m.size],
+  );
   const curCol = cols.findIndex((c) => /(^|_)currency$/.test(c));
   return (
     <div>

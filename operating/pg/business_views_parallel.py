@@ -21,6 +21,20 @@ from typing import Any, Mapping, Sequence
 
 VIEW_WORKERS_DEFAULT = 4
 
+# Paired views that share an expensive upstream table scan via ``Reader._memo``:
+# when BOTH members of a pair are in the due set, ``plan`` co-locates them adjacently
+# in one worker so the shared ``Reader`` scans the upstream records and links ONCE
+# instead of TWICE, and evicts the memo as soon as the pair finishes.
+PAIRED_VIEWS: tuple[tuple[str, str], ...] = (
+    ("sales_orders", "sales_order_lines"),
+    ("sales_invoices", "sales_invoice_lines"),
+    ("receivable_documents", "customer_balances"),
+    ("supplier_invoices", "supplier_balances"),
+    ("purchase_orders", "purchase_order_lines"),
+    ("lots", "receipt_lines"),
+    ("products", "stock"),
+)
+
 
 def view_workers() -> int:
     """``PLX_BIZ_VIEW_WORKERS``, else ``VIEW_WORKERS_DEFAULT``. Not a positive whole number:
@@ -38,25 +52,49 @@ def view_workers() -> int:
 
 
 def plan(names: Sequence[str], seconds: Mapping[str, Any], workers: int) -> list[list[str]]:
-    """``names`` in at most ``workers`` groups of about equal time: longest first (a view
-    with no known time counts as the longest) to the least loaded group; each group keeps
-    the order ``names`` gave. Empty groups are left out."""
+    """``names`` in at most ``workers`` groups of about equal time: paired views
+    (:data:`PAIRED_VIEWS`, only when both members are in ``names``) are kept together and
+    adjacent in one worker so they share ``Reader._memo``; units are packed longest first
+    (a unit with an untimed view counts as longest) to the least loaded group, ordered by
+    each unit's first appearance in ``names``. Empty groups are left out."""
+    if not names:
+        return []
+    order = {n: i for i, n in enumerate(names)}
+    present = set(names)
+    units: list[list[str]] = []
+    paired: set[str] = set()
+    for a, b in PAIRED_VIEWS:
+        if a in present and b in present and a not in paired and b not in paired:
+            units.append(sorted([a, b], key=order.__getitem__))
+            paired.update((a, b))
+    for n in names:
+        if n not in paired:
+            units.append([n])
+
     def took(name: str) -> float:
         value = seconds.get(name)
         return float(value) if isinstance(value, (int, float)) and value >= 0 else float("inf")
-    groups: list[list[str]] = [[] for _ in range(max(1, min(workers, len(names))))]
+
+    def unit_took(unit: Sequence[str]) -> float:
+        costs = [took(n) for n in unit]
+        return float("inf") if any(c == float("inf") for c in costs) else sum(costs)
+
+    groups: list[list[list[str]]] = [[] for _ in range(max(1, min(workers, len(units))))]
     load = [0.0] * len(groups)
-    for name in sorted(names, key=lambda n: (-took(n), names.index(n))):
+    for unit in sorted(units, key=lambda u: (-unit_took(u), order[u[0]])):
         i = min(range(len(groups)), key=lambda k: (load[k], k))
-        groups[i].append(name)
-        load[i] += took(name) if took(name) != float("inf") else 1e9
-    order = {n: i for i, n in enumerate(names)}
-    return [sorted(g, key=order.__getitem__) for g in groups if g]
+        groups[i].append(unit)
+        cost = unit_took(unit)
+        load[i] += cost if cost != float("inf") else 1e9
+    return [
+        [n for u in sorted(g, key=lambda u: order[u[0]]) for n in u]
+        for g in groups if g
+    ]
 
 
 def _group(dsn: str, names: list[str], schema: Any, as_of: dt.date | None,
            digest: str | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """One process's views, each on its own (``_each``)."""
+    """One process's views on a shared ``Reader`` (``_each``)."""
     from operating.pg import business_views as bv
     bv._stop_on_term()
     return _each(dsn, names, schema, as_of, digest)
@@ -64,23 +102,17 @@ def _group(dsn: str, names: list[str], schema: Any, as_of: dt.date | None,
 
 def _each(dsn: str, names: Sequence[str], schema: Any, as_of: dt.date | None,
           digest: str | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """``business_views.build`` of each view of ``names`` on its own, in order: what was
-    built, and each failed view's ``"<Type>: <message>"`` (its old table kept). One view's
-    failure never drops the views after it. (Each call reads its own memos: views that
-    shared a reader in one call now each read theirs; the price of knowing each failure.)
-    ``build``'s message for one view is ``BUILD_FAILED`` + ``"<view>: <Type>: <message>"``;
-    any other error is the view's as it is."""
+    """Build ``names`` in order on one shared ``Reader`` (``business_views.build_many``) so
+    co-located views reuse ``Reader._memo`` while still isolating per-view failures: returns
+    (what was built, each failed view's ``"<Type>: <message>"``, its old table kept)."""
     from operating.pg import business_views as bv
-    built: list[dict[str, Any]] = []
-    failed: dict[str, str] = {}
-    for n in names:
-        try:
-            built += bv.build(dsn, [n], schema=schema, as_of=as_of, digest=digest)
-        except Exception as exc:  # noqa: BLE001 - reported per view to the caller
-            text = f"{type(exc).__name__}: {str(exc)[:800]}"
-            own = f"RuntimeError: {BUILD_FAILED}{n}: "
-            failed[n] = text[len(own):] if text.startswith(own) else text
-    return built, failed
+    if not names:
+        return [], {}
+    try:
+        return bv.build_many(dsn, list(names), schema=schema, as_of=as_of, digest=digest)
+    except Exception as exc:  # noqa: BLE001 - connection / setup failure: every view failed
+        text = f"{type(exc).__name__}: {str(exc)[:800]}"
+        return [], {n: text for n in names}
 
 
 BUILD_FAILED = "views not built (old tables kept): "   # business_views.build's message
@@ -99,7 +131,8 @@ def build(dsn: str, names: Sequence[str], *, schema: Any = None,
     plain = [n for n in names if getattr(bv.VIEWS[n], "fill", None) is None]
     comms = [n for n in names if n not in plain]
     if workers < 2 or len(plain) < 2:
-        return _each(dsn, list(names), schema, as_of, digest)
+        ordered = plan(plain, seconds or {}, 1)[0] if len(plain) >= 2 else plain
+        return _each(dsn, ordered + comms, schema, as_of, digest)
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
     if bv.SCHEMA != bv.SERVED_SCHEMA:

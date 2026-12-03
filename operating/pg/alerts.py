@@ -1312,16 +1312,78 @@ def owner_table(conn: Any, owners: Mapping[str, Sequence[str]]) -> int:
     return len(rows)
 
 
+_OWED_BASE = " AND ".join(
+    f"({sql})" for name, sql in OWED_TESTS if name != "known to you"
+).replace(
+    "e.from_owner IS FALSE",
+    f"NOT EXISTS (SELECT 1 FROM {OWNERS} ow WHERE ow.mailbox = e.mailbox AND ow.addr = e.sender)",
+)
+_OLD_CORR_MATCH = (
+    "o.addresses @> ARRAY[sn.sender, oo.addr] AND o.mailbox || '' = sn.mailbox "
+    "AND o.sender || '' = oo.addr "
+    "AND (sn.sender = ANY(o.to_addresses) OR sn.sender = ANY(o.cc_addresses))")
+# Candidate-first "known to you" lookup for ``needs_my_reply`` (exact parity with ``OWED_FROM``
+# + ``OWED`` without scanning all historical owner-sent rows twice through ``emails_sender_idx``).
 _WAITING = (
+    "WITH cand AS MATERIALIZED ("
+    "SELECT e.handle, e.mailbox, e.thread, e.sender, e.subject, e.received_at, e.unit, e.ai_ok "
+    "FROM {s}.emails e WHERE (" + _OWED_BASE + ") "
+    "AND e.received_at >= {p[day]}::date - {p[days]} AND e.received_at < {p[day]}::date + 1 "
+    "AND (e.owner_replied_at IS NULL OR e.owner_replied_at < e.received_at)), "
+    "cand_mboxes AS MATERIALIZED (SELECT DISTINCT mailbox FROM cand), "
+    "recent_raw AS MATERIALIZED ("
+    "SELECT o.mailbox, o.sender, o.to_addresses, o.cc_addresses, "
+    "coalesce(o.sent_at, o.received_at) AS at FROM {s}.emails o "
+    "JOIN " + OWNERS + " oo ON oo.mailbox = o.mailbox AND oo.addr = o.sender || '' "
+    "WHERE o.received_at >= {p[day]}::date - 180 "
+    "AND o.mailbox IN (SELECT mailbox FROM cand_mboxes)), "
+    "recent_senders AS MATERIALIZED (SELECT DISTINCT mailbox, sender AS addr FROM recent_raw), "
+    "active_owner AS MATERIALIZED ("
+    "SELECT oo.mailbox, oo.addr FROM " + OWNERS + " oo "
+    "JOIN cand_mboxes cm ON cm.mailbox = oo.mailbox "
+    "WHERE EXISTS (SELECT 1 FROM recent_senders rs WHERE rs.mailbox = oo.mailbox AND rs.addr = oo.addr) "
+    "OR EXISTS (SELECT 1 FROM {s}.emails o WHERE o.addresses @> ARRAY[oo.addr] "
+    "AND o.mailbox || '' = oo.mailbox AND o.sender || '' = oo.addr)), "
+    "thread_hit AS MATERIALIZED ("
+    "SELECT c.handle FROM cand c WHERE c.thread IS NOT NULL AND EXISTS ("
+    "SELECT 1 FROM {s}.emails o WHERE o.thread = c.thread AND o.mailbox = c.mailbox "
+    "AND coalesce(o.sent_at, o.received_at) < c.received_at "
+    "AND EXISTS (SELECT 1 FROM active_owner oo WHERE oo.mailbox = o.mailbox AND oo.addr = o.sender || ''))), "
+    "need_corr AS MATERIALIZED ("
+    "SELECT c.mailbox, c.sender, min(c.received_at) AS min_at, max(c.received_at) AS max_at "
+    "FROM cand c WHERE NOT EXISTS (SELECT 1 FROM thread_hit th WHERE th.handle = c.handle) "
+    "GROUP BY c.mailbox, c.sender), "
+    "recent_sent AS MATERIALIZED ("
+    "SELECT r.mailbox, a.addr, min(r.at) AS first_at FROM recent_raw r "
+    "CROSS JOIN LATERAL unnest(r.to_addresses || r.cc_addresses) a(addr) GROUP BY 1, 2), "
+    "still_need AS MATERIALIZED ("
+    "SELECT nc.mailbox, nc.sender, nc.min_at, nc.max_at FROM need_corr nc "
+    "LEFT JOIN recent_sent rs ON rs.mailbox = nc.mailbox AND rs.addr = nc.sender "
+    "WHERE rs.first_at IS NULL OR rs.first_at >= nc.min_at), "
+    "old_corr AS MATERIALIZED ("
+    "SELECT sn.mailbox, sn.sender, "
+    "CASE WHEN NOT EXISTS (SELECT 1 FROM active_owner oo WHERE oo.mailbox = sn.mailbox "
+    "AND EXISTS (SELECT 1 FROM {s}.emails o WHERE " + _OLD_CORR_MATCH + " "
+    "AND coalesce(o.sent_at, o.received_at) < sn.max_at)) THEN NULL::timestamptz "
+    "WHEN sn.max_at = sn.min_at OR EXISTS (SELECT 1 FROM active_owner oo "
+    "WHERE oo.mailbox = sn.mailbox AND EXISTS (SELECT 1 FROM {s}.emails o WHERE "
+    + _OLD_CORR_MATCH + " AND coalesce(o.sent_at, o.received_at) < sn.min_at)) "
+    "THEN '-infinity'::timestamptz "
+    "ELSE (SELECT min(coalesce(o.sent_at, o.received_at)) FROM active_owner oo "
+    "JOIN {s}.emails o ON " + _OLD_CORR_MATCH + " "
+    "AND coalesce(o.sent_at, o.received_at) < sn.max_at "
+    "WHERE oo.mailbox = sn.mailbox) END AS wrote_to_at FROM still_need sn), "
+    "known AS (SELECT c.* FROM cand c "
+    "LEFT JOIN thread_hit th ON th.handle = c.handle "
+    "LEFT JOIN recent_sent rs ON rs.mailbox = c.mailbox AND rs.addr = c.sender "
+    "LEFT JOIN old_corr oc ON oc.mailbox = c.mailbox AND oc.sender = c.sender "
+    "WHERE th.handle IS NOT NULL OR rs.first_at < c.received_at OR oc.wrote_to_at < c.received_at) "
     "SELECT e.handle, e.mailbox, e.thread, e.sender, e.subject, e.received_at, e.unit, "
     "e.ai_ok, count(*) OVER w AS waiting, max(e.received_at) OVER w AS newest, "
     "array_agg(e.unit) OVER w AS units, bool_and(e.ai_ok) OVER w AS all_ai, "
     "row_number() OVER (PARTITION BY e.mailbox, coalesce(e.thread, e.handle) "
     "ORDER BY e.received_at, e.handle) AS nth "
-    "FROM " + OWED_FROM + " WHERE " + OWED + " "
-    "AND e.received_at >= {p[day]}::date - {p[days]} AND e.received_at < {p[day]}::date + 1 "
-    "AND (e.owner_replied_at IS NULL OR e.owner_replied_at < e.received_at) "
-    "WINDOW w AS (PARTITION BY e.mailbox, coalesce(e.thread, e.handle))")
+    "FROM known e WINDOW w AS (PARTITION BY e.mailbox, coalesce(e.thread, e.handle))")
 NEEDS_MY_REPLY = Rule(
     "needs_my_reply", "reply_owed",
     "A message to you (on To) from someone you have written to before (or in a thread you "

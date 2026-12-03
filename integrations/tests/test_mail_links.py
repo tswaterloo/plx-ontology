@@ -158,6 +158,26 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(store.execute("SELECT count(*) FROM links").fetchone()[0], 2500)
             self.assertEqual(cap.execute("SELECT count(*) FROM messages").fetchone()[0], 2500)
 
+    def test_graph_busy_defers_that_mailbox_and_the_run_finishes(self):
+        from integrations.http import SourceUnavailable
+
+        class Busy(FakeApi):
+            def translate_immutable_ids(self, user, ids):
+                if user == MB:
+                    raise SourceUnavailable("graph translateExchangeIds returned HTTP 503")
+                return super().translate_immutable_ids(user, ids)
+
+        other = "11111111-1111-1111-1111-111111111111"
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cap = _capture(tmp, 20, mailboxes=(MB, other))
+            store = mail_links.open_store(tmp, create=True)
+            stats = mail_links.sync(Busy(), cap, store)       # no exception: the timer's run succeeds
+            self.assertEqual(stats["deferred"], 1)
+            self.assertEqual(stats["translated"], 20)          # the other mailbox went through
+            mail_links.sync(FakeApi(), cap, store)             # the next run picks the busy one up
+            self.assertEqual(store.execute("SELECT count(*) FROM links").fetchone()[0], 40)
+
     def test_not_found_has_no_link_and_new_rows_follow(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

@@ -25,6 +25,7 @@ from operating import autopilot_reading
 from operating import autopilot_replay as rp
 from operating import autopilot_roster as roster
 from operating import proactive_engine as pe
+from operating import work_types
 from operating import workflows as wf
 from operating.tests.test_autopilot import (NOW, OTHER, READER, SENT, Fixture, everyone,
                                             opens_all)
@@ -35,6 +36,14 @@ from operating.tests.test_proactive_threads import (APPROVER, APPROVER_OID, BOSS
 REP = "rep@synth-supplier.example"
 SHIPPED_REGISTRY = ap.REGISTRY_FILE
 DAY = datetime(SENT.year, SENT.month, SENT.day, tzinfo=timezone.utc)
+
+
+def read_by_handle(st, read: dict) -> dict:
+    """``{mail object id: work type}`` (what a stand-in model read) keyed by each mail's handle,
+    as ``operating.work_types`` keys its labels."""
+    from operating import autopilot_records
+    rows = autopilot_records._read(st, sorted(read), ("subject",))
+    return {autopilot_events._handles_of(rows[o])[0]: t for o, t in read.items() if o in rows}
 
 
 def at(hour: int, day: int = 0) -> str:
@@ -159,6 +168,7 @@ class Roster(World):
         for n in (3, 10, 60):
             with self.subTest(n=n):
                 self.setUp()
+                read: dict[str, str] = {}
                 for i in range(n):
                     order = self.w.obj("SalesOrder", {"order_number": f"SO-{i}"})
                     invoice = self.w.obj("SalesInvoice", {"invoice_number": f"INV-{i}"})
@@ -173,21 +183,29 @@ class Roster(World):
                         self.w.link("Email.mentions_sales_order", made, order)
                         self.w.link("Email.mentions_sales_invoice", made, invoice)
                         self.sent(made)
+                        # what a model read each mail to be about (``operating.work_types``)
+                        read[made] = ("customer_order_intake", "ar_invoice_send")[k]
                 st = self.store()
-                cs = roster.derive(st, people(), "customer_service", at(0), at(0, 1))
-                ar = roster.derive(st, people(), "receivables", at(0), at(0, 1))
+                with work_types.use(read_by_handle(st, read)):
+                    cs = roster.derive(st, people(), "customer_service", at(0), at(0, 1))
+                    ar = roster.derive(st, people(), "receivables", at(0), at(0, 1))
                 self.assertEqual(cs["members"], [APPROVER_OID])
                 self.assertEqual(ar["members"], [OURS_OID])
                 self.assertEqual(ar["evidence"][OURS_OID]["sent"], 2 * n)  # invoice + order
 
     def test_cardinality_quality_is_who_writes_about_quality_most_of_the_time(self):
+        read: dict[str, str] = {}
+
         def note(i: int, sender: str, box: str, subject: str) -> None:
             made = mail(self.w, SENT, sender=sender, to=(REP,), body=subject, subject=subject,
                         mailbox=box, conversation=f"{box}-{i}", n=73_000 + len(self.events))
             self.sent(made)
+            # what a model read it to be about (``operating.work_types``)
+            read[made] = "qc_hold_release_internal" if subject.startswith("QC") else "quote_pricing"
         for n in (1, 10, 60):
             with self.subTest(n=n):
                 self.setUp()
+                read.clear()
                 for i in range(n):          # one person: quality holds, in n conversations
                     note(i, OURS, OURS_OID, f"QC hold on batch {i}")
                 # another writes about quality too (3 conversations), but mostly about
@@ -198,7 +216,8 @@ class Roster(World):
                 for i in range(5):          # the excluded person: never read, never named
                     note(i, BOSS, EXCLUDED_OID, f"QC hold on batch {i}")
                 st = self.store()
-                got = roster.derive(st, people(), "quality", at(0), at(0, 1))
+                with work_types.use(read_by_handle(st, read)):
+                    got = roster.derive(st, people(), "quality", at(0), at(0, 1))
                 self.assertEqual(got["status"], "complete")
                 self.assertEqual(got["members"], [OURS_OID] if n >= 3 else [])
                 if n >= 3:
@@ -781,20 +800,17 @@ class Config(unittest.TestCase):
                                      (2 * n, judged, 2 * n - judged, matched))
 
     def test_every_work_graph_workflow_has_a_name(self):
-        for subject, side, want in (("Remittance advice", "customer", "cash_remittance"),
-                                    ("Invoice 4410", "supplier", "ap_supplier_invoice"),
-                                    ("Sample for the new brief", "customer",
-                                     "rnd_sample_project"),
-                                    ("Label artwork proof v3", "internal", "label_artwork"),
-                                    ("COA for lot 22", "customer", "coa_cert_doc_request"),
-                                    ("New purchase order 4512", "customer",
-                                     "customer_order_intake"),
-                                    ("Quote request", "customer", "quote_pricing"),
-                                    ("Weekly report", "internal", "reporting"),
-                                    ("Hello", "internal", "other_internal")):
-            with self.subTest(subject=subject):
-                self.assertEqual(wf.classify(subject, "", side), want)
-
+        """Every workflow the roster's rules and the autopilot table name is a known name, and a
+        message's workflow is the work type a model read for it (``operating.work_types``),
+        ``unclassified`` when it has none: never a keyword match on its words."""
+        from operating import autopilot_roster as roster
+        from operating import work_types
+        named = {f for rule in roster.RULES.values() for key in ("workflows", "not_workflows")
+                 for f in rule.get(key) or ()} | {f for fs in roster.ACTIVITY_RULES.values() for f in fs}
+        self.assertLessEqual(named | set(wf.load()["autopilot_workflow"].values()), set(wf.names()))
+        with work_types.use({"graph-mail://box/remit": "cash_remittance"}):
+            self.assertEqual(wf.classify("graph-mail://box/remit"), "cash_remittance")
+            self.assertEqual(wf.classify("graph-mail://box/Remittance advice"), "unclassified")
 
 if __name__ == "__main__":
     unittest.main()

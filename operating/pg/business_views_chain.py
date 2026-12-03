@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from collections import defaultdict
 from decimal import Decimal
 from typing import Iterator, Mapping, Sequence
 
 from operating.pg.business_views import (
-    PILOT_DOC, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
+    PILOT_DOC, Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
     name_linked, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal, view)
 from operating.pg.business_views_supply import (
     PO_PROPS, hold_of, product_things, supplier_things)
@@ -318,11 +319,177 @@ LOT_PRODUCT_LINK = "Lot.of_item"
 LOT_RECEIPT_LINK = "Lot.received_in"
 LOT_QC_RL_LINK = "Lot.qc_decided_receipt_line"
 RL_LOT_LINK = "ReceiptLine.received_lot"
+RL_PO_LINE_LINK = "ReceiptLine.receives_line"
+PO_LINE_PO_LINK = "PurchaseOrderLine.line_of"
+_LAB_YYDDD_RE = re.compile(r"^([12][0-9])(\d{3})(?:-|$)")
+_PKG_YYDDD_RE = re.compile(r"^([12][0-9])(\d{3})-(\d{1,2})$")
+_FM_PKG_LOT_BINDING = "portal.fm_receipt_packaging.lotnoqc"
+
+
+def _yyddd_date(raw: str | None, *, require_seq: bool = False, min_year: int = 2010,
+                max_date: dt.date | None = None) -> dt.date | None:
+    """Parse Petra's QC Julian receiving code (``YYDDD-N``, e.g. ``26330-5`` -> 2026-11-26)."""
+    val = _text(raw)
+    if not val:
+        return None
+    m = (_PKG_YYDDD_RE if require_seq else _LAB_YYDDD_RE).match(val)
+    if not m:
+        return None
+    year = 2000 + int(m.group(1))
+    doy = int(m.group(2))
+    if year < min_year or not (1 <= doy <= 366):
+        return None
+    try:
+        parsed = dt.date(year, 1, 1) + dt.timedelta(days=doy - 1)
+    except ValueError:
+        return None
+    if parsed.year != year or (max_date is not None and parsed > max_date):
+        return None
+    return parsed
+
+
+def _lot_key_number(thing: Thing) -> str | None:
+    for prop in ("lot_number", "lot_text"):
+        cell, _ = pick(thing, prop)
+        val = _text(cell.value) if cell is not None else None
+        if val is not None:
+            return val
+    return None
+
+
+def lot_things(rd: Reader) -> tuple[dict[str, Rec], list[Thing], dict[str, Thing]]:
+    """Every real lot once, collapsing duplicate ``Lot`` records that share ``(lot_number,
+    product)`` across multiple FileMaker receiving lines of the same supplier lot.
+    Memoised as ``"lots"`` so ``biz.lots`` and ``biz.receipt_lines.lot_handle`` share one
+    canonical lot handle."""
+    def make() -> tuple[dict[str, Rec], list[Thing], dict[str, Thing]]:
+        recs = rd.records("Lot", LOT_PROPS)
+        if not recs:
+            return {}, [], {}
+        raw_things = rd.clusters("Lot", recs)
+        products, pthings = product_things(rd)
+        of_item = rd.linked(LOT_PRODUCT_LINK, recs, products)
+        grouped: dict[tuple[str, str], list[Thing]] = defaultdict(list)
+        ungrouped: list[Thing] = []
+        for t in raw_things:
+            lnum = _lot_key_number(t)
+            prods = {pthings[c].rep.object_id
+                     for m in t.members for c, _lm in of_item.get(m.object_id, ())
+                     if c in pthings}
+            if lnum is not None and len(prods) == 1:
+                grouped[(lnum, next(iter(prods)))].append(t)
+            else:
+                ungrouped.append(t)
+        collapsed: list[Thing] = list(ungrouped)
+        for group in grouped.values():
+            if len(group) == 1:
+                collapsed.append(group[0])
+                continue
+            members_by_id: dict[str, Rec] = {}
+            link_marks: set[str] = set()
+            merged_by: set[str] = {"lot_item_key"}
+            for t in group:
+                for m in t.members:
+                    members_by_id.setdefault(m.object_id, m)
+                link_marks |= t.link_marks
+                merged_by |= t.merged_by
+            members = [members_by_id[k] for k in sorted(members_by_id)]
+            collapsed.append(Thing(members, link_marks, merged_by))
+        collapsed.sort(key=lambda t: t.rep.object_id)
+        by_id = {r.object_id: t for t in collapsed for r in t.members}
+        return recs, collapsed, by_id
+    return rd.memo("lots", make)
+
+
+def _qc_rank(status: str | None) -> int:
+    """Prefer active QC hold/quarantine > released > rejected > expired > finished > other."""
+    hold = hold_of(status)
+    if hold is True:
+        return 0
+    if hold is False:
+        return 1
+    word = (status or "").strip().lower()
+    if "reject" in word:
+        return 2
+    if "expir" in word:
+        return 3
+    if "finish" in word:
+        return 4
+    return 5
+
+
+def _pick_qc_status(thing: Thing) -> tuple[Cell | None, Rec | None]:
+    best: tuple[int, str, Cell, Rec] | None = None
+    for rec in thing.members:
+        cell = rec.cell("qc_status")
+        val = _text(cell.value) if cell is not None else None
+        if val is None or cell is None:
+            continue
+        cand = (_qc_rank(val), rec.object_id, cell, rec)
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return (best[2], best[3]) if best is not None else (None, None)
+
+
+def _pick_earliest_date(recs: Sequence[Rec], prop: str) -> tuple[dt.date | None, Cell | None, Rec | None]:
+    best: tuple[dt.date, str, Cell, Rec] | None = None
+    for rec in recs:
+        cell = rec.cell(prop)
+        val = to_date(cell.value) if cell is not None else None
+        if val is None or cell is None:
+            continue
+        cand = (val, rec.object_id, cell, rec)
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return (best[0], best[2], best[3]) if best is not None else (None, None, None)
+
+
+def _pick_receipt(
+    ends: Sequence[tuple[str, str]], rec_by_id: Mapping[str, Thing]
+) -> tuple[Thing | None, dt.date | None, set[str]]:
+    """Choose the earliest dated ``Receipt`` reachable via ``ends`` (or the unique undated
+    receipt when none is dated), returning ``(thing, received_date, link_marks)``."""
+    marks_by_rep: dict[str, set[str]] = defaultdict(set)
+    things_by_rep: dict[str, Thing] = {}
+    for oid, lmarks in ends:
+        rt = rec_by_id.get(oid)
+        if rt is not None:
+            rep_id = rt.rep.object_id
+            things_by_rep[rep_id] = rt
+            marks_by_rep[rep_id].add(lmarks)
+    if not things_by_rep:
+        return None, None, set()
+    dated: list[tuple[dt.date, str, Thing]] = []
+    for rep_id, rt in things_by_rep.items():
+        dcell, _ = pick(rt, "received_date")
+        rdate = to_date(dcell.value) if dcell is not None else None
+        if rdate is not None:
+            dated.append((rdate, rep_id, rt))
+    if dated:
+        dated.sort(key=lambda x: (x[0], x[1]))
+        rdate, rep_id, rt = dated[0]
+        return rt, rdate, marks_by_rep[rep_id]
+    if len(things_by_rep) == 1:
+        rep_id, rt = next(iter(things_by_rep.items()))
+        return rt, None, marks_by_rep[rep_id]
+    return None, None, set()
+
+
+def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
+    for lm in link_marks:
+        row.marks.add(lm)
+    row.add_thing(rec_thing)
+    row.values["receipt_handle"] = _rep_handle(rec_thing.rep)
+    fill(row, rec_thing, "received_date", "received_date", to_date)
+    if fill(row, rec_thing, "receipt_number", "sage_receipt_number") is None:
+        fill(row, rec_thing, "receipt_number", "bc_number")
 
 
 @view("lots", "Every received raw-material and packaging lot once (FileMaker QC lot records "
-      "joined by settled identity links), with its item, QC status (on_hold: QC holds or "
-      "quarantines it), expiry date, lab ID, and linked receipt.",
+      "joined by settled identity links and collapsed per (lot_number, item) across partial "
+      "deliveries), with its item, QC status (on_hold: QC holds or quarantines it), expiry "
+      "date, lab ID, and receipt date (from linked receipt, linked PO receipt, or Petra's "
+      "YYDDD-N QC receiving code).",
       [("lot_number", "text", "lot number (lot_number, else lot_text)"),
        ("product", "text", "item name (via Lot.of_item)"),
        ("item_code", "text", "item code"),
@@ -331,20 +498,20 @@ RL_LOT_LINK = "ReceiptLine.received_lot"
        ("on_hold", "boolean", "from qc_status: true when it says hold or quarantine, false "
         "when it says released, empty for any other word"),
        ("expiry_date", "date", "lot expiry date (Lot.expiry_date, else linked receipt line's)"),
-       ("received_date", "date", "receipt date (from linked receipt)"),
+       ("received_date", "date", "receipt date (from linked receipt, same-PO receipt, or "
+        "Petra's YYDDD-N QC receiving code)"),
        ("receipt_number", "text", "linked receipt number (Sage sage_receipt_number, else BC "
         "bc_number)"),
        ("lab_id", "text", "QC lab identifier (from linked receipt line)"),
        ("product_handle", "text", "handle of the linked item (join products on handle)"),
        ("receipt_handle", "text", "handle of the linked receipt (join receipts on handle)")],
-      reads=("Lot", "Product", "Receipt", "ReceiptLine"),
-      memos=("products",),
-      covers=False)   # keep Lot in generic records too so source measures keep working
+      reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder"),
+      memos=("products", "lots"),
+      covers=False, version=2)   # keep Lot in generic records too so source measures keep working
 def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    recs = rd.records("Lot", LOT_PROPS)
+    recs, collapsed_things, _ = lot_things(rd)
     if not recs:
         return
-    lot_things = rd.clusters("Lot", recs)
     products, pthings = product_things(rd)
     of_item = rd.linked(LOT_PRODUCT_LINK, recs, products)
 
@@ -352,9 +519,9 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rec_things = rd.clusters("Receipt", rec_recs)
     rec_by_id = {r.object_id: t for t in rec_things for r in t.members}
     received_in = rd.linked(LOT_RECEIPT_LINK, recs, rec_recs)
+    received_in_lead = rd.linked(LOT_RECEIPT_LINK, recs, rec_recs, ("lead",))
 
     rl_recs = rd.records("ReceiptLine", ("lab_id", "expiry_date"))
-    rl_by_id = {oid: Thing([r]) for oid, r in rl_recs.items()}
     qc_rl = rd.linked(LOT_QC_RL_LINK, recs, rl_recs)
     rl_to_lot = rd.linked(RL_LOT_LINK, rl_recs, recs)
     lot_from_rl: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -362,8 +529,33 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for lot_oid, lmarks in ends:
             lot_from_rl[lot_oid].append((rl_oid, lmarks))
     rl_to_rec = rd.linked(RECEIPT_LINE_LINK, rl_recs, rec_recs)
+    rl_to_rec_lead = rd.linked(RECEIPT_LINE_LINK, rl_recs, rec_recs, ("lead",))
 
-    for thing in lot_things:
+    # Same-PO receipt fallback (ReceiptLine -> PurchaseOrderLine -> PurchaseOrder <- Receipt)
+    pol_recs = rd.records("PurchaseOrderLine", ())
+    po_recs = rd.records("PurchaseOrder", ())
+    po_things = rd.clusters("PurchaseOrder", po_recs)
+    po_by_id = {r.object_id: t for t in po_things for r in t.members}
+    rl_to_pol = rd.linked(RL_PO_LINE_LINK, rl_recs, pol_recs) if pol_recs else {}
+    pol_to_po = rd.linked(PO_LINE_PO_LINK, pol_recs, po_recs) if (pol_recs and po_recs) else {}
+    rec_to_po = rd.linked(RECEIPT_PO_LINK, rec_recs, po_recs) if po_recs else {}
+    po_receipts: dict[str, list[tuple[Thing, dt.date, str]]] = defaultdict(list)
+    for rcpt_oid, ends in rec_to_po.items():
+        rt = rec_by_id.get(rcpt_oid)
+        if rt is None:
+            continue
+        dcell, _ = pick(rt, "received_date")
+        rdate = to_date(dcell.value) if dcell is not None else None
+        if rdate is None:
+            continue
+        for po_oid, lmarks in ends:
+            po_t = po_by_id.get(po_oid)
+            if po_t is not None:
+                po_receipts[po_t.rep.object_id].append((rt, rdate, lmarks))
+
+    max_lab_date = as_of + dt.timedelta(days=7)
+
+    for thing in collapsed_things:
         row = Row(thing)
         if fill(row, thing, "lot_number", "lot_number") is None:
             fill(row, thing, "lot_number", "lot_text")
@@ -379,41 +571,130 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.values["product_handle"] = None
             row.values["item_code"] = None
 
-        qc = fill(row, thing, "qc_status", "qc_status")
+        qc_cell, qc_rec = _pick_qc_status(thing)
+        qc = _text(qc_cell.value) if qc_cell is not None else None
+        row.read(qc_cell, "qc_status", qc, rec=qc_rec)
         row.values["on_hold"] = hold_of(qc)
         if "qc_status" in row.cites:
             row.cites["on_hold"] = row.cites["qc_status"]
             if "qc_status" in row.col_marks:
                 row.col_marks["on_hold"] = row.col_marks["qc_status"]
 
-        rl_ends = [e for m in thing.members for e in qc_rl.get(m.object_id, ())]
-        if not rl_ends:
-            rl_ends = [e for m in thing.members for e in lot_from_rl.get(m.object_id, ())]
-        rl_thing = _single_linked(row, rl_ends, rl_by_id)
+        # Collect all linked ReceiptLines across all member Lot records
+        rl_marks: dict[str, set[str]] = defaultdict(set)
+        for m in thing.members:
+            ends = qc_rl.get(m.object_id, ()) or lot_from_rl.get(m.object_id, ())
+            for rl_oid, lm in ends:
+                if rl_oid in rl_recs:
+                    rl_marks[rl_oid].add(lm)
+        rl_oids = sorted(rl_marks)
+        rl_list = [rl_recs[oid] for oid in rl_oids]
 
-        if fill(row, thing, "expiry_date", "expiry_date", to_date) is None and rl_thing is not None:
-            fill(row, rl_thing, "expiry_date", "expiry_date", to_date)
+        # Expiry date: earliest on Lot members, else earliest on linked ReceiptLines
+        exp_val, exp_cell, exp_rec = _pick_earliest_date(thing.members, "expiry_date")
+        if exp_val is not None and exp_cell is not None:
+            row.read(exp_cell, "expiry_date", exp_val, rec=exp_rec)
         else:
-            row.values.setdefault("expiry_date", None)
+            rl_exp, rl_ecell, rl_erec = _pick_earliest_date(rl_list, "expiry_date")
+            if rl_exp is not None and rl_ecell is not None and rl_erec is not None:
+                row.add_thing(Thing([rl_erec]))
+                for lm in rl_marks[rl_erec.object_id]:
+                    row.marks.add(lm)
+                row.read(rl_ecell, "expiry_date", rl_exp, rec=rl_erec)
+            else:
+                row.values["expiry_date"] = None
 
-        if rl_thing is not None:
-            fill(row, rl_thing, "lab_id", "lab_id")
+        # Lab ID: prefer a YYDDD-dated lab_id when multiple receipt lines exist
+        lab_best: tuple[int, str, Cell, Rec] | None = None
+        for rl_rec in rl_list:
+            lcell = rl_rec.cell("lab_id")
+            lval = _text(lcell.value) if lcell is not None else None
+            if lval is None or lcell is None:
+                continue
+            rank = 0 if _yyddd_date(lval, max_date=max_lab_date) is not None else 1
+            cand = (rank, rl_rec.object_id, lcell, rl_rec)
+            if lab_best is None or cand[:2] < lab_best[:2]:
+                lab_best = cand
+        if lab_best is not None:
+            _, _, lcell, lrec = lab_best
+            row.add_thing(Thing([lrec]))
+            for lm in rl_marks[lrec.object_id]:
+                row.marks.add(lm)
+            row.read(lcell, "lab_id", _text(lcell.value), rec=lrec)
         else:
             row.values["lab_id"] = None
 
-        rec_ends = [e for m in thing.members for e in received_in.get(m.object_id, ())]
-        if not rec_ends and rl_thing is not None:
-            rec_ends = [e for m in rl_thing.members for e in rl_to_rec.get(m.object_id, ())]
-        rec_thing = _single_linked(row, rec_ends, rec_by_id)
+        # Receipt & received_date: Tier 1 solid direct -> Tier 2 lead FM receipt ->
+        # Tier 3 same-PO single-date receipt -> Tier 4 Petra YYDDD-N QC receiving code.
+        row.values["receipt_handle"] = None
+        row.values["received_date"] = None
+        row.values["receipt_number"] = None
+
+        solid_ends = [e for m in thing.members for e in received_in.get(m.object_id, ())]
+        for rl_oid in rl_oids:
+            solid_ends.extend(rl_to_rec.get(rl_oid, ()))
+        rec_thing, rec_date, rec_lmarks = _pick_receipt(solid_ends, rec_by_id)
         if rec_thing is not None:
-            row.values["receipt_handle"] = _rep_handle(rec_thing.rep)
-            fill(row, rec_thing, "received_date", "received_date", to_date)
-            if fill(row, rec_thing, "receipt_number", "sage_receipt_number") is None:
-                fill(row, rec_thing, "receipt_number", "bc_number")
-        else:
-            row.values["receipt_handle"] = None
-            row.values["received_date"] = None
-            row.values["receipt_number"] = None
+            _fill_receipt(row, rec_thing, rec_lmarks)
+
+        if row.values.get("received_date") is None:
+            lead_ends = [e for m in thing.members for e in received_in_lead.get(m.object_id, ())]
+            for rl_oid in rl_oids:
+                lead_ends.extend(rl_to_rec_lead.get(rl_oid, ()))
+            lead_thing, lead_date, lead_lmarks = _pick_receipt(lead_ends, rec_by_id)
+            if lead_thing is not None and lead_date is not None:
+                _fill_receipt(row, lead_thing, lead_lmarks)
+
+        if row.values.get("received_date") is None and po_receipts:
+            po_cands: list[tuple[Thing, dt.date, set[str]]] = []
+            for rl_oid in rl_oids:
+                for pol_oid, m1 in rl_to_pol.get(rl_oid, ()):
+                    for po_oid, m2 in pol_to_po.get(pol_oid, ()):
+                        po_t = po_by_id.get(po_oid)
+                        if po_t is None:
+                            continue
+                        for rt, rdate, m3 in po_receipts.get(po_t.rep.object_id, ()):
+                            po_cands.append((rt, rdate, rl_marks[rl_oid] | {m1, m2, m3}))
+            distinct_dates = {rdate for _rt, rdate, _ms in po_cands}
+            if len(distinct_dates) == 1:
+                po_cands.sort(key=lambda x: x[0].rep.object_id)
+                rt, _rdate, ms = po_cands[0]
+                _fill_receipt(row, rt, ms)
+
+        if row.values.get("received_date") is None:
+            best_lab: tuple[dt.date, str, Cell, Rec] | None = None
+            for rl_rec in rl_list:
+                lcell = rl_rec.cell("lab_id")
+                ldate = _yyddd_date(lcell.value if lcell is not None else None,
+                                    max_date=max_lab_date)
+                if ldate is not None and lcell is not None:
+                    cand = (ldate, rl_rec.object_id, lcell, rl_rec)
+                    if best_lab is None or cand[:2] < best_lab[:2]:
+                        best_lab = cand
+            if best_lab is not None:
+                ldate, _, lcell, lrec = best_lab
+                row.add_thing(Thing([lrec]))
+                for lm in rl_marks[lrec.object_id]:
+                    row.marks.add(lm)
+                row.read(lcell, "received_date", ldate, rec=lrec)
+            else:
+                best_pkg: tuple[dt.date, str, Cell, Rec] | None = None
+                for m in thing.members:
+                    if m.binding != _FM_PKG_LOT_BINDING:
+                        continue
+                    for prop in ("lot_number", "lot_text"):
+                        pcell = m.cell(prop)
+                        pdate = _yyddd_date(pcell.value if pcell is not None else None,
+                                            require_seq=True, min_year=2015,
+                                            max_date=max_lab_date)
+                        if pdate is not None and pcell is not None:
+                            cand = (pdate, m.object_id, pcell, m)
+                            if best_pkg is None or cand[:2] < best_pkg[:2]:
+                                best_pkg = cand
+                            break
+                if best_pkg is not None:
+                    pdate, _, pcell, prec = best_pkg
+                    row.read(pcell, "received_date", pdate, rec=prec)
 
         yield row
 

@@ -30,6 +30,7 @@ class FakeLog:
         self.job_rows: list[dict] = []
         self.routines: list[dict] = []
         self.missing_wf = missing_wf
+        self.commits = 0
         self._out: list = []
 
     def connection(self):
@@ -42,7 +43,7 @@ class FakeLog:
         return False
 
     def commit(self):
-        pass
+        self.commits += 1
 
     def execute(self, sql, params=()):
         s = " ".join(sql.split())
@@ -231,6 +232,8 @@ class WorkflowRoutes(unittest.TestCase):
         self.assertEqual(c.post(f"/api/assist/workflows/{wid}/resume").status_code, 409)
         self.assertEqual(c.post(f"/api/assist/workflows/{wid}/run").status_code, 409)
         self.assertEqual(self.bc.calls, [])
+        # Every write route (create, pause, resume, run, stop) commits in the API route layer (AL2).
+        self.assertEqual(self.log.commits, 5)
 
     def test_templates_exclude_mc_approvals_and_pass_copy_rules(self):
         from operating import copy_gate

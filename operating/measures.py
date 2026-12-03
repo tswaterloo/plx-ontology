@@ -68,6 +68,29 @@ def parameters_of(m: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [p for p in m.get("parameters") or () if isinstance(p, Mapping)]
 
 
+def governed_exclusions(view: str, columns: Sequence[str]) -> list[dict[str, Any]]:
+    """The rows the measures over ``view`` leave out unless the reader counts them in: one
+    entry per stated exclusion that is off by default (its ``excludes_where``), with what it
+    says, the measures it governs and the view's ``columns`` its condition names. The one
+    place a read written by hand learns the measures' rule (HARD20 h18, 12-03: a raw sum
+    over sales_invoice_lines counted the BC pilot invoices ``revenue`` leaves out), so a
+    count or total by hand and the measure agree, or say why not."""
+    out: dict[str, dict[str, Any]] = {}
+    for mid, m in measures().items():
+        if m.get("view") != view:
+            continue
+        for p in parameters_of(m):
+            cond = str(p.get("excludes_where") or "").strip()
+            if not cond or p.get("default", False):
+                continue
+            entry = out.setdefault(cond, {
+                "leaves_out": cond, "says": str(p.get("says") or ""), "measures": [],
+                "columns": [c for c in columns
+                            if re.search(rf"(?<![\w.]){re.escape(c)}(?!\w)", cond)]})
+            entry["measures"].append(mid)
+    return list(out.values())
+
+
 def effective_where(m: Mapping[str, Any], on: Mapping[str, Any] = {},
                     only: Optional[str] = None) -> str:
     """The rows the measure counts: its ``where`` and, for each parameter not switched on
@@ -933,6 +956,17 @@ def excluded_statements(name: str, days: Any = None, period: Any = None, filter:
     return out
 
 
+def excluded_records(name: str, parameter: str, days: Any = None, period: Any = None,
+                     filter: Any = None, parameters: Any = None) -> str:
+    """The statement listing each row ``parameter`` leaves out of measure ``name`` (same
+    view, conditions, period and filter as its ``excluded_statements`` count): the records
+    a reader names beside the figure."""
+    on = parameters if isinstance(parameters, Mapping) else {}
+    _sql, entry = statement(name, None, days, False, period, None, filter, False,
+                            parameters=on, excluded=parameter, unchecked=True)
+    return str(entry["records_sql"])
+
+
 def excluded_of(p: Mapping[str, Any], columns: Sequence[str], rows: Sequence[Sequence[Any]]
                 ) -> dict[str, Any]:
     """An ``excluded_statements`` read as said beside the figure: {parameter, says, n,
@@ -968,6 +1002,7 @@ def statement(name: Any, by: Any = None, days: Any = None,
     (``fill_contract``: ``requires``) is refused as ``not_measurable`` with the fills, never
     answered with a thin number; ``unchecked`` (Insights drawing that refusal as its tile)
     builds the statement anyway."""
+    records_sql: Optional[str] = None
     if not isinstance(name, str):
         raise _bad("measure names one entry of the catalogue")
     if not isinstance(compare, bool) or not isinstance(unusual, bool) \
@@ -1250,11 +1285,18 @@ def statement(name: Any, by: Any = None, days: Any = None,
                    f"{part}, 0), 1) AS share_pct FROM p ORDER BY value DESC NULLS LAST")
         else:
             sql = body + (f" ORDER BY {', '.join(names)}" if names else "")
+        if excluded is not None:
+            # the rows one parameter leaves out, each one (h19 12-03: "2 pilot POs left
+            # out" said without naming the two oldest late POs): same view, conditions and
+            # period as the excluded count
+            records_sql = f"SELECT * FROM {view}" + (f" WHERE {' AND '.join(where)}"
+                                                      if where else "")
         period = ((f"{period} ({_said(named)})" if named else f"last {n} days")
                   + f" by {m['date']}" + (f", per {by}" if trend else "")
                   if dated else "now (a snapshot)") + (
                       "; the first and last are partial" if trend and not named else "")
-    return sql, {"id": name, "name": m["name"], "kind": "measure",
+    extra = {"records_sql": records_sql} if records_sql is not None else {}
+    return sql, {**extra, "id": name, "name": m["name"], "kind": "measure",
                  "definition": m["definition"], "owner": m["owner"], "version": version(m),
                  "defined_on": defined_on(m),
                  "unit": m["unit"],

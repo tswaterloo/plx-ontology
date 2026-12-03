@@ -1372,7 +1372,8 @@ def build(inbox: Mapping[str, Any], *, routing: Routing, hidden: Mapping[str, in
                 "today": today_line({"status": "unavailable"})}
     run_at = inbox.get("run_at") if isinstance(inbox.get("run_at"), str) else None
     from operating.pg.alerts import is_filtered_reply_alert
-    as_of_ref = inbox.get("as_of") or run_at
+    det_runs = [v for v in (inbox.get("detector_run_at") or {}).values() if isinstance(v, str) and v]
+    as_of_ref = inbox.get("as_of") or run_at or (max(det_runs) if det_runs else None)
     visible: list[Item] = []
     for n, gap in enumerate(inbox.get("gaps") or ()):
         if gap.get("state", "open") not in ("open", "acknowledged"):

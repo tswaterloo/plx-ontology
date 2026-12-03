@@ -746,8 +746,9 @@ def draft(to: str, subject: str, parts: Sequence[str], facts: Mapping[str, Any],
         return None
     if lead:
         body = body.replace(lead[0] + "\n", lead[0] + "\n\n", 1)
-    if subject and not re.match(r"^\s*re\s*:", subject, re.I) and in_reply_to:
-        subject = "RE: " + subject
+    from .assist_plan_hygiene import clean_draft_subject
+    if subject:
+        subject = clean_draft_subject(subject, is_reply=bool(in_reply_to))
     more = [a for a in (others or {}).get("to") or () if isinstance(a, str) and "@" in a
             and a.lower() != to.lower()]
     copied = [a for a in (others or {}).get("cc") or () if isinstance(a, str) and "@" in a

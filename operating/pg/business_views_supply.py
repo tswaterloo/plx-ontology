@@ -151,6 +151,8 @@ BATCH_PROPS = ("batch_code", "lot_number", "batch_number", "status", "quality_st
                "produced_quantity", "production_line", "po_number", "order_list", "tested_by",
                "checked_by", "qc_ph_24h", "qc_viscosity_24h", "qc_tpc_yeast")
 BATCH_PRODUCT_LINK = "Batch.makes_bulk"
+BATCH_SCHEDULE_LINKS = ("BatchSchedule.for_batch", "BatchSchedule.for_batch_record")
+BATCH_SCHEDULE_PRODUCT_LINK = "BatchSchedule.for_bulk_product"
 QC_COLS = (("qc_ph_24h", "pH after 24 h"), ("qc_viscosity_24h", "viscosity after 24 h"),
            ("qc_tpc_yeast", "total plate count / yeast and mould result"))
 
@@ -190,18 +192,52 @@ def hold_of(status: str | None) -> bool | None:
        ("order_list", "text", "sales orders linked to this batch"),
        *((c, "text", d) for c, d in QC_COLS),
        ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it")],
-      reads=("Batch", "Product"), memos=("products",))
+      reads=("Batch", "BatchSchedule", "Product"), memos=("products",), version=2)
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Batch", BATCH_PROPS)
     products, pthings = product_things(rd)
     makes = rd.linked(BATCH_PRODUCT_LINK, recs, products)
+    sched_recs = rd.records("BatchSchedule", ())
+    sched_to_prod = rd.linked(BATCH_SCHEDULE_PRODUCT_LINK, sched_recs, products) if sched_recs else {}
+    batch_scheds: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    if sched_recs:
+        for link_type in BATCH_SCHEDULE_LINKS:
+            for sched_oid, ends in rd.linked(link_type, sched_recs, recs).items():
+                if sched_oid not in sched_to_prod:
+                    continue
+                for batch_oid, bmarks in ends:
+                    batch_scheds[batch_oid].append((sched_oid, bmarks))
     for thing in rd.clusters("Batch", recs):
         row = Row(thing)
         if fill(row, thing, "batch_code", "batch_code") is None:
             fill(row, thing, "batch_code", "batch_number")
         fill(row, thing, "lot_number", "lot_number")
-        product = name_linked(row, [e for r in thing.members for e in makes.get(r.object_id, ())],
-                              pthings, "product")
+        all_ends = [e for r in thing.members for e in makes.get(r.object_id, ())]
+        # FileMaker (portal.fm_batch) is the system of record for bulk formulas: when an old
+        # Portal ETL copy (portal.app_batch_record) links to an unmerged or wrong stub product,
+        # the FileMaker batch's makes_bulk link still identifies the bulk product.
+        fm_ends = [e for r in thing.members if r.binding == "portal.fm_batch"
+                   for e in makes.get(r.object_id, ())]
+        product = name_linked(row, all_ends, pthings, "product", of_record=fm_ends)
+        if product is None and batch_scheds:
+            sched_links = [e for r in thing.members for e in batch_scheds.get(r.object_id, ())]
+            prod_ends: list[tuple[str, str]] = []
+            used_scheds: list[Rec] = []
+            used_bmarks: list[str] = []
+            for sched_oid, bmarks in sched_links:
+                pends = sched_to_prod.get(sched_oid, ())
+                if pends:
+                    used_scheds.append(sched_recs[sched_oid])
+                    used_bmarks.append(bmarks)
+                    prod_ends.extend(pends)
+            product = name_linked(row, prod_ends, pthings, "product")
+            if product is not None:
+                for srec in used_scheds:
+                    row.add_thing(Thing([srec]))
+                    row.read_record(srec.object_id, "*")
+                    row.marks.update(srec.handles.values())
+                for bmarks in used_bmarks:
+                    row.marks.add(bmarks)
         prod_uom = None
         if product is not None:
             if fill(row, product, "item_code", "code") is None:
@@ -401,10 +437,10 @@ def supplier_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
     return rd.memo("suppliers", make)
 
 
-PO_PROPS = ("po_number", "fm_po_number", "sage_po_number", "order_date", "expected_date",
-            "vendor_number", "vendor_name", "currency", "total_cost", "purchaser_code",
-            "requisitioner", "incoterms", "tracking_number", "status", "fm_status",
-            "bc_status", "sage_is_complete", "fm_created_at")
+PO_PROPS = ("po_number", "fm_po_number", "sage_po_number", "fm_generated_po_id", "order_date",
+            "expected_date", "vendor_number", "vendor_name", "currency", "total_cost",
+            "purchaser_code", "requisitioner", "incoterms", "tracking_number", "status",
+            "fm_status", "bc_status", "sage_is_complete", "fm_created_at")
 PO_LINE_PROPS = ("ordered_quantity", "received_quantity", "invoiced_quantity", "unit_price",
                  "line_total", "bc_direct_unit_cost", "bc_amount_excluding_tax", "fm_item_cost",
                  "uom", "description", "item_code", "bc_expected_receipt_date", "line_type")
@@ -478,11 +514,14 @@ def purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
 # step, of an ``ok`` reading, with the first copy of its message (handle sort) as its
 # citation. ``po`` is the business row's handle the message was read against.
 MAIL_ETA_SQL = (
-    "SELECT ev.item->>'po', ev.item->>'kind', ev.item->>'date', p.said_at, h.handle, "
+    "SELECT ev.item->>'po', ev.item->>'kind', ev.item->>'date', p.said_at, e.handle, "
     "e.object_ids[1], coalesce(ev.item->>'eta_means', '') "
     "FROM assist.po_events p CROSS JOIN LATERAL jsonb_array_elements(p.events) ev(item) "
-    "CROSS JOIN LATERAL (SELECT min(u) AS handle FROM unnest(p.handles) u) h "
-    "JOIN biz.emails e ON e.handle = h.handle "
+    "CROSS JOIN LATERAL ("
+    "SELECT e.handle, e.object_ids FROM biz.emails e "
+    "WHERE e.handle = ANY(p.handles) OR e.message_id = p.message_key "
+    "ORDER BY (e.handle = ANY(p.handles)) DESC, e.handle LIMIT 1"
+    ") e "
     "WHERE p.status = 'ok' AND (ev.item->>'kind' = 'delivered' OR ev.item->>'kind' = 'eta' "
     "AND ev.item->>'date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$')")
 
@@ -676,9 +715,9 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
             cols.update(dict.fromkeys(("verdict", "verdict_reason"), promised))
         arrived = [i for po in found for m in dict.fromkeys((*po.members, *po.date_twins))
                    for i in delivered.get(m, ())]
-        if arrived and verdict in (po_status.LATE, po_status.AT_RISK):
+        if arrived and chosen.status.cls == po_status.OPEN:
             # its mail says the goods arrived: no late order, a receipt not posted (the
-            # verdict is read from those messages too)
+            # verdict is read from those messages too), whatever its date
             verdict, reason, days = po_status.UNKNOWN, "delivered_no_receipt", None
             _read_also(cols, ("verdict", "verdict_reason", "days_late"), arrived)
         gone = [i for po in found for m in dict.fromkeys((*po.members, *po.date_twins))
@@ -944,21 +983,66 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "system's, a BC posting's only when no other copy holds lines)"),
        ("as_of", "date", "the day the verdict was computed"),
        ("pilot", "boolean", "true: a Business Central pilot order, held in BC and issued by "
-        "no other system (every other copy, if any, a never-sent draft): BC's test and "
-        "migration orders. Left out of late lists, alerts and purchase measures unless "
-        "asked for (filter on pilot)"),
+        "no other system (every other copy, if any, a never-sent draft); whether one is a "
+        "test is what its records say, never this flag. Left out of late lists, alerts and "
+        "purchase measures unless asked for (filter on pilot)"),
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier"),
-      memos=("suppliers", "purchase_orders"), version=4)
+             "Supplier", "RelSilverPurchaseOrders", "Receipt"),
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=5)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    found = {r.object_id: r for p in model["orders"].values() for r in p.thing.members}
-    ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
-    lines, held = _held_lines(rd, model)
+    ordered_from, num_fallbacks, lines, held = _po_shared(rd, model, suppliers)
     for top, po in model["orders"].items():
-        yield _po_row(po, things, ordered_from, as_of, lines, held)
+        yield _po_row(po, things, ordered_from, as_of, lines, held, num_fallbacks=num_fallbacks)
+
+
+def _po_shared(
+    rd: Reader, model: Mapping[str, Any], suppliers: Mapping[str, Rec]
+) -> tuple[dict[str, list[tuple[str, str]]],
+           tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]],
+           dict[str, Rec], Counter]:
+    """Shared PO links, fallback numbers and held lines memoised across ``purchase_orders``
+    and ``purchase_order_lines`` when co-located."""
+    def make():
+        found = {r.object_id: r for p in model["orders"].values() for r in p.thing.members}
+        ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
+        num_fallbacks = _po_number_fallbacks(rd, found)
+        lines, held = _held_lines(rd, model)
+        return ordered_from, num_fallbacks, lines, held
+    return rd.memo("purchase_orders_shared", make)
+
+
+_SILVER_ID_RE = re.compile(r'"id"\s*:\s*"?(\d+)"?')
+
+
+def _po_number_fallbacks(
+    rd: Reader, found: Mapping[str, Rec]
+) -> tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]]:
+    """Fallback PO numbers for orders whose header copy omitted ``po_number`` /
+    ``fm_po_number`` / ``sage_po_number``: (1) FileMaker bulk POs (e.g. ``PO#B1237``) held on
+    ``RelSilverPurchaseOrders`` by ``fm_generated_po_id``, and (2) Sage POs with suffix
+    numbers (e.g. ``PO10000022-USD``) held on linked ``Receipt.po_reference``."""
+    silver_by_id: dict[str, Rec] = {}
+    for oid, rec in rd.records("RelSilverPurchaseOrders", ("po_number",)).items():
+        cell = rec.cell("po_number")
+        if cell is None or not _text(cell.value):
+            continue
+        m = _SILVER_ID_RE.search(oid)
+        if m:
+            silver_by_id[m.group(1)] = rec
+    rcpts = rd.records("Receipt", ("po_reference",))
+    receipts_by_po: dict[str, list[tuple[Rec, str]]] = defaultdict(list)
+    if rcpts:
+        for rcpt_oid, ends in rd.linked("Receipt.receives", rcpts, found).items():
+            rec = rcpts[rcpt_oid]
+            cell = rec.cell("po_reference")
+            if cell is None or not _text(cell.value):
+                continue
+            for po_oid, lmarks in ends:
+                receipts_by_po[po_oid].append((rec, lmarks))
+    return silver_by_id, receipts_by_po
 
 
 def _held_lines(rd: Reader, model: Mapping[str, Any]) -> tuple[dict[str, Rec], Counter]:
@@ -1018,7 +1102,9 @@ def _lines_total(row: Row, po: Purchase, lines: Mapping[str, Rec], held: Counter
 
 
 def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str, list],
-            as_of: dt.date, lines: Mapping[str, Rec], held: Counter) -> Row:
+            as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
+            num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None
+            ) -> Row:
     thing = po.thing
     row = Row(thing)
     row.marks |= po.marks
@@ -1034,6 +1120,34 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     for prop in ("fm_po_number", "sage_po_number"):
         if fill(row, numbered, "supplier_po_number", prop) is not None:
             break
+    if (row.values.get("po_number") is None and row.values.get("supplier_po_number") is None
+            and num_fallbacks is not None):
+        silver_by_id, receipts_by_po = num_fallbacks
+        fmid_cell, _ = pick(numbered, "fm_generated_po_id")
+        fmid = _text(fmid_cell.value) if fmid_cell is not None else None
+        srec = silver_by_id.get(fmid) if fmid else None
+        if srec is not None:
+            scell = srec.cell("po_number")
+            sval = _text(scell.value) if scell is not None else None
+            if sval is not None:
+                row.add_thing(Thing([srec]))
+                row.read(scell, "po_number", sval, rec=srec)
+                row.read(scell, "supplier_po_number", sval, rec=srec)
+        if row.values.get("po_number") is None:
+            r_pairs = [pair for m in numbered.members for pair in receipts_by_po.get(m.object_id, ())]
+            distinct: dict[str, tuple[Rec, Any]] = {}
+            for rrec, _lm in r_pairs:
+                rcell = rrec.cell("po_reference")
+                rval = _text(rcell.value) if rcell is not None else None
+                if rval is not None:
+                    distinct.setdefault(rval, (rrec, rcell))
+            if len(distinct) == 1:
+                rval, (rrec, rcell) = next(iter(distinct.items()))
+                for rec_used, lm in r_pairs:
+                    row.add_thing(Thing([rec_used]))
+                    row.marks.add(lm)
+                row.read(rcell, "po_number", rval, rec=rrec)
+                row.read(rcell, "supplier_po_number", rval, rec=rrec)
     sup = party_handle(row, "supplier", name_linked(
         row, [e for r in thing.members for e in ordered_from.get(r.object_id, ())],
         things, "supplier"))
@@ -1119,20 +1233,18 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier", "Product"),
-      memos=("suppliers", "purchase_orders", "products"), version=4)
+             "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=5)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    found = {r.object_id: r for p in model["orders"].values() for r in p.thing.members}
-    ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
-    lines, held = _held_lines(rd, model)
+    ordered_from, num_fallbacks, lines, held = _po_shared(rd, model, suppliers)
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
     for top, po in model["orders"].items():
         if not po.lines:
             continue
-        head = _po_row(po, things, ordered_from, as_of, lines, held)
+        head = _po_row(po, things, ordered_from, as_of, lines, held, num_fallbacks=num_fallbacks)
         carrier = _carrier(po, lines)
         for ln, link_marks in po.lines:
             rec = lines.get(ln)
@@ -1179,8 +1291,8 @@ VENDOR_SUPPLIER_LINKS = ("RelSageApVendor.portal_supplier_by_sage_id",
                          "RelSageApVendor.portal_supplier", "RelSageApVendor.bc_vendor")
 # Sage AP's due date is ``dateinvcdu`` (APOBL; AR's ARODOC field is ``datedue``, which AP
 # rows do not hold: 0 of 73,437 live on 11-21, every AP due date and aging was empty)
-AP_PROPS = ("idinvc", "idvend", "txttrxtype", "dateinvc", "dateinvcdu", "datedue", "amtduetc",
-            "amtinvctc", "codecurn", "swpaid", "idponbr", "descinvc")
+AP_PROPS = ("idinvc", "sage_pk", "idvend", "txttrxtype", "dateinvc", "dateinvcdu", "datedue",
+            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idponbr", "descinvc")
 SAGE_AP_DOC = {"1": "invoice", "2": "debit note", "3": "credit note", "4": "interest",
                "5": "unapplied cash", "10": "prepayment", "11": "payment"}
 AP_DOC_TYPE_DOC = doc_type_doc(SAGE_AP_DOC, "payments, prepayments, unapplied cash and "
@@ -1228,7 +1340,13 @@ def _ap_row(rd: Reader, rec: Rec, vendors: Mapping[str, Thing],
     thing = Thing([rec])
     row = Row(thing)
     fill(row, thing, "supplier_code", "idvend")
-    fill(row, thing, "document_number", "idinvc")
+    if fill(row, thing, "document_number", "idinvc") is None:
+        pk_cell, pk_rec = pick(thing, "sage_pk")
+        raw_pk = _text(pk_cell.value) if pk_cell is not None else None
+        if raw_pk and "|" in raw_pk:
+            doc_num = raw_pk.split("|", 1)[1].strip() or None
+            if doc_num is not None:
+                row.read(pk_cell, "document_number", doc_num, rec=pk_rec)
     kind, krec = pick(thing, "txttrxtype")
     row.read(kind, "document_type", SAGE_AP_DOC.get(_text(kind.value) or "", "other")
              if kind else None, rec=krec)
@@ -1289,6 +1407,19 @@ VENDOR_GROUP_DOC = ("the Sage AP vendor group of the document's vendor (idgrp: D
                     "payroll. The trade / non-trade split is payee_class")
 
 
+def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
+                                      dict[str, list[tuple[str, str]]]]:
+    """All held Sage AP documents, AP vendors and AP->Vendor links, memoised under
+    ``'ap_open'`` so ``supplier_invoices`` and ``supplier_balances`` scan
+    ``RelSageApOpenDocument`` once when co-located."""
+    def make() -> tuple[dict[str, Rec], dict[str, Thing], dict[str, list[tuple[str, str]]]]:
+        docs = rd.records(AP_OPEN, AP_PROPS)
+        vendors = _ap_vendors(rd)
+        owner = rd.linked(f"{AP_OPEN}.vendor", docs, vendors)
+        return docs, vendors, owner
+    return rd.memo("ap_open", make)
+
+
 @view("supplier_invoices", "Every supplier document once: Sage AP documents of every kind "
       "(invoices, debit and credit notes, interest, prepayments, payments; paid or not: "
       "document_type tells them apart, an invoice count is document_type = 'invoice') and "
@@ -1311,11 +1442,9 @@ VENDOR_GROUP_DOC = ("the Sage AP vendor group of the document's vendor (idgrp: D
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
       reads=(AP_OPEN, "RelSageApVendor", "PurchaseInvoice", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart"), version=2)
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=3)
 def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs = rd.records(AP_OPEN, AP_PROPS)
-    vendors = _ap_vendors(rd)
-    owner = rd.linked(f"{AP_OPEN}.vendor", docs, vendors)
+    docs, vendors, owner = ap_open_docs(rd)
     for oid in sorted(docs):
         rec = docs[oid]
         row = _ap_row(rd, rec, vendors, owner, as_of)
@@ -1376,11 +1505,9 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
       reads=(AP_OPEN, "RelSageApVendor", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart"), covers=False, version=2)   # the open documents only
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=3)   # the open documents only
 def _supplier_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs = rd.records(AP_OPEN, AP_PROPS)
-    vendors = _ap_vendors(rd)
-    owner = rd.linked(f"{AP_OPEN}.vendor", docs, vendors)
+    docs, vendors, owner = ap_open_docs(rd)
     for oid in sorted(docs):
         rec = docs[oid]
         paid = rec.cell("swpaid")

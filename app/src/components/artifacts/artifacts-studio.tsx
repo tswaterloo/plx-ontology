@@ -247,31 +247,82 @@ export function buildCreationPrompt(
   return base;
 }
 
-/** Clean deliverable titles so raw questions ending in "?" read as crisp artifact titles. */
+function stripDanglingDelimiters(text: string): string {
+  let out = text.trim();
+  const quoteCount = (out.match(/"/g) ?? []).length;
+  if (quoteCount % 2 === 1) {
+    out = out.replace(/\s*\(\s*"[^"]*$/, "").replace(/"[^"]*$/, "").trim() || out.replace(/"/g, "").trim();
+  }
+  const openParens = (out.match(/\(/g) ?? []).length;
+  const closeParens = (out.match(/\)/g) ?? []).length;
+  if (openParens > closeParens) {
+    out = out.replace(/\s*\([^()]*$/, "").trim() || out.replace(/\(/g, "").trim();
+  }
+  return out.replace(/[,;:\-]+$/, "").trim();
+}
+
+function capDeliverableTitle(text: string, maxChars = 76): string {
+  const clean = stripDanglingDelimiters(text);
+  if (clean.length <= maxChars) return clean;
+  // Prefer a clean first sentence when it fits comfortably in the card title
+  const sent = clean.search(/[.!?]\s+/);
+  if (sent >= 24 && sent <= maxChars) {
+    return stripDanglingDelimiters(clean.slice(0, sent));
+  }
+  const slice = clean.slice(0, maxChars);
+  const cut = slice.lastIndexOf(" ");
+  let clipped = (cut >= 32 ? slice.slice(0, cut) : slice).replace(/["'“”.,;:\-?!]+$/, "").trim();
+  clipped = stripDanglingDelimiters(clipped);
+  // Trim trailing dangling prepositions/articles/bare record prefixes
+  const words = clipped.split(/\s+/).filter(Boolean);
+  while (
+    words.length > 2 &&
+    /^(?:for|on|of|with|to|about|from|by|in|at|the|a|an|and|or|po|so|lot|batch)$/i.test(words[words.length - 1])
+  ) {
+    words.pop();
+  }
+  return words.join(" ").replace(/[,;:\-]+$/, "").trim() || clipped;
+}
+
+/** Clean deliverable titles so raw questions ending in "?" or long Assist job summaries read as crisp card titles. */
 export function formatDeliverableTitle(raw: string, keepQuestion = false): string {
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (!collapsed) return "Untitled deliverable";
-  if (keepQuestion) return collapsed;
-  return collapsed.replace(/\?+$/, "").trim() || collapsed;
+  const base = keepQuestion ? collapsed : collapsed.replace(/\?+$/, "").trim() || collapsed;
+  return capDeliverableTitle(base, 84);
 }
 
 const STUDIO_PROMPT_PREFIX_RE =
   /^(?:Build an Excel spreadsheet \(\.xlsx\) with formulas for |Create a formatted Word document \(\.docx\) for |Create a PowerPoint presentation \(\.pptx\) summarizing |Create an interactive chart and breakdown of |Create a structured deliverable for )/i;
 
-/** Clean a deliverable Ask chat title without chopping mid-quote; prefer explicit filenames when present. */
+const MEETING_BRIEF_PROMPT_RE =
+  /^prepare\s+a\s+meeting\s+brief\s+for\s+["'“”]?([^"'“”\n]+?)["'“”]?(?:\s*\([^)]*\))?(?:\s+(?:with|covering|about|including|for)\b.*)?$/i;
+
+const CHART_REF_PROMPT_RE =
+  /^(?:for|about)\s+the\s+(?:insights?\s+)?chart\s+["'“”]([^"'“”]+)["'“”]/i;
+
+const DANGLING_CLEAN_TAIL_RE =
+  /\b(?:for|on|of|with|to|about|from|by|in|at|the|a|an|and|or|po|so|lot|batch|order|invoice)$/i;
+
+/** Clean a deliverable Ask chat title without chopping mid-quote or mid-record-id; prefer explicit filenames when present. */
 export function formatDeliverableChatTitle(raw: string, named: boolean): string {
   const collapsed = (raw || "").replace(/\s+/g, " ").trim();
   if (!collapsed) return "Untitled deliverable";
-  const stripUnmatchedQuote = (text: string): string => {
-    const quoteCount = (text.match(/"/g) ?? []).length;
-    if (quoteCount % 2 === 1) {
-      return text.replace(/"[^"]*$/, "").trim() || text.replace(/"/g, "").trim();
-    }
-    return text;
-  };
   if (named) {
     const base = collapsed.replace(/^["'“”]+|["'“”]+$/g, "").trim() || collapsed;
-    return stripUnmatchedQuote(base);
+    return stripDanglingDelimiters(base);
+  }
+  // Meeting brief prompts ("Prepare a meeting brief for \"Acme\" with key context...") -> "Meeting Brief: Acme"
+  const briefMatch = MEETING_BRIEF_PROMPT_RE.exec(collapsed);
+  if (briefMatch) {
+    const subject = stripDanglingDelimiters(briefMatch[1]).replace(/["'“”]/g, "").trim();
+    if (subject) return capDeliverableTitle(`Meeting Brief: ${subject}`, 72);
+  }
+  // Chart follow-up prompts ("For the chart \"Late Sales Orders\"...") -> "Late Sales Orders"
+  const chartMatch = CHART_REF_PROMPT_RE.exec(collapsed);
+  if (chartMatch) {
+    const chartName = chartMatch[1].trim();
+    if (chartName) return capDeliverableTitle(chartName, 72);
   }
   // If an explicit filename (e.g. Q4_Margin_Review.xlsx) is embedded in a long prompt, surface it cleanly
   const fileMatch = /\b([A-Za-z0-9][A-Za-z0-9._-]{2,64}\.(?:xlsx|docx|pptx|pdf|csv))\b/i.exec(collapsed);
@@ -287,16 +338,23 @@ export function formatDeliverableChatTitle(raw: string, named: boolean): string 
       .replace(/^["'“”]+|["'“”]+$/g, "")
       .trim();
     if (body) {
-      if (body.length > 84) {
-        const cut = body.slice(0, 84);
-        const space = cut.lastIndexOf(" ");
-        body = (space > 40 ? cut.slice(0, space) : cut).replace(/["'“”.,;:-]+$/, "").trim();
-      }
+      body = capDeliverableTitle(body, 84);
       return body.charAt(0).toUpperCase() + body.slice(1);
     }
   }
-  const cleaned = cleanChatTitle(collapsed, false);
-  return stripUnmatchedQuote(cleaned);
+  const cleaned = stripDanglingDelimiters(cleanChatTitle(collapsed, false));
+  // cleanChatTitle caps at 36 chars for the narrow sidebar; if that sliced off an identifier (e.g. "... on PO")
+  // or left a dangling preposition (e.g. "... Brief for"), build a wider card-friendly title from the source text.
+  if (DANGLING_CLEAN_TAIL_RE.test(cleaned) && collapsed.length > cleaned.length) {
+    const stripped = collapsed
+      .replace(/^(?:what'?s|what\s+is)\s+(?:the\s+)?/i, "")
+      .replace(/^(?:please\s+|can\s+you\s+|could\s+you\s+)/i, "")
+      .replace(/\?+$/, "")
+      .trim();
+    const wider = capDeliverableTitle(stripped, 72);
+    if (wider) return wider.charAt(0).toUpperCase() + wider.slice(1);
+  }
+  return cleaned;
 }
 
 function readPinnedIds(): Set<string> {

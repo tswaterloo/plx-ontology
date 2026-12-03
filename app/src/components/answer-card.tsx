@@ -70,6 +70,9 @@ export const internalWords = (s: string) =>
 
 export type TurnPhase = "thinking" | "streaming" | "done" | "error";
 
+/** The one click a withheld saved answer offers: the same question, read with the access you have now. */
+export const ASK_AGAIN = "Ask it again";
+
 export interface Turn {
   id: string;
   question: string;
@@ -88,6 +91,8 @@ export interface Turn {
   error?: string;
   /** Set when the error is a server state (busy, ask switched off): shown as a banner. */
   notice?: NoticeKind;
+  /** A reopened answer whose query results were read again under the reader's access now: the quiet note. */
+  rechecked?: string;
   /** The request this turn was sent with, so Retry resends it whole. */
   request?: TurnRequest;
   /** The answer streams whole (the simple Ask): shown as the answer and its Sources line alone. */
@@ -907,7 +912,8 @@ export function AnswerCard(props: CardProps) {
         displayFormat={turn.request?.extra?.display_format ?? undefined}
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
-      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} />}
+      {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}
+      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.notice === "withheld" ? ASK_AGAIN : undefined} />}
     </>
   );
 }
@@ -1040,8 +1046,10 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             }
             tone={turn.notice || FINAL_ERRORS.has(turn.error ?? "") ? "notice" : "error"}
             onRetry={turn.notice === "off" || FINAL_ERRORS.has(turn.error ?? "") ? undefined : onRetry}
+            retryLabel={turn.notice === "withheld" ? ASK_AGAIN : undefined}
           />
         )}
+        {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}
 
         {a && (
           <>

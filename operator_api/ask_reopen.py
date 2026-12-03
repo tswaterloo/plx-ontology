@@ -1,0 +1,395 @@
+"""A kept Ask answer's query results (``sql://``) checked against the reader's access NOW,
+when the answer is opened again (``kept_turns``, an Ask draft's card).
+
+The answer was read through the reader's permission door; its digest (``door_mark``) is kept
+with the answer (``_door_mark``) and with each result it cites (the query store,
+``ask_queries``). The digest moves with every rebuild that adds access classes, with the
+revocation epoch, the hidden documents and the people-exclusion stamp (the owner's door had
+19 marks in 3 days, 2026-12-03), so a mark that differs says only "something may have
+changed", never what. Withholding on that alone withheld every saved chat (12-03 walk). Here,
+a result whose kept mark differs from the reader's live one is decided again:
+
+0. the mark's parts were kept with the answer and access has only widened since (new
+   classes, new Teams chats: ``ask_reopen_door.widened``), or the reader is a full reader
+   now (the owner's door, nothing kept out: ``ask_reopen_door.full_reader``): it opens
+   as it is, nothing read again; else
+1. when the reader's door keeps nothing out of the curated business views the statement
+   reads (``keeps_out`` below), it opens without a read; else its statement is read again as the reader, through the door they have now
+   (``insights.read_sql``: plx.sql, every row). Refused there: the turn is withheld
+   (``REFUSED``); not readable for another reason: withheld, said so (``UNREAD``);
+2. every row the answer kept for it is still returned to them (same columns, same values):
+   the turn opens, marked re-checked (``RECHECKED``);
+3. some kept row is not returned now: the data moved (a balance paid, days overdue grew)
+   or the reader's access narrowed; with the door keeping something out (or a table whose
+   own settings this cannot see: communications, generic) it is withheld (``MOVED`` /
+   ``UNDECIDED``). ``keeps_out`` is False only when the door holds every class with rows
+   in the views read, hides no document-resolved row, masks no cell and refuses no view.
+
+Answers kept before the store (2026-12-02) name no result on their cited tables: their
+``sql://`` handles are re-checked through every table of the answer that names none (the
+answer lists every result it read, ``cited_more`` 0). A result kept for another reader, or
+one no store row or table can stand for (unless the reader is a full reader now),
+withholds the turn (``NOT_KEPT``). Every reason
+is one plain line; the app offers to ask the question again.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+from collections import Counter, OrderedDict
+from typing import Any, Mapping, Optional, Sequence
+
+from . import ask_queries as aq
+from .ask_reopen_door import (door_of, full_reader, kept_out, kept_parts, moved, parts_now,
+                               widened)
+
+LOG = logging.getLogger("operator_api.ask_reopen")
+
+RECHECKED = "Re-checked against your access now."
+REOPEN_SECONDS = 4.0        # a page request's time for all re-checks (``Budget``)
+CHECK_SECONDS = 2.0         # one re-read or host re-open at most
+FAILED_KEPT_SECONDS = 300   # an unread or undecided re-check is remembered this long
+SOURCE_CLOSED = "A source of this answer is no longer open to you."
+UNDECIDED = ("Whether this answer's sources are still open to you could not be checked just "
+             "now.")
+NOT_KEPT = ("A result this answer read was not kept with it, so it cannot be checked against "
+            "your access now.")
+REFUSED = "A result this answer read can no longer be read with your access."
+UNREAD = ("A result this answer read could not be read again just now, so it could not be "
+          "checked against your access.")
+MOVED = ("A result this answer read comes back differently for you now, and your access "
+         "keeps some of what it reads from you, so it is not shown.")
+REASONS = frozenset({SOURCE_CLOSED, UNDECIDED, NOT_KEPT, REFUSED, UNREAD, MOVED})
+
+
+def reason(held: Any) -> str:
+    """The one line a withheld turn says: the decision's own reason, or (a decision that
+    gave no sentence of ours) that a source is no longer open."""
+    return held if isinstance(held, str) and held in REASONS else SOURCE_CLOSED
+
+
+def _own_table(answer: Mapping[str, Any], handle: str) -> Optional[Mapping[str, Any]]:
+    for t in answer.get("cited") or ():
+        if isinstance(t, Mapping) and t.get("result") == handle:
+            return t
+    return None
+
+
+def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, Any]
+                 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """(what the answer read for ``handle``, None) : its statement, the rows it kept (the
+    store's and the answer's own cited table's) and the door mark it was read under (the
+    store's for that result, else the answer's). (None, a reason) when it was kept for
+    another reader (``NOT_KEPT``) or the store cannot be read (``UNDECIDED``); (None,
+    None) when neither the store nor the answer's tables name it (``check`` decides)."""
+    rid = aq.rid_of(handle)
+    if rid is None:
+        return None, None
+    kept = None
+    try:
+        store = aq.store_for(backend)
+        kept = store.get(rid) if store is not None else None
+    except (OSError, sqlite3.Error) as error:
+        LOG.error("ask reopen: the query store could not be read (%s: %s)",
+                  type(error).__name__, error)
+        return None, UNDECIDED
+    if kept is not None and kept.get("reader") != getattr(reader, "key", None):
+        return None, NOT_KEPT
+    own = _own_table(answer, handle)
+    statement = kept["statement"] if kept is not None else (own or {}).get("query")
+    if not isinstance(statement, str) or not statement.strip():
+        return None, None
+    tables = [_table(t) for t in (kept, own) if isinstance(t, Mapping)]
+    mark = (kept or {}).get("door_mark") or answer.get("_door_mark")
+    return {"statement": statement, "tables": tables,
+            "door_mark": mark if isinstance(mark, str) and mark else None}, None
+
+
+def _table(t: Mapping[str, Any]) -> tuple[list[Any], list[Any], int]:
+    """(columns, the rows kept, how many rows the result had: ``records``, the whole
+    result's count, where the answer kept only the page it showed)."""
+    rows = list(t.get("rows") or [])
+    try:
+        records = int(t.get("records") or 0)
+    except (TypeError, ValueError):
+        records = 0
+    return list(t.get("columns") or []), rows, max(records, len(rows))
+
+
+def _unnamed_tables(answer: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]:
+    """Every result the answer read whose table does not name its result (answers kept
+    before tables carried ``result``: the evidence cites ``sql://`` handles no table
+    names), as saved results; None when the answer did not list every result it read
+    (``cited_more``) or a table without a result has no statement."""
+    if answer.get("cited_more"):
+        return None
+    out = []
+    for t in answer.get("cited") or ():
+        if not isinstance(t, Mapping) or t.get("result"):
+            continue
+        if not isinstance(t.get("query"), str) or not t["query"].strip():
+            return None
+        mark = answer.get("_door_mark")
+        out.append({"statement": t["query"],
+                    "tables": [_table(t)],
+                    "door_mark": mark if isinstance(mark, str) and mark else None})
+    return out
+
+
+def _contained(columns: Sequence[Any], rows: Sequence[Any], now_columns: Sequence[str],
+               now_rows: Sequence[Sequence[Optional[str]]]) -> bool:
+    """Every kept row is among the rows read now (each once, by column name)."""
+    at = {c: i for i, c in enumerate(now_columns)}
+    if any(str(c) not in at for c in columns):
+        return False
+    pick = [at[str(c)] for c in columns]
+    have = Counter(tuple(r[i] if i < len(r) else None for i in pick) for r in now_rows)
+    for row in rows:
+        cells = row.get("cells") if isinstance(row, Mapping) else row
+        if not isinstance(cells, (list, tuple)) or len(cells) != len(columns):
+            return False
+        key = tuple(aq._cell(c) for c in cells)
+        if have[key] <= 0:
+            return False
+        have[key] -= 1
+    return True
+
+
+def keeps_out(backend: Any, reader: Any, statement: str) -> Optional[bool]:
+    """Whether the reader's door now keeps anything out of what ``statement`` reads: True
+    (some row or cell, a refused view), False (nothing: every relation of plx.sql's schema
+    it names is a curated business view, and the door holds every class with rows in them,
+    hides no document-resolved row and masks no cell), None (not decidable: no decided
+    door, a communications or generic table, nothing named, the store not readable).
+
+    The relations are the guarded schema's own (``sql_views.guarded_schema``: the only
+    thing plx.sql's role can read), named as plx.sql names the views it read (a whole
+    word), so a name used as an alias only counts it too (the safe side)."""
+    got = door_of(backend, reader)
+    if got is None:
+        return None
+    decided, dsn, _comms = got
+    from operating.page_reads import pool_for
+    from operating.pg import business_views as bv, sql_views
+    try:
+        with pool_for(dsn).connection() as pg:
+            with pg.transaction():
+                pg.execute("SET TRANSACTION READ ONLY")
+                names = {n for (n,) in pg.execute(
+                    "SELECT c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = "
+                    "c.relnamespace WHERE s.nspname = %s UNION SELECT p.proname FROM pg_proc "
+                    "p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = %s",
+                    (sql_views.guarded_schema(), sql_views.guarded_schema())).fetchall()}
+                named = sorted(n for n in names
+                               if re.search(rf"\b{re.escape(n)}\b", statement, re.I))
+                if not named or any(n not in bv.VIEWS or bv.VIEWS[n].fill for n in named):
+                    return None
+                return kept_out(pg, decided, named)
+    except Exception as error:  # noqa: BLE001 - not decidable: said by None, logged
+        LOG.warning("ask reopen: what the door keeps out was not read (%s: %s)",
+                    type(error).__name__, error)
+        return None
+
+
+def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
+            seconds: float = CHECK_SECONDS) -> Optional[str]:
+    """None when the result opens to the reader now (module docstring, steps 1-3); else
+    the reason it does not. ``seconds``: the re-read's time (a page is waiting on it); past
+    it the result was not read (``UNREAD``).
+
+    The answer's words may count or total the WHOLE result (``records`` rows) where it kept
+    only the page it showed: then the re-read must return as many rows as it had, beside
+    every kept row (a narrowed reader who still gets the shown page would otherwise reopen
+    an answer shaped by rows they can no longer read)."""
+    from . import insights
+    from .errors import UserFacing
+    keeps = keeps_out(backend, reader, saved["statement"])
+    if keeps is False:
+        return None          # every row of what it reads is theirs now: nothing to read
+    try:
+        again = insights.read_sql(backend, reader, saved["statement"], seconds=seconds)
+    except UserFacing as error:
+        LOG.info("ask reopen: a kept result was not read again (%s)", error.code)
+        return REFUSED if error.code == "insight_withheld" else UNREAD
+    columns = [str(c) for c in again.get("columns") or []]
+    rows = aq._rows_of(again)
+    if all(_contained(c, r, columns, rows) and (records <= len(r) or len(rows) == records)
+           for c, r, records in saved["tables"]):
+        return None
+    return MOVED if keeps else UNDECIDED
+
+
+def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequence[str],
+          door_now: Optional[str], budget: Optional["Budget"] = None
+          ) -> tuple[Optional[str], list[str]]:
+    """(why the answer is withheld, or None; the results re-checked) for the ``sql://``
+    ``handles`` it cites (a row of one, ``#row=n``, is its result): a result read under the
+    reader's live door mark opens as it is, any other is re-checked (``recheck``). A handle
+    neither the store nor a table names: every table of the answer that names no result is
+    re-checked instead (all it can show is in them); none such, or not all listed:
+    ``NOT_KEPT``."""
+    rechecked: list[str] = []
+    todo: list[tuple[str, dict[str, Any]]] = []
+    unnamed = False
+    for handle in dict.fromkeys(h.split("#", 1)[0] for h in handles):
+        saved, why = saved_result(backend, reader, handle, answer)
+        if why:
+            return why, rechecked
+        if saved is None:
+            unnamed = True
+        else:
+            todo.append((handle, saved))
+    full: Any = None
+    if unnamed:
+        loose = _unnamed_tables(answer)
+        if not loose:
+            # nothing stands for it: only a full reader opens it (every table the answer
+            # shows was read through their own door, which keeps nothing out now)
+            got = full_reader(backend, reader)
+            if got is None:
+                return NOT_KEPT, rechecked
+            full = got
+        else:
+            todo += [(f"cited:{i}", saved) for i, saved in enumerate(loose)]
+    parts: dict[str, Any] = {}
+    for label, saved in todo:
+        mark = saved["door_mark"]
+        if mark and door_now and hmac.compare_digest(mark, door_now):
+            continue
+        if mark and _same_access(backend, reader, mark, parts):
+            continue
+        if full is None:
+            got = full_reader(backend, reader)
+            full = False if got is None else got      # the views refused to everyone
+        if full is not False and not any(
+                re.search(rf"\b{re.escape(v)}\b", saved["statement"], re.I) for v in full):
+            continue
+        why = _decided(backend, reader, saved, door_now, budget or Budget())
+        if why:
+            return why, rechecked
+        rechecked.append(label)
+    return None, rechecked
+
+
+def _same_access(backend: Any, reader: Any, mark: str, parts: dict[str, Any]) -> bool:
+    """Whether the door ``mark`` was read under had parts kept (``ask_reopen_door``) and
+    access has only widened since; ``parts`` holds the parts now, read once per check."""
+    then = kept_parts(backend, mark, str(getattr(reader, "key", "")))
+    if then is None:
+        return False
+    if "now" not in parts:
+        parts["now"] = parts_now(backend, reader)
+    same = widened(then, parts["now"])
+    LOG.info("ask reopen: door mark moved; parts moved: %s; access %s",
+             ",".join(moved(then, parts["now"])) or "none",
+             "only widened" if same else "may have narrowed")
+    return same
+
+
+DECIDED_KEPT = 4096   # re-checks remembered (memory only); the oldest is forgotten first
+_DECIDED: "OrderedDict[tuple[str, str, str], tuple[Optional[str], Optional[float]]]" = \
+    OrderedDict()
+_DECIDED_LOCK = threading.Lock()
+
+
+def _decided(backend: Any, reader: Any, saved: Mapping[str, Any], door_now: Optional[str],
+             budget: "Budget") -> Optional[str]:
+    """``recheck``'s answer, remembered per (reader, live door mark, statement and kept
+    rows) so a thread opened again is not read again (a re-check of a heavy statement took
+    17-30 s, 12-03 proof). A decision that opens it, or ``MOVED`` / ``REFUSED``, holds for
+    that door mark (a door that moves is a new key; no live mark is never remembered as
+    open); an unread or undecided one is remembered ``FAILED_KEPT_SECONDS`` (asked again
+    after). With the request's ``budget`` spent the result is not read: ``UNDECIDED``,
+    not remembered."""
+    body = json.dumps([saved["statement"], saved["tables"]], sort_keys=True, default=str)
+    key = (str(getattr(reader, "key", "")), door_now or "",
+           hashlib.sha256(body.encode()).hexdigest())
+    now = time.monotonic()
+    with _DECIDED_LOCK:
+        if key in _DECIDED:
+            why, until = _DECIDED[key]
+            if until is None or until > now:
+                _DECIDED.move_to_end(key)
+                return why
+            del _DECIDED[key]
+    seconds = budget.take()
+    if seconds is None:
+        return UNDECIDED
+    why = recheck(backend, reader, saved, seconds)
+    failed = why in (UNREAD, UNDECIDED)
+    if door_now or why is not None:
+        with _DECIDED_LOCK:
+            _DECIDED[key] = (why, now + FAILED_KEPT_SECONDS if failed or not door_now
+                             else None)
+            while len(_DECIDED) > DECIDED_KEPT:
+                _DECIDED.popitem(last=False)
+    return why
+
+
+_HOSTS = None
+
+
+def host_opens(backend: Any, reader: Any, handle: str, budget: "Budget") -> Optional[bool]:
+    """Whether the reader's own host opens ``handle`` now (``_host_opens``), within the
+    request's ``budget`` (at most ``CHECK_SECONDS``); None when the budget is spent or the
+    host did not answer in time (the read carries on). Only a NO is remembered
+    (``FAILED_KEPT_SECONDS``): a yes is asked again on every reopen, so a mailbox, group or
+    exclusion revoked meanwhile is seen at once."""
+    global _HOSTS
+    key = (str(getattr(reader, "key", "")), handle)
+    now = time.monotonic()
+    with _DECIDED_LOCK:
+        # remembered on the backend itself (one per process; a test's own per backend)
+        opened_kept = getattr(backend, "_reopen_opened", None)
+        if not isinstance(opened_kept, OrderedDict):
+            opened_kept = OrderedDict()
+            setattr(backend, "_reopen_opened", opened_kept)
+        got = opened_kept.get(key)
+        if got is not None and got[1] > now:
+            return got[0]
+    seconds = budget.take()
+    if seconds is None:
+        return None
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as Late
+    with _DECIDED_LOCK:
+        if _HOSTS is None:
+            _HOSTS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ask-reopen-host")
+
+    def opened() -> bool:
+        ok = bool(backend._host_opens(reader, handle))
+        if not ok:
+            with _DECIDED_LOCK:
+                opened_kept[key] = (False, time.monotonic() + FAILED_KEPT_SECONDS)
+                while len(opened_kept) > DECIDED_KEPT:
+                    opened_kept.popitem(last=False)
+        return ok
+    try:
+        return _HOSTS.submit(opened).result(timeout=seconds)
+    except Late:
+        LOG.info("ask reopen: a host source was not re-opened in %.1f s", seconds)
+        return None
+
+
+class Budget:
+    """One page request's time for re-reading kept results and re-opening host sources:
+    ``REOPEN_SECONDS`` in all, at most ``CHECK_SECONDS`` per read. A page must not hang on a
+    reopen: what is left undecided when it is spent is withheld,
+    said so, with Ask it again; the owner's full-reader path reads nothing and spends none."""
+
+    def __init__(self, seconds: float = REOPEN_SECONDS) -> None:
+        self.until = time.monotonic() + seconds
+
+    def take(self) -> Optional[float]:
+        """The time the next read may take, or None when the budget is spent."""
+        left = self.until - time.monotonic()
+        return None if left <= 0.05 else min(CHECK_SECONDS, left)
+
+
+__all__ = ["Budget", "MOVED", "host_opens", "NOT_KEPT", "REASONS", "RECHECKED", "REFUSED", "SOURCE_CLOSED",
+           "UNDECIDED", "UNREAD", "check", "keeps_out", "reason", "recheck", "saved_result"]

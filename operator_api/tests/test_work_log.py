@@ -290,7 +290,7 @@ class WorkLogApi(unittest.TestCase):
         asked = []
 
         def refuse(refused):
-            def withheld(_reader, handles):
+            def withheld(_reader, handles, **_kw):
                 asked.append(sorted(handles))
                 return "withheld" if set(handles) & refused else None
             return withheld
@@ -310,7 +310,7 @@ class WorkLogApi(unittest.TestCase):
             self.assertTrue(turn["withheld"])
             self.assertNotIn("Northline", json.dumps(turn))
 
-        def undecidable(_reader, _handles):
+        def undecidable(_reader, _handles, **_kw):
             raise TimeoutError("read policy busy")
         with mock.patch.object(self.backend, "ask_withheld", undecidable):
             turn = self.ana.get(thread).json()["resume"]["turns"][0]
@@ -321,6 +321,41 @@ class WorkLogApi(unittest.TestCase):
             cited_handles({"facts": [], "trail": {"steps": [{"source": {
                 "system": "BC", "label": "PO 4501", "quote": "Promised 2026-12-01",
                 "handle": ""}}]}})
+
+    def test_a_reopened_turn_says_why_it_is_withheld_or_that_it_was_rechecked(self):
+        """12-03 walk: every reopened chat said the same line, the owner's too. A turn
+        whose results were read again under the reader's access now opens with the quiet
+        note; a withheld one says its own reason (a decision with no reason of ours, or
+        an undecidable one, says so plainly) and shows nothing of the answer."""
+        from operator_api import ask_reopen as ar
+        first = ask(self.ana, "what do customers owe us")
+        thread = f"/api/work-log/threads/ask:{first['conversation_id']}"
+        seen = []
+
+        def rechecks(_reader, handles, *, answer=None, rechecked=None, budget=None):
+            from operator_api.ask_reopen import Budget
+            assert isinstance(budget, Budget)       # the page's one time budget
+            seen.append(answer.get("answer_id"))
+            rechecked.append("sql://" + "0" * 20)
+            return None
+        with mock.patch.object(self.backend, "ask_withheld", rechecks):
+            turn = self.ana.get(thread).json()["resume"]["turns"][0]
+        self.assertEqual(seen, [first["answer_id"]])   # the kept answer itself is passed
+        self.assertEqual(turn["rechecked"], ar.RECHECKED)
+        self.assertEqual(turn["answer"]["answer_id"], first["answer_id"])
+        self.assertNotIn("_door_mark", turn["answer"])
+        for said, shown in ((ar.MOVED, ar.MOVED), (ar.NOT_KEPT, ar.NOT_KEPT),
+                            ("withheld", ar.SOURCE_CLOSED)):
+            with mock.patch.object(self.backend, "ask_withheld", lambda *a, **k: said):
+                turn = self.ana.get(thread).json()["resume"]["turns"][0]
+            self.assertEqual((turn["answer"], turn["withheld"], turn["rechecked"]),
+                             (None, shown, None))
+
+        def broken(*_a, **_k):
+            raise TimeoutError("read policy busy")
+        with mock.patch.object(self.backend, "ask_withheld", broken):
+            turn = self.ana.get(thread).json()["resume"]["turns"][0]
+        self.assertEqual((turn["answer"], turn["withheld"]), (None, ar.UNDECIDED))
 
     def test_a_service_session_is_nobodys_work_in_any_log_or_related_list(self):
         # the Ask canary and the page measure (session.canary: a service session) sign in as
@@ -1337,6 +1372,31 @@ class DeletedChats(TimeSaved):
         self.assertEqual(sorted(e["title"] for e in on_po), ["about PO 1 c2", "phoned"])
         everything, _ = self.store.events(reader=ana.key)
         self.assertEqual(len(everything), 3)
+
+    def test_a_scripts_ask_is_logged_but_never_a_chat_and_a_persons_own_always_is(self):
+        from operator_api import work_log as wl
+        ana, bob = self.reader("ana"), self.reader("bob")
+        # a script asking through ana's own login declares itself; she also asks herself
+        token = wl.MACHINE_ASK.set(True)
+        try:
+            for n in range(60):   # N=1/10/60: every one of them stays logged, none listed
+                self.store.record(ana, kind="ask", verb="asked", title=f"replay {n}",
+                                  thread=f"ask:script-{n}", source="ask", source_id=f"s{n}")
+        finally:
+            wl.MACHINE_ASK.reset(token)
+        self.store.record(ana, kind="ask", verb="asked", title="my own question",
+                          thread="ask:mine", source="ask", source_id="m1")
+        self.store.record(bob, kind="ask", verb="asked", title="bob's question",
+                          thread="ask:bobs", source="ask", source_id="b1")
+        self.assertEqual([c["conversation_id"] for c in self.store.chats(ana.key)], ["mine"])
+        self.assertEqual([c["conversation_id"] for c in self.store.chats(bob.key)], ["bobs"])
+        logged, total = self.store.events(reader=ana.key, kind="ask")
+        self.assertEqual(total, 61)   # still logged, for the measurement
+        # ana asking again in a script's thread by hand brings nothing back out of hiding
+        # unasked, and her own later turn in her own chat is never hidden
+        self.store.record(ana, kind="ask", verb="asked", title="my second", thread="ask:mine",
+                          source="ask", source_id="m2")
+        self.assertEqual([c["conversation_id"] for c in self.store.chats(ana.key)], ["mine"])
 
     def test_partial_and_resumed_ask_preserve_outcome_and_latency_ms(self):
         from operator_api import work_log as wl

@@ -1,11 +1,13 @@
 """The covering-read pass (Fable spec 16.4 F-R1, mechanism 1): after the session wrote its
 answer, one call with no tools reads the answer beside the SCOPE of each read it made (the
 host's scope line, the rows counted, a LIMIT reached, the grouping, how many rows each value
-of a column has; never the rows) and lists the sentences of three kinds:
+of a column has; never the rows) and lists the sentences of four kinds:
 
 A. none / all / only without a read that covers the whole set it speaks of;
 B. rows given to a named party that the read neither filters on nor shows per row;
-C. a count or total stated without a condition its own read carries.
+C. a count or total stated without a condition its own read carries;
+D. a sentence the answer's own table or list contradicts (an opening line counting one of
+   four checked where the table verifies two): the answer read against itself, no read.
 
 The listed sentences go back to the asking session as one turn: run the read that settles
 each, then write the whole answer again (or say ``stands``). The host never writes into
@@ -34,7 +36,7 @@ LOG = logging.getLogger("operator_api.ask")
 FEATURE = "ask_cover"
 MODEL_ENV = "PLX_ASK_COVER_MODEL"
 MODEL = "claude-sonnet-5-5"
-KINDS = ("A", "B", "C")
+KINDS = ("A", "B", "C", "D")
 EFFORT_ENV = "PLX_ASK_COVER_EFFORT"
 EFFORT = "low"
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -127,6 +129,8 @@ def needs_sync_check(printed: str, events: Sequence[Mapping[str, Any]],
     """
     if untraced:
         return True, "untraced_figures"
+    if headline_vs_table(printed):
+        return True, "headline_count_vs_table"
     if punt_flags(printed, events):
         return True, "unopened_files_punt"
     ev_list = [e for e in _evidence(events) if not _args(e).get("page")]
@@ -169,6 +173,35 @@ def needs_sync_check(printed: str, events: Sequence[Mapping[str, Any]],
     return False, "low_risk_reads_complete"
 
 
+_BARE_INT = re.compile(r"(?<![\w.,/:-])(\d{1,6})(?![\w.,/:%-]|\s*%)")
+
+
+def headline_vs_table(printed: str) -> bool:
+    """Whether kind D must run before the answer goes out: the opening prose line states a
+    whole number and a table of the answer holds a different number of rows, none of them
+    that number (live 12-03: "1 open purchase orders are late" over a 4-row table went out
+    unchecked, the smart mode's screen having no word of its risk list in it). Structure
+    only (the table's rows, the number's digits): the check's model decides whether the
+    sentence contradicts the table; this only makes it run in time."""
+    lines = str(printed or "").splitlines()
+    tables, rows, head = [], 0, None
+    for line in lines + [""]:
+        if _TABLE_LINE.match(line):
+            if not re.fullmatch(r"\s*\|[\s:|-]+\|\s*", line):
+                rows += 1
+            continue
+        if rows:
+            tables.append(rows - 1)          # the header row is no data row
+            rows = 0
+        if head is None and line.strip() and not line.lstrip().startswith("#"):
+            head = line
+    counts = {n for n in tables if n > 0}
+    if head is None or not counts:
+        return False
+    said = {int(n) for n in _BARE_INT.findall(head)}
+    return bool(said) and not (said & counts)
+
+
 def as_claims(flags: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Convert ``ask_cover`` flags into ``ask_check.Verdict`` claim entries so telemetry
     and answer payloads accurately report flagged claim counts."""
@@ -181,7 +214,7 @@ def as_claims(flags: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         out.append({
             "claim": sentence,
-            "verdict": "needs_cover",
+            "verdict": "inconsistent" if f.get("kind") == "D" else "needs_cover",
             "cells": str(f.get("why") or "").strip(),
             "read": None,
             "would_settle": str(f.get("would_settle") or "").strip(),
@@ -215,12 +248,13 @@ def cover_seconds(environ: Mapping[str, str] = os.environ) -> float:
         return SECONDS
 
 PROMPT = """You check one answer a company data assistant wrote against a list of the reads it made. You have NO tools. For each read you get its statement or search, how many rows came back, and facts the host computed about it (limit reached, grouped by, how many rows each value of a column has). You do NOT get the rows.
-Find only these three kinds of statement in the answer:
+Find only these four kinds of statement in the answer:
 A. NONE / ALL / ONLY: the answer says something does not exist, was not found, or that all, every, only, none or both of some set are one way. It is BACKED only if a read's statement covers that whole set (its WHERE is no narrower than the claim, it did not stop at its own LIMIT) and its row count or value counts show it. Otherwise it is unbacked.
 B. PARTY: the answer says rows (orders, invoices, items, messages) belong to a named customer or supplier. It is BACKED only if the read those rows came from filters on that party or shows the party per row. A read that selects by item, description or number alone, with no party filter and no party column, does not back it.
 C. COUNT WITH A HIDDEN FILTER: the answer states a count or total as if of a whole set, and the read it comes from has an extra condition the sentence does not mention (an exclusion like <> or NOT, a date bound, a status), or another read in the list over the same set without that condition holds a different number.
+D. SELF-CONTRADICTION: a sentence (most often the opening or a summary) states a count, verdict or conclusion that the answer's own table or list says otherwise: count the table's rows or verdicts yourself and compare. Reads are not needed for D.
 Do NOT flag a sentence if it already states the filter, subset, date range, mailbox/source coverage, or data-gap caveat (for example, "for the 23 orders with a required date", "111 of 112 open POs have no purchaser", or "in the captured mailboxes"), or if it accurately summarizes a complete, untruncated query result with no hidden exclusion. Treat exact_matches_complete (only meaning_continue or attachments_continue remaining) as a complete exact word match for that search.
-Ignore everything else (wording, other figures, message content). Reply with ONLY a JSON object: {"flags": [{"kind": "A|B|C", "sentence": "<the answer's sentence, exact>", "why": "<what the read does not show, in plain words, short; no read numbers and no tool names>", "would_settle": "<the one read that would settle it>"}]}. An empty list is a good result."""
+Ignore everything else (wording, other figures, message content). Reply with ONLY a JSON object: {"flags": [{"kind": "A|B|C|D", "sentence": "<the answer's sentence, exact>", "why": "<what the read does not show, in plain words, short; no read numbers and no tool names>", "would_settle": "<the one read that would settle it>"}]}. An empty list is a good result."""
 
 
 @dataclass
@@ -466,9 +500,11 @@ def patch_message(patched: Sequence[ask_patch.Patch]) -> str:
     return ask_patch.message(
         patched,
         "A check of your answer against what you read lists these sentences: each says "
-        "something wider than the reading behind it covers.",
-        "For each numbered sentence, narrow it to state only what your existing reads cover, "
-        "or run at most one quick read if needed to settle it. Give every figure as a "
+        "something wider than the reading behind it covers, or something your own table or "
+        "list in the answer contradicts.",
+        "For each numbered sentence, narrow it to state only what your existing reads cover "
+        "and make it agree with your own table or list, or run at most one quick read if "
+        "needed to settle it. Give every figure as a "
         "reference to the result it comes from ({{...}}). Write only the replacement "
         "sentence itself (preserve any leading bullet/indent, never repeat a sentence that "
         "already appears before or after it, and obey any user-requested bullet/length cap "

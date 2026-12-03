@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 45342e18c93c58bf0cdf34b7e67a7328b901c6c951ef8b0036d44fe4f5e0370c (operating/pg/migrations).
+// Migrations: sha256 f373a3ec470ab4ea6f8710c266ce25d25603a0cae6c3c2d0ad0c11a241771a20 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -40,6 +40,8 @@
 //   ontology.sq_words(t text) -> tsvector
 //   search.alias_text(text[]) -> text
 //   search.bump_write_generation() -> trigger
+//   search.reader_bits_sync() -> trigger
+//   search.reader_bits_truncate() -> trigger
 // Sequences:
 //   ontology.applied_owned_seq_seq
 //   ontology.change_cycles_cycle_id_seq
@@ -76,6 +78,7 @@ model applied_owned {
   layer     String
   object_id String
 
+  @@index([layer])
   @@schema("ontology")
 }
 
@@ -756,9 +759,13 @@ model chunk_vectors_other {
 /// index not expressible in Prisma: CREATE INDEX chunks_embedding_k_sharepoint ON search.chunks USING hnsw (embedding halfvec_cosine_ops) WITH (m='16', ef_construction='64') WHERE (kind = 'sharepoint'::text)
 /// index not expressible in Prisma: CREATE INDEX chunks_embedding_k_sheet_row ON search.chunks USING hnsw (embedding halfvec_cosine_ops) WITH (m='16', ef_construction='64') WHERE (kind = 'sheet_row'::text)
 /// index not expressible in Prisma: CREATE INDEX chunks_embedding_k_teams ON search.chunks USING hnsw (embedding halfvec_cosine_ops) WITH (m='16', ef_construction='64') WHERE (kind = 'teams'::text)
+/// index not expressible in Prisma: CREATE INDEX chunks_kind_occurred_at ON search.chunks USING btree (kind, occurred_at DESC) WHERE (occurred_at IS NOT NULL)
 /// index not expressible in Prisma: CREATE INDEX chunks_marked ON search.chunks USING btree (object_id) INCLUDE (source_handle, markings, kind) WHERE (markings <> '{}'::text[])
 /// trigger: CREATE TRIGGER chunks_truncate_generation AFTER TRUNCATE ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.bump_write_generation()
 /// trigger: CREATE TRIGGER chunks_write_generation AFTER INSERT OR DELETE OR UPDATE OF audience_key ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.bump_write_generation()
+/// trigger: CREATE TRIGGER reader_bits_drop AFTER DELETE ON search.chunks FOR EACH ROW EXECUTE FUNCTION search.reader_bits_sync()
+/// trigger: CREATE TRIGGER reader_bits_sync AFTER INSERT OR UPDATE ON search.chunks FOR EACH ROW EXECUTE FUNCTION search.reader_bits_sync()
+/// trigger: CREATE TRIGGER reader_bits_truncate AFTER TRUNCATE ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.reader_bits_truncate()
 model chunks {
   chunk_id      String                   @id
   source_handle String
@@ -861,6 +868,31 @@ model query_log {
   timings  Json?
 
   @@index([at], map: "query_log_at")
+  @@schema("search")
+}
+
+model reader_bits {
+  chunk_id     String             @id
+  audience_key String
+  markings     String[]
+  kind         String
+  embed_model  String
+  /// bit(1024)
+  bits         Unsupported("bit")
+
+  @@index([audience_key], map: "reader_bits_audience")
+  @@schema("search")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// check reader_bits_state_singleton_check: CHECK (singleton)
+model reader_bits_state {
+  singleton  Boolean   @id @default(true)
+  ready      Boolean   @default(false)
+  filled_at  DateTime? @db.Timestamptz(6)
+  fill_after String?
+  changed_at DateTime  @default(now()) @db.Timestamptz(6)
+
   @@schema("search")
 }
 

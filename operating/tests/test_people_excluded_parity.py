@@ -149,6 +149,8 @@ class _Answers:
         self.addCleanup(people_excluded.forget)
         with mock.patch("operating.employee_permissions.reader_unrestricted",
                         return_value=full), \
+                mock.patch("operating.case_tools_host_gates._GatesMixin._full_mail",
+                           return_value=full), \
                 mock.patch.dict(os.environ, {"PLX_PG_DSN": self.dsn}), \
                 mock.patch.object(people_excluded, "excluded",
                                   return_value=(got or self.set) if use_set else None):

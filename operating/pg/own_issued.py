@@ -74,6 +74,7 @@ _SLOT = re.compile(r"\[([^\]\n]*)\]")
 _SHA = re.compile(r"[?&#]sha256=([0-9a-f]{64})(?:&|$)")
 ENV = "PLX_ONTOLOGY_PG"
 REFRESH_S = 300.0
+WATERMARK_TTL_S = 30.0
 RETRY_S = 60.0
 # the capture stores (the host's ingest state, ``PLX_INGEST_STATE``)
 STATE = os.environ.get("PLX_INGEST_STATE") or "/data/plx-state"
@@ -191,14 +192,28 @@ def serving() -> bool:
 
 
 class _Hidden:
-    """The hidden object ids, read in one statement per process and refreshed in the
-    background; the empty set until a read succeeds."""
+    """The hidden object ids, watermark-validated per DSN, single-flight coalesced on
+    cold start, and shared across processes via a watermark-verified atomic snapshot."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.kept: tuple[float, frozenset[str]] | None = None
-        self.failed_at: float | None = None
-        self.refreshing = False
+        self.loading = threading.Lock()
+        # dsn -> (checked_at, watermark, frozenset[str])
+        self.kept: dict[str, tuple[float, tuple[int, int | None] | None, frozenset[str]]] = {}
+        self.failed_at: dict[str, float] = {}
+        self.refreshing: set[str] = set()
+
+    def _reset_after_fork(self) -> None:
+        self.lock = threading.Lock()
+        self.loading = threading.Lock()
+        self.kept.clear()
+        self.failed_at.clear()
+        self.refreshing.clear()
+
+    @staticmethod
+    def _current_dsn() -> str:
+        from operating.pg import config
+        return config.dsn()
 
     @staticmethod
     def _read() -> frozenset[str]:
@@ -211,39 +226,99 @@ class _Hidden:
             rows = conn.execute(f"SELECT object_id FROM {TABLE}").fetchall()
         return frozenset(r[0] for r in rows if isinstance(r[0], str))
 
-    def _load(self) -> frozenset[str] | None:
+    def _read_with_watermark(
+        self, dsn: str, *, allow_disk_cache: bool = True
+    ) -> tuple[tuple[int, int | None] | None, frozenset[str]]:
+        from operating.pg import meta_cache, ontology_reader
+
+        with self.lock:
+            prev = self.kept.get(dsn)
+        with ontology_reader._probe(dsn) as conn:
+            db_id = meta_cache.db_identity(conn)
+            wm = meta_cache.own_issued_watermark(conn, TABLE)
+            if wm == (0, None):
+                return wm, frozenset()
+            if wm is not None:
+                if prev is not None and prev[1] == wm:
+                    return wm, prev[2]
+                if allow_disk_cache and db_id is not None:
+                    disk = meta_cache.read_own_issued_disk(db_id, wm)
+                    if disk is not None:
+                        return wm, disk
+                rows = conn.execute(f"SELECT object_id FROM {TABLE}").fetchall()
+                got = frozenset(r[0] for r in rows if isinstance(r[0], str))
+                if prev is not None and prev[2] == got:
+                    got = prev[2]
+                if db_id is not None and meta_cache.own_issued_watermark(conn, TABLE) == wm:
+                    meta_cache.write_own_issued_disk(db_id, wm, got)
+                return wm, got
+            # Unreadable watermark or dirty tx: fail closed to live uncached query.
+            if conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is None:
+                return None, frozenset()
+            rows = conn.execute(f"SELECT object_id FROM {TABLE}").fetchall()
+            return None, frozenset(r[0] for r in rows if isinstance(r[0], str))
+
+    def _load(self, dsn: str | None = None, *, allow_disk_cache: bool = True
+              ) -> frozenset[str] | None:
+        target = self._current_dsn() if dsn is None else dsn
+        using_default_reader = self._read is _Hidden._read
         try:
-            got = self._read()
+            if using_default_reader:
+                wm, got = self._read_with_watermark(target, allow_disk_cache=allow_disk_cache)
+            else:
+                wm, got = None, self._read()
         except Exception:  # noqa: BLE001 - unreadable: keep what was read (none: none)
             with self.lock:
-                self.failed_at, self.refreshing = time.monotonic(), False
+                self.failed_at[target] = time.monotonic()
+                self.refreshing.discard(target)
             return None
         with self.lock:
-            self.kept, self.failed_at, self.refreshing = (time.monotonic(), got), None, False
+            self.kept[target] = (time.monotonic(), wm, got)
+            self.failed_at.pop(target, None)
+            self.refreshing.discard(target)
         return got
 
     def get(self) -> frozenset[str]:
+        dsn = self._current_dsn()
+        recheck_s = min(REFRESH_S, WATERMARK_TTL_S)
         now = time.monotonic()
         with self.lock:
-            kept, failed = self.kept, self.failed_at
+            kept = self.kept.get(dsn)
+            failed = self.failed_at.get(dsn)
             if kept is not None:
-                if now - kept[0] >= REFRESH_S and not self.refreshing and (
+                if now - kept[0] >= recheck_s and dsn not in self.refreshing and (
                         failed is None or now - failed >= RETRY_S):
-                    self.refreshing = True
-                    threading.Thread(target=self._load, daemon=True,
+                    self.refreshing.add(dsn)
+                    threading.Thread(target=self._load, args=(dsn,),
+                                     kwargs={"allow_disk_cache": False}, daemon=True,
                                      name="plx-own-issued").start()
-                return kept[1]
+                return kept[2]
             if failed is not None and now - failed < RETRY_S:
                 return frozenset()
-        got = self._load()
-        return got if got is not None else frozenset()
+        with self.loading:   # single-flight cold start per process
+            now = time.monotonic()
+            with self.lock:
+                kept = self.kept.get(dsn)
+                failed = self.failed_at.get(dsn)
+                if kept is not None:
+                    return kept[2]
+                if failed is not None and now - failed < RETRY_S:
+                    return frozenset()
+            got = self._load(dsn)
+            return got if got is not None else frozenset()
 
     def forget(self) -> None:
+        from operating.pg import meta_cache
         with self.lock:
-            self.kept, self.failed_at, self.refreshing = None, None, False
+            self.kept.clear()
+            self.failed_at.clear()
+            self.refreshing.clear()
+        meta_cache.drop_own_issued_disk()
 
 
 _HIDDEN = _Hidden()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_HIDDEN._reset_after_fork)
 
 
 def hidden_ids() -> frozenset[str]:
@@ -458,6 +533,7 @@ def _record(conn: Any, judged: Mapping[str, Mapping[str, Any]],
                     f"INSERT INTO {TABLE} (object_id, object_type, content_sha256, evidence, "
                     "detected_at) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (object_id) DO NOTHING",
                     [(*r, at) for r in rows])
+    forget()
 
 
 def _objects(conn: Any) -> dict[str, list[tuple[str, str]]]:
@@ -491,6 +567,7 @@ def _write(conn: Any, rows: Sequence[tuple[str, str, str, str]],
                 for sha, out in sorted(judged.items()):
                     copy.write_row((sha, bool(out), json.dumps(dict(out), sort_keys=True)
                                     if out else None, at))
+    forget()
 
 
 def apply(conn: Any, decisions: Iterable[str], *, incremental: bool = False

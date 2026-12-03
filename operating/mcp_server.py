@@ -1180,7 +1180,10 @@ class MCPServer(CallsMixin, CaseMixin):
                 arguments = call_limits.clamp_arguments(name, arguments, limit)
                 with writing_as(self._claim_holder), call_limits.bounded(limit), \
                         (call_phases.record() if not host_code else nullcontext()) as phases:
-                    built = self._call(name, arguments)
+                    # the call's whole time in this host (``host.call``): the gate's elapsed
+                    # time less it is how long the call waited for a host
+                    with call_phases.phase(call_phases.HOST_CALL):
+                        built = self._call(name, arguments)
                 if name == "plx.find" and not host_code:
                     self._kept_find(arguments, built)
                 escalation = run.record(name, error=False, host_code=host_code,

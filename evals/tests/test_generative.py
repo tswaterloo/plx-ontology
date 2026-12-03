@@ -524,9 +524,32 @@ class InProcessRunTest(unittest.TestCase):
     def run_eval(self, args):
         import contextlib
         import io
+        from types import SimpleNamespace
         from unittest import mock
+        from operator_api import agent_ask as aa
+        from operator_api import models as m
+        from operator_api import simple_ask as sa
         from scripts import eval_generative as eg
+
+        po = self.po
+
+        def stub_ask(backend, reader, request, conversation, ms, files=None):
+            return m.AnswerPayload(
+                answer_id="g" * 24, question=request.question, outcome="answered",
+                direct_answer=f"{po} is late.",
+                facts=[m.Fact(
+                    text=f"Purchase order {po} is late.",
+                    sources=[m.Source(system="Portal", handle="api://x", label=f"Portal {po}")],
+                )],
+                hidden=m.Hidden(count=0), freshness=m.Freshness(),
+                conversation_id=conversation, latency_ms=ms(),
+            )
+            yield  # pragma: no cover
+
         with mock.patch.object(eg, "reader_cleared"), \
+                mock.patch.object(aa.AgentAsk, "from_args",
+                                  staticmethod(lambda *a, **kw: SimpleNamespace(serves=lambda _s: True))), \
+                mock.patch.object(sa, "ask", stub_ask), \
                 contextlib.redirect_stderr(io.StringIO()):
             return eg.run(args, {}, fixtures=self.fixtures, planner=self.planner)
 
