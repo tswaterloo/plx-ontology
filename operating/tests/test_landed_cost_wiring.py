@@ -155,8 +155,9 @@ class OpenOrderEstimateTest(unittest.TestCase):
                 self.assertEqual(counts, (n - differ - missing, differ, missing))
                 self.assertEqual(_reading(out)["fm_agreement"],
                                  dict(zip(("agree", "differ", "missing"), counts)))
-                self.assertLessEqual(len(entry["steps"]), 40)
-                self.assertLessEqual(len(entry["inputs"]), 50)
+                # Every line's step and input is kept whole (no silent provenance cut).
+                self.assertGreaterEqual(len(entry["steps"]), n)
+                self.assertGreaterEqual(len(entry["inputs"]), n)
 
 
 class EmptyTariffTest(unittest.TestCase):

@@ -251,9 +251,12 @@ class ShapeTest(unittest.TestCase):
         bad = dict(chart, series=[{"name": "x", "values": [1.0]}])
         with self.assertRaises(ch.NotDrawn):
             ch.as_file(bad, "xlsx")
-        huge = dict(chart, labels=["l"] * 5000, series=[{"name": "x", "values": [1.0] * 5000}])
+        bad_kind = dict(chart, kind="not_a_chart")
         with self.assertRaises(ch.NotDrawn):
-            ch.as_file(huge, "xlsx")
+            ch.as_file(bad_kind, "xlsx")
+        # 11-23 owner: no silent point/label cap on chart export (every row is kept)
+        huge = dict(chart, labels=["l"] * 5000, series=[{"name": "x", "values": [1.0] * 5000}])
+        self.assertTrue(ch.as_file(huge, "xlsx"))
 
     def test_slides_are_capped(self):
         deck = chart_docs.pptx([{"title": str(i), "lines": ["x"]} for i in range(200)])

@@ -83,7 +83,19 @@ class ViewAsIsReadOnly(Guards):
     def test_every_write_route_refuses_the_owner_viewing_as_someone_and_changes_nothing(self):
         self.both_pass()
         self.backend.writes_environ = {**ENV, aw.MASTER_ENV: "1"}
-        owner = self.client(OWNER)
+        owner_principal = ep.EmployeePrincipal(TID, OWNER[1])
+        owner_exp = int(datetime.now(timezone.utc).timestamp()) + 600
+        owner_session = si.SessionIdentity(
+            tenant="plx", channel=si.CHANNEL_CONSOLE, author_kind=si.AUTHOR_HUMAN,
+            proof=si.PROOF_ENTRA, employee=owner_principal,
+            principals=frozenset({owner_principal.principal}), expires_at=owner_exp,
+            identities=frozenset({OWNER[1], OWNER[0]}),
+            access="full_read:" + "+".join(sorted(ep.FULL_READ_SCOPES)) + ":mail_all",
+            full_mail=True,
+        )
+        owner = TestClient(create_app(self.backend, DevAuth(lambda: owner_session, mode="mock"),
+                                      secure_cookie=False), base_url="http://testserver")
+        self.assertEqual(owner.post("/api/auth/dev-login", json={}).status_code, 200)
         as_sam = {va.HEADER: va.key_of(COLLEAGUE[1])}
         # control: the header is a good one, a read as Sam is served as Sam
         seen = owner.get("/api/autopilot", headers=as_sam)

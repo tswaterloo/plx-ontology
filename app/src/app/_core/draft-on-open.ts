@@ -105,7 +105,8 @@ export function useDraftOnOpen(item: PreparedItem | null | undefined): DraftOnOp
     };
   }, [active, since]);
 
-  const state: DraftOnOpen["state"] = active ? "preparing" : failed ? "failed" : "idle";
+  // a request the server refused (it says why) is a failure to show, not an idle item with a hidden note
+  const state: DraftOnOpen["state"] = active ? "preparing" : failed || note ? "failed" : "idle";
   const why = failed ? (item?.plan_reason ?? "").split(":", 1)[0].replace(/_/g, " ").trim() : "";
   return {
     state,

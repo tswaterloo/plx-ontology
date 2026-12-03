@@ -44,4 +44,10 @@ if [ "$left" -gt 120 ]; then
 else
   vendor_rc=0
 fi
-[ "$spark_rc" = 0 ] && [ "$apply_rc" = 0 ] && [ "$vendor_rc" = 0 ]
+if [ "$spark_rc" = 0 ] && [ "$apply_rc" = 0 ] && [ "$vendor_rc" = 0 ]; then
+  if [ "${WHOLE_APPLY:-1}" = 1 ]; then
+    /data/venv/bin/python3 -m operating.ops_alarms_timers record-ok --state-dir "$state" --unit plx-proactive-whole.service || true
+  fi
+  exit 0
+fi
+exit 1

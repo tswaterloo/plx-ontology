@@ -187,7 +187,8 @@ describe("each page says what it is for", () => {
   it("every page outside a record opens with its one sentence (Memory and Templates have their own opening line)", () => {
     const records = new Set(["/account", "/order", "/customer", "/supplier", "/po", "/ao", "/object", "/source", "/orders", "/customers", "/suppliers", "/products", "/more", "/records"]);
     const own = new Set(["/templates"]);
-    const desk = new Set(["/", "/assist", "/quality"]);
+    // a desk leads with its own lead paragraph (the owner's work preview, /preview/work, is one)
+    const desk = new Set(["/", "/assist", "/quality", "/preview"]);
     // /my-work only opens Home now
     const pages = ROUTES.filter((r) => !records.has(r) && !own.has(r) && !desk.has(r));
     for (const r of pages) {
@@ -198,7 +199,9 @@ describe("each page says what it is for", () => {
     expect(readFileSync(join(__dirname, "home/alerts-view.tsx"), "utf8")).toContain(`<PageIntro path="/?show=alerts"`);
     expect(readFileSync(join(__dirname, "home/late-view.tsx"), "utf8")).toContain(`<PageIntro path="/?show=late"`);
     for (const r of own) expect(readFileSync(join(__dirname, "../app/(w)", r, "page.tsx"), "utf8"), r).toMatch(/text-muted">\s*\S/);
-    for (const r of desk) expect(readFileSync(join(__dirname, "../app/(w)", r === "/" ? "" : r, "page.tsx"), "utf8"), r).toMatch(/<h1|<Toolbar heading/);
+    // /preview holds one page, /preview/work
+    const deskPage = (r: string) => (r === "/" ? "" : r === "/preview" ? "preview/work" : r);
+    for (const r of desk) expect(readFileSync(join(__dirname, "../app/(w)", deskPage(r), "page.tsx"), "utf8"), r).toMatch(/<h1|<Toolbar heading/);
   });
 });
 

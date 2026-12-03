@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clean, fitLayout, kpiDeltas, monthFigure, NEEDS_ORDER, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, fitLayout, insightRowHref, kpiDeltas, monthFigure, NEEDS_ORDER, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
 import type { HomeNeedItem } from "@/lib/types";
@@ -216,5 +216,40 @@ describe("leftOutLines: what a measure leaves out, said the same on every page",
       { parameter: "x", says: "something", n: null },
     ])).toEqual(["Not counted here: 46 open on the books but not live", "Not counted here (count not read): something"]);
     expect(leftOutLines(undefined)).toEqual([]);
+  });
+});
+
+describe("insightRowHref: Home list rows open customer/supplier pages cleanly", () => {
+  it("opens customer account page by handle for Customers waiting and Overdue receivables rows", () => {
+    const cols = ["customer", "threads_waiting", "oldest_days", "latest_ask", "customer_code", "customer_handle", "customer_chain"];
+    const row = ["Dandylion Pet INC", 13, 12.4, "Need ETA", "DLION01", "bc://production/co/customers/1d5af4a8@v1", null];
+    expect(insightRowHref(cols, row, "customer", "Dandylion Pet INC", "Customers waiting on us")).toBe(
+      "/account?kind=customer&h=" + encodeURIComponent("bc://production/co/customers/1d5af4a8@v1"),
+    );
+  });
+
+  it("opens chain page when a Customers waiting row rolls up a customer chain", () => {
+    const cols = ["customer", "threads_waiting", "customer_code", "customer_handle", "customer_chain"];
+    const row = ["Terrible Herbst", 12, "TERR01", "bc://production/co/customers/abc@v1", "Terrible Herbst"];
+    expect(insightRowHref(cols, row, "customer", "Terrible Herbst", "Customers waiting on us")).toBe(
+      "/account?kind=chain&chain=" + encodeURIComponent("Terrible Herbst"),
+    );
+  });
+
+  it("falls back to /customer/<code> or safe name, avoiding 404 on names containing slashes", () => {
+    expect(insightRowHref(["customer", "customer_code"], ["Miracle 10/Clinic", "MIRA01"], "customer", "Miracle 10/Clinic", "Customers waiting on us")).toBe(
+      "/customer/MIRA01",
+    );
+    expect(insightRowHref(["customer"], ["Dandylion Pet INC"], "customer", "Dandylion Pet INC", "Customers waiting on us")).toBe(
+      "/customer/Dandylion%20Pet%20INC",
+    );
+    expect(insightRowHref(["customer"], ["Miracle 10/Clinic"], "customer", "Miracle 10/Clinic", "Customers waiting on us")).toContain("/ask?q=");
+  });
+
+  it("opens supplier page for supplier lists and Ask for topic lists", () => {
+    expect(insightRowHref(["supplier", "median_days"], ["Actera", 14], "supplier", "Actera", "Supplier lead time")).toBe(
+      "/supplier/Actera",
+    );
+    expect(insightRowHref(["topic", "requests"], ["Pricing", 9], "topic", "Pricing", "What customers asked us for")).toContain("/ask?q=");
   });
 });

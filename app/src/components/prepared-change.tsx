@@ -4,7 +4,7 @@
 // the person previews it and confirms in two clicks. The confirm carries the preview's
 // hash, so a change that moved since it was shown is refused and shown again.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { getPrepared, preparedStep } from "@/lib/api";
 import { operationLabel } from "@/lib/autopilot";
 import type { PreparedWrite } from "@/lib/types";
@@ -136,11 +136,18 @@ const STATES: Record<string, string> = {
     "Confirmed, but no result was recorded. Check the system before asking again.",
 };
 
-export function PreparedChange({ id }: { id: string }) {
+/** ``load``: read the change at once (a view that already asked to prepare it shows it whole). */
+export function PreparedChange({ id, load = false }: { id: string; load?: boolean }) {
   const [card, setCard] = useState<PreparedWrite | null>(null);
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!load) return;
+    const ctl = new AbortController();
+    getPrepared(id, ctl.signal).then((c) => !ctl.signal.aborted && setCard(c), (e) => !ctl.signal.aborted && setError(errorWords(e)));
+    return () => ctl.abort();
+  }, [id, load]);
   const run = async (step: () => Promise<PreparedWrite>) => {
     setBusy(true);
     setError(null);

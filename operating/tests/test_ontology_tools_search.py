@@ -84,8 +84,10 @@ class OpenTest(unittest.TestCase):
         self.assertEqual({tuple(c.get("near") or ()) for c in comms_calls},
                          {("ship", "date", "promised")})
         self.assertEqual(got["window_chars"], min(s.MANY_CHARS, s.MANY_TEXT // len(many)))
+        window_reads = [c for c in read_calls if "find" not in c]
+        self.assertTrue(window_reads)
         self.assertTrue(all(c["max_chars"] == got["window_chars"]
-                            for c in comms_calls + read_calls))
+                            for c in comms_calls + window_reads))
         self.assertNotIn("graph-mail://r.bbbbbbbbbb", [c["citation"] for c in comms_calls])
 
     def test_several_citations_cardinality_and_no_time_cut(self):

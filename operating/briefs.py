@@ -491,11 +491,32 @@ def _cite_objects(gap: Mapping[str, Any]) -> set[str]:
     return {o for o in out if isinstance(o, str)}
 
 
+_DAYS_PAST_RE = re.compile(r"\b(\d+)\s+days?\s+past\s+its\s+(?:due|required)\s+date\b", re.IGNORECASE)
+_ALLOCATED_STATUS_RE = re.compile(r"\(\s*status\s+allocated\s*\)", re.IGNORECASE)
+
+
 def _days_late(gap: Mapping[str, Any]) -> int | None:
-    """How many days late the alert says it is (its own ``event.days``); None when it states none."""
+    """How many days late the alert says it is (its own ``event.days``, else its summary's
+    explicit days-past-due wording); None when it states none."""
     event = gap.get("event")
     days = event.get("days") if isinstance(event, Mapping) else None
-    return days if isinstance(days, int) and not isinstance(days, bool) else None
+    if isinstance(days, int) and not isinstance(days, bool):
+        return days
+    m = _DAYS_PAST_RE.search(str(gap.get("summary") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _is_allocated_assembly_slip(gap: Mapping[str, Any]) -> bool:
+    """True for a Portal assembly order still sitting in unstarted ``allocated`` planning status
+    (484/604 past due with 0 realized in live DB — stale planning rows, not committed production
+    slips)."""
+    if gap.get("kind") != "production_late":
+        return False
+    oid = str(gap.get("object_id") or "")
+    otype = str(gap.get("object_type") or "")
+    if otype != "AssemblyOrder" and not oid.startswith("AssemblyOrder:"):
+        return False
+    return bool(_ALLOCATED_STATUS_RE.search(str(gap.get("summary") or "")))
 
 
 def alert_label(kind: str) -> str:
@@ -518,9 +539,11 @@ def _carried_note_re() -> Any:
 
 
 _BRIEF_RECHECK_NOTE_RE = _carried_note_re()
-# why a carried alert is not current, said once over the alerts it holds for
+# why a carried alert is not current, said once over the alerts it holds for.
+# Internal rule-version updates (``older_code``) are omitted from executive briefs: every
+# deploy bumps rule hashes across ~1,800 historical alerts, which is internal engineering
+# telemetry rather than a data-freshness problem for the CEO.
 CARRIED_SAID = {"older_data": "last checked before the newest data came in",
-                "older_code": "last checked before the alert rules were updated",
                 "check_failed": "from a check that failed",
                 "check_incomplete": "from a check that did not finish"}
 
@@ -2418,11 +2441,14 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
     quality = [g for g in seen if g["kind"] in QUALITY_KINDS]
     top = list(seen)
     slip_rows = [g for g in seen if g["kind"] in SLIP_KINDS]
-    # 12-02: assembly orders 102 to 180 days "past due" still open on paper topped the slips; a
-    # slip counts while it is current. The alert's own days late (``event.days``) decides; an
-    # alert that states none stays.
+    # 12-02: Portal assembly orders still stuck in ``allocated`` planning status (19–180 days
+    # past due, 0 realized) and stale >30-day alerts polluted Top slips; only current active
+    # slips belong on the executive review.
     stale_slips = [g for g in slip_rows if _days_late(g) is not None and _days_late(g) > STALE_ALERT_DAYS]
-    slips = [g for g in slip_rows if g not in stale_slips]
+    stale_ids = {id(g) for g in stale_slips}
+    planning_slips = [g for g in slip_rows if id(g) not in stale_ids and _is_allocated_assembly_slip(g)]
+    planning_ids = {id(g) for g in planning_slips}
+    slips = [g for g in slip_rows if id(g) not in stale_ids and id(g) not in planning_ids]
     aging = [g for g in seen if g["kind"] in AGING_KINDS]
     suppliers = [g for g in seen if g["kind"] in SUPPLIER_KINDS]
     missed = [g for g in every if g["kind"] == "commitment_missed"
@@ -2449,7 +2475,11 @@ def weekly_review(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
                        note="Each reason is the alert's own cited summary."
                             + (f" {len(stale_slips)} more are over {STALE_ALERT_DAYS} days late: "
                                "old records, on the alert list, not counted as slips here."
-                               if stale_slips else ""), reads=reads),
+                               if stale_slips else "")
+                            + (f" {len(planning_slips)} unstarted allocated assembly "
+                               f"{'order is' if len(planning_slips) == 1 else 'orders are'} "
+                               "left out of slips here."
+                               if planning_slips else ""), reads=reads),
         _alert_section("alert_flow", "Alerts opened and closed", [
             g for g in every if _in_week(g.get("first_seen"), start, end)], inbox,
             limit=TOP_ALERTS, figures=flow,

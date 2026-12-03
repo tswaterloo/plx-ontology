@@ -27,7 +27,7 @@ regexp_replace regexp_match regexp_matches regexp_count regexp_substr starts_wit
 cardinality array_length array_position array_remove array_to_string string_to_array
 unnest generate_series row_number rank dense_rank percent_rank cume_dist ntile lag lead
 first_value last_value nth_value to_tsvector to_tsquery plainto_tsquery phraseto_tsquery
-websearch_to_tsquery ts_rank ts_rank_cd ts_headline to_jsonb
+websearch_to_tsquery ts_rank ts_rank_cd ts_headline to_jsonb mentions
 jsonb_each_text jsonb_object_keys jsonb_array_elements_text jsonb_typeof jsonb_array_length
 jsonb_extract_path_text
 corr covar_pop covar_samp regr_slope regr_intercept regr_r2 regr_count regr_avgx regr_avgy

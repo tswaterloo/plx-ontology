@@ -1461,7 +1461,7 @@ def _model_draft(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
     # the sender's unbroken run before this message is part of what they wrote (pages shared
     # one by one, then "Kindly go through these"), with each one's links and attachments: the
     # draft and the card both read it
-    text, _run = _chat_run.message_with_run(queue.path.parent.parent, event, text)
+    text, _run, _own = _chat_run.message_with_run(queue.path.parent.parent, event, text)
     found = [str(work[k]["body"]) for k in ("draft", "teams_draft")
              if isinstance(work.get(k), Mapping) and work[k].get("body")]
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}

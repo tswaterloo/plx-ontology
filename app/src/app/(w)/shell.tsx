@@ -828,6 +828,7 @@ export function isAllowedInViewAs(path: string, tab: string | null): boolean {
     path === "/order" ||
     path === "/account" ||
     path === "/data-health" ||
+    path === "/preview/work" ||
     path.startsWith("/po/") ||
     path === "/source" ||
     path.startsWith("/source/") ||

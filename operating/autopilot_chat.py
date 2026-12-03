@@ -27,7 +27,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 THREAD = 30            # earlier messages of the chat (more: said so, ``shown_list``)
 THREAD_CHARS = 3000    # of each (a cut is said in the text, ``shown``)
@@ -262,30 +262,68 @@ def _located(state: Path, event: Mapping[str, Any], cache: Optional[dict] = None
     return msgs, next((i for i, m in enumerate(msgs) if m["id"] == mid), None)
 
 
+RUN_FALLBACK_SECONDS = 15 * 60   # a chat with too few gaps to learn the sender's rhythm from
+RUN_BREAK_RATIO = 3.0            # a jump this big between sorted gaps separates "one go" from "another time"
+
+
+def _instant_of(at: str) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def run_gap_limit(msgs: Sequence[Mapping[str, str]]) -> float:
+    """How long a gap, in seconds, still keeps two messages of one sender in one go, learned from
+    this chat: the gaps between its consecutive messages of one sender fall in two groups (the
+    seconds between pages shared one after another, the hours or days between separate times they
+    wrote), and the limit is midway (geometrically) at the biggest jump between them. Fewer than
+    three such gaps, or no jump of ``RUN_BREAK_RATIO``: ``RUN_FALLBACK_SECONDS``."""
+    gaps = []
+    for a, b in zip(msgs, msgs[1:]):
+        ta, tb = _instant_of(a["at"]), _instant_of(b["at"])
+        if a["sender"] == b["sender"] and ta and tb:
+            gaps.append(max((tb - ta).total_seconds(), 1.0))
+    gaps.sort()
+    if len(gaps) < 3:
+        return float(RUN_FALLBACK_SECONDS)
+    jump = max(range(len(gaps) - 1), key=lambda i: gaps[i + 1] / gaps[i])
+    if gaps[jump + 1] / gaps[jump] < RUN_BREAK_RATIO:
+        return float(RUN_FALLBACK_SECONDS)
+    return (gaps[jump] * gaps[jump + 1]) ** 0.5
+
+
 def chat_run(state: Path, event: Mapping[str, Any], cache: Optional[dict] = None) -> list[str]:
-    """What the sender wrote just before this message with no one else writing in between (an
-    unbroken run of the same sender in the same chat), oldest first, links and attachments
-    included. A person shares pages one message at a time and then says "Kindly go through
-    these": the ask is the run, not its last line. [] for a message that starts a run, a
-    channel post, or anything unreadable. ``cache``: a list's chats read once each."""
+    """What the sender wrote just before this message, in one go: the messages before it of the
+    same sender in the same chat with no one else writing in between and no gap longer than the
+    chat's own rhythm (``run_gap_limit``), oldest first, links and attachments included. A person
+    shares pages one message at a time and then says "Kindly go through these": the ask is that
+    run, not its last line and never what they wrote days before. [] for a message that starts a
+    run, a channel post, or anything unreadable. ``cache``: a list's chats read once each."""
     msgs, at = _located(state, event, cache)
     if at is None:
         return []
+    limit = run_gap_limit(msgs)
     run: list[str] = []
+    later = _instant_of(msgs[at]["at"])
     for m in reversed(msgs[:at]):
-        if m["sender"] != msgs[at]["sender"]:
+        t = _instant_of(m["at"])
+        if m["sender"] != msgs[at]["sender"] or t is None or later is None \
+                or (later - t).total_seconds() > limit:
             break
         run.append(m["text"])
+        later = t
     return list(reversed(run))
 
 
 def message_with_run(state: Path, event: Mapping[str, Any], text: str,
-                     cache: Optional[dict] = None) -> tuple[str, list[str]]:
+                     cache: Optional[dict] = None) -> tuple[str, list[str], str]:
     """(what the sender wrote: their run, then the message with its own links and attachments,
-    one line each; the run's lines). The one rule the draft, the card and the stale check share."""
+    one line each; the run's lines; the message's own text alone). The one rule the draft, the
+    card and the stale check share; the card is titled by the own text, never by the run."""
     msgs, at = _located(state, event, cache)
     if at is None:
-        return text, []
+        return text, [], text
     run = chat_run(state, event, cache)
-    own = msgs[at]["text"] if msgs[at]["text"].startswith(text.strip()[:40]) or not text.strip() else text
-    return "\n".join([*run, own]), run
+    own = msgs[at]["text"] or text      # the capture's own words, links included, whatever text was kept
+    return "\n".join([*run, own]), run, own

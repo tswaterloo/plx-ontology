@@ -88,6 +88,15 @@ class LoadGate(unittest.TestCase):
         code, said = self.run_gate(11.9)          # quiet box: always runs
         self.assertEqual((code, said.split(":")[0]), (0, "run"))
 
+    def test_sub_minute_timer_jitter_at_bound_runs(self):
+        self.assertEqual(self.run_gate(15.0)[0], 0)
+        self.age(44.2)                            # 48 s left: still skips
+        self.assertEqual(self.run_gate(15.0)[0], 1)
+        self.age(0.6)                             # 44.8 min elapsed (12 s left, rounds to 0 min): runs
+        code, said = self.run_gate(15.0)
+        self.assertEqual(code, 0, said)
+        self.assertIn("run anyway:", said)
+
     def test_what_it_cannot_read_or_write_runs_and_is_said(self):
         code, said = self.run_gate(None)
         self.assertEqual(code, 0)

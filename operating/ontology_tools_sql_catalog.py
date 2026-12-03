@@ -21,9 +21,11 @@ RULES = (
     "New_York). sales_invoices.pilot = true marks Business Central invoices; "
     "purchase_orders.pilot = true marks Business Central pilot orders (test and migration "
     "orders no other system issued: leave them out unless asked). Text compares "
-    "case-sensitively: ILIKE '%word%' for names. An array column (addresses, domains, customers, suppliers, "
-    "records) is indexed for containment: domains @> ARRAY['univar.com'] (exact, lower "
-    "case) uses the index; unnest() with ILIKE reads every row (past the time limit). A column in a row's withheld list is one you may not read (NULL). "
+    "case-sensitively: ILIKE '%word%' for names. Array columns (addresses, domains, "
+    "customers, suppliers, records): domains @> ARRAY['univar.com'] (exact, lower case) uses "
+    "the index; unnest() with ILIKE reads every row. emails.said is a mail's first 255 chars; "
+    "a mail, Teams message or attachment with words anywhere in its text: handle = "
+    "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). A column in a row's withheld list is one you may not read (NULL). "
     "Each row has a handle: select it to cite the record. A result row's cells line up "
     "with its columns.")
 # the generic views' rule (``records``), said only while they are served (``served_views``)

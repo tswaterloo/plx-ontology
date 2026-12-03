@@ -409,6 +409,10 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
         # once ``generic_records`` built them
         made += generic_views.make_views(write, schema,
                                          step=lambda f, what: step(write, f, what))
+        # plx.sql's index lookups over the communications views (``sql_narrow``)
+        from operating.pg import sql_narrow
+        if step(write, lambda w: sql_narrow.install(w, schema), f"{dst} narrow/mentions"):
+            made.append(f"{dst}.narrow, {dst}.mentions")
         # daily AR snapshots (migration 0087): guarded views when the table exists
         if write.execute("SELECT to_regclass(%s)",
                          (f"{src}.ar_daily_snapshots",)).fetchone()[0] is not None:

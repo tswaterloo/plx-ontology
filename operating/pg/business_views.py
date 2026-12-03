@@ -2905,6 +2905,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             heartbeat.stop()
         print(json.dumps(got, default=str))
+        if not got.get("all_failed") and not got.get("skipped"):
+            state_dir = os.environ.get("PLX_INGEST_STATE") or os.environ.get("PLX_STATE_DIR")
+            if state_dir:
+                from operating.ops_alarms_timers import record_unit_ok
+                record_unit_ok(state_dir, "plx-business-views.service")
         return 1 if got.get("all_failed") else 0
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as meta:   # one build at a time, as refresh

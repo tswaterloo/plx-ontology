@@ -45,7 +45,7 @@ class WeeklyReviewShipmentsSql(unittest.TestCase):
         sql_calls = []
 
         def call(tool, args):
-            if tool == "plx.sql":
+            if tool == "plx.sql" and "FROM shipments" in args["sql"] and "required_date" in args["sql"]:
                 sql_calls.append(args["sql"])
                 if "ship_date >= '2026-11-02'" in args["sql"]:
                     return {

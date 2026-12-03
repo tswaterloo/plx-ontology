@@ -3912,3 +3912,95 @@ export async function preparePoUpdates(keys: string[]): Promise<{ results: { key
     results: { key: string; prepared_id?: string | null; error?: string | null }[];
   };
 }
+
+// ---- Draft quotes (operator_api/quote_api.py): the person's own working quotes ----------------
+
+/** One tier of a quote option as the server figured it (Decimal strings, never re-computed here). */
+export type QuoteTier = {
+  quantity: string; price: string | null; price_basis?: string | null;
+  revenue_cad?: string | null; cost_cad?: string | null; margin_cad?: string | null;
+  revenue_usd?: string | null; cost_usd?: string | null; margin_usd?: string | null;
+  margin_pct?: string | null; making_money?: boolean | null;
+  source?: { invoice?: string | null; date?: string | null; handle?: string | null } | null;
+  /** The same tier at the other stated exchange rates (each named), as the server figured it. */
+  at_other_rates?: { rate?: string | null; label?: string | null; margin_pct?: string | null; margin_cad?: string | null; margin_usd?: string | null; making_money?: boolean | null }[];
+};
+export type QuoteOptionFigures = {
+  id: string; label: string; unit: string; item_code?: string | null; unit_cost_cad?: string | null;
+  gaps: string[]; tiers: QuoteTier[];
+};
+export type QuoteFigures = {
+  currency: string; rate?: string | null; selected: string; options: QuoteOptionFigures[];
+  recommendation?: { option?: string | null; why?: string[] } | null;
+};
+export type QuoteHeadline = {
+  option?: string | null; quantity?: string | null; unit?: string | null; price?: string | null;
+  margin_cad?: string | null; margin_usd?: string | null; margin_pct?: string | null;
+  making_money?: boolean | null; status?: string | null;
+};
+export type QuoteDraft = {
+  id: string; status: string; version: number; updated_at?: string | null; created_at?: string | null;
+  customer?: { name?: string | null; customer_code?: string | null; email?: string | null; currency?: string | null } | null;
+  product?: { name?: string | null; item_code?: string | null } | null;
+  assumptions: string[]; target_margin_pct?: string | number | null; selected: string;
+  fx?: { rate?: string | null; label?: string | null; as_of?: string | null; basis?: string | null } | null;
+  fx_other?: { rate?: string | null; label?: string | null; as_of?: string | null; basis?: string | null }[];
+  evidence?: { variants_available?: { item_code?: string | null; fm_code?: string | null; name?: string | null }[] } | null;
+  options: { id: string; label: string }[];
+  finish?: Record<string, unknown> | null;
+};
+export type QuoteView = { status: string; draft: QuoteDraft; figures: QuoteFigures; headline: QuoteHeadline; change?: Record<string, unknown> | null };
+export type QuoteListItem = { id: string; customer?: string | null; product?: string | null; status?: string | null; version?: number | null; updated_at?: string | null; headline?: QuoteHeadline | null };
+export type QuoteList = { status: string; total: number; items: QuoteListItem[] };
+/** One structured change (``quote_draft.OPS``): the server applies it and says what moved. */
+export type QuoteChange = { op: string } & Record<string, unknown>;
+
+/** Your draft quotes, newest first. */
+export function getQuotes(signal?: AbortSignal): Promise<QuoteList> {
+  return getFresh<QuoteList>("/api/quotes", 15_000, signal);
+}
+
+/** One draft quote with its figures now. */
+export function getQuote(id: string, signal?: AbortSignal): Promise<QuoteView> {
+  return getJson<QuoteView>(`/api/quotes/${encodeURIComponent(id)}`, signal);
+}
+
+/** Change a draft quote; the answer says what moved and the margin before and after. Nothing is sent. */
+export async function changeQuote(id: string, changes: QuoteChange[]): Promise<QuoteView> {
+  return (await (await call(`/api/quotes/${encodeURIComponent(id)}/changes`, { method: "POST", json: { changes } })).json()) as QuoteView;
+}
+
+/** What finishing a draft quote prepared: the customer's document, the email and the Business
+ *  Central sales quote as prepared changes (each confirmed on its own card), the Sage lines. */
+export type QuoteFinished = {
+  status: string; quote_number?: string | null; valid_until?: string | null; draft_id?: string | null;
+  document?: { made?: boolean; why?: string | null; name?: string | null; download_url?: string | null } | null;
+  email?: { prepared?: boolean; prepared_id?: string | null; why?: string | null } | null;
+  bc?: { prepared?: boolean; prepared_id?: string | null; why?: string | null } | null;
+  record?: string | null;
+};
+
+/** Make the quote document and prepare the email and the BC sales quote for your confirm. Nothing is sent or written. */
+export async function finishQuote(id: string, body: { to?: string[]; bc_customer?: string } = {}): Promise<QuoteFinished> {
+  return (await (await call(`/api/quotes/${encodeURIComponent(id)}/finish`, { method: "POST", json: body })).json()) as QuoteFinished;
+}
+
+/** The Work focus view's words for some items: a short title, why it needs you, the choices and
+ * what each leads to. Written once per item on the server under fixed copy rules (owner only). */
+export type DisplayChoice = { label: string; consequence: string };
+export type DisplayText = { title: string; why: string; brief?: string; choices: DisplayChoice[]; source: "model" | "rules" };
+export type DisplayFacts = {
+  key: string;
+  kind: string;
+  who?: string | null;
+  channel?: string | null;
+  at?: string | null;
+  text?: string | null;
+  said?: string | null;
+  options?: { label: string; reply?: string | null }[];
+};
+export async function getDisplayText(items: DisplayFacts[]): Promise<Record<string, DisplayText>> {
+  if (!items.length) return {};
+  const res = await call("/api/work/display", { method: "POST", json: { items } });
+  return ((await res.json()) as { items: Record<string, DisplayText> }).items ?? {};
+}

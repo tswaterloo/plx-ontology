@@ -60,6 +60,7 @@ from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
 from operating.pg import business_views as bv
 from operating.pg import rls
 from operating.pg import sql_views
+from operating import ontology_tools_sql_narrow as narrowing
 from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
     FUNCTIONS, STATEMENT_WORDS, SYNTAX, _LOCKING, _WORD, _bad, _column_list,
     _tokens, check)
@@ -342,6 +343,10 @@ class SqlTool:
         guarded = sql_views.guarded_schema()
         sql = check(sql, schemas=self._schema_names(conn),
                     allowed_schema="" if moment is not None else guarded)
+        if moment is not None and narrowing.calls_mentions(sql):
+            # the whole-text match reads today's text: never inside an answer as of then
+            raise ToolError("not_ready", "mentions is not read as of a past moment",
+                            "filter on the view's own columns")
         if moment is not None:
             # a replay of a past moment (``read_ceiling``): the views read as then
             sql = read_ceiling.bounded_sql(sql, moment, guarded)
@@ -1908,7 +1913,6 @@ class SqlTool:
         """One checked statement read as ``actor`` through the door (the one read of
         ``plx.sql``: ``_query`` shows it, ``chain`` walks with it): its columns, every row,
         the profile, the sources and what the reader's door withheld."""
-        wrapped = f"SELECT * FROM (\n{sql}\n) AS plx_q"
         views = sorted(v for v in bv.VIEWS if re.search(rf"\b{v}\b", sql, re.I))
         derived = [v for v in COMMS_DERIVED if re.search(rf"\b{v}\b", sql, re.I)]
         # the communications views read their own settings beside the door's: only when
@@ -1933,8 +1937,15 @@ class SqlTool:
                 # a view whose rows carry a mark it does not mask: no wait ends that
                 raise ToolError("not_ready", f"{', '.join(refused)} cannot be read here "
                                 "yet", "use plx.search")
+            # the statement as sent: its index lookups added beside the model's own
+            # conditions (``ontology_tools_sql_narrow``: the same rows); never under a replay
+            run = sql
+            if _ceiling() is None:
+                with phase("sql.narrow"):
+                    run = narrowing.prepare(sql, pg, bv.SCHEMA, sql_views.guarded_schema())
             with phase("sql.plan"):
-                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) " + wrapped).fetchone()
+                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT * FROM (\n" + run
+                                     + "\n) AS plx_q").fetchone()
             plan = plan if isinstance(plan, list) else json.loads(plan)
             cost = float(plan[0]["Plan"]["Total Cost"])
             # every reader reads as an analyst at a psql prompt does (owner 11-22: the same
@@ -1944,7 +1955,7 @@ class SqlTool:
             if cost > MAX_COST:
                 _costly_slot(pg)
             with phase("sql.fetch"):
-                cols, rows, stopped, profile = _fetch(pg, sql)
+                cols, rows, stopped, profile = _fetch(pg, run, said=sql)
             with phase("sql.visible"):
                 seen = _visible(pg, views, cols, rows)
             return (cols, rows, stopped, _built(pg, views), seen, profile, data_as_of(pg))
@@ -2896,13 +2907,16 @@ def _type_categories(pg: Any, oids: set[int]) -> dict[int, str]:
     return kinds
 
 
-def _fetch(pg: Any, sql: str) -> tuple[list[str], RowStore, bool, dict[str, Any]]:
+def _fetch(pg: Any, sql: str, said: str | None = None
+           ) -> tuple[list[str], RowStore, bool, dict[str, Any]]:
     """``sql``'s columns and EVERY row of its result, run once in this snapshot and kept in a
     ``RowStore`` (memory up to ``HELD_ROWS``, then disk): nothing is cut by a row count or a
     byte count. Returns the columns, the store, False (nothing stopped the read: the name
     kept for the caller) and the host's profile of the whole result (``result_profile``:
     exact counts, NULLs, distinct values, sums per currency; from the rows when they are few,
-    else one aggregate statement over the same query)."""
+    else one aggregate statement over the same query). ``said``: the statement as the model
+    wrote it, when ``sql`` is it narrowed (``ontology_tools_sql_narrow``): the facts the
+    profile states are read from it."""
     head = pg.execute(f"SELECT * FROM (\n{sql}\n) AS plx_q LIMIT 0")
     described = head.description
     cols = [d.name for d in described]
@@ -2940,7 +2954,8 @@ def _fetch(pg: Any, sql: str) -> tuple[list[str], RowStore, bool, dict[str, Any]
     except BaseException:
         store.close()
         raise
-    return cols, store, False, {**profile, **result_profile.statement_facts(sql, profile)}
+    return cols, store, False, {**profile,
+                                **result_profile.statement_facts(said or sql, profile)}
 
 
 VISIBLE_HANDLES = 5000   # handles asked of a view per statement (every handle is asked)

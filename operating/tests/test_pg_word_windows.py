@@ -26,7 +26,7 @@ def _windows(share: float, *, fields=None, table="value_text") -> list[tuple[int
     ww.facts = facts
     ww.refresh = lambda: facts   # type: ignore[method-assign]
 
-    def read(_table, _query, lo, hi, *_rest):
+    def read(_table, _query, lo, hi, *_rest, **_kw):
         reads.append((lo, hi))
         return []   # nothing matches: every window is read
     ww._read = read   # type: ignore[method-assign]
@@ -71,7 +71,7 @@ class WordWindowTests(unittest.TestCase):
         ww.facts = facts
         ww.refresh = lambda: facts   # type: ignore[method-assign]
 
-        def read(_table, _query, lo, hi, *_rest):
+        def read(_table, _query, lo, hi, *_rest, **_kw):
             reads.append((lo, hi))
             return [(c,) for c in stored if lo <= c <= hi]
         ww._read = read   # type: ignore[method-assign]

@@ -1021,6 +1021,12 @@ class _FakePostgres:
 
     def __init__(self, conn):
         self.inner, self.version, self._lock = conn, 1, threading.RLock()
+        conn.create_function(
+            "split_part", 3,
+            lambda s, sep, n: ("" if s is None else (
+                (s.split(sep)[n - 1] if 0 < n <= len(s.split(sep)) else "") if sep else (s if n == 1 else "")
+            )),
+        )
         self.load = {"generation": {"content_digest": "g1"}}
         self.changed, self.owned = set(), []
         self.meta = [("schema_digest", "s1"), ("steps_digest", "t1")]

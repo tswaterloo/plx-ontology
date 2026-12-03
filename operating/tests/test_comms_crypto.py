@@ -361,6 +361,7 @@ class InDatabaseTest(unittest.TestCase):
         from operating.pg import scratch_db
         cls.work = Path(tempfile.mkdtemp(prefix="comms-crypto-"))
         cls.so = build_extension(cls.work)
+        scratch_db.use_test_cluster()
         cls.db, cls.dsn = scratch_db.create_db()
         cls.reader = f"plx_test_reader_{os.getpid()}"
         os.environ[LOCAL_DEV_FLAG] = "1"

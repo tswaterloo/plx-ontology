@@ -42,7 +42,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from . import ops_notify
@@ -230,8 +232,61 @@ def _span(hours: float) -> str:
         f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} days")
 
 
+UNIT_OK_DIR = "unit-ok"
+_SAFE_UNIT = re.compile(r"^[A-Za-z0-9@._-]{1,128}$")
+
+
+def record_unit_ok(state_dir: Path | str | None, unit: str,
+                   now: Optional[datetime] = None) -> None:
+    """Record a verified clean completion (exit 0) for ``unit`` under
+    ``<state_dir>/ops-alarms/unit-ok/<unit>``.
+
+    Systemd clears ``ExecMainExitTimestamp`` and sets ``Result=exec-condition`` as soon as a
+    timer's next tick is skipped by ``ExecCondition`` (which can happen 1 s after a long run
+    finishes), wiping ``Result=success`` before the 5-minute alarm poll runs. Calling this
+    immediately before a clean exit 0 lets ``timer_checks`` observe real completions without
+    missing them between polls; crashed, failed, or skipped runs never reach this call."""
+    if not state_dir or not _SAFE_UNIT.match(unit or ""):
+        return
+    when = now or datetime.now(timezone.utc)
+    try:
+        folder = Path(state_dir) / "ops-alarms" / UNIT_OK_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / unit
+        tmp = folder / f".{unit}.{os.getpid()}.tmp"
+        tmp.write_text(_iso(when) + "\n", encoding="utf-8")
+        os.replace(tmp, dest)
+    except OSError:
+        pass
+
+
+def load_unit_ok(state_dir: Optional[Path]) -> dict[str, datetime]:
+    """Read verified clean-completion timestamps written by ``record_unit_ok``."""
+    if state_dir is None:
+        return {}
+    folder = Path(state_dir) / "ops-alarms" / UNIT_OK_DIR
+    if not folder.is_dir():
+        return {}
+    out: dict[str, datetime] = {}
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if entry.name.startswith(".") or not _SAFE_UNIT.match(entry.name):
+            continue
+        try:
+            ts = _parse(entry.read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+        if ts is not None:
+            out[entry.name] = ts
+    return out
+
+
 def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
-                 table: Mapping[str, Any], runs: dict[str, Any], now: datetime
+                 table: Mapping[str, Any], runs: dict[str, Any], now: datetime,
+                 *, unit_ok: Optional[Mapping[str, datetime]] = None
                  ) -> list[Check]:
     """The timer checks of one host's reading; ``runs`` (the alarm state's
     ``timer_runs``) is updated in place."""
@@ -251,22 +306,41 @@ def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
                 continue
             if row.get("watch") is False:
                 continue
-            service = by_id.get(t.get("Unit", ""), {})
+            service_id = t.get("Unit", "")
+            service = by_id.get(service_id, {})
             seen = runs.setdefault(name, {"seen_at": _iso(now)})
             seen["checked_at"] = _iso(now)
             run = last_run(service) if service else None
+            # Verified clean completion recorded directly by the unit before exit 0:
+            # advances ok_at even when a later ExecCondition skip cleared systemd's
+            # Result=success before this 5-minute poll, unless the unit failed at/after it.
+            ok_stamp = (unit_ok or {}).get(service_id) if scope == "system" else None
+            if ok_stamp is not None and ok_stamp <= now + timedelta(minutes=5):
+                failed_after = (
+                    service.get("ActiveState") == "failed"
+                    or (run is not None and run[0] == "failed" and run[1] >= ok_stamp)
+                )
+                prev_ok = _parse(seen.get("ok_at"))
+                if not failed_after and (prev_ok is None or ok_stamp > prev_ok):
+                    seen["ok_at"] = _iso(ok_stamp)
+                    seen["failed"] = None
+                    prev_skip = _parse(seen.get("skip_since"))
+                    if prev_skip is None or prev_skip <= ok_stamp:
+                        seen.update(skips=0, skip_since=None, skip_why=None)
             if run is not None:
                 kind, when, why = run
                 newer = _parse(seen.get("last_end"))
                 if newer is None or when > newer:
                     seen["last_end"] = _iso(when)
+                    cur_ok = _parse(seen.get("ok_at"))
                     if kind == "success":
                         seen.update(ok_at=_iso(when), skips=0, skip_since=None,
                                     skip_why=None, failed=None)
                     elif kind == "skipped":
-                        seen["skips"] = int(seen.get("skips") or 0) + 1
-                        seen["skip_since"] = seen.get("skip_since") or _iso(when)
-                        seen["skip_why"] = why
+                        if cur_ok is None or when > cur_ok:
+                            seen["skips"] = int(seen.get("skips") or 0) + 1
+                            seen["skip_since"] = seen.get("skip_since") or _iso(when)
+                            seen["skip_why"] = why
                     else:
                         seen["failed"] = why
             ok_at = _parse(seen.get("ok_at"))
@@ -361,7 +435,8 @@ def spark_checks(health: Optional[Mapping[str, Any]], table: Mapping[str, Any],
 
 
 def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict[str, Any],
-               now: datetime) -> list[Check]:
+               now: datetime, *, unit_ok: Optional[Mapping[str, datetime]] = None
+               ) -> list[Check]:
     """The box's timers and its failed units other than ``plx-*`` (``unit:`` has those)."""
     try:
         units = parse_snapshot(snapshot())
@@ -369,7 +444,7 @@ def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict
         return [_check(f"units_seen:{BOX}", None, 0, None, "",
                        f"unit probe unreadable ({type(exc).__name__})")]
     out = [_check(f"units_seen:{BOX}", None, 0, False, "", "")]
-    out += timer_checks(BOX, units, table, runs, now)
+    out += timer_checks(BOX, units, table, runs, now, unit_ok=unit_ok)
     out += failed_unit_checks(BOX, units, table, lambda s, u: u.startswith("plx-"))
     return out
 
@@ -387,7 +462,7 @@ def all_checks(state: Path, now: datetime, environ: Mapping[str, str],
                 _check(f"units_seen:{BOX}", None, 0, None, "", "no table")]
     runs = (held if held is not None else {}).setdefault("timer_runs", {})
     out = [_check("timer_table", None, 0, False, "", "")]
-    out += box_checks(snapshot, table, runs, now)
+    out += box_checks(snapshot, table, runs, now, unit_ok=load_unit_ok(state))
     out += spark_checks(health(state, now), table, runs, now)
     keep = now - timedelta(days=14)   # timers gone for two weeks: forgotten
     for name in [n for n, r in runs.items()
@@ -466,3 +541,20 @@ def standby_checks(found: Mapping[str, Any]) -> list[Check]:
                           "archive no longer receives WAL"))
         out[-1]["level"] = "critical"
     return out
+
+
+def _cli(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="python3 -m operating.ops_alarms_timers")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("record-ok")
+    r.add_argument("--state-dir", required=True)
+    r.add_argument("--unit", required=True)
+    args = ap.parse_args(argv)
+    if args.cmd == "record-ok":
+        record_unit_ok(args.state_dir, args.unit)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_cli())

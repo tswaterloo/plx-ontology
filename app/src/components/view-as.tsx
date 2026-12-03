@@ -20,15 +20,16 @@ export function useReaderWords(): { you: string; your: string; You: string; Your
   return { you: v.name, your: own, You: v.name, Your: own };
 }
 
-/** Start or stop viewing (each audited), then reload so every screen reads again as the new reader. */
-export async function switchTo(v: ViewingAs | null) {
+/** Start or stop viewing (each audited), then reload so every screen reads again as the new
+ *  reader; ``to`` is the page that opens after (Home unless a page keeps its own place). */
+export async function switchTo(v: ViewingAs | null, to = "/") {
   const was = viewingAs();
   // ownPath("/api/view-as/...") already omits X-PLX-View-As; update storage silently right before
   // reloading so mounted components do not fire duplicate /api/home/needs reads mid-transition.
   if (was && was.key !== v?.key) await markViewAs("stop", was.key);
   if (v) await markViewAs("start", v.key);
   setViewingAsSilent(v);
-  window.location.assign("/");
+  window.location.assign(to);
 }
 
 /**

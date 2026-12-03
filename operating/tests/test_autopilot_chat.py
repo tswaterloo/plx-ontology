@@ -229,6 +229,9 @@ class SharedLinks(unittest.TestCase):
                                    "attachments": list(atts)})
             s.conn.execute("INSERT INTO versions VALUES ('teams_chat', ?, ?, ?, NULL)",
                            (CHAT, at + mid, json.dumps(payload)))
+        # what the sender wrote on other days, with no one else between: never part of this ask
+        put("2026-11-15T08:30:00Z", JO, "x1", "<p>https://claude.ai/artifact/abc</p>", "https://claude.ai/artifact/abc")
+        put("2026-11-26T10:19:00Z", JO, "x2", "<p>Are we working today?</p>", "Are we working today?")
         put("2026-11-27T09:00:00Z", JO, "a", '<p><a href="https://x.example/paper-on-keys/">https://x.example/paper-on-k…</a></p>',
             "https://x.example/paper-on-k…")
         put("2026-11-27T09:00:05Z", JO, "b", '<p><a href="https://docs.example/kms.html">Encryption guide</a></p>',
@@ -246,11 +249,19 @@ class SharedLinks(unittest.TestCase):
     def test_a_shared_page_keeps_its_address_and_the_run_before_the_ask_is_the_ask(self):
         s = self._store()
         run = chat.chat_run(s.state, self.EV)
-        self.assertEqual(len(run), 2)
+        self.assertEqual(len(run), 2)                       # not the two earlier days' messages
         self.assertIn("<https://x.example/paper-on-keys/>", run[0])        # the cut title's full address
         self.assertIn("Encryption guide <https://docs.example/kms.html>", run[1])
         self.assertIn("attachment plan.pdf <https://files.example/plan.pdf>",
                       chat.message_text(s.state, self.EV))
+
+    def test_the_limit_is_learned_from_the_chats_own_gaps(self):
+        s = self._store()
+        msgs, _at = chat._located(s.state, self.EV)
+        limit = chat.run_gap_limit(msgs)
+        self.assertGreater(limit, 25)                       # past the seconds between shared pages
+        self.assertLess(limit, 24 * 3600)                   # short of the next day
+        self.assertEqual(chat.run_gap_limit(msgs[:2]), chat.RUN_FALLBACK_SECONDS)   # too few gaps to learn from
 
     def test_the_run_stops_where_someone_else_wrote(self):
         s = self._store(same_sender_run=False)

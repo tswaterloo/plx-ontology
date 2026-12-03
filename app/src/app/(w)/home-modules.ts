@@ -361,3 +361,58 @@ export function monthFigure(points: { currency: string; month: string; value: nu
     sofar: shown !== latest ? { month: latest, parts: ranked.map((c) => ({ currency: c, value: val(c, latest) })) } : null,
   };
 }
+
+/** Whether a string is safe as a friendly path segment (/customer/<ref>, /supplier/<ref>):
+ *  matches `friendlyRef` in friendly-record.tsx so clicking a row never 404s on a slash. */
+// eslint-disable-next-line no-control-regex
+const SAFE_FRIENDLY_REF = /^[^:/\\\u0000-\u001f\u007f]{1,100}$/;
+
+/** Destination URL when clicking a row in a Home InsightList (e.g. Customers waiting on us,
+ *  Overdue receivables, Supplier lead time). Customer and supplier rows open their record page
+ *  directly (/account?kind=... or /customer/<code>); other lists fall back to Ask. */
+export function insightRowHref(
+  cols: readonly string[],
+  row: readonly unknown[],
+  headCol: string,
+  headValue: unknown,
+  displayTitle: string,
+): string {
+  const cell = (name: string): string => {
+    const idx = cols.indexOf(name);
+    if (idx < 0) return "";
+    const v = row[idx];
+    return v == null ? "" : String(v).trim();
+  };
+  const label = headValue == null ? "" : String(headValue).trim();
+  const key = headCol.trim().toLowerCase();
+  if (key === "customer" || key === "customer_name") {
+    const chain = cell("customer_chain") || cell("chain");
+    if (chain && label && chain.toLowerCase() === label.toLowerCase()) {
+      return `/account?kind=chain&chain=${encodeURIComponent(chain)}`;
+    }
+    const handle = cell("customer_handle") || cell("handle");
+    if (handle && handle.includes("://")) {
+      return `/account?kind=customer&h=${encodeURIComponent(handle)}`;
+    }
+    const code = cell("customer_code");
+    if (code && SAFE_FRIENDLY_REF.test(code)) {
+      return `/customer/${encodeURIComponent(code)}`;
+    }
+    if (label && SAFE_FRIENDLY_REF.test(label)) {
+      return `/customer/${encodeURIComponent(label)}`;
+    }
+  } else if (key === "supplier" || key === "supplier_name" || key === "vendor" || key === "vendor_name") {
+    const handle = cell("supplier_handle") || cell("vendor_handle") || cell("handle");
+    if (handle && handle.includes("://")) {
+      return `/account?kind=supplier&h=${encodeURIComponent(handle)}`;
+    }
+    const code = cell("supplier_code") || cell("vendor_code");
+    if (code && SAFE_FRIENDLY_REF.test(code)) {
+      return `/supplier/${encodeURIComponent(code)}`;
+    }
+    if (label && SAFE_FRIENDLY_REF.test(label)) {
+      return `/supplier/${encodeURIComponent(label)}`;
+    }
+  }
+  return `/ask?q=${encodeURIComponent(`In "${displayTitle}", show me everything behind ${label}: what is open, how long, and what to do next.`)}`;
+}

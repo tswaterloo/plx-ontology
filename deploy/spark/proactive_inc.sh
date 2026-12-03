@@ -60,3 +60,8 @@ if [ "${INC_APPLY:-1}" = 0 ]; then
   exit 0
 fi
 "$py" -m operating.proactive_incremental --state-dir "$state" --apply-folds "$back"
+apply_rc=$?
+if [ "$apply_rc" = 0 ]; then
+  "$py" -m operating.ops_alarms_timers record-ok --state-dir "$state" --unit plx-proactive-inc.service || true
+fi
+exit "$apply_rc"

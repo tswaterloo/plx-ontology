@@ -251,11 +251,11 @@ class Table(unittest.TestCase):
                         min_free_gb=0)
         tool = ts.SqlTool.__new__(ts.SqlTool)
         shared = lambda: [f["citation"] for f in tool._shared_files(  # noqa: E731
-            self.pg, "biz_sql", "teams://m1")]
+            self.pg, "biz_sql", "teams://m1")[0]]
         self.assertEqual(shared(), [])                    # no view yet: none, no error
         tfl.create_view(self.pg)
         self.assertEqual(shared(), ["sp://f0", "sp://f1"])
-        first = tool._shared_files(self.pg, "biz_sql", "teams://m1")[0]
+        first = tool._shared_files(self.pg, "biz_sql", "teams://m1")[0][0]
         self.assertEqual(first["name"]["untrusted_text"], "f0")
         self.assertEqual(first["linked_by"], "url_exact")
         self.pg.execute("UPDATE biz.sharepoint_files SET hidden = true WHERE handle = 'sp://f0'")

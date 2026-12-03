@@ -233,7 +233,16 @@ def _physical_restore(status: Mapping[str, Any], now: datetime, bound: float) ->
     newest = status.get("newest_usable")
     base = next((b for b in status.get("bases") or []
                  if isinstance(b, Mapping) and b.get("name") == newest), {})
-    if rec and rec.get("result") != "ok":
+    base_ok = _parse(base.get("restore_ok")) if base and not base.get("restore_failed") else None
+    rec_at = _parse(rec.get("at")) if rec else None
+    superseded = (
+        base_ok is not None
+        and rec_at is not None
+        and base_ok > rec_at
+        and bool(newest)
+        and (not rec.get("base") or str(rec.get("base")) <= str(newest))
+    )
+    if rec and rec.get("result") != "ok" and not superseded:
         return [_check("backup_physical_restore", None, bound, True, "h",
                        f"restore test of {rec.get('base')} {rec.get('result')} at {rec.get('at')}: "
                        f"{_short(rec.get('problems') or [])}")]

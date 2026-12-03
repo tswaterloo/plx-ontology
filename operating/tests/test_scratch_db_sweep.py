@@ -70,11 +70,13 @@ class TestCluster(unittest.TestCase):
         routed = re.compile(r"use_test_cluster\(|import pg_testdb|import search_fixture|"
                             r"search_fixture import")
         unrouted = []
+        # test_scratch_db_sweep tests this rule; test_spark_restore only mocks remote bash strings
+        exempt = {"test_scratch_db_sweep.py", "test_spark_restore.py"}
         for folder in ("operating/tests", "operator_api/tests", "tests", "evals/tests",
                        "integrations/tests", "tools/tests"):
             for path in sorted((root / folder).glob("*.py")):
                 text = path.read_text(encoding="utf-8")
-                if path.name != "test_scratch_db_sweep.py" and makes.search(text) \
+                if path.name not in exempt and makes.search(text) \
                         and not routed.search(text):
                     unrouted.append(str(path.relative_to(root)))
         self.assertEqual(unrouted, [])

@@ -527,6 +527,39 @@ class WeeklyReview(unittest.TestCase):
         self.assertNotIn("180 days past", text)
         self.assertIn("1 more are over 30 days late", slips["note"])
 
+    def test_allocated_assembly_orders_and_summary_only_stale_slips_are_excluded(self):
+        # 12-02 walk: Portal assembly orders still stuck in unstarted 'allocated' status
+        # (including <30d planning rows and >30d rows without event.days) do not pollute Top slips,
+        # while committed/active production slips stay.
+        alerts = {"status": "read", "gaps": [
+            gap("production_late", 'AssemblyOrder:portal.fm_assembly_order:{"id":11294}',
+                "Assembly order is 180 days past its due date 2026-06-05 (status allocated); assembly order records are usually realized within 18 days of it"),
+            {**gap("production_late", 'AssemblyOrder:portal.fm_assembly_order:{"id":10960}',
+                   "Assembly order is 20 days past its due date 2026-11-12 (status allocated); assembly order records are usually realized within 18 days of it"),
+             "event": {"days": 20}},
+            {**gap("production_late", 'Batch:portal.fm_batch:{"id":11738}',
+                   "Batch is 18 days past its due date 2026-11-14 (status committed); batch records are usually realized within 12 days of it"),
+             "event": {"days": 18}},
+        ]}
+        out = self.review(weekly_world(1), alerts=alerts)
+        slips = section(out, "slips")
+        text = dumped(slips)
+        self.assertIn("18 days past", text)
+        self.assertNotIn("180 days past", text)
+        self.assertNotIn("20 days past", text)
+        self.assertIn("1 more are over 30 days late", slips["note"])
+        self.assertIn("1 unstarted allocated assembly order is left out", slips["note"])
+
+    def test_older_code_rule_version_jargon_is_omitted_from_weekly_review(self):
+        alerts = {"status": "read", "gaps": [
+            {**gap("promise_date_slip", "SalesOrder:portal.app_sales_order:p", "Promise date moved"),
+             "carried": {"reason": "older_code", "last_checked": "2026-12-02T13:42:00+00:00"}},
+        ]}
+        out = self.review(weekly_world(1), alerts=alerts)
+        self.assertIsNone(out["not_current"])
+        self.assertNotIn("rules were updated", section(out, "figures")["note"] or "")
+        self.assertNotIn("not rechecked", section(out, "figures")["note"] or "")
+
     def test_restricted_reader_no_money_no_hidden_count(self):
         for leaky in (False, True):
             st = weekly_world(10)

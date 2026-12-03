@@ -170,6 +170,7 @@ class ParseIcsTests(unittest.TestCase):
 class MailCalendarApplyTests(unittest.TestCase):
     def test_reconciles_mail_invites_moves_cancellations_and_preserves_security_envelope(self):
         import psycopg
+        scratch_db.use_test_cluster()
         name, dsn = scratch_db.create_db()
         try:
             with psycopg.connect(dsn, autocommit=True) as pg:

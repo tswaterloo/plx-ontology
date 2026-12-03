@@ -298,6 +298,16 @@ Changed:
 - Disk growth: usage meter drops foreign (t3_*) metrics and prunes/gzips old days
 - disk forecast names growing directories and tables and keeps its samples between passes
 
+## Update 2026-12-02
+Changed:
+- 12-02 pilot defects: Ask Sage sources (plx.open/party_handles/balances), Home customer row clicks & receivables_to_chase warm-up, Weekly Review jargon/allocated slips/coverage label, Insights footnote grammar
+- Reliability alarms root fixes: physical restore_ok supersede, spark_run mkdir, quick=1 numbers_check, unit-ok timer tracking, load_gate jitter, eval grants & Teams system-event filter
+- Rishi item fix (re-merged after a page.tsx conflict skip): a sender's run stops at the chat's own rhythm
+- card titled by the ask
+- failed redraft says why
+- Ask SQL: text and array filters on mail, Teams and attachments run as index lookups (narrow, read once per statement)
+- mentions for words anywhere in mail, Teams and attachment text
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

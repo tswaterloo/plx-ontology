@@ -338,10 +338,15 @@ def infer(conn: Any, view: str, table: str, where: str = "true", index: PartyInd
         common = sorted(common_names(conn, index.names))
         index.drop(common)
         index.drop(drop_names)
-    got = (domain_hits(conn, index, table, where)
+    row_where = (
+        f"({where}) AND NOT (t.message_type = 'unknownFutureValue' "
+        "AND coalesce(btrim(t.said), '') = '' AND coalesce(btrim(t.subject), '') = '')"
+        if (view == "teams_messages" and _has_col(conn, table, "message_type")
+            and _has_col(conn, table, "said")) else where)
+    got = (domain_hits(conn, index, table, row_where)
            if (view == "emails" or (view == "teams_messages" and _has_col(conn, table, "domains")))
            else {})
-    by_name, dropped = name_hits(conn, index, view, table, where)
+    by_name, dropped = name_hits(conn, index, view, table, row_where)
     n_dom = len(got)
     basis: dict[tuple, tuple] = {}
     for via, found in (("domain", got), ("name", by_name)):
@@ -351,7 +356,7 @@ def infer(conn: Any, view: str, table: str, where: str = "true", index: PartyInd
     for oid, parties_ in by_name.items():
         got.setdefault(oid, set()).update(parties_)
     from operating.pg import comm_links
-    comm = comm_links.infer(conn, view, table, where, got, basis)
+    comm = comm_links.infer(conn, view, table, row_where, got, basis)
     return got, {"basis": basis, "comm_links": comm, "by_domain": n_dom, "by_name": len(by_name), "union": len(got),
                  "names_dropped": dropped, "common_names": list(common), "usable_names": len(index.names),
                  "usable_domains": len(index.domains),

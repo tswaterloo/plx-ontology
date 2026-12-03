@@ -59,5 +59,5 @@ export function onViewingAs(f: () => void): () => void {
 export function ownPath(path: string): boolean {
   // "me" and "health" end there: /api/meetings is a read of the viewed person's (which the
   // server refuses while viewing), never the owner's own shown under their name
-  return /^\/api\/(?:(?:me|health)(?:[/?#]|$)|auth\/|view-as\/|ops\/)/.test(path);
+  return /^\/api\/(?:(?:me|health)(?:[/?#]|$)|auth\/|view-as\/|ops\/|work\/display$)/.test(path);
 }

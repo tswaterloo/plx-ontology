@@ -226,16 +226,16 @@ def world(**broken):
         "team": {"window_to": "2026-12-01", "people": [
             {"name": "Vince Alton", "shared": False,
              "d28": {"mail_received": 3 if broken.get("vince") else 2039}}]},
-        "object/Supplier/V06940": {"complete": True, "reading": False,
+        "object/Supplier/V06940?quick=1": {"complete": True, "reading": False,
                                    "related": [{"type": "PurchaseOrder"}] * (5 if broken.get("croda") else 109),
                                    "linked": [{"kind": "email", "at": "2021-09-07T10:00:00Z" if
                                                broken.get("croda") else "2026-12-01T15:17:35Z"}]},
-        "object/SalesInvoice/IN1": {"reading": False, "facts": [
+        "object/SalesInvoice/IN1?quick=1": {"reading": False, "facts": [
             {"text": "Line count: 2"}, {"text": "Subtotal: 100.00 USD"},
             {"text": "Total amount: 100.00 USD"},
             {"text": "Line 1: A · 1 EA × $60.00 USD · $60.00 USD"},
             {"text": "Line 2: B · 1 EA × $40.00 USD · $" + ("30.00" if broken.get("lines") else "40.00") + " USD"}]},
-        "object/Customer/C%3A1": {"reading": False, "customer": {
+        "object/Customer/C%3A1?quick=1": {"reading": False, "customer": {
             "orders_total": 8 if broken.get("crown") else 698, "open_orders": 8}},
         "biz/page?kind=customer&h=hc": {"sections": [{"key": "years",
             "columns": ["Currency", "2026 to 12-01", "2025 to 12-01"],
@@ -251,7 +251,7 @@ def world(**broken):
         bucket("2026-10", 637051.47, 688513.34, 1497693.15, 243068.49, 214793.08, 511559.84),
         bucket("2026-11", 821661.03, 490964.95, 1312626.0 if broken.get("combined") else 1435367.22,
                280225.51, 78205.21 if not broken.get("margin") else 175702.18, 377982.02)]}
-    routes["object/SalesInvoice/IN9"] = {"reading": False, "related": [
+    routes["object/SalesInvoice/IN9?quick=1"] = {"reading": False, "related": [
         {"type": "Customer", "object_id": "C:1"}]}
     answers = {
         "late_pos": [("106001", "DSM")], "test_pos": [("PO100109",)],
@@ -366,7 +366,7 @@ class Fixture(unittest.TestCase):
 
     def test_a_panel_that_says_none_found_is_a_shown_value_not_an_unreadable_one(self):
         routes, answers = world()
-        routes["object/Supplier/V06940"]["linked"] = []
+        routes["object/Supplier/V06940?quick=1"]["linked"] = []
         got = {r.id: r for r in nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW),
                                               "supplier")}
         self.assertEqual(got["supplier.1.last_message"].status, "mismatch")
@@ -441,7 +441,7 @@ class Fixture(unittest.TestCase):
         routes, answers = world()
         answers["top_suppliers"] = [(f"h{i}", f"S{i}", f"V{i}", 10 + i) for i in range(60)][:checks.SUBJECTS]
         for i in range(60):
-            routes[f"object/Supplier/V{i}"] = {"reading": False, "related": [{"type": "PurchaseOrder"}] * (10 + i),
+            routes[f"object/Supplier/V{i}?quick=1"] = {"reading": False, "related": [{"type": "PurchaseOrder"}] * (10 + i),
                                               "linked": [{"kind": "email", "at": "2026-12-01T00:00:00Z"}]}
         got = [r for r in nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW),
                                         "supplier")]
@@ -469,18 +469,18 @@ class SupplierPanels(unittest.TestCase):
 
     def test_the_account_summary_is_what_the_panel_shows_not_the_records_it_lists(self):
         routes, answers = world()
-        routes["object/Supplier/V06940"] = summary_page(109)
+        routes["object/Supplier/V06940?quick=1"] = summary_page(109)
         got = self.run_supplier(routes, answers)
         self.assertEqual((got["supplier.1.pos"].status, got["supplier.1.last_message"].status),
                          ("match", "match"), [r.detail for r in got.values()])
-        routes["object/Supplier/V06940"] = summary_page(3, at="2021-05-11T10:00:00Z")
+        routes["object/Supplier/V06940?quick=1"] = summary_page(3, at="2021-05-11T10:00:00Z")
         got = self.run_supplier(routes, answers)
         self.assertEqual(got["supplier.1.pos"].status, "mismatch")
         self.assertIn("2021-05-11", got["supplier.1.last_message"].detail)
 
     def test_a_summary_that_could_not_count_or_read_is_a_difference_never_zero(self):
         routes, answers = world()
-        routes["object/Supplier/V06940"] = summary_page(None, at=None, not_established=[
+        routes["object/Supplier/V06940?quick=1"] = summary_page(None, at=None, not_established=[
             "Purchase orders: could not be counted", "Last message: could not be read (x)"])
         got = self.run_supplier(routes, answers)
         # a count the panel says it could not make is no number: unreadable, said
@@ -491,7 +491,7 @@ class SupplierPanels(unittest.TestCase):
 
     def test_no_tagged_message_and_none_found_agree(self):
         routes, answers = world()
-        routes["object/Supplier/V06940"] = summary_page(109, at=None)
+        routes["object/Supplier/V06940?quick=1"] = summary_page(109, at=None)
         answers["last_message"] = [(None, None)]
         got = self.run_supplier(routes, answers)
         self.assertEqual(got["supplier.1.last_message"].status, "match")
@@ -504,10 +504,10 @@ class SupplierPanels(unittest.TestCase):
     def test_a_code_two_records_share_opens_a_choice_and_the_accounts_record_is_followed(self):
         routes, answers = world()
         bc_id, portal_id = 'Supplier:bc.vendors:{"id":"a8"}', 'Supplier:portal.app_supplier:{"id":"c1"}'
-        routes["object/Supplier/V06940"] = {"reading": False, "object_id": "V06940", "choices": [
+        routes["object/Supplier/V06940?quick=1"] = {"reading": False, "object_id": "V06940", "choices": [
             {"object_id": "Supplier:other:{}", "type": "Supplier"},
             {"object_id": portal_id, "type": "Supplier"}, {"object_id": bc_id, "type": "Supplier"}]}
-        routes["object/Supplier/" + quote(portal_id, safe="")] = summary_page(109)
+        routes["object/Supplier/" + quote(portal_id, safe="") + "?quick=1"] = summary_page(109)
         answers["supplier_records"] = [(bc_id,), (portal_id,)]
         got = self.run_supplier(routes, answers)
         self.assertEqual({r.status for r in got.values()}, {"match"}, [r.detail for r in got.values()])

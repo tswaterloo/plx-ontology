@@ -126,5 +126,36 @@ class BackupStoreChecks(unittest.TestCase):
         incident = next(i for i in status["open"] if i["key"] == "backup_capture")
         self.assertIn("stage_disk_guard", incident["line"])
 
+    def test_physical_restore_error_is_cleared_by_a_later_passing_restore_ok(self) -> None:
+        base_status = {
+            "newest_usable": "base-20261118T1200Z",
+            "newest_usable_at": iso(4),
+            "bases": [{
+                "name": "base-20261118T1200Z",
+                "restore_ok": iso(1),
+                "restore_failed": None,
+            }],
+            "restore": {
+                "at": iso(3),
+                "base": "base-20261118T1200Z",
+                "result": "error",
+                "problems": ["bad RECIPIENT"],
+            },
+        }
+        got = ops_alarms_backup._physical_restore(base_status, NOW, 26.0)[0]
+        self.assertEqual(got["state"], "ok", got)
+
+        # An error AFTER restore_ok still breaches.
+        newer_err = {**base_status, "restore": {**base_status["restore"], "at": iso(0.5)}}
+        got2 = ops_alarms_backup._physical_restore(newer_err, NOW, 26.0)[0]
+        self.assertEqual(got2["state"], "breach", got2)
+        self.assertIn("bad RECIPIENT", got2["detail"])
+
+        # A base with restore_failed still breaches even if restore_ok was set earlier.
+        failed = {**base_status, "bases": [{**base_status["bases"][0], "restore_failed": iso(0.5)}]}
+        got3 = ops_alarms_backup._physical_restore(failed, NOW, 26.0)[0]
+        self.assertEqual(got3["state"], "breach", got3)
+
+
 if __name__ == "__main__":
     unittest.main()

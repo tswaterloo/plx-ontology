@@ -640,7 +640,7 @@ def weekly(ctx: Ctx):
 # ---- supplier and customer panels --------------------------------------------------------------
 
 def object_page(ctx: Ctx, kind: str, handle: str) -> Mapping[str, Any]:
-    path = f"object/{kind}/{quote(handle, safe='')}"
+    path = f"object/{kind}/{quote(handle, safe='')}?quick=1"
     return ctx.api.get(path, settled=lambda b: isinstance(b, Mapping) and not b.get("reading"))
 
 

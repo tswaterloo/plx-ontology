@@ -110,7 +110,7 @@ class MethodRulesTests(unittest.TestCase):
         self.assertNotIn("10+ raw pages", method)
         self.assertNotIn("canonical active ERP", method)
         self.assertIn("the number of reads is never a reason to stop", method)
-        self.assertIn("searches inside them", method)
+        self.assertIn("text inside attachments and files", method)
         self.assertIn("never inferred or invented", method)
 
     def test_method_names_no_question_type(self):
@@ -279,3 +279,76 @@ class LiveSystemOfRecordTests(unittest.TestCase):
                                 environ={}, record_systems=broken)
         self.assertTrue(got)
         self.assertTrue(all(i["open_url"] != "/customer/A1TEXT11" for i in got))
+
+    def test_opened_or_searched_bc_customer_without_record_type_resolves_to_sage(self):
+        # plx.open / plx.search emit _record_type=None; _bc_record_type infers Customer from
+        # bc://.../customers/... so BC test-company customer cards still rewrite to Sage.
+        ev = {
+            "type": "tool_call",
+            "name": "plx.open",
+            "arguments": {"citation": self.BC1},
+            "result": json.dumps({"citation": self.BC1, "customer_code": "A1TEXT11", "name": "A1 American"}),
+        }
+        got = ae.evidence_items([ev], answer=ae.Answered("", "A1TEXT11 owes 11.00."),
+                                environ={}, record_systems=self._systems)
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]["system"], got[0]["open_url"]), ("Sage", "/customer/A1TEXT11"))
+        self.assertIsNone(got[0]["external_url"])
+        self.assertIn("Sage 300", got[0]["no_link"])
+
+    def test_customer_balances_aggregate_without_source_systems_column_labels_sage(self):
+        agg = _sql("sql://" + "e" * 20, [["A1TEXT11", "A1 American", "59670.80"]],
+                   ["customer_code", "customer", "overdue"], "customer_balances")
+        got = ae.evidence_items([agg], answer=ae.Answered("", "A1TEXT11 owes 59,670.80."),
+                                environ={})
+        self.assertEqual([i["system"] for i in got], ["Sage"])
+
+    def test_record_systems_finder_matches_secondary_bc_company_handle_in_party_handles(self):
+        from unittest import mock
+
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+        class _FakePg:
+            def __init__(self):
+                self.queries = []
+
+            def execute(self, stmt, params=None):
+                self.queries.append((str(stmt), params))
+                if params is None:
+                    return _FakeCursor([])
+                return _FakeCursor([(
+                    "bc://production/fbd2ba74/customers/aaa@v9",
+                    [
+                        "bc://production/fbd2ba74/customers/aaa@v9",
+                        "bc://production/ca41a27f/customers/bbb@v9",
+                    ],
+                    "bc,filemaker,portal,sage",
+                    "A1TEXT11",
+                )])
+
+            def rollback(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        pg = _FakePg()
+
+        class _FakePool:
+            def connection(self):
+                return pg
+
+        with mock.patch("operator_api.assist_routes._pool", return_value=_FakePool()):
+            finder = ae.record_systems_finder(object())
+        self.assertIsNotNone(finder)
+        got = finder("Customer", [self.BC2])
+        self.assertEqual(got, {self.BC2: ("bc,filemaker,portal,sage", "A1TEXT11")})
+        self.assertTrue(any("party_handles" in q for q, _ in pg.queries))

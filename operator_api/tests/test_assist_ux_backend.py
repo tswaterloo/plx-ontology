@@ -398,6 +398,11 @@ class PlannerOpenAndSlowEndpointsTests(unittest.TestCase):
     def test_planner_open_is_first_in_ahead_refs_and_returns_200_on_fast_background_fill(self) -> None:
         refs = ins.ahead_refs(ins.declared())
         self.assertEqual(refs[0], "builtin:planner_open")
+        self.assertIn("builtin:receivables_to_chase", refs[:len(ins.PRIORITY_TILES)])
+        by_id = {s.id: s for s in ins.builtin()}
+        self.assertTrue(by_id["receivables_to_chase"].fast)
+        self.assertIn("customer_handle", by_id["receivables_to_chase"].sql)
+        self.assertIn("customer_handle", by_id["customers_waiting"].sql)
 
         b = ti.Backend(
             ti.sql_out([["Dana", "Ops", 4, 1, 0, "p1"]],
@@ -432,6 +437,24 @@ class PlannerOpenAndSlowEndpointsTests(unittest.TestCase):
             res_slow = client.get("/api/insights/team_output")
         self.assertEqual(res_slow.status_code, 425, res_slow.text)
         self.assertEqual(res_slow.json()["error"]["code"], "insight_filling")
+
+    def test_home_needs_warms_receivables_to_chase_and_customers_waiting_urgently(self) -> None:
+        from operator_api.backend_screens import ScreensMixin
+        warmed: list[tuple[list[str], bool]] = []
+
+        class _Keeper:
+            def ahead(self, reader, refs, urgent=False):
+                warmed.append((list(refs), bool(urgent)))
+
+        class _Host(ScreensMixin):
+            def _insight_keeper(self):
+                return _Keeper()
+
+        _Host()._warm_home_list_tiles(object())
+        self.assertEqual(
+            warmed,
+            [(["builtin:receivables_to_chase", "builtin:customers_waiting"], True)],
+        )
 
 
 class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):

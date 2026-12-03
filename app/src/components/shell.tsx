@@ -356,7 +356,7 @@ export const NAV_SECTIONS: NavSection[] = [
     children: [],
   },
   {
-    key: "assist", href: "/assist", label: "Assist", place: "/assist", icon: Bot, holds: ["/autopilot"], group: "main",
+    key: "assist", href: "/assist", label: "Assist", place: "/assist", icon: Bot, holds: ["/autopilot", "/preview"], group: "main",
     children: [
       { href: "/assist", label: "Ready for you" },
       { href: "/assist?show=suggestions", label: "Suggestions" },
@@ -1445,7 +1445,7 @@ function MobileTitleBar() {
 }
 
 /** Pages that draw their own Toolbar; the shell adds no phone title bar over them.*/
-export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/data-health", "/quality"];
+export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/data-health", "/quality", "/preview"];
 
 /** What the content area holds until the sign-in is read: drawn in the server's HTML too, so a
  * slow first load never shows an empty page (it fades in after 600 ms, so a fast one never flickers). */

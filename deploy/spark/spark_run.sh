@@ -167,7 +167,7 @@ rm -f "$errlog"
 errlog=""
 for o in "${outs[@]+"${outs[@]}"}"; do
   r=$(norm "$o")
-  rsync -a -e "ssh -F $ssh_cfg -o BatchMode=yes" "$host:plx-run/files$r/" "$r/" || { echo "spark_run: copying $r back failed" >&2; [ $rc != 0 ] || rc=97; }
+  mkdir -p "$r" && rsync -a -e "ssh -F $ssh_cfg -o BatchMode=yes" "$host:plx-run/files$r/" "$r/" || { echo "spark_run: copying $r back failed" >&2; [ $rc != 0 ] || rc=97; }
 done
 echo "spark_run ${sha:0:10} on $host exit $rc ($(( $(date +%s) - started )) s)" >&2
 exit $rc

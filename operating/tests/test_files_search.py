@@ -192,7 +192,7 @@ class TheGate(unittest.TestCase):
         refused = {"h01", "h03", "h05"}
         tool = _tool(refused)
         tool.base.policy = None
-        tool._comms_scoped = lambda conn, settings, work, actor: ([], near)
+        tool._comms_scoped = lambda conn, settings, work, actor: ([], near, set())
 
         class Ranking:
             def result(self, timeout=None):

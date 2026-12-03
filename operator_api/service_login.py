@@ -83,7 +83,7 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/ask"), ("POST", "/api/ask/chats/{conversation_id}"),
     ("POST", "/api/ask/files"), ("DELETE", "/api/ask/files/{upload_id}"),
     ("POST", "/api/ask/optionality/resolve"), ("POST", "/api/ask/runs/{conversation_id}/stop"),
-    ("POST", "/api/ask/warm"), ("POST", "/api/mcp"),
+    ("POST", "/api/ask/warm"), ("POST", "/api/mcp"), ("POST", "/api/work/display"),
     ("POST", "/api/quotes"), ("POST", "/api/quotes/{draft_id}/changes"),
     ("POST", "/api/quotes/{draft_id}/finish"),   # prepares only; sends and BC writes confirm on the desk
     ("POST", "/api/assist/items/{item_id}/refine"),

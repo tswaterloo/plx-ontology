@@ -15,6 +15,7 @@ import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Dialog } from "radix-ui";
+import { plainError } from "@/lib/errors";
 import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, invalidateAssistCaches, requestDraft, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
@@ -45,7 +46,7 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { fitLayout, kpiDeltas, monthFigure, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { fitLayout, insightRowHref, kpiDeltas, monthFigure, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Piece, Rich, smooth } from "./parts";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -2101,6 +2102,7 @@ function MetricRow({ item, catalog, tile, allowHideRedacted = false }: { item: I
 
 /* ---------- a list or custom chart on Home ---------- */
 function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
+  const router = useRouter();
   const resolvedId = useMemo(() => {
     if (!m.insight) return undefined;
     if (catalog.length === 0 || catalog.some((x) => x.id === m.insight)) return m.insight;
@@ -2108,7 +2110,29 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
   }, [m.insight, catalog]);
   const item = catalog.find((x) => x.id === resolvedId) ?? null;
   const vaKey = viewingAs()?.key ?? "";
-  const r = useLoad(async (s) => (resolvedId && (catalog.length === 0 || !!item) ? getInsight(resolvedId, s) : null), [resolvedId, vaKey, catalog.length > 0 && !item]);
+  const [filling, setFilling] = useState(0);
+  const r = useLoad(async (s) => {
+    if (!resolvedId || (catalog.length > 0 && !item)) return null;
+    try {
+      const got = await getInsight(resolvedId, s);
+      setFilling(0);
+      return got;
+    } catch (e) {
+      if (isFilling(e) && !s.aborted) {
+        setFilling((n) => n + 1);
+        return null;
+      }
+      throw e;
+    }
+  }, [resolvedId, vaKey, catalog.length > 0 && !item]);
+  const retryList = r.retry;
+  const askingList = filling > 0 && filling < FILLING_ASKS && !r.data;
+  useEffect(() => {
+    if (!askingList || r.loading) return;
+    const t = setTimeout(retryList, FILLING_GAP_MS);
+    return () => clearTimeout(t);
+  }, [askingList, r.loading, retryList, filling]);
+  const listUpdating = filling > 0 && !r.data && !r.error;
   const cols = r.data?.columns ?? [];
   const rows = r.data?.rows ?? [];
   const displayTitle = (resolvedId === m.insight && m.title?.trim()) || (item ? short(item.title).replace(/:.*$/, "") : "Saved view");
@@ -2144,7 +2168,7 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
   // the first column names the row; then up to three figures and dates that matter most
   const pick = useMemo(() => {
     const isNum = (j: number) => rows.slice(0, 8).every((row) => row[j] == null || NUM(row[j]) != null);
-    const keep = cols.map((c, j) => ({ c, j })).filter(({ c }) => !/(^|_)(id|code|email|phone|row_count|unread_cells|currency)$/.test(c));
+    const keep = cols.map((c, j) => ({ c, j })).filter(({ c }) => !/(^|_)(id|code|handle|chain|email|phone|row_count|unread_cells|currency)$/.test(c));
     const head = keep[0];
     const rest = keep.slice(1).filter(({ j }) => isNum(j) || rows.slice(0, 5).some((row) => /^\d{4}-\d{2}-\d{2}/.test(String(row[j] ?? "")))).slice(0, m.size === "xl" ? 4 : 2);
     return head ? [head, ...rest] : [];
@@ -2166,9 +2190,10 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
           <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
         </div>
       )}
-      {r.loading && <div className="space-y-2">{[0, 1, 2, 3].map((k) => <div key={k} className="h-9 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
+      {(r.loading || (listUpdating && askingList)) && <div className="space-y-2">{[0, 1, 2, 3].map((k) => <div key={k} className="h-9 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
+      {listUpdating && !askingList && <p className="text-[15px] text-[var(--w-ink-2)]">Updating, it fills in shortly. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
       {r.error && <p className="text-[15px] text-[var(--w-ink-2)]">This list is still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
-      {!r.loading && !r.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing in this list right now.</p>}
+      {!r.loading && !listUpdating && !r.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing in this list right now.</p>}
       {!r.loading && !r.error && rows.length > 0 && (
         <div key={chartKind} className={`chart-view-swap ${activeDrawn ? "min-h-[220px]" : ""}`}>
           {activeDrawn ? (
@@ -2212,14 +2237,24 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
                   const hasMixedCurrencies =
                     curCol >= 0 &&
                     new Set(shownRows.map((r) => String(r[curCol] ?? "").trim().toUpperCase()).filter(Boolean)).size > 1;
-                  return shownRows.map((row, i) => (
-                    <tr key={i} className="border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0">
-                      {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x ? (
-                        // a row opens Ask on that line of the list (12-02 walk: "Customers waiting on us" rows did nothing)
-                        <Link href={`/ask?q=${encodeURIComponent(`In "${displayTitle}", show me everything behind ${String(raw)}: what is open, how long, and what to do next.`)}`} className="hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
-                      ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
-                    </tr>
-                  ));
+                  return shownRows.map((row, i) => {
+                    const head = pick[0];
+                    const rowHref = head && row[head.j] != null ? insightRowHref(cols, row, head.c, row[head.j], displayTitle) : null;
+                    return (
+                      <tr
+                        key={i}
+                        onClick={rowHref ? (e) => {
+                          if ((e.target as HTMLElement | null)?.closest("a, button")) return;
+                          router.push(rowHref);
+                        } : undefined}
+                        className={`border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0 ${rowHref ? "cursor-pointer" : ""}`}
+                      >
+                        {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x && rowHref ? (
+                          <Link href={rowHref} className="block truncate hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
+                        ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
+                      </tr>
+                    );
+                  });
                 })()}
               </tbody>
             </table>
@@ -3013,7 +3048,7 @@ function PreparedNeedLayout({
                 value={r.text}
                 onChange={(e) => r.edit(e.target.value)}
                 rows={5}
-                placeholder="Write the reply..."
+                placeholder={prepared.plan_status === "stale" ? "Writing the reply from everything they shared. It shows here when it is ready." : "Write the reply..."}
                 className="t-read block w-full resize-y bg-transparent px-4 py-3 outline-none placeholder:text-[var(--w-ink-3)]"
               />
             </div>
@@ -3170,7 +3205,11 @@ function NeedSheet({
               const fresh = (again.items ?? []).find((x) => x.item_id === match.item_id);
               if (fresh) setPreparedMatch(fresh);
             })
-            .catch(() => {});
+            .catch((e) => {
+              if (c.signal.aborted) return;
+              // the server says why no reply was written; the box goes back to the person's own
+              setPreparedMatch({ ...match, plan_status: null, note: plainError(e) });
+            });
         }
       })
       .catch(() => {});

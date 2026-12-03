@@ -184,6 +184,14 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE "
         "(table_schema || '.' || table_name = %s OR table_name = %s) "
         "AND column_name = 'chat_topic')", (table, table.split(".")[-1])).fetchone()[0]
+    has_mtype = write.execute(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+        "(table_schema || '.' || table_name = %s OR table_name = %s) "
+        "AND column_name = 'message_type')", (table, table.split(".")[-1])).fetchone()[0]
+    row_where = (
+        f"({where}) AND NOT (t.message_type = 'unknownFutureValue' "
+        "AND coalesce(btrim(t.said), '') = '' AND coalesce(btrim(t.subject), '') = '')"
+        if has_mtype else where)
     from operating.crypto import comms
     tm = "biz.teams_messages"
     topic_col = comms.opened("t.chat_topic", tm, "chat_topic", "t.handle") if has_topic \
@@ -191,7 +199,7 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
     rows = write.execute(
         f"SELECT t.object_ids[1], {comms.opened('t.subject', tm, 'subject', 't.handle')}, "
         f"{topic_col}, {comms.opened('t.said', tm, 'said', 't.handle')} FROM {table} t "
-        f"WHERE ({where})").fetchall()
+        f"WHERE ({row_where})").fetchall()
     stats["rows"] = len(rows)
     if not rows:
         return stats
@@ -259,7 +267,7 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
     party_tables_ready = has_addrs and all(
         write.execute("SELECT to_regclass(%s) IS NOT NULL", (r,)).fetchone()[0]
         for r in ("biz.staff", "biz.customers", "biz.suppliers"))
-    addr_parties = comm_links.addresses(write, table, where) if party_tables_ready else {}
+    addr_parties = comm_links.addresses(write, table, row_where) if party_tables_ready else {}
 
     all_oids = sorted(set(per_msg_targets) | set(addr_parties))
     if not all_oids:

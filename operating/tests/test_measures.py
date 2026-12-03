@@ -1310,3 +1310,6 @@ class ExclusionWords(unittest.TestCase):
         self.assertTrue(said)
         bad = [s for s in said if re.search(r"[:;]\s", re.sub(r"\([^)]*\)", "", s))]
         self.assertEqual(bad, [])
+        # Every left-out phrase must start with a noun phrase (never a bare verb/participle like "made over...")
+        bare_participle = [s for s in said if re.match(r"^(?:made|open on the books)\b", s, re.IGNORECASE)]
+        self.assertEqual(bare_participle, [])

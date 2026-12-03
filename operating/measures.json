@@ -365,7 +365,7 @@
      "id": "not_live",
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "open orders on the books that are not live (nothing left to deliver, or no new order or invoice for longer than closed orders take)"
+     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
     },
     {
      "id": "copy_of_record",
@@ -419,7 +419,7 @@
      "id": "not_live",
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "open orders on the books that are not live (nothing left to deliver, or no new order or invoice for longer than closed orders take)"
+     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
     },
     {
      "id": "order_entry_forms",
@@ -841,7 +841,7 @@
      "id": "held_over_a_year",
      "default": false,
      "excludes_where": "realized_date < (now() AT TIME ZONE 'America/New_York')::date - 365",
-     "says": "made over a year ago and still marked On-Hold (holds the old systems never cleared)"
+     "says": "batches made over a year ago and still marked On-Hold (holds the old systems never cleared)"
     }
    ]
   },

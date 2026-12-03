@@ -254,10 +254,29 @@ class ScreensMixin:
             return late_from_home(got, lambda: self.late_list(reader, limit=LATE_ROWS))
         return got
 
+    def _warm_home_list_tiles(self, reader: Reader) -> None:
+        """Home pairs /api/home/needs with /api/insights/receivables_to_chase and
+        /api/insights/customers_waiting: warm them at urgent priority right away so Home
+        does not cold-miss with 425 console errors."""
+        if not callable(getattr(self, "_insight_keeper", None)):
+            return
+        try:
+            from .insights import BUILTIN_REF
+            keeper = self._insight_keeper()
+            refs = [BUILTIN_REF + "receivables_to_chase", BUILTIN_REF + "customers_waiting"]
+            try:
+                keeper.ahead(reader, refs, urgent=True)
+            except TypeError:
+                keeper.ahead(reader, refs)
+        except Exception as exc:  # noqa: BLE001 - warming is best-effort, logged
+            import logging
+            logging.getLogger("operator_api.warm").debug("home list tiles warm skipped: %s", type(exc).__name__)
+
     def home_needs(self, reader: Reader, feedback_store: Any = None) -> m.HomeNeeds:
         """Home's unified Needs-you payload (``operator_api.home_needs``), kept per reader as a
         main screen: served immediately from the last-good cache and refreshed in the background
         when the hour, alerts, Assist cycle, autopilot state, feedback store, or gap list moves."""
+        self._warm_home_list_tiles(reader)
         from operating import gap_list
         from . import home_needs
         feedback_store = feedback_store or getattr(self, "feedback_store", None)
@@ -304,6 +323,7 @@ class ScreensMixin:
         # read ahead for the reader on every Home visit off the request thread so /api/home
         # never stalls synchronously on warm-up or Ask session prep
         self._dispatch_sidebar_warm(reader)
+        self._warm_home_list_tiles(reader)
         if page_sql.alerts_on():
             return self._home_alerts(reader)
         if page_sql.on("purchase_order"):

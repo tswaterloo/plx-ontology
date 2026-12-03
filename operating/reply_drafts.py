@@ -464,7 +464,7 @@ def line_draft(st: Any, registry: Mapping[str, Any], people: Any, maps: Sequence
     if state_dir is not None:
         # a chat's sender wrote a run before the message (pages shared one by one): that is the ask
         from .autopilot_chat import message_with_run
-        text, _run = message_with_run(Path(state_dir), event, text)
+        text, _run, _own = message_with_run(Path(state_dir), event, text)
     mine = sorted(addresses_of.get(owner) or ())
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}
     person = next((a for a in mine if a in sent_to), mine[0] if mine else owner)

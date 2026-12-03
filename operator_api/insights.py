@@ -188,9 +188,10 @@ def builtin() -> tuple[Spec, ...]:
 # a catalogue measure's tile id prefix: read ahead after the declared tiles (``ahead_refs``),
 # for a signed-in reader only (thirty more statements a directory employee would each cost)
 MEASURE_TILE = "measure_"
-# built-in tiles requested directly by screens outside Insights (such as Team -> planner_open):
-# read ahead first so they are warm before a visit instead of queued behind dozens of tiles
-PRIORITY_TILES = ("planner_open",)
+# built-in tiles requested directly by screens outside Insights (Team -> planner_open, Home ->
+# receivables_to_chase): read ahead first so they are warm before a visit instead of queued
+# behind dozens of tiles and cold-missing with 425 (customers_waiting is also fast + warmed on Home)
+PRIORITY_TILES = ("planner_open", "receivables_to_chase")
 # brief wait on a single-tile GET before returning 425 FILLING so fast urgent tiles answer 200
 FILL_WAIT_SECONDS = 2.0
 

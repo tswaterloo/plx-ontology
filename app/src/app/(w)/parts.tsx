@@ -2093,7 +2093,7 @@ export function Item({
             value={r.text}
             onChange={(e) => r.edit(e.target.value)}
             rows={hideWhyTrace ? 5 : 6}
-            placeholder="Write the reply..."
+            placeholder={item.plan_status === "stale" ? "Writing the reply from everything they shared. It shows here when it is ready." : "Write the reply..."}
             className={`t-read block w-full resize-y bg-transparent outline-none placeholder:text-[var(--w-ink-3)] ${hideWhyTrace ? "px-4 py-3" : "px-5 py-4"}`}
           />
           {!readOnly && (

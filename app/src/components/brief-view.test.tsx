@@ -115,6 +115,31 @@ describe("brief view", () => {
     expect(screen.queryByTestId("brief-section-late")).toBeNull();
   });
 
+  it("shows honest 'Too few dates' instead of 'Not read' when on-time % is gated for low coverage", () => {
+    const coverageNote = "Not shown as a percentage: only 30 of 100 shipments have a required date to judge them by (16 on time, 14 late)";
+    expect(figureText({ value: null, unit: "percent", currency: null, note: coverageNote })).toBe("Too few dates");
+    expect(figureText({ value: null, unit: "percent", currency: null, note: "could not be read" })).toBe("Not read");
+    render(
+      <BriefView
+        brief={brief({
+          sections: [
+            {
+              key: "figures",
+              title: "This week",
+              state: "shown",
+              rows: [],
+              more: 0,
+              figures: [{ label: "Shipped on time", value: null, unit: "percent", note: coverageNote, sources: [] }],
+            },
+          ],
+        })}
+      />,
+    );
+    expect(screen.getByText("Too few dates")).toBeTruthy();
+    expect(screen.queryByText("Not read")).toBeNull();
+    expect(screen.getByText(coverageNote)).toBeTruthy();
+  });
+
   it("words percents, money and the week picker's Mondays", () => {
     expect(figureText({ value: "92.5", unit: "percent", currency: null })).toBe("92.5%");
     expect(deltaText({ delta: "-2.5", previous: "95.0", unit: "percent", currency: null })).toBe("-2.5 pts vs 95.0% the week before");

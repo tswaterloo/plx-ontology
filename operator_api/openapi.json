@@ -54361,6 +54361,72 @@
         ]
       }
     },
+    "/api/work/display": {
+      "post": {
+        "description": "The words the Work focus view shows for the given items (title, why, choices),\nwritten once per item by a cheap model under fixed copy rules and kept until the\nitem changes. The owner only (the preview page is the owner's); it rewords what the\ncaller already sees and writes nothing to a business system.",
+        "operationId": "work_display_api_work_display_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Body",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Work Display Api Work Display Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Work Display",
+        "tags": [
+          "assist"
+        ]
+      }
+    },
     "/api/workload": {
       "get": {
         "description": "Open threads awaiting reply, open tasks and alerts per team; per person only\nyour own and the teams the owner granted you. Counts only. Leadership only\n(``team_access``): 403 for anyone else.",

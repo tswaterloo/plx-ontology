@@ -1830,6 +1830,8 @@ class ReplyFromLine(unittest.TestCase):
         unit = "teams:chat:19:rishi@thread.v2"
         who = {"user": {"id": "bbbb", "display_name": "Rishi"}}
         for mid, at, body, html in (
+                ("a", "2026-11-15T08:30:00Z", "https://claude.ai/artifact/old", "<p>https://claude.ai/artifact/old</p>"),
+                ("b", "2026-11-26T10:19:00Z", "Are we off for Thanksgiving?", "<p>Are we off for Thanksgiving?</p>"),
                 ("1", "2026-11-27T09:55:00Z", "Encryption guide",
                  '<p><a href="https://docs.example/kms.html">Encryption guide</a></p>'),
                 ("2", "2026-11-27T09:56:00Z", "Kindly go through these", "<p>Kindly go through these</p>")):
@@ -1866,6 +1868,9 @@ class ReplyFromLine(unittest.TestCase):
         self.assertEqual(card["body"], "")                                   # the old draft is never shown
         self.assertIn("https://docs.example/kms.html", card["message"])      # what they wrote: the run, links in
         self.assertIn("Kindly go through these", card["message"])
+        self.assertNotIn("claude.ai", card["message"])                       # other days' messages are not the ask
+        self.assertNotIn("Thanksgiving", card["message"])
+        self.assertEqual(card["subject"], "Kindly go through these")         # titled by the ask, never by the run's first page
         self.backend.autopilot_writer, model = self.writer("Will do; I'll go through the encryption guide.")
         got = owner.post(f"/api/autopilot/items/{item_id}/draft")
         self.assertEqual(got.status_code, 200, got.text)
@@ -1877,6 +1882,25 @@ class ReplyFromLine(unittest.TestCase):
         again = owner.post(f"/api/autopilot/items/{item_id}/draft")
         self.assertEqual(again.status_code, 409)
         self.assertEqual(owner.post("/api/autopilot/items/ap_card/draft").status_code, 409)
+
+    def test_a_redraft_that_finds_a_call_for_the_person_shows_its_choices(self) -> None:
+        # 12-02 walk: the redraft of Rishi's links came back as choices and was refused as "no reply"
+        item_id = self._chat_item()
+        owner = self.client(OWNER)
+        self.backend.autopilot_people = type("ChatPeople", (self.People,), {"unit_clear": lambda self, unit: True})()
+        model = self.Model(answer={
+            "kind": "your_call", "ask": "Say when you will go through the encryption guide",
+            "facts": ["Kindly go through these"],
+            "options": [{"label": "This week", "reply": "Thanks, I'll go through the encryption guide this week."},
+                        {"label": "After the pilot", "reply": "Thanks, I'll read the encryption guide after the pilot."}]})
+        self.backend.autopilot_writer = self.ad.Writer("opus", binary=self.BIN, home=self.HOME, seconds=5,
+                                                       per_cycle=4, call=model)
+        got = owner.post(f"/api/autopilot/items/{item_id}/draft")
+        self.assertEqual(got.status_code, 200, got.text)
+        after = {i["item_id"]: i for i in owner.get("/api/autopilot/drafts").json()["items"]}[item_id]
+        self.assertEqual(after["ask"], "Say when you will go through the encryption guide")
+        self.assertEqual([o["label"] for o in after["options"]], ["This week", "After the pilot"])
+        self.assertEqual(after["body"], "")          # the stale "could you resend it" reply is gone
 
     def test_a_model_reply_is_rewritten_from_a_line_and_never_shows_its_material(self) -> None:
         q = ap.Queue(self.backend.autopilot_queue)

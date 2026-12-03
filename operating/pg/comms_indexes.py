@@ -14,6 +14,18 @@ INDEXES = (
     ("attachments", "gin", "name gin_trgm_ops"),
     ("sharepoint_files", "gin", "name gin_trgm_ops"),
     ("sharepoint_files", "gin", "path gin_trgm_ops"),
+    # the text plx.sql's statements match by a fragment (``said ILIKE '%stork%'``, ``sender
+    # ILIKE '%@intuit.com'``, ``said ~* 'PO ?1000\d'``): through the guarded view no such
+    # predicate can use an index (not leakproof), so ``ontology_tools_sql_narrow`` narrows the
+    # view to the handles ``sql_narrow``'s ``narrow`` finds by these (12-02: 29 of 131 live
+    # statements; one read 3.3M mails for 225 s). Sized 12-02: emails said ~1.4 GB, sender
+    # ~0.15 GB, the Teams four under 0.1 GB
+    ("emails", "gin", "said gin_trgm_ops"),
+    ("emails", "gin", "sender gin_trgm_ops"),
+    ("teams_messages", "gin", "said gin_trgm_ops"),
+    ("teams_messages", "gin", "sender gin_trgm_ops"),
+    ("teams_messages", "gin", "author gin_trgm_ops"),
+    ("teams_messages", "gin", "chat_topic gin_trgm_ops"),
     # a sender's domain or a mailbox's mail newest first, in a window
     ("emails", "btree", "sender_domain, received_at"),
     ("emails", "btree", "mailbox, received_at"),

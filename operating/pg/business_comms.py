@@ -1982,8 +1982,8 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
                 exclusion=full_access.guard(),
                 shared_mailboxes=full_access.shared_mailboxes,
             )
-            if full_access is not None and entitlement.actor is not None
-            else None
+            if isinstance(full_access, FullReadAccess) and entitlement.actor is not None
+            else (full_access if entitlement.actor is not None else None)
         )
 
         def visible(unit: str, acl: Any) -> bool:

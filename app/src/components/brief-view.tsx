@@ -16,9 +16,14 @@ export function mondayBefore(day: Date, weeks: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** A figure's value in its own unit: money with its currency, a percent, a count. */
-export function figureText(f: Pick<BriefFigure, "value" | "unit" | "currency">): string {
-  if (f.value == null) return "Not read";
+/** A figure's value in its own unit: money with its currency, a percent, a count. When a percent
+ *  KPI is withheld for low date coverage ("Not shown as a percentage..."), say so honestly instead
+ *  of claiming the data was "Not read". */
+export function figureText(f: Pick<BriefFigure, "value" | "unit" | "currency"> & { note?: string | null }): string {
+  if (f.value == null) {
+    if (f.note && /^not shown as a percentage\b/i.test(f.note.trim())) return "Too few dates";
+    return "Not read";
+  }
   if (f.unit === "money") return f.currency ? formatMoney(f.value, f.currency) : f.value;
   if (f.unit === "percent") return `${f.value}%`;
   return f.value;

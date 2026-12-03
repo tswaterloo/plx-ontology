@@ -1356,6 +1356,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     status = status_of(out)
     print(json.dumps(status))
+    from operating.ops_alarms_timers import record_unit_ok
+    record_unit_ok(args.state_dir, "plx-truth-check.service")
     return 3 if status["contradicted"] else 0
 
 

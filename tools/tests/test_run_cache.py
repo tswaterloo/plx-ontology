@@ -104,7 +104,9 @@ class SparkRunCacheTests(unittest.TestCase):
 
     def spark(self, sha: str, *modules: str) -> tuple[int, str, str]:
         args = [a for m in modules for a in ("-t", m)]
-        run = subprocess.run(["bash", str(SPARK_TEST), sha, *args], env=self.env, text=True,
+        logs = tempfile.mkdtemp(dir=self.tmp, prefix="logs-")
+        run = subprocess.run(["bash", str(SPARK_TEST), sha, *args],
+                             env={**self.env, "SPARK_LOGS": logs}, text=True,
                              capture_output=True, timeout=300)
         log = run.stdout.rsplit("log ", 1)[-1].strip()
         return run.returncode, run.stdout, Path(log).read_text() if Path(log).is_file() else ""
@@ -171,13 +173,13 @@ class SparkRunCacheTests(unittest.TestCase):
         lander = self.remote_run(sha, lander=True, FAKE_PROBE=busy_host)
         for cmd in (lane, lander):
             self.assertNotRegex(cmd, r"\bnice\b|taskset", cmd)
-        self.assertIn("systemd-run --user --scope -q -p CPUWeight=100 -p MemoryMax=44G -- bash", lane)
+        self.assertIn("systemd-run --user --scope -q -p CPUWeight=100 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lane)
         self.assertIn(f"spark_test_remote.sh {sha} 17 ", lane)        # the idle cores
-        self.assertIn("-p CPUWeight=1000 -p MemoryMax=44G -- bash", lander)
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", lander)      # every core
-        # little free memory bounds both (the OOM guard): (24 - 16 reserve) / 2 GB a worker
-        self.assertIn("MemoryMax=8G -- bash ~/plx-tests/", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
-        self.assertIn(f"{sha} 4 ", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
+        # little free memory bounds both (the OOM guard): (24 - 20 reserve) / 2 GB a worker
+        self.assertIn("MemoryHigh=3G -p MemoryMax=4G -p MemorySwapMax=512M -- choom -n 800 -- bash ~/plx-tests/", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
+        self.assertIn(f"{sha} 2 ", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
 
     def test_lanes_running_together_share_the_free_memory(self) -> None:
         """Each takes
@@ -199,9 +201,9 @@ class SparkRunCacheTests(unittest.TestCase):
         finally:
             for f in held:
                 f.close()
-        self.assertIn("-p CPUWeight=100 -p MemoryMax=20G -- bash", lane)
-        self.assertIn(f"spark_test_remote.sh {sha} 10 ", lane)        # 20 GB / 2 GB a worker
-        self.assertIn("-p CPUWeight=1000 -p MemoryMax=60G -- bash", lander)
+        self.assertIn("-p CPUWeight=100 -p MemoryHigh=15G -p MemoryMax=18G -p MemorySwapMax=512M -- choom -n 800 -- bash", lane)
+        self.assertIn(f"spark_test_remote.sh {sha} 9 ", lane)         # 18 GB / 2 GB a worker
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=47G -p MemoryMax=56G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", lander)
 
     def test_an_unreadable_host_or_bad_setting_fails_closed_to_a_small_unscoped_run(self) -> None:
@@ -219,7 +221,7 @@ class SparkRunCacheTests(unittest.TestCase):
         # nonsense settings fall back to their defaults instead of breaking the arithmetic
         cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 60 1", SPARK_WORKER_GB="0",
                               SPARK_MEM_RESERVE_GB="x", SPARK_JOBS="many", SPARK_LANDER_WEIGHT="-5")
-        self.assertIn("-p CPUWeight=1000 -p MemoryMax=44G -- bash", cmd)
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", cmd)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", cmd)
 
 

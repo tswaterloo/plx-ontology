@@ -297,6 +297,49 @@ class TimerTest(unittest.TestCase):
         table = timers.load_table({})
         self.assertIn("plx-suite.timer", table["timers"]["box"]["system"])
 
+    def test_unit_ok_stamp_recovers_success_wiped_by_immediate_exec_condition_skip(self) -> None:
+        # Simulate systemd 255 wiping Result=success and ExecMainExitTimestamp when
+        # ExecCondition skips 1 s after a real exit-0 completion (before the 5-min poll).
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ran_ok = T0 - timedelta(minutes=2)
+            skip_at = T0 - timedelta(minutes=1)
+            timers.record_unit_ok(state, "plx-views.service", now=ran_ok)
+            skip = show(Id="plx-views.service", ActiveState="inactive",
+                        Result="exec-condition", ConditionResult="no",
+                        ConditionTimestamp=at(skip_at),
+                        InactiveEnterTimestamp=at(skip_at),
+                        ExecMainExitTimestamp="", ExecMainStatus="0")
+            snap = snapshot(timer("plx-views.timer", "plx-views.service") + skip)
+            # First establish an older stale skip state, then poll with the unit-ok stamp.
+            self.runs["box:system:plx-views.timer"] = {
+                "seen_at": timers._iso(T0 - timedelta(hours=6)),
+                "ok_at": timers._iso(T0 - timedelta(hours=5)),
+                "skip_since": timers._iso(T0 - timedelta(hours=4)),
+                "skips": 20, "skip_why": "skipped by its ExecCondition (load or disk)",
+                "last_end": timers._iso(T0 - timedelta(minutes=10)),
+            }
+            found = {c["name"].split(":", 1)[0] + ":" + c["name"].split(":")[-1]: c
+                     for c in timers.timer_checks("box", timers.parse_snapshot(snap),
+                                                  TABLE, self.runs, T0,
+                                                  unit_ok=timers.load_unit_ok(state))}
+            self.assertEqual(found["timer_late:plx-views.timer"]["state"], "ok")
+            self.assertEqual(found["timer_skipped:plx-views.timer"]["state"], "ok")
+            # The skip AFTER ran_ok is still tracked (not erased), so a real stall still alarms.
+            self.assertEqual(self.runs["box:system:plx-views.timer"]["skips"], 1)
+            self.assertEqual(self.runs["box:system:plx-views.timer"]["ok_at"], timers._iso(ran_ok))
+
+            # If the unit actually fails after ran_ok, the older unit-ok stamp must NOT clear it.
+            failed = show(Id="plx-views.service", ActiveState="failed",
+                          Result="exit-code", ExecMainStatus="1",
+                          InactiveEnterTimestamp=at(T0 + timedelta(minutes=1)))
+            snap_fail = snapshot(timer("plx-views.timer", "plx-views.service") + failed)
+            runs_fail: dict = {}
+            timers.timer_checks("box", timers.parse_snapshot(snap_fail), TABLE, runs_fail,
+                                T0 + timedelta(minutes=2), unit_ok=timers.load_unit_ok(state))
+            self.assertNotIn("ok_at", runs_fail["box:system:plx-views.timer"])
+            self.assertIn("failed", runs_fail["box:system:plx-views.timer"]["failed"])
+
 
 class SparkTest(unittest.TestCase):
     def test_sparks_raise_unreachable_and_failed_units_but_not_transient_or_desktop(

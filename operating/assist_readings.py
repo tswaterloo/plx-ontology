@@ -1861,6 +1861,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         got = run(dsn, seconds=a.seconds, days=a.days, fresh_minutes=a.fresh_minutes,
                   wall=assist_park.parked(Path(a.state_dir)))
         _link_new_files(dsn)
+        if got.get("status") == "ok":
+            from operating.ops_alarms_timers import record_unit_ok
+            record_unit_ok(a.state_dir, "plx-assist-readings.service")
     print(json.dumps(got, sort_keys=True, default=str))
     return 0 if got["status"] in ("ok", "off", "skipped") else 1
 

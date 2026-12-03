@@ -144,8 +144,8 @@ _VIEW_TO_SYSTEM: dict[str, str] = {
     "sales_invoices": "BC",
     "sales_invoice_lines": "BC",
     "supplier_invoices": "BC",
-    "supplier_balances": "BC",
-    "customer_balances": "BC",
+    "supplier_balances": "Sage",
+    "customer_balances": "Sage",
     "quotes": "BC",
     "sales_quotes": "BC",
     "customers": "BC",
@@ -940,8 +940,29 @@ LIVE_ERP = "sage"
 RECORD_PAGES: dict[str, tuple[str, str, str]] = {
     "Customer": ("customers", "customer_code", "/customer/"),
 }
+_BC_SEGMENT_TO_TYPE: dict[str, str] = {
+    "customers": "Customer",
+}
 LIVE_COPY_NO_LINK = ("Sage 300 has no web page to link to; this is the record as the Sage "
                      "ledger has it, opened here.")
+
+
+def _bc_record_type(handle: Any, record_type: Any) -> str:
+    """Resolve a ``bc://`` handle's record type from ``record_type`` or its own path segment
+    (``bc://.../customers/<id>`` -> ``Customer``), so items opened via ``plx.open`` or
+    ``plx.search`` (where ``_record_type`` is None) still resolve to the live Sage record."""
+    t = str(record_type or "")
+    if t in RECORD_PAGES:
+        return t
+    h = str(handle or "")
+    if not h.startswith("bc://"):
+        return ""
+    parts = [p.lower() for p in h[5:].split("@", 1)[0].split("/") if p]
+    for seg in parts:
+        mapped = _BC_SEGMENT_TO_TYPE.get(seg)
+        if mapped in RECORD_PAGES:
+            return mapped
+    return ""
 
 
 def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str, Any]]:
@@ -950,10 +971,13 @@ def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str
     code)}`` of the merged view). Two copies of one record (BC has one per company) are one item.
     A lookup that fails is logged and the items stand as read (BC, said by their handle)."""
     by_type: dict[str, list[str]] = {}
+    resolved_types: list[str] = []
     for it in items:
-        t = str(it.get("_record_type") or "")
-        if str(it.get("handle") or "").startswith("bc://") and t in RECORD_PAGES:
-            by_type.setdefault(t, []).append(str(it["handle"]))
+        h = str(it.get("handle") or "")
+        t = _bc_record_type(h, it.get("_record_type")) if h.startswith("bc://") else ""
+        resolved_types.append(t)
+        if t in RECORD_PAGES:
+            by_type.setdefault(t, []).append(h)
     found: dict[str, tuple[str, str]] = {}
     for t, handles in by_type.items():
         try:
@@ -963,11 +987,11 @@ def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str
                         type(error).__name__, error)
     out: list[dict[str, Any]] = []
     seen: dict[str, dict[str, Any]] = {}
-    for it in items:
+    for it, t in zip(items, resolved_types):
         got = found.get(str(it.get("handle") or ""))
-        if got and LIVE_ERP in _TOKEN.findall(got[0].lower()) and got[1]:
+        if got and t in RECORD_PAGES and LIVE_ERP in _TOKEN.findall(got[0].lower()) and got[1]:
             it["system"] = "Sage"
-            it["open_url"] = RECORD_PAGES[str(it["_record_type"])][2] + quote(got[1], safe="")
+            it["open_url"] = RECORD_PAGES[t][2] + quote(got[1], safe="")
             it["_live_copy"] = True
             twin = seen.get(it["open_url"])
             if twin is not None:
@@ -980,8 +1004,9 @@ def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str
 
 def record_systems_finder(backend: Any) -> Optional[Any]:
     """``systems(type, handles)``: for the records of ``type`` that ``handles`` name (as the
-    merged view holds them, with or without the version after "@"), ``{handle: (source_systems,
-    code)}``. None without a database."""
+    merged view holds them — primary ``handle`` OR any merged copy in ``party_handles``, with
+    or without the version after "@"), ``{handle: (source_systems, code)}``. None without a
+    database."""
     from . import assist_routes
     pool = assist_routes._pool(backend)
     if pool is None:
@@ -991,15 +1016,32 @@ def record_systems_finder(backend: Any) -> Optional[Any]:
         from psycopg import sql
         view, code, _ = RECORD_PAGES[record_type]
         bare = {h.split("@", 1)[0]: h for h in handles}
+        bare_list = list(bare)
         with pool.connection() as pg:
             pg.execute("SET LOCAL statement_timeout = '5s'")
-            rows = pg.execute(sql.SQL(
-                "SELECT handle, source_systems, {c} FROM {t} WHERE split_part(handle, '@', 1) = ANY(%s)"
-            ).format(c=sql.Identifier(code), t=sql.Identifier("biz", view)),
-                (list(bare),)).fetchall()
+            if view == "customers":
+                rows = pg.execute(sql.SQL(
+                    "SELECT handle, party_handles, source_systems, {c} FROM {t} "
+                    "WHERE split_part(handle, '@', 1) = ANY(%s) "
+                    "OR EXISTS (SELECT 1 FROM unnest(coalesce(party_handles, ARRAY[]::text[])) ph "
+                    "WHERE split_part(ph, '@', 1) = ANY(%s))"
+                ).format(c=sql.Identifier(code), t=sql.Identifier("biz", view)),
+                    (bare_list, bare_list)).fetchall()
+            else:
+                rows = pg.execute(sql.SQL(
+                    "SELECT handle, NULL::text[], source_systems, {c} FROM {t} "
+                    "WHERE split_part(handle, '@', 1) = ANY(%s)"
+                ).format(c=sql.Identifier(code), t=sql.Identifier("biz", view)),
+                    (bare_list,)).fetchall()
             pg.rollback()
-        return {bare[str(h).split("@", 1)[0]]: (str(s or ""), str(c or "")) for h, s, c in rows
-                if str(h).split("@", 1)[0] in bare}
+        out: dict[str, tuple[str, str]] = {}
+        for h, party_handles, s, c in rows:
+            val = (str(s or ""), str(c or ""))
+            for cand in (h, *(party_handles or ())):
+                key = str(cand or "").split("@", 1)[0]
+                if key in bare and bare[key] not in out:
+                    out[bare[key]] = val
+        return out
 
     return systems
 
