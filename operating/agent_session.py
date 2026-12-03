@@ -462,6 +462,8 @@ def _local_content(value: Any) -> list[dict[str, Any]]:
 # the 40/70-read "synthesize your answer now" notes were removed, they cut research short).
 LOOP_GUARD_TOOLS = frozenset({
     "plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link",
+    "plx.purchase_order_package", "plx.party_relationship_brief",
+    "plx.shipment_cost_package", "plx.pricing_catalog_brief",
     "plx.find", "plx.query", "plx.object", "plx.around", "plx.documents", "plx.read",
     "plx.my_work", "plx.my_open_work", "plx.insight",
 })

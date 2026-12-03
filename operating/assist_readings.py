@@ -443,6 +443,7 @@ _SYSTEM_ALERT_INLINE = re.compile(
     r"(?:(?:critical|high|warning|ops|system|staging|uat|monitoring|health|backup|disk|dev)\s+)*"
     r"(?:alert|warning|notice)|"
     r"stale\s+physical\s+backup|"
+    r"stage\s+rail\s+(?:route\s+[a-z0-9]+\s+promotion|loop)|"
     r"automated\s+(?:daily|weekly|hourly|staging|uat|system|health|it|ops|monitoring|sync)\s+"
     r"(?:health\s+)?(?:alert|warning|notice|digest|report))\b",
     re.IGNORECASE,
@@ -467,6 +468,7 @@ _NOOP_MODEL_SUMMARY_RE = re.compile(
     r"this\s+is\s+an?\s+automatic\s+(?:(?:critical|ops|system)\s+)?(?:alert|warning|notice)|"
     r"no\s+(?:action|response|follow[- ]?up|further\s+action)\s+(?:is\s+)?(?:needed|required|necessary)|"
     r"nothing\s+to\s+do|"
+    r"(?:reply|message|email|body)\s+is\s+(?:blank|empty)|"
     r"fyi\s+only|"
     r"for\s+your\s+information\s+only)\b",
     re.IGNORECASE,
@@ -887,7 +889,10 @@ send a document or a quote, forward it to the right colleague, enter or change s
 a system, make a decision or approval, do a task, or follow something up? Decide from what this message says, read with the earlier \
 messages shown. Not needed for: \
 newsletters, marketing, automated notices that only inform, receipts, confirmations, a \
-thank-you, a message that only reports, or a question already answered in the earlier \
+thank-you, a message that only reports, passive FYI link or article shares with no explicit \
+deadline, approval, or question (such as "FYI", "check these out", or "kindly go through \
+these"), vague casual chat check-ins with no concrete topic or deliverable (such as "how's it \
+looking" or "checking in"), or a question already answered in the earlier \
 messages shown. Also not needed for: an unsolicited offer or pitch (a service, product, \
 software, financing, property or investment offered, a request to be put on a bid or \
 supplier list, a follow-up to one) from a sender whose participant entry says first contact \

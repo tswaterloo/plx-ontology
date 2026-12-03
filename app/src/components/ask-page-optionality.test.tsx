@@ -142,11 +142,29 @@ describe("/ask page optionality & display switcher integration", () => {
     });
 
     expect(sentRequests[0]).toMatchObject({
-      mode: "builder",
+      mode: "deep",
       display_format: "table",
       deep: true,
     });
     expect(String(sentRequests[0].question)).toContain("overdue invoices");
     expect(screen.getByTestId("user-question")).toHaveTextContent("overdue invoices");
+  });
+
+  it("coerces retired ?mode=fast query parameter cleanly to auto", async () => {
+    mockSearchParams = new URLSearchParams("q=Open+POs&mode=fast");
+    render(<AskPage />);
+    await waitFor(() => {
+      expect(sentRequests).toHaveLength(1);
+    });
+    expect(sentRequests[0].mode).toBeUndefined();
+    expect(sentRequests[0].deep).toBeUndefined();
+  });
+
+  it("omits stale slash-command hint from the Ask composer placeholder", async () => {
+    render(<AskPage />);
+    const box = await screen.findByRole("combobox");
+    const placeholder = box.getAttribute("placeholder") ?? "";
+    expect(placeholder).toContain("@ for customers, POs, or orders");
+    expect(placeholder).not.toMatch(/\/\s*for\s+commands/i);
   });
 });

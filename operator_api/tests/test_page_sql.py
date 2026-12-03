@@ -1200,9 +1200,9 @@ class PageDoor(unittest.TestCase):
         (the PO's lineage objects are recorded on the alert)."""
         import psycopg
         from operating.pg import alerts as al
-        late = self.truth("SELECT p.handle FROM {biz}.purchase_orders p WHERE p.verdict = "
-                          "'late' AND p.status = 'open' "
-                          "ORDER BY 1 LIMIT 1")
+        late = self.truth("SELECT p.handle FROM {biz}.purchase_orders p WHERE "
+                          + where_sql("late_purchase_orders")
+                          + " AND p.status = 'open' ORDER BY 1 LIMIT 1")
         self.assertTrue(late)
         po = late[0][0]
         pobj = self.truth("SELECT object_ids[1] FROM {biz}.lineage WHERE view = "
@@ -1227,6 +1227,7 @@ class PageDoor(unittest.TestCase):
                           f"SELECT 'zz-so', {lst} FROM {bv.SCHEMA}.sales_orders r WHERE r.handle = %s",
                           (src,))
                 c.execute(f"UPDATE {bv.SCHEMA}.sales_orders SET status = 'open', "
+                          "order_type = 'order', open_state = 'live', "
                           "required_date = %s, of_record = true, order_number = 'ZZ1' "
                           "WHERE handle = 'zz-so'", (tbv.AS_OF - dt.timedelta(days=400),))
                 c.execute(f"INSERT INTO {bv.SCHEMA}.lineage (view, handle, object_ids, systems, copies) "

@@ -87,6 +87,15 @@ MEANING_EXTRA = 5
 # attachment's own text holds every word that the word match did not list
 # (``_comms_attached``: "QuikPAK orders appearing" was only in a PDF's text)
 ATTACH_EXTRA = 5
+# Bounded waits for optional first-page widening passes (already started in parallel with
+# comms.words). When exact lexical hits already exist (not few), optional meaning/attachment
+# passes wait only briefly so a slow embedder/reranker or large attachment scan never adds
+# 5-10 s on top of sub-second keyword hits; explicit m1:/a1: pagination keeps full wait.
+STEM_WAIT_SECONDS = 2.0
+ATTACH_WAIT_FULL_SECONDS = 1.5
+ATTACH_WAIT_FEW_SECONDS = 3.0
+MEANING_WAIT_FULL_SECONDS = 0.5
+MEANING_WAIT_FEW_SECONDS = 2.5
 # the passes beside a word search (stems, attachments, meaning rows: ``_comms_search``); a
 # meaning-rows pass holds its thread while its ranking runs, so 4 parallel searches' kept
 # the others' stems waiting. Their statements still wait for plx.sql's pool (``pool.wait``)
@@ -293,6 +302,14 @@ class SqlTool:
                 raise ToolError("invalid_request", str(exc)) from None
             if "scope" in found:   # one statement per kind joined: the generic line would read as one filter
                 found["scope"] = name_finder.scope(args["names"], found.get("scope"))
+            # Also surface matching SharePoint lists (100% ACL-filtered through the reader's
+            # own guarded `records` view) so SharePoint trackers/logs/schedules are first-class
+            # discoverable by keyword alongside customers, suppliers, products, and orders.
+            sp_lists = self._sharepoint_lists_for_actor(
+                actor, query_words=name_finder.words(args["names"]), limit=20)
+            if sp_lists:
+                found["sharepoint_lists"] = sp_lists
+                found = _fit_sharepoint_lists(found)
             return found
         modes = [k for k in ("sql", "describe", "measure", "page", "chain", "record") if k in args]
         loose = [k for k in ("by", "days", "compare", "period", "against", "filter",
@@ -432,7 +449,7 @@ class SqlTool:
         from operating import measures
 
         if args["measure"] is True:
-            return measures.listing(full=self._full(actor))
+            return measures.listing(full=self._full(actor), compact=True)
         if "forecast" in args:
             other = sorted(k for k in ("days", "compare", "period", "against", "unusual")
                            if k in args)
@@ -719,6 +736,10 @@ class SqlTool:
         read_at: dict[str, Any] = {}
 
         def work(pg: Any, *_: Any) -> Any:
+            # Hard PG statement timeout for comms search (Wave 20F): prevents a broad
+            # SharePoint/comms fallback scan from stalling for 6-11 minutes; sits safely
+            # below plx.search's 10 s per-source deadline.
+            pg.execute("SET LOCAL statement_timeout = '8000ms'")
             got = search_rows(pg, q, cur)
             # where this very read ran and as of when: asked on the same connection, in the
             # same snapshot and route as the rows (never by a statement of its own after)
@@ -756,6 +777,7 @@ class SqlTool:
             # the rows holding every word by its stem ("renovating" for "Renovation"),
             # through the same views (``search_rows``); none when the stems are the words
             with stem_pass.running(pg):
+                pg.execute("SET LOCAL statement_timeout = '5000ms'")
                 (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
                                       "::text", (args["query"],)).fetchone()
                 sq = cs.stem_tsquery(stems)
@@ -797,17 +819,19 @@ class SqlTool:
                 pass
         if few and words and cur is None:
             # few rows hold every word as typed: the rows holding every word by its stem,
-            # through the same views and item gate
+            # through the same views and item gate (bounded so prefix-stem GIN scans never
+            # stall a search for 4-10 s)
             try:
                 with phase("comms.stems"):
                     if stemming is not None:
-                        _, _, srows = stemming.result()
+                        _, _, srows = stemming.result(timeout=STEM_WAIT_SECONDS)
                     else:
                         _, _, srows = self._comms_scoped(conn, settings, stemmed, actor)
                 srows, _ = self._gated_files(srows, actor, limit - len(rows), k, None)
             except (ToolError, cs.SearchInputError, cf.TimeoutError):
                 if stemming is not None:
                     stemming.cancel()
+                    stem_pass.drop()
                 srows = []
             held = {r[1] for r in rows}
             srows = [r for r in srows if r[1] not in held][:limit - len(rows)]
@@ -869,8 +893,10 @@ class SqlTool:
                         set(), limit + MEANING_EXTRA + 1, attach_depth)
             else:
                 try:
+                    attach_timeout = (ATTACH_WAIT_FEW_SECONDS if few
+                                      else ATTACH_WAIT_FULL_SECONDS)
                     with phase("comms.attachments_wait"):
-                        attached = attaching.result()
+                        attached = attaching.result(timeout=attach_timeout)
                 except Exception:  # noqa: BLE001 - late or failed: the word page answers alone
                     attaching.cancel()
                     attached = []
@@ -1034,6 +1060,10 @@ class SqlTool:
             return []
 
         def work(pg: Any) -> list[Any]:
+            # Bound optional first-page attachment lookup so common/mid-frequency words
+            # never stall a search for 6-25 s (explicit a1: pagination keeps full budget).
+            if after is None:
+                pg.execute("SET LOCAL statement_timeout = '2500ms'")
             common = cs.walk_rows(pg, q, cs.ATTACH_COMMON_CHUNKS) > 1
             depth["common"] = common
             want = 2 * room + len(seen) + spare
@@ -1063,7 +1093,7 @@ class SqlTool:
                 # cap so an optional attachment pass on a common word never blocks a search
                 # for minutes
                 found: list[Any] = []
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + (2.5 if after is None else 10.0)
                 while len(found) < want:
                     if time.monotonic() > deadline:
                         depth["unread"] = True
@@ -1138,6 +1168,7 @@ class SqlTool:
             return raw, []
 
         def work(pg: Any) -> list[Any]:
+            pg.execute("SET LOCAL statement_timeout = '5000ms'")
             served, _, tm = cs.served(pg, guarded, words=False)
             views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
@@ -1179,10 +1210,12 @@ class SqlTool:
         from operating.call_phases import phase
         ids: list[str] = []
         read_ahead = None   # the ranking's rows read beside the word passes
+        meaning_timeout = (None if skip > 0 else
+                           (MEANING_WAIT_FEW_SECONDS if few else MEANING_WAIT_FULL_SECONDS))
         if meaning is not None:
             try:
                 with phase("comms.meaning_wait"):
-                    raw, read_ahead = meaning.result()
+                    raw, read_ahead = meaning.result(timeout=meaning_timeout)
                 ranked = plug._gated(raw, self.base.policy, actor, self.base._item_allowed)
                 ids = [h["object_id"] for h in ranked.hits]
             except Exception:  # noqa: BLE001 - late or failed: the words answer alone
@@ -1192,7 +1225,7 @@ class SqlTool:
         elif ranking is not None:
             try:
                 with phase("comms.meaning_wait"):
-                    raw = ranking.result()
+                    raw = ranking.result(timeout=meaning_timeout)
                 ranked = plug._gated(raw, self.base.policy, actor, self.base._item_allowed)
                 ids = [h["object_id"] for h in ranked.hits]
             except Exception:  # noqa: BLE001 - late or failed: the words answer alone
@@ -1205,6 +1238,7 @@ class SqlTool:
 
         def search(pg: Any, qq: str, k: int) -> list[Any]:
             """The word search's rows for the tsquery ``qq`` through the guarded views."""
+            pg.execute("SET LOCAL statement_timeout = '5000ms'")
             _, side, tm = cs.served(pg, guarded)
             tm = "teams_messages" in views and tm
             direct, walk = cs.reads_plan(pg, qq, views, side, biz=bv.SCHEMA,
@@ -1622,6 +1656,7 @@ class SqlTool:
 
         def read(sql: str, bound: dict[str, Any]) -> Any:
             def work(pg: Any) -> Any:
+                pg.execute("SET LOCAL statement_timeout = '8000ms'")
                 if pg.execute("SELECT to_regclass('records')").fetchone()[0] is None:
                     raise ToolError("not_served", "records are not served as a table here")
                 if "records" in door.decided["refused"]:
@@ -1727,7 +1762,7 @@ class SqlTool:
         query = str(bound.get("q") or "")
         if room <= 0 or not query:
             return []
-        ms = 0   # no limit
+        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -1765,7 +1800,7 @@ class SqlTool:
         from operating.pg import records_search as rs
         if room <= 0 or not words:
             return []
-        ms = 0   # no limit
+        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
         handles: list[str] = []
         try:
             with _lent(conn) as pg:
@@ -1816,7 +1851,7 @@ class SqlTool:
         query = str(bound.get("q") or "")
         if room <= 0 or sum(ch.isalnum() for ch in query) < rs.CLOSE_MIN_LETTERS:
             return []
-        ms = 0   # no limit
+        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -1857,7 +1892,7 @@ class SqlTool:
         if not positions:
             return None
         sql = rs.candidates_sql(positions, biz=bv.SCHEMA, whole=whole, **dated)
-        ms = 0   # no limit
+        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -1957,9 +1992,8 @@ class SqlTool:
                 with phase("sql.narrow"):
                     run = narrowing.prepare(sql, pg, bv.SCHEMA, sql_views.guarded_schema())
             with phase("sql.plan"):
-                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT * FROM (\n" + run
-                                     + "\n) AS plx_q").fetchone()
-            plan = plan if isinstance(plan, list) else json.loads(plan)
+                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT * FROM (\n" + run + "\n) AS plx_q").fetchone()
+                plan = narrowing.avoid_nested_seq_scan(pg, run, plan if isinstance(plan, list) else json.loads(plan))
             cost = float(plan[0]["Plan"]["Total Cost"])
             # every reader reads as an analyst at a psql prompt does (owner 11-22: the same
             # database reach for all, the permission door unchanged): the statement's own
@@ -2139,7 +2173,14 @@ class SqlTool:
             from operating import ontology_tools_dict
             return ontology_tools_dict.all_types(self, conn, scope, actor)
         if isinstance(what, str) and (what in GENERIC or what in COMMS_DERIVED):
-            return {**doc, "views": {what: doc["views"][what]}}
+            out = {**doc, "views": {what: doc["views"][what]}}
+            if what == "records":
+                sp_lists = self._sharepoint_lists_for_actor(actor, limit=40)
+                if sp_lists:
+                    out["sharepoint_lists"] = sp_lists
+                    out["sharepoint_lists_note"] = _SP_LISTS_NOTE
+                    out = _fit_sharepoint_lists(out)
+            return out
         if isinstance(what, str) and what not in bv.listed() and \
                 re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", what):
             return self._describe_type(what, actor, doc)
@@ -2301,11 +2342,12 @@ class SqlTool:
                                               (what,)).fetchone()
                 except Exception:  # noqa: BLE001 - heavy count timed out; keep describe fast
                     total = None
+                sp_lists = _sharepoint_lists_in(pg, limit=40) if what == "SharePointListItem" else []
             finally:
                 pg.execute("SELECT set_config('statement_timeout', '0', true)")
             from operating import ontology_tools_dict
             summary = ontology_tools_dict.for_type(pg, entry, total or 0)
-            return entry, sample, common, total, summary
+            return entry, sample, common, total, summary, sp_lists
 
         got = self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
         if got is None:
@@ -2313,14 +2355,49 @@ class SqlTool:
                             "plx.sql {\"describe\": true} lists the views; "
                             "SELECT type, name FROM record_types lists the record types"
                             ).uncovered("view", what)
-        entry, sample, common, total, summary = got
+        entry, sample, common, total, summary, sp_lists = got
         values: dict[str, list[Any]] = {}
         for key, value, n in common:
             if len(values.setdefault(key, [])) < SAMPLE_VALUES:
                 values[key].append([value, n])
-        return _fitted_type({"rules": RULES, "dictionary": summary, "record_type": {
+        head: dict[str, Any] = {"rules": RULES, "dictionary": summary, "record_type": {
             k: (_cell(v)[0] if not isinstance(v, (list, dict)) else v)
-            for k, v in entry.items()}}, total, sample, values)
+            for k, v in entry.items()}}
+        if sp_lists:
+            head["sharepoint_lists"] = sp_lists
+            head["sharepoint_lists_note"] = _SP_LISTS_NOTE
+        out = _fitted_type(head, total, sample, values)
+        if sp_lists and not _fits_response(out):
+            trimmed_head = _fit_sharepoint_lists(dict(head))
+            out = _fitted_type(trimmed_head, total, sample, values)
+            if not _fits_response(out):
+                out = _fit_sharepoint_lists(out)
+        return out
+
+    def _sharepoint_lists_for_actor(
+        self, actor: Any, *, query_words: Optional[Sequence[str]] = None, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        """Discover visible SharePoint lists in ``records`` (type='SharePointListItem')
+        strictly through this reader's own guarded ``records`` door (zero ACL leaks).
+        Returns [] cleanly if PG/records is unavailable or times out."""
+        if self.base is None:
+            return []
+        try:
+            conn, scope = self._reader(actor)
+        except Exception:  # noqa: BLE001 - no PG door configured: skip cleanly
+            return []
+
+        def work(pg: Any) -> list[dict[str, Any]]:
+            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            try:
+                return _sharepoint_lists_in(pg, query_words=query_words, limit=limit)
+            finally:
+                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+
+        try:
+            return self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
+        except Exception:  # noqa: BLE001 - never break describe/names on transient timeout
+            return []
 
 
 # A record type's describe fits one response (``_fits_response``): a type
@@ -2370,6 +2447,167 @@ def _describe_skip_col(name: str, distinct: Any = None) -> bool:
     if name in _DESCRIBE_SKIP_EXACT or name.endswith(_DESCRIBE_SKIP_SUFFIX):
         return True
     return False
+
+
+_SP_LISTS_NOTE = (
+    "SharePoint lists visible to you in records (type = 'SharePointListItem'). "
+    "Filter by fields->>'sharepoint_ids_list_id' = '<list_id>' (or fields->>'list_title' / "
+    "fields->>'web_url'); item column values live inside (fields->>'fields')::jsonb (or top-level "
+    "fields keys)."
+)
+_SP_INTERNAL_COLS = frozenset({
+    "ContentType", "Edit", "LinkTitleNoMenu", "LinkTitle", "ItemChildCount",
+    "FolderChildCount", "Attachments", "ComplianceAssetId", "id",
+})
+_SP_ENVELOPE_KEYS = frozenset({
+    "id", "e_tag", "web_url", "created_by", "last_modified_by", "created_date_time",
+    "last_modified_date_time", "content_type", "sharepoint_ids_list_id",
+    "parent_reference_site_id", "list_title", "list_name", "site_name", "fields",
+})
+
+
+def _sp_sample_columns(fields: Any) -> list[str]:
+    """Extract readable SharePoint list column keys from one visible item's ``fields``."""
+    if not isinstance(fields, Mapping):
+        return []
+    inner = fields.get("fields")
+    if isinstance(inner, str) and inner.strip().startswith("{"):
+        try:
+            inner = json.loads(inner)
+        except ValueError:
+            inner = None
+    if isinstance(inner, Mapping):
+        return sorted(
+            str(k)[:64] for k in inner.keys()
+            if isinstance(k, str) and k and not k.startswith(("_", "@"))
+            and k not in _SP_INTERNAL_COLS
+        )[:16]
+    return sorted(
+        str(k)[:64] for k in fields.keys()
+        if isinstance(k, str) and k and not k.startswith(("_", "@"))
+        and k not in _SP_ENVELOPE_KEYS
+    )[:16]
+
+
+def _sharepoint_lists_in(
+    pg: Any, *, query_words: Optional[Sequence[str]] = None, limit: int = 40
+) -> list[dict[str, Any]]:
+    """Aggregate distinct SharePoint lists visible through the active ``records`` view
+    (100% ACL-filtered by the reader's Door — never queries ``biz.records`` directly)."""
+    from urllib.parse import unquote
+    try:
+        with pg.transaction():
+            if pg.execute("SELECT to_regclass('records')").fetchone()[0] is None:
+                return []
+            fetch_limit = max(limit, 100) if query_words else limit
+            grouped = pg.execute(
+                "SELECT "
+                "  fields->>'sharepoint_ids_list_id' AS list_id, "
+                "  COALESCE("
+                "    NULLIF(fields->>'list_title', ''), "
+                "    NULLIF(fields->>'list_name', ''), "
+                "    substring(fields->>'web_url' FROM '/Lists/([^/]+)')"
+                "  ) AS raw_title, "
+                "  COALESCE("
+                "    NULLIF(fields->>'site_name', ''), "
+                "    substring(fields->>'web_url' FROM '/sites/([^/]+)')"
+                "  ) AS raw_site, "
+                "  count(*) AS n, "
+                "  min(handle) AS sample_handle "
+                "FROM records "
+                "WHERE type = 'SharePointListItem' "
+                "GROUP BY 1, 2, 3 "
+                "ORDER BY ("
+                "  COALESCE("
+                "    NULLIF(fields->>'list_title', ''), "
+                "    NULLIF(fields->>'list_name', ''), "
+                "    substring(fields->>'web_url' FROM '/Lists/([^/]+)')"
+                "  ) IS NOT NULL"
+                ") DESC, 4 DESC "
+                "LIMIT %s",
+                (fetch_limit,),
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - timeout or absent view: skip cleanly
+        return []
+    if not grouped:
+        return []
+    sample_handles = [r[4] for r in grouped if isinstance(r[4], str) and r[4]]
+    samples: dict[str, Any] = {}
+    if sample_handles:
+        try:
+            with pg.transaction():
+                for h, f in pg.execute(
+                    "SELECT handle, fields FROM records "
+                    "WHERE type = 'SharePointListItem' AND handle = ANY(%s)",
+                    (sample_handles,),
+                ).fetchall():
+                    samples[h] = f
+        except Exception:  # noqa: BLE001 - still return list names & counts without sample cols
+            samples = {}
+    words = [str(w).casefold() for w in (query_words or ()) if str(w).strip()]
+    out: list[dict[str, Any]] = []
+    for list_id, raw_title, raw_site, count, sample_handle in grouped:
+        title = unquote(raw_title).strip()[:160] if isinstance(raw_title, str) and raw_title else None
+        site = unquote(raw_site).strip()[:80] if isinstance(raw_site, str) and raw_site else None
+        list_id_str = str(list_id).strip()[:128] if isinstance(list_id, str) and list_id.strip() else None
+        if not title and not list_id_str:
+            continue
+        cols = _sp_sample_columns(samples.get(sample_handle))
+        if words:
+            haystack = " ".join(
+                part for part in (title or "", site or "", list_id_str or "", " ".join(cols))
+                if part
+            ).casefold()
+            if not all(w in haystack for w in words):
+                continue
+        entry: dict[str, Any] = {
+            "list_title": title,
+            "site_name": site,
+            "list_id": list_id_str,
+            "rows": int(count),
+            "sample_columns": cols,
+        }
+        if list_id_str:
+            escaped_id = list_id_str.replace("'", "''")
+            entry["filter_hint"] = (
+                f"WHERE type = 'SharePointListItem' AND fields->>'sharepoint_ids_list_id' = '{escaped_id}'"
+            )[:240]
+        elif title:
+            escaped = title.replace("'", "''")
+            entry["filter_hint"] = (
+                f"WHERE type = 'SharePointListItem' AND fields->>'list_title' = '{escaped}'"
+            )[:240]
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _fit_sharepoint_lists(out: dict[str, Any]) -> dict[str, Any]:
+    """Trim ``out['sharepoint_lists']`` so ``out`` fits ``_fits_response`` (``ASK_RESULT_BYTES``
+    and ``CLIENT_SHOWN_CHARS``). Binary-searches the longest prefix that fits; drops the key
+    cleanly if not even one list fits."""
+    lists = out.get("sharepoint_lists")
+    if not isinstance(lists, list) or not lists or _fits_response(out):
+        return out
+    lo, hi = 0, len(lists)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = {**out, "sharepoint_lists": lists[:mid]}
+        if _fits_response(candidate):
+            lo = mid
+        else:
+            hi = mid - 1
+    fitted = dict(out)
+    if lo == 0:
+        fitted.pop("sharepoint_lists", None)
+        fitted.pop("sharepoint_lists_note", None)
+    else:
+        fitted["sharepoint_lists"] = lists[:lo]
+        with_flag = {**fitted, "sharepoint_lists_truncated": True}
+        if _fits_response(with_flag):
+            fitted = with_flag
+    return fitted
 
 
 def _fitted_type(head: dict[str, Any], total: Optional[int], sample: Sequence[Any],

@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -42,7 +43,9 @@ FEATURE = "ask_check"     # the call's name in the model ledger
 # (``merged``); the check says how many parts it took.
 from operating.context_window import CONTEXT_CHARS  # noqa: E402  (one definition)
 TOOLS = ("plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link", "plx.insight", "plx.my_work",
-         "plx.my_open_work")
+         "plx.my_open_work", "plx.po_lifecycle", "plx.production", "plx.projects",
+         "plx.purchase_order_package", "plx.party_relationship_brief",
+         "plx.shipment_cost_package", "plx.pricing_catalog_brief")
 # checked: nothing listed. repaired: claims listed and the answer was sent back to its session
 # once (a repair turn ran). flagged: claims listed, no turn to send them back on (a one-run
 # session), the answer shown as written. disagrees: a second pass still finds them (off).
@@ -415,26 +418,43 @@ def check(asker: Any, question: str, answer: str, parts: Sequence[Mapping[str, A
         lines = facts(events, answer, files, today)
         shown = printed if printed is not None else answer
         pieces = reads(events, CONTEXT_CHARS)
-        per_part: list[list[dict[str, Any]]] = []
-        for number, piece in enumerate(pieces, 1):
+
+        def _check_part(number: int, piece: Sequence[str]) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
             body = task(
                 question, shown, parts, events, lines=lines, today=today, written=written,
                 part=piece, of=(number, len(pieces)))
             prompt = (TRACE_METHOD + "\n\n" + body) if custom is not None else body
-            for attempt in (1, 2):    # one retry of an unreadable reply
+            part_why: Optional[str] = None
+            for _attempt in (1, 2):    # one retry of an unreadable reply
                 reply = fn(prompt)
                 if reply is None:
-                    why = "no reply"
-                    break
+                    return None, "no reply"
                 try:
-                    per_part.append(parse(reply))
-                    break
+                    return parse(reply), None
                 except Unreadable:
-                    why = "could not read its reply"
-            else:
-                break
-            if len(per_part) < number:
-                break
+                    part_why = "could not read its reply"
+            return None, part_why
+
+        per_part: list[list[dict[str, Any]]] = []
+        if len(pieces) <= 1:
+            for number, piece in enumerate(pieces, 1):
+                got_part, part_why = _check_part(number, piece)
+                if got_part is None:
+                    why = part_why
+                    break
+                per_part.append(got_part)
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(pieces)),
+                                    thread_name_prefix="ask-check-part") as pool:
+                futs = [pool.submit(_check_part, number, piece)
+                        for number, piece in enumerate(pieces, 1)]
+                for fut in futs:
+                    got_part, part_why = fut.result()
+                    if got_part is None:
+                        if why is None:
+                            why = part_why
+                    else:
+                        per_part.append(got_part)
         if len(per_part) == len(pieces):
             return Verdict("checked", merged(per_part), time.monotonic() - started,
                            f"read in {len(pieces)} parts" if len(pieces) > 1 else None)

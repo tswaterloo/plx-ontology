@@ -3083,6 +3083,68 @@ export async function updateAskChat(conversationId: string, body: AskChatUpdate)
   return got;
 }
 
+export interface AskThreadShareItem {
+  id: string;
+  conversation_id: string;
+  recipient_key: string;
+  recipient_email: string;
+  recipient_name: string;
+  note?: string | null;
+  shared_at: string;
+}
+
+export interface AskThreadSharesData {
+  shares: AskThreadShareItem[];
+}
+
+export interface AskSharedChatItem {
+  id: string;
+  conversation_id: string;
+  title: string;
+  named: boolean;
+  questions: number;
+  last_at: string;
+  owner_name: string;
+  note?: string | null;
+  shared_at: string;
+}
+
+export interface AskSharedChatsData {
+  available: boolean;
+  chats: AskSharedChatItem[];
+}
+
+/** Active shares you created for one of your Ask conversations. */
+export function getAskChatShares(conversationId: string, signal?: AbortSignal): Promise<AskThreadSharesData> {
+  return getJson<AskThreadSharesData>(`/api/ask/chats/${encodeURIComponent(conversationId)}/shares`, signal);
+}
+
+/** Share one of your Ask conversations with a colleague (ACL-checked on every read). */
+export async function shareAskChat(
+  conversationId: string,
+  body: { to: string; note?: string | null },
+): Promise<AskThreadSharesData> {
+  const res = await call(`/api/ask/chats/${encodeURIComponent(conversationId)}/share`, { method: "POST", json: body });
+  return (await res.json()) as AskThreadSharesData;
+}
+
+/** Revoke a colleague's access to one of your shared Ask conversations. */
+export async function revokeAskChatShare(
+  conversationId: string,
+  recipientKey: string,
+): Promise<AskThreadSharesData> {
+  const res = await call(
+    `/api/ask/chats/${encodeURIComponent(conversationId)}/share/${encodeURIComponent(recipientKey)}`,
+    { method: "DELETE" },
+  );
+  return (await res.json()) as AskThreadSharesData;
+}
+
+/** Ask conversations colleagues have shared with you. */
+export function getSharedAskChats(signal?: AbortSignal): Promise<AskSharedChatsData> {
+  return getJson<AskSharedChatsData>("/api/ask/shared", signal);
+}
+
 /** Name, pin, attach to a case or close one of your threads. */
 export async function organiseWorkThread(thread: string, body: WorkLogOrganise): Promise<WorkLogThread> {
   return (await (await call(threadPath(thread), { method: "POST", json: body })).json()) as WorkLogThread;
@@ -3664,6 +3726,32 @@ export async function uploadArtifactToSharePoint(
 ): Promise<SharePointUploadResponse> {
   const res = await call("/api/artifacts/sharepoint-upload", { method: "POST", json: body });
   return (await res.json()) as SharePointUploadResponse;
+}
+
+export interface SpreadsheetPreviewSheetData {
+  name: string;
+  title: string;
+  subtitle: string;
+  headers: string[];
+  rows: string[][];
+  total_rows: number;
+  truncated: boolean;
+}
+
+export interface SpreadsheetPreviewData {
+  name: string;
+  sheets: SpreadsheetPreviewSheetData[];
+}
+
+/** Parsed multi-tab preview of an Excel or CSV document made for you. */
+export function getSpreadsheetPreview(
+  fileId: string,
+  signal?: AbortSignal,
+): Promise<SpreadsheetPreviewData> {
+  return getJson<SpreadsheetPreviewData>(
+    `/api/instruct/files/${encodeURIComponent(fileId)}/preview`,
+    signal,
+  );
 }
 
 // ---- Predictive route data prefetcher (pointer-hover/focus intent only, capped <= 2 in flight) ----

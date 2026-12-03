@@ -2501,20 +2501,11 @@ class TraverseTools:
     def _grouped_slices(self, rows: str, params: Mapping[str, Any]
                         ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
         """The slice facts per type name of the rows ``rows`` selects (``_slices``)."""
-        out: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
-        for found, markings, gated, until in self.store.conn.execute(
-                f"SELECT name, markings, {_GATED_SQL}, MAX(CASE WHEN "
-                f"superseded_at IS NULL OR plx_l9_time(superseded_at) IS NULL THEN "
-                f"'{_OPEN}' ELSE plx_l9_time(superseded_at) END) "
-                f"FROM ({rows}) GROUP BY 1, 2, 3", params):
-            kept_marks, kept_handles = out.setdefault(found, ({}, {}))
-            kept_marks[markings] = max(until, kept_marks.get(markings, until))
-            for handle in json.loads(gated) if gated else ():
-                kept_handles[handle] = max(until, kept_handles.get(handle, until))
-        return {found: (kept_marks, None if sum(until == _OPEN for until in
-                                                kept_handles.values()) > HOP_SCAN_CAP
-                        else kept_handles)
-                for found, (kept_marks, kept_handles) in out.items()}
+        return _folded_slices(self.store.conn.execute(
+            f"SELECT name, markings, {_GATED_SQL}, MAX(CASE WHEN "
+            f"superseded_at IS NULL OR plx_l9_time(superseded_at) IS NULL THEN "
+            f"'{_OPEN}' ELSE plx_l9_time(superseded_at) END) "
+            f"FROM ({rows}) GROUP BY 1, 2, 3", params))
 
     def _slices(self, kind: str) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
         """Per type of ``kind`` (object, link or event): {markings: last end} and
@@ -4556,12 +4547,46 @@ WHOLE_RUNS_SETTINGS = (("enable_nestloop", "off"), ("enable_mergejoin", "off"),
                        ("work_mem", "512MB"))
 
 
+def _text_chunks_unit_ready(cur: Any) -> bool:
+    """Whether ``ontology.text_chunks.unit`` and ``ontology.text_fields.unit`` exist,
+    ``biz.comms_units`` is selectable by this role, and all 5 cascade triggers maintaining
+    ``unit`` across ``objects``, ``text_fields``, and ``text_chunks`` are installed and
+    enabled (fast metadata check)."""
+    cur.execute(
+        "SELECT (CASE WHEN to_regclass('biz.comms_units') IS NOT NULL "
+        "THEN has_table_privilege('biz.comms_units', 'SELECT') ELSE false END) "
+        "AND EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'ontology' AND table_name = 'text_chunks' "
+        "AND column_name = 'unit') "
+        "AND EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'ontology' AND table_name = 'text_fields' "
+        "AND column_name = 'unit') "
+        "AND (SELECT count(DISTINCT (c.relname, t.tgname)) = 5 "
+        "FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'ontology' AND NOT t.tgisinternal AND t.tgenabled <> 'D' "
+        "AND (c.relname, t.tgname) IN ("
+        "('text_chunks', 'text_unit'), "
+        "('text_fields', 'text_unit'), "
+        "('text_fields', 'text_unit_moved'), "
+        "('objects', 'text_units_new'), "
+        "('objects', 'text_units_moved')))"
+    )
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
 def _whole_chunk_runs(cur: Any, params: Mapping[str, Any]) -> "_WholeRuns | None":
-    """The family's chunk runs over all its objects (``chunk_runs_sql``, read by hashes:
-    ``WHOLE_RUNS_SETTINGS``), within ``CHUNK_SPAN_PATIENT_MS``; None past it or past the
-    session's temporary-file limit, said in the log (the transaction goes on: a savepoint)."""
+    """The family's chunk runs over all its objects (``chunk_runs_by_unit_sql`` when
+    ``text_chunks.unit`` is trigger-maintained and has no null/unmapped units, else
+    ``chunk_runs_sql``; read by hashes: ``WHOLE_RUNS_SETTINGS``), within
+    ``CHUNK_SPAN_PATIENT_MS``; None past it or past the session's temporary-file limit,
+    said in the log (the transaction goes on: a savepoint)."""
     import psycopg
-    from operating.pg.ontology_reader import CHUNK_SPAN_PATIENT_MS, cell_runs, chunk_runs_sql
+    from operating.pg.ontology_reader import (
+        CHUNK_SPAN_PATIENT_MS, cell_runs, chunk_runs_by_unit_sql, chunk_runs_sql)
+    use_units = _text_chunks_unit_ready(cur)
     names = ("statement_timeout",) + tuple(name for name, _ in WHOLE_RUNS_SETTINGS)
     cur.execute("SELECT " + ", ".join(f"current_setting('{n}')" for n in names))
     before = dict(zip(names, cur.fetchone()))
@@ -4570,9 +4595,19 @@ def _whole_chunk_runs(cur: Any, params: Mapping[str, Any]) -> "_WholeRuns | None
     for name, value in WHOLE_RUNS_SETTINGS:
         cur.execute(f"SET LOCAL {name} = '{value}'")
     started = time.monotonic()
+    sql = chunk_runs_by_unit_sql("ontology.") if use_units else chunk_runs_sql("ontology.")
     try:
-        cur.execute(chunk_runs_sql("ontology."), params)
+        cur.execute(sql, params)
         rows = cur.fetchall()
+        if use_units:
+            if any(len(r) > 3 and r[3] for r in rows):
+                LOG.warning(
+                    "whole chunk runs of %s saw null/unmapped unit; falling back to "
+                    "objects/text_fields join", params.get("family"))
+                cur.execute(chunk_runs_sql("ontology."), params)
+                rows = cur.fetchall()
+            else:
+                rows = [(r[0], r[1], r[2]) for r in rows]
     except (psycopg.errors.QueryCanceled, psycopg.errors.ConfigurationLimitExceeded) as exc:
         cur.execute("ROLLBACK TO SAVEPOINT plx_whole_chunks")   # its SET LOCAL too
         LOG.warning("whole chunk runs of %s not read (%s after %.0f s): kept not known",
@@ -5181,6 +5216,14 @@ def _range_slices(tools: "TraverseTools", kind: str, lo: str | None, hi: str | N
     native = getattr(tools.store, "slice_rows", None)
     if kind == "link" and native is not None and odd is not None:
         return _folded_slices(native(kind, sorted(GATED_SCHEMES), key_range=(lo, hi), odd=odd))
+    streamed = getattr(tools.store, "range_slice_folded", None)
+    if kind in ("object", "event") and streamed is not None:
+        over_fn = getattr(tools, "_over_for", None)
+        over = over_fn(kind) if callable(over_fn) else ()
+        found = streamed(kind, sorted(GATED_SCHEMES), lo, hi, collate=c, over=over,
+                         cap=HOP_SCAN_CAP)
+        if found is not None:
+            return found
     column = _RANGE_KEYS[kind][2]
     where = " AND ".join(
         [f"{column}{c} >= :lo"] * (lo is not None)
@@ -5315,10 +5358,18 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
             collate = key_collate(cur)
         odd = leader.link_odd()
         # the link slice kept in Postgres (migration 0028, CC-P-07) in the leader's
-        # snapshot: no key range of link_rows read at all (the 128 GB scan every host's
-        # first read of a data version ran); None: read from link_rows as before
-        marks = getattr(leader, "link_marks", None)
-        kept_links = marks(sorted(GATED_SCHEMES)) if marks is not None else None
+        # snapshot: streamed and folded directly (never an 11M-row raw fetchall list in RAM);
+        # None: read from link_rows as before
+        marks_folded = getattr(leader, "link_marks_folded", None)
+        kept_links: dict[str, tuple[dict[str, str], dict[str, str] | None]] | None = None
+        if marks_folded is not None:
+            kept_links = marks_folded(sorted(GATED_SCHEMES), cap=HOP_SCAN_CAP)
+        else:
+            marks = getattr(leader, "link_marks", None)
+            raw_links = marks(sorted(GATED_SCHEMES)) if marks is not None else None
+            if raw_links is not None:
+                kept_links = _folded_slices(raw_links)
+                del raw_links
         if kept_links is not None:
             bounds.pop("link")
         # the slices and the event types are read a key range at a time (one statement
@@ -5351,11 +5402,24 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
             leader.close()
             leader = None
         local = threading.local()
+        over_lock = threading.Lock()
+        over_types: dict[str, set[str]] = {k: set() for k in _SLICE_ROWS}
+
+        def over_for(kind: str) -> tuple[str, ...]:
+            with over_lock:
+                return tuple(over_types.get(kind, ()))
+
+        def note_over(kind: str, got: Mapping[str, Any]) -> None:
+            past = [n for n, (_, h) in got.items() if h is None]
+            if past:
+                with over_lock:
+                    over_types[kind].update(past)
 
         def tools_here() -> "TraverseTools":
             tools = getattr(local, "tools", None)
             if tools is None:
                 tools = local.tools = ready_tools.get_nowait()
+                tools._over_for = over_for  # type: ignore[attr-defined]
             return tools
 
         def ranged(tools: "TraverseTools", key: Any, lo: str | None, hi: str | None,
@@ -5364,7 +5428,9 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
             try:
                 if key == "event_types":
                     return _range_event_types(tools, lo, hi, collate)
-                return _range_slices(tools, kind, lo, hi, odd, collate)
+                got = _range_slices(tools, kind, lo, hi, odd, collate)
+                note_over(kind, got)
+                return got
             except Exception as exc:
                 # a part whose hashes spilled past the temp limit is read again as its
                 # two halves (rows are not spread evenly over the histogram's ranges)
@@ -5386,21 +5452,36 @@ def _read_pg_facts_parallel(dsn: str, families: Sequence[str], *,
                     return _fact_value(tools, key)
                 return ranged(tools, key, span[0], span[1])
 
+        facts: dict[Any, Any] = {}
+        slice_acc: dict[str, dict[str, tuple[dict[str, str], dict[str, str] | None]]] = {
+            k: {} for k in _SLICE_ROWS}
+        event_acc: tuple[dict[str, set[str]], dict[str, set[str]]] = ({}, {})
         with futures.ThreadPoolExecutor(max_workers=max(1, worker_count),
                                         thread_name_prefix="plx-facts") as pool:
-            results = list(pool.map(run, tasks))
-        facts: dict[Any, Any] = {}
-        parts: dict[Any, list] = {}
-        for (key, span), value in zip(tasks, results):
-            if span is None:
-                facts[key] = value
-            else:
-                parts.setdefault(key, []).append(value)
+            pending = {pool.submit(run, task): task for task in tasks}
+            try:
+                for fut in futures.as_completed(pending):
+                    key, span = pending.pop(fut)
+                    value = fut.result()
+                    if span is None:
+                        facts[key] = value
+                    elif key == "event_types":
+                        event_acc = _union_event_types((event_acc, value))
+                    else:
+                        kind = key[1]
+                        merged = _patched_slices(slice_acc[kind], value, None)
+                        slice_acc[kind] = merged
+                        note_over(kind, merged)
+                    del value
+            except BaseException:
+                for rest in pending:
+                    rest.cancel()
+                raise
         for kind in _SLICE_ROWS:
-            facts[("slices", kind)] = _union_slices(parts.get(("slices", kind), ()))
+            facts[("slices", kind)] = slice_acc[kind]
         if kept_links is not None:
-            facts[("slices", "link")] = _folded_slices(kept_links)
-        facts["event_types"] = _union_event_types(parts.get("event_types", ()))
+            facts[("slices", "link")] = kept_links
+        facts["event_types"] = event_acc
         return identity, facts
     finally:
         to_close = [*readers, *([leader] if leader is not None else [])]
@@ -5417,6 +5498,8 @@ def _trim_heap() -> None:
     """Hand the C heap's free pages back to the system (glibc ``malloc_trim``): a facts
     read builds and drops gigabytes of rows, and without this a host kept its peak
     (measured 2.7-2.8 GB resident after a 7.3 GB peak, 2026-11-08). No-op elsewhere."""
+    import gc
+    gc.collect()
     try:
         import ctypes
         ctypes.CDLL("libc.so.6").malloc_trim(0)

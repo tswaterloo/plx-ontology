@@ -39,10 +39,12 @@ SQL_TOOL = "plx.sql"
 DOC_TOOL = "plx.read_document"   # a table:true read is a result too (doc://<id>)
 # tools whose results back a typed figure (their text, cells and profiles)
 EVIDENCE_TOOLS = ("plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link", "plx.insight",
-                  "plx.my_work", "plx.my_open_work", "plx.po_lifecycle", "plx.production")
+                  "plx.my_work", "plx.my_open_work", "plx.po_lifecycle", "plx.production", "plx.projects",
+                  "plx.purchase_order_package", "plx.party_relationship_brief",
+                  "plx.shipment_cost_package", "plx.pricing_catalog_brief")
 
 _REF = re.compile(r"\{\{(.*?)\}\}", re.S)
-_FENCE = re.compile(r"(```.*?(?:```|$))", re.S)
+_FENCE = re.compile(r"(```+.*?(?:```+|$))", re.S)
 _OPEN_TAIL = re.compile(r"\{\{(?:(?!\}\}).)*$", re.S)
 _RID = r"(?:sql|doc)://[0-9a-f]{20}"
 _COL = r'(?:"[^"]{1,120}"|[A-Za-z0-9_?][A-Za-z0-9_?]{0,62})'
@@ -159,9 +161,13 @@ class Result:
 
     def col(self, name: str) -> int:
         name = name[1:-1] if name.startswith('"') else name
-        if name not in self.columns:
-            raise RefError(f"no column {name}")
-        return self.columns.index(name)
+        if name in self.columns:
+            return self.columns.index(name)
+        low = name.casefold()
+        for idx, col in enumerate(self.columns):
+            if col.casefold() == low:
+                return idx
+        raise RefError(f"no column {name}")
 
     def numeric(self, name: str) -> bool:
         """Whether the column is a number column (its profile sums it, or says why not);
@@ -178,6 +184,10 @@ class Result:
             raise RefError("this result has no profile")
         name = name[1:-1] if name.startswith('"') else name
         got = next((c for c in cols if isinstance(c, Mapping) and c.get("column") == name), None)
+        if got is None:
+            low = name.casefold()
+            got = next((c for c in cols if isinstance(c, Mapping)
+                        and str(c.get("column") or "").casefold() == low), None)
         if got is None:
             raise RefError(f"no column {name}")
         return got
@@ -273,6 +283,7 @@ def one_aggregate_row(got: Mapping[str, Any], args: Mapping[str, Any]) -> bool:
     items.append(cur)
     return bool(items) and all(
         item and item[0].kind == "word" and item[0].text.lower() in _AGGREGATES
+        and not any(t.kind == "word" and t.text.lower() == "over" for t in item)
         for item in items)
 
 
@@ -647,7 +658,14 @@ _NUMBER = re.compile(r"(?<![\w./:#-])(?<![0-9],)-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0
 _CODE = re.compile(r"(?<![\w/.:#@-])(?=(?:[\w./#-]*?[0-9]){3})(?=[\w./#-]*[A-Za-z])[A-Za-z0-9]"
                    r"[\w./#-]*[A-Za-z0-9](?![\w/@-])")
 _UNIT_NUMBER = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]{1,3})$")   # 20L, 5ml, 25kg
-_SKIP_BLOCKS = re.compile(r"```.*?(?:```|$)|`[^`\n]*`|\]\([^)]*\)|https?://\S+", re.S)
+# Product/packaging dimensions like "2x2x55", "4×6", "12.5x8x4" (or spaced "2 x 2 x 55")
+_DIM_COMPACT = re.compile(
+    r"(?<![A-Za-z0-9_./#-])([0-9]+(?:\.[0-9]+)?(?:[xX\u00d7][0-9]+(?:\.[0-9]+)?)+)(?![A-Za-z0-9_./#-])"
+)
+_DIM_SPACED = re.compile(
+    r"(?<![A-Za-z0-9_./#-])([0-9]+(?:\.[0-9]+)?(?:\s+[xX\u00d7]\s+[0-9]+(?:\.[0-9]+)?)+)(?![A-Za-z0-9_./#-])"
+)
+_SKIP_BLOCKS = re.compile(r"```+.*?(?:```+|$)|`[^`\n]*`|\]\([^)]*\)|https?://\S+", re.S)
 _LIST_MARK = re.compile(r"(?m)^(\s*)[0-9]{1,3}[.)](?=\s)")
 _MONTH_NO = {m.lower(): i + 1 for i, m in enumerate(MONTHS)}
 
@@ -713,6 +731,18 @@ class Backing:
             u = _UNIT_NUMBER.match(code)
             if u:
                 self.numbers.add(Decimal(u.group(1)))
+        # Dimension strings: compact "2x2x55" backs component numbers {2, 55} in spaced
+        # prose ("2 x 2 x 55"), and spaced "2 x 2 x 55" backs compact "2x2x55" in prose.
+        for dim in _DIM_COMPACT.findall(text):
+            self.codes.add(dim.lower().replace("\u00d7", "x"))
+            for part in re.split(r"[xX\u00d7]", dim):
+                try:
+                    self.numbers.add(Decimal(part))
+                except InvalidOperation:
+                    pass
+        for dim in _DIM_SPACED.findall(text):
+            compact = re.sub(r"\s*[xX\u00d7]\s*", "x", dim.lower())
+            self.codes.add(compact)
 
     def holds_date(self, mo: int, d: int, y: Optional[int]) -> bool:
         return (mo, d, y) in self.dates or (y is None and any(
@@ -887,18 +917,268 @@ def source_of(body: str, found: Mapping[str, "Result"], events: Sequence[Mapping
 
 
 _ONE_DECIMAL = re.compile(r"-?[0-9]+(?:,[0-9]{3})*\.[0-9]$")
+_OVER_TWO_DECIMALS = re.compile(r"-?[0-9]+(?:,[0-9]{3})*\.[0-9]{3,}$")
 _CURR_AFTER = re.compile(r"^[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b")
 _CURR_BEFORE = re.compile(r"(?:\$|(?:\b(?:CAD|USD|EUR|GBP|AUD|CHF))[ \t]+)$")
+_UNIT_PRICE_AFTER = re.compile(
+    r"^[ \t]*(?:(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*)?"
+    r"(?:"
+    r"(?:/[ \t]*|per[ \t]+)"
+    r"(?:1,?000|kg|g|mg|lb|lbs|oz|l|ml|litre|liter|gal|ea|each|unit|units|pc|pcs|piece|pieces|"
+    r"case|cases|carton|cartons|bag|bags|box|boxes|drum|drums|pail|pails|bottle|bottles|"
+    r"bar|bars|tube|tubes|jar|jars|pack|packs|pallet|pallets|roll|rolls|cap|caps|pump|pumps|"
+    r"label|labels|m|cm|mm|ft|in)\b"
+    r"|"
+    r"[ \t]+(?:(?:1,?000|ea|each|pc|pcs|piece|pieces|unit|units|carton|cartons|bag|bags|"
+    r"kg|lb|lbs|case|cases|box|boxes|drum|drums|pail|pails|bottle|bottles|bar|bars|"
+    r"tube|tubes|jar|jars|pallet|pallets)\b|(?-i:M)\b)"
+    r")",
+    re.I,
+)
+_UNIT_PRICE_BEFORE = re.compile(
+    r"\b(?:unit[ _-]?price|unit[ _-]?cost|price[ _-]?per|cost[ _-]?per|per[ _-]?unit|"
+    r"per[ _-]?kg|per[ _-]?lb|per[ _-]?piece|per[ _-]?bottle|exchange[ _-]?rate|fx[ _-]?rate)\b",
+    re.I,
+)
+_FX_BEFORE = re.compile(
+    r"(?:\bFX\b[ \t]*:?|\b(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*/[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b"
+    r"|\b1(?:\.0+)?[ \t]+(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*=)[^.\n]{0,20}$",
+    re.I,
+)
+_UNIT_PRICE_COL = re.compile(
+    r"(?:unit_?price|unit_?cost|price_?per|cost_?per|fx_?rate|exchange_?rate)",
+    re.I,
+)
+_UNIT_PRICE_HEADER = re.compile(
+    r"(?<!\btotal )(?<!\bextended )(?<!\bext\. )"
+    r"\b(?:unit[ _-]?price|unit[ _-]?cost|price|rate|fx)\b",
+    re.I,
+)
+_TOTAL_CONTEXT_BODY = re.compile(
+    r"(?:\bsum\s*\(|\btotal|balance|amount_?due|revenue|subtotal|owed|payable|receivable|spend)\b",
+    re.I,
+)
+_TOTAL_CONTEXT_BEFORE = re.compile(
+    r"\b(?:total|sum|balance|owed|due|subtotal|revenue|spend|payable|receivable|net|gross)\b[^.\n]{0,24}$",
+    re.I,
+)
+_EXPLICIT_PRECISION = re.compile(r"\\?\|\s*[0-9]\s*$")
+_TABLE_ROW_RX = re.compile(r"^[ \t]*\|.*\|[ \t]*$")
+
+
+def _split_table_cells(line: str) -> list[str]:
+    """Split a markdown table row into cell strings, ignoring ``|`` inside ``{{...}}`` or ``\\|``."""
+    masked = _REF.sub(lambda m: m.group(0).replace("|", "\x00"), line)
+    masked = masked.replace(r"\|", "\x01")
+    stripped = masked.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [c.replace("\x00", "|").replace("\x01", r"\|").strip() for c in stripped.split("|")]
+
+
+def _in_unit_price_table_cell(before: str) -> bool:
+    """True when the current offset sits inside a markdown table column whose header names
+    a unit price, unit cost, price, or FX/rate column."""
+    lines = before.splitlines()
+    if not lines or before.endswith("\n"):
+        return False
+    cur = lines[-1]
+    if not cur.lstrip().startswith("|"):
+        return False
+    # Count unescaped table-cell separator pipes before the current offset.
+    masked_cur = _REF.sub("", cur).replace(r"\|", "")
+    col_idx = masked_cur.count("|") - 1
+    if col_idx < 0:
+        return False
+    # Walk backwards to find the table's header row.
+    header_idx = len(lines) - 1
+    while header_idx > 0 and lines[header_idx - 1].lstrip().startswith("|"):
+        header_idx -= 1
+    if header_idx == len(lines) - 1:
+        return False   # currently on the header row itself
+    headers = _split_table_cells(lines[header_idx])
+    if col_idx >= len(headers):
+        return False
+    h = headers[col_idx]
+    if re.search(r"\b(?:total|extended|ext\.?)\s+price\b", h, re.I):
+        return False
+    return bool(_UNIT_PRICE_HEADER.search(h))
+
+
+def _is_unit_price_context(body: str, before: str, after: str) -> bool:
+    """True when a rendered currency figure is a unit price or FX rate that legitimately
+    needs 3-4 decimal places (never rounded to 2 decimals)."""
+    if body and _UNIT_PRICE_COL.search(body):
+        return True
+    if _UNIT_PRICE_AFTER.match(after):
+        return True
+    tail = before[-64:] if len(before) > 64 else before
+    if _UNIT_PRICE_BEFORE.search(tail[-48:]) or _FX_BEFORE.search(tail):
+        return True
+    if _in_unit_price_table_cell(before):
+        return True
+    return False
 
 
 def _pad_currency_cents(shown: str, body: str, before: str, after: str) -> str:
-    """Pad a 1-decimal rendered currency amount (e.g. '1,160,132.1' beside 'CAD' or '$') to
-    two decimals ('1,160,132.10'), unless the reference explicitly asked for ``| N``."""
-    if not _ONE_DECIMAL.fullmatch(shown) or re.search(r"\|\s*[0-9]\s*$", body):
+    """Format a currency-adjacent rendered amount to two decimal places:
+    - pads 1-decimal amounts (e.g. '1,160,132.1' beside 'CAD' or '$') to '1,160,132.10';
+    - rounds 3-4 decimal money totals (e.g. 'CA$67,898.7677' -> 'CA$67,898.77') unless
+      the reference explicitly asked for ``| N``, sits in a unit-price / FX-rate context,
+      or is a sub-dollar (< 1) figure without an explicit sum/total signal."""
+    if _EXPLICIT_PRECISION.search(body):
         return shown
-    if _CURR_AFTER.match(after) or _CURR_BEFORE.search(before):
+    if not (_CURR_AFTER.match(after) or _CURR_BEFORE.search(before)):
+        return shown
+    if _ONE_DECIMAL.fullmatch(shown):
         return shown + "0"
+    if _OVER_TWO_DECIMALS.fullmatch(shown) and not _is_unit_price_context(body, before, after):
+        try:
+            val = Decimal(shown.replace(",", ""))
+            if abs(val) < Decimal(1) and not (
+                _TOTAL_CONTEXT_BODY.search(body)
+                or _TOTAL_CONTEXT_BEFORE.search(before[-48:])
+            ):
+                return shown
+            rounded = val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            return _grouped(rounded)
+        except InvalidOperation:
+            return shown
     return shown
+
+
+_OVERPRECISE_MONEY = re.compile(
+    r"(?P<prefix>(?:CA|US|C|U)?\$[ \t]*|(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]+)?"
+    r"(?P<num>-?[0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{3,}|-?[0-9]+\.[0-9]{3,})"
+    r"(?P<suffix>[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b)?"
+)
+_ISO_CURRENCIES = re.compile(r"\b(CAD|USD|EUR|GBP|AUD|CHF)\b|(CA|US|C)\$")
+_BARE_DOLLAR = re.compile(
+    r"(?<![A-Za-z])\$([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?![ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b)"
+)
+_DOLLAR_CURR_PREFIX = re.compile(r"(?:\b(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]+-?)$")
+_BOLD_STANDALONE_HEADING = re.compile(r"^[ \t]*\*\*[^*\n]{1,120}\*\*[ \t]*$")
+
+
+def _named_currencies(text: str) -> set[str]:
+    found: set[str] = set()
+    for m in _ISO_CURRENCIES.finditer(text):
+        code = m.group(1) or m.group(2)
+        if code in ("CA", "C"):
+            found.add("CAD")
+        elif code == "US":
+            found.add("USD")
+        elif code:
+            found.add(code)
+    return found
+
+
+def overprecise_currency_amounts(text: str) -> list[str]:
+    """Return non-unit-price currency amounts printed with 3+ decimal places (e.g.
+    ``CA$67,898.7677`` or ``12,345.6789 CAD``), ignoring fenced blocks, inline code,
+    sub-dollar unit figures without a total context, table unit-price/rate columns, and
+    unit-price/FX-rate contexts (``/kg``, ``ea``, ``per 1,000``, ``FX:``, ``1 USD = ...``)."""
+    plain = _SKIP_BLOCKS.sub(" ", str(text or ""))
+    out: list[str] = []
+    for m in _OVERPRECISE_MONEY.finditer(plain):
+        if not m.group("prefix") and not m.group("suffix"):
+            continue
+        before = plain[:m.start()]
+        after = plain[m.end():]
+        if _is_unit_price_context("", before, after):
+            continue
+        try:
+            val = Decimal(m.group("num").replace(",", ""))
+        except InvalidOperation:
+            continue
+        if abs(val) < Decimal(1) and not _TOTAL_CONTEXT_BEFORE.search(before[-48:]):
+            continue
+        tok = m.group(0).strip()
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _section_heading_level(line: str) -> Optional[int]:
+    lvl = ask_patch._heading_level(line)
+    if lvl is not None:
+        return lvl
+    if _BOLD_STANDALONE_HEADING.match(line):
+        inner = line.strip().strip("*").strip()
+        if inner and inner[-1] not in ".!?":
+            return 7
+    return None
+
+
+def mixed_currency_bare_dollars(text: str) -> list[str]:
+    """When an answer mixes 2+ currencies (e.g. CAD and USD), return bare ambiguous ``$``
+    amounts that lack a currency code (e.g. ``$12,500.00`` instead of ``CA$12,500.00``,
+    ``CAD $12,500.00``, ``$12,500.00 CAD``, or ``US$12,500.00``). Skips fenced blocks,
+    inline code, sentences naming a single unambiguous currency, lines/tables under a
+    single-currency section heading (e.g. ``### CAD Receivables``), and markdown tables
+    whose header declares a currency column or explicit currency code on the column."""
+    raw = str(text or "")
+    plain = _SKIP_BLOCKS.sub(" ", raw)
+    if len(_named_currencies(plain)) < 2:
+        return []
+    # Track single-currency section headings and filter unambiguous table cells/rows.
+    kept_lines: list[str] = []
+    lines = plain.splitlines()
+    section_curr: Optional[str] = None
+    section_lvl: Optional[int] = None
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        lvl = _section_heading_level(ln)
+        if lvl is not None:
+            h_currs = _named_currencies(ln)
+            if len(h_currs) == 1:
+                section_curr = next(iter(h_currs))
+                section_lvl = lvl
+            elif section_lvl is not None and lvl <= section_lvl:
+                section_curr = None
+                section_lvl = None
+            kept_lines.append(ln)
+            i += 1
+            continue
+        if _TABLE_ROW_RX.match(ln):
+            header = ln
+            header_cells = _split_table_cells(header)
+            has_curr_col = bool(re.search(r"\b(?:curr(?:ency)?|ccy)\b", header, re.I))
+            curr_cols = {idx for idx, h in enumerate(header_cells) if _named_currencies(h)}
+            j = i
+            while j < len(lines) and _TABLE_ROW_RX.match(lines[j]):
+                if section_curr is None and not has_curr_col:
+                    if j == i or not curr_cols:
+                        kept_lines.append(lines[j])
+                    else:
+                        row_cells = _split_table_cells(lines[j])
+                        ambig = [c for idx, c in enumerate(row_cells) if idx not in curr_cols]
+                        if ambig:
+                            kept_lines.append("| " + " | ".join(ambig) + " |")
+                j += 1
+            i = j
+            continue
+        if section_curr is None:
+            kept_lines.append(ln)
+        i += 1
+    body = "\n".join(kept_lines)
+    out: list[str] = []
+    for a, b in ask_patch.spans(body):
+        sent = body[a:b]
+        # Skip sentences that name exactly one currency code (e.g. "All CAD balances: $500.00").
+        sent_currs = _named_currencies(sent)
+        if len(sent_currs) == 1:
+            continue
+        for m in _BARE_DOLLAR.finditer(sent):
+            if _DOLLAR_CURR_PREFIX.search(sent[:m.start()]):
+                continue
+            tok = m.group(0)
+            if tok not in out:
+                out.append(tok)
+    return out
 
 
 def print_refs(text: str, events: Sequence[Mapping[str, Any]],
@@ -950,6 +1230,31 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                 pieces.append("[?]")
         pieces.append(part[last:])
     return "".join(pieces), bad
+
+
+def sanitize_unresolved_markers(text: str) -> str:
+    """Replace any lingering literal ``[?]`` placeholders before final user delivery so
+    raw ``[?]`` tokens never leak into rendered markdown tables or prose (table cells
+    become ``—``, prose ``[?]`` becomes ``(not available)``). Fenced code blocks stay
+    untouched."""
+    raw = str(text or "")
+    if "[?]" not in raw:
+        return raw
+    out_parts: list[str] = []
+    for idx, chunk in enumerate(_FENCE.split(raw)):
+        if idx % 2 == 1:
+            out_parts.append(chunk)
+            continue
+        lines = []
+        for line in chunk.splitlines(keepends=True):
+            if "[?]" not in line:
+                lines.append(line)
+            elif line.lstrip().startswith("|"):
+                lines.append(line.replace("[?]", "\u2014"))
+            else:
+                lines.append(line.replace("[?]", "(not available)"))
+        out_parts.append("".join(lines))
+    return "".join(out_parts)
 
 
 def repair_message(rendered: Rendered) -> Optional[str]:

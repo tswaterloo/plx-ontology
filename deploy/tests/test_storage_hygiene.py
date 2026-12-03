@@ -1,0 +1,331 @@
+"""Tests for ``deploy.ops.storage_hygiene``, transparent ``.jsonl.zst`` usage readers,
+release retention cap, and systemd unit registration.
+
+Evidence label: ``isolated-fixture`` (temporary directories and synthetic files only).
+"""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from deploy.ops import storage_hygiene as sh
+from operating import ops_alarms_spend, usage_report
+from operating.declared_schema.source_mirror import _DDL
+
+ROOT = Path(__file__).resolve().parents[2]
+NOW = datetime(2026, 12, 3, 9, 15, tzinfo=timezone.utc)
+TODAY = NOW.date()
+
+
+def _usage_line(ts: str, cost: float = 0.25, source: str = "plx-api") -> str:
+    return json.dumps({
+        "ts": ts,
+        "rx": ts,
+        "kind": "event",
+        "name": "api_request",
+        "res": {"plx.source": source, "plx.host": "box", "plx.caller": "test"},
+        "attrs": {"model": "claude-sonnet", "input_tokens": 100, "output_tokens": 50,
+                  "cache_read_tokens": 0, "cache_creation_tokens": 0, "cost_usd": cost},
+    }, separators=(",", ":")) + "\n"
+
+
+def _set_age(path: Path, days_ago: float) -> None:
+    ts = (NOW - timedelta(days=days_ago)).timestamp()
+    os.utime(path, (ts, ts))
+
+
+class UsageHygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.usage = self.root / "usage"
+        self.usage.mkdir()
+        self.backups = self.root / "backups"
+        self.backups.mkdir()
+        self.archive = self.backups / "usage-archive"
+
+    def test_compress_archive_prune_and_transparent_zst_readers(self) -> None:
+        today_file = self.usage / f"usage-{TODAY:%Y%m%d}.jsonl"
+        yday = TODAY - timedelta(days=1)
+        yday_file = self.usage / f"usage-{yday:%Y%m%d}.jsonl"
+        old45 = TODAY - timedelta(days=45)
+        old45_file = self.usage / f"usage-{old45:%Y%m%d}.jsonl"
+        ancient = TODAY - timedelta(days=400)
+        ancient_file = self.usage / f"usage-{ancient:%Y%m%d}.jsonl"
+
+        today_content = _usage_line("2026-12-03T08:00:00Z", 1.25)
+        yday_content = (
+            _usage_line("2026-12-02T22:00:00Z", 2.0)
+            + _usage_line("2026-12-02T23:30:00Z", 3.5)
+        )
+        old45_content = _usage_line("2026-10-19T12:00:00Z", 0.5) * 20
+        ancient_content = _usage_line("2025-10-29T12:00:00Z", 0.1) * 5
+
+        today_file.write_text(today_content, encoding="utf-8")
+        yday_file.write_text(yday_content, encoding="utf-8")
+        os.chmod(yday_file, 0o640)
+        old45_file.write_text(old45_content, encoding="utf-8")
+        ancient_file.write_text(ancient_content, encoding="utf-8")
+
+        # Partial spend scan BEFORE compression (first line only -> simulate partial scan)
+        state = self.root / "state"
+        first_line_len = len(_usage_line("2026-12-02T22:00:00Z", 2.0).encode("utf-8"))
+        spend_dir = state / "spend"
+        spend_dir.mkdir(parents=True)
+        (spend_dir / "hourly.json").write_text(json.dumps({
+            "schema": ops_alarms_spend.SCHEMA,
+            "files": {yday_file.name: first_line_len},
+            "hours": {"2026-12-02T22": {"plx-api|test|claude-sonnet": [1, 2.0]}},
+        }), encoding="utf-8")
+
+        # Stale .*.tmp.* (>1d) should be cleaned; fresh .*.tmp.* (<1d) stays untouched
+        stale_tmp = self.usage / ".usage-20261101.jsonl.zst.tmp.99999"
+        stale_tmp.write_bytes(b"partial")
+        _set_age(stale_tmp, 2.0)
+        fresh_tmp = self.usage / ".usage-20261203.jsonl.zst.tmp.12345"
+        fresh_tmp.write_bytes(b"active")
+        _set_age(fresh_tmp, 0.1)
+
+        # Dry-run touches nothing!
+        dry = sh.hygiene_usage_logs(
+            self.usage, archive_dir=self.archive, today=TODAY, now=NOW, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        # ancient_file (>365d) is pruned directly without compressing first -> 2 compressed, 1 pruned
+        self.assertEqual(len(dry["compressed"]), 2)
+        self.assertEqual(len(dry["pruned"]), 1)
+        self.assertEqual(len(dry["stale_tmp_removed"]), 1)
+        self.assertTrue(yday_file.exists())
+        self.assertFalse(yday_file.with_suffix(".jsonl.zst").exists())
+        self.assertTrue(ancient_file.exists())
+        self.assertTrue(stale_tmp.exists())
+
+        # Real run: compresses yday & old45 -> archives old45 -> prunes ancient directly
+        res = sh.hygiene_usage_logs(
+            self.usage, archive_dir=self.archive, today=TODAY, now=NOW, dry_run=False)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(res["compressed"]), 2)
+        self.assertFalse(stale_tmp.exists())
+        self.assertTrue(fresh_tmp.exists())
+        # Today's log is untouched!
+        self.assertTrue(today_file.exists())
+        self.assertEqual(today_file.read_text(encoding="utf-8"), today_content)
+        # Yesterday compressed atomically to .jsonl.zst and original removed
+        yday_zst = yday_file.with_suffix(".jsonl.zst")
+        self.assertFalse(yday_file.exists())
+        self.assertTrue(yday_zst.is_file())
+        self.assertGreater(yday_zst.stat().st_size, 0)
+        self.assertEqual(yday_zst.stat().st_mode & 0o777, 0o640)
+        # 45-day-old compressed log moved to archive
+        self.assertFalse(old45_file.exists())
+        self.assertFalse((self.usage / f"usage-{old45:%Y%m%d}.jsonl.zst").exists())
+        self.assertTrue((self.archive / f"usage-{old45:%Y%m%d}.jsonl.zst").is_file())
+        # 400-day-old log pruned (>365d)
+        self.assertFalse(ancient_file.exists())
+        self.assertFalse((self.usage / f"usage-{ancient:%Y%m%d}.jsonl.zst").exists())
+        self.assertFalse((self.archive / f"usage-{ancient:%Y%m%d}.jsonl.zst").exists())
+
+        # usage_report transparently reads yesterday's .jsonl.zst AND today's .jsonl!
+        start = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+        rows = list(usage_report.read(str(self.usage), start, end))
+        self.assertEqual(len(rows), 3)
+        self.assertAlmostEqual(sum(r["attrs"]["cost_usd"] for r in rows), 6.75)
+
+        # ops_alarms_spend transparently scans ONLY the unread tail of yesterday's .jsonl.zst
+        # without double-counting the first line already scanned before compression!
+        held = ops_alarms_spend.update(
+            state, NOW, environ={ops_alarms_spend.USAGE_DIR_ENV: str(self.usage)})
+        self.assertEqual(held["hours"]["2026-12-02T22"]["plx-api|test|claude-sonnet"], [1, 2.0])
+        self.assertEqual(held["hours"]["2026-12-02T23"]["plx-api|test|claude-sonnet"], [1, 3.5])
+        self.assertEqual(held["hours"]["2026-12-03T08"]["plx-api|test|claude-sonnet"], [1, 1.25])
+        # Second pass skips re-decompressing yesterday's .zst and does not double-count.
+        held2 = ops_alarms_spend.update(
+            state, NOW, environ={ops_alarms_spend.USAGE_DIR_ENV: str(self.usage)})
+        self.assertEqual(held2["hours"]["2026-12-02T23"]["plx-api|test|claude-sonnet"], [1, 3.5])
+
+    def test_corrupt_zst_raises_oserror_and_is_not_marked_scanned(self) -> None:
+        bad_day = TODAY - timedelta(days=1)
+        corrupt = self.usage / f"usage-{bad_day:%Y%m%d}.jsonl.zst"
+        corrupt.write_bytes(b"not valid zstd frame data at all")
+        start = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
+        with self.assertRaises(OSError):
+            list(usage_report.read(str(self.usage), start, end))
+        state = self.root / "corrupt-state"
+        with self.assertRaises(OSError):
+            ops_alarms_spend.update(
+                state, NOW, environ={ops_alarms_spend.USAGE_DIR_ENV: str(self.usage)})
+        self.assertFalse((state / "spend" / "hourly.json").exists())
+
+    def test_archive_skipped_when_backup_parent_absent(self) -> None:
+        old45 = TODAY - timedelta(days=45)
+        f = self.usage / f"usage-{old45:%Y%m%d}.jsonl"
+        f.write_text(_usage_line("2026-10-19T12:00:00Z"), encoding="utf-8")
+        missing_archive = self.root / "nonexistent-disk" / "usage-archive"
+        res = sh.hygiene_usage_logs(self.usage, archive_dir=missing_archive, today=TODAY)
+        self.assertFalse(res["archive_enabled"])
+        self.assertEqual(res["archived"], [])
+        self.assertTrue((self.usage / f"usage-{old45:%Y%m%d}.jsonl.zst").is_file())
+
+
+class ScratchHygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.scratch = Path(self._tmp.name) / "scratch"
+        self.scratch.mkdir()
+
+    def test_prunes_only_old_runs_and_waves_and_never_touches_protected_or_fresh(self) -> None:
+        # Protected dirs (even if made 90 days old!) MUST NEVER be touched.
+        for name in ("wt", "cfg", "tools", "skills", "lander-node_modules", "ms-playwright"):
+            d = self.scratch / name
+            d.mkdir()
+            f = d / "keep.txt"
+            f.write_text("keep")
+            _set_age(f, 90)
+            _set_age(d, 90)
+
+        # Unrelated top-level file/dir (not runs/, not wave*): untouched even if old.
+        misc = self.scratch / "misc-old"
+        misc.mkdir()
+        _set_age(misc, 90)
+
+        # Old run dir (>14d) -> pruned
+        runs = self.scratch / "runs"
+        runs.mkdir()
+        old_run = runs / "spark-old"
+        old_run.mkdir()
+        old_log = old_run / "out.log"
+        old_log.write_text("old log" * 100)
+        _set_age(old_log, 20)
+        _set_age(old_run, 20)
+
+        # Fresh run dir (<14d) -> kept
+        fresh_run = runs / "spark-fresh"
+        fresh_run.mkdir()
+        fresh_log = fresh_run / "out.log"
+        fresh_log.write_text("fresh")
+        _set_age(fresh_log, 2)
+        _set_age(fresh_run, 20)  # dir mtime old, but child file is fresh -> MUST KEEP!
+
+        # Old wave* dir (>14d) -> pruned
+        old_wave = self.scratch / "wave12-old"
+        old_wave.mkdir()
+        wf = old_wave / "a.txt"
+        wf.write_text("old wave")
+        _set_age(wf, 30)
+        _set_age(old_wave, 30)
+
+        # Fresh wave* dir (<14d) -> kept
+        fresh_wave = self.scratch / "wave21-active"
+        fresh_wave.mkdir()
+        _set_age(fresh_wave, 3)
+
+        # Symlink named wave-link -> NEVER touched!
+        target = self.scratch / "wt"
+        wave_link = self.scratch / "wave-symlink"
+        wave_link.symlink_to(target)
+
+        # Unreadable subdir inside an old wave* dir fails safe (not pruned) when non-root.
+        unreadable_wave = self.scratch / "wave11-unreadable"
+        unreadable_wave.mkdir()
+        locked = unreadable_wave / "locked"
+        locked.mkdir()
+        (locked / "secret.txt").write_text("x")
+        _set_age(locked / "secret.txt", 30)
+        _set_age(locked, 30)
+        _set_age(unreadable_wave, 30)
+        if os.geteuid() != 0:
+            os.chmod(locked, 0o000)
+            self.addCleanup(lambda: os.chmod(locked, 0o700) if locked.exists() else None)
+
+        # Dry run touches nothing
+        dry = sh.hygiene_scratch(self.scratch, keep_days=14, now=NOW, dry_run=True)
+        self.assertEqual(len(dry["removed"]), 2 if os.geteuid() != 0 else 3)
+        self.assertTrue(old_run.exists())
+        self.assertTrue(old_wave.exists())
+
+        # Real run
+        res = sh.hygiene_scratch(self.scratch, keep_days=14, now=NOW, dry_run=False)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(res["removed"]), 2 if os.geteuid() != 0 else 3)
+        self.assertFalse(old_run.exists())
+        self.assertFalse(old_wave.exists())
+        if os.geteuid() != 0:
+            self.assertTrue(unreadable_wave.is_dir())
+            self.assertTrue(any(s.get("reason") == "unreadable_subdir" for s in res["skipped"]))
+        # Everything protected or fresh is intact
+        for name in ("wt", "cfg", "tools", "skills", "lander-node_modules", "ms-playwright"):
+            self.assertTrue((self.scratch / name / "keep.txt").is_file(), name)
+        self.assertTrue(misc.is_dir())
+        self.assertTrue(fresh_run.is_dir())
+        self.assertTrue(fresh_wave.is_dir())
+        self.assertTrue(wave_link.is_symlink())
+
+
+class CliAndDeploymentWiringTests(unittest.TestCase):
+    def test_cli_dry_run_emits_structured_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            usage = root / "usage"
+            usage.mkdir()
+            (usage / "usage-20261101.jsonl").write_text(_usage_line("2026-11-01T00:00:00Z"))
+            scratch = root / "scratch"
+            scratch.mkdir()
+            db_path = root / "mirror.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(_DDL)
+            conn.close()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sh.main([
+                    "--dry-run",
+                    "--usage-dir", str(usage),
+                    "--no-usage-archive",
+                    "--mirror-db", str(db_path),
+                    "--scratch-dir", str(scratch),
+                ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["schema"], sh.SCHEMA)
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["dry_run"])
+            self.assertEqual(len(out["usage"]["compressed"]), 1)
+            self.assertEqual(out["source_mirror"]["rows_deleted"], 0)
+
+    def test_systemd_units_install_registration_and_release_retention(self) -> None:
+        svc = (ROOT / "deploy/systemd/plx-storage-hygiene.service").read_text()
+        tmr = (ROOT / "deploy/systemd/plx-storage-hygiene.timer").read_text()
+        for needle in ("Slice=plx-bg.slice", "Nice=19", "IOSchedulingClass=idle",
+                       "deploy.ops.storage_hygiene"):
+            self.assertIn(needle, svc)
+        self.assertNotIn("EnvironmentFile=", svc)
+        self.assertIn("OnCalendar=*-*-* 04:15:00 America/New_York", tmr)
+        self.assertIn("Persistent=true", tmr)
+
+        install_py = (ROOT / "deploy/ops/host/install.py").read_text()
+        self.assertIn('"plx-storage-hygiene.timer"', install_py)
+
+        intervals = json.loads((ROOT / "deploy/ops/expected-intervals.json").read_text())
+        box_sys = intervals["timers"]["box"]["system"]
+        self.assertIn("plx-storage-hygiene.timer", box_sys)
+        self.assertEqual(box_sys["plx-storage-hygiene.timer"]["late_h"], 28)
+
+        auto_deploy = (ROOT / "deploy/ops/lander/auto_deploy.sh").read_text()
+        self.assertIn("prune --keep 4", auto_deploy)
+        self.assertNotIn("prune --keep 8", auto_deploy)
+
+
+if __name__ == "__main__":
+    unittest.main()

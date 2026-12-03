@@ -1597,9 +1597,14 @@ def _run(store_path: Any, inbox: Any, as_of: date | None = None, *,
                            else _people(Path(store_path)), margins=head)}
         windows = {**DETECTOR_SECONDS, **(detector_seconds or {})}
 
+        _TRANSIENT_PG_CAUSES = frozenset({"postgres_SerializationFailure",
+                                          "postgres_DeadlockDetected"})
+        _TRANSIENT_PG_RETRIES = 2
+
         def body(name: str, seconds_: float) -> tuple[dict[str, Any], float]:
             """One detector in its own window (``seconds_``), on the thread it is handed
-            to; never raising: (its result, its seconds)."""
+            to; never raising: (its result, its seconds). Retries transient Postgres
+            standby recovery/serialization conflicts within the detector's window."""
             refused = window.refused_here()
             window.open(seconds_)
             started = time.monotonic()
@@ -1607,21 +1612,34 @@ def _run(store_path: Any, inbox: Any, as_of: date | None = None, *,
                 started_at[name] = clock().isoformat()
             st.judging(name)
             try:
-                result = steps[name]()
-            except TimeBudgetSpent:
-                result = _result([], status="truncated", reasons=[TIME_BUDGET])
-            except Exception as error:  # noqa: BLE001 - one detector fails alone, typed
-                if window.left() <= 0 and isinstance(error, sqlite3.OperationalError):
-                    # its query was interrupted at its window's end: cut short, not failed
-                    result = _result([], status="truncated", reasons=[TIME_BUDGET])
-                else:
-                    result = _result([], status="failed",
-                                     reasons=[type(error).__name__, *_failure_cause(error)])
-                    # the cause by class only (never the message: it may quote values), so
-                    # the next failed run says why in the journal (R8: three rules failed
-                    # three full runs running with nothing but "OperationalError")
-                    print(f"proactive_engine: {name} failed: "
-                          f"{' '.join(result['reasons'])}", file=sys.stderr, flush=True)
+                attempt = 0
+                while True:
+                    try:
+                        result = steps[name]()
+                        break
+                    except TimeBudgetSpent:
+                        result = _result([], status="truncated", reasons=[TIME_BUDGET])
+                        break
+                    except Exception as error:  # noqa: BLE001 - one detector fails alone, typed
+                        if window.left() <= 0 and isinstance(error, sqlite3.OperationalError):
+                            # its query was interrupted at its window's end: cut short, not failed
+                            result = _result([], status="truncated", reasons=[TIME_BUDGET])
+                            break
+                        causes = _failure_cause(error)
+                        if (attempt < _TRANSIENT_PG_RETRIES
+                                and any(c in _TRANSIENT_PG_CAUSES for c in causes)
+                                and window.left() > 1.0):
+                            attempt += 1
+                            time.sleep(min(0.5 * attempt, max(0.0, window.left() / 4.0)))
+                            continue
+                        result = _result([], status="failed",
+                                         reasons=[type(error).__name__, *causes])
+                        # the cause by class only (never the message: it may quote values), so
+                        # the next failed run says why in the journal (R8: three rules failed
+                        # three full runs running with nothing but "OperationalError")
+                        print(f"proactive_engine: {name} failed: "
+                              f"{' '.join(result['reasons'])}", file=sys.stderr, flush=True)
+                        break
             finally:
                 st.judging(None)
                 window.unshare()

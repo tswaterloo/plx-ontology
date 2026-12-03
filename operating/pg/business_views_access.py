@@ -439,6 +439,8 @@ def _indexes(write: Any, v: Any, table: str) -> None:
         elif c.name in _bv().NAME_COLS and c.kind == "text" and trgm:
             write.execute(f'CREATE INDEX ON {_bv().SCHEMA}.{table} USING gin ("{c.name}" '
                           "gin_trgm_ops)")
+        if c.name in _bv().NUMBER_COLS and c.kind == "text":
+            write.execute(f'CREATE INDEX ON {_bv().SCHEMA}.{table} ("{c.name}" text_pattern_ops)')
 
 
 FEED = "ontology.change_feed"
@@ -504,7 +506,7 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
         when = as_of or bv.today()
         for i, n in enumerate(todo):
             try:   # one view failing (old table kept) never stops the views after it
-                out.append(build_view(n, reader, write, as_of=when, digest=digest))
+                out.append(bv.build_view(n, reader, write, as_of=when, digest=digest))
                 stamp_note: dict[str, Any] = {"feed": seen}
                 if n in PO_EVENTS_VIEWS and seen_po_events is not None:
                     stamp_note["po_events"] = seen_po_events.isoformat()

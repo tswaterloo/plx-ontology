@@ -22,10 +22,18 @@ def read_ahead(item_gate: Callable | None, actor: Any, handles: Sequence[str],
     wanted = [h for h in handles if h.startswith(schemes)]
     if prefetch is None or not wanted:
         return False
-    try:
-        prefetch(actor, wanted)
-    except Exception:  # noqa: BLE001 - said; each decision then reads for itself
-        LOG.warning("door: the item gate's read-ahead failed for %d handles; each is decided "
-                    "on its own reads", len(wanted), exc_info=True)
-        return False
-    return True
+    # Split SharePoint handles from people-excluded-covered schemes (mail, etc.) so one
+    # SharePoint handle alongside mail handles does not force ``_set_ahead`` to return
+    # False (``len(mine) != len(handles)``) and unnecessarily open the mail capture DB.
+    sp_wanted = [h for h in wanted if h.startswith("sharepoint://")]
+    other_wanted = [h for h in wanted if not h.startswith("sharepoint://")]
+    batches = [b for b in (other_wanted, sp_wanted) if b] if (sp_wanted and other_wanted) else [wanted]
+    ok = False
+    for batch in batches:
+        try:
+            prefetch(actor, batch)
+            ok = True
+        except Exception:  # noqa: BLE001 - said; each decision then reads for itself
+            LOG.warning("door: the item gate's read-ahead failed for %d handles; each is decided "
+                        "on its own reads", len(batch), exc_info=True)
+    return ok

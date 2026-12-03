@@ -29,6 +29,15 @@ INDEXES = (
     # a sender's domain or a mailbox's mail newest first, in a window
     ("emails", "btree", "sender_domain, received_at"),
     ("emails", "btree", "mailbox, received_at"),
+    # attachment extension (2.26M rows: WHERE extension = 'ics' / '.xlsx' was a 2.9s seq scan)
+    ("attachments", "btree", "extension"),
+    # SharePoint MIME type filters
+    ("sharepoint_files", "btree", "mime_type"),
+    # meetings search & iCalendar reconciliation (36k rows: subject/organizer ILIKE and ical_uid)
+    ("meetings", "gin", "subject gin_trgm_ops"),
+    ("meetings", "gin", "organizer gin_trgm_ops"),
+    ("meetings", "btree", "ical_uid"),
+    ("meetings", "btree", "mailbox, start_at"),
 )
 
 

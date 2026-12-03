@@ -313,22 +313,33 @@ def _read_candidates_raw(backend: Any, reader: Any, sql: str, params: dict[str, 
         return list(given(sql, params))
     from operating.page_reads import pool_for
     from operating.pg.pool import PoolTimeout
-    from . import served
+    from . import served, standby_reads
     try:
-        _door, dsn, _comms = served._door_for(backend, reader)
+        door, dsn, _comms = served._door_for(backend, reader)
     except served.Unavailable as exc:
         raise FinderUnavailable(exc.code) from None
-    try:
-        with pool_for(dsn).connection() as pg:
+    decided = getattr(door, "decided", None)
+    stamp = decided.get("stamp") if isinstance(decided, dict) else None
+    target = standby_reads.read_dsn(dsn, min_door_stamp=stamp if isinstance(stamp, int) else None) or dsn
+
+    def _run(conn_dsn: str) -> list:
+        with pool_for(conn_dsn).connection() as pg:
             with pg.transaction():
                 pg.execute("SET TRANSACTION READ ONLY")
-                rows = pg.execute(sql, params).fetchall()
+                return list(pg.execute(sql, params).fetchall())
+
+    try:
+        if target != dsn:
+            try:
+                return _run(target)
+            except Exception:  # noqa: BLE001 - fall back to primary seamlessly
+                standby_reads.mark_failed(target)
+        return _run(dsn)
     except PoolTimeout:
         raise FinderUnavailable("busy") from None
     except Exception as exc:  # noqa: BLE001 - said to the reader as unavailable, and logged
         LOG.warning("file candidates not read: %s", type(exc).__name__)
         raise FinderUnavailable("unavailable") from None
-    return list(rows)
 
 
 def _candidates(backend: Any, reader: Any, key: tuple, sql: str, params: dict[str, Any]
@@ -748,12 +759,16 @@ def _evidence(backend: Any, reader: Any, record: str, cands: Sequence[Candidate]
 # the earliest sent (the original send before its forwards). Candidates only: each goes through
 # the gate before it is shown.
 CARRYING_SQL = (
-    "WITH hits AS ("
-    " SELECT regexp_replace(c.source_handle, '(#attachment=[^#]*)&page=[0-9]+$', '\\1') AS h,"
-    "        bool_or(EXISTS (SELECT 1 FROM unnest(%(also)s::text[]) w"
-    "                        WHERE c.tsv @@ phraseto_tsquery('simple', w))) AS also"
+    "WITH raw AS MATERIALIZED ("
+    " SELECT c.source_handle, c.kind, c.tsv"
     " FROM search.chunks c"
-    " WHERE c.kind = 'attachment' AND c.tsv @@ phraseto_tsquery('simple', %(number)s)"
+    " WHERE c.tsv @@ phraseto_tsquery('simple', %(number)s)"
+    "), hits AS ("
+    " SELECT regexp_replace(r.source_handle, '(#attachment=[^#]*)&page=[0-9]+$', '\\1') AS h,"
+    "        bool_or(EXISTS (SELECT 1 FROM unnest(%(also)s::text[]) w"
+    "                        WHERE r.tsv @@ phraseto_tsquery('simple', w))) AS also"
+    " FROM raw r"
+    " WHERE r.kind = 'attachment'"
     " GROUP BY 1) "
     f"SELECT '{MAIL}' AS kind, a.handle, a.name, a.content_type, a.size, "
     "COALESCE(e.sent_at, e.received_at) AS at, a.mailbox AS place, "
@@ -772,23 +787,50 @@ def _record_number(backend: Any, reader: Any, record: str) -> Optional[dict[str,
     given = getattr(backend, "document_number", None)
     if callable(given):
         return given(reader, record)
-    from operating.ontology_tools_sql import scoped_read
+    from operating import call_limits
+    from operating.ontology_tools_sql import Busy, Door, ToolError, scoped_read
     from operating.page_reads import pool_for
     from operating.pg import business_views as bv, sql_views
     from operating.pg.pool import PoolTimeout
     from . import original_documents as od
-    from . import served
+    from . import served, standby_reads
     try:
         door, dsn, _comms = served._door_for(backend, reader)
     except served.Unavailable as exc:
         raise FinderUnavailable(exc.code) from None
     views = od.document_views()
     schema = sql_views.page_schema(bv.SCHEMA)
+    decided = getattr(door, "decided", None)
+    stamp = decided.get("stamp") if isinstance(decided, dict) else None
+    target = standby_reads.read_dsn(dsn, min_door_stamp=stamp if isinstance(stamp, int) else None) or dsn
+
+    def _run(conn_dsn: str) -> Optional[dict[str, Any]]:
+        # Use a fresh Door over the held grant and ``as_role=True`` (``plx_page_reader``, which
+        # holds SELECT on ``biz_page.*``; ``plx_api`` itself does not).
+        with pool_for(conn_dsn).connection() as pg:
+            return scoped_read(pg, Door(door.grant),
+                               lambda c: od.record_number(c, schema, record, views),
+                               0.0, person=True, as_role=True, lock_ms=200)
+
     try:
-        with pool_for(dsn).connection() as pg:
-            return scoped_read(pg, door, lambda c: od.record_number(c, schema, record, views),
-                               0.0, person=True, as_role=False, lock_ms=200)
+        if target != dsn:
+            try:
+                return _run(target)
+            except (PoolTimeout, Busy, ToolError, Exception) as exc:
+                if isinstance(exc, ToolError) and not isinstance(exc, Busy) \
+                        and exc.code not in ("unavailable", "not_ready", "timeout"):
+                    raise
+                standby_reads.mark_failed(target)
+        for attempt in range(2):
+            try:
+                return _run(dsn)
+            except Busy:
+                if attempt == 1 or call_limits.cancelled():
+                    raise
+                time.sleep(0.15)
     except PoolTimeout:
+        raise FinderUnavailable("busy") from None
+    except Busy:
         raise FinderUnavailable("busy") from None
     except Exception as exc:  # noqa: BLE001 - said to the reader as unavailable, and logged
         LOG.warning("record number not read: %s", type(exc).__name__)

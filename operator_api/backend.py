@@ -277,25 +277,16 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
 
     def _start_doors(self) -> None:
         """Readers' doors decided ahead (``operator_api.doors``): the known readers seen
-        within ``DOOR_KEEP_RECENT_SECONDS`` first, then every reader a page is read for. A
-        page read then takes its door from memory and reads on its own thread."""
+        within ``DOOR_KEEP_RECENT_SECONDS`` and perpetual pilot readers first, then every
+        reader a page is read for. A page read then takes its door from memory and reads on
+        its own thread."""
         from .doors import Doors
         if getattr(self, "doors", None) is not None:
             return
         self.doors = Doors(self)
-        readers, now = [], time.time()
-        if self.identity_for is not None:
-            for oid, held in self.known_readers().items():
-                if now - float(held.get("seen") or 0) > DOOR_KEEP_RECENT_SECONDS:
-                    continue
-                try:
-                    if self.revoked(str(held["ref"])):
-                        continue
-                    readers.append(Reader(self.identity_for(oid, int(held["exp"])),
-                                          self.reader_mode, "", None))
-                except Exception as exc:  # noqa: BLE001 - refused now: decided on its first read
-                    logging.getLogger("operator_api").info("door not decided ahead: %s",
-                                                           type(exc).__name__)
+        readers, pinned = self._startup_door_readers()
+        for r in pinned:
+            self.doors.pin(r)
         self.doors.start(readers)
 
     def _sections_on_pool(self, reader: Reader, object_type: str, object_id: str,
@@ -483,10 +474,22 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         while not stop.wait(GENERATION_POLL_SECONDS):
             now, at = self._warm_state(), time.monotonic()
             changed = now != seen and at - moved >= REWARM_FLOOR_SECONDS
-            if changed or at - last >= rewarm_seconds:
+            periodic = at - last >= rewarm_seconds
+            if changed or periodic:
                 moved = at if changed else moved
-                seen, last = now, at
-                self.warm_known()
+                seen = now
+                if periodic:
+                    last = at
+                # Delta/generation ticks immediately refresh active/known/pilot readers
+                # without dumping 60 directory employees onto ScreensPool; the full
+                # directory sweep runs on the periodic ``rewarm_seconds`` cadence.
+                if periodic:
+                    self.warm_known()
+                else:
+                    try:
+                        self.warm_known(include_directory=False)
+                    except TypeError:
+                        self.warm_known()
 
     def warm(self, reader: Reader, *, force: bool = False, today: bool = True) -> bool:
         """Read ahead for ``reader``, at most once per ``WARM_SECONDS`` (``force``: now):
@@ -606,11 +609,11 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                           for screen in SCREENS_AHEAD])
 
     def _warm_first(self, reader: Reader) -> bool:
-        """Whether ``reader`` is read ahead before every other reader: the owner-open
-        reader, or one who switched an autopilot workflow on (the pilot's people). Undecidable:
-        not first (read in order after them, never skipped)."""
+        """Whether ``reader`` is read ahead before every other reader: a configured pilot
+        reader, the owner-open reader, or one who switched an autopilot workflow on.
+        Undecidable: not first (read in order after them, never skipped)."""
         try:
-            if self._is_owner(reader):
+            if self.is_pilot_oid(reader) or self._is_owner(reader):
                 return True
             state = self._apa_state()
             if state is None:
@@ -2021,8 +2024,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                                items=[briefing_item(i, labels, None) for i in page],
                                more=offset + len(page) < len(members))
 
-    def _suggestions_cached(self, view: Any, alerts: Optional[Mapping[str, Any]] = None
-                            ) -> m.Suggestions:
+    def _suggestions_cached(self, view: Any, alerts: Optional[Mapping[str, Any]] = None,
+                            *, reader: Optional[Reader] = None) -> m.Suggestions:
         """The reader's suggestion cards as read last for them (``reader_key``), when every
         source they show still opens for them; else read now and kept. ``alerts``: the
         SQL alerts' items they are made from (``page_sql.alert_suggestion_items``), part
@@ -2034,12 +2037,13 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         with view._request():
             key = reader_key(view, ("suggestions", tuple(sorted(self.test_named())),
                                     made_of))
-        return self.page_cache.kept(view, key, lambda: self._suggestions(view, alerts),
-                                    page_handles,
-                                    copy=lambda model: model.model_copy(deep=True))
+        return self.page_cache.kept(
+            view, key, lambda: self._suggestions(view, alerts, reader=reader),
+            page_handles,
+            copy=lambda model: model.model_copy(deep=True))
 
-    def _suggestions(self, view: Any, alerts: Optional[Mapping[str, Any]] = None
-                     ) -> m.Suggestions:
+    def _suggestions(self, view: Any, alerts: Optional[Mapping[str, Any]] = None,
+                     *, reader: Optional[Reader] = None) -> m.Suggestions:
         """``alerts`` (PLX_ALERTS_SQL): the cards are made from the reader's open SQL
         alerts of the suggestion types, the rows Home lists; the old engine's inbox is
         not read (no briefing, no late-order drafts: a PO card's facts come from its
@@ -2066,6 +2070,24 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         else:   # already without its test records, judged as the briefing judges them
             labels = dict(shared_labels)
         items = list(found.get("items") or ())
+        if alerts is None:
+            from .home_needs import (
+                is_fixture_routing,
+                reader_suggestion_ownership,
+                suggestion_row_owned_by_reader,
+            )
+            reader_obj = getattr(view, "reader", None)
+            is_fixture = is_fixture_routing(found.get("routing"), reader_obj)
+            ownership = (
+                reader_suggestion_ownership(self, reader_obj, is_fixture=is_fixture)
+                if reader_obj is not None
+                else None
+            )
+            if ownership is not None:
+                items = [
+                    i for i in items
+                    if suggestion_row_owned_by_reader(str(i.get("event_type") or ""), "", ownership)
+                ]
         named = self.test_named()
         for _ in range(SUGGESTION_TEST_PASSES):
             # every record a card would show is judged for test and placeholder records,
@@ -2095,7 +2117,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 draft = (gap.get("follow_up") or {}).get("draft")
                 if gap.get("object_id") in pos and isinstance(draft, Mapping):
                     drafts[gap["object_id"]] = draft
-        trails: dict[str, Any] = self._precomputed_po_trails(view, pos, labels) if pos else {}
+        trails: dict[str, Any] = self._precomputed_po_trails(
+            view, pos, labels, reader=reader) if pos else {}
         with view._request():
             # Fast pass: check precomputed plan_section_door rows without live et.po_trail
             for head in heads:
@@ -2149,10 +2172,15 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         view: Any,
         pos: Sequence[str],
         labels: Mapping[str, str],
+        *,
+        reader: Optional[Reader] = None,
     ) -> dict[str, dict[str, Any]]:
         """Batch-read precomputed ``po_trail`` payloads from ``biz.plan_section_items``
         (regardless of whether ``built_at`` is older than 24h), strictly verifying reader
-        access on cited ``comm_handles`` and mapping through ``trail.Mapper``."""
+        access on cited ``comm_handles`` and mapping through ``trail.Mapper``. Reconciles
+        stale lateness fields against live governed ``biz.purchase_orders`` through the
+        reader's guarded PG door when available (or fail-closed with column-lineage checks
+        otherwise)."""
         if not pos or not getattr(self, "pg_dsn", None) or not callable(getattr(self, "pg", None)):
             return {}
         access = getattr(view, "access", None)
@@ -2160,6 +2188,33 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         if not callable(decide):
             return {}
         out: dict[str, dict[str, Any]] = {}
+        uniq_pos = list(dict.fromkeys(pos))
+        live_po_by_oid: dict[str, dict[str, Any]] = {}
+        reconcile_cols = ("requested_date", "days_late", "verdict", "po_number", "supplier_po_number")
+
+        def _parse_json_map(val: Any) -> dict[str, Any]:
+            if isinstance(val, Mapping):
+                return dict(val)
+            if isinstance(val, str) and val.strip():
+                try:
+                    parsed = json.loads(val)
+                    return dict(parsed) if isinstance(parsed, Mapping) else {}
+                except ValueError:
+                    return {}
+            return {}
+
+        def _cite_handles(cites_map: Mapping[str, Any], cols: Iterable[str]) -> Optional[list[str]]:
+            out_handles: list[str] = []
+            for col in cols:
+                entry = cites_map.get(col)
+                if isinstance(entry, str) and entry:
+                    out_handles.append(entry)
+                elif isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str) and entry[0]:
+                    out_handles.append(entry[0])
+                else:
+                    return None
+            return list(dict.fromkeys(out_handles))
+
         try:
             with self.pg().connection() as conn:
                 if conn.execute("SELECT to_regclass('biz.plan_section_items') IS NULL").fetchone()[0]:
@@ -2168,8 +2223,149 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                     "SELECT record_id, payload::text, comm_handles, built_at "
                     "FROM biz.plan_section_items "
                     "WHERE section = 'trail' AND record_id = ANY(%s)",
-                    (list(dict.fromkeys(pos)),),
+                    (uniq_pos,),
                 ).fetchall()
+                has_live_tables = bool(rows) and not conn.execute(
+                    "SELECT to_regclass('biz.purchase_orders') IS NULL "
+                    "OR to_regclass('biz.lineage') IS NULL"
+                ).fetchone()[0]
+                if has_live_tables:
+                    used_door = False
+                    doors = getattr(self, "doors", None)
+                    if doors is not None and reader is not None:
+                        from operating.page_reads import pool_for
+                        from operating.pg import business_views as bv, sql_views
+                        from .ask_reopen_door import door_of
+
+                        used_door = True
+                        got_door = door_of(self, reader)
+                        if got_door is not None:
+                            decided_door, door_dsn, _comms = got_door
+                            refused_views = set(decided_door.get("refused") or ())
+                            guarded = sql_views.page_schema(bv.SCHEMA)
+                            if (
+                                "purchase_orders" not in refused_views
+                                and conn.execute(
+                                    "SELECT to_regclass(%s) IS NOT NULL",
+                                    (f"{guarded}.purchase_orders",),
+                                ).fetchone()[0]
+                            ):
+                                oid_handles = conn.execute(
+                                    "SELECT u.oid, l.handle "
+                                    "FROM unnest(%s::text[]) AS u(oid) "
+                                    "JOIN biz.lineage l ON l.view = 'purchase_orders' "
+                                    "  AND l.object_ids @> ARRAY[u.oid]::text[] "
+                                    "ORDER BY l.handle",
+                                    (uniq_pos,),
+                                ).fetchall()
+                                handle_to_oids: dict[str, list[str]] = {}
+                                for oid_v, po_h in oid_handles:
+                                    k_oid = str(oid_v or "")
+                                    if k_oid and isinstance(po_h, str) and po_h:
+                                        handle_to_oids.setdefault(po_h, []).append(k_oid)
+                                wanted_handles = sorted(handle_to_oids)
+                                if wanted_handles:
+                                    with pool_for(door_dsn).connection() as door_conn:
+                                        with door_conn.transaction():
+                                            door_conn.execute("SET TRANSACTION READ ONLY")
+                                            for sk, sval in (decided_door.get("settings") or {}).items():
+                                                door_conn.execute(
+                                                    "SELECT set_config(%s, %s, true)",
+                                                    (sk, str(sval)),
+                                                )
+                                            door_conn.execute(f"SET LOCAL ROLE {sql_views.PAGE_ROLE}")
+                                            po_rows = door_conn.execute(
+                                                f"SELECT po_number, supplier_po_number, requested_date, "
+                                                f"days_late, verdict, as_of, handle "
+                                                f"FROM {guarded}.purchase_orders "
+                                                f"WHERE handle = ANY(%s) ORDER BY handle",
+                                                (wanted_handles,),
+                                            ).fetchall()
+                                    for (po_num, sup_num, req_d, d_late, verd, as_of_d, po_h) in po_rows:
+                                        if not (isinstance(po_h, str) and po_h):
+                                            continue
+                                        info = {
+                                            "po_number": str(po_num).strip() if po_num else None,
+                                            "supplier_po_number": str(sup_num).strip() if sup_num else None,
+                                            "requested_date": req_d.isoformat() if hasattr(req_d, "isoformat") else (str(req_d) if req_d else None),
+                                            "days_late": int(d_late) if isinstance(d_late, int) and not isinstance(d_late, bool) else None,
+                                            "verdict": str(verd or "").strip().lower(),
+                                            "as_of": as_of_d.isoformat() if hasattr(as_of_d, "isoformat") else (str(as_of_d) if as_of_d else None),
+                                            "handle": po_h,
+                                            "extra_handles": (),
+                                        }
+                                        for k_oid in handle_to_oids.get(po_h, ()):
+                                            if k_oid not in live_po_by_oid:
+                                                live_po_by_oid[k_oid] = info
+                    if not used_door:
+                        po_cols = {
+                            str(r[0]) for r in conn.execute(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_schema = 'biz' AND table_name = 'purchase_orders'"
+                            ).fetchall()
+                        }
+                        lin_cols = {
+                            str(r[0]) for r in conn.execute(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_schema = 'biz' AND table_name = 'lineage'"
+                            ).fetchall()
+                        }
+                        col_cls_expr = "po.col_class" if "col_class" in po_cols else "0"
+                        col_obj_expr = "l.col_objects" if "col_objects" in lin_cols else "NULL"
+                        cites_expr = "l.cites" if "cites" in lin_cols else "NULL"
+                        po_rows = conn.execute(
+                            f"SELECT u.oid, po.po_number, po.supplier_po_number, "
+                            f"po.requested_date, po.days_late, po.verdict, po.as_of, po.handle, "
+                            f"{col_cls_expr}, {col_obj_expr}, {cites_expr} "
+                            "FROM unnest(%s::text[]) AS u(oid) "
+                            "JOIN biz.lineage l ON l.view = 'purchase_orders' "
+                            "  AND l.object_ids @> ARRAY[u.oid]::text[] "
+                            "JOIN biz.purchase_orders po ON po.handle = l.handle "
+                            "ORDER BY po.handle",
+                            (uniq_pos,),
+                        ).fetchall()
+                        for (
+                            oid_v, po_num, sup_num, req_d, d_late, verd, as_of_d, po_h,
+                            col_cls, col_objs_raw, cites_raw,
+                        ) in po_rows:
+                            key = str(oid_v or "")
+                            if not key or key in live_po_by_oid or not (isinstance(po_h, str) and po_h):
+                                continue
+                            col_objs = _parse_json_map(col_objs_raw)
+                            cites_map = _parse_json_map(cites_raw)
+                            restricted = [c for c in reconcile_cols if col_objs.get(c)]
+                            col_cls_nonzero = bool(col_cls is not None and int(col_cls) != 0)
+                            extra_handles: tuple[str, ...] = ()
+                            if col_cls_nonzero or restricted:
+                                check_cols = list(restricted)
+                                if col_cls_nonzero:
+                                    # When column-level masking applies without a guarded door,
+                                    # every populated reconciliation column must have a verifiable
+                                    # source handle cleared by ``decide()`` (fail closed).
+                                    populated = {
+                                        "requested_date": req_d,
+                                        "days_late": d_late,
+                                        "verdict": verd,
+                                        "po_number": po_num,
+                                        "supplier_po_number": sup_num,
+                                    }
+                                    for c, v in populated.items():
+                                        if v is not None and c not in check_cols:
+                                            check_cols.append(c)
+                                verified_extra = _cite_handles(cites_map, check_cols)
+                                if verified_extra is None:
+                                    continue
+                                extra_handles = tuple(verified_extra)
+                            live_po_by_oid[key] = {
+                                "po_number": str(po_num).strip() if po_num else None,
+                                "supplier_po_number": str(sup_num).strip() if sup_num else None,
+                                "requested_date": req_d.isoformat() if hasattr(req_d, "isoformat") else (str(req_d) if req_d else None),
+                                "days_late": int(d_late) if isinstance(d_late, int) and not isinstance(d_late, bool) else None,
+                                "verdict": str(verd or "").strip().lower(),
+                                "as_of": as_of_d.isoformat() if hasattr(as_of_d, "isoformat") else (str(as_of_d) if as_of_d else None),
+                                "handle": po_h,
+                                "extra_handles": extra_handles,
+                            }
         except Exception:  # noqa: BLE001 - best-effort fast path; falls back cleanly
             return {}
         if not rows:
@@ -2179,6 +2375,13 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             all_comm = sorted({
                 str(h) for _rid, _pt, handles, _ba in rows
                 for h in (handles or ()) if isinstance(h, str) and h
+            } | {
+                info["handle"] for info in live_po_by_oid.values()
+                if isinstance(info.get("handle"), str) and info["handle"]
+            } | {
+                eh for info in live_po_by_oid.values()
+                for eh in (info.get("extra_handles") or ())
+                if isinstance(eh, str) and eh
             })
             decided_comm = decide(all_comm) if all_comm else {}
             mapper = trail_mod.Mapper(
@@ -2190,7 +2393,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 if not oid or oid in out:
                     continue
                 handles = [str(h) for h in (comm_handles or ()) if isinstance(h, str) and h]
-                if any(decided_comm.get(h) is not None for h in handles):
+                if not all(h in decided_comm and decided_comm[h] is None for h in handles):
                     continue
                 try:
                     payload = json.loads(payload_text) if isinstance(payload_text, str) else payload_text
@@ -2202,6 +2405,45 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 if not isinstance(raw, Mapping):
                     continue
                 raw_copy = {**raw, "label": labels.get(oid) or raw.get("label")}
+                live_po = live_po_by_oid.get(oid)
+                if (live_po is not None
+                        and live_po["handle"] in decided_comm
+                        and decided_comm[live_po["handle"]] is None
+                        and all(
+                            eh in decided_comm and decided_comm[eh] is None
+                            for eh in (live_po.get("extra_handles") or ())
+                        )
+                        and live_po["verdict"] == "late"
+                        and isinstance(live_po["days_late"], int)
+                        and live_po["days_late"] > 0):
+                    # Reconcile stale precomputed trail lateness against live governed
+                    # ``biz.purchase_orders`` truth (same definition & date as Home/Alerts).
+                    live_days = live_po["days_late"]
+                    live_req = live_po["requested_date"]
+                    live_as_of = live_po["as_of"] or ""
+                    raw_copy["state"] = "late"
+                    raw_copy["days_late"] = live_days
+                    if live_req:
+                        raw_copy["due"] = {
+                            "date": live_req,
+                            "basis": "requested",
+                            "handle": live_po["handle"],
+                        }
+                        if live_as_of:
+                            raw_copy["verdict"] = (
+                                f"Late: open on {live_as_of}, past the requested-by date "
+                                f"{live_req} ({live_days} days)."
+                            )
+                    elif live_as_of:
+                        raw_copy["verdict"] = f"Late: open on {live_as_of} ({live_days} days)."
+                    canon_num = live_po["supplier_po_number"] or live_po["po_number"]
+                    if canon_num:
+                        raw_copy["label"] = live_po["po_number"] or raw_copy["label"]
+                        if not isinstance(raw_copy.get("vendor_number"), Mapping):
+                            raw_copy["vendor_number"] = {
+                                "value": canon_num,
+                                "handle": live_po["handle"],
+                            }
                 raw_copy["may_hide"] = bool(raw_copy.get("may_hide")) or not mapper.reads_all
                 try:
                     po_model = mapper.po(raw_copy)

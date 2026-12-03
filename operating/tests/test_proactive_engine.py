@@ -822,6 +822,55 @@ class InboxTest(Engine):
         self.assertNotIn("carried", next(g for g in shown["gaps"]
                                          if g["kind"] == "expired_quote"))
 
+    def test_transient_pg_serialization_failure_is_retried_and_recovers(self):
+        world, ids = seeded()
+        real_fn = pe._late_or_unconfirmed_po
+        calls = {"n": 0}
+
+        def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError(
+                    "postgres: SerializationFailure: canceling statement due to conflict with recovery"
+                )
+            return real_fn(*args, **kwargs)
+
+        with mock.patch.object(pe, "_late_or_unconfirmed_po", side_effect=flaky), \
+             mock.patch.object(pe.time, "sleep", return_value=None):
+            summary = self.run_engine(world, ids["coverage"])
+        self.assertEqual(summary["detectors"]["late_or_unconfirmed_po"], "complete")
+        self.assertEqual(calls["n"], 2)
+
+        # Persistent SerializationFailure exhausts bounded retries (1 initial + 2 retries = 3)
+        calls["n"] = 0
+
+        def always_conflict(*args, **kwargs):
+            calls["n"] += 1
+            raise sqlite3.OperationalError(
+                "postgres: SerializationFailure: canceling statement due to conflict with recovery"
+            )
+
+        with mock.patch.object(pe, "_late_or_unconfirmed_po", side_effect=always_conflict), \
+             mock.patch.object(pe.time, "sleep", return_value=None):
+            failed = self.run_engine(world, ids["coverage"])
+        self.assertEqual(failed["detectors"]["late_or_unconfirmed_po"], "failed")
+        self.assertEqual(failed["detector_reasons"]["late_or_unconfirmed_po"],
+                         ["OperationalError", "postgres_SerializationFailure"])
+        self.assertEqual(calls["n"], 3)
+
+        # Non-transient Postgres errors are never retried
+        calls["n"] = 0
+
+        def non_transient(*args, **kwargs):
+            calls["n"] += 1
+            raise sqlite3.OperationalError("postgres: TooManyConnections: busy")
+
+        with mock.patch.object(pe, "_late_or_unconfirmed_po", side_effect=non_transient), \
+             mock.patch.object(pe.time, "sleep", return_value=None):
+            other = self.run_engine(world, ids["coverage"])
+        self.assertEqual(other["detectors"]["late_or_unconfirmed_po"], "failed")
+        self.assertEqual(calls["n"], 1)
+
     def test_a_scheduled_run_with_rules_that_did_not_run_is_never_read_as_clean(self):
         # The store-only hook runs without the mirror coverage and without a card caller:
         # those rules did not run (QC runs: the schema declares FileMaker's QC link), so the read is incomplete

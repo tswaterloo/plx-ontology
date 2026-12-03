@@ -997,6 +997,54 @@ function RouteEffects({ onPathChange }: { onPathChange?: () => void }) {
   return null;
 }
 
+const RECORD_KIND_TO_TYPE: Record<string, string> = {
+  "po": "PurchaseOrder",
+  "purchase order": "PurchaseOrder",
+  "so": "SalesOrder",
+  "sales order": "SalesOrder",
+  "customer order": "SalesOrder",
+  "ao": "AssemblyOrder",
+  "assembly order": "AssemblyOrder",
+  "mo": "AssemblyOrder",
+  "manufacturing order": "AssemblyOrder",
+  "invoice": "SalesInvoice",
+  "sales invoice": "SalesInvoice",
+  "customer invoice": "SalesInvoice",
+  "supplier invoice": "SupplierInvoice",
+  "vendor invoice": "SupplierInvoice",
+  "purchase invoice": "SupplierInvoice",
+  "ap invoice": "SupplierInvoice",
+  "batch": "Batch",
+  "lot": "Batch",
+  "customer": "Customer",
+  "supplier": "Supplier",
+  "vendor": "Supplier",
+  "item": "Product",
+  "product": "Product",
+  "sku": "Product",
+  "quote": "Quote",
+  "shipment": "Shipment",
+  "receipt": "Receipt",
+};
+
+/** Normalize column labels like "PO number", "PO #", "Order number", "Invoice number", "Batch code", "Customer", or "Supplier" to ontology types. */
+export function normalizeRecordKindToType(kind?: string | null, code?: string | null): string | undefined {
+  const raw = (kind ?? "").trim().toLowerCase();
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/[_-]+/g, " ")
+    .replace(/\s*(?:#|no\.?|number|code|id|name)$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned === "order") {
+    const q = (code ?? "").trim().toUpperCase();
+    if (/^PO[- ]?\d/.test(q)) return "PurchaseOrder";
+    if (/^AO[- ]?\d/.test(q)) return "AssemblyOrder";
+    return "SalesOrder";
+  }
+  return RECORD_KIND_TO_TYPE[cleaned] ?? RECORD_KIND_TO_TYPE[raw];
+}
+
 export function WShell({ children, fontClass }: { children: React.ReactNode; fontClass?: string }) {
   const { visibleNav } = useVisibleGroups();
   const [toast, setToast] = useState<Tell | null>(null);
@@ -1096,17 +1144,11 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 6000); return () => clearTimeout(t); }, [toast]);
   // a record number clicked anywhere in a page (an answer's table, a read row) opens that record here
   useEffect(() => {
-    const KIND_TO_TYPE: Record<string, string> = {
-      "purchase order": "PurchaseOrder",
-      "sales order": "SalesOrder",
-      "sales invoice": "SalesInvoice",
-      "batch": "Batch",
-    };
     const normCode = (s: string) => s.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
     const open = async (e: Event) => {
       const detail = (e as CustomEvent<{ q?: string; kind?: string }>).detail;
       const q = String(detail?.q ?? "").trim();
-      const wantType = detail?.kind ? KIND_TO_TYPE[detail.kind.toLowerCase()] : undefined;
+      const wantType = normalizeRecordKindToType(detail?.kind, q);
       if (!q) return;
       try {
         const r = await suggest(q, undefined, 5);

@@ -9,8 +9,8 @@ from ontology.core import Actor
 
 from . import (
     action_tools, agent_definitions, answer_gate, capability_guards, case_context_tools,
-    host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_search,
-    open_refs, search_whole, session_identity, tool_results
+    host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_packages,
+    ontology_tools_search, open_refs, search_whole, session_identity, tool_results
 )
 from .case_tools_host import PagedRead
 from .session_identity import SessionIdentity, SessionIdentityRefused
@@ -407,7 +407,11 @@ class CallsMixin:
                 resolve=lambda citation: self._refs().resolve(citation)))
         if name in GENERIC_TOOLS or name in AGENDA_TOOLS:
             result = self._generic_call(name, arguments)
-            return self._refs().sql(result) if name == SQL_TOOL else result
+            if name == SQL_TOOL:
+                return self._refs().sql(result)
+            if name in ontology_tools_packages.TOOL_NAMES:
+                return self._refs().package(result)
+            return result
         known = (_HOST_READ_ARGUMENTS if name in HOST_READS else
                  next(tool["inputSchema"] for tool in self.tools
                       if tool["name"] == name)["properties"])

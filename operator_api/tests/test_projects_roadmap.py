@@ -389,6 +389,74 @@ class ProjectsLeaseTests(unittest.TestCase):
             self.assertEqual(len(detail.json()["open_tasks"]), 2)
             self.assertEqual(client.get("/api/projects/mc:NOPE").status_code, 404)
 
+    def test_project_routes_enrich_linked_records_and_threads_via_source_links_and_portal_ids(self) -> None:
+        import json
+        import sqlite3
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "mail-capture").mkdir(parents=True)
+            mail_h = "graph-mail://mbx-vince/MSG-PRJ-1@v1"
+            with sqlite3.connect(state / "mail-capture" / "capture.db") as c:
+                c.execute(
+                    "CREATE TABLE messages (version_id INTEGER PRIMARY KEY, l1_handle TEXT, "
+                    "mailbox_id TEXT, message_id TEXT, record TEXT, superseded_at TEXT)"
+                )
+                c.execute(
+                    "INSERT INTO messages VALUES (1, ?, 'mbx-vince', 'MSG-PRJ-1', ?, NULL)",
+                    (mail_h, json.dumps({"original_url": "https://outlook.office365.com/owa/?ItemID=MSG-PRJ-1"})),
+                )
+            backend = MockBackend()
+            backend.state_dir = state
+            backend.projects_store = _store()
+            session = si.fixture_session("plx", ["staff:vince"], channel=si.CHANNEL_CONSOLE, clearance="internal",
+                                         client="plx-workbench-app-dev", subject_email="vince@petrasoap.com")
+            auth = DevAuth(lambda: session, mode="mock")
+            client = TestClient(create_app(backend, auth, secure_cookie=False), base_url="http://testserver")
+            self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
+
+            from operator_api.source_links import LinkReader
+            portal_h = 'api://public.app_purchase_order/{"id":"cmpo77"}@v1'
+            bc_h = "bc://production/fbd2ba74-f148-f111-b476-7ced8db443c4/purchaseOrders/uuid-1"
+            with mock.patch("operator_api.ask_evidence.link_reader_for",
+                            return_value=LinkReader(mailboxes=frozenset({"mbx-vince"}))), \
+                 mock.patch("operator_api.portal_ids.finder",
+                            return_value=lambda hs: {portal_h: {"fm_generated_po_id": "FM-77"}}), \
+                 mock.patch.dict("os.environ", {
+                     "PLX_BC_WEB_URL": "https://businesscentral.dynamics.com/t/Production?company=Default",
+                     "PLX_PORTAL_WEB_URL": "https://portal.petrasoap.com",
+                 }):
+                created = client.post("/api/projects", json={
+                    "title": "Supplier Link Test",
+                    "linked_records": [
+                        {"handle": bc_h, "object_type": "PurchaseOrder", "label": "PO100432", "system": "BC"},
+                        {"handle": portal_h, "object_type": "PurchaseOrder", "label": "PO-77", "system": "Portal"},
+                    ],
+                })
+                self.assertEqual(created.status_code, 200, created.text)
+                pid = created.json()["id"]
+                recs = {r["handle"]: r for r in created.json()["linked_records"]}
+                self.assertIn("businesscentral.dynamics.com", recs[bc_h]["external_url"] or "")
+                self.assertEqual(recs[bc_h]["external_label"], "Open in Business Central")
+                self.assertIn("portal.petrasoap.com", recs[portal_h]["external_url"] or "")
+                self.assertEqual(recs[portal_h]["external_label"], "Open in Portal")
+
+                # Link an email thread and verify Outlook external jump link on list + detail
+                threaded = client.post(f"/api/projects/{pid}/threads", json={
+                    "handle": mail_h, "subject": "PO100432 confirmation",
+                })
+                self.assertEqual(threaded.status_code, 200, threaded.text)
+                self.assertEqual(
+                    threaded.json()["threads"][0]["external_url"],
+                    "https://outlook.office365.com/owa/?ItemID=MSG-PRJ-1",
+                )
+                self.assertEqual(threaded.json()["threads"][0]["external_label"], "Open in Outlook")
+                detail = client.get(f"/api/projects/{pid}")
+                self.assertEqual(detail.status_code, 200, detail.text)
+                self.assertEqual(
+                    detail.json()["project"]["threads"][0]["external_url"],
+                    "https://outlook.office365.com/owa/?ItemID=MSG-PRJ-1",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

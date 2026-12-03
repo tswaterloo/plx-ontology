@@ -127,7 +127,9 @@ class _GatesMixin:
             if files and self.sharepoint_capture_dir is not None and bound.search:
                 self._sharepoint_ahead(files)   # a page build gates its files as before
             from integrations.capture_mail import store_exists
-            mail = [h for h in handles if h.startswith("graph-mail://")]
+            from ontology.people_directory import parse_person_handle
+            mail = [h for h in handles
+                    if h.startswith("graph-mail://") and parse_person_handle(h) is None]
             if not mail or self.mail_capture_dir is None or not store_exists(self.mail_capture_dir):
                 return
             memo = bound.memo.setdefault(("host", id(self)), {"host": self})
@@ -309,11 +311,14 @@ class _GatesMixin:
         attachment whose rows name two messages is left to its own read."""
         from integrations.graph_evidence import is_mail_attachment_citation
         from ontology.mentions import cited_page
+        from operating.pg.mail_calendar import strip_vevent_fragment
         path = str(store.path)
         todo = [h for h in dict.fromkeys(handles) if ("mail_facts", path, h) not in memo
                 and cited_page(h)[1] is None]
         attachments = [h for h in todo if "#" in h and is_mail_attachment_citation(h)]
-        messages: dict[str, str | None] = {h: h for h in todo if h not in set(attachments)}
+        messages: dict[str, str | None] = {
+            h: strip_vevent_fragment(h) for h in todo if h not in set(attachments)
+        }
         for at in range(0, len(attachments), 900):
             chunk = attachments[at:at + 900]
             found: dict[str, set[str]] = {}
@@ -383,7 +388,8 @@ class _GatesMixin:
                 ahead = memo.get(("mail_facts", str(store.path), handle), _UNREAD)
                 if ahead is None:
                     return False   # no message: what the reads below find too
-                message = handle if ahead is _UNREAD else ahead[0]
+                from operating.pg.mail_calendar import strip_vevent_fragment
+                message = strip_vevent_fragment(handle) if ahead is _UNREAD else ahead[0]
                 if ahead is _UNREAD and "#" in handle and is_mail_attachment_citation(handle):
                     found = store.db.execute("SELECT message_handle FROM attachments "
                                              "WHERE l1_handle=?", (handle,)).fetchone()
@@ -503,6 +509,8 @@ class _GatesMixin:
                 self._decided.add(handle)
             return None
         basis, changed, failure = decided
+        stale = False
+        freshness_note: str | None = None
         if failure == "search":
             # A search serves the stored row at any capture age, decided on the
             # permissions the capture recorded (as the projection decides every other
@@ -520,26 +528,46 @@ class _GatesMixin:
                 return None
         elif basis != "live":
             if not capture_decides(view["last_seen_at"], self.clock(),
-                                   self.max_capture_age) \
-                    and not self._full_read_stale(gated, view):
-                # Capture-time permissions too old (or undated, or dated after now) to
-                # decide alone.
+                                   self.max_capture_age):
+                full_read_ok = self._full_read_stale(gated, view)
+                if not full_read_ok:
+                    if not self._direct_sharepoint_allows(gated, view):
+                        # Access relied on a full-read grant (e.g. non-owner full_read
+                        # reader whose stale check rejected an excluded modifier or
+                        # /personal/<owner> OneDrive, or whose exclusion guard could not
+                        # decide). Fail closed — NEVER fall through to stale fallback!
+                        self._refused[handle] = item_refused
+                        return None
+                    # Direct ACL reader (or non-employee actor): require non-empty
+                    # recorded permission lists when not unrestricted (fail closed to
+                    # capture_permissions_unknown if missing).
+                    if not self._unrestricted(gated) and not all(
+                            isinstance(acl, Mapping) and acl.get("status") in _RECORDED_ACL
+                            and isinstance(acl.get("identities"), list) and acl["identities"]
+                            for acl in (view["source_acl"], view["item_source_acl"])):
+                        self._refused[handle] = (
+                            "withheld", "capture_permissions_unknown",
+                            "the Workbench's capture holds no permission list for this file, so "
+                            "its permissions cannot be decided; it is not served")
+                        return None
                 why = ("this call's live re-read bound is reached" if failure == "budget"
                        else f"the live re-read failed now ({failure.partition(':')[2][:80]})"
                        if failure else "this host has no live reader for the drive")
-                if failure == "budget":
-                    self._over_budget.add(handle)
-                self._refused[handle] = (
-                    "unresolvable", "capture_too_old",
-                    f"the captured file is outside the host's capture age bound and "
-                    f"{why}, so its recorded permissions cannot decide; it is not read "
-                    f"live in its place")
-                return None
+                stale = True
+                freshness_note = (
+                    f"Served from SharePoint capture as of {view['last_seen_at']} "
+                    f"(outside the live re-read age window; {why}); permissions verified "
+                    "against recorded capture ACL."
+                )
         row = view["row"]
-        self._served[view["l1_handle"]] = {
+        served_entry: dict[str, Any] = {
             "captured_at": view["last_seen_at"], "basis": basis, "changed": changed,
             "failure": failure, "text_status": row.get("text_status"),
-            "content_status": row.get("content_status"), "size": row.get("size")}
+            "content_status": row.get("content_status"), "size": row.get("size"),
+            "stale": stale}
+        if freshness_note is not None:
+            served_entry["freshness_note"] = freshness_note
+        self._served[view["l1_handle"]] = served_entry
         return view
 
     def _unrestricted(self, gated: Any) -> bool:
@@ -583,6 +611,29 @@ class _GatesMixin:
         return allows(gated, "sharepoint", listed, view.get("last_seen_at"),
                       modifier=row.get("last_modified_by"),
                       onedrive_owner=owner.group(1) if owner else None)
+
+    def _direct_sharepoint_allows(self, gated: Any, view: Mapping[str, Any]) -> bool:
+        """Whether this reader's own direct SharePoint permission (``item_acl_allows`` or
+        ``_staff_item_allows`` — independent of any ``full_read`` grant) permits both
+        recorded permission lists of ``view``."""
+        gate = getattr(self.runtime, "employee_gate", None)
+        if gate is None or not callable(getattr(gate, "entitlement", None)):
+            return True
+        entitlement = gate.entitlement(gated)
+        if entitlement is None:
+            return True
+        row = view.get("row") if isinstance(view.get("row"), Mapping) else {}
+        if not entitlement.file_class_allows(row):
+            return False
+        staff = getattr(self.runtime, "_staff_item_allows", None)
+        for acl in (view.get("source_acl"), view.get("item_source_acl")):
+            if entitlement.item_acl_allows(acl, statuses=("read",)):
+                continue
+            if callable(staff) and staff(
+                    entitlement, "sharepoint", acl, {**row, "source_acl": acl}):
+                continue
+            return False
+        return True
 
     def _captured_member(self, actor: Any, handle: str, container: str, text: bool
                          ) -> dict[str, Any] | None:

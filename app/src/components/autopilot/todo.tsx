@@ -64,7 +64,7 @@ export function PreparedOutputs({ item }: { item: PreparedItem }) {
           <ul className="space-y-2">
             {docs.map((d, idx) => {
               const title = d.name || d.summary || `Prepared file ${idx + 1}`;
-              const href = d.download_url || (d.file_id ? `/api/files/${encodeURIComponent(d.file_id)}` : null);
+              const href = d.download_url || (d.file_id ? `/api/instruct/files/${encodeURIComponent(d.file_id)}` : null);
               return (
                 <li
                   key={d.file_id || `${title}-${idx}`}

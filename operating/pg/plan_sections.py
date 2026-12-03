@@ -124,7 +124,7 @@ DDL = """CREATE TABLE {s}.{t} (
     hub_ids text[] NOT NULL DEFAULT '{{}}',
     dep_ver bigint NOT NULL DEFAULT -1, dep_link bigint NOT NULL DEFAULT -1,
     dep_xmin bigint NOT NULL DEFAULT -1)"""
-INDEXES = ("(record_id, section)", "(handle)", "(access_class)")
+INDEXES = ("(record_id, section)", "(access_class)")
 
 
 def class_ddl(alias: str = "t") -> str:

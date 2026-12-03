@@ -122,7 +122,11 @@ class _Client:
         self.child.stderr.close()
 
 
-class OneGateTests(unittest.TestCase):
+class _OneGateBase(unittest.TestCase):
+    """Shared fixture and scripted-session helpers for ``OneGate*`` test classes.
+    Carries no ``test_*`` methods so ``deploy/spark/land_shard.py`` shards only the
+    concrete subclasses in parallel across Spark workers."""
+
     @classmethod
     def setUpClass(cls):
         from scripts import eval_real_agent as era
@@ -177,6 +181,134 @@ class OneGateTests(unittest.TestCase):
         return {"text": f"Claim {_label(n)}: the record states {value}.", "citations": [handle],
                 "value_claims": [{"value": value, "citation": handle, "field": field}]}
 
+    def gated_session(self, seen, *, connect_first=False):
+        """An injected Claude Code: reads its task (``feed``), connects, cites the first
+        read's alias for ``seen["claim"]`` and records the gate's outcome. ``connect_first``:
+        it connects before its task is in (as Claude Code starts its MCP servers)."""
+        from operating import agent_session
+
+        def spawn(argv, cwd, env, timeout, *, feed=None, stop=None):
+            server = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text(
+                encoding="utf-8"))["mcpServers"]["plx"]
+            client = _Client(server, env) if connect_first else None
+            task = json.loads(feed())["message"]["content"]
+            client = client or _Client(server, env)
+            try:
+                shown = task.split(agent_session.PREFETCH_HEADING, 1)[1]
+                found = json.loads(shown.split(" returned:\n", 1)[1].split("\n\n", 1)[0])
+                alias = _at(found, seen["path"])
+                _handle, field, value = seen["claim"]
+                seen.setdefault("gates", []).append(_plain(client.call("plx.case_get", {
+                    "answer": {"claims": [{
+                        "text": "The record states the value.", "citations": [alias],
+                        "value_claims": [{"name": "stated", "value": value,
+                                          "citation": alias, "field": field}]}],
+                        "text": f"The record states {value}."}})[0])["outcome"])
+            finally:
+                client.close()
+            from evals.tests.test_runner import _stream
+            lines = []
+            for line in _stream("Written after the decision.", client.calls).splitlines():
+                lines.append(line)
+                if stop(line):
+                    break
+            return 0, "\n".join(lines)
+        spawn.feeds = spawn.stops = True
+        return spawn
+
+    def prepared(self, host):
+        server = self.in_process(host)
+        handle, field, value = self.record(server)
+        query = {"query": self.item["root"]["identifier"]}
+        full, _ = agent_loop._Session(self.in_process(host)).call("plx.find", query)
+        return {"claim": (handle, field, value), "path": _path_of(full, handle),
+                "query": query}
+
+    def _assert_scored_reply(self, end: bool):
+        # The real stdio host behind the tool gate: a value the gate refused (twice),
+        # stated in the final message anyway, leaves withheld; a passed one leaves as is.
+        host = self.host()
+        handle, field, value = self.record(self.in_process(host))
+        cite = [{"l1_handle": handle, "field_path": field}]
+        # The host submits a reply the session never submitted (AL-02, GP-08, PS-10 on
+        # rank3) to the session's own gate: kept only as that gate decides, on the
+        # evidence that session read, never past it.
+        # ``end_at_gate``: the session ends at an answered decision (``GateEnd``), its
+        # reply rendered from that decision; else the agent's final message is screened.
+        for name, submitted, stated, kept, read in (
+                ("refused, restated", [_wrong(value)] * 2, _wrong(value), False, True),
+                ("passed", [value], value, True, True),
+                ("never submitted, host passes it", [], value, True, True),
+                ("never submitted, host refuses it", [], _wrong(value), False, True),
+                ("never submitted, never read", [], value, False, False)):
+            with self.subTest(name, end_at_gate=end):
+                final = fx.final_text({
+                    "format": sc.ANSWER_FORMAT, "answerability": "answerable",
+                    "text": "The record states it.", "gaps": [],
+                    "values": [{"name": "stated", "value": stated, "citations": cite}]})
+
+                def spawn(argv, cwd, env, timeout, submitted=submitted, final=final,
+                          read=read):
+                    server = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text(
+                        encoding="utf-8"))["mcpServers"]["plx"]
+                    client = _Client(server, env)
+                    try:
+                        if read:
+                            client.call("plx.find",
+                                        {"query": self.item["root"]["identifier"]})
+                            client.call("plx.read", {"citation": handle})
+                        for said in submitted:
+                            client.call("plx.case_get", {"answer": {
+                                "claims": [self.claim(handle, field, said)]}})
+                    finally:
+                        client.close()
+                    from evals.tests.test_runner import _stream
+                    return 0, _stream(final, client.calls)
+
+                transcript = runner.record(
+                    self.item, runner.ClaudeCodeAgent(spawn=spawn, max_turns=8,
+                                                      end_at_gate=end),
+                    self.host(), evidence_label="injected-transport",
+                    run_pin=self.pin_for(self.item))
+                stated_value = transcript["answer"]["values"][0]
+                reply = transcript["agent"]["final_reply"]
+                record = transcript["agent"]["answer_gate"]
+                # The host submits whenever no decision of the session passed a claim.
+                self.assertEqual(record["host_submitted"], value not in submitted)
+                if value not in submitted:
+                    host_event = transcript["events"][-1]
+                    self.assertEqual((host_event["name"], host_event["submitted_by"]),
+                                     ("plx.case_get", "host"))
+                    self.assertEqual(record["final"] == "answered", kept)
+                if kept and not submitted:
+                    self.assertEqual((stated_value["value"], reply["withheld"]), (value, []))
+                elif kept:
+                    if end:   # the message written after the decision is never read
+                        self.assertEqual(transcript["usage"]["subtype"], "ended_at_gate")
+                        self.assertNotEqual(transcript["final_text"], final)
+                    else:
+                        self.assertEqual(transcript["final_text"], final)
+                    self.assertEqual((stated_value["value"], stated_value["citations"]),
+                                     (value, cite))
+                    self.assertFalse(reply["rewritten"])
+                else:
+                    self.assertEqual((reply["gate"], reply["withheld"]),
+                                     ("abstained" if submitted else "repair", ["stated"]))
+                    self.assertIsNone(stated_value["value"])
+                    if not submitted:
+                        continue
+                    self.assertIsNone(stated_value["value"])
+                    self.assertNotIn(_wrong(value), transcript["final_text"])
+                    self.assertEqual(reply["agent_final_text"], final)
+                    # Its plain prose states nothing unbacked and stays: partial, not blocked.
+                    self.assertEqual(transcript["answer"]["answerability"], "partial")
+                    self.assertIn("The record states it.", transcript["answer"]["text"])
+                    score = sc.score(self.item, transcript)
+                    self.assertNotIn("unsupported_assertion", score["codes"])
+                    self.assertFalse(sc.confident_unsupported(score))
+
+
+class OneGateTests(_OneGateBase):
     def test_the_real_agent_and_the_ask_loop_give_the_same_gated_answer(self):
         host = self.host()
         handle, field, value = self.record(self.in_process(host))
@@ -249,90 +381,6 @@ class OneGateTests(unittest.TestCase):
             "repaired": True, "host_submitted": False})
         self.assertNotIn(handle, sc.canonical(transcript["agent"]["answer_gate"]))
 
-    def test_the_scored_reply_holds_only_what_the_session_gate_passed(self):
-        # The real stdio host behind the tool gate: a value the gate refused (twice),
-        # stated in the final message anyway, leaves withheld; a passed one leaves as is.
-        host = self.host()
-        handle, field, value = self.record(self.in_process(host))
-        cite = [{"l1_handle": handle, "field_path": field}]
-        # The host submits a reply the session never submitted (AL-02, GP-08, PS-10 on
-        # rank3) to the session's own gate: kept only as that gate decides, on the
-        # evidence that session read, never past it.
-        # ``end_at_gate``: the session ends at an answered decision (``GateEnd``), its
-        # reply rendered from that decision; else the agent's final message is screened.
-        for end, (name, submitted, stated, kept, read) in [(end, case) for end in (False, True)
-                                                           for case in (
-                ("refused, restated", [_wrong(value)] * 2, _wrong(value), False, True),
-                ("passed", [value], value, True, True),
-                ("never submitted, host passes it", [], value, True, True),
-                ("never submitted, host refuses it", [], _wrong(value), False, True),
-                ("never submitted, never read", [], value, False, False))]:
-            with self.subTest(name, end_at_gate=end):
-                final = fx.final_text({
-                    "format": sc.ANSWER_FORMAT, "answerability": "answerable",
-                    "text": "The record states it.", "gaps": [],
-                    "values": [{"name": "stated", "value": stated, "citations": cite}]})
-
-                def spawn(argv, cwd, env, timeout, submitted=submitted, final=final,
-                          read=read):
-                    server = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text(
-                        encoding="utf-8"))["mcpServers"]["plx"]
-                    client = _Client(server, env)
-                    try:
-                        if read:
-                            client.call("plx.find",
-                                        {"query": self.item["root"]["identifier"]})
-                            client.call("plx.read", {"citation": handle})
-                        for said in submitted:
-                            client.call("plx.case_get", {"answer": {
-                                "claims": [self.claim(handle, field, said)]}})
-                    finally:
-                        client.close()
-                    from evals.tests.test_runner import _stream
-                    return 0, _stream(final, client.calls)
-
-                transcript = runner.record(
-                    self.item, runner.ClaudeCodeAgent(spawn=spawn, max_turns=8,
-                                                      end_at_gate=end),
-                    self.host(), evidence_label="injected-transport",
-                    run_pin=self.pin_for(self.item))
-                stated_value = transcript["answer"]["values"][0]
-                reply = transcript["agent"]["final_reply"]
-                record = transcript["agent"]["answer_gate"]
-                # The host submits whenever no decision of the session passed a claim.
-                self.assertEqual(record["host_submitted"], value not in submitted)
-                if value not in submitted:
-                    host_event = transcript["events"][-1]
-                    self.assertEqual((host_event["name"], host_event["submitted_by"]),
-                                     ("plx.case_get", "host"))
-                    self.assertEqual(record["final"] == "answered", kept)
-                if kept and not submitted:
-                    self.assertEqual((stated_value["value"], reply["withheld"]), (value, []))
-                elif kept:
-                    if end:   # the message written after the decision is never read
-                        self.assertEqual(transcript["usage"]["subtype"], "ended_at_gate")
-                        self.assertNotEqual(transcript["final_text"], final)
-                    else:
-                        self.assertEqual(transcript["final_text"], final)
-                    self.assertEqual((stated_value["value"], stated_value["citations"]),
-                                     (value, cite))
-                    self.assertFalse(reply["rewritten"])
-                else:
-                    self.assertEqual((reply["gate"], reply["withheld"]),
-                                     ("abstained" if submitted else "repair", ["stated"]))
-                    self.assertIsNone(stated_value["value"])
-                    if not submitted:
-                        continue
-                    self.assertIsNone(stated_value["value"])
-                    self.assertNotIn(_wrong(value), transcript["final_text"])
-                    self.assertEqual(reply["agent_final_text"], final)
-                    # Its plain prose states nothing unbacked and stays: partial, not blocked.
-                    self.assertEqual(transcript["answer"]["answerability"], "partial")
-                    self.assertIn("The record states it.", transcript["answer"]["text"])
-                    score = sc.score(self.item, transcript)
-                    self.assertNotIn("unsupported_assertion", score["codes"])
-                    self.assertFalse(sc.confident_unsupported(score))
-
     def test_an_identifier_the_question_gives_needs_no_citation_and_nothing_else_passes(self):
         # Live-ops dev run: "when did order 1000088999 ship" -> the reply's one sentence
         # "Sales order 1000088999 shipped on ..." was dropped: the gate never saw the
@@ -367,6 +415,18 @@ class OneGateTests(unittest.TestCase):
             "claims": [self.claim(handle, field, value)], "question": 7}})
         self.assertTrue(is_error or "answer_invalid" in json.dumps(result), result)
 
+
+class OneGateScoredReplyFastTests(_OneGateBase):
+    def test_the_scored_reply_holds_only_what_the_session_gate_passed_without_end_at_gate(self):
+        self._assert_scored_reply(end=False)
+
+
+class OneGateScoredReplyEndTests(_OneGateBase):
+    def test_the_scored_reply_holds_only_what_the_session_gate_passed_with_end_at_gate(self):
+        self._assert_scored_reply(end=True)
+
+
+class OneGateSessionPrefetchTests(_OneGateBase):
     def test_written_once_with_aliases_renders_only_what_the_gate_passed(self):
         # Write once: the agent reads and cites short handle aliases, submits named value
         # claims to the gate once and ends with a verdict line and a block with no values;
@@ -555,49 +615,6 @@ class OneGateTests(unittest.TestCase):
         score = sc.score(self.item, transcript)
         self.assertNotIn("unsupported_assertion", score["codes"])
 
-    def gated_session(self, seen, *, connect_first=False):
-        """An injected Claude Code: reads its task (``feed``), connects, cites the first
-        read's alias for ``seen["claim"]`` and records the gate's outcome. ``connect_first``:
-        it connects before its task is in (as Claude Code starts its MCP servers)."""
-        from operating import agent_session
-
-        def spawn(argv, cwd, env, timeout, *, feed=None, stop=None):
-            server = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text(
-                encoding="utf-8"))["mcpServers"]["plx"]
-            client = _Client(server, env) if connect_first else None
-            task = json.loads(feed())["message"]["content"]
-            client = client or _Client(server, env)
-            try:
-                shown = task.split(agent_session.PREFETCH_HEADING, 1)[1]
-                found = json.loads(shown.split(" returned:\n", 1)[1].split("\n\n", 1)[0])
-                alias = _at(found, seen["path"])
-                _handle, field, value = seen["claim"]
-                seen.setdefault("gates", []).append(_plain(client.call("plx.case_get", {
-                    "answer": {"claims": [{
-                        "text": "The record states the value.", "citations": [alias],
-                        "value_claims": [{"name": "stated", "value": value,
-                                          "citation": alias, "field": field}]}],
-                        "text": f"The record states {value}."}})[0])["outcome"])
-            finally:
-                client.close()
-            from evals.tests.test_runner import _stream
-            lines = []
-            for line in _stream("Written after the decision.", client.calls).splitlines():
-                lines.append(line)
-                if stop(line):
-                    break
-            return 0, "\n".join(lines)
-        spawn.feeds = spawn.stops = True
-        return spawn
-
-    def prepared(self, host):
-        server = self.in_process(host)
-        handle, field, value = self.record(server)
-        query = {"query": self.item["root"]["identifier"]}
-        full, _ = agent_loop._Session(self.in_process(host)).call("plx.find", query)
-        return {"claim": (handle, field, value), "path": _path_of(full, handle),
-                "query": query}
-
     def test_a_source_the_task_names_is_read_in_the_session_so_a_claim_on_it_passes(self):
         # The app's pre-read brief names sources the API read for the reader before the
         # session (``operator_api.preread``): the agent may cite one straight from the
@@ -710,6 +727,8 @@ class OneGateTests(unittest.TestCase):
         gates = [e for e in ran.events if e.get("name") == agent_session.ANSWER_GATE_TOOL]
         self.assertEqual(len(gates), 2)
 
+
+class OneGateHostsAndClaimsTests(_OneGateBase):
     def test_a_read_a_helper_host_serves_is_the_sessions_evidence_at_its_gate(self):
         # Two calls at once: the session's own host takes the first, a helper host (the
         # same reader, its own process) the read; the helper's read reaches the session's
@@ -832,6 +851,8 @@ class OneGateTests(unittest.TestCase):
         self.assertEqual(len(spares._held), 2)
         self.assertTrue(all(s.child.poll() is None for s in spares._held.values()))
 
+
+class OneGateClaimsTests(_OneGateBase):
     def test_every_answer_path_gives_the_reply_of_the_one_final_reply_function(self):
         # The same answer through the MCP host's answer mode, the eval's scored reply and
         # the Ask loop: each reply is ``answer_gate.final_reply`` of it, so the scorer

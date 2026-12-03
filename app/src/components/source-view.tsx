@@ -1152,9 +1152,14 @@ export function SourceDocument({
   const rest = erpSplit ? [] : lead.length > 0 ? more : more.slice(12);
   const erpRawFields = erpSplit ? erpSplit.raw : [];
   const read = view.as_of ? formatDateTime(view.as_of) : "";
-  // a message's Outlook link is per mailbox: the server gives it only through the reader's own
-  // copy, so the stored link of another person's copy (in its fields) is never used here
-  const extUrl = safeHref(view.external_url) ?? (view.handle.startsWith("graph-mail://") ? null : externalMessageUrl(view.fields, openUrl));
+  // Respect the server's link honesty: when opens_copy is true or external_url is explicitly null,
+  // never resurrect a dead/access-denied Teams or mailbox link from raw fields or openUrl.
+  const noExternalLink = view.opens_copy === true || view.external_url === null;
+  const extUrl =
+    safeHref(view.external_url) ??
+    (noExternalLink || view.handle.startsWith("graph-mail://")
+      ? null
+      : externalMessageUrl(view.fields, openUrl));
   const extLabel = externalLinkLabel(view.system, extUrl, view.external_label);
   const workbenchHref = !message ? exactRecordHref(view.handle, identity) : null;
   const copyRefValue = identity.docRef ?? identity.partyCode ?? null;

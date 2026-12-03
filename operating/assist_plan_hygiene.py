@@ -539,6 +539,167 @@ def _as_dt(val: Any) -> Optional[dt.datetime]:
     return None
 
 
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_FYI_LINK_SUMMARY_RE = re.compile(
+    r"\basks?\s+(?:you|[A-Z][a-z]+)\s+to\s+"
+    r"(?:go\s+through|read|check\s+out|look\s+at|take\s+a\s+look\s+at|browse)\s+"
+    r"(?:the\s+|these\s+|some\s+|a\s+few\s+|two\s+|three\s+|four\s+|five\s+|\d+\s+)?"
+    r"(?:[a-z0-9-]+\s+){0,3}(?:links?|articles?|posts?|videos?|blogs?|docs?|guides?|resources?|reads?)\b",
+    re.IGNORECASE,
+)
+_PASSIVE_LINK_MSG_RE = re.compile(
+    r"^(?:(?:hi|hello|hey|dear)\s+[a-z][a-z.'-]*[,!:\s]+)?"
+    r"(?:(?:please|kindly)\s+)?"
+    r"(?:go\s+through\s+(?:these|this|the\s+links?)|"
+    r"check\s+(?:these|this)\s+out|"
+    r"check\s+out\s+(?:these|this)(?:\s+(?:links?|articles?|posts?|guides?|resources?))?|"
+    r"(?:take|have)\s+a\s+look\s+at\s+(?:these|this)(?:\s+(?:links?|articles?|posts?|guides?|resources?))?|"
+    r"fyi(?:\s+only)?|"
+    r"for\s+your\s+(?:reading|info|information|reference)|"
+    r"(?:worth\s+a\s+read|good\s+read|interesting\s+read)|"
+    r"thought\s+you\s+might\s+(?:find\s+this\s+interesting|like\s+this))"
+    r"(?:\s+(?:when\s+you\s+(?:get|have)\s+a\s+chance|links?|articles?|docs?))?[.!\s]*$",
+    re.IGNORECASE,
+)
+_VAGUE_CASUAL_PING_RE = re.compile(
+    r"^(?:(?:hi|hello|hey)\s+[a-z][a-z.'-]*[,!:\s]+)?"
+    r"(?:how(?:'s|\u2019s|\s+is)\s+it\s+(?:looking|going)|"
+    r"how\s+are\s+(?:things|you)(?:\s+looking|\s+going)?|"
+    r"(?:just\s+)?checking\s+in|"
+    r"any\s+updates?|"
+    r"status|ping|bump|"
+    r"(?:are\s+)?you\s+around|"
+    r"got\s+a\s+(?:sec|second|min|minute)|"
+    r"free\s+to\s+(?:chat|talk)|"
+    r"quick\s+chat|"
+    r"thoughts)"
+    r"[.?!\s]*$",
+    re.IGNORECASE,
+)
+_ATTACHMENT_CUE_RE = re.compile(
+    r"\b(?:attached|attachment|attachments|enclosed|artwork|proof|proofs|wire\s+form|"
+    r"spec\s+sheet|pdf|docx|xlsx|pptx|spreadsheet|file\s+attached)\b",
+    re.IGNORECASE,
+)
+_ACTIONABLE_BUSINESS_CUE_RE = re.compile(
+    r"(?:\b(?:po|so|or|qt|in|bc|ao|task|sr|lot|batch|inv|rfq)[\s#_-]*\d{2,}"
+    r"|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b(?:by|before)\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?\b"
+    r"|\b(?:approve|approval|approved|sign|signature|sign-?off|confirm|confirmation|"
+    r"review|feedback|spec|specs|sop|sops|quote|pricing|price|"
+    r"invoice|invoices|payment|pay|paid|ship|shipping|shipment|customs|eta|purchase\s+order|"
+    r"sales\s+order|batch|batches|formula|sample|samples|nda|contract|agreement|deadline|"
+    r"due\s+(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|by)|"
+    r"by\s+(?:today|tomorrow|noon|eod|end\s+of\s+day|monday|tuesday|wednesday|thursday|friday)|"
+    r"asap|urgent|release|commit|repost|budget|refund|credit|inventory|recall|hold|coa|"
+    r"certificate|audit|delivery|deliver|pickup|truck|freight|reschedule|invite|access|"
+    r"locked|production|filling|shippers?|packaging)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_low_signal_fyi_or_casual_ping(item: Any) -> bool:
+    """True for non-actionable passive FYI reading/link drops (e.g. 'Kindly go through these'
+    + URLs with no attachments, records, approval, review/feedback, or deadline) and
+    ultra-vague internal chat check-in pings (e.g. 'How's it looking' with no business record,
+    deadline, or structured decision).
+
+    Conservative by design: never drops items with a due date, structured decision points,
+    attachments/records, external emails, urgent call requests, or explicit review/approval/
+    quote/order/shipment/deadline cues."""
+    if isinstance(item, Mapping):
+        channel = str(item.get("channel") or "").strip().lower()
+        title = str(item.get("title") or "").strip()
+        subject = str(item.get("subject") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        ask = str(item.get("ask") or "").strip()
+        note = str(item.get("note") or "").strip()
+        message = str(item.get("message") or "").strip()
+        due_at = item.get("due_at")
+        decisions = item.get("decisions") or ()
+        options = item.get("options") or ()
+        todos = item.get("todos") or ()
+        prepared_docs = item.get("prepared_documents") or ()
+        links = item.get("links") or ()
+        sources_detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
+    else:
+        channel = str(getattr(item, "channel", "") or "").strip().lower()
+        title = str(getattr(item, "title", "") or "").strip()
+        subject = str(getattr(item, "subject", "") or "").strip()
+        summary = str(getattr(item, "summary", "") or "").strip()
+        ask = str(getattr(item, "ask", "") or "").strip()
+        note = str(getattr(item, "note", "") or "").strip()
+        message = str(getattr(item, "message", "") or "").strip()
+        due_at = getattr(item, "due_at", None)
+        decisions = getattr(item, "decisions", ()) or ()
+        options = getattr(item, "options", ()) or ()
+        todos = getattr(item, "todos", ()) or ()
+        prepared_docs = getattr(item, "prepared_documents", ()) or ()
+        links = getattr(item, "links", ()) or ()
+        sources_detail = getattr(item, "sources_detail", None)
+        if not isinstance(sources_detail, Mapping):
+            sources_detail = {}
+
+    if due_at:
+        return False
+    if decisions or todos:
+        return False
+
+    has_attachments_or_records = bool(
+        prepared_docs
+        or sources_detail.get("attachments")
+        or sources_detail.get("records")
+        or any(
+            isinstance(lk, Mapping) and str(lk.get("href") or "").startswith("/")
+            for lk in links
+        )
+    )
+
+    # Strip synthetic stub-downgrade prefix ("Confirm before sending: ...") so the word
+    # "Confirm" added by downgrade_stub_draft never disguises a vague casual ping as a
+    # genuine confirmation request.
+    ask_for_cues = re.sub(r"^confirm\s+before\s+sending\s*:\s*", "", ask, flags=re.IGNORECASE).strip()
+    combined = " ".join(x for x in (title, subject, summary, note, ask_for_cues, message[:600]) if x)
+    if not combined:
+        return False
+    # Never filter anything referencing a real business record, order, PO, invoice, approval, review, or deadline.
+    if _ACTIONABLE_BUSINESS_CUE_RE.search(combined):
+        return False
+    if has_attachments_or_records or _ATTACHMENT_CUE_RE.search(combined):
+        return False
+
+    # 1. Passive FYI reading/link drops (e.g. "Kindly go through these" + URLs,
+    #    "X asks you to go through three ... links").
+    msg_no_urls = re.sub(r"\s+", " ", _URL_RE.sub(" ", message)).strip()
+    non_url_lines = [
+        ln.strip() for ln in message.splitlines()
+        if ln.strip() and not _URL_RE.fullmatch(ln.strip())
+    ]
+    short_msg = " ".join(non_url_lines).strip() if non_url_lines else msg_no_urls
+    if _FYI_LINK_SUMMARY_RE.search(f"{title} {summary} {ask_for_cues} {subject}") and "?" not in msg_no_urls:
+        return True
+    if bool(_URL_RE.search(message)) and short_msg and len(short_msg.split()) <= 20 and "?" not in short_msg:
+        if _PASSIVE_LINK_MSG_RE.match(short_msg):
+            return True
+        if non_url_lines and _PASSIVE_LINK_MSG_RE.match(non_url_lines[-1]):
+            # Multi-line link share whose only prose line is a passive reading cue
+            prose_words = sum(len(re.findall(r"[A-Za-z]+", _URL_RE.sub(" ", ln))) for ln in non_url_lines)
+            if prose_words <= 14:
+                return True
+
+    # 2. Ultra-vague internal chat check-in pings (e.g. "How's it looking", "checking in")
+    #    restricted strictly to internal chat (never external senders or real email threads)
+    #    and never dropping urgent call requests ("Call my cell").
+    side = str(sources_detail.get("side") or "").strip().lower()
+    is_internal_chat = channel in ("teams", "chat") and side not in ("customer", "supplier", "outside")
+    if is_internal_chat and not options:
+        candidate = short_msg or msg_no_urls
+        if candidate and len(candidate.split()) <= 6 and _VAGUE_CASUAL_PING_RE.match(candidate):
+            return True
+
+    return False
+
+
 def dedupe_list_items(
     items: Sequence[dict[str, Any]],
     *,

@@ -373,7 +373,8 @@ up AS (
       jsonb_build_object('readings', s.readings, 'records', coalesce(rec.records, '[]')),
       b.said_at, {_mseal('b.summary', 'title', row)}, {_mseal('b.act', 'detail', row)},
       CASE WHEN b.act_class = 'do' THEN CASE WHEN cardinality(b.records) > 0
-           THEN 'system_write' ELSE 'ask_person' END ELSE CASE b.act_class {acts} END END,
+           THEN 'system_write' ELSE 'ask_person' END
+           ELSE COALESCE(CASE b.act_class {acts} END, 'reply') END,
       -- a stated due date is due by the end of that business day; a date earlier than the
       -- message itself (a day of grace for the time zone) is history, not a due date; none
       -- stated, none stored (12-02 walk: a stored "said_at + 1 day" read "Overdue 6 d" on an
@@ -391,6 +392,7 @@ up AS (
       title = CASE WHEN EXCLUDED.basis_at > m.basis_at THEN EXCLUDED.title ELSE m.title END,
       detail = CASE WHEN EXCLUDED.basis_at > m.basis_at THEN EXCLUDED.detail ELSE m.detail END,
       next_act = CASE WHEN EXCLUDED.basis_at > m.basis_at THEN EXCLUDED.next_act
+                 WHEN COALESCE(NULLIF(btrim(m.next_act), ''), 'nothing') = 'nothing' THEN EXCLUDED.next_act
                  ELSE m.next_act END,
       due_at = CASE WHEN EXCLUDED.basis_at > m.basis_at THEN EXCLUDED.due_at ELSE m.due_at END,
       counterpart = EXCLUDED.counterpart, counterpart_party = EXCLUDED.counterpart_party,
@@ -406,6 +408,9 @@ up AS (
   WHERE m.sources IS DISTINCT FROM EXCLUDED.sources OR m.basis_at < EXCLUDED.basis_at
      OR m.audiences IS DISTINCT FROM EXCLUDED.audiences
      OR m.markings IS DISTINCT FROM EXCLUDED.markings
+     OR (m.state IN ('open', 'unverified')
+         AND COALESCE(NULLIF(btrim(m.next_act), ''), 'nothing') = 'nothing'
+         AND EXCLUDED.next_act <> 'nothing')
   RETURNING m.matter_id, m.basis_at, (xmax = 0) AS fresh),
 logged AS (
   INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)

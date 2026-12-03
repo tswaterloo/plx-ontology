@@ -65,8 +65,17 @@ CATALOG_SECONDS = 3600     # a reader's tool catalog is listed again after this
 # A reader's spare host is started again at most this often by a warm-up (``prewarm``);
 # a spare is kept agent_session.SPARE_SECONDS, so a warm-up just before it expires renews it.
 PREWARM_SECONDS = 240.0
+SIMPLE_ASK_ENV = "PLX_ASK_SIMPLE"
 _PREWARMED: dict[str, float] = {}
 _PREWARMED_LOCK = threading.Lock()
+
+
+def _simple_ask_active(environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether Simple Ask (``plx.agent.ask``) is active (the default/live Ask path).
+    Only an explicit falsy ``PLX_ASK_SIMPLE`` (``0``, ``false``, ``no``, ``off``) opts
+    back into eager ``plx.agent.investigate`` MCP host prewarming."""
+    raw = (environ.get(SIMPLE_ASK_ENV) or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 class ReaderRefused(LookupError):
@@ -268,9 +277,14 @@ class AgentAsk:
         their tool catalog (``_Catalogued``, kept an hour) and start their spare host
         (``agent_session.HostSpares``: past its imports, grant and store generation, its
         search models and file indexes loading), so the session that follows takes it.
-        At most once per reader per ``PREWARM_SECONDS``; False when nothing was started
-        (a reader with no employee identity, or warmed recently). Never raises."""
+        Skipped when Simple Ask is active (the live default, routing Asks to
+        ``plx.agent.ask`` via ``simple_ask.ready``) so idle ~300 MB ``plx.agent.investigate``
+        MCP hosts are not spawned; lazy on-demand boot via ``host_for``/``read_source`` stays
+        intact. At most once per reader per ``PREWARM_SECONDS``; False when nothing was
+        started (Simple Ask active, no employee identity, or warmed recently). Never raises."""
         if self._host_for is not None or self._agent_for is not None:
+            return False
+        if _simple_ask_active():
             return False
         try:
             key = ticket_claims(session)["entraObjectId"]

@@ -30,6 +30,8 @@ from operating.crypto import app_seal
 
 SCHEMA = "assist"
 THIN = 30                  # the person's own precedents below which colleagues' are added (spec 2.5)
+HNSW_CANDIDATES = 1000     # HNSW top-K vector candidates scanned per ask via precedent_vectors_hnsw
+SMALL_HISTORY = 200        # own histories <= this backfill any own row outside global HNSW top-K
 SYSTEMS = ("sage", "sharepoint", "planner", "filemaker")
 
 def _sends_sql() -> str:
@@ -258,32 +260,67 @@ def embed(pg: Any, embedder: Any, model: str, *, batch: int = 64) -> int:
 
 
 def _nearest_sql() -> str:
-    """The nearest precedents (their texts opened in the statement: ``app_seal.relation``)."""
+    """The nearest precedents via ``assist.precedent_vectors_hnsw`` (their texts opened in the
+    statement: ``app_seal.relation``).
+
+    ``cand`` uses pgvector's ``precedent_vectors_hnsw`` index with
+    ``ORDER BY pv.embedding <=> r.q LIMIT %(k)s`` under ``hnsw.iterative_scan = relaxed_order``
+    (set in-statement so callers keep a single round-trip). Same-party own precedents are always
+    included regardless of cosine distance, and small histories (<= ``SMALL_HISTORY``) backfill
+    any own rows outside the global candidate window so thin/small histories keep full recall."""
     prec = app_seal.relation("assist.precedents")
+    same_cond = (
+        "((r.party IS NOT NULL AND p.counterpart_party = r.party) "
+        "OR (r.party IS NULL AND r.cp <> '' AND p.counterpart = r.cp))"
+    )
+    not_same_cond = f"NOT coalesce({same_cond}, false)"
     return f"""
-WITH req AS (
-  SELECT * FROM unnest(%(rid)s::text[], %(person)s::text[], %(role)s::text[], %(basis)s::timestamptz[],
-                       %(q)s::text[], %(party)s::text[], %(cp)s::text[])
+WITH cfg AS MATERIALIZED (
+  SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true) AS _),
+req AS (
+  SELECT rid, person, role, basis, q::halfvec AS q, party, cp
+  FROM unnest(%(rid)s::text[], %(person)s::text[], %(role)s::text[], %(basis)s::timestamptz[],
+              %(q)s::text[], %(party)s::text[], %(cp)s::text[])
        AS r(rid, person, role, basis, q, party, cp))
-SELECT r.rid, u.* FROM req r CROSS JOIN LATERAL (
-  WITH mine AS (
-    SELECT p.*, pv.embedding <=> r.q::halfvec AS d
-    FROM {prec} p
-    JOIN {SCHEMA}.precedent_vectors pv ON pv.situation_sha = p.situation_sha AND pv.embed_model = %(m)s
+SELECT r.rid, u.* FROM cfg, req r CROSS JOIN LATERAL (
+  WITH own_count AS MATERIALIZED (
+    SELECT count(*) AS n
+    FROM {SCHEMA}.precedents p
     WHERE p.person = r.person AND p.at < r.basis),
-  ranked AS (
-    SELECT mine.*, 'own' AS why,
-           (r.party IS NOT NULL AND counterpart_party = r.party)
-           OR (r.party IS NULL AND counterpart <> '' AND counterpart = r.cp) AS same
-    FROM mine),
-  pool AS (
-    SELECT p.*, pv.embedding <=> r.q::halfvec AS d, 'colleague' AS why, false AS same
+  cand AS MATERIALIZED (
+    SELECT pv.situation_sha, pv.embedding <=> r.q AS d
+    FROM {SCHEMA}.precedent_vectors pv
+    WHERE pv.embed_model = %(m)s
+      AND ((SELECT n FROM own_count) > 0 OR r.role <> '')
+    ORDER BY pv.embedding <=> r.q
+    LIMIT %(k)s),
+  same_party AS (
+    SELECT p.*, pv.embedding <=> r.q AS d, 'own' AS why, true AS same
     FROM {prec} p
     JOIN {SCHEMA}.precedent_vectors pv ON pv.situation_sha = p.situation_sha AND pv.embed_model = %(m)s
+    WHERE (r.party IS NOT NULL OR r.cp <> '')
+      AND p.person = r.person AND p.at < r.basis AND {same_cond}),
+  mine_sim AS (
+    SELECT p.*, c.d, 'own' AS why, false AS same
+    FROM cand c
+    JOIN {prec} p ON p.situation_sha = c.situation_sha
+    WHERE p.person = r.person AND p.at < r.basis AND {not_same_cond}),
+  mine_small AS (
+    SELECT p.*, pv.embedding <=> r.q AS d, 'own' AS why, false AS same
+    FROM {prec} p
+    JOIN {SCHEMA}.precedent_vectors pv ON pv.situation_sha = p.situation_sha AND pv.embed_model = %(m)s
+    WHERE (SELECT n FROM own_count) <= {SMALL_HISTORY}
+      AND p.person = r.person AND p.at < r.basis AND {not_same_cond}
+      AND NOT EXISTS (SELECT 1 FROM cand c WHERE c.situation_sha = p.situation_sha)),
+  pool AS (
+    SELECT p.*, c.d, 'colleague' AS why, false AS same
+    FROM cand c
+    JOIN {prec} p ON p.situation_sha = c.situation_sha
     WHERE p.role = r.role AND r.role <> '' AND p.person <> r.person AND p.at < r.basis
-      AND (SELECT count(*) FROM mine) < {THIN})
+      AND (SELECT n FROM own_count) < {THIN})
   SELECT x.*, row_number() OVER (ORDER BY (x.why = 'own') DESC, x.same DESC, x.d, x.at DESC) AS rn
-  FROM (SELECT * FROM ranked UNION ALL SELECT * FROM pool) x) u
+  FROM (SELECT * FROM same_party UNION ALL SELECT * FROM mine_sim
+        UNION ALL SELECT * FROM mine_small UNION ALL SELECT * FROM pool) x) u
 ORDER BY r.rid, u.rn"""
 
 
@@ -291,13 +328,15 @@ def _vec(vector: Sequence[float]) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in vector) + "]"
 
 
-def nearest_many(pg: Any, asks: Sequence[Mapping[str, Any]], *, model: str
+def nearest_many(pg: Any, asks: Sequence[Mapping[str, Any]], *, model: str,
+                 candidate_limit: int = HNSW_CANDIDATES
                  ) -> dict[str, tuple[list[dict[str, Any]], int]]:
     """For a batch of matters, ONE statement (a LATERAL per ask): ``asks`` are ``{id, person, role,
     basis_at, vector, party?, counterpart?}``; returns ``{id: (every precedent of that person
     dated before that basis, same-party cases first then by similarity, colleagues' after when
     the person's own are thin; the person's own total)}``. An ask with nothing to show maps to
-    ([], total): every id asked is answered. No limit (the plan prompt cuts by the model window)."""
+    ([], total): every id asked is answered. Candidate retrieval scans
+    ``assist.precedent_vectors_hnsw`` up to ``candidate_limit``."""
     if not asks:
         return {}
     ids = [str(a["id"]) for a in asks]
@@ -307,7 +346,7 @@ def nearest_many(pg: Any, asks: Sequence[Mapping[str, Any]], *, model: str
         "rid": ids, "person": [a["person"] for a in asks], "role": [a.get("role") or "" for a in asks],
         "basis": [a["basis_at"] for a in asks], "q": [_vec(a["vector"]) for a in asks],
         "party": [a.get("party") for a in asks], "cp": [a.get("counterpart") or "" for a in asks],
-        "m": model})
+        "m": model, "k": max(1, int(candidate_limit))})
     cols = [d.name for d in cur.description]
     out: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}
     for r in cur.fetchall():

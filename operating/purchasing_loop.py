@@ -785,9 +785,16 @@ def lifecycle_steps(*, po_cite: EvidenceCitation, order_date: Optional[date], st
         "record" if receipts else None, tuple(receipts)))
     found = by.get("invoiced", [])
     if invoices:
+        paid_tags = [str(c.snippet or "") for c in invoices if c.snippet]
+        all_paid = len(paid_tags) == len(invoices) and all("paid in full" in t for t in paid_tags)
+        any_open = any(("open," in t or "unpaid" in t) for t in paid_tags)
+        pay_note = (
+            " (paid in full)" if all_paid
+            else (" (open balance due)" if any_open else "")
+        )
         steps.append(LifecycleStep(
             "invoiced", "recorded", max((c.date for c in invoices if c.date), default=None),
-            f"{len(invoices)} supplier invoice(s) in AP", "record", tuple(invoices)))
+            f"{len(invoices)} supplier invoice(s) in AP{pay_note}", "record", tuple(invoices)))
     elif found:
         nums = sorted({e.invoice_number for e in found if e.invoice_number})
         steps.append(LifecycleStep(
@@ -1129,12 +1136,40 @@ def evaluate_po_lifecycle(
             f"of {_clean_text(inv.get('document_date'))}" if inv.get("document_date") else "(no number)")
         inv_day = _parse_date(inv.get("document_date"))
         invoice_numbers.append(inv_no)
+        orig_amt = inv.get("original_amount")
+        orig_dec = _parse_decimal(orig_amt)
+        orig_ccy = _clean_text(inv.get("original_amount_currency") or inv.get("amount_due_currency"))
+        amt_due = _parse_decimal(inv.get("amount_due"))
+        paid_flag = inv.get("paid")
+        due_day = _parse_date(inv.get("due_date"))
+        snip_parts: list[str] = []
+        if orig_amt is not None:
+            snip_parts.append(f"amount={orig_amt}" + (f" {orig_ccy}" if orig_ccy else ""))
+        if paid_flag is True or (
+            paid_flag is not False
+            and amt_due is not None and amt_due == Decimal("0")
+            and orig_dec is not None and orig_dec > Decimal("0")
+        ):
+            snip_parts.append("paid in full (amount_due=0)")
+        elif orig_dec is not None and orig_dec < Decimal("0") and amt_due is not None and amt_due == Decimal("0"):
+            snip_parts.append("credit applied (amount_due=0)")
+        elif amt_due is not None and amt_due > Decimal("0"):
+            due_ccy = _clean_text(inv.get("amount_due_currency") or orig_ccy)
+            due_str = f"open, {amt_due}" + (f" {due_ccy}" if due_ccy else "") + " due"
+            if due_day is not None:
+                due_str += f", due {due_day.isoformat()}"
+            snip_parts.append(due_str)
+        elif amt_due is not None and amt_due < Decimal("0"):
+            due_ccy = _clean_text(inv.get("amount_due_currency") or orig_ccy)
+            snip_parts.append(f"credit, {amt_due}" + (f" {due_ccy}" if due_ccy else ""))
+        elif paid_flag is False:
+            snip_parts.append("unpaid")
         ic = EvidenceCitation(
             kind="supplier_invoice",
             handle=_clean_text(inv.get("handle") or f"invoice:{inv_no}"),
             label=f"Supplier Invoice {inv_no}",
             date=inv_day.isoformat() if inv_day else None,
-            snippet=f"amount={inv.get('original_amount')}" if inv.get("original_amount") is not None else None,
+            snippet="; ".join(snip_parts) if snip_parts else None,
             system="bc" if inv.get("pilot") else "sage",
         )
         invoice_citations.append(ic)
@@ -1781,7 +1816,8 @@ def load_purchasing_loop_from_pg(
         "po_number = ANY(%s)", (po_handles, po_numbers))) if po_handles else []
     invoice_rows = _rows_as_dicts(pg.execute(
         f"SELECT handle, supplier, document_number, document_type, document_date, "
-        f"original_amount, po_number, pilot FROM {schema}.supplier_invoices WHERE "
+        f"due_date, original_amount, original_amount_currency, amount_due, "
+        f"amount_due_currency, paid, po_number, pilot FROM {schema}.supplier_invoices WHERE "
         "po_number = ANY(%s)", (po_numbers,))) if po_numbers else []
     event_rows, events_status = read_events(pg, schema, po_handles)
     return build_purchasing_loop(
@@ -1819,21 +1855,43 @@ def read_events(pg: Any, schema: str, po_handles: Sequence[str]
     return _rows_as_dicts(pg.execute(pe.events_sql(schema), {"po": list(po_handles)})), "ok"
 
 
+def _system_of_handle(handle: str, source_systems: Any = None) -> set[str]:
+    out = {s.strip().lower() for s in str(source_systems or "").split(",") if s.strip()}
+    h = str(handle or "").lower()
+    for pat, name in (("bc://", "bc"), ("sage.", "sage"), ("generated_purchase_order", "filemaker"),
+                      ("fm_", "filemaker"), ("app_purchase_order", "portal")):
+        if pat in h:
+            out.add(name)
+    return out
+
+
+def _matches_po_identity(row: Mapping[str, Any], *, handle: Optional[str] = None,
+                         supplier: Optional[str] = None, system: Optional[str] = None) -> bool:
+    h = str(row.get("handle") or row.get("po_handle") or "").strip()
+    if handle and h != handle.strip():
+        return False
+    if supplier:
+        sup, want = str(row.get("supplier") or "").strip().lower(), supplier.strip().lower()
+        if not sup or (want not in sup and sup not in want):
+            return False
+    if system:
+        want_sys = {s.strip().lower() for s in system.split(",") if s.strip()}
+        if want_sys and not (_system_of_handle(h, row.get("source_systems")) & want_sys):
+            return False
+    return True
+
+
 def load_lifecycle_from_pg(
-    pg: Any,
-    guarded_schema: str = "biz_sql",
-    *,
-    as_of: Optional[date] = None,
-    po_number: Optional[str] = None,
+    pg: Any, guarded_schema: str = "biz_sql", *, as_of: Optional[date] = None,
+    po_number: Optional[str] = None, handle: Optional[str] = None,
+    supplier: Optional[str] = None, system: Optional[str] = None,
 ) -> PurchasingLoopReport:
-    """Every PO still to follow (``LIFECYCLE_STATUSES``), or every PO carrying ``po_number``
-    (its digits, any status: the Portal, FileMaker, BC and Sage numbers alike), evaluated
-    with its receipts, AP invoices and the steps read from its mail, all through the reader's
-    guarded schema. Nothing is capped: the POs, their receipts, invoices and events are all
-    read (a page shows them in pages, every one reachable)."""
+    """Lifecycle read through the reader's guarded schema; optional ``handle``/``supplier``/``system``
+    narrow strictly to one canonical PO (fail closed)."""
     schema = validate_guarded_schema(guarded_schema)
     return _load_lifecycle(pg, schema, lambda handles: read_events(pg, schema, handles),
-                           as_of=as_of, po_number=po_number)
+                           as_of=as_of, po_number=po_number, handle=handle,
+                           supplier=supplier, system=system)
 
 
 LIFECYCLE_GROUPS: tuple[str, ...] = (
@@ -1896,6 +1954,9 @@ def _load_lifecycle(
     *,
     as_of: Optional[date],
     po_number: Optional[str],
+    handle: Optional[str] = None,
+    supplier: Optional[str] = None,
+    system: Optional[str] = None,
 ) -> PurchasingLoopReport:
     """The one lifecycle read over ``schema`` (validated by the caller), its events from
     ``events_of(po handles)``: the POs, their receipts, AP invoices and mail steps."""
@@ -1903,7 +1964,13 @@ def _load_lifecycle(
     today = business_today() if as_of is None else as_of
     cols = ("handle, po_number, supplier_po_number, supplier, supplier_handle, order_date, "
             "requested_date, promised_date, status, source_systems, pilot")
-    if po_number is not None:
+    if handle:
+        po_rows = _rows_as_dicts(pg.execute(
+            f"SELECT {cols} FROM {schema}.purchase_orders WHERE handle = %(h)s "
+            "AND pilot IS NOT TRUE", {"h": handle.strip()}))
+        po_rows = [r for r in po_rows if _matches_po_identity(
+            r, handle=handle, supplier=supplier, system=system)]
+    elif po_number is not None:
         want = digits(po_number)
         if len(want) < 1:
             return build_purchasing_loop(purchase_orders=(), as_of=today, total=0)
@@ -1917,14 +1984,18 @@ def _load_lifecycle(
             f"SELECT {cols} FROM {schema}.purchase_orders WHERE (po_number = ANY(%(n)s) OR "
             "supplier_po_number = ANY(%(n)s)) AND pilot IS NOT TRUE ORDER BY order_date DESC "
             "NULLS LAST, handle", {"n": spelled}))
-            if want in (digits(r.get("po_number")), digits(r.get("supplier_po_number")))
-            or typed.upper() in (str(r.get("po_number") or "").upper(),
-                                 str(r.get("supplier_po_number") or "").upper())]
+            if (want in (digits(r.get("po_number")), digits(r.get("supplier_po_number")))
+                or typed.upper() in (str(r.get("po_number") or "").upper(),
+                                     str(r.get("supplier_po_number") or "").upper()))
+            and _matches_po_identity(r, supplier=supplier, system=system)]
     else:
         po_rows = _rows_as_dicts(pg.execute(
             f"SELECT {cols} FROM {schema}.purchase_orders WHERE status = ANY(%(s)s) AND pilot IS "
             "NOT TRUE ORDER BY "
             "order_date DESC NULLS LAST, handle", {"s": list(LIFECYCLE_STATUSES)}))
+        if supplier or system:
+            po_rows = [r for r in po_rows if _matches_po_identity(
+                r, supplier=supplier, system=system)]
     _attach_supplier_emails(pg, schema, po_rows)
     _attach_supplier_party(pg, schema, po_rows)
     handles = [str(r["handle"]) for r in po_rows if r.get("handle")]
@@ -1944,7 +2015,8 @@ def _load_lifecycle(
         "po_number = ANY(%(n)s)", {"h": handles, "n": spelled})) if handles else []
     invoices = _rows_as_dicts(pg.execute(
         f"SELECT handle, supplier, supplier_handle, document_number, document_type, "
-        f"document_date, original_amount, po_number, pilot FROM {schema}.supplier_invoices "
+        f"document_date, due_date, original_amount, original_amount_currency, "
+        f"amount_due, amount_due_currency, paid, po_number, pilot FROM {schema}.supplier_invoices "
         "WHERE po_number = ANY(%(n)s) OR document_number = ANY(%(m)s)",
         {"n": spelled, "m": mailed})) if spelled or mailed else []
     return build_purchasing_loop(

@@ -7,7 +7,10 @@ export interface Inline {
   bold?: boolean;
 }
 
-export type Block = { kind: "p"; inlines: Inline[] } | { kind: "ul"; items: Inline[][] };
+export type Block =
+  | { kind: "p"; inlines: Inline[] }
+  | { kind: "ul"; items: Inline[][] }
+  | { kind: "code"; lang: string; code: string; closed: boolean };
 
 /** "a **b** c" -> [{a }, {b, bold}, { c}]; an unpaired ** is dropped, never shown. */
 export function inlines(text: string): Inline[] {
@@ -30,13 +33,17 @@ export function inlines(text: string): Inline[] {
 
 const BULLET = /^\s*(?:[-*•]|\d{1,2}[.)])\s+/;
 const HEADING = /^\s{0,3}#{1,6}\s+/;
+const FENCE_OPEN = /^\s*(`{3,})\s*([A-Za-z0-9_+-]*)\s*$/;
 
-/** Blank-line paragraphs and bullet lists; a "# heading" line reads as a bold paragraph. */
+/** Blank-line paragraphs, bullet lists, and fenced code/diagram blocks; a "# heading" line reads as a bold paragraph. */
 export function parseMarkdown(text: string | null | undefined): Block[] {
   if (!text) return [];
   const blocks: Block[] = [];
   let para: string[] = [];
   let list: Inline[][] | null = null;
+  let fenceLen = 0;
+  let fenceLang = "";
+  let fenceLines: string[] = [];
   const flushPara = () => {
     if (para.length) blocks.push({ kind: "p", inlines: inlines(para.join(" ").replace(/\s+/g, " ").trim()) });
     para = [];
@@ -46,6 +53,27 @@ export function parseMarkdown(text: string | null | undefined): Block[] {
     list = null;
   };
   for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fenceLen > 0) {
+      const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
+      if (closeRe.test(raw)) {
+        blocks.push({ kind: "code", lang: fenceLang, code: fenceLines.join("\n"), closed: true });
+        fenceLen = 0;
+        fenceLang = "";
+        fenceLines = [];
+      } else {
+        fenceLines.push(raw);
+      }
+      continue;
+    }
+    const fm = FENCE_OPEN.exec(raw);
+    if (fm) {
+      flushPara();
+      flushList();
+      fenceLen = fm[1].length;
+      fenceLang = (fm[2] ?? "").toLowerCase();
+      fenceLines = [];
+      continue;
+    }
     const line = raw.trimEnd();
     if (!line.trim()) {
       flushPara();
@@ -72,9 +100,18 @@ export function parseMarkdown(text: string | null | undefined): Block[] {
     }
     para.push(line.trim());
   }
+  if (fenceLen > 0) {
+    blocks.push({ kind: "code", lang: fenceLang, code: fenceLines.join("\n"), closed: false });
+  }
   flushPara();
   flushList();
-  return blocks.filter((b) => (b.kind === "p" ? b.inlines.some((i) => i.text.trim()) : b.items.length > 0));
+  return blocks.filter((b) =>
+    b.kind === "p"
+      ? b.inlines.some((i) => i.text.trim())
+      : b.kind === "code"
+        ? b.code.length > 0 || !b.closed
+        : b.items.length > 0,
+  );
 }
 
 /** The plain text of inlines (for tests and aria). */
@@ -115,25 +152,39 @@ function tableCells(line: string): string[] {
     .map((c) => c.replace(/\s*<br\s*\/?>\s*/gi, "\n").trim());
 }
 
-/** Pure: the answer's text with each Markdown table (header row, rule row, body rows) taken out as a table. */
+/** Pure: the answer's text with each Markdown table (header row, rule row, body rows) taken out as a table,
+ *  ignoring lines inside fenced code/diagram blocks. */
 export function splitTables(text: string): Segment[] {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: Segment[] = [];
   let prose: string[] = [];
+  let fenceLen = 0;
   const flush = () => {
     if (prose.join("\n").trim()) out.push({ kind: "text", text: prose.join("\n").trim() });
     prose = [];
   };
   for (let i = 0; i < lines.length; i++) {
-    if (MD_TABLE_ROW.test(lines[i]) && i + 1 < lines.length && MD_TABLE_RULE.test(lines[i + 1])) {
+    const line = lines[i];
+    if (fenceLen > 0) {
+      prose.push(line);
+      if (new RegExp(`^\\s*\`{${fenceLen},}\\s*$`).test(line)) fenceLen = 0;
+      continue;
+    }
+    const fm = FENCE_OPEN.exec(line);
+    if (fm) {
+      fenceLen = fm[1].length;
+      prose.push(line);
+      continue;
+    }
+    if (MD_TABLE_ROW.test(line) && i + 1 < lines.length && MD_TABLE_RULE.test(lines[i + 1])) {
       flush();
-      const head = tableCells(lines[i]);
+      const head = tableCells(line);
       const rows: string[][] = [];
       i += 2;
       while (i < lines.length && MD_TABLE_ROW.test(lines[i])) rows.push(tableCells(lines[i++]));
       i--;
       out.push({ kind: "table", head, rows });
-    } else prose.push(lines[i]);
+    } else prose.push(line);
   }
   flush();
   return out;

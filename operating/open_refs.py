@@ -185,6 +185,30 @@ class Refs:
                     row["ref"] = ref
         return result
 
+    def package(self, result: Any) -> Any:
+        """Register every long handle inside a package tool's nested result so ``plx.open``
+        accepts the short ``ref`` values the package tool returns."""
+        def _walk(node: Any) -> None:
+            if isinstance(node, list):
+                for item in node:
+                    _walk(item)
+            elif isinstance(node, dict):
+                for hkey, rkey in (
+                    ("handle", "ref"),
+                    ("email_handle", "email_ref"),
+                    ("attachment_handle", "attachment_ref"),
+                    ("po_handle", "po_ref"),
+                    ("order_handle", "order_ref"),
+                ):
+                    ref = self.ref(node.get(hkey))
+                    if ref is not None:
+                        node[rkey] = ref
+                for sub in node.values():
+                    if isinstance(sub, (dict, list)):
+                        _walk(sub)
+        _walk(result)
+        return result
+
 
 __all__ = ["COLUMN", "MIN_CHARS", "MOST", "Refs", "SCHEMES", "expand", "handles_in", "is_ref",
            "learn", "resolved", "short"]

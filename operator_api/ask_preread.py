@@ -27,9 +27,10 @@ HEADING = (
     "nothing here was decided for you):"
 )
 
-# Brief overlap window so a fast record card (< 50 ms) enters turn 1 directly while slow
-# reads continue in the background alongside the model's first turn (never a serial stall).
-PROMPT_WAIT_SECONDS = 0.5
+# Overlap window when entity pre-reads are actively running (0s when ``reads`` is empty;
+# wakes immediately as soon as all reads finish or cancel). 2.0s gives EarlyStart + PG door
+# + entity bundle (~0.7–1.8s) room to land directly in Turn 1 instead of wasting a full LLM round.
+PROMPT_WAIT_SECONDS = 2.0
 PROMPT_RESULT_CHARS = 40_000
 
 

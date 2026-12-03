@@ -4,18 +4,16 @@ import dynamic from "next/dynamic";
 import { stripFocusPrefix } from "@/components/answer-format";
 import { ArrowUp, Clock, MessagesSquare, PanelLeftOpen, PanelRightClose, PanelRightOpen, SquarePen, X } from "@/lib/icons";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AskBox, type Pin as AskPin } from "@/components/ask-box";
 import { type AskOptionalityState } from "@/components/ask-command-bar";
-import { AskChatList } from "@/components/ask-chats";
-import { AskPortCard } from "@/components/ask-port-card";
 import { ASK_SPACES, AskStart, spaceById, type AskSpaceId } from "@/components/ask-start";
 import {
   ALL_MCP_SOURCE_IDS,
-  ASK_MODES,
   DEPARTMENT_SKILLS,
   DISPLAY_FORMATS,
   expandCommandPrompt,
+  normalizeAskMode,
   parseSlashInput,
   resolveAskExecution,
   type AskDisplayFormatId,
@@ -41,6 +39,10 @@ const AnswerCard = dynamic(() => loadAnswerCard().then((m) => m.AnswerCard));
 const AskSidePanelContent = dynamic(() => import("@/components/ask-side-panel").then((m) => m.AskSidePanelContent));
 const AskNote = dynamic(() => import("@/components/ask-note").then((m) => m.AskNote));
 const ClarifyPart = dynamic(() => import("@/components/clarify-part").then((m) => m.ClarifyPart));
+const AskPortCard = dynamic(() => import("@/components/ask-port-card").then((m) => m.AskPortCard));
+const AskChatList = dynamic(() => import("@/components/ask-chats").then((m) => m.AskChatList), {
+  loading: () => <div className="h-full w-full p-3" data-testid="ask-chats-skeleton" />,
+});
 import { PageIntro } from "@/components/ui/page-intro";
 import { ErrorNotice } from "@/components/ui/notice";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
@@ -53,14 +55,17 @@ import { takePending } from "@/lib/pending";
 import { askUrlKey, conversationOf, lastActiveAskId, useThread, type AskRunExtra } from "@/lib/thread";
 import { askOptionality, getWorkThread } from "@/lib/api";
 import { FINAL_ERRORS, plainError } from "@/lib/errors";
+import type { Pick as AnswerPick, Turn } from "@/components/answer-card";
+import type { ClarifyReply } from "@/components/clarify-part";
+import type { InstructAsk } from "@/components/instruction-part";
+import type { RunSpaceOptions } from "@/lib/thread";
 import type { Answer, AskChat } from "@/lib/types";
 
 /** Clean centered reading measure for simple Ask conversations and composer; full-rail cards expand only when needed. */
-const READING_FRAME = "ask-frame mx-auto w-full max-w-[880px] px-4 sm:px-6";
+const READING_FRAME = "ask-frame mx-auto w-full max-w-[960px] px-4 sm:px-6";
 const FULL_FRAME = "mx-auto w-full max-w-[1048px] px-4 sm:px-8";
 const FULL_COLUMN = "xl:pr-[296px]";
 
-const MODE_ID_SET = new Set<string>(ASK_MODES.map((m) => m.id));
 const FORMAT_ID_SET = new Set<string>(DISPLAY_FORMATS.map((f) => f.id));
 const SOURCE_ID_SET = new Set<string>(ALL_MCP_SOURCE_IDS);
 
@@ -69,7 +74,7 @@ function parseOptionalityParams(params: { get(k: string): string | null }): AskO
   const formatRaw = params.get("format")?.trim() ?? "";
   const sourcesRaw = params.get("sources")?.trim() ?? "";
   const skillRaw = params.get("skill")?.trim() ?? "";
-  const mode = (MODE_ID_SET.has(modeRaw) ? modeRaw : "auto") as AskModeId;
+  const mode: AskModeId = normalizeAskMode(modeRaw);
   const format = (FORMAT_ID_SET.has(formatRaw) ? formatRaw : "brief") as AskDisplayFormatId;
   const parsedSources = sourcesRaw
     ? sourcesRaw
@@ -85,6 +90,93 @@ function parseOptionalityParams(params: { get(k: string): string | null }): AskO
   };
 }
 
+interface MemoTurnAnswerProps {
+  turn: Turn;
+  busy: boolean;
+  onRetry: (t: Turn) => void;
+  onRun: (
+    question: string,
+    objectId?: string,
+    source?: string,
+    files?: Attachment[],
+    extra?: AskRunExtra,
+    spaceOpts?: RunSpaceOptions,
+  ) => Promise<void> | void;
+  onFollowUp: (next: string, from: Turn) => Promise<void> | void;
+  onDeeper: (t: Turn) => Promise<void> | void;
+  spaceOpts?: RunSpaceOptions;
+  onOpenArtifact: (artifact: CanvasArtifact) => void;
+  activeArtifactId: string | null;
+  noteRecord?: string;
+  hideClarify: boolean;
+}
+
+const MemoTurnAnswer = memo(
+  function MemoTurnAnswer({
+    turn,
+    busy,
+    onRetry,
+    onRun,
+    onFollowUp,
+    onDeeper,
+    spaceOpts,
+    onOpenArtifact,
+    activeArtifactId,
+    noteRecord,
+    hideClarify,
+  }: MemoTurnAnswerProps) {
+    const handleRetry = useCallback(() => onRetry(turn), [onRetry, turn]);
+    const handlePick = useCallback(
+      (c: AnswerPick) => onRun(`I mean ${c.label}`, c.object_id, undefined, [], {}, spaceOpts),
+      [onRun, spaceOpts],
+    );
+    const handleAsk = useCallback((next: string) => onFollowUp(next, turn), [onFollowUp, turn]);
+    const handleInstruct = useCallback(
+      (next: string, extra: InstructAsk) =>
+        onRun(
+          next,
+          extra.object_id ?? undefined,
+          extra.source ?? undefined,
+          [],
+          { context: extra.context, mode: extra.mode, instruction: extra.instruction },
+          spaceOpts,
+        ),
+      [onRun, spaceOpts],
+    );
+    const handleClarify = useCallback(
+      (words: string, reply: ClarifyReply) => onRun(words, undefined, undefined, [], { clarified: reply }, spaceOpts),
+      [onRun, spaceOpts],
+    );
+    const handleDeeper = useCallback(() => onDeeper(turn), [onDeeper, turn]);
+
+    return (
+      <AnswerCard
+        turn={turn}
+        onRetry={handleRetry}
+        onPick={busy ? undefined : handlePick}
+        onAsk={busy ? undefined : handleAsk}
+        onInstruct={busy ? undefined : handleInstruct}
+        onClarify={busy ? undefined : handleClarify}
+        onDeeper={busy ? undefined : handleDeeper}
+        onOpenArtifact={onOpenArtifact}
+        activeArtifactId={activeArtifactId}
+        noteRecord={noteRecord}
+        showNote
+        hideClarify={hideClarify}
+      />
+    );
+  },
+  (prev, next) =>
+    prev.turn === next.turn &&
+    prev.busy === next.busy &&
+    prev.activeArtifactId === next.activeArtifactId &&
+    prev.noteRecord === next.noteRecord &&
+    prev.hideClarify === next.hideClarify &&
+    prev.spaceOpts?.promptPrefix === next.spaceOpts?.promptPrefix &&
+    prev.spaceOpts?.focus === next.spaceOpts?.focus &&
+    prev.spaceOpts?.spaceLabel === next.spaceOpts?.spaceLabel,
+);
+
 function normalizeCatalogSkills(raw: unknown): AskSkillSpec[] {
   if (!Array.isArray(raw) || raw.length === 0) return [...DEPARTMENT_SKILLS];
   const validDept = new Set<string>(["purchasing", "sales", "quality", "operations", "finance", "executive"]);
@@ -99,7 +191,7 @@ function normalizeCatalogSkills(raw: unknown): AskSkillSpec[] {
     const department = typeof row.department === "string" && validDept.has(row.department)
       ? (row.department as AskSkillSpec["department"])
       : "operations";
-    const mode = typeof row.mode === "string" && MODE_ID_SET.has(row.mode) ? (row.mode as AskModeId) : "auto";
+    const mode: AskModeId = typeof row.mode === "string" ? normalizeAskMode(row.mode) : "auto";
     const defaultFormat =
       typeof row.default_format === "string" && FORMAT_ID_SET.has(row.default_format)
         ? (row.default_format as AskDisplayFormatId)
@@ -371,50 +463,79 @@ function Ask() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- page follows the same URL params
   }, [q, portParam, scope, source, meetingId, itemId, pagePath, briefType, run, reset, claimUrlKey, turns.length]);
 
-  // "Continue" from the work log: the session's turns as they were answered; a follow-up
-  // carries their history and conversation id like any other. When the conversation is
-  // already live in the client store (e.g. clicking away and back), switch to it immediately
-  // without refetching or interrupting its stream.
-  const resumeId = params.get("c");
-  const resumed = useRef<string | null>(null);
-  // a conversation that could not be opened says so, with a way to try again (never a blank page)
+  // "Continue" from the work log or sidebar: URL ?c=<id> decides which chat is open when
+  // switching chats. When the conversation is already loaded (with turns) in the client store,
+  // switch to it instantaneously without refetching or interrupting a live stream; otherwise abort
+  // any in-flight thread read, show an immediate loading state, and fetch from the work log.
+  const rawResumeId = params.get("c");
+  // When user clicks "New chat" while viewing ?c=<id>, router.replace("/ask") settles asynchronously;
+  // ignore the outgoing ?c=<id> for that frame so we never flash the resuming skeleton or re-fetch it.
+  const [leavingFromResumeId, setLeavingFromResumeId] = useState<string | null>(null);
+  const resumeId = rawResumeId && rawResumeId !== leavingFromResumeId ? rawResumeId : null;
+  useEffect(() => {
+    if (leavingFromResumeId && rawResumeId !== leavingFromResumeId) {
+      setLeavingFromResumeId(null);
+    }
+  }, [rawResumeId, leavingFromResumeId]);
+  const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  // a conversation that could not be opened says so, with a way to try again (never a blank page or stale chat)
   const [resumeFailed, setResumeFailed] = useState<string | null>(null);
   const [resumeTry, setResumeTry] = useState(0);
   const selectRef = useRef(select);
   selectRef.current = select;
+  const reloadedRef = useRef(false);
+  const syncedLiveIdRef = useRef<string | null>(null);
+  const prevLiveIdRef = useRef<string | null>(null);
+
+  // Clear any lingering ported context / prefill when switching to an existing conversation.
   useEffect(() => {
-    const key = `${resumeId}#${resumeTry}`;
-    if (!resumeId || q || resumed.current === key) return;
+    if (!resumeId || portParam) return;
+    setPorted(null);
+    setPortPrefill(null);
+    handledPortRef.current = null;
+  }, [resumeId, portParam]);
+
+  useEffect(() => {
+    if (!resumeId || q) {
+      setLoadingChatId(null);
+      setResumeFailed(null);
+      return;
+    }
     void loadAnswerCard();
-    resumed.current = key;
+    reloadedRef.current = true;
     setResumeFailed(null);
-    if (typeof selectRef.current === "function" && selectRef.current(resumeId)) return;
+    if (typeof selectRef.current === "function" && selectRef.current(resumeId)) {
+      setLoadingChatId(null);
+      return;
+    }
+    setLoadingChatId(resumeId);
     const c = new AbortController();
-    let settled = false;
     getWorkThread(`ask:${resumeId}`, c.signal)
-      .finally(() => {
-        settled = true;
-      })
-      .then((t) =>
+      .then((t) => {
+        if (c.signal.aborted) return;
         seed(
-          (t.resume.turns ?? []).map((x) => ({ question: x.question, answer: (x.answer ?? null) as unknown as Answer | null, withheld: x.withheld, rechecked: x.rechecked })),
-          { conversationId: resumeId, activeRun: t.resume.active_run ?? null },
-        ),
-      )
+          (t.resume?.turns ?? []).map((x) => ({
+            question: x.question,
+            answer: (x.answer ?? null) as unknown as Answer | null,
+            withheld: x.withheld,
+            rechecked: x.rechecked,
+          })),
+          { conversationId: resumeId, activeRun: t.resume?.active_run ?? null },
+        );
+        setLoadingChatId((cur) => (cur === resumeId ? null : cur));
+      })
       .catch((err) => {
-        // say why (gone, not yours, the server failed), never only "couldn't be opened"
-        if (!c.signal.aborted) setResumeFailed(plainError(err));
+        if (c.signal.aborted) return;
+        setLoadingChatId((cur) => (cur === resumeId ? null : cur));
+        setResumeFailed(plainError(err));
       });
     return () => {
       c.abort();
-      // an aborted read (strict mode, a new address) is read again on the next run
-      if (!settled && resumed.current === key) resumed.current = null;
     };
   }, [resumeId, resumeTry, q, seed]);
 
   // After a full browser reload on /ask (no ?c= or ?q=), reattach to the last active
   // conversation if the server still has it running or already saved its finished answer.
-  const reloadedRef = useRef(false);
   useEffect(() => {
     if (reloadedRef.current || resumeId || q || params.get("port") === "1" || turns.length > 0) return;
     reloadedRef.current = true;
@@ -425,14 +546,14 @@ function Ask() {
     getWorkThread(`ask:${savedId}`, c.signal)
       .then((t) => {
         if (c.signal.aborted) return;
-        const prior = (t.resume.turns ?? []).map((x) => ({
+        const prior = (t.resume?.turns ?? []).map((x) => ({
           question: x.question,
           answer: (x.answer ?? null) as unknown as Answer | null,
           withheld: x.withheld,
           rechecked: x.rechecked,
         }));
-        if (prior.length > 0 || t.resume.active_run) {
-          seed(prior, { conversationId: savedId, activeRun: t.resume.active_run ?? null });
+        if (prior.length > 0 || t.resume?.active_run) {
+          seed(prior, { conversationId: savedId, activeRun: t.resume?.active_run ?? null });
         }
       })
       .catch(() => undefined);
@@ -441,20 +562,41 @@ function Ask() {
 
   const { shortcut } = useShortcut();
 
-  // the chat open now: the live store's conversation, else the answered one or ?c=
+  // the chat open now: explicit ?c= URL target wins while switching, else the live store's conversation
   const liveConversationId = conversationId ?? conversationOf(turns);
-  const current = liveConversationId ?? resumeId;
+  const current = resumeId ?? liveConversationId;
 
-  // Keep the browser URL synchronized to ?c=<id> once a live conversation has an ID so reloading preserves it.
+  // Sync a newly started conversation's ?c=<id> into the URL once it receives an ID so reloading
+  // preserves it, while NEVER overwriting a user-initiated navigation to a different ?c=<otherId>.
   useEffect(() => {
-    if (!liveConversationId || turns.length === 0 || typeof window === "undefined") return;
-    resumed.current = `${liveConversationId}#${resumeTry}`;
-    const nextUrl = `/ask?c=${encodeURIComponent(liveConversationId)}`;
-    const curParams = new URLSearchParams(window.location.search);
-    if (curParams.get("c") !== liveConversationId || curParams.has("q") || curParams.has("port")) {
-      window.history.replaceState(window.history.state, "", nextUrl);
+    const prevLive = prevLiveIdRef.current;
+    prevLiveIdRef.current = liveConversationId ?? null;
+    if (resumeId && syncedLiveIdRef.current && syncedLiveIdRef.current !== resumeId) {
+      syncedLiveIdRef.current = null;
     }
-  }, [liveConversationId, turns.length, resumeTry]);
+    if (!liveConversationId || turns.length === 0 || typeof window === "undefined") return;
+    if (resumeId) {
+      // Only rewrite ?c=<resumeId> -> ?c=<liveConversationId> when liveConversationId actually
+      // transitioned away from this synced URL id (never when resumeId just changed while
+      // liveConversationId still holds the previous chat!).
+      if (
+        syncedLiveIdRef.current === resumeId &&
+        prevLive === resumeId &&
+        liveConversationId !== resumeId
+      ) {
+        syncedLiveIdRef.current = liveConversationId;
+        const curParams = new URLSearchParams(window.location.search);
+        if (curParams.get("c") === resumeId) {
+          window.history.replaceState(window.history.state, "", `/ask?c=${encodeURIComponent(liveConversationId)}`);
+        }
+      }
+      return;
+    }
+    const curParams = new URLSearchParams(window.location.search);
+    if (curParams.has("c")) return;
+    syncedLiveIdRef.current = liveConversationId;
+    window.history.replaceState(window.history.state, "", `/ask?c=${encodeURIComponent(liveConversationId)}`);
+  }, [liveConversationId, turns.length, resumeId]);
 
   // Reset scroll position to top when switching or initially loading an existing chat;
   // auto-scroll smoothly to latest turn on follow-ups and stay gently pinned while streaming
@@ -512,12 +654,17 @@ function Ask() {
   }, [busy, latestStreamLen, latestStepsLen, latestTurnForScroll?.phase]);
 
   const empty = turns.length === 0;
-  const resuming = Boolean(resumeId && !resumeFailed && !q && empty);
+  const switchingChat = Boolean(resumeId && !q && (loadingChatId === resumeId || liveConversationId !== resumeId));
+  const resuming = Boolean(switchingChat && !resumeFailed);
+  const resumeErrorOnly = Boolean(switchingChat && resumeFailed);
   const [chatsOpen, setChatsOpen] = useState(false);
+  useEffect(() => {
+    setChatsOpen(false);
+  }, [resumeId]);
   const [isCompactViewport, setIsCompactViewport] = useState(false);
   const [railOpen, setRailOpen] = useState(true);
   // the chat list steps aside while a side panel is open (the thread keeps its width) and comes back after,
-  // but never auto-re-expands below 1200px so compact viewports keep full reading room
+  // but never auto-re-expands below 1280px (Tailwind xl:) so compact viewports keep full reading room
   const railBefore = useRef<boolean | null>(null);
   useEffect(() => {
     if (activeArtifact && railBefore.current === null) {
@@ -525,7 +672,7 @@ function Ask() {
       setRailOpen(false);
     }
     if (!activeArtifact && railBefore.current !== null) {
-      const shouldRestore = railBefore.current && !isCompactViewport && (typeof window === "undefined" || window.innerWidth >= 1200);
+      const shouldRestore = railBefore.current && !isCompactViewport && (typeof window === "undefined" || window.innerWidth >= 1280);
       if (shouldRestore) setRailOpen(true);
       railBefore.current = null;
     }
@@ -533,7 +680,7 @@ function Ask() {
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(max-width: 1199px)");
+    const mq = window.matchMedia("(max-width: 1279px)");
     const sync = () => {
       setIsCompactViewport(mq.matches);
       if (mq.matches) {
@@ -614,16 +761,22 @@ function Ask() {
   );
 
   const newChat = useCallback(() => {
+    if (rawResumeId) setLeavingFromResumeId(rawResumeId);
     reset();
     started.current = null;
     handledPortRef.current = null;
+    reloadedRef.current = true;
+    syncedLiveIdRef.current = null;
+    prevLiveIdRef.current = null;
+    setLoadingChatId(null);
+    setResumeFailed(null);
     if (ported) clearAskPort(ported.id);
     setPorted(null);
     setPortPrefill(null);
     setChatsOpen(false);
     setActiveArtifact(null);
     router.replace("/ask");
-  }, [ported, reset, router]);
+  }, [ported, rawResumeId, reset, router]);
 
   // Cmd/Ctrl+Shift+O starts a fresh chat cleanly from anywhere on /ask.
   useEffect(() => {
@@ -637,22 +790,29 @@ function Ask() {
     return () => window.removeEventListener("keydown", onKey);
   }, [newChat]);
 
+  const firstTurnQuestion = turns[0]?.question ?? "";
+  const turnsCount = turns.length;
+  const liveChatStampRef = useRef<{ key: string; ts: string }>({ key: "", ts: "" });
   const liveChats = useMemo<AskChat[]>(() => {
-    if (!liveConversationId || turns.length === 0) return [];
-    const firstRaw = stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion;
+    if (!liveConversationId || turnsCount === 0) return [];
+    const firstRaw = stripPortedContextPrefix(firstTurnQuestion).cleanQuestion;
     const firstTitle = stripFocusPrefix(firstRaw).text || firstRaw || "New chat";
+    const stampKey = `${liveConversationId}:${turnsCount}:${busy ? 1 : 0}`;
+    if (liveChatStampRef.current.key !== stampKey) {
+      liveChatStampRef.current = { key: stampKey, ts: new Date().toISOString() };
+    }
     return [
       {
         conversation_id: liveConversationId,
         title: firstTitle,
         named: false,
         pinned: false,
-        questions: turns.length,
-        last_at: new Date().toISOString(),
+        questions: turnsCount,
+        last_at: liveChatStampRef.current.ts,
         running: busy,
       },
     ];
-  }, [liveConversationId, turns, busy]);
+  }, [liveConversationId, firstTurnQuestion, turnsCount, busy]);
 
   // the list is read again as each answer starts or lands (a new chat appears, its time moves)
   const answered = turns.filter((t) => t.phase === "done").length;
@@ -724,12 +884,12 @@ function Ask() {
           : busy
             ? `Type a follow-up to queue (Enter) or steer now (${shortcut("↵")})`
             : ported
-              ? `Ask about ${ported.title}, @ for customers, POs, or orders, / for commands...`
+              ? `Ask about ${ported.title}, @ for customers, POs, or orders...`
               : turns.length
                 ? `Ask a follow-up${activeSpace.id !== "all" ? ` in ${activeSpace.label}` : ""}`
                 : activeSpace.id !== "all"
-                  ? `Ask ${activeSpace.label}, @ for customers, POs, or orders, / for commands...`
-                  : "Ask a question, @ for customers, POs, or orders, / for commands..."
+                  ? `Ask ${activeSpace.label}, @ for customers, POs, or orders...`
+                  : "Ask a question, @ for customers, POs, or orders..."
       }
     />
   );
@@ -829,6 +989,13 @@ function Ask() {
                   <div className="h-4 w-2/3 rounded bg-surface-2/60 skeleton-shimmer" />
                 </div>
               </div>
+            ) : resumeErrorOnly && resumeFailed ? (
+              <div className={cn(READING_FRAME, "space-y-4 pt-8 pb-8")} data-testid="ask-resume-error">
+                <ErrorNotice
+                  message={`This conversation couldn't be opened. ${resumeFailed}`}
+                  onRetry={FINAL_ERRORS.has(resumeFailed) ? undefined : () => setResumeTry((n) => n + 1)}
+                />
+              </div>
             ) : empty ? (
               <div className="mx-auto flex min-h-full w-full max-w-[740px] flex-col justify-center px-4 py-6 sm:px-6 sm:py-8">
                 {resumeFailed && resumeId && !q && (
@@ -838,6 +1005,7 @@ function Ask() {
                   spaceId={spaceId}
                   onSpaceChange={setSpaceId}
                   draftQuery={draftQuery}
+                  onPrefill={(prompt) => setPortPrefill({ key: `quick:${Date.now()}:${prompt}`, text: prompt })}
                   onAsk={(question, objectId) => {
                     const submitted = resolveAskSubmission(question, optionality, optionalitySkills);
                     void run(
@@ -872,8 +1040,7 @@ function Ask() {
               <div
                 className={cn(
                   streamFrame,
-                  "space-y-8 pt-6",
-                  activeClarify || ported ? "pb-80" : "pb-72",
+                  "min-w-0 space-y-8 pt-6 pb-12",
                 )}
                 aria-live="off"
               >
@@ -890,9 +1057,9 @@ function Ask() {
                     key={t.id}
                     ref={i === turns.length - 1 ? lastTurn : undefined}
                     className={cn(
-                      "ask-turn-enter scroll-mt-24 space-y-6",
+                      "ask-turn-enter min-w-0 scroll-mt-24 space-y-6",
                       i > 0 && "border-t border-border/60 pt-8",
-                      i === turns.length - 1 && turns.length > 1 && queued.length === 0 && "min-h-[calc(100dvh-280px)]",
+                      i === turns.length - 1 && turns.length > 1 && queued.length === 0 && "min-h-[calc(100dvh-320px)]",
                     )}
                   >
                     <div className={cn("flex flex-col items-end", streamColumn)}>
@@ -922,18 +1089,17 @@ function Ask() {
                       )}
                     </div>
                     <SafeBoundary label="Answer" resetKey={t.id}>
-                      <AnswerCard
+                      <MemoTurnAnswer
                         turn={t}
-                        onRetry={() => retry(t)}
-                        onPick={busy ? undefined : (c) => run(`I mean ${c.label}`, c.object_id, undefined, [], {}, spaceOpts)}
-                        onAsk={busy ? undefined : (next) => followUp(next, t)}
-                        onInstruct={busy ? undefined : (next, extra) => run(next, extra.object_id ?? undefined, extra.source ?? undefined, [], { context: extra.context, mode: extra.mode, instruction: extra.instruction }, spaceOpts)}
-                        onClarify={busy ? undefined : (words, reply) => run(words, undefined, undefined, [], { clarified: reply }, spaceOpts)}
-                        onDeeper={busy ? undefined : () => deeper(t)}
+                        busy={busy}
+                        onRetry={retry}
+                        onRun={run}
+                        onFollowUp={followUp}
+                        onDeeper={deeper}
+                        spaceOpts={spaceOpts}
                         onOpenArtifact={setActiveArtifact}
                         activeArtifactId={activeArtifact?.id ?? null}
                         noteRecord={t.request?.objectId ?? scope ?? undefined}
-                        showNote
                         hideClarify={activeClarify?.answer_id === t.answer?.answer_id && i === turns.length - 1}
                       />
                     </SafeBoundary>
@@ -995,8 +1161,11 @@ function Ask() {
               </div>
             )}
           </div>
-          {!empty && (
-            <div className="ask-dock" data-testid="composer-dock">
+          {!empty && !resuming && !resumeErrorOnly && (
+            <div
+              className="ask-dock relative z-20 shrink-0 pt-3 pb-[max(14px,env(safe-area-inset-bottom))]"
+              data-testid="composer-dock"
+            >
               <div className={streamFrame}>
                 <div className={cn("space-y-2.5", streamColumn)}>
                   {busy && latestTurn && (latestTurn.phase === "thinking" || latestTurn.phase === "streaming") && (

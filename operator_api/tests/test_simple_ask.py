@@ -372,7 +372,7 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(full_only, "no full-reader report to keep out")
         self.assertFalse((everyone | full_only) & named)
         for m in measures.measures().values():
-            self.assertIn(m["definition"], system)
+            self.assertIn(m["name"], system)
         self.assertNotIn("readers who see everyone", system)
         self.assertTrue(full_only <= {line.split(" ")[1] for line in measures.lines(full=True)})
         self.assertIn('plx.sql {"measure": "<id>"}', system)

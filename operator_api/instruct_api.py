@@ -858,12 +858,15 @@ class InstructMixin(ia.InstructAssistMixin):
                           folders: list[ins.Folder], guard: Any,
                           charts: Sequence[Mapping[str, Any]] = (),
                           tables: Sequence[Mapping[str, Any]] = (),
-                          citations: Sequence[Mapping[str, Any]] = ()) -> m.InstructDocument:
+                          citations: Sequence[Mapping[str, Any]] = (),
+                          sheets: Sequence[Mapping[str, Any]] = ()) -> m.InstructDocument:
         from .feedback import clean
         kind = doc["kind"]
         raw = str(doc.get("content") or "")
         def _clean_text(value: Any, limit: int = 0) -> str:
-            text = str(value or "")
+            text = "" if value is None else str(value)
+            if not text:
+                return ""
             return clean(text, guard, limit or max(len(text), 1)) or ""
 
         # the file's words as drafts' are: no excluded person's address or object id and
@@ -886,10 +889,26 @@ class InstructMixin(ia.InstructAssistMixin):
             **({"measure": _clean_measure(c["measure"], _clean_text)}
                if isinstance(c.get("measure"), Mapping) else {}),
         } for c in citations if isinstance(c, Mapping) and (c.get("sql") or c.get("measure"))]
-        if not content and not charts and not tables:
+        clean_sheets = []
+        for sh in sheets:
+            if not isinstance(sh, Mapping):
+                continue
+            clean_sheets.append({
+                "name": _clean_text(sh.get("name"), 120),
+                "title": _clean_text(sh.get("title"), 300),
+                "subtitle": _clean_text(sh.get("subtitle"), 500),
+                "headers": [_clean_text(h, 200) for h in (sh.get("headers") or ())],
+                "rows": [
+                    [_clean_text(cell, 2000) for cell in r]
+                    for r in (sh.get("rows") or ())
+                    if isinstance(r, (list, tuple))
+                ],
+                "totals": bool(sh.get("totals", True)),
+            })
+        if not content and not charts and not tables and not (kind == "xlsx" and clean_sheets):
             raise _refuse("no_draft")
         try:
-            data = files.make(kind, content, charts, tables, citations=clean_cites)
+            data = files.make(kind, content, charts, tables, citations=clean_cites, sheets=clean_sheets)
         except files.FileRefused as refused:
             if refused.code != "pdf_unavailable":
                 raise _refuse("no_draft") from None
@@ -907,6 +926,10 @@ class InstructMixin(ia.InstructAssistMixin):
         # nothing of them is kept here): cleared by the people exclusion again before an
         # upload and before a download, for a person excluded since the draft
         texts = [content]
+        for sh in clean_sheets:
+            texts.extend([sh["name"], sh["title"], sh["subtitle"], *sh["headers"]])
+            for r in sh["rows"]:
+                texts.extend(r)
         for item in (*tables, *charts, *clean_cites):
             for key in ("label", "title", "lines", "sql"):
                 if item.get(key):

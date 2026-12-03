@@ -1,7 +1,6 @@
 "use client";
 
-import { PartyPulse } from "./record/party-pulse";
-import { DocumentsSection } from "@/components/record/documents";
+import dynamic from "next/dynamic";
 import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, Ellipsis, FolderOpen, Loader2, Mail } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -15,51 +14,59 @@ import { useStaleRefreshOnReturn } from "@/lib/stale-refresh";
 import { custodyOf } from "@/lib/custody";
 import { custodyExtra, poNumberOf } from "@/lib/po-lifecycle";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
-import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural, readable, recordLabel, safeHref, SYSTEM_LABEL, typeLabel } from "@/lib/format";
+import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural, readable, recordLabel, safeHref, stepWords, SYSTEM_LABEL, typeLabel } from "@/lib/format";
 import { activityTitle, emptyFactValue, extractMessageRecord, factMap, fixBrokenSingular, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, resolveLinkedDate, technicalFactsOf, type MessageRecordView, type RecordHead, type Thread } from "@/lib/record";
 import { rememberOpened, toggleSaved, useSaved } from "@/lib/saved";
 import { viewingAs } from "@/lib/view-as";
 import { lateness, recordState, type Shown } from "@/lib/status";
 import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, CustomerSummary, LandedCost, LateLine, KnownRecord, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectSection, PersonKnows, ProductFormula, MaterialCost, ObjectRef, OrderRow, Person, ProactiveSuggestion, Profitability, SectionName, Source, TimelineEvent, Tone } from "@/lib/types";
 import { conflictSentence, ConflictCard, HiddenNotice, missingText, SourceLine } from "./answer-parts";
-import { CostBreakdown, MarginHeadline, NoMargin, ProfitabilityView, SageMargin } from "./cost-breakdown";
 import { CustodyRail } from "./custody-rail";
-import { PoLifecycleCard, usePoLifecycle } from "./po/po-lifecycle";
+import { usePoLifecycle } from "./po/use-po-lifecycle";
 import { EtaCard } from "./eta-confirmed";
 import { History } from "./history";
 import { LinkedActivity } from "./linked-activity";
-import { LabelChangesSection } from "./label-changes";
-import { LabelRevisionsSection } from "./label-revisions";
-import { LinkExplorer } from "./link-explorer";
-import { RecordHistory } from "./record-history";
 import { EvidenceTrailCard, trailNextAction } from "./evidence-trail";
 import { FollowButton } from "./follow-button";
-import { ProposalCards } from "./proposal-cards";
-import { WritePanel } from "./write-panel";
-import { DraftSheet, SuggestionActions } from "./record/next-step";
 import { Bars, dayOf, Fact, Figure, Glyph, isLongDetailValue, LinkRow, MoreButton, OrderLine, Progress, Property, SectionTitle } from "./record/parts";
-import { CleanMessageBody } from "./source-view";
 import { cleanSenderName, cleanSnippet } from "./comms/clean-message";
 import { EvidenceDrawer, SourceChip, SourceChips, sourceName } from "./source-chip";
-import { stepWords } from "./today-detail";
 import { DoneRing, lateFigure, OpenRing, StatusGlyph, SystemCode } from "./ui/glyphs";
 import { Toolbar, ToolbarButton } from "./ui/toolbar";
-import { useCommandPalette } from "./command-palette";
+import { useW } from "@/app/(w)/shell";
 import { LoadProblem, StaleNote } from "./ui/notice";
-import { ImpactCard } from "./impact-panel";
 import { BizArticle, Section as DoorSection } from "./biz-page";
 import { Situation } from "./record/situation";
 import { AskNext } from "./record/ask-next";
 import { OnRecord } from "./record/on-record";
-import { CloseControl } from "./late/close-control";
 import { KindSections } from "./record/kind-sections";
-import { DocumentLists } from "./record/document-lists";
 import { ShowMore } from "./ui/show-more";
 import { RECORD_LIMIT_MS, StillReading } from "./ui/skeleton";
 import { STATUS_INK, StatusBadge, StatusWord } from "./ui/status-badge";
 import { ShowAll } from "@/components/show-all";
-import { RecordFiles } from "@/components/files";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
+
+const PartyPulse = dynamic(() => import("./record/party-pulse").then((m) => m.PartyPulse));
+const DocumentsSection = dynamic(() => import("@/components/record/documents").then((m) => m.DocumentsSection));
+const DocumentLists = dynamic(() => import("./record/document-lists").then((m) => m.DocumentLists));
+const RecordFiles = dynamic(() => import("@/components/files").then((m) => m.RecordFiles));
+const CostBreakdown = dynamic(() => import("./cost-breakdown").then((m) => m.CostBreakdown));
+const MarginHeadline = dynamic(() => import("./cost-breakdown").then((m) => m.MarginHeadline));
+const NoMargin = dynamic(() => import("./cost-breakdown").then((m) => m.NoMargin));
+const ProfitabilityView = dynamic(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
+const SageMargin = dynamic(() => import("./cost-breakdown").then((m) => m.SageMargin));
+const PoLifecycleCard = dynamic(() => import("./po/po-lifecycle").then((m) => m.PoLifecycleCard));
+const LabelChangesSection = dynamic(() => import("./label-changes").then((m) => m.LabelChangesSection));
+const LabelRevisionsSection = dynamic(() => import("./label-revisions").then((m) => m.LabelRevisionsSection));
+const LinkExplorer = dynamic(() => import("./link-explorer").then((m) => m.LinkExplorer));
+const RecordHistory = dynamic(() => import("./record-history").then((m) => m.RecordHistory));
+const ProposalCards = dynamic(() => import("./proposal-cards").then((m) => m.ProposalCards));
+const WritePanel = dynamic(() => import("./write-panel").then((m) => m.WritePanel));
+const CleanMessageBody = dynamic(() => import("./source-view").then((m) => m.CleanMessageBody));
+const ImpactCard = dynamic(() => import("./impact-panel").then((m) => m.ImpactCard));
+const CloseControl = dynamic(() => import("./late/close-control").then((m) => m.CloseControl));
+const DraftSheet = dynamic(() => import("./record/next-step").then((m) => m.DraftSheet));
+const SuggestionActions = dynamic(() => import("./record/next-step").then((m) => m.SuggestionActions));
 
 // the records a Files card is shown on without a business page beside them (one with a page
 // always has it): the ones files are linked to by record (email attachments and SharePoint files)
@@ -1613,12 +1620,12 @@ function salesFigures(obj: ObjectPage) {
 
 /** Where to go from a record that isn't there: search for it, or back to My work. */
 export function MissingActions({ className }: { className?: string }) {
-  const { open } = useCommandPalette();
+  const { search } = useW();
   return (
     <div className={cn("mt-4 flex flex-wrap gap-2", className)}>
       <button
         type="button"
-        onClick={open}
+        onClick={search}
         className="inline-flex h-8 items-center rounded-md bg-accent px-3 text-[13px] font-medium text-accent-fg transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:opacity-90 active:scale-[0.98] cursor-pointer"
       >
         Search for it

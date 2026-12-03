@@ -6,7 +6,8 @@ import { Related } from "@/components/related";
 import { useEffect, useState } from "react";
 import { bizPage, bizPagePath, getObject, getObjectSection, mergeSection, peekPane } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { businessToday, doorKey, formatDate, isRawGuid, money, objectHref, readable, recordLabel, safeHref, typeLabel } from "@/lib/format";
+import { businessToday, doorKey, formatDate, isRawGuid, money, objectHref, readable, recordLabel, safeHref, stepWords, typeLabel } from "@/lib/format";
+export { stepWords };
 import { activityTitle, emptyFactValue, factMap, fileTitle, isTechnicalFact, receivedOf, recordHead } from "@/lib/record";
 import { isLongDetailValue } from "./record/parts";
 import { toggleSaved, useSaved } from "@/lib/saved";
@@ -197,21 +198,6 @@ function Property({ label, children, stacked = false }: { label: string; childre
 
 function sourceKey(s: Source) {
   return `${s.handle ?? ""}${s.label ?? ""}`;
-}
-
-/** The next step as one instruction that names the supplier; other rules keep the server's words. */
-export function stepWords(rule: string | null | undefined, text: string, who: string | null): string {
-  const them = who ?? "the supplier";
-  switch (rule) {
-    case "no_confirmation":
-      return `Ask ${them} to confirm a delivery date`;
-    case "late_ask_supplier":
-      return `Ask ${them} for a confirmed delivery date`;
-    case "undated_ask_date":
-      return `Ask ${them} for a delivery date and record it on the order`;
-    default:
-      return readable(text);
-  }
 }
 
 /** What the header says under the title: how late, and whether the supplier has given a date. Words and glyph in the status colour, as text, no pill. */

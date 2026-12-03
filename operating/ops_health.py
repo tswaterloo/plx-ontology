@@ -79,6 +79,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 import logging
@@ -183,6 +184,7 @@ DEFAULT_TARGETS: dict[str, float] = {
     # the backup Spark is pruned by policy above 85% used; a Spark's reading older than 3 h
     # (the guard runs hourly) is itself a page
     "physical_base_days": 7,
+    "host_disk_warn_pct": 75,
     "host_disk_used_pct": 85,
     "host_disk_reading_hours": 3,
     # a credential that expires sooner, and nothing renews itself: warning at 14 days,
@@ -1285,9 +1287,77 @@ def truth_check(state: Path, t: Mapping[str, float]) -> Check:
                   f"{status.get('generated_at', '')}")
 
 
+DISK_MOUNTS: tuple[str, ...] = ("/", "/data", "/data2")
+
+
+def disk_usage_checks(
+    t: Mapping[str, float],
+    *,
+    mounts: Iterable[str] = DISK_MOUNTS,
+    usage: Optional[Callable[[str], Any]] = None,
+    exists: Optional[Callable[[str], bool]] = None,
+) -> list[Check]:
+    """Multi-tier disk usage checks across ``/``, ``/data``, and ``/data2``.
+
+    Tiers (from ``DEFAULT_TARGETS`` / ``PLX_OPS_TARGETS``):
+    - ``>= host_disk_used_pct`` (default 85%): ``state="breach"``, ``level="critical"``,
+      ``tier="critical"``.
+    - ``>= host_disk_warn_pct`` (default 75%): ``state="breach"``, ``level="warning"``,
+      ``tier="warn"``.
+    - ``< host_disk_warn_pct``: ``state="ok"``, ``tier="ok"``.
+
+    Optional mounts that do not exist on a host (e.g. ``/data2`` on a single-disk box)
+    are skipped cleanly; an unreadable existing mount reports ``unknown``.
+    """
+    warn_pct = float(t.get("host_disk_warn_pct", 75))
+    crit_pct = float(t.get("host_disk_used_pct", 85))
+    read_usage = usage or shutil.disk_usage
+    check_exists = exists or (lambda p: Path(p).is_dir())
+    out: list[Check] = []
+    for mount in mounts:
+        if not check_exists(mount):
+            continue
+        name = f"disk_used:{mount}"
+        try:
+            du = read_usage(mount)
+            total = int(du.total)
+            used = int(du.used)
+            free = int(du.free)
+        except OSError:
+            chk = _check(name, None, crit_pct, None, "%", f"{mount} unreadable")
+            chk["tier"] = "unknown"
+            out.append(chk)
+            continue
+        if total <= 0:
+            chk = _check(name, None, crit_pct, None, "%", f"{mount} total size unknown")
+            chk["tier"] = "unknown"
+            out.append(chk)
+            continue
+        pct = round(100.0 * used / total, 1)
+        free_gb = round(free / 1024 ** 3, 1)
+        if pct >= crit_pct:
+            chk = _check(name, pct, crit_pct, True, "%",
+                         f"{mount} {pct:g}% used (>= {crit_pct:g}% critical), {free_gb:g} GB free")
+            chk.update(level="critical", tier="critical", warn_target=warn_pct,
+                       critical_target=crit_pct, free_gb=free_gb)
+        elif pct >= warn_pct:
+            chk = _check(name, pct, warn_pct, True, "%",
+                         f"{mount} {pct:g}% used (>= {warn_pct:g}% warn), {free_gb:g} GB free")
+            chk.update(level="warning", tier="warn", warn_target=warn_pct,
+                       critical_target=crit_pct, free_gb=free_gb)
+        else:
+            chk = _check(name, pct, warn_pct, False, "%",
+                         f"{mount} {pct:g}% used, {free_gb:g} GB free")
+            chk.update(tier="ok", warn_target=warn_pct,
+                       critical_target=crit_pct, free_gb=free_gb)
+        out.append(chk)
+    return out
+
+
 def collect(state_dir: Any, *, now: Optional[datetime] = None,
             environ: Mapping[str, str] = os.environ, pg_dsn: Optional[str] = None,
-            api_p95_ms: Optional[float] = None, include_api: bool = True) -> dict[str, Any]:
+            api_p95_ms: Optional[float] = None, include_api: bool = True,
+            disk_mounts: Optional[Iterable[str]] = None) -> dict[str, Any]:
     """Every check over ``state_dir``: {"status": ok|breach, "breaches": [...], "checks"}."""
     now = now or datetime.now(timezone.utc)
     t = targets(environ)
@@ -1323,6 +1393,8 @@ def collect(state_dir: Any, *, now: Optional[datetime] = None,
         checks.append(_check("api_page_p95", api_p95_ms, bound,
                              None if api_p95_ms is None else api_p95_ms > bound, "ms",
                              "" if api_p95_ms is not None else "no recent requests"))
+    if disk_mounts is not None:
+        checks += disk_usage_checks(t, mounts=disk_mounts)
     breaches = [c["name"] for c in checks if c["state"] == "breach"]
     return {"status": "breach" if breaches else "ok", "checked_at":
             now.isoformat().replace("+00:00", "Z"), "breaches": breaches, "checks": checks}
@@ -1429,6 +1501,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     chk.add_argument("--pg-dsn", default=os.environ.get("PLX_OPS_PG_DSN")
                      or os.environ.get("PLX_PG_DSN"))
     chk.add_argument("--api", help="API base URL: its p95 (and that it answers)")
+    chk.add_argument("--disks", action="store_true",
+                     help="also check local disk usage on /, /data, and /data2 (75%% warn / 85%% critical)")
     chk.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if not args.state_dir.is_dir():
@@ -1446,7 +1520,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         except Exception as exc:  # noqa: BLE001 - an unreachable API is the finding
             api_down = type(exc).__name__
     report = collect(args.state_dir, pg_dsn=args.pg_dsn, api_p95_ms=p95,
-                     include_api=bool(args.api))
+                     include_api=bool(args.api),
+                     disk_mounts=DISK_MOUNTS if args.disks else None)
     if api_down:
         report["checks"].append(_check("api_reachable", False, 1, True, "", api_down))
         report["breaches"].append("api_reachable")

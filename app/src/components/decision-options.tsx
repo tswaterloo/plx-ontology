@@ -11,6 +11,14 @@ export function optionLetter(i: number): string {
   return String.fromCharCode(65 + i);
 }
 
+function splitQuestionLead(question: string): { lead: string; body: string } {
+  const clean = question.trim();
+  if (clean.length <= 110) return { lead: clean, body: "" };
+  const match = clean.match(/^(.{20,120}?[.?!])\s+([\s\S]+)$/);
+  if (match) return { lead: match[1].trim(), body: match[2].trim() };
+  return { lead: "", body: clean };
+}
+
 export function DecisionOptions({
   question,
   options,
@@ -35,9 +43,15 @@ export function DecisionOptions({
 }) {
   const [other, setOther] = useState("");
   if (options.length === 0) return null;
+  const qParts = question ? splitQuestionLead(question) : null;
   return (
-    <section className="space-y-2" data-testid={testId} aria-label={question || "Choose an answer"}>
-      {question && <p className="text-[14px] font-semibold text-[var(--w-ink)]">{question}</p>}
+    <section className="scroll-mt-5 space-y-2.5 pt-1" data-testid={testId} aria-label={question || "Choose an answer"}>
+      {qParts && (
+        <div className="space-y-1">
+          {qParts.lead && <p className="text-[14px] font-semibold leading-[20px] text-[var(--w-ink)]">{qParts.lead}</p>}
+          {qParts.body && <p className="text-[14px] font-normal leading-relaxed text-[var(--w-ink)]/90">{qParts.body}</p>}
+        </div>
+      )}
       <ol className="space-y-1.5">
         {options.map((o, i) => {
           const letter = optionLetter(i);
@@ -47,7 +61,7 @@ export function DecisionOptions({
             <li
               key={`${letter}:${o.label}`}
               data-testid="decision-option"
-              className={`rounded-[10px] border px-3 py-2 ${chosen ? "border-[var(--w-accent)] bg-[var(--w-well)]" : "border-[var(--w-line)]"}`}
+              className={`scroll-mt-4 rounded-[10px] border px-3 py-2 ${chosen ? "border-[var(--w-accent)] bg-[var(--w-well)]" : "border-[var(--w-line)]"}`}
             >
               <div className="flex items-start gap-2.5">
                 <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-[var(--w-line)] text-[12.5px] font-semibold text-[var(--w-ink-2)]">
@@ -91,6 +105,13 @@ export function DecisionOptions({
           id={`${testId}-other`}
           value={other}
           onChange={(e) => setOther(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !readOnly && !busy && other.trim()) {
+              e.preventDefault();
+              onOther(other.trim());
+              setOther("");
+            }
+          }}
           placeholder="Other: say what you want instead"
           className="min-w-0 flex-1 rounded-[8px] border border-[var(--w-line)] bg-transparent px-2.5 py-1.5 text-[13.5px] outline-none"
           disabled={readOnly || busy}

@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, BarChart3, ChevronDown, Download, ShieldCheck, Table2, X } from "@/lib/icons";
+import { ArrowUpRight, BarChart3, ChevronDown, Download, PanelRightOpen, ShieldCheck, Table2, X } from "@/lib/icons";
 import type { Answer, StatementRead } from "@/lib/types";
 import Link from "next/link";
 import { useContext, useEffect, useRef, useState } from "react";
@@ -405,12 +405,36 @@ function ChartDataTable({ chart }: { chart: AskChart }) {
   );
 }
 
-export function AnswerCharts({ charts, question, caption = true, hideFooter = false }: { charts: AskChart[]; question?: string; caption?: boolean; hideFooter?: boolean }) {
+export function AnswerCharts({
+  charts,
+  question,
+  caption = true,
+  hideFooter = false,
+  onOpenPanel,
+  panelActive = false,
+}: {
+  charts: AskChart[];
+  question?: string;
+  caption?: boolean;
+  hideFooter?: boolean;
+  onOpenPanel?: () => void;
+  panelActive?: boolean;
+}) {
   if (charts.length === 0) return null;
   return (
     <div className="space-y-6" data-testid="answer-charts">
       {question !== undefined && <PinAll charts={charts} question={question} />}
-      {charts.map((c, i) => <OneChart key={i} chart={c} question={question} caption={caption} hideFooter={hideFooter} />)}
+      {charts.map((c, i) => (
+        <OneChart
+          key={i}
+          chart={c}
+          question={question}
+          caption={caption}
+          hideFooter={hideFooter}
+          onOpenPanel={i === 0 ? onOpenPanel : undefined}
+          panelActive={panelActive}
+        />
+      ))}
     </div>
   );
 }
@@ -436,7 +460,21 @@ export function firstBars(chart: AskChart, n = ANSWER_BARS): AskChart {
   };
 }
 
-function OneChart({ chart, question, caption, hideFooter = false }: { chart: AskChart; question?: string; caption: boolean; hideFooter?: boolean }) {
+function OneChart({
+  chart,
+  question,
+  caption,
+  hideFooter = false,
+  onOpenPanel,
+  panelActive = false,
+}: {
+  chart: AskChart;
+  question?: string;
+  caption: boolean;
+  hideFooter?: boolean;
+  onOpenPanel?: () => void;
+  panelActive?: boolean;
+}) {
   const figure = useRef<HTMLElement>(null);
   const [all, setAll] = useState(false);
   const [view, setView] = useState<"chart" | "table">("chart");
@@ -455,6 +493,19 @@ function OneChart({ chart, question, caption, hideFooter = false }: { chart: Ask
       </button>
     </div>
   ) : null;
+  const panelBtn = onOpenPanel ? (
+    <button
+      type="button"
+      onClick={onOpenPanel}
+      data-testid="open-side-panel"
+      aria-pressed={panelActive}
+      title={panelActive ? "Viewing in side panel" : "Open in side panel"}
+      className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:text-fg cursor-pointer"
+    >
+      <PanelRightOpen className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+      <span>{panelActive ? "In panel" : "Panel"}</span>
+    </button>
+  ) : null;
   const drillHref = selected
     ? `/ask?q=${encodeURIComponent(`Break down "${chart.title || question || "this metric"}" for ${selected.label}`)}`
     : null;
@@ -462,10 +513,13 @@ function OneChart({ chart, question, caption, hideFooter = false }: { chart: Ask
   // its rows in the middle, where it came from and what to do with it underneath
   return (
     <figure ref={figure} className="ask-result min-w-0" data-view={view}>
-      {(caption || toggle) && (
+      {(caption || toggle || panelBtn) && (
         <div className="ask-result-head">
           {caption ? <figcaption className="min-w-0 truncate text-[14px] font-semibold">{chart.title}</figcaption> : <span />}
-          {toggle}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {toggle}
+            {panelBtn}
+          </div>
         </div>
       )}
       <div className="ask-result-body min-w-0">

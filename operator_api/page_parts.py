@@ -1322,7 +1322,8 @@ def people_of(backend: "WorkspaceBackend", view: Any, ran: Mapping[str, Any]
 def page_hidden(backend: "WorkspaceBackend", view: Any, oid: str) -> Optional[m.Hidden]:
     """the ``hidden_counts`` of the search chunks about this record the reader may
     not see; None (the section is omitted) without Postgres or chunks."""
-    pool = backend.pg()
+    pg_fn = getattr(backend, "pg_read", None)
+    pool = pg_fn() if callable(pg_fn) else backend.pg()
     if pool is None:
         return None
     from operating.pg.permissions import hidden_counts, reader_scope

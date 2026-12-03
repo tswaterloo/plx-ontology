@@ -45,15 +45,20 @@ class _LabelsMixin:
                 else "")
         newer = "; the live re-read found a newer version at the source" \
             if info["changed"] else ""
-        out = [_gap("stale" if info["changed"] else "unknown", "as_of_capture", handle,
+        stale_note = "; outside the live re-read age window (stale capture fallback)" \
+            if info.get("stale") else ""
+        out = [_gap("stale" if (info["changed"] or info.get("stale")) else "unknown",
+                    "as_of_capture", handle,
                     f"as of capture {info['captured_at']}: served from the Workbench's "
-                    f"SharePoint capture, not read live now; {basis}{newer}")]
+                    f"SharePoint capture, not read live now; {basis}{newer}{stale_note}")]
         if failure.startswith("failed:"):
             out.append(_gap("unknown", "live_reread_failed", handle,
                             f"the live SharePoint re-read failed now "
                             f"({failure.partition(':')[2][:80]}); the captured file is "
-                            "served as captured, within the capture age bound, not "
-                            "confirmed against the source"))
+                            + ("served from stale capture (outside age bound), not "
+                               if info.get("stale")
+                               else "served as captured, within the capture age bound, not ")
+                            + "confirmed against the source"))
         content = str(info["content_status"] or "")
         if content == EXCEEDS_CAP:
             size = info["size"] if isinstance(info["size"], int) else "unknown"
@@ -469,6 +474,12 @@ class _LabelsMixin:
             # status, else the capture's (its content status when its bytes were not read).
             "text_status": str(row.get("text_status") or row.get("content_status")
                                or "text_not_read")}
+        served_info = self._served.get(view["l1_handle"]) or {}
+        if served_info.get("stale"):
+            out["stale"] = True
+            out["captured_at"] = served_info.get("captured_at")
+            if served_info.get("freshness_note"):
+                out["freshness_note"] = served_info["freshness_note"]
         if isinstance(text, str):
             out["content"] = text
             skipped = extraction_skipped(row)

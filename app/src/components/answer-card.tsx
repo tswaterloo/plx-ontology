@@ -118,7 +118,7 @@ function SubjectsLine({ refs, timeFrame, className }: { refs: ObjectRef[]; timeF
   if (refs.length === 0 && !timeFrame) return null;
   const shown = all ? refs : refs.slice(0, 4);
   return (
-    <div className={cn("-ml-1.5 flex flex-wrap items-center gap-x-0.5 gap-y-1 text-[13px]", className)} data-testid="understanding">
+    <div className={cn("flex flex-wrap items-center gap-x-1 gap-y-1 text-[13px]", className)} data-testid="understanding">
       {shown.map((r) => (
         <Link key={r.object_id} href={refHref(r)} className="inline-flex h-7 max-w-full items-center gap-2 rounded-lg px-1.5 hover:bg-hover" data-testid="entity-link">
           <span className="truncate">{recordLabel(r.type, r.label)}</span>
@@ -153,7 +153,7 @@ function DidYouMean({ text, choices, onPick }: { text?: string; choices: Pick[];
   return (
     <section data-testid="did-you-mean">
       <SectionTitle>Which one{text ? <> is “{text}”</> : null}?</SectionTitle>
-      <ul className="-mx-2">
+      <ul className="min-w-0">
         <ShowAll items={ordered} first={CHOICES} as="li">{(c) => (
           <li key={c.object_id}>
             <button
@@ -387,12 +387,12 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
 
   return (
     <details
-      className="thought group"
+      className="group rounded-xl border border-transparent transition-colors open:border-border/80 open:bg-surface/40 open:px-3.5 open:pt-1.5 open:pb-3.5"
       data-testid="thought-process"
     >
       <summary
         data-testid="thought-process-summary"
-        className="thought-summary [&::-webkit-details-marker]:hidden"
+        className="inline-flex h-8 max-w-full cursor-pointer list-none items-center gap-2 rounded-lg px-2 text-[13.5px] select-none transition-colors hover:bg-hover [&::-webkit-details-marker]:hidden"
       >
         <ListChecks className="size-4 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
         <span className="font-medium text-fg">Thought process</span>
@@ -574,7 +574,16 @@ function restLines(rest: Block[], facts: Fact[], record: (s: Source) => string |
   const lines = rest.flatMap((b, i) =>
     b.kind === "p"
       ? [<Inlines key={`p${i}`} xs={b.inlines} map={prose} />]
-      : b.items.map((it, j) => {
+      : b.kind === "code"
+        ? [
+            <pre
+              key={`c${i}`}
+              className="overflow-x-auto rounded-lg border border-border/70 bg-surface/50 p-2.5 font-mono text-[12px] leading-[1.5] whitespace-pre"
+            >
+              <code>{b.code}</code>
+            </pre>,
+          ]
+        : b.items.map((it, j) => {
           const k = bulletFact(it.map((x) => x.text).join(""), facts, used);
           if (k !== null) used.add(k);
           const f = k !== null ? facts[k] : null;
@@ -734,7 +743,7 @@ function SourcesList({ sources, owners }: { sources: Source[]; owners: ReadonlyM
       >
         Sources
       </SectionTitle>
-      <ol className="-mx-2">
+      <ol className="min-w-0">
         {shown.map((src, i) => (
           <li key={src.handle} className="min-w-0">
             <SourceRow source={src} n={i + 1} owner={src.handle ? owners.get(src.handle) : undefined} />
@@ -751,7 +760,7 @@ function RecordsList({ refs }: { refs: ObjectRef[] }) {
   return (
     <section aria-label="Records">
       <SectionTitle>Records</SectionTitle>
-      <ul className="-mx-2">
+      <ul className="min-w-0">
         <ShowAll items={refs} first={5} as="li">{(r) => (
           <li key={r.object_id}>
             <Link href={refHref(r)} className="group flex h-8 items-center gap-2.5 rounded-lg px-2 text-[13px] hover:bg-hover">
@@ -771,7 +780,7 @@ function FollowUps({ items, onAsk }: { items: string[]; onAsk?: (q: string) => v
   return (
     <section aria-label="Ask next" data-testid="follow-ups">
       <SectionTitle>Ask next</SectionTitle>
-      <ul className="-mx-2">
+      <ul className="min-w-0">
         {items.map((q) => (
           <li key={q}>
             <button
@@ -1027,7 +1036,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
                 <RichText blocks={lead} map={prose} className={cn(longLead && !fullLead && turn.phase !== "streaming" && "line-clamp-4")} />
               )}
               {longLead && turn.phase !== "streaming" && (
-                <button type="button" onClick={() => setFullLead((v) => !v)} aria-expanded={fullLead} className="-mx-2 mt-1 inline-flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer">
+                <button type="button" onClick={() => setFullLead((v) => !v)} aria-expanded={fullLead} className="mt-1 inline-flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer">
                   {fullLead ? "Show less" : "Show all"}
                 </button>
               )}
@@ -1065,7 +1074,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
               <FactList facts={otherFacts} record={record} extra={lines} max={typeof a.list_total === "number" ? undefined : a.profitability ? 4 : composed ? 8 : 5} />
             )}
             {typeof a.list_total === "number" && a.list_total > (a.facts ?? []).length && (
-              <Link href="/?show=late" className="-mt-4 -mx-2 inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg" data-testid="show-all">
+              <Link href="/?show=late" className="-mt-4 inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg" data-testid="show-all">
                 {(a.facts ?? []).length} of {a.list_total} shown. Show all
                 <ArrowRight className="size-3.5" aria-hidden />
               </Link>
@@ -1074,7 +1083,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             {missingCount > 0 ? (
               // what wasn't found, said in one line; opened, the line gives way to each item and who to ask
               <details className="group" open={a.outcome === "partial"} data-testid="whats-missing">
-                <summary className="-mx-2 flex cursor-pointer list-none items-start gap-3 rounded-lg px-2 py-1.5 text-[13px] leading-5 hover:bg-hover [&::-webkit-details-marker]:hidden">
+                <summary className="flex cursor-pointer list-none items-start gap-3 rounded-lg px-2 py-1.5 text-[13px] leading-5 hover:bg-hover [&::-webkit-details-marker]:hidden">
                   <OpenRing size={14} tone="neutral" className="mt-[3px] group-open:hidden" />
                   <span className="min-w-0 flex-1" data-testid={missing ? "could-not-confirm" : undefined}>
                     <span className="font-medium">{notFound.length ? "Not found" : "Hidden from you"}</span>
@@ -1108,7 +1117,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
                 <button
                   type="button"
                   onClick={onRetry}
-                  className="-mx-2 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 font-medium text-fg hover:bg-hover"
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 font-medium text-fg hover:bg-hover"
                 >
                   <RotateCw className="size-3.5" strokeWidth={2.2} aria-hidden />
                   Try again

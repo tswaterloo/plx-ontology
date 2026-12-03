@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Download, ExternalLink } from "@/lib/icons";
 import { fileOriginal, recordFiles } from "@/lib/api";
 import { ApiError, plainError } from "@/lib/errors";
-import { formatPersonName, sourceHref } from "@/lib/format";
+import { formatPersonName, safeHref, sourceHref } from "@/lib/format";
 import type { FileHit, FileList } from "@/lib/types";
 
 export type FileHitWithContext = FileHit & {
@@ -118,6 +118,16 @@ type Shown =
   | { state: "text_only" }
   | { state: "gone"; message: string };
 
+export function safeFileUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  // eslint-disable-next-line no-control-regex
+  if (/^blob:(?:https?:\/\/|null\/)/i.test(trimmed) && !/[\u0000-\u001f\u007f\\]/.test(trimmed)) {
+    return trimmed;
+  }
+  return safeHref(trimmed);
+}
+
 /** The file itself: a PDF or image shown in the page, anything else offered as a download. The
  * bytes are fetched with your sign-in and checked by the server for your access on every open. */
 export function FileViewer({
@@ -163,8 +173,9 @@ export function FileViewer({
     };
   }, [handle, isTextOnly]);
   const label = name || "file";
-  const resolvedParentHref = parentHref ?? parentEmailHref(handle);
+  const resolvedParentHref = safeHref(parentHref) ?? parentEmailHref(handle);
   const resolvedParentLabel = parentLabel || (parentEmailHandle(handle) ? "Open parent email" : "Open linked record");
+  const safeReadyUrl = shown.state === "ready" ? safeFileUrl(shown.url) : null;
   return (
     <section aria-label="The file" className="space-y-2" data-testid="file-viewer">
       {shown.state === "loading" && <p className="text-[13px] text-muted">Opening the file...</p>}
@@ -191,23 +202,23 @@ export function FileViewer({
           {shown.message}
         </p>
       )}
-      {shown.state === "ready" && (
+      {shown.state === "ready" && safeReadyUrl && (
         <>
           <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
-            <a href={shown.url} download={label} className="inline-flex items-center gap-1 font-medium text-accent hover:underline" data-testid="file-download">
+            <a href={safeReadyUrl} download={label} className="inline-flex items-center gap-1 font-medium text-accent hover:underline" data-testid="file-download">
               <Download className="size-3.5" aria-hidden /> Download
             </a>
             {(shown.type === "application/pdf" || shown.type.startsWith("image/")) && (
-              <a href={shown.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-muted hover:text-fg hover:underline">
+              <a href={safeReadyUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-muted hover:text-fg hover:underline">
                 <ExternalLink className="size-3.5" aria-hidden /> Open in a new tab
               </a>
             )}
           </div>
           {shown.type === "application/pdf" ? (
-            <iframe title={label} src={shown.url} className="w-full rounded-md border border-border/70 bg-bg-subtle" style={{ height }} data-testid="file-pdf" />
+            <iframe title={label} src={safeReadyUrl} className="w-full rounded-md border border-border/70 bg-bg-subtle" style={{ height }} data-testid="file-pdf" />
           ) : shown.type.startsWith("image/") ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={shown.url} alt={label} className="max-h-[720px] max-w-full rounded-md border border-border/70" data-testid="file-image" />
+            <img src={safeReadyUrl} alt={label} className="max-h-[720px] max-w-full rounded-md border border-border/70" data-testid="file-image" />
           ) : (
             <p className="text-[13px] text-muted">This kind of file isn&apos;t shown in the page. Download it to open it.</p>
           )}

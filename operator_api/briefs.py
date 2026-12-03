@@ -125,6 +125,27 @@ def _slim_source(source: m.Source) -> m.Source:
     return source
 
 
+def enrich_brief_links(brief: m.Brief, backend: Any, reader: Any = None) -> m.Brief:
+    """Attach direct BC/Portal/Outlook/Teams/SharePoint links via ``portal_ids`` + ``source_links``."""
+    from .ask_evidence import fill_portal_ids, link_reader_for
+    from .portal_ids import finder as portal_ids_finder
+    from .source_links import resolve_external_links_batch
+    asked: dict[str, dict[str, Any]] = {}
+    for s, obj in [*((x, brief.subject) for x in brief.subject_sources), *((x, r.object) for sec in brief.sections for r in sec.rows for x in r.sources), *((x, None) for sec in brief.sections for f in sec.figures for x in f.sources)]:
+        if s.handle and not (s.open_url or "").startswith("https://") and s.handle not in asked:
+            tok = ((obj.label if obj else s.label) or "").split()[-1:] or [""]
+            asked[s.handle] = {"handle": s.handle, "record_type": obj.type if obj else None, "number": tok[0] if any(c.isdigit() for c in tok[0]) else None, "_fields": dict(s.fields or {})}
+    if not asked: return brief
+    items = list(asked.values())
+    try:
+        fill_portal_ids(items, portal_ids_finder(backend))
+        links = resolve_external_links_batch([{"handle": a["handle"], "fields": a["_fields"], "record_type": a["record_type"], "number": a["number"]} for a in items], state_dir=getattr(backend, "state_dir", None), reader=link_reader_for(backend, reader) if reader is not None else None)
+    except Exception: return brief  # noqa: BLE001 - brief still serves with in-app source drawers
+    if not links: return brief
+    _up = lambda ss: [s.model_copy(update={"open_url": links[s.handle][0]}) if s.handle in links and links[s.handle][0] and (not s.open_url or (s.open_url.startswith("/source?handle=") and "&" not in s.open_url)) else s for s in ss]
+    return brief.model_copy(update={"subject_sources": _up(brief.subject_sources), "sections": [sec.model_copy(update={"rows": [r.model_copy(update={"sources": _up(r.sources)}) for r in sec.rows], "figures": [f.model_copy(update={"sources": _up(f.sources)}) for f in sec.figures]}) for sec in brief.sections]})
+
+
 def _sources(raw: Any) -> list[m.Source]:
     from .backend import suggestion_source
     out = []
@@ -1832,7 +1853,7 @@ class BriefsMixin:
             if raw is not None:
                 held = self._door_held_markings(reader)
                 raw = with_carried_items(raw, held, reader, getattr(self, "state_dir", None))
-                return self._with_notes(reader, brief_model(raw))
+                return enrich_brief_links(self._with_notes(reader, brief_model(raw)), self, reader)
         store = self._meeting_store()
         try:
             raw = self._brief_run(reader, lambda view: meeting_brief_of(
@@ -1852,7 +1873,7 @@ class BriefsMixin:
             raise UserFacing("not_found", "That record is not one you can open.", 404)
         if raw.get("kept") and raw.get("kept_age", 0) > mb.REFRESH_AFTER:
             self._prepare_ahead(reader, [object_id], refresh=True)
-        return self._with_notes(reader, brief_model(raw))
+        return enrich_brief_links(self._with_notes(reader, brief_model(raw)), self, reader)
 
     def _door_held_markings(self, reader: Reader) -> frozenset[str]:
         doors = getattr(self, "doors", None)
@@ -2047,7 +2068,7 @@ class BriefsMixin:
                             alerts_cache=getattr(self, "page_cache", None)),
                     )
                     model = model.model_copy(update={"stale_since": raw.get("stored_at")})
-                return late_from_home(model, lambda: self.late_list(reader, limit=LATE_ROWS))
+                return enrich_brief_links(late_from_home(model, lambda: self.late_list(reader, limit=LATE_ROWS)), self, reader)
         weekly_cache.mark_began(self, reader.key, week)
         try:
             raw = self.weekly_run(reader, lambda view: weekly_review_of(
@@ -2059,7 +2080,7 @@ class BriefsMixin:
             weekly_cache.clear_began(self, reader.key, week)
         if raw is None:
             raise UserFacing("not_found", "The weekly review needs a signed-in reader.", 404)
-        return late_from_home(brief_model(raw), lambda: self.late_list(reader, limit=LATE_ROWS))
+        return enrich_brief_links(late_from_home(brief_model(raw), lambda: self.late_list(reader, limit=LATE_ROWS)), self, reader)
 
     def labour(self, reader: Reader, weeks: Optional[int] = None) -> m.LabourPage:
         """Department and week labour hours (``operating.labour_hours``): only for a reader

@@ -21,6 +21,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import {
   addProjectComment,
   claimProject,
@@ -722,20 +723,23 @@ export function ProjectsRoadmapTable() {
                         )}
                       </td>
                       <td className="px-3 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        {item.open_url ? (
-                          <a
-                            href={item.open_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            data-testid={`open-in-system-${item.id}`}
-                            className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--w-blue)] hover:underline"
-                          >
-                            {item.source === "mc" ? "MC" : "Planner"}
-                            <ArrowUpRight className="size-3" />
-                          </a>
-                        ) : (
-                          <span className="text-[12px] text-[var(--w-ink-3)]">Here</span>
-                        )}
+                        {(() => {
+                          const openHref = safeHref(item.open_url);
+                          return openHref ? (
+                            <a
+                              href={openHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`open-in-system-${item.id}`}
+                              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--w-blue)] hover:underline"
+                            >
+                              {item.source === "mc" ? "MC" : "Planner"}
+                              <ArrowUpRight className="size-3" />
+                            </a>
+                          ) : (
+                            <span className="text-[12px] text-[var(--w-ink-3)]">Here</span>
+                          );
+                        })()}
                       </td>
                     </tr>
                   ))
@@ -800,8 +804,8 @@ function TaskRow({ t }: { t: ProjectTask }) {
           {t.completed_at ? ` · done ${day(t.completed_at)}` : ""}
         </div>
       </div>
-      {t.open_url && (
-        <a href={t.open_url} target="_blank" rel="noreferrer" className="shrink-0 text-[var(--w-blue)]" aria-label={`Open ${t.title}`}>
+      {safeHref(t.open_url) && (
+        <a href={safeHref(t.open_url)!} target="_blank" rel="noopener noreferrer" className="shrink-0 text-[var(--w-blue)]" aria-label={`Open ${t.title}`}>
           <ExternalLink className="size-3.5" />
         </a>
       )}
@@ -899,8 +903,8 @@ function ProjectDrawer({
 
           {item && (
             <div className="flex flex-wrap items-center gap-2 border-b border-[var(--w-line)] bg-[var(--w-well)] px-5 py-2.5">
-              {item.open_url && (
-                <a href={item.open_url} target="_blank" rel="noreferrer" className="btn btn-primary btn-sm" data-testid="drawer-open-in-system">
+              {safeHref(item.open_url) && (
+                <a href={safeHref(item.open_url)!} target="_blank" rel="noopener noreferrer" className="btn btn-primary btn-sm" data-testid="drawer-open-in-system">
                   <span>{item.open_label}</span>
                   <ArrowUpRight className="size-3.5" />
                 </a>

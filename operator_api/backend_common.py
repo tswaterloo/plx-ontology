@@ -59,6 +59,12 @@ DIRECTORY_WARM_SECONDS = 900   # a directory read-ahead identity's life
 DIRECTORY_WARM_MOST = 60       # employees read ahead beyond the recent sessions
 
 
+# Comma-separated Entra object ids kept perpetually warm (doors, page cache, hot cache)
+# regardless of 4h cookie expiry; falls back to PLX_FULL_READERS + PLX_FULL_MAIL_READERS
+# unless explicitly set to "off"/"none".
+PILOT_READERS_ENV = "PLX_WARM_PILOT_READERS"
+
+
 KEPT_LATE_PAGE = 100           # the late list's first page as the app's shell asks it
 
 

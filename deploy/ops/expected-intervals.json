@@ -171,7 +171,7 @@
     "plx-proactive-inc.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 5 min; skipped while load > 11.5, at most 45 min (deploy/ops/guards/load_gate.py)"
+     "why": "every 5 min; skipped while load > 15.5, at most 30 min (deploy/ops/guards/load_gate.py)"
     },
     "plx-delta.timer": {
      "late_h": 6,
@@ -385,8 +385,12 @@
      "why": "daily"
     },
     "plx-pg-upkeep.timer": {
-     "late_h": 176,
-     "why": "weekly (Sunday 03:20 ET); a run a window holds exits 75, not a failure"
+     "late_h": 104,
+     "why": "twice-weekly (Wed, Sun 03:20 ET); a run a window holds exits 75, not a failure"
+    },
+    "plx-storage-hygiene.timer": {
+     "late_h": 28,
+     "why": "daily 04:15 ET: compresses usage logs, prunes source-mirror history and stale scratch"
     },
     "plx-work-graph.timer": {
      "late_h": 176,

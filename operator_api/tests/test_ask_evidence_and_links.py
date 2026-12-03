@@ -380,5 +380,155 @@ class OpenRefsAndMailAttachmentsTest(unittest.TestCase):
         self.assertIn("biz_person.attachments", pg.queries[1])
 
 
+class ProjectsEvidenceTest(unittest.TestCase):
+    def test_plx_projects_list_and_detail_emit_clickable_citations(self) -> None:
+        events = [
+            {
+                "type": "tool_call",
+                "name": "plx.projects",
+                "is_error": False,
+                "arguments": {"q": "BC"},
+                "result": {
+                    "ok": True,
+                    "items": [
+                        {
+                            "id": "mc:PRJ-BC",
+                            "title": "BC Go-Live Migration",
+                            "source": "mc",
+                            "stage": "active",
+                            "owner": "Vince",
+                            "last_activity": "2026-12-01T14:00:00Z",
+                            "notes": "Cutover checklist ready.",
+                            "open_url": "https://mc.petrasoap.com/projects/PRJ-BC",
+                            "open_label": "Open in Mission Control",
+                            "handle": "https://mc.petrasoap.com/projects/PRJ-BC",
+                        },
+                        {
+                            "id": "user:local-1",
+                            "title": "Personal Scratch Item",
+                            "source": "user",
+                            "stage": "active",
+                            "open_url": None,
+                            "handle": "",
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "tool_call",
+                "name": "plx.projects",
+                "is_error": False,
+                "arguments": {"project_id": "planner:PLAN-QA"},
+                "result": {
+                    "ok": True,
+                    "project": {
+                        "id": "planner:PLAN-QA",
+                        "title": "Quality Audit 2026",
+                        "source": "planner",
+                        "owner": "Glenn",
+                        "open_url": "https://planner.cloud.microsoft/webui/plan/PLAN-QA",
+                        "open_label": "Open in Planner",
+                        "handle": "https://planner.cloud.microsoft/webui/plan/PLAN-QA",
+                    },
+                    "open_tasks": [
+                        {
+                            "id": "task-1",
+                            "title": "Sign COA batch checklist",
+                            "state": "open",
+                            "open": True,
+                            "assignee": "Glenn",
+                            "due": "2026-12-05",
+                            "open_url": "https://planner.cloud.microsoft/webui/task/T-1",
+                        },
+                    ],
+                    "done_7d": [],
+                    "recurring": [],
+                },
+            },
+        ]
+        got = ask_evidence.evidence_items(
+            events,
+            answer_text="BC Go-Live Migration and Quality Audit 2026 are active; Sign COA batch checklist is due Dec 5.",
+        )
+        by_h = {it["handle"]: it for it in got}
+        self.assertIn("https://mc.petrasoap.com/projects/PRJ-BC", by_h)
+        mc_item = by_h["https://mc.petrasoap.com/projects/PRJ-BC"]
+        self.assertEqual(mc_item["system"], "MC")
+        self.assertEqual(mc_item["kind"], "Mission Control project")
+        self.assertEqual(mc_item["external_url"], "https://mc.petrasoap.com/projects/PRJ-BC")
+        self.assertEqual(mc_item["who"], "Vince")
+
+        self.assertIn("https://planner.cloud.microsoft/webui/plan/PLAN-QA", by_h)
+        plan_item = by_h["https://planner.cloud.microsoft/webui/plan/PLAN-QA"]
+        self.assertEqual(plan_item["system"], "Planner")
+        self.assertEqual(plan_item["kind"], "Planner plan")
+        self.assertEqual(plan_item["external_url"], "https://planner.cloud.microsoft/webui/plan/PLAN-QA")
+        self.assertEqual(plan_item["external_label"], "Open in Planner")
+
+        self.assertIn("https://planner.cloud.microsoft/webui/task/T-1", by_h)
+        task_item = by_h["https://planner.cloud.microsoft/webui/task/T-1"]
+        self.assertEqual(task_item["system"], "Planner")
+        self.assertEqual(task_item["kind"], "Planner task")
+        self.assertEqual(task_item["external_url"], "https://planner.cloud.microsoft/webui/task/T-1")
+        self.assertEqual(task_item["who"], "Glenn")
+
+    def test_package_tools_emit_clickable_evidence_for_all_four_bundles(self) -> None:
+        po_h = "api://public.app_purchase_order/%7B%22id%22%3A%22po-7712%22%7D@v1"
+        mail_h = "graph-mail://box-a/" + ("A" * 56) + "@ck1"
+        att_h = mail_h + "#attachment=f1"
+        cust_h = "api://sage.ar_customer/%7B%22id%22%3A%22CUST1%22%7D@v1"
+        fb_h = "api://public.freight_bill/%7B%22id%22%3A%22FB-1%22%7D@v1"
+        prod_h = "api://bc.item/%7B%22id%22%3A%22FG-101%22%7D@v1"
+        sp_h = "sharepoint://drive-1/" + ("P" * 56) + "@v1"
+        events = [
+            {
+                "type": "tool_call",
+                "name": "plx.purchase_order_package",
+                "arguments": {"po": "PO7712"},
+                "result": {
+                    "ok": True,
+                    "purchase_orders": [{"po_number": "PO7712", "supplier": {"untrusted_text": "Northwind"}, "handle": po_h}],
+                    "emails": [{"subject": {"untrusted_text": "PO7712 update"}, "sender": {"untrusted_text": "ops@nw.example"}, "received_date": "2026-11-20", "handle": mail_h}],
+                    "attachments": [{"name": {"untrusted_text": "PO7712-BOL.pdf"}, "handle": att_h, "email_handle": mail_h}],
+                },
+            },
+            {
+                "type": "tool_call",
+                "name": "plx.party_relationship_brief",
+                "arguments": {"overdue_customers": True},
+                "result": {
+                    "ok": True,
+                    "customers": [{"name": {"untrusted_text": "Bluejay Hospitality"}, "handle": cust_h}],
+                },
+            },
+            {
+                "type": "tool_call",
+                "name": "plx.shipment_cost_package",
+                "arguments": {"carrier": "Summit Freight"},
+                "result": {
+                    "ok": True,
+                    "freight_bills": [{"bill_number": "FB-1", "carrier": {"untrusted_text": "Summit Freight"}, "handle": fb_h}],
+                },
+            },
+            {
+                "type": "tool_call",
+                "name": "plx.pricing_catalog_brief",
+                "arguments": {"query": "shampoo"},
+                "result": {
+                    "ok": True,
+                    "products": [{"item_code": "FG-101", "name": {"untrusted_text": "Botanical Shampoo"}, "handle": prod_h}],
+                    "price_files": {"sharepoint_files": [{"name": {"untrusted_text": "PriceList.xlsx"}, "handle": sp_h}]},
+                },
+            },
+        ]
+        got = ask_evidence.evidence_items(
+            events,
+            answer_text="PO7712 from Northwind, Bluejay Hospitality, FB-1, FG-101 Botanical Shampoo, PriceList.xlsx.",
+        )
+        handles = {it["handle"] for it in got}
+        for expected in (po_h, mail_h, att_h, cust_h, fb_h, prod_h, sp_h):
+            self.assertIn(expected, handles, f"missing evidence handle {expected}")
+
+
 if __name__ == "__main__":
     unittest.main()

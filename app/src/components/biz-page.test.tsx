@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/errors";
+import { cleanAlsoNumbered } from "@/lib/format";
 import type { BizPage } from "@/lib/types";
 
 const nav = vi.hoisted(() => ({ params: new URLSearchParams("kind=chain&chain=TAKE%205") }));
@@ -110,5 +111,53 @@ describe("Section columns", () => {
     expect(screen.getByRole("columnheader", { name: "Unit price" })).toBeTruthy();   // a hidden value is not empty
     expect(screen.getByText("Towels")).toBeTruthy();
     expect(screen.getByText("Soap")).toBeTruthy();
+  });
+});
+
+describe("Also numbered self-alias suppression on BizArticle", () => {
+  it("hides the Also numbered row when the only alias matches the primary title", () => {
+    const page = {
+      kind: "purchase_order",
+      title: "PO100414",
+      subtitle: null,
+      facts: [
+        { label: "Supplier", value: { text: "Actera Ingredients", hidden: false } },
+        { label: "Also numbered", value: { text: "PO100414", hidden: false } },
+      ],
+      sources: "Sources: Portal",
+      took_ms: 5,
+      as_of: null,
+      sections: [],
+    };
+    render(<BizArticle page={page as never} />);
+    expect(screen.getByText("Actera Ingredients")).toBeTruthy();
+    expect(screen.queryByText("Also numbered")).toBeNull();
+  });
+
+  it("deduplicates aliases case-insensitively and preserves genuine alternate numbers", () => {
+    const page = {
+      kind: "purchase_order",
+      title: "PO100414",
+      subtitle: null,
+      facts: [
+        { label: "Supplier", value: { text: "Actera Ingredients", hidden: false } },
+        { label: "Also numbered", value: { text: "po100414, PO5482, po5482, PO 100414", hidden: false } },
+      ],
+      sources: "Sources: Portal",
+      took_ms: 5,
+      as_of: null,
+      sections: [],
+    };
+    render(<BizArticle page={page as never} />);
+    expect(screen.getByText("Also numbered")).toBeTruthy();
+    expect(screen.getByText("PO5482")).toBeTruthy();
+    expect(screen.queryByText(/po100414/i)).toBeNull();
+  });
+
+  it("never conflates distinct record prefixes or non-prefix words in cleanAlsoNumbered", () => {
+    expect(cleanAlsoNumbered("SO100414", ["PO100414"])).toBe("SO100414");
+    expect(cleanAlsoNumbered("PO100415", ["100414"])).toBe("PO100415");
+    expect(cleanAlsoNumbered("PORTAL42", ["RTAL42"])).toBe("PORTAL42");
+    expect(cleanAlsoNumbered("100414, PO 100414, po100414", ["PO100414"])).toBeNull();
   });
 });

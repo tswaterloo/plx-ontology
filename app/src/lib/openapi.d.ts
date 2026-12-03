@@ -283,6 +283,66 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/ask/chats/{conversation_id}/share": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask Chat Share
+         * @description Share one of your own Ask conversations with a colleague (ACL-checked on every read).
+         */
+        post: operations["ask_chat_share_api_ask_chats__conversation_id__share_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask/chats/{conversation_id}/share/{recipient_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Ask Chat Share Revoke
+         * @description Revoke a colleague's access to one of your shared Ask conversations.
+         */
+        delete: operations["ask_chat_share_revoke_api_ask_chats__conversation_id__share__recipient_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask/chats/{conversation_id}/shares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ask Chat Shares List
+         * @description Active shares you created for one of your own Ask conversations.
+         */
+        get: operations["ask_chat_shares_list_api_ask_chats__conversation_id__shares_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ask/files": {
         parameters: {
             query?: never;
@@ -397,6 +457,26 @@ export type paths = {
          * @description Reattach to an in-flight (or just-finished) Ask run for one of your conversations.
          */
         get: operations["ask_run_stream_api_ask_runs__conversation_id__stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask/shared": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ask Shared Chats
+         * @description Ask conversations colleagues have shared with you (revoked and excluded hidden).
+         */
+        get: operations["ask_shared_chats_api_ask_shared_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2476,6 +2556,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/instruct/files/{file_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instruct File Preview
+         * @description Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you.
+         */
+        get: operations["instruct_file_preview_api_instruct_files__file_id__preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/instruct/uploads/{upload_id}": {
         parameters: {
             query?: never;
@@ -3068,7 +3168,8 @@ export type paths = {
          * Po Lifecycle
          * @description Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage
          *     number): each step recorded, found in its mail (the exact words, opening the
-         *     original) or missing, and the changes the mail supports.
+         *     original) or missing, and the changes the mail supports. Optional ``handle``,
+         *     ``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).
          */
         get: operations["po_lifecycle_api_po_lifecycle_get"];
         put?: never;
@@ -4418,9 +4519,8 @@ export type paths = {
         };
         /**
          * Work Log Thread
-         * @description One of your threads with what continuing it reopens: an Ask session's turns as
-         *     you saw them, an autopilot item, a card, a write; and your other work on its
-         *     records.
+         * @description One of your threads (or an Ask thread shared with you, filtered through your
+         *     own access) with what continuing it reopens.
          */
         get: operations["work_log_thread_api_work_log_threads__thread__get"];
         put?: never;
@@ -5281,10 +5381,17 @@ export type components = {
         /**
          * AnswerStateCard
          * @description A live card the answer's Cards view shows, read again as the person when opened: a
-         *     purchase order's lifecycle (``ref``: the number the answer read) or a production section
-         *     (``section``: runs, qc_holds, orders_at_risk, inbound) the answer's session read.
+         *     purchase order's lifecycle (``ref``: the number the answer read, optionally keyed by
+         *     canonical ``handle``, ``supplier``, and ``system`` so an excluded/pilot PO never falls
+         *     back to another party's PO) or a production section (``section``: runs, qc_holds,
+         *     orders_at_risk, inbound) the answer's session read.
          */
         AnswerStateCard: {
+            /**
+             * Handle
+             * @default null
+             */
+            handle: string | null;
             /**
              * Kind
              * @enum {string}
@@ -5300,6 +5407,16 @@ export type components = {
              * @default null
              */
             section: ("runs" | "qc_holds" | "orders_at_risk" | "inbound") | null;
+            /**
+             * Supplier
+             * @default null
+             */
+            supplier: string | null;
+            /**
+             * System
+             * @default null
+             */
+            system: string | null;
         };
         /** ApprovalGroup */
         ApprovalGroup: {
@@ -6055,6 +6172,90 @@ export type components = {
             conversation_id: string;
             /** Stopped */
             stopped: boolean;
+        };
+        /**
+         * AskSharedChat
+         * @description An Ask conversation a colleague shared with you.
+         */
+        AskSharedChat: {
+            /** Conversation Id */
+            conversation_id: string;
+            /** Id */
+            id: string;
+            /** Last At */
+            last_at: string;
+            /**
+             * Named
+             * @default false
+             */
+            named: boolean;
+            /** Note */
+            note?: string | null;
+            /** Owner Name */
+            owner_name: string;
+            /** Questions */
+            questions: number;
+            /** Shared At */
+            shared_at: string;
+            /** Title */
+            title: string;
+        };
+        /**
+         * AskSharedChats
+         * @description Ask conversations colleagues have shared with you.
+         */
+        AskSharedChats: {
+            /**
+             * Available
+             * @default true
+             */
+            available: boolean;
+            /** Chats */
+            chats?: components["schemas"]["AskSharedChat"][];
+        };
+        /**
+         * AskThreadShare
+         * @description One active colleague share of an Ask conversation.
+         */
+        AskThreadShare: {
+            /** Conversation Id */
+            conversation_id: string;
+            /** Id */
+            id: string;
+            /** Note */
+            note?: string | null;
+            /**
+             * Recipient Email
+             * @default
+             */
+            recipient_email: string;
+            /** Recipient Key */
+            recipient_key: string;
+            /** Recipient Name */
+            recipient_name: string;
+            /** Shared At */
+            shared_at: string;
+        };
+        /**
+         * AskThreadShareRequest
+         * @description Share one of your own Ask conversations with a cleared colleague.
+         */
+        AskThreadShareRequest: {
+            /** Note */
+            note?: string | null;
+            /**
+             * To
+             * @description Colleague key from /api/autopilot/colleagues.
+             */
+            to: string;
+        };
+        /**
+         * AskThreadShares
+         * @description Active shares on one of your Ask conversations.
+         */
+        AskThreadShares: {
+            /** Shares */
+            shares?: components["schemas"]["AskThreadShare"][];
         };
         /**
          * AskUpload
@@ -10560,6 +10761,11 @@ export type components = {
          */
         EvidenceItem: {
             /**
+             * Copy Label
+             * @description Plain label shown when opens_copy is True (e.g. 'Opens copy').
+             */
+            copy_label?: string | null;
+            /**
              * Excerpt
              * @description Short verbatim passage from the original item, when text.
              */
@@ -10599,6 +10805,11 @@ export type components = {
              * @description True when the session opened and read this item directly.
              */
             opened?: boolean;
+            /**
+             * Opens Copy
+             * @description True when no direct native external URL exists and opening this item shows the captured Workbench copy.
+             */
+            opens_copy?: boolean;
             /**
              * System
              * @enum {string}
@@ -15899,6 +16110,10 @@ export type components = {
         };
         /** ProjectLinkedRecord */
         ProjectLinkedRecord: {
+            /** External Label */
+            external_label?: string | null;
+            /** External Url */
+            external_url?: string | null;
             /**
              * Handle
              * @default
@@ -16281,6 +16496,10 @@ export type components = {
             added_by: string;
             /** At */
             at?: string | null;
+            /** External Label */
+            external_label?: string | null;
+            /** External Url */
+            external_url?: string | null;
             /**
              * Handle
              * @description Shown only to the person who linked it.
@@ -17881,6 +18100,18 @@ export type components = {
             window_days: number;
         };
         /**
+         * SharedByInfo
+         * @description Who shared this Ask thread with you.
+         */
+        SharedByInfo: {
+            /** Name */
+            name: string;
+            /** Note */
+            note?: string | null;
+            /** Shared At */
+            shared_at: string;
+        };
+        /**
          * Sidebar
          * @description The sidebar's numbers on every page, small and kept per reader (never Home's lists):
          *     how many late purchase orders this reader may see and the suppliers with the most.
@@ -18188,8 +18419,13 @@ export type components = {
              */
             changed_since: boolean;
             /**
+             * Copy Label
+             * @description Plain copy badge shown when opens_copy is True (e.g. 'Opens copy').
+             */
+            copy_label?: string | null;
+            /**
              * Copy Note
-             * @description A message in another person's mailbox the reader holds no copy of: it is shown as the copy captured from that mailbox, and when (no Outlook link is offered).
+             * @description Plain explanation when this source opens as a captured Workbench copy with no direct external original link.
              */
             copy_note?: string | null;
             /**
@@ -18217,6 +18453,11 @@ export type components = {
             label: string;
             /** Next Offset */
             next_offset?: number | null;
+            /**
+             * Opens Copy
+             * @description True when no native external original link is available and this view shows a captured copy.
+             */
+            opens_copy?: boolean;
             /** @description A query result an answer cites (``sql://``): how it was worked out and the records behind it; ``text_offset`` pages its records. */
             query?: components["schemas"]["SourceQuery"] | null;
             /**
@@ -18243,6 +18484,48 @@ export type components = {
         SourcesEvent: {
             /** Sources */
             sources: components["schemas"]["Source"][];
+        };
+        /**
+         * SpreadsheetPreview
+         * @description Parsed multi-tab preview of an Excel or CSV file made for you.
+         */
+        SpreadsheetPreview: {
+            /** Name */
+            name: string;
+            /** Sheets */
+            sheets?: components["schemas"]["SpreadsheetPreviewSheet"][];
+        };
+        /**
+         * SpreadsheetPreviewSheet
+         * @description One parsed worksheet of a spreadsheet made for you.
+         */
+        SpreadsheetPreviewSheet: {
+            /** Headers */
+            headers?: string[];
+            /** Name */
+            name: string;
+            /** Rows */
+            rows?: string[][];
+            /**
+             * Subtitle
+             * @default
+             */
+            subtitle: string;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /**
+             * Total Rows
+             * @default 0
+             */
+            total_rows: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
         };
         /** StatementEdit */
         StatementEdit: {
@@ -20311,6 +20594,7 @@ export type components = {
              */
             related?: components["schemas"]["WorkLogEvent"][];
             resume: components["schemas"]["WorkLogResume"];
+            shared_by?: components["schemas"]["SharedByInfo"] | null;
             /** Thread */
             thread: string;
         };
@@ -21231,6 +21515,167 @@ export interface operations {
             };
         };
     };
+    ask_chat_share_api_ask_chats__conversation_id__share_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskThreadShareRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskThreadShares"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ask_chat_share_revoke_api_ask_chats__conversation_id__share__recipient_key__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conversation_id: string;
+                recipient_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskThreadShares"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ask_chat_shares_list_api_ask_chats__conversation_id__shares_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskThreadShares"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     ask_upload_api_ask_files_post: {
         parameters: {
             query: {
@@ -21476,6 +21921,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ask_shared_chats_api_ask_shared_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskSharedChats"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -27178,6 +27663,55 @@ export interface operations {
             };
         };
     };
+    instruct_file_preview_api_instruct_files__file_id__preview_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpreadsheetPreview"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     upload_preview_api_instruct_uploads__upload_id__get: {
         parameters: {
             query?: never;
@@ -28691,6 +29225,9 @@ export interface operations {
         parameters: {
             query: {
                 po: string;
+                handle?: string | null;
+                supplier?: string | null;
+                system?: string | null;
             };
             header?: never;
             path?: never;

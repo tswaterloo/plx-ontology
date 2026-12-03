@@ -182,6 +182,130 @@ class ReadDocument(Base):
         self.guard = PeopleExclusion(unavailable="excluded_people_oids_absent")
         self.assertEqual(read.call({"citation": mine})["error"]["code"], "not_ready")
 
+    def test_batch_citations_reads_multiple_attachments_with_strict_per_ref_acl(self):
+        """Wave 20F: batch ``citations: [...]`` reads up to 6 attachments/files in one
+        turn, enforcing the exact same per-citation ACL & people-exclusion gate on every
+        ref while keeping total output bounded."""
+        from operator_api import doc_read_tool as drt
+        read_ana = self.tools(self.ana)["plx.read_document"]
+        read_sam = self.tools(self.sam)["plx.read_document"]
+        att1 = "graph-mail://mbx/msg@ck#attachment=A1&sha256=" + "1" * 64
+        att2 = "graph-mail://mbx/msg@ck#attachment=A2&sha256=" + "2" * 64
+        att3 = "graph-mail://mbx/msg@ck#attachment=A3&sha256=" + "3" * 64
+        att_hidden = "graph-mail://mbx/msg@ck#attachment=A4&sha256=" + "4" * 64
+        files = {
+            att1: ("Invoice_1.pdf", None, "Invoice 1001 Total 250.00 CAD"),
+            att2: ("Invoice_2.pdf", None, "Invoice 1002 Total 410.00 CAD"),
+            att3: ("Packing.csv", csv_bytes(25), None),
+            att_hidden: ("Private.pdf", None, f"Confidential note for {HIDDEN[0]}"),
+        }
+        # Ana can open att1, att2, att3, att_hidden; Sam can open only att1.
+        self.b.prepared_mail_attachment = lambda r, c: (
+            files[c] if c in files and (r.key == self.ana.key or c == att1) else None
+        )
+        got = read_ana.call({"citations": [att1, att2, att3]})
+        self.assertNotIn("error", got)
+        self.assertEqual((got["count"], got["succeeded"], got["failed"]), (3, 3, 0))
+        self.assertEqual([d["citation"] for d in got["documents"]], [att1, att2, att3])
+        self.assertIn("250.00 CAD", got["documents"][0]["content"]["untrusted_text"])
+        self.assertIn("410.00 CAD", got["documents"][1]["content"]["untrusted_text"])
+        self.assertIn("IT-00024", got["documents"][2]["content"]["untrusted_text"])
+
+        # Mixed ACL & people-exclusion batch: denied / excluded items return errors without
+        # leaking content or blocking the reader's own permitted citations.
+        sam_got = read_sam.call({"citations": [att1, att2, att3]})
+        self.assertEqual((sam_got["count"], sam_got["succeeded"], sam_got["failed"]), (3, 1, 2))
+        self.assertIn("250.00 CAD", sam_got["documents"][0]["content"]["untrusted_text"])
+        self.assertEqual(sam_got["documents"][1]["error"]["code"], "not_readable")
+        self.assertEqual(sam_got["documents"][2]["error"]["code"], "not_readable")
+        self.assertNotIn("410.00", str(sam_got))
+
+        ana_mixed = read_ana.call({"citations": [att1, att_hidden]})
+        self.assertEqual((ana_mixed["succeeded"], ana_mixed["failed"]), (1, 1))
+        self.assertEqual(ana_mixed["documents"][1]["error"]["code"], "egress_withheld")
+        self.assertNotIn(HIDDEN[0], str(ana_mixed))
+
+        # Batch find works across all readable attachments in one call.
+        found = read_ana.call({"citations": [att1, att2, att3], "find": "1002"})
+        self.assertEqual(found["succeeded"], 3)
+        self.assertEqual(len(found["documents"][0]["matches"]), 0)
+        self.assertEqual(len(found["documents"][1]["matches"]), 1)
+
+        # Total output size stays bounded across large files (both chars and <= 38 KB JSON).
+        import json
+        big = [self.own_file(self.ana, csv_bytes(2000, f"IT-999{i},1,ok"), f"big_{i}.csv")
+               for i in range(6)]
+        bounded = read_ana.call({"citations": big})
+        self.assertNotIn("error", bounded, bounded)
+        total_text = sum(len(d["content"]["untrusted_text"]) for d in bounded["documents"])
+        self.assertLessEqual(total_text, drt.BATCH_TOTAL_CHARS)
+        encoded = len(json.dumps(bounded, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(encoded, drt.BATCH_MAX_BYTES)
+
+        # Batch find with 6 docs x 50 long multi-byte UTF-8 matches MUST fit <= 38_000 bytes
+        # and keep doc["matches"] strictly in sync with doc["content"]["untrusted_text"].
+        find_docs = []
+        for i in range(6):
+            lines = [
+                f"MATCH_TOKEN row={r:03d} doc={i} — €{(r + 1) * 100} 日本語説明 " + ("x" * 240)
+                for r in range(50)
+            ]
+            find_docs.append(self.own_file(
+                self.ana, ("\n".join(lines)).encode("utf-8"), f"find_heavy_{i}.txt"
+            ))
+        heavy_find = read_ana.call({"citations": find_docs, "find": "MATCH_TOKEN"})
+        self.assertNotIn("error", heavy_find, heavy_find)
+        heavy_bytes = len(json.dumps(
+            heavy_find, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8"))
+        self.assertLessEqual(heavy_bytes, drt.BATCH_MAX_BYTES)
+        for doc in heavy_find["documents"]:
+            self.assertEqual(doc["returned"], len(doc["matches"]))
+            self.assertEqual(
+                doc["content"]["untrusted_text"],
+                drt._format_find_matches(doc["matches"]),
+            )
+
+        # Oversized outlines and error/not_read strings also fit strictly within BATCH_MAX_BYTES.
+        huge_batch = {
+            "documents": [
+                {
+                    "citation": f"file:huge_{i}",
+                    "name": f"huge_{i}.xlsx",
+                    "content": {"untrusted_text": ""},
+                    "outline": [f"Sheet {s:03d}: {'A' * 80} ({s} rows)" for s in range(300)],
+                    "not_read": "skipped " * 200,
+                }
+                for i in range(4)
+            ] + [
+                {"citation": "file:err", "error": {"code": "not_readable", "message": "E" * 4000}},
+            ],
+            "count": 5, "succeeded": 4, "failed": 1, "window_chars": 4000,
+        }
+        fitted = drt._fit_batch_bytes(huge_batch, drt.BATCH_MAX_BYTES)
+        fitted_bytes = len(json.dumps(
+            fitted, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8"))
+        self.assertLessEqual(fitted_bytes, drt.BATCH_MAX_BYTES)
+
+        # Schema declares oneOf citation / citations.
+        self.assertEqual(
+            drt.SPEC["inputSchema"].get("oneOf"),
+            [{"required": ["citation"]}, {"required": ["citations"]}],
+        )
+
+        # Invalid batch inputs fail closed.
+        for bad in (
+            {"citations": []},
+            {"citations": [att1] * 2},
+            {"citations": [f"file:f_{i}" for i in range(drt.BATCH_MAX + 1)]},
+            {"citation": att1, "citations": [att2]},
+            {"citations": [att1], "offset": 100},
+            {"citations": [att1], "table": True},
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(read_ana.call(bad)["error"]["code"], "invalid_input")
+
 
 class Attachments(Base):
     def test_a_cut_attachment_is_kept_and_read_to_its_end(self):

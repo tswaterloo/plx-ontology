@@ -35,6 +35,8 @@ WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
 # the chat ask reader (operating.chat_ask_model): claude -p on the user's own login
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+# bound glibc per-thread malloc arenas (matches plx-api.service)
+Environment=MALLOC_ARENA_MAX=4
 Environment=PLX_CHAT_ASK_MODEL=haiku
 # reply drafts for the people who switched them on (operating/autopilot_drafter.py)
 Environment=PLX_AUTOPILOT_DRAFT_MODEL=opus

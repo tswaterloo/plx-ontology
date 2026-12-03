@@ -761,6 +761,11 @@ class EvidenceItem(_Model):
     no_link: Optional[str] = Field(None, json_schema_extra=_optional,
                                    description="When there is no external_url: why no link into the "
                                                "original system exists (it still opens in the app).")
+    opens_copy: bool = Field(False, json_schema_extra=_optional,
+                             description="True when no direct native external URL exists and opening "
+                                         "this item shows the captured Workbench copy.")
+    copy_label: Optional[str] = Field(None, json_schema_extra=_optional,
+                                      description="Plain label shown when opens_copy is True (e.g. 'Opens copy').")
 
 
 class CardEvidence(_Model):
@@ -834,10 +839,15 @@ class AnswerInspect(_Model):
 
 class AnswerStateCard(_Model):
     """A live card the answer's Cards view shows, read again as the person when opened: a
-    purchase order's lifecycle (``ref``: the number the answer read) or a production section
-    (``section``: runs, qc_holds, orders_at_risk, inbound) the answer's session read."""
+    purchase order's lifecycle (``ref``: the number the answer read, optionally keyed by
+    canonical ``handle``, ``supplier``, and ``system`` so an excluded/pilot PO never falls
+    back to another party's PO) or a production section (``section``: runs, qc_holds,
+    orders_at_risk, inbound) the answer's session read."""
     kind: Literal["po_lifecycle", "production"]
     ref: Optional[str] = None
+    handle: Optional[str] = None
+    supplier: Optional[str] = None
+    system: Optional[str] = None
     section: Optional[Literal["runs", "qc_holds", "orders_at_risk", "inbound"]] = None
 
 
@@ -2644,8 +2654,14 @@ class SourceView(_Model):
                           "declared full-read grant.")
     copy_note: Optional[str] = Field(
         None, json_schema_extra=_optional,
-        description="A message in another person's mailbox the reader holds no copy of: it is shown "
-                    "as the copy captured from that mailbox, and when (no Outlook link is offered).")
+        description="Plain explanation when this source opens as a captured Workbench copy "
+                    "with no direct external original link.")
+    opens_copy: bool = Field(
+        False, json_schema_extra=_optional,
+        description="True when no native external original link is available and this view shows a captured copy.")
+    copy_label: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Plain copy badge shown when opens_copy is True (e.g. 'Opens copy').")
     query: Optional[SourceQuery] = Field(
         None, json_schema_extra=_optional,
         description="A query result an answer cites (``sql://``): how it was worked out and "
@@ -6112,6 +6128,13 @@ class WorkLogResume(_Model):
         None, description="In-flight Ask run for this conversation, when still running.")
 
 
+class SharedByInfo(_Model):
+    """Who shared this Ask thread with you."""
+    name: str
+    note: Optional[str] = None
+    shared_at: str
+
+
 class WorkLogThread(_Model):
     thread: str
     name: Optional[str] = None
@@ -6122,6 +6145,7 @@ class WorkLogThread(_Model):
     related: list[WorkLogEvent] = Field(default_factory=list, description="Your other work "
                                         "on the same records.")
     resume: WorkLogResume
+    shared_by: Optional[SharedByInfo] = None
 
 
 class WorkLogOrganise(_Model):
@@ -6154,6 +6178,64 @@ class AskChatUpdate(_Model):
     name: Optional[str] = Field(None, max_length=120)
     pinned: Optional[bool] = None
     deleted: Optional[bool] = None
+
+
+class AskThreadShareRequest(_Model):
+    """Share one of your own Ask conversations with a cleared colleague."""
+    to: str = Field(min_length=1, max_length=160, description="Colleague key from /api/autopilot/colleagues.")
+    note: Optional[str] = Field(None, max_length=300)
+
+
+class AskThreadShare(_Model):
+    """One active colleague share of an Ask conversation."""
+    id: str
+    conversation_id: str
+    recipient_key: str
+    recipient_email: str = ""
+    recipient_name: str
+    note: Optional[str] = None
+    shared_at: str
+
+
+class AskThreadShares(_Model):
+    """Active shares on one of your Ask conversations."""
+    shares: list[AskThreadShare] = Field(default_factory=list)
+
+
+class AskSharedChat(_Model):
+    """An Ask conversation a colleague shared with you."""
+    id: str
+    conversation_id: str
+    title: str
+    named: bool = False
+    questions: int
+    last_at: str
+    owner_name: str
+    note: Optional[str] = None
+    shared_at: str
+
+
+class AskSharedChats(_Model):
+    """Ask conversations colleagues have shared with you."""
+    available: bool = True
+    chats: list[AskSharedChat] = Field(default_factory=list)
+
+
+class SpreadsheetPreviewSheet(_Model):
+    """One parsed worksheet of a spreadsheet made for you."""
+    name: str
+    title: str = ""
+    subtitle: str = ""
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+    total_rows: int = 0
+    truncated: bool = False
+
+
+class SpreadsheetPreview(_Model):
+    """Parsed multi-tab preview of an Excel or CSV file made for you."""
+    name: str
+    sheets: list[SpreadsheetPreviewSheet] = Field(default_factory=list)
 
 
 class WorkLogSave(_Model):

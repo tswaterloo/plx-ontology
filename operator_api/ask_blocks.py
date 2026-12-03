@@ -51,17 +51,10 @@ _ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | r
 _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 
 PROMPT_LINE = (
-    "- When the question has two readings with different answers (which matching record, "
-    "party, period or measure) that neither it, the conversation nor the records settle, "
-    "ask it back instead of answering: one short "
-    "line on why, then a ```clarify block holding {\"question\": \"...\", \"options\": "
-    "[\"...\", \"...\"]} (2 to 4 short readings the person can pick). When no view, measure "
-    "or search source holds what is asked (no such data in the dictionary, or the values "
-    "you read show it is not filled in), say so plainly, never answer "
-    "another question in its place, and end with a ```gap block holding {\"missing\": "
-    "\"what is not recorded\", \"would_live\": \"where it would be kept\"}. Emit ```gap "
-    "only when the core question has no answer in any source; if you answer from "
-    "other fields or messages, state the sparse coverage in prose without ```gap.")
+    "- If the question has two unsettled readings with different answers, ask back with a "
+    "```clarify block: {\"question\":\"...\",\"options\":[\"...\",\"...\"]} (2-4 options). "
+    "If no source holds the core answer, say so plainly and end with a ```gap block: "
+    "{\"missing\":\"...\",\"would_live\":\"...\"} (omit ```gap when answering from partial data).")
 
 
 def _text(value: Any, most: int) -> Optional[str]:
@@ -117,15 +110,10 @@ def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]
 # ---------------------------------------------------------------- the items block
 
 ITEMS_LINE = (
-    "- Only for an open action or inbox list of things the person needs to act on now "
-    "(what do I have to do, decide, reply to, or follow up on), put those action items in "
-    "one ```items block: {\"groups\": [{\"title\": \"Decide\", \"items\": [{\"source\": "
-    "\"Mail\", \"who\": \"name\", \"when\": \"24 Nov, 9:12 AM\", \"ref\": \"<the ref or "
-    "handle a result showed for it>\", \"text\": \"one or two short lines: what is "
-    "needed\"}]}]}. Groups by what the person must do (Decide, Reply, Follow up, Heads up), "
-    "in that order; source: Mail, Teams, Planner, Mission Control, Business Central, "
-    "Calendar...; quotes short. For factual or historical questions (what happened, what "
-    "was promised), write the findings in prose or a table, not an items block.")
+    "- Only for live action/inbox lists (what to do/decide/reply/follow up on now), emit "
+    "one ```items block: {\"groups\":[{\"title\":\"Decide\",\"items\":[{\"source\":\"Mail\","
+    "\"who\":\"name\",\"when\":\"24 Nov, 9:12 AM\",\"ref\":\"<ref/handle>\",\"text\":\"...\"}]}]} "
+    "(titles: Decide, Reply, Follow up, Heads up). Use prose/tables for factual questions.")
 
 SOURCE_LABELS = {"graph-mail": "Mail", "teams-chat": "Teams", "teams-channel": "Teams",
                  "calendar-event": "Calendar", "meeting-transcript": "Meeting",

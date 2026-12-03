@@ -743,28 +743,19 @@ function WAssistInner() {
         </div>
       ) : (
         <div className="mt-3">
-          {tab === "ready" && readySuggestionRows.length > 0 && (
-            <div className="mb-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter ready work" data-testid="ready-sub-filters">
-              {([
-                ["all", `All ready (${readyAllRows.length})`],
-                ["drafts", `Assist drafts (${readyDraftRows.length})`],
-                ["suggestions", `Proactive suggestions (${readySuggestionRows.length})`],
-              ] as const).map(([k, lbl]) => (
-                <button
-                  key={k}
-                  type="button"
-                  aria-pressed={readySub === k}
-                  onClick={() => {
-                    setReadySub(k);
-                    setCursor(0);
-                  }}
-                  className={`h-7 rounded-md px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
-                    readySub === k ? "bg-surface-2 text-fg ring-1 ring-border-strong" : "text-muted hover:bg-hover hover:text-fg"
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
+          {tab === "ready" && readySub !== "all" && (
+            <div className="mb-2 flex items-center gap-2 text-[12.5px] text-[var(--w-ink-2)]" data-testid="ready-sub-active">
+              <span>Showing {readySub === "suggestions" ? "proactive suggestions" : "Assist drafts"} only.</span>
+              <button
+                type="button"
+                className="font-medium text-[var(--w-accent)] underline-offset-2 hover:underline cursor-pointer"
+                onClick={() => {
+                  setReadySub("all");
+                  setCursor(0);
+                }}
+              >
+                Show all
+              </button>
             </div>
           )}
 
@@ -1839,10 +1830,10 @@ function DetailContent({
         }
       }}
     >
-      <div className="px-5 pt-3.5" data-testid="assist-detail-meta-strip">
+      <div className="shrink-0 px-5 pt-3.5" data-testid="assist-detail-meta-strip">
         <div className="flex items-start justify-between gap-3">
           <h2
-            className="min-w-0 flex-1 text-[17.5px] leading-[23px] font-bold tracking-[-0.015em] text-[var(--w-ink)]"
+            className="line-clamp-2 min-w-0 flex-1 text-[17px] leading-[23px] font-semibold tracking-[-0.015em] text-[var(--w-ink)]"
             data-testid="assist-detail-title"
           >
             {heading}
@@ -2061,7 +2052,7 @@ function DetailContent({
       <div
         ref={bodyRef}
         onScroll={(e) => setBodyScrolled(e.currentTarget.scrollTop > 4)}
-        className={`min-h-0 flex-1 overflow-y-auto border-t px-5 pt-3.5 pb-5 transition-colors ${bodyScrolled ? "border-border-strong" : "border-border"}`}
+        className={`min-h-0 flex-1 overflow-y-auto scroll-pt-5 border-t px-5 pt-4 pb-6 transition-colors ${bodyScrolled ? "border-border-strong" : "border-border"}`}
       >
         <SafeBoundary label="Inspector" resetKey={open.id}>
           {/* 1. Draft & Act (default tab — immediately visible above the fold; stays mounted with hidden when inactive to preserve unsaved edits) */}

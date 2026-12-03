@@ -597,6 +597,38 @@ def _strip_reply(said: str) -> str:
     return said
 
 
+# Raw internal handles, schema/table names, tool names, or leaked planning meta-talk that
+# warrant a fallback LLM rewrite under PLX_HUMANIZE=rewrite when deterministic repair()
+# couldn't eliminate them; clean plain-English answers skip the blocking LLM round-trip (0 ms).
+_FENCED_CODE_RX = re.compile(r"```+.*?(?:```+|$)", re.S)
+_INTERNAL_JARGON_RX = re.compile(
+    r"(?:"
+    r"\b(?:graph-mail|graph|email|teams-chat|teams-channel|calendar-event|meeting-transcript|"
+    r"sharepoint|sharepoint-list|planner-task|sage|fm|filemaker|record|sql|doc|api|bc|original)://\S|"
+    r"\b(?:biz|ontology)\.[a-z][a-z0-9_]+\b|"
+    r"\bplx\.[a-z][a-z0-9_]+\b|"
+    r"\b(?:purchase_orders|purchase_order_lines|supplier_invoices|supplier_balances|"
+    r"sales_orders|sales_invoices|sales_invoice_lines|customer_balances|"
+    r"receipt_lines|freight_bills|teams_messages|sharepoint_files|record_links|"
+    r"source_systems|of_record|open_state|data_as_of|limit_hit|withheld_columns)\b|"
+    r"\bpilot\s*=\s*true\b|"
+    r"\b(?:there was only one part to this question|the tool for listing the parts|"
+    r"i couldn't use the tool for listing|i could not use the tool for listing|"
+    r"so i split the question|both readings i took|nothing was left unread|"
+    r"the step that records a question's parts)\b"
+    r")",
+    re.I,
+)
+
+
+def has_internal_jargon(text: str) -> bool:
+    """True when ``text`` (outside fenced code blocks) still leaks raw internal URIs,
+    schema/table/field names, ``plx.*`` tool names, or planning self-talk that plain-English
+    deterministic cleanup did not resolve."""
+    cleaned = _FENCED_CODE_RX.sub(" ", str(text or ""))
+    return bool(_INTERNAL_JARGON_RX.search(cleaned))
+
+
 def polish(text: str, *, kind: str = "answer", person: Optional[str] = None,
            rewrite: Optional[Callable[[str], Optional[str]]] = None,
            verify: Optional[Callable[[str], bool]] = None,
@@ -622,10 +654,19 @@ def polish(text: str, *, kind: str = "answer", person: Optional[str] = None,
     if fixed != text and (verify is None or verify(fixed)):
         out, action = fixed, "repaired"
     after = style.check(out, kind=kind, allow=allow)
-    call = rewrite if rewrite is not None else (default_rewriter() if use_default else None)
-    # the model is asked only about spots it may fix (``DELETABLE``): a flagged text
-    # with none (a reveal, a stock word) keeps its wording and costs no model turn
-    if after.flagged and call is not None and any(h.family in DELETABLE for h in after.hits):
+    explicit_rewrite = rewrite is not None
+    call = rewrite if explicit_rewrite else (default_rewriter() if use_default else None)
+    # Under default PLX_HUMANIZE=rewrite (no explicit test/caller rewriter), skip the
+    # blocking second-LLM rewrite round-trip whenever deterministic checks confirm the text
+    # is already clean plain English (zero raw internal URIs, schema/table names, plx.* tools,
+    # or planning self-talk). Only spend a second LLM turn when internal jargon remains.
+    should_llm_rewrite = (
+        after.flagged
+        and call is not None
+        and any(h.family in DELETABLE for h in after.hits)
+        and (explicit_rewrite or has_internal_jargon(out))
+    )
+    if should_llm_rewrite:
         # the model is shown the text masked (``operating.card_text``: no card number or
         # credential reaches it, whichever ``rewrite`` a caller passes), and its rewrite
         # is checked against that masked text: a rewrite used shows them masked too

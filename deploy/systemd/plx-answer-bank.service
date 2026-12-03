@@ -26,7 +26,7 @@ Environment=PGAPPNAME=%N
 Environment=PLX_ONTOLOGY_PG=only
 Environment="PGOPTIONS=-c default_transaction_read_only=on -c max_parallel_workers_per_gather=0"
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
-ExecStart=/data/venv/bin/python3 -m operating.answer_bank_store build --state-dir /data/plx-state --if-stale
+ExecStart=@PLX_CURRENT@/deploy/spark/answer_bank.sh /data/plx-state /data/scratch/plx-answer-bank
 Nice=19
 CPUWeight=20
 IOWeight=20

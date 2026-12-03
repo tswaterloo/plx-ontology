@@ -21,6 +21,8 @@ Wants=network-online.target
 Slice=system.slice
 # names its Postgres sessions after the unit (ARCH T2)
 Environment=PLX_ONTOLOGY_PG=only
+# aligned with plan-resident (operating/test_records.py): BC go-live day for pre-go-live test record filtering
+Environment=PLX_BC_GO_LIVE_DATE=2026-03-28
 # Bound glibc per-thread malloc arenas (100+ threads) so freed heap returns cleanly instead of fragmenting into swap
 Environment=MALLOC_ARENA_MAX=4
 Environment=PGAPPNAME=%N

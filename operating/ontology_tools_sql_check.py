@@ -49,6 +49,12 @@ returning checkpoint security reassign abort start transaction
 """.split())
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LOCKING = re.compile(r"\bfor\s+(update|share|no\s+key|key\s+share)\b")
+# Dynamic LIKE/ILIKE join on a handle column (e.g. ``e.handle LIKE '%' || a.message_ref || '%'``)
+# forces an unindexed nested-loop scan across millions of rows (368 s live).
+_HANDLE_DYNAMIC_LIKE = re.compile(
+    r"\bhandle\s+(?:not\s+)?i?like\s+(?:'[^']*'\s*\|\||[A-Za-z_][\w.]*\s*\|\||concat\s*\()",
+    re.I,
+)
 
 
 def _bad(message: str, hint: str | None = None) -> ToolError:
@@ -244,6 +250,13 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
     flat = " ".join(t.lower() for k, t in tokens if k == "word")
     if _LOCKING.search(flat):
         raise _bad("locking clauses (FOR UPDATE / SHARE) are not allowed")
+    if _HANDLE_DYNAMIC_LIKE.search(text):
+        raise _bad(
+            "dynamic LIKE/ILIKE pattern matching on 'handle' forces a full-table scan",
+            "join attachments to emails with exact indexed equality: "
+            "e.handle = split_part(a.handle, '#attachment=', 1), or use the package tools "
+            "(plx.shipment_cost_package / plx.purchase_order_package)",
+        )
     if bare_views and _has_qualified_table(tokens):
         raise _bad("schema-qualified names are not allowed: read the views by their bare names",
                    "plx.sql {\"describe\": true} lists them")

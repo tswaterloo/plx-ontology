@@ -75,6 +75,24 @@ function cleanArtifactTitle(raw: string | null | undefined, fallback: string, fr
   return cleaned[0].toUpperCase() + cleaned.slice(1);
 }
 
+const LOOKUP_ABOUT_RE = /^(?:mail,\s*teams\s+and\s+documents|names|lookup|metadata|schema|tables?)$/i;
+const LOOKUP_COL_RE = /^(?:kind_total|table_name|entity_type|record_type|object_type|citation|snippet)$/i;
+
+/** True when a table looks like an internal lookup/metadata summary (e.g. `kind / status / kind_total`) rather than user-facing business rows. */
+export function isLookupMetadataTable(columns: readonly string[], about?: string | null): boolean {
+  if (about && LOOKUP_ABOUT_RE.test(about.trim())) return true;
+  const normCols = columns.map((c) => c.trim().toLowerCase().replace(/\s+/g, "_"));
+  if (normCols.some((c) => LOOKUP_COL_RE.test(c))) return true;
+  const colSet = new Set(normCols);
+  if (
+    colSet.has("kind") &&
+    (colSet.has("status") || colSet.has("example") || colSet.has("kind_total") || colSet.has("total") || colSet.has("count") || colSet.has("n"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function filterHiddenTableColumns(
   head: string[],
   rows: (string | null)[][],
@@ -122,9 +140,34 @@ export function artifactsFromAnswer(
       summary,
     });
   } else {
-    const dataSource = cited.find((t) => (t.columns ?? []).length > 0 && (t.rows ?? []).length > 0);
-    const mdTable = !dataSource && summary ? splitTables(summary).find((s) => s.kind === "table") : undefined;
-    if (dataSource) {
+    // Unified precedence with AskDisplaySwitcher: written markdown table first, then first non-lookup cited table.
+    const mdTable = summary
+      ? splitTables(summary).find((s) => s.kind === "table" && s.head.length > 0 && s.rows.length > 0)
+      : undefined;
+    const dataSource = cited.find(
+      (t) =>
+        (t.columns ?? []).length > 0 &&
+        (t.rows ?? []).length > 0 &&
+        !isLookupMetadataTable(t.columns ?? [], t.about),
+    );
+    if (mdTable && mdTable.kind === "table") {
+      const cleanMd = filterHiddenTableColumns(mdTable.head, mdTable.rows);
+      out.push({
+        id: `${turnId}:table`,
+        kind: "table",
+        title: shortQ,
+        subtitle: `Data table · ${plural(cleanMd.rows.length, "row")}`,
+        question: q,
+        table: {
+          head: cleanMd.head,
+          rows: cleanMd.rows,
+          sql: dataSource?.query ?? null,
+          asOf: dataSource?.as_of ?? null,
+        },
+        cited,
+        summary,
+      });
+    } else if (dataSource) {
       const cleanDs = filterHiddenTableColumns(dataSource.columns ?? [], dataSource.rows ?? []);
       out.push({
         id: `${turnId}:table`,
@@ -139,21 +182,6 @@ export function artifactsFromAnswer(
           asOf: dataSource.as_of ?? null,
           totalRows: dataSource.records,
           truncated: cleanDs.rows.length < dataSource.records,
-        },
-        cited,
-        summary,
-      });
-    } else if (mdTable && mdTable.kind === "table" && mdTable.rows.length > 0) {
-      const cleanMd = filterHiddenTableColumns(mdTable.head, mdTable.rows);
-      out.push({
-        id: `${turnId}:table`,
-        kind: "table",
-        title: shortQ,
-        subtitle: `Data table · ${plural(cleanMd.rows.length, "row")}`,
-        question: q,
-        table: {
-          head: cleanMd.head,
-          rows: cleanMd.rows,
         },
         cited,
         summary,

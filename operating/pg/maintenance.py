@@ -27,11 +27,13 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+import shutil
 import subprocess
-from typing import Any
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from operating.pg.chunked import Job, Slice, block_ranges, ctid_where
+from operating import disk_budget
+from operating.pg.chunked import Job, Slice, block_ranges, ctid_where, window_free
 from operating.pg import wal_budget
 
 REPACK_TABLES = ("ontology.event_objects", "ontology.value_sources", "ontology.events",
@@ -40,6 +42,39 @@ REPACK_TABLES = ("ontology.event_objects", "ontology.value_sources", "ontology.e
 VACUUM_TABLES = ("ontology.link_rows", "ontology.value_cells", "ontology.value_sources",
                  "ontology.object_versions", "ontology.identifiers", "ontology.events",
                  "ontology.event_objects")
+
+# High-churn tables missing custom autovacuum reloptions: default 20% scale factor lets
+# millions of dead tuples accumulate before autovacuum triggers.
+AUTOVACUUM_TUNED_TABLES: tuple[str, ...] = (
+    "biz.lineage",
+    "biz.daily_changes_objects",
+    "biz.record_links",
+    "biz.records",
+    "ontology.chunk_words",
+    "search.chunks",
+)
+AUTOVACUUM_RELOPTIONS: dict[str, float | int] = {
+    "autovacuum_vacuum_scale_factor": 0.01,
+    "autovacuum_analyze_scale_factor": 0.01,
+    "autovacuum_vacuum_cost_limit": 1000,
+}
+_ALLOWED_AUTOVACUUM_KEYS = frozenset({
+    "autovacuum_vacuum_scale_factor",
+    "autovacuum_analyze_scale_factor",
+    "autovacuum_vacuum_cost_limit",
+    "autovacuum_vacuum_threshold",
+    "autovacuum_analyze_threshold",
+    "autovacuum_vacuum_cost_delay",
+})
+
+# Automated bloat-threshold repack defaults: tables >=5 GiB total, >=2 GiB heap,
+# >35% dead/bloat share, and >=1 GiB estimated reclaimable heap bytes.
+BLOAT_REPACK_MIN_GIB = 5.0
+BLOAT_REPACK_MIN_HEAP_GIB = 2.0
+BLOAT_REPACK_MIN_RECLAIM_GIB = 1.0
+BLOAT_REPACK_MIN_PCT = 35.0
+BLOAT_REPACK_MAX_LOAD = 12.0
+BLOAT_REPACK_LOAD_WAIT_S = 3600.0
 
 
 def _run_name(run: str | None) -> str:
@@ -363,3 +398,345 @@ def copy_sample(conn: Any, source_dsn: str = "", table: str = "", fraction: str 
         Slice(key=f"{a}", part=name, fn=_copy_range, args=(source_dsn, name, into, a, b),
               weight=b - a)
         for a, b in picked])
+
+
+# --- autovacuum tuning: idempotent per-table reloptions for high-churn tables ------------
+
+
+def _parse_reloptions(raw: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for item in raw:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _reloption_matches(have: str | None, want: float | int) -> bool:
+    if have is None:
+        return False
+    try:
+        return abs(float(have) - float(want)) <= 1e-9
+    except ValueError:
+        return have == str(want)
+
+
+def _validate_autovacuum_options(options: Mapping[str, float | int]) -> dict[str, float | int]:
+    cleaned: dict[str, float | int] = {}
+    for key, val in options.items():
+        if key not in _ALLOWED_AUTOVACUUM_KEYS:
+            raise ValueError(f"maintenance_bad_autovacuum_option: {key!r}")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+            raise ValueError(f"maintenance_bad_autovacuum_value: {key}={val!r}")
+        cleaned[key] = val
+    if not cleaned:
+        raise ValueError("maintenance_no_autovacuum_options")
+    return cleaned
+
+
+def _tune_one_table(conn: Any, table: str, options: Mapping[str, float | int],
+                    *, dry_run: bool = False) -> dict[str, Any]:
+    opts = _validate_autovacuum_options(options)
+    row = conn.execute(
+        "SELECT c.oid, c.reloptions FROM pg_class c WHERE c.oid = to_regclass(%s)",
+        (table,)).fetchone()
+    if row is None or row[0] is None:
+        return {"table": table, "status": "missing"}
+    have = _parse_reloptions(row[1])
+    diff = {k: v for k, v in opts.items() if not _reloption_matches(have.get(k), v)}
+    if not diff:
+        return {"table": table, "status": "unchanged", "reloptions": have}
+    if dry_run:
+        return {"table": table, "status": "would_update", "pending": diff, "current": have}
+    assigns = ", ".join(f"{k} = {v}" for k, v in opts.items())
+    conn.execute(f"ALTER TABLE {_quoted(table)} SET ({assigns})")
+    return {"table": table, "status": "updated", "applied": dict(opts), "previous": have}
+
+
+def ensure_autovacuum_tuning(
+    conn: Any,
+    tables: Sequence[str] | str | None = None,
+    *,
+    options: Mapping[str, float | int] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently apply custom autovacuum reloptions to high-churn tables.
+
+    Tables that do not exist in the current database are reported as ``missing``; tables
+    whose ``reloptions`` already match are reported as ``unchanged`` without issuing
+    ``ALTER TABLE``.
+    """
+    if isinstance(tables, str) or tables is None:
+        names = _names(tables, AUTOVACUUM_TUNED_TABLES)
+    else:
+        names = _names(",".join(tables), AUTOVACUUM_TUNED_TABLES)
+    opts = _validate_autovacuum_options(
+        AUTOVACUUM_RELOPTIONS if options is None else options)
+    results: dict[str, dict[str, Any]] = {}
+    counts = {"updated": 0, "would_update": 0, "unchanged": 0, "missing": 0}
+    for table in names:
+        res = _tune_one_table(conn, table, opts, dry_run=dry_run)
+        results[table] = res
+        counts[res["status"]] = counts.get(res["status"], 0) + 1
+    return {
+        "dry_run": bool(dry_run),
+        "options": opts,
+        "counts": counts,
+        "tables": results,
+    }
+
+
+def autovacuum_tuning(conn: Any, tables: str | None = None, run: str | None = None,
+                      dry_run: str = "0") -> Job:
+    """Chunked job: apply :data:`AUTOVACUUM_RELOPTIONS` to :data:`AUTOVACUUM_TUNED_TABLES`."""
+    names = _names(tables, AUTOVACUUM_TUNED_TABLES)
+    opts = dict(AUTOVACUUM_RELOPTIONS)
+    is_dry = dry_run not in ("0", "", "false", "False")
+    return Job(name=f"autovacuum-tuning-{_run_name(run)}", slices=[
+        Slice(key=table, part=table.split(".", 1)[0], fn=_tune_one_table,
+              args=(table, opts), transactional=False, statement_seconds=30)
+        if not is_dry else
+        Slice(key=table, part=table.split(".", 1)[0],
+              fn=lambda c, t, o: _tune_one_table(c, t, o, dry_run=True),
+              args=(table, opts), transactional=False, statement_seconds=30)
+        for table in names])
+
+
+# --- automated bloat-threshold repack ----------------------------------------------------
+
+BLOAT_CANDIDATES_SQL = """
+SELECT n.nspname || '.' || c.relname AS table_name,
+       pg_total_relation_size(c.oid) AS total_bytes,
+       pg_relation_size(c.oid) AS heap_bytes,
+       COALESCE(st.n_live_tup, 0) AS n_live_tup,
+       COALESCE(st.n_dead_tup, 0) AS n_dead_tup
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
+WHERE c.relkind = 'r'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND pg_total_relation_size(c.oid) >= %s
+  AND pg_relation_size(c.oid) >= %s
+  AND EXISTS (
+      SELECT 1 FROM pg_index i
+      WHERE i.indrelid = c.oid AND i.indisvalid
+        AND (i.indisprimary OR (
+            i.indisunique AND NOT EXISTS (
+                SELECT 1 FROM unnest(i.indkey) k
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k
+                WHERE NOT a.attnotnull
+            )
+        ))
+  )
+ORDER BY pg_total_relation_size(c.oid) ASC"""
+
+
+def _table_bloat_pct(conn: Any, table: str, n_live: int, n_dead: int) -> tuple[float, str]:
+    """Estimate dead/bloat share (%) for ``table``.
+
+    Uses ``pgstattuple_approx`` when available and permitted (wrapped in a savepoint if
+    inside a transaction so ``UndefinedFunction`` / ``InsufficientPrivilege`` never aborts
+    an open transaction). Falls back cleanly to ``pg_stat_user_tables`` dead-tuple ratio
+    (``n_dead_tup / (n_live_tup + n_dead_tup)``), never unadjusted ``pg_stats.avg_width``.
+    """
+    in_tx = not bool(getattr(conn, "autocommit", True))
+    row = None
+    try:
+        if in_tx:
+            conn.execute("SAVEPOINT _plx_bloat_probe")
+        row = conn.execute(
+            "SELECT dead_tuple_percent, approx_free_percent "
+            "FROM pgstattuple_approx(%s::regclass)", (table,)).fetchone()
+        if in_tx:
+            conn.execute("RELEASE SAVEPOINT _plx_bloat_probe")
+    except Exception as error:  # noqa: BLE001 - missing/unprivileged pgstattuple falls back cleanly
+        if type(error).__name__ not in ("UndefinedFunction", "InsufficientPrivilege"):
+            raise
+        if in_tx:
+            conn.execute("ROLLBACK TO SAVEPOINT _plx_bloat_probe")
+            conn.execute("RELEASE SAVEPOINT _plx_bloat_probe")
+        row = None
+    if row is not None and row[0] is not None and row[1] is not None:
+        return round(min(100.0, max(0.0, float(row[0]) + float(row[1]))), 1), "pgstattuple_approx"
+    total_tup = max(0, int(n_live)) + max(0, int(n_dead))
+    dead_pct = (100.0 * max(0, int(n_dead)) / total_tup) if total_tup > 0 else 0.0
+    return round(min(100.0, dead_pct), 1), "pg_stat_dead_ratio"
+
+
+def find_bloated_tables(
+    conn: Any,
+    *,
+    min_gib: float = BLOAT_REPACK_MIN_GIB,
+    min_heap_gib: float = BLOAT_REPACK_MIN_HEAP_GIB,
+    min_reclaim_gib: float = BLOAT_REPACK_MIN_RECLAIM_GIB,
+    min_bloat_pct: float = BLOAT_REPACK_MIN_PCT,
+    skip: Sequence[str] | str | None = None,
+    tables: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return repack-eligible tables exceeding ``min_gib`` GiB total, ``min_heap_gib`` GiB
+    heap, ``min_bloat_pct``% estimated dead/bloat share, and ``min_reclaim_gib`` GiB
+    estimated reclaimable heap bytes, lightest first, honoring ``default_skip()``."""
+    extra_skip = ([x.strip() for x in skip.split(",") if x.strip()]
+                  if isinstance(skip, str) else list(skip or ()))
+    skips = default_skip() + extra_skip
+    for x in skips:
+        if not all(part.replace("_", "").isalnum()
+                   for part in x.removesuffix("*").split(".")) or x.count(".") != 1:
+            raise ValueError(f"maintenance_bad_name: {x!r}")
+    named = set(_names(tables, ())) if tables else None
+    min_bytes = int(max(0.0, float(min_gib)) * 1024 ** 3)
+    min_heap_bytes = int(max(0.0, float(min_heap_gib)) * 1024 ** 3)
+    min_reclaim_bytes = int(max(0.0, float(min_reclaim_gib)) * 1024 ** 3)
+    rows = conn.execute(
+        BLOAT_CANDIDATES_SQL,
+        (0 if named is not None else min_bytes, 0 if named is not None else min_heap_bytes),
+    ).fetchall()
+    picked: list[dict[str, Any]] = []
+    for table, total_b, heap_b, n_live, n_dead in rows:
+        if _skipped(table, skips):
+            continue
+        if named is not None and table not in named:
+            continue
+        total_b = int(total_b)
+        heap_b = int(heap_b)
+        if named is None and (total_b <= min_bytes or heap_b <= min_heap_bytes):
+            continue
+        bloat_pct, method = _table_bloat_pct(conn, table, int(n_live), int(n_dead))
+        reclaim_bytes = int(heap_b * (bloat_pct / 100.0))
+        if bloat_pct > float(min_bloat_pct) and (named is not None or reclaim_bytes >= min_reclaim_bytes):
+            picked.append({
+                "table": table,
+                "total_bytes": total_b,
+                "heap_bytes": heap_b,
+                "reclaimable_bytes": reclaim_bytes,
+                "bloat_pct": bloat_pct,
+                "measured": method,
+                "n_live_tup": int(n_live),
+                "n_dead_tup": int(n_dead),
+            })
+    return picked
+
+
+def _repack_bloated_one(
+    conn: Any,
+    table: str,
+    jobs: int,
+    wait_timeout: int,
+    max_load: float,
+    load_wait_s: float,
+    disk_path: str = "/data",
+    disk_floor_gb: float | None = None,
+    dry_run: bool = False,
+    *,
+    load: Any = None,
+    sleep: Any = None,
+    free_gb: Any = None,
+    window_check: Any = None,
+    repack_fn: Any = None,
+    budget_environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run ``pg_repack`` on one bloated table only when window locks are clear, peak space
+    is reserved above ``disk_budget``'s 60 GB floor, box load is ``< max_load``, and
+    standby WAL lag is within budget.
+
+    Never returns a fake "skipped" dict for ``window_held`` or ``disk_floor`` (which would
+    poison the chunked checkpoint for the day): raises so the slice is not marked done.
+    """
+    import time as _time
+    load = load or _load
+    sleep = sleep or _time.sleep
+    env = os.environ if budget_environ is None else budget_environ
+
+    before = _sizes(conn, [table]).get(table)
+    if before is None:
+        return {"skipped": "table_gone"}
+
+    win_hook = window_check or window_free(job="pg-upkeep")
+    win_reason = win_hook(Slice(key=table, part=table, disk_gb=before / 1024 ** 3), [])
+    if win_reason:
+        raise RuntimeError(f"bloat_repack_window_held: {win_reason}")
+
+    need_gb = before / 1024 ** 3
+    if free_gb is not None or disk_floor_gb is not None:
+        floor = disk_budget.floor_gb(env) if disk_floor_gb is None else float(disk_floor_gb)
+        avail_gb = float((free_gb or (lambda p: shutil.disk_usage(p).free / 1024 ** 3))(disk_path))
+        if avail_gb - need_gb < floor:
+            raise disk_budget.Refused(f"bloat-repack:{table}", need_gb, avail_gb - floor)
+        reserved = False
+    elif dry_run:
+        st = disk_budget.status(path=disk_path, environ=env)
+        if st["available_gb"] < need_gb:
+            raise disk_budget.Refused(f"bloat-repack:{table}", need_gb, st["available_gb"])
+        reserved = False
+    else:
+        disk_budget.reserve(f"bloat-repack:{table}", need_gb, ttl_s=7200,
+                            path=disk_path, environ=env)
+        reserved = True
+
+    try:
+        waited = 0.0
+        while load() >= max_load:
+            if waited >= load_wait_s:
+                raise RuntimeError(
+                    f"bloat_repack_load_high: load {load():.1f} >= {max_load:g} for {waited:.0f} s")
+            sleep(60)
+            waited += 60
+
+        if dry_run:
+            return {"dry_run": True, "table": table, "bytes_before": before, "would_repack": True}
+
+        wal_budget.Budget.for_conn(conn, job=f"repack {table}").wait(
+            max_seconds=wal_budget.max_wait_seconds())
+        runner = repack_fn or _repack_one
+        return runner(conn, table, jobs, wait_timeout)
+    finally:
+        if reserved:
+            disk_budget.release(f"bloat-repack:{table}", environ=env)
+
+
+def bloat_repack(
+    conn: Any,
+    tables: str | None = None,
+    skip: str | None = None,
+    run: str | None = None,
+    min_gib: str = str(BLOAT_REPACK_MIN_GIB),
+    min_heap_gib: str = str(BLOAT_REPACK_MIN_HEAP_GIB),
+    min_reclaim_gib: str = str(BLOAT_REPACK_MIN_RECLAIM_GIB),
+    min_bloat_pct: str = str(BLOAT_REPACK_MIN_PCT),
+    jobs: str = "2",
+    wait_timeout: str = "60",
+    max_load: str = str(BLOAT_REPACK_MAX_LOAD),
+    disk_path: str = "/data",
+    dry_run: str = "0",
+) -> Job:
+    """Chunked job: safe ``pg_repack`` for tables exceeding ``min_gib`` GiB total (default 5),
+    ``min_heap_gib`` GiB heap (default 2), ``>min_bloat_pct``% (default 35%) estimated
+    dead/bloat share, and ``min_reclaim_gib`` GiB reclaimable heap (default 1), lightest first.
+
+    Respects ``disk_budget``'s 60 GB floor, load ``<12``, ``ontology.window_lock``, and
+    ``wal_budget``.
+    """
+    candidates = find_bloated_tables(
+        conn, min_gib=float(min_gib), min_heap_gib=float(min_heap_gib),
+        min_reclaim_gib=float(min_reclaim_gib), min_bloat_pct=float(min_bloat_pct),
+        skip=skip, tables=tables)
+    is_dry = dry_run not in ("0", "", "false", "False")
+    args = (int(jobs), int(wait_timeout), float(max_load),
+            float(BLOAT_REPACK_LOAD_WAIT_S), disk_path, None, is_dry)
+    return Job(
+        name=f"bloat-repack-{_run_name(run)}",
+        order="lightest",
+        info={"candidates": candidates, "min_gib": float(min_gib),
+              "min_heap_gib": float(min_heap_gib),
+              "min_reclaim_gib": float(min_reclaim_gib),
+              "min_bloat_pct": float(min_bloat_pct)},
+        slices=[
+            Slice(key=item["table"], part=item["table"], fn=_repack_bloated_one,
+                  args=(item["table"], *args), weight=item["total_bytes"],
+                  disk_gb=item["total_bytes"] / 1024 ** 3,
+                  transactional=False, statement_seconds=0)
+            for item in candidates
+        ],
+    )

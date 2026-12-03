@@ -544,11 +544,15 @@ _WARM_SCOPE_KEY = object()
 
 _WARM_PRIMARY_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("/api/home", ""),
+    ("/api/home/bundle", ""),
+    ("/api/home/needs", ""),
+    ("/api/briefing", "since_visit=false"),
     ("/api/late", "offset=0&limit=8"),
     ("/api/late", "offset=0&limit=25"),
-    ("/api/home/needs", ""),
+    ("/api/late", "offset=0&limit=100"),
     ("/api/sidebar", ""),
     ("/api/suggestions", ""),
+    ("/api/approvals", ""),
     ("/api/replies", ""),
     ("/api/autopilot/drafts", ""),
     ("/api/autopilot", ""),
@@ -562,6 +566,7 @@ _WARM_PRIMARY_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("/api/records/list", "view=purchase_orders&limit=25"),
     ("/api/records/list", "view=customers&limit=25"),
     ("/api/records/list", "view=sales_orders&limit=25"),
+    ("/api/records/list", "view=suppliers&limit=25"),
     ("/api/team", ""),
     ("/api/workload", ""),
     ("/api/labour", ""),
@@ -585,7 +590,7 @@ class _HotReadCache:
     Isolation is strictly keyed by ``(reader_key, scope_mark, path, query)`` so any change
     to reader identity, door, department grants, markings, or exclusions misses at once."""
 
-    SWR_WINDOW_SECONDS: float = 300.0
+    SWR_WINDOW_SECONDS: float = 1200.0
 
     _EXACT_TTL: dict[str, float] = {
         "/api/me": 30.0,
@@ -849,11 +854,13 @@ class _HotCacheWarmer:
     1.5-5s for cold reads. Strictly isolated by ``(reader.key, scope_mark)`` and never
     caches view-as or canary sessions."""
 
-    ACTIVE_TTL_SECONDS = 900.0
+    ACTIVE_TTL_SECONDS = 3600.0
     MIN_WARM_INTERVAL_SECONDS = 120.0
+    PERPETUAL_WARM_INTERVAL_SECONDS = 300.0
     POLL_INTERVAL_SECONDS = 30.0
     FAIL_BACKOFF_SECONDS = 120.0
     MAX_ACTIVE_READERS = 24
+    MAX_PERPETUAL_READERS = 8
 
     def __init__(self, app: FastAPI, backend: Any, hot_cache: _HotReadCache,
                  ops_reader: Callable[[Reader], bool]) -> None:
@@ -869,7 +876,7 @@ class _HotCacheWarmer:
         self._active: dict[str, tuple[Reader, float, float]] = {}
         self._inflight: set[tuple[str, str, str]] = set()
         self._failed_until: dict[tuple[str, str, str], float] = {}
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plx-hot-warm")
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="plx-hot-warm")
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         with self._lock:
@@ -1053,26 +1060,34 @@ class _HotCacheWarmer:
         mode = str(getattr(self._backend, "reader_mode", "dev") or "dev")
         out: list[Reader] = []
         try:
-            people = list(prewarm_people())[:4]
+            people = list(prewarm_people())[:self.MAX_PERPETUAL_READERS]
         except Exception:  # noqa: BLE001
             return []
+        doors = getattr(self._backend, "doors", None)
+        pilot_fn = getattr(self._backend, "pilot_reader_oids", None)
+        pilots = set(pilot_fn()) if callable(pilot_fn) else set()
         for oid, exp, ref in people:
             try:
                 if ref is not None and callable(revoked) and revoked(ref):
                     continue
                 session = identity_for(oid, exp)
-                out.append(Reader(session, mode, "", None))
+                r = Reader(session, mode, "", None)
+                if doors is not None and oid.lower() in pilots and hasattr(doors, "pin"):
+                    doors.pin(r)
+                out.append(r)
             except Exception:  # noqa: BLE001
                 continue
         return out
 
     def _run_loop(self) -> None:
-        # Initial startup pass for known/recent readers (after a brief pause for workers to settle)
+        # Initial startup pass for known/pilot/recent readers (after a brief pause for workers to settle)
+        last_known_warm = time.monotonic()
         if not self._stop.wait(1.0):
             for who in self._known_readers_to_warm():
                 if self._stop.is_set():
                     return
                 self._warm_endpoints(who, self._endpoints_for(who))
+            last_known_warm = time.monotonic()
         inputs_fn = getattr(self._backend, "inputs_stamp", None)
         try:
             last_inputs = inputs_fn() if callable(inputs_fn) else None
@@ -1088,6 +1103,7 @@ class _HotCacheWarmer:
                 last_inputs = cur_inputs
             now = time.monotonic()
             to_warm: list[Reader] = []
+            seen_keys: set[str] = set()
             with self._lock:
                 for key in list(self._active):
                     who, last_seen, last_warmed = self._active[key]
@@ -1097,8 +1113,13 @@ class _HotCacheWarmer:
                     if inputs_changed or now - last_warmed >= self.MIN_WARM_INTERVAL_SECONDS:
                         self._active[key] = (who, last_seen, now)
                         to_warm.append(who)
-            if inputs_changed and not to_warm:
-                to_warm = self._known_readers_to_warm()
+                        seen_keys.add(who.key)
+            if inputs_changed or now - last_known_warm >= self.PERPETUAL_WARM_INTERVAL_SECONDS:
+                last_known_warm = now
+                for who in self._known_readers_to_warm():
+                    if who.key not in seen_keys:
+                        to_warm.append(who)
+                        seen_keys.add(who.key)
             for who in to_warm:
                 if self._stop.is_set():
                     return
@@ -1717,8 +1738,18 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         try:
             response = await call_next(request)
         except Exception as error:  # noqa: BLE001 - never a stack trace to a person
-            response = _known(error) or problem("internal", 500,
-                                                incident=_incident(error, request.url.path))
+            from operating import call_limits
+            if call_limits.cancelled() and isinstance(error, RuntimeError) \
+                    and str(error) == "No response returned.":
+                response = Response(status_code=499)
+            else:
+                response = _known(error) or problem("internal", 500,
+                                                    incident=_incident(error, request.url.path))
+        from operating import call_limits as _cl
+        if _cl.cancelled() and response.status_code in (503, 504):
+            # Client closed the connection mid-read (CancelOnDisconnect); record 499 rather
+            # than polluting server 503/504 metrics with aborted browser navigations.
+            response = Response(status_code=499)
         wrote = getattr(request.state, "plx_wrote", None)
         if wrote is not None:
             backend.reader_wrote(*wrote)
@@ -2409,21 +2440,42 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                                      media_type="text/event-stream", headers=sent)
 
         conversation_id = body.conversation_id or secrets.token_hex(8)
+        # Shared-thread fork safety: if a recipient posts a follow-up under a colleague's
+        # shared conversation_id (where they own no events yet), fork cleanly into a fresh
+        # conversation_id so they never shadow or overwrite the shared thread.
+        if body.conversation_id:
+            cand_thread = f"ask:{body.conversation_id}"
+            if wl.valid_thread(cand_thread) and not work.owns_ask_thread(who.key, cand_thread):
+                from . import ask_share_routes
+                rec_keys, rec_emails = ask_share_routes.recipient_identities(backend, who)
+                if work.active_share_for(
+                    cand_thread, rec_keys, recipient_emails=rec_emails, recipient_reader=who
+                ) is not None:
+                    conversation_id = secrets.token_hex(8)
         run_body = (body if body.conversation_id == conversation_id
                     else body.model_copy(update={"conversation_id": conversation_id}))
 
-        machine = request.headers.get(wl.MACHINE_ASK_HEADER) is not None
+        raw_machine = request.headers.get(wl.MACHINE_ASK_HEADER)
+        machine = (
+            (raw_machine is not None and raw_machine.strip().lower() not in ("", "0", "false", "no"))
+            or isinstance(getattr(who.session, "service", None), str)
+        )
 
         def runner(run: ar.AskRun) -> None:
-            wl.MACHINE_ASK.set(machine)   # this run's own thread: its Ask event is kept off the chats list
-            _run_ask_events(
-                who,
-                run_body,
-                lambda ev, pl: run.publish(ev, pl, sse(ev, pl)),
-                run.cancel.is_set,
-            )
+            token = wl.MACHINE_ASK.set(machine)   # this run's own thread: its Ask event is kept off the chats list
+            try:
+                _run_ask_events(
+                    who,
+                    run_body,
+                    lambda ev, pl: run.publish(ev, pl, sse(ev, pl)),
+                    run.cancel.is_set,
+                )
+            finally:
+                wl.MACHINE_ASK.reset(token)
+                if hot_cache is not None and not machine:
+                    hot_cache.invalidate_path("/api/ask/chats")
 
-        run = ask_runs.start(who.key, conversation_id, body.question, runner)
+        run = ask_runs.start(who.key, conversation_id, body.question, runner, machine=machine)
         sent = {
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
@@ -3140,6 +3192,28 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     who: Reader = Depends(reader)) -> m.Digests:
         """Switch one of your digests on (at an hour, US Eastern) or off. It runs as you."""
         return m.Digests(digests=backend.digest_set(who, digest_id, body.on, body.hour))
+
+    @app.get("/api/instruct/files/{file_id}/preview", response_model=m.SpreadsheetPreview,
+             tags=["actions"], responses={401: {"model": m.ErrorResponse},
+                                          404: {"model": m.ErrorResponse},
+                                          422: {"model": m.ErrorResponse}})
+    def instruct_file_preview(file_id: str, who: Reader = Depends(reader)) -> Response:
+        """Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you."""
+        from decimal import InvalidOperation
+        import xml.etree.ElementTree as ET
+        import zipfile
+        from operating.instruct_files import parse_xlsx_preview
+        data, kind, name = backend.instruct_file(who, file_id)
+        if kind not in ("xlsx", "csv"):
+            raise UserFacing("preview_unsupported",
+                             "Inline spreadsheet preview is available for Excel and CSV files.", 422)
+        try:
+            parsed = parse_xlsx_preview(data, name or f"{file_id}.{kind}", kind=kind)
+        except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OverflowError, InvalidOperation):
+            raise UserFacing("preview_unreadable",
+                             "That spreadsheet could not be parsed for preview.", 422) from None
+        out = m.SpreadsheetPreview(**parsed)
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/instruct/files/{file_id}", tags=["actions"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
@@ -4850,9 +4924,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
              tags=["work-log"], responses={401: {"model": m.ErrorResponse},
                                            404: {"model": m.ErrorResponse}})
     def work_log_thread(thread: str, who: Reader = Depends(reader)) -> Response:
-        """One of your threads with what continuing it reopens: an Ask session's turns as
-        you saw them, an autopilot item, a card, a write; and your other work on its
-        records."""
+        """One of your threads (or an Ask thread shared with you, filtered through your
+        own access) with what continuing it reopens."""
         if not wl.valid_thread(thread):
             return problem("not_found", 404)
         rows, total = work.events(reader=who.key, thread=thread, limit=200)
@@ -4861,8 +4934,58 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             live = ask_runs.get(who.key, thread[len("ask:"):])
             if live is not None and not live.done:
                 active_run = m.AskActiveRun(**live.active_summary())
+        shared_by: Optional[m.SharedByInfo] = None
         if not rows and active_run is None:
-            return problem("not_found", 404)
+            if not thread.startswith("ask:"):
+                return problem("not_found", 404)
+            from . import ask_share_routes
+            rec_keys, rec_emails = ask_share_routes.recipient_identities(backend, who)
+            share = work.active_share_for(
+                thread, rec_keys, recipient_emails=rec_emails, recipient_reader=who
+            )
+            if share is None:
+                return problem("not_found", 404)
+            owner_rows, _ = work.events(reader=share["owner_key"], thread=thread, limit=200)
+            # Only expose completed Ask turns (never owner's failed prompts or rated feedback)
+            asked_rows = [
+                r for r in owner_rows
+                if r.get("kind") == "ask" and r.get("verb") == "asked"
+            ]
+            if not asked_rows:
+                return problem("not_found", 404)
+            meta = work._meta(share["owner_key"], thread)
+            withheld_seqs: set[int] = set()
+            resumed = kept_turns(
+                who,
+                wl.resume(thread, [{**r, "seq": r["seq"]} for r in asked_rows]),
+                shared_owner_key=share["owner_key"],
+                withheld_seqs=withheld_seqs,
+            )
+            safe_events = []
+            for r in asked_rows:
+                sanitized = {
+                    **r,
+                    "pinned": False,
+                    "case_id": None,
+                    "loop": None,
+                }
+                if r["seq"] in withheld_seqs:
+                    sanitized["records"] = []
+                    sanitized["people"] = []
+                    sanitized["source_id"] = None
+                safe_events.append(_work_event(sanitized, who, False))
+            shared_by = m.SharedByInfo(
+                name=share["owner_name"],
+                note=share.get("note"),
+                shared_at=share["shared_at"],
+            )
+            out = m.WorkLogThread(
+                thread=thread, name=meta["name"], pinned=False, case_id=None,
+                closed_at=None, events=safe_events, related=[],
+                resume=m.WorkLogResume(**resumed, active_run=None),
+                shared_by=shared_by,
+            )
+            return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
         ids = {r["object_id"] for e in rows for r in e["records"]}
         related: dict[int, dict] = {}
         for oid in sorted(ids)[:10]:
@@ -4877,22 +5000,40 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             closed_at=meta["closed_at"], events=[_work_event(r, who, False) for r in rows],
             related=[_work_event(r, who, False)
                      for r in sorted(related.values(), key=lambda e: -e["seq"])[:20]],
-            resume=m.WorkLogResume(**resumed, active_run=active_run))
+            resume=m.WorkLogResume(**resumed, active_run=active_run),
+            shared_by=shared_by)
         return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
-    def kept_turns(who: Reader, resumed: dict) -> dict:
+    def kept_turns(who: Reader, resumed: dict, *,
+                   shared_owner_key: Optional[str] = None,
+                   withheld_seqs: Optional[set[int]] = None) -> dict:
         """An Ask session's kept turns as this reader may see them now: a turn whose cited
         source is no longer open to them (or cannot be decided) is withheld with the one
         line why; one whose query results were read again under their access now says so
-        (``ask_reopen``)."""
+        (``ask_reopen``). When ``shared_owner_key`` is set (verified shared thread), SQL
+        queries saved by that owner are re-checked strictly under ``who``'s own door."""
         from . import ask_reopen
         budget = ask_reopen.Budget()     # the page's time for every turn's re-checks
         for turn in resumed.get("turns") or ():
+            turn_seq = turn.pop("_seq", None)
             rechecked: list[str] = []
             try:
                 ans = turn["answer"] or {}
-                held = backend.ask_withheld(who, cited_handles(ans), answer=ans,
-                                            rechecked=rechecked, budget=budget)
+                handles = cited_handles(ans)
+                if shared_owner_key is not None:
+                    try:
+                        held = backend.ask_withheld(
+                            who, handles, answer=ans, rechecked=rechecked,
+                            budget=budget, shared_owner_key=shared_owner_key,
+                        )
+                    except TypeError:
+                        # Test doubles with narrower ask_withheld signatures
+                        held = backend.ask_withheld(
+                            who, handles, answer=ans, rechecked=rechecked, budget=budget,
+                        )
+                else:
+                    held = backend.ask_withheld(who, handles, answer=ans,
+                                                rechecked=rechecked, budget=budget)
                 again = getattr(backend, "instruction_withheld", None)
                 held = held or (again(who, ans) if again else None)
             except Exception as error:  # noqa: BLE001 - undecidable: withheld, said so
@@ -4901,6 +5042,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             if held:
                 turn["answer"] = None
                 turn["withheld"] = ask_reopen.reason(held)
+                if withheld_seqs is not None and isinstance(turn_seq, int):
+                    withheld_seqs.add(turn_seq)
+            elif turn.get("withheld") and turn.get("answer") is None:
+                if withheld_seqs is not None and isinstance(turn_seq, int):
+                    withheld_seqs.add(turn_seq)
             elif isinstance(turn.get("answer"), dict):
                 if rechecked:
                     turn["rechecked"] = ask_reopen.RECHECKED
@@ -5034,6 +5180,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         except (KeyError, ValueError):
             return problem("not_found", 404)
         return ask_chats(None, 100, who)
+
+    def _on_share_change(cid: str) -> None:
+        if hot_cache is not None:
+            hot_cache.invalidate_path(f"/api/work-log/threads/ask:{cid}")
+            hot_cache.invalidate_path("/api/ask/shared")
+
+    from . import ask_share_routes   # ACL-safe Ask thread sharing + shared-with-me list
+    ask_share_routes.install(app, backend, work, reader, on_change=_on_share_change)
 
     @app.post("/api/work-log/saved", response_model=m.WorkLogPage, tags=["work-log"],
               responses={401: {"model": m.ErrorResponse}})

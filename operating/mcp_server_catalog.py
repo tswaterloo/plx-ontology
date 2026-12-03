@@ -8,9 +8,9 @@ from typing import Any
 from . import (
     action_tools, answer_gate, injection_guard, kind_confirmation, mcp_portfolio, meeting_agenda,
     ontology_query, ontology_tools, ontology_tools_aggregate, ontology_tools_changes,
-    ontology_tools_evidence, ontology_tools_investigate, ontology_tools_process,
-    ontology_tools_business, ontology_tools_search, ontology_tools_sql, ontology_tools_table, ontology_tools_traverse,
-    playbook_tools
+    ontology_tools_evidence, ontology_tools_investigate, ontology_tools_packages,
+    ontology_tools_process, ontology_tools_business, ontology_tools_search, ontology_tools_sql,
+    ontology_tools_table, ontology_tools_traverse, playbook_tools
 )
 from . import ontology_tools_results
 from .claim_checks_grammar import MAX_QUOTE_CHARS
@@ -239,12 +239,14 @@ AGENDA_TOOL_SPECS: tuple[dict[str, Any], ...] = (meeting_agenda.TOOL, ontology_t
                                                  ontology_tools_business.TOOL,
                                                  ontology_tools_sql.TOOL,
                                                  ontology_tools_search.TOOL,
-                                                 ontology_tools_search.OPEN_TOOL)
+                                                 ontology_tools_search.OPEN_TOOL,
+                                                 *ontology_tools_packages.TOOL_SPECS)
 
 
 AGENDA_TOOLS = frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_changes.TOOL_NAMES) \
     | frozenset(ontology_query.TOOL_NAMES) | frozenset(ontology_tools_table.TOOL_NAMES) | frozenset(ontology_tools_business.TOOL_NAMES) \
-    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES)
+    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES) \
+    | frozenset(ontology_tools_packages.TOOL_NAMES)
 
 
 ACTION_TOOLS = frozenset({action_tools.TOOL_NAME})
@@ -272,12 +274,14 @@ GENERIC_TOOLS = frozenset().union(*(module.TOOL_NAMES for module in (
 # plx.table returns groups (counts, sums and their cited cells) the same way.
 RETURNING_TOOLS = GENERIC_TOOLS | frozenset(ontology_query.TOOL_NAMES) \
     | frozenset(ontology_tools_table.TOOL_NAMES) | frozenset(ontology_tools_business.TOOL_NAMES) \
-    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES)
+    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES) \
+    | frozenset(ontology_tools_packages.TOOL_NAMES)
 
 
 SELF_ENVELOPING_TOOLS = GENERIC_TOOLS | PLAYBOOK_TOOLS | frozenset(ontology_tools_changes.TOOL_NAMES) \
     | frozenset(ontology_query.TOOL_NAMES) | frozenset(ontology_tools_table.TOOL_NAMES) | frozenset(ontology_tools_business.TOOL_NAMES) \
-    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES)
+    | frozenset(ontology_tools_sql.TOOL_NAMES) | frozenset(ontology_tools_search.TOOL_NAMES) \
+    | frozenset(ontology_tools_packages.TOOL_NAMES)
 
 
 # Every string their contract types, derived from the contract itself: pattern- or

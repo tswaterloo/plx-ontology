@@ -312,7 +312,11 @@ def chunk_runs_sql(schema: str = "", *, owned: bool = False) -> str:
     them (``shift`` 0). The same named parameters. Each delta layer's chunks are numbered
     after every other family's, so a family's chunks are many blocks (SharePoint, 11-18:
     868,728 chunks from id 16.3M to 33.4M of 33.4M); its runs, not its span, narrow a
-    word search of it."""
+    word search of it.
+
+    Uses single-pass streaming ``lag`` + ``lead`` over ``ORDER BY chunk_id`` (no
+    ``MAX(chunk_id) OVER ()`` full-frame tuplestore, which spilled >1 GB of temp files on
+    the 24M-row mail family)."""
     mine = f"o.object_id = ANY(%(owned)s) AND " if owned else ""
     return (
         f"WITH fam AS (SELECT t.chunk_id FROM {schema}objects o "
@@ -321,9 +325,42 @@ def chunk_runs_sql(schema: str = "", *, owned: bool = False) -> str:
         "((o.audience_key >= %(low)s AND o.audience_key < %(high)s) "
         "OR o.audience_key = %(family)s)), "
         "g AS (SELECT chunk_id, chunk_id - lag(chunk_id) OVER (ORDER BY chunk_id) AS gap, "
-        "MAX(chunk_id) OVER () AS last_id FROM fam) "
-        "SELECT chunk_id, gap, last_id FROM g "
-        "WHERE gap IS NULL OR gap > 1 ORDER BY gap DESC NULLS FIRST, chunk_id LIMIT %(runs)s")
+        "lead(chunk_id) OVER (ORDER BY chunk_id) AS next_id FROM fam), "
+        "edges AS MATERIALIZED (SELECT chunk_id, gap, next_id FROM g "
+        "WHERE gap IS NULL OR gap > 1 OR next_id IS NULL) "
+        "SELECT e.chunk_id, e.gap, (SELECT MAX(chunk_id) FROM edges) AS last_id "
+        "FROM edges e WHERE e.gap IS NULL OR e.gap > 1 "
+        "ORDER BY e.gap DESC NULLS FIRST, e.chunk_id LIMIT %(runs)s")
+
+
+def chunk_runs_by_unit_sql(schema: str = "", biz: str = "biz.") -> str:
+    """Whole-family ``chunk_runs_sql`` over ``text_chunks.unit`` ``LEFT JOIN``ed to
+    ``biz.comms_units`` (a few thousand rows, kept current by ``text_unit`` triggers).
+    Avoids hashing millions of ``objects`` and ``text_fields`` rows, cutting temp spill on
+    the bulk mail family well below ``temp_file_limit``.
+
+    Returns 4 columns ``(chunk_id, gap, last_id, any_bad)`` where ``any_bad`` is True if
+    any ``text_chunks`` row has ``unit IS NULL`` or an unmapped ``unit`` (detected in the
+    same single pass via a streaming running sum ``bad_n``), so the caller can fall back
+    to ``chunk_runs_sql`` without risking silent omission."""
+    return (
+        f"WITH fam AS (SELECT t.chunk_id, (t.unit IS NULL OR u.unit IS NULL) AS bad "
+        f"FROM {schema}text_chunks t "
+        f"LEFT JOIN {biz}comms_units u ON u.unit = t.unit WHERE "
+        "((u.audience_key >= %(low)s AND u.audience_key < %(high)s) "
+        "OR u.audience_key = %(family)s OR t.unit IS NULL OR u.unit IS NULL)), "
+        "g AS (SELECT chunk_id, bad, "
+        "chunk_id - lag(chunk_id) OVER (ORDER BY chunk_id) AS gap, "
+        "lead(chunk_id) OVER (ORDER BY chunk_id) AS next_id, "
+        "sum(bad::int) OVER (ORDER BY chunk_id ROWS UNBOUNDED PRECEDING) AS bad_n "
+        "FROM fam), "
+        "edges AS MATERIALIZED (SELECT chunk_id, gap, next_id, bad FROM g "
+        "WHERE gap IS NULL OR gap > 1 OR next_id IS NULL OR (bad AND bad_n = 1)) "
+        "SELECT e.chunk_id, e.gap, "
+        "(SELECT MAX(chunk_id) FROM edges) AS last_id, "
+        "(SELECT bool_or(bad) FROM edges) AS any_bad "
+        "FROM edges e WHERE e.gap IS NULL OR e.gap > 1 "
+        "ORDER BY e.gap DESC NULLS FIRST, e.chunk_id LIMIT %(runs)s")
 
 
 CHUNK_SPAN_SQL = chunk_runs_sql()
@@ -1007,7 +1044,42 @@ class WordWindows:
 
 _FALLBACK_SLICE_TTL_S = 300.0
 _LINK_MARKS_FAST_CAP = 5000
+_SLICE_STREAM_BATCH = 5000
+_SLICE_OPEN = "~"
 _PG_C_COLLATIONS = frozenset({"C", "C.UTF-8", "POSIX"})
+_SLICE_CUR_SEQ = itertools.count(1)
+
+
+def _fold_plain_slice_cursor(
+    cur: Any, cap: int, *, pre_over: Collection[str] = (),
+) -> dict[str, tuple[dict[str, str], dict[str, str] | None]]:
+    """Stream ``(name, markings, handle_or_none, until)`` rows from a server-side cursor
+    in bounded batches and fold them into ``{name: (marks, handles_or_None)}``, dropping a
+    type's handle dict as soon as its open handles pass ``cap`` (no multi-million-row
+    fetchall list in Python RAM)."""
+    out: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+    past: set[str] = set(pre_over)
+    opened: dict[str, int] = {}
+    while True:
+        batch = cur.fetchmany(_SLICE_STREAM_BATCH)
+        if not batch:
+            break
+        for name, markings, handle, until in batch:
+            kept_marks, kept_handles = out.setdefault(name, ({}, {}))
+            kept_marks[markings] = max(until, kept_marks.get(markings, until))
+            if not handle or name in past:
+                continue
+            was = kept_handles.get(handle)
+            kept_handles[handle] = max(until, was if was is not None else until)
+            if until == _SLICE_OPEN and was != _SLICE_OPEN:
+                n = opened.get(name, 0) + 1
+                opened[name] = n
+                if n > cap:
+                    past.add(name)
+                    kept_handles.clear()
+        del batch
+    return {name: (marks, None if name in past else handles)
+            for name, (marks, handles) in out.items()}
 
 
 class _FallbackFlight:
@@ -1632,6 +1704,64 @@ class PgStoreReader(StoreReader):
         return _FALLBACK_SLICE_CACHE.get_or_compute(
             cache_key, _compute, ttl=ttl, copy_value=list,
         )
+
+    def link_marks_folded(
+        self, schemes: Sequence[str], *, cap: int = _LINK_MARKS_FAST_CAP,
+    ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]] | None:
+        """Stream whole-table ``ontology.link_marks`` via a server-side cursor and fold
+        into ``{link_type: (marks, handles_or_None)}`` without materializing 11M+ rows."""
+        pg = self.conn._pg
+        with self.conn._lock:
+            with pg.cursor() as cur:
+                from operating.pg import link_marks
+                if not link_marks.present(cur):
+                    return None
+                cur.execute(LINK_MARKS_KEPT_SQL, {"schemes": sorted(schemes)})
+                kept = cur.fetchone()
+                if not kept or kept[0] is not True:
+                    return None
+            with pg.transaction(), pg.cursor(name=f"plx_lm_{next(_SLICE_CUR_SEQ)}") as cur:
+                cur.itersize = _SLICE_STREAM_BATCH
+                cur.execute("SELECT link_type, markings, handle, until FROM ontology.link_marks")
+                return _fold_plain_slice_cursor(cur, cap)
+
+    def range_slice_folded(
+        self, kind: str, schemes: Sequence[str], lo: str | None, hi: str | None, *,
+        collate: str = ' COLLATE "C"', over: Collection[str] = (),
+        cap: int = _LINK_MARKS_FAST_CAP,
+    ) -> dict[str, tuple[dict[str, str], dict[str, str] | None]] | None:
+        """Stream a key-range slice of ``object_versions`` or ``events`` via a server-side
+        cursor, collapsing handles to NULL in SQL for types already past ``cap``."""
+        if kind not in ("object", "event"):
+            return None
+        pg, over_list = self.conn._pg, sorted(over)
+        if kind == "object":
+            src_sql, tcol, mcol, hcol, scol, kcol = (
+                "ontology.object_versions ov JOIN ontology.objects o ON o.object_id = ov.object_id",
+                "o.object_type", "ov.markings", "ov.l1_handle", "ov.superseded_at", "ov.object_id")
+        else:
+            src_sql, tcol, mcol, hcol, scol, kcol = (
+                "ontology.events", "event_type", "markings", "l1_handle", "superseded_at", "event_id")
+        where = " AND ".join(
+            [f"{kcol}{collate} >= %(lo)s"] * (lo is not None)
+            + [f"{kcol}{collate} < %(hi)s"] * (hi is not None)) or "TRUE"
+        query = (
+            f"SELECT {tcol}, {mcol}, "
+            f"CASE WHEN {tcol} = ANY(%(over)s::text[]) THEN NULL "
+            f"WHEN position('://' in {hcol}) > 0 "
+            f"AND split_part({hcol}, '://', 1) = ANY(%(schemes)s::text[]) "
+            f"THEN {hcol} ELSE NULL END, "
+            f"MAX(CASE WHEN {scol} IS NULL OR ontology.sq_l9_time({scol}) IS NULL "
+            f"THEN '{_SLICE_OPEN}' ELSE ontology.sq_l9_time({scol}) END) "
+            f"FROM {src_sql} WHERE {where} GROUP BY 1, 2, 3")
+        params: dict[str, Any] = {"over": over_list, "schemes": sorted(schemes),
+                                  **({"lo": lo} if lo is not None else {}),
+                                  **({"hi": hi} if hi is not None else {})}
+        with self.conn._lock, pg.transaction(), pg.cursor(
+                name=f"plx_rs_{next(_SLICE_CUR_SEQ)}") as cur:
+            cur.itersize = _SLICE_STREAM_BATCH
+            cur.execute(query, params)
+            return _fold_plain_slice_cursor(cur, cap, pre_over=over_list)
 
     def link_odd_of(self, objects: Sequence[str]) -> list[str] | None:
         """``link_odd`` among the links from or to ``objects`` alone (``LINK_ODD_OWNED_SQL``,

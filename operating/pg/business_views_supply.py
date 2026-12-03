@@ -11,7 +11,7 @@ import logging
 import json
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, replace as dc_replace
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -192,7 +192,7 @@ def hold_of(status: str | None) -> bool | None:
        ("order_list", "text", "sales orders linked to this batch"),
        *((c, "text", d) for c, d in QC_COLS),
        ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it")],
-      reads=("Batch", "BatchSchedule", "Product"), memos=("products",), version=2)
+      reads=("Batch", "BatchSchedule", "Product"), memos=("products",), version=3)
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Batch", BATCH_PROPS)
     products, pthings = product_things(rd)
@@ -989,7 +989,7 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=5)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=6)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -1064,10 +1064,86 @@ def _carrier(po: Purchase, lines: Mapping[str, Rec]) -> Rec:
                 record_first(po.thing, po.pilot)[0])
 
 
-def _lines_total(row: Row, po: Purchase, lines: Mapping[str, Rec], held: Counter) -> None:
+def _cell_dec(cell: Cell | None) -> Decimal | None:
+    if cell is None:
+        return None
+    return to_decimal(cell.num if cell.num is not None else cell.value)
+
+
+def _portal_lines_double_multiplied(
+    shown: Sequence[tuple[Rec, str]],
+    header_total: Decimal | None,
+    *,
+    header_currency: str | None = None,
+    order_currency: str | None = None,
+) -> bool:
+    """True when Portal ETL stored each line's extended cost in ``unit_price`` and then
+    multiplied ``unit_price * ordered_quantity`` a second time into ``line_total``.
+
+    Requires a positive header total, no negative credit/discount lines, every priced line
+    from ``portal.app_purchase_order_line`` in the same currency as the header (when both
+    are known) with ``line_total == unit_price * ordered_quantity`` (within rounding) on
+    multi-unit lines, ``sum(line_total) > 5 * header_total``, and ``sum(unit_price)``
+    reconciling to ``header_total`` within tax/freight tolerance (0.5x to 1.25x)."""
+    if header_total is None or header_total <= 0 or not shown:
+        return False
+    hdr_cur = to_currency(header_currency)
+    ord_cur = to_currency(order_currency)
+    sum_lt = Decimal(0)
+    sum_up = Decimal(0)
+    has_multi_qty = False
+    priced = 0
+    for rec, _lm in shown:
+        up_cell = rec.cell("unit_price")
+        lt_cell = rec.cell("line_total")
+        up = _cell_dec(up_cell)
+        lt = _cell_dec(lt_cell)
+        if (up is not None and up < 0) or (lt is not None and lt < 0):
+            return False
+        if up is None or lt is None or up <= 0 or lt <= 0:
+            continue
+        if rec.binding != "portal.app_purchase_order_line":
+            return False
+        line_cur = (
+            (to_currency(up_cell.currency) if up_cell is not None else None)
+            or (to_currency(lt_cell.currency) if lt_cell is not None else None)
+            or ord_cur
+        )
+        if hdr_cur and line_cur and line_cur != hdr_cur:
+            return False
+        qty = _cell_dec(rec.cell("ordered_quantity"))
+        if qty is None or qty <= 0:
+            return False
+        priced += 1
+        if qty > 1:
+            has_multi_qty = True
+            expected_lt = up * qty
+            tol = max(Decimal("0.05"), abs(lt) * Decimal("0.01"))
+            if abs(lt - expected_lt) > tol:
+                return False
+        sum_lt += lt
+        sum_up += up
+    if not priced or not has_multi_qty:
+        return False
+    return (
+        sum_lt > header_total * Decimal("5")
+        and header_total * Decimal("0.5") <= sum_up <= header_total * Decimal("1.25")
+    )
+
+
+def _lines_total(
+    row: Row,
+    po: Purchase,
+    lines: Mapping[str, Rec],
+    held: Counter,
+    *,
+    header_total: Decimal | None = None,
+    header_currency: str | None = None,
+) -> None:
     """``lines_total``: the shown lines' line totals summed, when every one states an
     amount in one currency (the line's own, else the order's, as the lines view reads it);
-    else none. Read from the lines: their records, cells and link markings are the
+    else none. Reconciles double-multiplied Portal ETL lines when confirmed against the
+    header total. Read from the lines: their records, cells and link markings are the
     column's class, never the whole row's."""
     shown = _shown_lines(po, lines, held)
     row.values["lines_total"] = row.values["lines_total_currency"] = None
@@ -1075,11 +1151,29 @@ def _lines_total(row: Row, po: Purchase, lines: Mapping[str, Rec], held: Counter
         return
     carrier = _carrier(po, lines)
     order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
+    reconciled = _portal_lines_double_multiplied(
+        shown, header_total, header_currency=header_currency, order_currency=order_cur,
+    )
     amount, codes, used = Decimal(0), set(), []
     for rec, link_marks in shown:
-        cell = rec.cell("line_total") or rec.cell("bc_amount_excluding_tax")
-        got = to_decimal(cell.num if cell is not None and cell.num is not None
-                         else cell.value if cell is not None else None)
+        up_cell = rec.cell("unit_price")
+        lt_cell = rec.cell("line_total") or rec.cell("bc_amount_excluding_tax")
+        if reconciled and up_cell is not None and lt_cell is not None:
+            up_val = _cell_dec(up_cell)
+            lt_val = _cell_dec(lt_cell)
+            qty_val = _cell_dec(rec.cell("ordered_quantity"))
+            cell = (
+                up_cell
+                if (
+                    up_val is not None and up_val > 0
+                    and lt_val is not None and lt_val > 0
+                    and qty_val is not None and qty_val > 1
+                )
+                else lt_cell
+            )
+        else:
+            cell = lt_cell
+        got = _cell_dec(cell)
         code = (to_currency(cell.currency) if cell is not None else None) or order_cur
         if got is None or code is None:
             return
@@ -1181,7 +1275,6 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     # the first copy stating a non-zero total (a Portal header is zeroed on some copies);
     # fall back to another member's currency or lines_total when the header omits currency or
     # states 0 while every line is priced.
-    _lines_total(row, po, lines, held)
     ordered = Thing(record_first(thing, po.pilot))
     fallback_cur = pick(ordered, "currency")
     for rec in ordered.members:
@@ -1195,6 +1288,11 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                 break
     else:
         money_of(row, ordered, "total", "total_cost")
+    _lines_total(
+        row, po, lines, held,
+        header_total=row.values.get("total"),
+        header_currency=row.values.get("total_currency"),
+    )
     if (row.values.get("total") is None or row.values.get("total") == 0) and row.values.get("lines_total"):
         # no copy states a priced non-zero total (the Portal leaves a header at 0 until it is
         # costed, or omits currency on the header copy): the order is worth its lines, said as such
@@ -1234,7 +1332,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=5)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=6)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -1246,6 +1344,15 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             continue
         head = _po_row(po, things, ordered_from, as_of, lines, held, num_fallbacks=num_fallbacks)
         carrier = _carrier(po, lines)
+        order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
+        shown_lines = _shown_lines(po, lines, held)
+        head_is_header = head.values.get("total_basis") == "header"
+        reconciled_costs = _portal_lines_double_multiplied(
+            shown_lines,
+            head.values.get("total") if head_is_header else None,
+            header_currency=head.values.get("total_currency") if head_is_header else None,
+            order_currency=order_cur,
+        )
         for ln, link_marks in po.lines:
             rec = lines.get(ln)
             if rec is None or held[ln] != 1:
@@ -1276,10 +1383,23 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 up_cell, up_rec = pick(lthing, "bc_direct_unit_cost")
             if up_cell is None:
                 up_cell, up_rec = pick(lthing, "fm_item_cost")
-            money(row, "unit_price", up_cell, up_rec, cur)
             lt_cell, lt_rec = pick(lthing, "line_total")
             if lt_cell is None:
                 lt_cell, lt_rec = pick(lthing, "bc_amount_excluding_tax")
+            if reconciled_costs and up_cell is not None and lt_cell is not None:
+                raw_up = _cell_dec(up_cell)
+                raw_lt = _cell_dec(lt_cell)
+                qty_val = row.values.get("ordered_quantity")
+                if (
+                    raw_up is not None and raw_up > 0
+                    and raw_lt is not None and raw_lt > 0
+                    and isinstance(qty_val, Decimal) and qty_val > 1
+                ):
+                    true_up = (raw_up / qty_val).quantize(Decimal("0.0001"))
+                    true_lt = cents(raw_up)
+                    up_cell = dc_replace(up_cell, num=true_up, value=str(true_up))
+                    lt_cell = dc_replace(lt_cell, num=true_lt, value=str(true_lt))
+            money(row, "unit_price", up_cell, up_rec, cur)
             money(row, "line_total", lt_cell, lt_rec, cur)
             fill(row, lthing, "expected_date", "bc_expected_receipt_date", to_date)
             yield row

@@ -233,7 +233,7 @@ describe("R6 email/message reader card & global Details hygiene", () => {
     const card = await screen.findByTestId("message-record-card");
     expect(card).toHaveTextContent("juliana@blulabs.com");
     expect(card).toHaveTextContent("ops@blulabs.com, supply@blulabs.com");
-    expect(card).toHaveTextContent("Please confirm updated pricing");
+    await waitFor(() => expect(card).toHaveTextContent("Please confirm updated pricing"));
 
     // Empty JSON array literal never rendered anywhere
     expect(document.body.textContent).not.toContain("[]");

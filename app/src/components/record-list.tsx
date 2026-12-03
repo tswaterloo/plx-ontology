@@ -17,7 +17,7 @@ import { safeHref } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { useRead } from "@/lib/use-read";
 import type { BizCell, RecordList as List } from "@/lib/types";
-import { Cell } from "./biz-page";
+import { Cell } from "./biz-cell";
 
 const PAGE = 25;
 const group = (n: number) => n.toLocaleString("en-CA");

@@ -13,9 +13,9 @@ from collections import defaultdict
 from typing import Iterator
 
 from operating.pg.business_views import (
-    CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PILOT_DOC, Reader, Row, Thing, _rep_handle,
-    _text, add_chain, customer_chains, customer_link, customer_things, fill, handle_col,
-    money, pick, pilot_binding, to_date, to_decimal, view)
+    CARRIED_FROM_COVER, CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PILOT_DOC, Reader, Row, Thing,
+    _rep_handle, _text, add_chain, customer_chains, customer_link, customer_things, fill,
+    handle_col, money, pick, pilot_binding, to_date, to_decimal, view)
 
 SHIPMENT_PROPS = (
     "shipment_number", "sage_shipment_number", "bc_number",
@@ -63,6 +63,7 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
       memos=("customers", "chains"),
       covers=False)   # keep Shipment in generic records too so source measures keep working
 def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating import order_cover
     from operating import po_status
     from operating import sales_order_status as so
 
@@ -75,12 +76,30 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     shipped_to = rd.linked(SHIPMENT_CUSTOMER_LINK, ships, customers)
 
     # Load SalesOrder headers for linked orders (far lighter than full _sales_orders_model)
-    so_props = tuple(dict.fromkeys(("order_number", "order_date", so.DATE_PROP, *so.OWN_DAYS)))
+    so_props = tuple(dict.fromkeys(("order_number", "customer_po", "order_date", so.DATE_PROP, *so.OWN_DAYS)))
     so_recs = rd.records(so.TYPE, so_props)
     so_things = rd.clusters(so.TYPE, so_recs)
     so_by_id = {r.object_id: t for t in so_things for r in t.members}
+    so_by_rep = {t.rep.object_id: t for t in so_things}
     so_ordered_by = rd.linked(ORDER_LINK, so_recs, customers)
     ships_order = rd.linked(SHIPMENT_ORDER_LINK, ships, so_recs)
+
+    # Covering submissions (same rule as sales_orders: one covering submission's entered date
+    # supplies required_date when the covered order has none or only an own-day entry default)
+    def _so_val(t: Thing, prop: str) -> object:
+        cell, _ = pick(t, prop)
+        return cell.value if cell is not None else None
+
+    def _so_cust(t: Thing) -> str | None:
+        ends = {cthings[e].rep.object_id for r in t.members
+                for e, _m in so_ordered_by.get(r.object_id, ()) if e in cthings}
+        return ends.pop() if len(ends) == 1 else None
+
+    cover = order_cover.covers(
+        (rep, _so_val(t, "order_number"), _so_val(t, "customer_po"), _so_cust(t))
+        for rep, t in so_by_rep.items()
+    )
+    covering = order_cover.covered_by(cover)
 
     # Precompute source date defaults across SalesOrders (same rule as _sales_orders_model)
     so_binding = {oid: po_status.binding_of(oid) or "" for oid in so_recs}
@@ -92,22 +111,37 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             grouped[so_binding[oid]].append((so.day_of(r), own))
     defaults = so.date_defaults(grouped)
 
-    wanted_cache: dict[str, tuple[dt.date | None, str | None, dict | None]] = {}
+    own_wanted_cache: dict[str, object] = {}
 
-    def order_wanted(ot: Thing) -> tuple[dt.date | None, str | None, dict | None]:
+    def _own_wanted(ot: Thing):
         key = ot.rep.object_id
-        if key not in wanted_cache:
+        if key not in own_wanted_cache:
             group = [m.object_id for m in ot.members]
-            w = so.requested_date([
+            own_wanted_cache[key] = so.requested_date([
                 (so_rows_map[m].get(so.DATE_PROP, ()),
                  [r.get("value") for n in so.OWN_DAYS for r in so_rows_map[m].get(n, ())],
                  defaults.get(so_binding[m], ())) for m in group])
+        return own_wanted_cache[key]
+
+    wanted_cache: dict[str, tuple[dt.date | None, str | None, dict | None, Thing | None]] = {}
+
+    def order_wanted(ot: Thing) -> tuple[dt.date | None, str | None, dict | None, Thing | None]:
+        key = ot.rep.object_id
+        if key not in wanted_cache:
+            w = _own_wanted(ot)
             day = w.day if w is not None else None
             note = w.reason if w else None
             if note == so.OWN_DAY:
                 day = None
+            cover_thing: Thing | None = None
+            subs = covering.get(key, ())
+            if day is None and len(subs) == 1 and (note in CARRIED_FROM_COVER or note == so.OWN_DAY):
+                sub_thing = so_by_rep.get(subs[0])
+                theirs = _own_wanted(sub_thing) if sub_thing is not None else None
+                if theirs is not None and theirs.day is not None and theirs.reason is None:
+                    w, day, note, cover_thing = theirs, theirs.day, None, sub_thing
             gov = w.governing[0] if (day is not None and w and w.governing) else None
-            wanted_cache[key] = (day, note, gov)
+            wanted_cache[key] = (day, note, gov, cover_thing)
         return wanted_cache[key]
 
     for thing in ship_things:
@@ -148,7 +182,10 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.values["order_handle"] = _rep_handle(order_thing.rep)
             fill(row, order_thing, "order_number", "order_number")
             fill(row, order_thing, "order_date", "order_date", to_date)
-            req_day, req_note, gov = order_wanted(order_thing)
+            req_day, req_note, gov, cover_thing = order_wanted(order_thing)
+            if cover_thing is not None:
+                for rec in cover_thing.members:
+                    row.read_record(rec.object_id, "*", column="required_date")
             row.values["required_date"] = req_day
             row.values["required_date_note"] = req_note
             if req_day is not None and gov is not None:

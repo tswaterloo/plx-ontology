@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { CheckCircle2, CircleAlert, FileEdit, PauseCircle, RefreshCw } from "@/lib/icons";
 import { useEffect, useMemo, useState } from "react";
-import { eastern, SectionTabs, sourceName } from "@/components/shell";
+import { AdminSectionTabs, sourceName } from "@/components/ops-helpers";
+import { eastern } from "@/lib/format";
 import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
@@ -300,7 +301,7 @@ export default function DataHealthPage() {
           ) : undefined
         }
       />
-      <SectionTabs section="admin" />
+      <AdminSectionTabs />
       <PageIntro path="/data-health" className="mx-auto w-full max-w-[1360px] px-4 sm:px-6 lg:px-6" />
       {!refused && <StoredAge at={at} className="mx-auto w-full max-w-[1360px] px-4 pb-1 sm:px-6" />}
       <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-9 overflow-y-auto px-4 py-6 sm:px-6" data-testid="data-health-page">

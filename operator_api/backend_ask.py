@@ -215,7 +215,8 @@ class AskMixin:
     def ask_withheld(self, reader: Reader, handles: list[str], *,
                      answer: Optional[Mapping[str, Any]] = None,
                      rechecked: Optional[list[str]] = None,
-                     budget: Any = None) -> Optional[str]:
+                     budget: Any = None,
+                     shared_owner_key: Optional[str] = None) -> Optional[str]:
         """Why a kept answer is not shown to this reader now (one plain line,
         ``ask_reopen.REASONS``), or None; raises when undecidable. A source it cites that
         the read policy withholds from them (``feedback_grant``) withholds it. A captured
@@ -237,15 +238,25 @@ class AskMixin:
         other_handles = [h for h in handles if not h.startswith("sql://")]
         if sql_handles:
             why, again = ask_reopen.check(self, reader, answer or {}, sql_handles,
-                                          self._ask_door_mark(reader), budget)
+                                          self._ask_door_mark(reader), budget,
+                                          shared_owner_key=shared_owner_key)
             if why:
                 return why
             if rechecked is not None:
                 rechecked.extend(again)
         if not other_handles:
             return None
+        other_handles = list(dict.fromkeys(other_handles))
         from operator_api.workspace.object_workspace import ITEM_REFUSED
+        # Do not let ``feedback_grant`` (store-side policy/batch check) starve the
+        # ``host_opens`` budget if the budget still had time left before it started;
+        # an already-spent budget (e.g. Budget(0)) stays spent.
+        before_grant = time.monotonic()
+        had_budget = (getattr(budget, "until", before_grant) - before_grant) > 0.05
         _held, decided = self.feedback_grant(reader, other_handles)
+        if had_budget and hasattr(budget, "until"):
+            elapsed_grant = max(0.0, time.monotonic() - before_grant)
+            budget.until += elapsed_grant
         hosted: list[str] = []
         for handle in other_handles:
             marker = decided.get(handle, {"reason": "undecided"})
@@ -256,8 +267,8 @@ class AskMixin:
                 hosted.append(handle)
                 continue
             return ask_reopen.SOURCE_CLOSED
-        for handle in hosted:
-            opened = ask_reopen.host_opens(self, reader, handle, budget)
+        if hosted:
+            opened = ask_reopen.hosts_open(self, reader, hosted, budget)
             if opened is None:
                 return ask_reopen.UNDECIDED
             if not opened:

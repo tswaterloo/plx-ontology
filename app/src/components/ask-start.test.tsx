@@ -100,4 +100,20 @@ describe("De-bloated AskStart and compact Scope dropdown", () => {
     await userEvent.click(screen.getByRole("button", { name: /\/revenue-why/ }));
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining("Explain the monthly revenue change"));
   });
+
+  it("prefills composer instead of auto-submitting quick-jump prompts that end with a trailing space", async () => {
+    const onAsk = vi.fn();
+    const onPrefill = vi.fn();
+    render(
+      <AskStart onAsk={onAsk} onPrefill={onPrefill} draftQuery="customer">
+        <div data-testid="composer-slot" />
+      </AskStart>,
+    );
+
+    const strip = await screen.findByTestId("ask-quick-jump");
+    expect(strip).toHaveTextContent("/customer-brief");
+    await userEvent.click(screen.getByRole("button", { name: /\/customer-brief/ }));
+    expect(onPrefill).toHaveBeenCalledWith(expect.stringMatching(/for $/));
+    expect(onAsk).not.toHaveBeenCalled();
+  });
 });

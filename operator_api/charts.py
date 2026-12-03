@@ -1070,13 +1070,8 @@ def _measure_said(entry: Any) -> Optional[dict[str, str]]:
 
 # the line the Ask's prompt carries about charts (simple_ask)
 PROMPT_LINE = (
-    '- When the person asks for a chart, or the answer is a trend, a ranking or parts of a '
-    'whole, add after the answer one block ```chart {"type": "<kind>", "title": "...", '
-    '"result": "<the plx.sql result id>", "x": "<label column>", "y": ["<numeric column>"]} '
-    '``` and the app draws it from that result\'s rows. Kinds: bar ("stacked", '
-    '"horizontal"), line, area, pie, donut, scatter ("trend"), histogram ("bins"), heatmap '
-    '("split"), waterfall, funnel, combo ("y2"), kpi, table. "split": <column> makes one '
-    'series per group; "facet": <column> draws one small chart per value. One currency per '
-    'axis: split or facet by the currency column. A period counted from today is written '
-    'against now() or as a measure\'s moving period ("this_month", "year_to_date"), so a '
-    'pinned chart stays current.')
+    '- Charts (when asked, or for trends/rankings/shares): add ```chart {"type":"<kind>",'
+    '"title":"...","result":"<sql://id>","x":"<col>","y":["<num_col>"]} ``` (kinds: bar '
+    '[stacked/horizontal], line, area, pie, donut, scatter [trend], histogram [bins], heatmap, '
+    'waterfall, funnel, combo [y2], kpi, table; optional "split"/"facet", one currency per axis, '
+    'moving periods via now()/"this_month"/"year_to_date").')

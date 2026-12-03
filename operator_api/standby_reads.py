@@ -1,10 +1,11 @@
-"""The warm-up's reads on the hot standby (``PLX_WARM_STANDBY_DSN``), never the readers'.
+"""Standby PG routing for both warm-up and lag-guarded read-only API queries
+(``PLX_WARM_STANDBY_DSN``).
 
 The box runs the live API, Postgres and capture; its warm-up processes (``warm_process``: the
-API's read-ahead, and the deploy's standby API's) were its biggest Postgres load (11-22:
-~2.5 cores of link walks of 60-120 s each) while the Sparks idled. Their reads go to the
-physical hot standby on s7d3d instead (a unix-socket tunnel: ``deploy/ops``), whenever it is
-current. The request path keeps reading the primary.
+API's read-ahead, and the deploy's standby API's) and read-only page/search queries can offload
+to the physical hot standby on a Spark (``/run/plx-standby-pg`` / ``/run/plx-standby2-pg``),
+whenever it answers as a healthy replica within lag bounds. Writes and key-bearing primary
+reads stay on the primary.
 
 A page the warm-up keeps carries the stamps read in its own snapshot (the load state, the
 door stamp, the exclusion stamp, the generation): read on a standby that is behind, they are
@@ -18,7 +19,14 @@ process's whole life on the primary: 11-22, every deploy starts beside a landing
 anything unreadable, promoted or that far behind keeps the primary (today's behaviour).
 ``wait_current`` (before each read-ahead after the first pass) holds a read-ahead while the
 standby is more than ``MAX_BEHIND_BYTES`` behind, at most ``WAIT_SECONDS`` (read-ahead is
-optional work; a read behind is still correct)."""
+optional work; a read behind is still correct).
+
+``read_dsn`` (live API read-only paths: ``operating.page_reads``, ``served.read``,
+``served.history``, ``WorkspaceBackend.pg_read``) routes to the standby only when
+``PLX_API_STANDBY_READS`` is enabled (default on when a standby DSN is set), WAL replay lag is
+within ``LIVE_MAX_LAG_BYTES``, no comms key requires the primary, and (when ``min_door_stamp``
+is supplied) the standby has replayed at least that door stamp. Any failure or excess lag falls
+back immediately to the primary and backs off for ``LIVE_FAIL_BACKOFF_SECONDS``."""
 
 from __future__ import annotations
 
@@ -26,7 +34,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 LOG = logging.getLogger("operator_api.warm")
 from operating.standby_route import DSN_ENV, keys_on_primary, standby_dsn  # noqa: F401  (one definition)
@@ -38,6 +46,10 @@ MAX_BEHIND_BYTES = 16 * 1024 * 1024
 STALE_BYTES = 4 * 1024 * 1024 * 1024
 WAIT_SECONDS = 60.0       # the longest one read-ahead waits for the standby to catch up
 POLL_SECONDS = 2.0        # how often "behind" is read again (one tiny query on each side)
+LIVE_READS_ENV = "PLX_API_STANDBY_READS"
+LIVE_MAX_LAG_BYTES = MAX_BEHIND_BYTES
+LIVE_FAIL_BACKOFF_SECONDS = 30.0
+LIVE_DOOR_POLL_SECONDS = 2.0
 
 
 class Lag:
@@ -147,3 +159,171 @@ def wait_current(lag: Optional[Lag], stop: Optional[threading.Event] = None,
         sleep(POLL_SECONDS)
     return True
 
+
+def live_reads_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether live read-only API queries may offload to ``PLX_WARM_STANDBY_DSN``."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get(LIVE_READS_ENV, "1")).strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def _default_door_stamp(dsn: str) -> Optional[int]:
+    try:
+        from operating.page_reads import door_stamp
+        return door_stamp(dsn)
+    except Exception:  # noqa: BLE001 - unreadable: fall back to primary
+        return None
+
+
+class LiveStandbyRouter:
+    """Non-blocking, lag-guarded standby selector for read-only API queries.
+
+    Once initialized, lag and door-stamp refreshes happen asynchronously in background
+    threads so live request paths never stall waiting on a standby probe. Any probe error,
+    excess replay lag, stale door stamp, or query failure falls back to primary and backs
+    off for ``backoff_seconds``."""
+
+    def __init__(self, *, max_lag_bytes: int = LIVE_MAX_LAG_BYTES,
+                 backoff_seconds: float = LIVE_FAIL_BACKOFF_SECONDS,
+                 poll_seconds: float = POLL_SECONDS,
+                 clock: Callable[[], float] = time.monotonic,
+                 lag_factory: Optional[Callable[[str, str], Lag]] = None,
+                 stamp_reader: Optional[Callable[[str], Optional[int]]] = None) -> None:
+        self.max_lag_bytes = max_lag_bytes
+        self.backoff_seconds = backoff_seconds
+        self.poll_seconds = poll_seconds
+        self._clock = clock
+        self._lag_factory = lag_factory or (lambda p, s: Lag(p, s, clock=clock))
+        self._stamp_reader = stamp_reader or _default_door_stamp
+        self._lock = threading.Lock()
+        self._lags: dict[tuple[str, str], Lag] = {}
+        self._state: dict[tuple[str, str], tuple[float, Optional[int]]] = {}
+        self._probing: set[tuple[str, str]] = set()
+        self._failed_until: dict[str, float] = {}
+        self._stamps: dict[str, tuple[float, Optional[int]]] = {}
+
+    def _lag_for(self, primary: str, standby: str) -> Lag:
+        key = (primary, standby)
+        with self._lock:
+            lag = self._lags.get(key)
+            if lag is None:
+                lag = self._lags[key] = self._lag_factory(primary, standby)
+            return lag
+
+    def _probe_now(self, primary: str, standby: str) -> Optional[int]:
+        key = (primary, standby)
+        lag = self._lag_for(primary, standby)
+        try:
+            gap = lag.behind()
+        except Exception:  # noqa: BLE001
+            gap = None
+        now = self._clock()
+        with self._lock:
+            self._state[key] = (now, gap)
+            if gap is None:
+                self._failed_until[standby] = now + self.backoff_seconds
+            self._probing.discard(key)
+        return gap
+
+    def _gap(self, primary: str, standby: str, *, sync: bool = False) -> Optional[int]:
+        key = (primary, standby)
+        now = self._clock()
+        with self._lock:
+            if now < self._failed_until.get(standby, 0.0):
+                return None
+            held = self._state.get(key)
+            if held is not None and now - held[0] < self.poll_seconds:
+                return held[1]
+            if sync or held is None:
+                if key in self._probing:
+                    return held[1] if held is not None else None
+                self._probing.add(key)
+                do_sync = True
+            else:
+                if key not in self._probing:
+                    self._probing.add(key)
+                    threading.Thread(target=self._probe_now, args=(primary, standby),
+                                     name="standby-live-probe", daemon=True).start()
+                return held[1]
+        if do_sync:
+            return self._probe_now(primary, standby)
+        return None
+
+    def _standby_door_stamp(self, standby: str) -> Optional[int]:
+        now = self._clock()
+        with self._lock:
+            held = self._stamps.get(standby)
+            if held is not None and now - held[0] < LIVE_DOOR_POLL_SECONDS:
+                return held[1]
+        got = self._stamp_reader(standby)
+        with self._lock:
+            self._stamps[standby] = (self._clock(), got)
+        return got
+
+    def read_dsn(self, primary: Optional[str], environ: Optional[Mapping[str, str]] = None,
+                 *, min_door_stamp: Optional[int] = None,
+                 sync: bool = False) -> Optional[str]:
+        """Return the standby DSN when safe and within lag bounds, else ``primary``."""
+        if not primary or not live_reads_enabled(environ):
+            return primary
+        standby = standby_dsn(environ)
+        if not standby or standby == primary:
+            return primary
+        if keys_on_primary(environ):
+            return primary
+        gap = self._gap(primary, standby, sync=sync)
+        if gap is None or gap > self.max_lag_bytes:
+            return primary
+        if min_door_stamp is not None:
+            stamp = self._standby_door_stamp(standby)
+            if stamp is None or stamp < min_door_stamp:
+                return primary
+        return standby
+
+    def mark_failed(self, standby: Optional[str]) -> None:
+        if not standby:
+            return
+        with self._lock:
+            self._failed_until[standby] = self._clock() + self.backoff_seconds
+            self._stamps.pop(standby, None)
+        LOG.warning("standby live read failed: falling back to primary for %.0f s",
+                    self.backoff_seconds)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._lags.clear()
+            self._state.clear()
+            self._probing.clear()
+            self._failed_until.clear()
+            self._stamps.clear()
+
+
+_LIVE = LiveStandbyRouter()
+
+
+def read_dsn(primary: Optional[str], environ: Optional[Mapping[str, str]] = None, *,
+             min_door_stamp: Optional[int] = None) -> Optional[str]:
+    """Select the standby DSN for a read-only API query when healthy and current, else ``primary``."""
+    return _LIVE.read_dsn(primary, environ, min_door_stamp=min_door_stamp)
+
+
+def mark_failed(standby: Optional[str]) -> None:
+    """Record a standby read failure so live API queries fall back to primary cleanly."""
+    _LIVE.mark_failed(standby)
+
+
+def reset_live() -> None:
+    """Reset cached live standby router state (tests)."""
+    _LIVE.reset()
+
+
+
+def _register_page_reads_router() -> None:
+    from operating import page_reads
+    page_reads.set_standby_router(
+        lambda primary, min_door_stamp=None: read_dsn(primary, min_door_stamp=min_door_stamp),
+        lambda standby: mark_failed(standby),
+    )
+
+
+_register_page_reads_router()

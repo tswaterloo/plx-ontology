@@ -193,39 +193,48 @@ STUDIO_DOCX_SECTION = (
     'w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
 )
 
-# Keeps the exact 16-entry cellXfs index contract of doc_render.XLSX_FORMATS and chart_ooxml.STYLES.
+# Keeps the exact 28-entry cellXfs index contract of doc_render.XLSX_FORMATS and chart_ooxml.STYLES.
+_STUDIO_XLSX_NAVY = "1F4E78"
 STUDIO_XLSX_STYLES = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    '<numFmts count="6">'
+    '<numFmts count="7">'
     '<numFmt numFmtId="164" formatCode="#,##0.00"/>'
     '<numFmt numFmtId="165" formatCode="yyyy-mm-dd"/>'
     '<numFmt numFmtId="166" formatCode="&quot;$&quot;#,##0.00;\\-&quot;$&quot;#,##0.00"/>'
     '<numFmt numFmtId="167" formatCode="0.0%"/>'
     '<numFmt numFmtId="168" formatCode="#,##0.0"/>'
     '<numFmt numFmtId="169" formatCode="#,##0.000"/>'
+    '<numFmt numFmtId="170" formatCode="#,##0.0000"/>'
     '</numFmts>'
-    '<fonts count="4">'
+    '<fonts count="5">'
     f'<font><sz val="10.5"/><color rgb="FF{_STUDIO_BODY_INK}"/><name val="Calibri"/></font>'
     f'<font><b/><sz val="10.5"/><color rgb="FF{_STUDIO_HEAD_INK}"/><name val="Calibri"/></font>'
-    f'<font><i/><sz val="9"/><color rgb="FF{_STUDIO_MUTED_INK}"/><name val="Calibri"/></font>'
-    f'<font><b/><sz val="13.5"/><color rgb="FF{_STUDIO_HEAD_INK}"/><name val="Calibri"/></font>'
+    f'<font><i/><sz val="9.5"/><color rgb="FF{_STUDIO_MUTED_INK}"/><name val="Calibri"/></font>'
+    f'<font><b/><sz val="13"/><color rgb="FF{_STUDIO_HEAD_INK}"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
     '</fonts>'
-    '<fills count="3">'
+    '<fills count="5">'
     '<fill><patternFill patternType="none"/></fill>'
     '<fill><patternFill patternType="gray125"/></fill>'
+    f'<fill><patternFill patternType="solid"><fgColor rgb="FF{_STUDIO_XLSX_NAVY}"/>'
+    '<bgColor indexed="64"/></patternFill></fill>'
+    f'<fill><patternFill patternType="solid"><fgColor rgb="FF{_STUDIO_ZEBRA_FILL}"/>'
+    '<bgColor indexed="64"/></patternFill></fill>'
     f'<fill><patternFill patternType="solid"><fgColor rgb="FF{_STUDIO_HEAD_FILL}"/>'
     '<bgColor indexed="64"/></patternFill></fill>'
     '</fills>'
-    '<borders count="3">'
+    '<borders count="4">'
     '<border><left/><right/><top/><bottom/><diagonal/></border>'
-    f'<border><left/><right/><top style="thin"><color rgb="FF{_STUDIO_BORDER_RULE}"/></top>'
-    f'<bottom style="medium"><color rgb="FF{_STUDIO_MUTED_INK}"/></bottom><diagonal/></border>'
+    f'<border><left/><right/><top/><bottom style="medium"><color rgb="FF{_STUDIO_HEAD_INK}"/>'
+    '</bottom><diagonal/></border>'
     f'<border><left/><right/><top/><bottom style="thin"><color rgb="FF{_STUDIO_BORDER_LIGHT}"/>'
     '</bottom><diagonal/></border>'
+    f'<border><left/><right/><top style="thin"><color rgb="FF{_STUDIO_SUB_INK}"/></top>'
+    f'<bottom style="double"><color rgb="FF{_STUDIO_HEAD_INK}"/></bottom><diagonal/></border>'
     '</borders>'
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-    '<cellXfs count="16">'
+    '<cellXfs count="28">'
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
     'applyAlignment="1"><alignment vertical="center"/></xf>'
     '<xf numFmtId="0" fontId="1" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
@@ -236,7 +245,7 @@ STUDIO_XLSX_STYLES = (
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
     '<xf numFmtId="3" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
-    '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" '
+    '<xf numFmtId="0" fontId="4" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" '
     'applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
     '<xf numFmtId="165" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>'
@@ -250,13 +259,38 @@ STUDIO_XLSX_STYLES = (
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
     '<xf numFmtId="169" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
-    '<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1"/>'
-    '<xf numFmtId="164" fontId="1" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" '
+    '<xf numFmtId="170" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
-    '<xf numFmtId="166" fontId="1" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" '
+    '<xf numFmtId="164" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
-    '<xf numFmtId="3" fontId="1" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" '
+    '<xf numFmtId="166" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
     'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
+    'applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf>'
+    '<xf numFmtId="164" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="165" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="167" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="1" fillId="4" borderId="3" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="164" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
     '</cellXfs></styleSheet>'
 )
 
@@ -296,7 +330,11 @@ def _polish_xlsx_sheet_xml(xml: str) -> str:
         if 's="9"' in inner:
             ht = "26"
         elif 's="5"' in inner:
-            ht = "24"
+            ht = "25"
+        elif any(f's="{idx}"' in inner for idx in (24, 25, 26, 27)):
+            ht = "22"
+        elif 's="2"' in inner:
+            ht = "18"
         else:
             ht = "19.5"
         return f'{open_tag[:-1]} ht="{ht}" customHeight="1">{inner}{close_tag}'
@@ -489,38 +527,223 @@ def _sources_rows(tables: Sequence[Mapping[str, Any]], charts: Sequence[Mapping[
     return rows
 
 
+_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]+")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_RESERVED_SHEET_NAMES = frozenset({"history"})
+MAX_STRUCTURED_SHEETS = 20
+MAX_STRUCTURED_CELLS = 100_000
+
+
+def _sheet_name(raw: Any, fallback: str, used: set[str]) -> str:
+    """A valid, unique Excel worksheet tab name (at most 31 characters, illegal chars stripped,
+    reserved names avoided)."""
+    from operating import doc_render as dr
+    text = _XML_ILLEGAL_RE.sub("", _no_em_dash(dr.strip_md(str(raw or "")))).replace("\u2013", " - ")
+    cleaned = re.sub(r"\s+", " ", _BAD_SHEET_CHARS.sub(" ", text)).strip(" '-")
+    if cleaned.lower() in _RESERVED_SHEET_NAMES:
+        cleaned = f"{cleaned} Data"
+    if len(cleaned) > 31:
+        cut = cleaned[:31]
+        if " " in cut and len(cut.rsplit(" ", 1)[0]) >= 12:
+            cut = cut.rsplit(" ", 1)[0]
+        cleaned = cut.rstrip(" ,;:-'")
+    base = cleaned or fallback
+    name = base
+    n = 2
+    while name.lower() in used or name.lower() in _RESERVED_SHEET_NAMES:
+        suffix = f" ({n})"
+        name = base[: 31 - len(suffix)].rstrip(" ,;:-'") + suffix
+        n += 1
+    used.add(name.lower())
+    return name
+
+
+def _parse_pipe_row(line: str) -> list[str]:
+    row = line.strip()
+    if row.startswith("|") and row.endswith("|") and len(row) > 1:
+        row = row[1:-1]
+    return [c.strip() for c in row.split("|")]
+
+
+def _split_xlsx_sections(content: str, cap: int) -> list[dict[str, Any]]:
+    """Split Markdown content into one worksheet section per heading/table block so
+    multi-table workbooks get separate named tabs instead of stacking onto Sheet1."""
+    from operating import doc_render as dr
+
+    raw_lines = [
+        ln for ln in content.split("\n")
+        if ln.strip() and not _CHART_AT.match(ln)
+        and not dr.TABLE_CITE_AT.match(ln) and not _RULE_ROW.match(ln)
+        and not dr.DIVIDER.match(ln)
+    ][:cap]
+    if not raw_lines:
+        return []
+
+    tokens: list[tuple[str, Any]] = []
+    tbl_buf: list[list[str]] = []
+
+    def _flush_tbl() -> None:
+        nonlocal tbl_buf
+        if tbl_buf:
+            tokens.append(("table", tbl_buf))
+            tbl_buf = []
+
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if "|" in stripped:
+            tbl_buf.append(_parse_pipe_row(stripped))
+            continue
+        _flush_tbl()
+        hm = _MD_HEADING_RE.match(stripped)
+        if hm:
+            tokens.append(("heading", (len(hm.group(1)), dr.strip_md(hm.group(2)))))
+        else:
+            tokens.append(("text", stripped))
+    _flush_tbl()
+
+    sections: list[dict[str, Any]] = []
+    cur: dict[str, Any] = {"name": "", "has_heading": False, "rows": [], "has_table": False}
+
+    def _flush_sec() -> None:
+        nonlocal cur
+        if cur["rows"]:
+            sections.append(cur)
+        cur = {"name": "", "has_heading": False, "rows": [], "has_table": False}
+
+    for idx, (kind, payload) in enumerate(tokens):
+        has_later_table = any(k == "table" for k, _ in tokens[idx + 1:])
+        if kind == "heading":
+            level, htext = payload
+            if cur["has_table"]:
+                _flush_sec()
+                cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+            elif not cur["rows"]:
+                cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+            else:
+                # Already have an H1/intro without a table yet. If substantial prose exists
+                # before an H2 that has its own table, keep the intro as its own Overview tab.
+                if level >= 2 and len(cur["rows"]) >= 3 and has_later_table:
+                    _flush_sec()
+                    cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+                else:
+                    if not cur["name"] or len(cur["rows"]) == 1:
+                        cur["name"] = htext
+                    cur["has_heading"] = True
+                    cur["rows"].append([htext])
+        elif kind == "table":
+            if cur["has_table"]:
+                _flush_sec()
+                cur = {"name": "", "has_heading": False, "rows": list(payload), "has_table": True}
+            else:
+                cur["rows"].extend(payload)
+                cur["has_table"] = True
+        else:  # text
+            clean_txt = dr.strip_md(payload)
+            if cur["has_table"] and has_later_table:
+                _flush_sec()
+                short_name = clean_txt if len(clean_txt) <= 60 else ""
+                cur = {"name": short_name, "has_heading": bool(short_name),
+                       "rows": [[clean_txt]], "has_table": False}
+            else:
+                # Skip a redundant label line that duplicates the heading immediately above
+                if cur["rows"] and len(cur["rows"][-1]) == 1 and cur["rows"][-1][0].lower() == clean_txt.lower():
+                    continue
+                cur["rows"].append([payload])
+    _flush_sec()
+    return sections
+
+
+def _clean_structured_sheet(sh: Mapping[str, Any]) -> dict[str, Any]:
+    from operating.doc_render import without_doubt_marks
+
+    def _c(val: Any) -> str:
+        raw = "" if val is None else str(val)
+        return _XML_ILLEGAL_RE.sub("", _no_em_dash(without_doubt_marks(mask_served(raw))))
+
+    headers = [_c(h) for h in (sh.get("headers") or ())][:MAX_COLS]
+    rows = [[_c(cell) for cell in r[:MAX_COLS]] for r in (sh.get("rows") or ())
+            if isinstance(r, (list, tuple))]
+    return {
+        "name": _c(sh.get("name")),
+        "title": _c(sh.get("title")),
+        "subtitle": _c(sh.get("subtitle")),
+        "headers": headers,
+        "rows": rows,
+        "totals": bool(sh.get("totals", True)),
+    }
+
+
 def _xlsx(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = MAX_ROWS,
           tables: Sequence[Mapping[str, Any]] = (),
-          citations: Sequence[Mapping[str, Any]] = ()) -> bytes:
-    """One row per line, cells split on "|" (a Markdown table's outer pipes and rule row
-    dropped), typed and formatted with executive neutral studio styling; each chart its
-    rows and native chart on a sheet of its own; a 'Sources' sheet when any table or
-    citation carries its statement."""
+          citations: Sequence[Mapping[str, Any]] = (),
+          structured_sheets: Sequence[Mapping[str, Any]] = ()) -> bytes:
+    """Multi-tab executive Excel workbook: splits Markdown ``## Section`` blocks and
+    multiple tables onto separate uniquely named tabs (or builds directly from structured
+    ``sheets``), strips all raw Markdown, computes table-only column widths, adds live
+    ``=SUM(...)`` totals when currency is uniform, appends native chart sheets and a
+    ``Sources`` sheet when statements are cited. Untrusted cell text is NEVER emitted as
+    an executable Excel formula."""
     from operating import chart_ooxml as ox, doc_render as dr
-    lines = [ln for ln in content.split("\n") if ln.strip() and not _CHART_AT.match(ln)
-             and not dr.TABLE_CITE_AT.match(ln) and not _RULE_ROW.match(ln)]
-    rows = []
-    for line in lines[:cap]:
-        row = line.strip()
-        if row.startswith("|") and row.endswith("|") and len(row) > 1:
-            row = row[1:-1]   # a Markdown table's row: no empty first and last cell
-        rows.append([c.strip() for c in row.split("|")])   # "Label:|" keeps its blank
-    sheet = _polish_xlsx_sheet_xml(dr.xlsx_sheet(rows, MAX_COLS))
-    sheets = [("Sheet1", {"xl/worksheets/sheet1.xml": sheet},
-               {"/xl/worksheets/sheet1.xml": ox.SHEET_CT})]
+
+    sheets: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+    used_names: set[str] = set()
+
+    def _add_sheet(name: str, xml: str) -> None:
+        idx = len(sheets) + 1
+        polished = _polish_xlsx_sheet_xml(xml)
+        sheets.append((name, {f"xl/worksheets/sheet{idx}.xml": polished},
+                       {f"/xl/worksheets/sheet{idx}.xml": ox.SHEET_CT}))
+
+    if structured_sheets:
+        if content.strip():
+            intro_secs = _split_xlsx_sections(content, cap)
+            for s_i, sec in enumerate(intro_secs, 1):
+                tab = _sheet_name(sec["name"] or "Summary", f"Summary {s_i}", used_names)
+                _add_sheet(tab, dr.xlsx_sheet(sec["rows"], MAX_COLS, allow_formulas=False,
+                                              auto_totals=True))
+        for idx, raw_sh in enumerate(structured_sheets, 1):
+            sh = _clean_structured_sheet(raw_sh)
+            tab = _sheet_name(sh["name"] or sh["title"], f"Sheet{idx}", used_names)
+            sheet_rows: list[list[str]] = []
+            if sh["title"]:
+                sheet_rows.append([sh["title"]])
+            if sh["subtitle"]:
+                sheet_rows.append([sh["subtitle"]])
+            if sh["headers"]:
+                sheet_rows.append(sh["headers"])
+            sheet_rows.extend(sh["rows"])
+            if not sheet_rows:
+                sheet_rows = [[""]]
+            _add_sheet(tab, dr.xlsx_sheet(sheet_rows, MAX_COLS, allow_formulas=False,
+                                          auto_totals=sh["totals"]))
+    else:
+        sections = _split_xlsx_sections(content, cap)
+        if not sections:
+            used_names.add("sheet1")
+            _add_sheet("Sheet1", dr.xlsx_sheet([], MAX_COLS))
+        elif len(sections) == 1 and not sections[0]["has_heading"]:
+            used_names.add("sheet1")
+            _add_sheet("Sheet1", dr.xlsx_sheet(sections[0]["rows"], MAX_COLS,
+                                               allow_formulas=False, auto_totals=True))
+        else:
+            for idx, sec in enumerate(sections, 1):
+                fallback = f"Sheet{idx}"
+                tab = _sheet_name(sec["name"], fallback, used_names)
+                _add_sheet(tab, dr.xlsx_sheet(sec["rows"], MAX_COLS,
+                                              allow_formulas=False, auto_totals=True))
+
     first = 1
-    for n, chart in enumerate(charts, 2):
-        name = f"Chart {n - 1}"
-        parts, types, made = ox.sheet_parts(chart, n, first, name)
+    for n, chart in enumerate(charts, 1):
+        s_idx = len(sheets) + 1
+        name = _sheet_name(f"Chart {n}", f"Chart {n}", used_names)
+        parts, types, made = ox.sheet_parts(chart, s_idx, first, name)
         sheets.append((name, parts, types))
         first += made
     if any(t.get("sql") or t.get("as_of") or t.get("measure") for t in tables) or citations:
-        s_idx = len(sheets) + 1
-        src_xml = _polish_xlsx_sheet_xml(
-            dr.xlsx_sheet(_sources_rows(tables, charts, citations), MAX_COLS, literal=True)
-        )
-        sheets.append(("Sources", {f"xl/worksheets/sheet{s_idx}.xml": src_xml},
-                       {f"/xl/worksheets/sheet{s_idx}.xml": ox.SHEET_CT}))
+        src_name = _sheet_name("Sources", "Sources", used_names)
+        src_xml = dr.xlsx_sheet(_sources_rows(tables, charts, citations), MAX_COLS, literal=True)
+        _add_sheet(src_name, src_xml)
     return ox.workbook(sheets, styles=STUDIO_XLSX_STYLES)
 
 
@@ -674,22 +897,37 @@ def _masked_citation(c: Mapping[str, Any]) -> dict[str, Any]:
 
 def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
          tables: Sequence[Mapping[str, Any]] = (),
-         citations: Sequence[Mapping[str, Any]] = ()) -> bytes:
+         citations: Sequence[Mapping[str, Any]] = (),
+         sheets: Sequence[Mapping[str, Any]] = ()) -> bytes:
     """The file of ``kind`` holding ``content`` (lines; a docx reads its Markdown headings,
-    bullets, bold and tables; an xlsx row's cells split on "|"; a pptx a slide per
-    heading), ``charts`` (drawn charts, ``models.AskChart`` dicts, at most
-    ``MAX_DOC_CHARTS``) where "[chart N]" lines place them, ``tables`` (``table``:
-    every row of a statement read as the person) where "[table N]" lines place them (the
-    rest at the end), and ``citations`` (statements behind prose figures). Content of more
-    rows than an Excel or CSV file takes is refused, never cut."""
+    bullets, bold and tables; an xlsx splits Markdown sections/tables onto separate named
+    tabs or reads structured ``sheets`` directly; a pptx a slide per heading), ``charts``
+    (drawn charts, ``models.AskChart`` dicts, at most ``MAX_DOC_CHARTS``) where "[chart N]"
+    lines place them, ``tables`` (``table``: every row of a statement read as the person)
+    where "[table N]" lines place them (the rest at the end), and ``citations`` (statements
+    behind prose figures). Content of more rows than an Excel or CSV file takes is refused,
+    never cut."""
     if kind not in KINDS:
         raise FileRefused("kind_unknown")
-    if len(content) > MAX_CONTENT or not (content.strip() or charts or tables):
+    if len(content) > MAX_CONTENT or not (content.strip() or charts or tables or (kind == "xlsx" and sheets)):
         raise FileRefused("content_size")
     if kind == "csv" and charts:
         raise FileRefused("charts_not_held")   # a CSV is rows only: never a dropped chart
     if kind in ("xlsx", "csv") and data_rows(content) > MAX_ROWS:
         raise FileRefused("content_size")
+    if kind == "xlsx" and sheets:
+        if len(sheets) > MAX_STRUCTURED_SHEETS:
+            raise FileRefused("content_size")
+        total_cells = 0
+        for sh in sheets:
+            if not isinstance(sh, Mapping):
+                raise FileRefused("content_size")
+            s_rows = sh.get("rows") or ()
+            if not isinstance(s_rows, (list, tuple)) or len(s_rows) > MAX_ROWS:
+                raise FileRefused("content_size")
+            total_cells += sum(len(r) for r in s_rows if isinstance(r, (list, tuple)))
+            if total_cells > MAX_STRUCTURED_CELLS:
+                raise FileRefused("content_size")
     held = MAX_TABLE_ROWS[kind]
     if held is not None and any((_int_count(t.get("count")) or 0) > held for t in tables):
         raise FileRefused("table_size")
@@ -703,7 +941,7 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
     content = _no_em_dash(without_doubt_marks(content))   # "(unverified)" and em dashes never enter files
     charts = [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]]
     if kind == "xlsx":
-        return _xlsx(content, charts, cap, clean_tables, clean_cites)
+        return _xlsx(content, charts, cap, clean_tables, clean_cites, structured_sheets=sheets)
     if kind == "csv":
         return _csv(content, charts, cap)
     return {"docx": _docx, "pdf": _pdf, "pptx": _pptx}[kind](
@@ -779,6 +1017,412 @@ def inspect_excel(xlsx_bytes: bytes) -> dict[str, Any]:
     """Summarize sheets, headers, row counts, and defined names of an ``.xlsx`` workbook."""
     from operating import doc_excel_ops as deo
     return deo.inspect_workbook(xlsx_bytes)
+
+
+_CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
+_RANGE_FORMULA_RE = re.compile(r"^\s*(SUM|AVERAGE|AVG|COUNT)\(\s*([A-Z]+)(\d+)\s*:\s*([A-Z]+)(\d+)\s*\)\s*$", re.I)
+_PREVIEW_MAX_MEMBER_BYTES = 10 * 1024 * 1024
+_PREVIEW_MAX_TOTAL_BYTES = 25 * 1024 * 1024
+_PREVIEW_MAX_SHEETS = 25
+_PREVIEW_MAX_FORMULA_CELLS = 5000
+
+
+def _col_index(letters: str) -> int:
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch) - 64)
+    return n - 1
+
+
+def _safe_zip_read(zf: zipfile.ZipFile, member: str, budget: list[int],
+                   *, max_member: int = _PREVIEW_MAX_MEMBER_BYTES) -> bytes:
+    """Read a zip member with strict decompressed size caps (guards against zip bombs and
+    spoofed header sizes)."""
+    info = zf.getinfo(member)
+    if info.file_size > max_member or info.file_size > budget[0]:
+        raise ValueError("preview_too_large")
+    limit = min(max_member, budget[0])
+    chunks: list[bytes] = []
+    read_total = 0
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > limit:
+                raise ValueError("preview_too_large")
+            chunks.append(chunk)
+    budget[0] -= read_total
+    return b"".join(chunks)
+
+
+def _parse_style_kinds(styles_xml: str) -> dict[int, str]:
+    """Map cellXfs style index -> semantic format ('date', 'money', 'pct', 'dec4', 'dec3', 'dec2', 'dec1', 'int', '')."""
+    import xml.etree.ElementTree as ET
+    out: dict[int, str] = {}
+    if not styles_xml:
+        return out
+    try:
+        root = ET.fromstring(styles_xml)
+    except ET.ParseError:
+        return out
+    ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    custom_fmts: dict[int, str] = {}
+    for nf in root.findall(".//s:numFmts/s:numFmt", ns):
+        try:
+            fid = int(nf.attrib.get("numFmtId", "0"))
+        except ValueError:
+            continue
+        custom_fmts[fid] = str(nf.attrib.get("formatCode") or "")
+    xfs = root.findall(".//s:cellXfs/s:xf", ns)
+    for idx, xf in enumerate(xfs):
+        try:
+            fid = int(xf.attrib.get("numFmtId", "0"))
+        except ValueError:
+            fid = 0
+        code = custom_fmts.get(fid, "").lower()
+        if fid in range(14, 23) or ("yy" in code and ("mm" in code or "dd" in code)):
+            out[idx] = "date"
+        elif "$" in code:
+            out[idx] = "money"
+        elif "%" in code:
+            out[idx] = "pct"
+        elif "0.0000" in code:
+            out[idx] = "dec4"
+        elif "0.000" in code:
+            out[idx] = "dec3"
+        elif "0.00" in code:
+            out[idx] = "dec2"
+        elif "0.0" in code:
+            out[idx] = "dec1"
+        elif fid in (3, 4) or "#,##0" in code:
+            out[idx] = "int"
+        else:
+            out[idx] = ""
+    return out
+
+
+def _format_preview_number(raw: str, fmt_kind: str) -> str:
+    from datetime import date, timedelta
+    from decimal import Decimal, InvalidOperation
+    try:
+        val = Decimal(raw)
+        if not val.is_finite():
+            return raw
+    except (InvalidOperation, ValueError):
+        return raw
+    try:
+        if fmt_kind == "date":
+            days = int(val)
+            if not (-700_000 <= days <= 3_000_000):
+                return raw
+            day = date(1899, 12, 30) + timedelta(days=days)
+            return day.isoformat()
+        if fmt_kind == "money":
+            return f"-${abs(val):,.2f}" if val < 0 else f"${val:,.2f}"
+        if fmt_kind == "pct":
+            return f"{val * Decimal(100):.1f}%"
+        if fmt_kind == "dec4":
+            return f"{val:,.4f}"
+        if fmt_kind == "dec3":
+            return f"{val:,.3f}"
+        if fmt_kind == "dec2":
+            return f"{val:,.2f}"
+        if fmt_kind == "dec1":
+            return f"{val:,.1f}"
+        if fmt_kind == "int":
+            return f"{val:,.0f}"
+        if val == val.to_integral_value():
+            return str(int(val))
+        return f"{val.normalize():f}"
+    except (ValueError, OverflowError, InvalidOperation):
+        return raw
+
+
+def parse_xlsx_preview(data: bytes, name: str, *, kind: str = "", max_rows: int = 200,
+                       max_cols: int = 30) -> dict[str, Any]:
+    """Parse an ``.xlsx`` (or ``.csv``) workbook using stdlib only into a clean JSON preview
+    shape ``{name, sheets: [{name, title, subtitle, headers, rows, total_rows, truncated}]}``.
+    Enforces strict member/total decompressed byte caps, sheet caps, row/col bounds, and
+    bounded sparse formula evaluation."""
+    import csv as _csv
+    from decimal import Decimal, InvalidOperation
+    import posixpath
+    import xml.etree.ElementTree as ET
+
+    if kind == "csv" or name.lower().endswith(".csv"):
+        if len(data) > _PREVIEW_MAX_MEMBER_BYTES:
+            raise ValueError("preview_too_large")
+        text = data.decode("utf-8-sig", "replace")
+        reader = _csv.reader(io.StringIO(text))
+        headers: list[str] = []
+        body: list[list[str]] = []
+        total_body = 0
+        col_truncated = False
+        for idx_r, row in enumerate(reader):
+            if len(row) > max_cols:
+                col_truncated = True
+            if idx_r == 0:
+                headers = [str(c) for c in row[:max_cols]]
+            else:
+                total_body += 1
+                if len(body) < max_rows:
+                    body.append([str(c) for c in row[:max_cols]])
+        truncated = col_truncated or total_body > max_rows
+        width = len(headers)
+        padded = [r + [""] * (width - len(r)) for r in body]
+        tab = re.sub(r"\.csv$", "", name, flags=re.I)[:31] or "Sheet1"
+        return {
+            "name": name,
+            "sheets": [{
+                "name": tab,
+                "title": "",
+                "subtitle": "",
+                "headers": headers,
+                "rows": padded,
+                "total_rows": total_body,
+                "truncated": truncated,
+            }],
+        }
+
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    row_tag = f"{{{ns_main}}}row"
+    c_tag = f"{{{ns_main}}}c"
+    f_tag = f"{{{ns_main}}}f"
+    v_tag = f"{{{ns_main}}}v"
+    is_tag = f"{{{ns_main}}}is"
+    t_tag = f"{{{ns_main}}}t"
+    budget = [_PREVIEW_MAX_TOTAL_BYTES]
+    row_store_limit = max_rows + 30
+
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+        names_in_zip = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names_in_zip:
+            try:
+                ss_bytes = _safe_zip_read(zf, "xl/sharedStrings.xml", budget)
+                ss_root = ET.fromstring(ss_bytes)
+                for si in ss_root.findall(f"{{{ns_main}}}si"):
+                    shared.append("".join(t.text or "" for t in si.iter(t_tag)))
+            except ET.ParseError:
+                shared = []
+
+        style_kinds: dict[int, str] = {}
+        if "xl/styles.xml" in names_in_zip:
+            styles_bytes = _safe_zip_read(zf, "xl/styles.xml", budget)
+            style_kinds = _parse_style_kinds(styles_bytes.decode("utf-8", "replace"))
+
+        rel_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names_in_zip:
+            r_bytes = _safe_zip_read(zf, "xl/_rels/workbook.xml.rels", budget)
+            r_root = ET.fromstring(r_bytes)
+            for rel in r_root.findall(f"{{{ns_pkg}}}Relationship"):
+                rid = rel.attrib.get("Id", "")
+                raw_tgt = rel.attrib.get("Target", "").strip()
+                if not raw_tgt:
+                    continue
+                if raw_tgt.startswith("/"):
+                    norm = posixpath.normpath(raw_tgt.lstrip("/"))
+                else:
+                    norm = posixpath.normpath(posixpath.join("xl", raw_tgt))
+                if norm.startswith("xl/"):
+                    rel_map[rid] = norm
+
+        wb_bytes = _safe_zip_read(zf, "xl/workbook.xml", budget)
+        wb_root = ET.fromstring(wb_bytes)
+        sheet_defs: list[tuple[str, str]] = []
+        for sh in wb_root.findall(f".//{{{ns_main}}}sheet"):
+            sname = sh.attrib.get("name") or "Sheet"
+            rid = sh.attrib.get(f"{{{ns_rel}}}id") or ""
+            target = rel_map.get(rid, "")
+            if target in names_in_zip:
+                sheet_defs.append((sname, target))
+            if len(sheet_defs) >= _PREVIEW_MAX_SHEETS:
+                break
+
+        out_sheets: list[dict[str, Any]] = []
+        for sname, target in sheet_defs:
+            s_bytes = _safe_zip_read(zf, target, budget)
+            grid: dict[int, dict[int, tuple[str, str, Optional[Decimal], int]]] = {}
+            max_r_seen = 0
+            max_c_seen = 0
+            total_xml_rows = 0
+            for _ev, elem in ET.iterparse(io.BytesIO(s_bytes), events=("end",)):
+                if elem.tag != row_tag:
+                    continue
+                total_xml_rows += 1
+                try:
+                    r_num = int(elem.attrib.get("r", "0"))
+                except ValueError:
+                    r_num = max_r_seen + 1
+                max_r_seen = max(max_r_seen, r_num)
+                if len(grid) < row_store_limit:
+                    row_map = grid.setdefault(r_num, {})
+                    for c_el in elem.findall(c_tag):
+                        ref = c_el.attrib.get("r", "")
+                        m_ref = _CELL_REF_RE.match(ref)
+                        if not m_ref:
+                            continue
+                        c_idx = _col_index(m_ref.group(1))
+                        max_c_seen = max(max_c_seen, c_idx)
+                        if c_idx >= max_cols:
+                            continue
+                        c_type = c_el.attrib.get("t", "")
+                        try:
+                            s_idx = int(c_el.attrib.get("s", "0"))
+                        except ValueError:
+                            s_idx = 0
+                        fmt_kind = style_kinds.get(s_idx, "")
+                        f_el = c_el.find(f_tag)
+                        v_el = c_el.find(v_tag)
+                        is_el = c_el.find(is_tag)
+                        num_val: Optional[Decimal] = None
+                        formula_text = (f_el.text or "").strip() if f_el is not None else ""
+                        if c_type == "inlineStr" and is_el is not None:
+                            val_str = "".join(t.text or "" for t in is_el.iter(t_tag))
+                        elif c_type == "s" and v_el is not None and v_el.text is not None:
+                            try:
+                                val_str = shared[int(v_el.text)]
+                            except (ValueError, IndexError):
+                                val_str = ""
+                        elif c_type == "str" and v_el is not None:
+                            val_str = v_el.text or ""
+                        elif c_type == "b" and v_el is not None:
+                            val_str = "TRUE" if v_el.text == "1" else "FALSE"
+                        elif v_el is not None and v_el.text is not None:
+                            raw_v = v_el.text.strip()
+                            try:
+                                cand = Decimal(raw_v)
+                                if cand.is_finite():
+                                    num_val = cand
+                            except InvalidOperation:
+                                num_val = None
+                            val_str = _format_preview_number(raw_v, fmt_kind)
+                        elif formula_text:
+                            val_str = "=" + formula_text
+                        else:
+                            val_str = ""
+                        row_map[c_idx] = (val_str, formula_text, num_val, s_idx)
+                elem.clear()
+
+            # Evaluate simple SUM/AVERAGE/COUNT formulas sparsely over existing grid keys only
+            eval_ops = 0
+            for r_num, row_map in grid.items():
+                for c_idx, (val_str, f_txt, num_val, s_idx) in list(row_map.items()):
+                    if eval_ops >= _PREVIEW_MAX_FORMULA_CELLS:
+                        break
+                    if f_txt and num_val is None and val_str.startswith("="):
+                        fm = _RANGE_FORMULA_RE.match(f_txt)
+                        if fm:
+                            fn_name = fm.group(1).upper()
+                            c1, r1 = _col_index(fm.group(2)), int(fm.group(3))
+                            c2, r2 = _col_index(fm.group(4)), int(fm.group(5))
+                            r_lo, r_hi = min(r1, r2), max(r1, r2)
+                            c_lo, c_hi = min(c1, c2), max(c1, c2)
+                            vals: list[Decimal] = []
+                            for rr, r_dict in grid.items():
+                                if r_lo <= rr <= r_hi:
+                                    for cc, entry in r_dict.items():
+                                        if c_lo <= cc <= c_hi:
+                                            eval_ops += 1
+                                            if eval_ops > _PREVIEW_MAX_FORMULA_CELLS:
+                                                break
+                                            if entry[2] is not None:
+                                                vals.append(entry[2])
+                                if eval_ops > _PREVIEW_MAX_FORMULA_CELLS:
+                                    break
+                            if vals:
+                                try:
+                                    if fn_name == "SUM":
+                                        calc = sum(vals, Decimal(0))
+                                    elif fn_name in ("AVERAGE", "AVG"):
+                                        calc = sum(vals, Decimal(0)) / Decimal(len(vals))
+                                    else:
+                                        calc = Decimal(len(vals))
+                                    fmt_kind = style_kinds.get(s_idx, "dec2") or "dec2"
+                                    row_map[c_idx] = (
+                                        _format_preview_number(str(calc), fmt_kind),
+                                        f_txt,
+                                        calc,
+                                        s_idx,
+                                    )
+                                except (InvalidOperation, OverflowError, ValueError):
+                                    pass
+
+            ordered_rows = sorted(grid.keys())
+            if not ordered_rows:
+                out_sheets.append({
+                    "name": sname, "title": "", "subtitle": "",
+                    "headers": [], "rows": [], "total_rows": 0, "truncated": False,
+                })
+                continue
+
+            # Identify header row: style 5 (head) or first row with >= 2 non-empty cells
+            header_r: Optional[int] = None
+            for r_num in ordered_rows[:15]:
+                rm = grid[r_num]
+                non_empty = [v[0] for v in rm.values() if v[0].strip()]
+                if any(v[3] == 5 for v in rm.values()) and len(non_empty) >= 2:
+                    header_r = r_num
+                    break
+            if header_r is None:
+                for r_num in ordered_rows[:15]:
+                    rm = grid[r_num]
+                    non_empty = [v[0] for v in rm.values() if v[0].strip()]
+                    if len(non_empty) >= 2:
+                        header_r = r_num
+                        break
+
+            title = ""
+            subtitle_parts: list[str] = []
+            if header_r is not None:
+                pre_count = 0
+                for r_num in ordered_rows:
+                    if r_num >= header_r:
+                        break
+                    pre_count += 1
+                    vals = [v[0].strip() for _, v in sorted(grid[r_num].items()) if v[0].strip()]
+                    if not vals:
+                        continue
+                    joined = " ".join(vals)
+                    if not title:
+                        title = joined
+                    else:
+                        subtitle_parts.append(joined)
+                h_map = grid[header_r]
+                width = min(max(max(h_map.keys(), default=0) + 1, 1), max_cols)
+                headers = [h_map.get(c, ("", "", None, 0))[0] for c in range(width)]
+                data_r_nums = [rn for rn in ordered_rows if rn > header_r]
+                extra_unparsed = max(0, total_xml_rows - len(ordered_rows))
+                total_rows = len(data_r_nums) + extra_unparsed
+                col_truncated = max_c_seen + 1 > max_cols
+            else:
+                width = min(max_c_seen + 1, max_cols)
+                headers = []
+                data_r_nums = ordered_rows
+                total_rows = total_xml_rows
+                col_truncated = max_c_seen + 1 > max_cols
+
+            truncated = col_truncated or total_rows > max_rows
+            preview_rows: list[list[str]] = []
+            for rn in data_r_nums[:max_rows]:
+                rm = grid[rn]
+                preview_rows.append([rm.get(c, ("", "", None, 0))[0] for c in range(width)])
+
+            out_sheets.append({
+                "name": sname,
+                "title": title,
+                "subtitle": " · ".join(subtitle_parts),
+                "headers": headers,
+                "rows": preview_rows,
+                "total_rows": total_rows,
+                "truncated": truncated,
+            })
+
+    return {"name": name, "sheets": out_sheets}
 
 
 def table(title: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]],
@@ -1196,4 +1840,4 @@ class UploadDesk:
 __all__ = ["FileRefused", "KINDS", "LIVE_MISSING", "MEDIA", "NO_WRITE", "STUDIO_DOCX_STYLES",
            "STUDIO_XLSX_STYLES", "Target", "UploadDesk", "WRITE_UNKNOWN", "add_excel_sheet",
            "append_excel_rows", "file_name", "folder_writable", "inspect_excel", "make",
-           "target_of", "update_excel_cells"]
+           "parse_xlsx_preview", "target_of", "update_excel_cells"]

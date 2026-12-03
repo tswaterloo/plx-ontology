@@ -1453,6 +1453,24 @@
     "CREATE INDEX event_thread ON event (reader, thread, seq)"
    ],
    [
+    "index",
+    "thread_shares_active_uniq",
+    "thread_shares",
+    "CREATE UNIQUE INDEX thread_shares_active_uniq\n  ON thread_shares (owner_key, thread, recipient_key)\n  WHERE revoked_at IS NULL"
+   ],
+   [
+    "index",
+    "thread_shares_owner_thread",
+    "thread_shares",
+    "CREATE INDEX thread_shares_owner_thread\n  ON thread_shares (owner_key, thread, revoked_at)"
+   ],
+   [
+    "index",
+    "thread_shares_recipient",
+    "thread_shares",
+    "CREATE INDEX thread_shares_recipient\n  ON thread_shares (recipient_key, revoked_at, shared_at)"
+   ],
+   [
     "table",
     "event",
     "event",
@@ -1475,6 +1493,12 @@
     "thread_hidden",
     "thread_hidden",
     "CREATE TABLE thread_hidden (reader TEXT NOT NULL, thread TEXT NOT NULL,\n  at TEXT NOT NULL, PRIMARY KEY (reader, thread))"
+   ],
+   [
+    "table",
+    "thread_shares",
+    "thread_shares",
+    "CREATE TABLE thread_shares (\n  id TEXT PRIMARY KEY,\n  thread TEXT NOT NULL,\n  owner_key TEXT NOT NULL,\n  owner_name TEXT NOT NULL,\n  recipient_key TEXT NOT NULL,\n  recipient_email TEXT NOT NULL DEFAULT '',\n  recipient_name TEXT NOT NULL DEFAULT '',\n  note TEXT,\n  shared_at TEXT NOT NULL,\n  revoked_at TEXT\n)"
    ],
    [
     "trigger",

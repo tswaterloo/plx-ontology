@@ -469,7 +469,8 @@ KEEP_KEYS = frozenset({"handle", "open_url", "external_url", "external_label", "
                        "question", "type", "kind", "state", "check", "system", "as_of", "at",
                        "date", "amount", "currency", "outcome", "quote", "value", "event_type",
                        "id", "rule", "intent", "step", "capture", "evidence", "first_seen",
-                       "plan", "contact_source", "margin_pct", "sources"})
+                       "plan", "contact_source", "margin_pct", "sources",
+                       "query", "statement", "sql", "result", "columns", "rows", "ref", "section"})
 
 
 # A figure that may carry a binary float's noise (``116.25000000000001``): 7 or more

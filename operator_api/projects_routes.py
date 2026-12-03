@@ -56,6 +56,8 @@ class ProjectLinkedRecord(BaseModel):
     label: str = ""
     system: str = ""
     open_url: str = ""
+    external_url: Optional[str] = None
+    external_label: Optional[str] = None
 
 
 class AgentLease(BaseModel):
@@ -101,6 +103,8 @@ class ProjectThread(BaseModel):
     added_by: str = ""
     at: Optional[str] = None
     mine: bool = False
+    external_url: Optional[str] = None
+    external_label: Optional[str] = None
 
 
 class ProjectMeasure(BaseModel):
@@ -362,6 +366,76 @@ def _store_for(backend: Any) -> ProjectsRoadmapStore:
     return store
 
 
+def _enrich_project_links(backend: Any, who: Any, items: list[dict[str, Any]]) -> None:
+    """Attach reader-scoped external source jump links (BC, Portal, Outlook, Teams, SharePoint,
+    Mission Control, Planner) to linked records and linked email threads in one batch."""
+    from .ask_evidence import fill_portal_ids, link_reader_for
+    from .portal_ids import finder as portal_ids_finder
+    from .source_links import resolve_external_links_batch
+
+    asked: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for rec in item.get("linked_records") or ():
+            if not isinstance(rec, dict):
+                continue
+            handle = str(rec.get("handle") or "").strip()
+            if handle and handle not in seen:
+                seen.add(handle)
+                lbl = str(rec.get("label") or "").strip()
+                num = str(rec.get("number") or "").strip() or (lbl if lbl and " " not in lbl else None)
+                asked.append({
+                    "handle": handle,
+                    "record_type": str(rec.get("object_type") or "").strip() or None,
+                    "number": num,
+                    "_fields": {},
+                })
+        for th in item.get("threads") or ():
+            if not isinstance(th, dict):
+                continue
+            handle = str(th.get("handle") or "").strip()
+            if handle and handle not in seen:
+                seen.add(handle)
+                asked.append({"handle": handle, "record_type": None, "number": None, "_fields": {}})
+    if not asked:
+        return
+    try:
+        fill_portal_ids(asked, portal_ids_finder(backend))
+        links = resolve_external_links_batch(
+            [
+                {
+                    "handle": a["handle"],
+                    "fields": a["_fields"],
+                    "record_type": a["record_type"],
+                    "number": a["number"],
+                }
+                for a in asked
+            ],
+            state_dir=getattr(backend, "state_dir", None),
+            reader=link_reader_for(backend, who) if who is not None else None,
+        )
+    except Exception:  # noqa: BLE001 - fail closed: project items still serve without external links
+        LOG.warning("projects: external source link enrichment failed", exc_info=True)
+        return
+    if not links:
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for rec in item.get("linked_records") or ():
+            if isinstance(rec, dict):
+                ext = links.get(str(rec.get("handle") or "").strip())
+                if ext and ext[0]:
+                    rec["external_url"], rec["external_label"] = ext[0], ext[1]
+        for th in item.get("threads") or ():
+            if isinstance(th, dict):
+                ext = links.get(str(th.get("handle") or "").strip())
+                if ext and ext[0]:
+                    th["external_url"], th["external_label"] = ext[0], ext[1]
+
+
 def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     """Mount the ``/projects`` routes on ``app``."""
 
@@ -380,6 +454,10 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
             code = str(exc)
             raise UserFacing("invalid_request", _WHY.get(code, f"Invalid project request: {code}"), 422) from None
 
+    def _item(who: Reader, raw: dict[str, Any]) -> ProjectItem:
+        _enrich_project_links(backend, who, [raw])
+        return ProjectItem(**raw)
+
     @app.get("/api/projects", response_model=ProjectRoadmapResponse, tags=["projects"],
              responses={401: {"model": m.ErrorResponse}})
     def projects_list(
@@ -390,7 +468,9 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         who: Reader = Depends(reader),
     ) -> ProjectRoadmapResponse:
         """Every project the reader's door returns: MC projects, Planner plans, Workbench items."""
-        return ProjectRoadmapResponse(**_s().list_projects(backend, who, scope=scope, stage=stage, source=source, q=q))
+        listed = _s().list_projects(backend, who, scope=scope, stage=stage, source=source, q=q)
+        _enrich_project_links(backend, who, list(listed.get("items") or ()))
+        return ProjectRoadmapResponse(**listed)
 
     @app.get("/api/projects/people", response_model=ProjectPeople, tags=["projects"],
              responses={401: {"model": m.ErrorResponse}})
@@ -408,53 +488,56 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     def projects_detail(project_id: str = PathParam(..., min_length=1, max_length=120),
                         who: Reader = Depends(reader)) -> ProjectDetail:
         """One project with every open task (overdue first) and the tasks done in the last 7 days."""
-        return ProjectDetail(**_run(lambda: _s().detail(backend, who, project_id)))
+        detail = _run(lambda: _s().detail(backend, who, project_id))
+        if isinstance(detail.get("project"), dict):
+            _enrich_project_links(backend, who, [detail["project"]])
+        return ProjectDetail(**detail)
 
     @app.post("/api/projects", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_create(body: ProjectCreateRequest, who: Reader = Depends(reader)) -> ProjectItem:
         """A Workbench item of your own (it has no progress measure: nothing counts its work)."""
-        return ProjectItem(**_run(lambda: _s().create_project(backend, who, body.model_dump())))
+        return _item(who, _run(lambda: _s().create_project(backend, who, body.model_dump())))
 
     @app.patch("/api/projects/{project_id}", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_update(body: ProjectUpdateRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
                         who: Reader = Depends(reader)) -> ProjectItem:
         """Edit a Workbench item, or the Workbench notes on a system's project."""
         patch = body.model_dump(exclude_unset=True)
-        return ProjectItem(**_run(lambda: _s().update_project(backend, who, project_id, patch)))
+        return _item(who, _run(lambda: _s().update_project(backend, who, project_id, patch)))
 
     @app.post("/api/projects/{project_id}/handoff", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_handoff(body: ProjectHandoffRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
                          who: Reader = Depends(reader)) -> ProjectItem:
         """Pass the ball to one person; it is on their plate and in their Needs-you until they take it up."""
-        return ProjectItem(**_run(lambda: _s().handoff_project(backend, who, project_id, to_email=body.to_email,
-                                                               note=body.note)))
+        return _item(who, _run(lambda: _s().handoff_project(backend, who, project_id, to_email=body.to_email,
+                                                            note=body.note)))
 
     @app.post("/api/projects/{project_id}/take-up", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_take_up(project_id: str = PathParam(..., min_length=1, max_length=120),
                          who: Reader = Depends(reader)) -> ProjectItem:
         """Say you have the ball someone passed you."""
-        return ProjectItem(**_run(lambda: _s().take_up(backend, who, project_id)))
+        return _item(who, _run(lambda: _s().take_up(backend, who, project_id)))
 
     @app.post("/api/projects/{project_id}/claim", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_claim(body: ProjectClaimRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
                        who: Reader = Depends(reader)) -> ProjectItem:
         """Take the ball yourself, or release it to the shared pool."""
-        return ProjectItem(**_run(lambda: _s().claim_project(backend, who, project_id, unclaim=body.unclaim,
-                                                             note=body.note)))
+        return _item(who, _run(lambda: _s().claim_project(backend, who, project_id, unclaim=body.unclaim,
+                                                          note=body.note)))
 
     @app.post("/api/projects/{project_id}/comments", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_comment(body: ProjectCommentRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
                          who: Reader = Depends(reader)) -> ProjectItem:
         """Post a comment on a project."""
-        return ProjectItem(**_run(lambda: _s().add_comment(backend, who, project_id, body=body.body,
-                                                           mentions=body.mentions)))
+        return _item(who, _run(lambda: _s().add_comment(backend, who, project_id, body=body.body,
+                                                        mentions=body.mentions)))
 
     @app.post("/api/projects/{project_id}/threads", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_thread(body: ProjectThreadRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
                         who: Reader = Depends(reader)) -> ProjectItem:
         """Link an email you opened to a project (or unlink one you linked)."""
-        return ProjectItem(**_run(lambda: _s().link_thread(backend, who, project_id, handle=body.handle,
-                                                           subject=body.subject, unlink=body.unlink)))
+        return _item(who, _run(lambda: _s().link_thread(backend, who, project_id, handle=body.handle,
+                                                        subject=body.subject, unlink=body.unlink)))
 
     @app.post("/api/projects/{project_id}/lease-agent", response_model=ProjectItem, tags=["projects"], responses=_ERR)
     def projects_lease_agent(body: ProjectLeaseRequest, project_id: str = PathParam(..., min_length=1, max_length=120),
@@ -465,6 +548,6 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
             raise UserFacing("confirm_required", "Handing a project to Assist runs the model at a cost. "
                              "Confirm to start it.", 428)
         from .assist_jobs import request_job
-        return ProjectItem(**_run(lambda: _s().lease_to_agent(
+        return _item(who, _run(lambda: _s().lease_to_agent(
             backend, who, project_id, objective=body.objective,
             request_job=lambda text, options: request_job(backend, who, text, options))))

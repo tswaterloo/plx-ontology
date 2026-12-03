@@ -158,7 +158,7 @@ export function stripFocusPrefix(raw: string): { space: string | null; text: str
   return { space: m[1].trim(), text: rest || trimmed };
 }
 
-const ID_HEAD = /^(?:(?:po|purchase order|sales order|so|order|batch|lot|invoice|quote|shipment|receipt|mo|manufacturing order|item|product|sku)(?: (?:number|no\.?|#|id|code))?|(?:po|order|batch|lot|invoice|quote) ?#)$/i;
+const ID_HEAD = /^(?:(?:po|purchase order|sales order|so|ao|assembly order|order|batch|lot|invoice|supplier invoice|sales invoice|quote|shipment|receipt|mo|manufacturing order|item|product|sku)(?: (?:number|no\.?|#|id|code))?|(?:po|so|ao|order|batch|lot|invoice|quote) ?#)$/i;
 const ID_CELL = /^[A-Z]{0,5}[- ]?\d{3,}[A-Z0-9-]*$/i;
 
 /** True when a column holds record numbers a person would open (PO number, Batch, Invoice...). */

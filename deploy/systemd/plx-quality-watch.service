@@ -27,7 +27,10 @@ Environment=PGAPPNAME=%N
 Environment=QBANK_DIR=/data/scratch/qbank
 Environment=QBANK_HOLDOUT=1
 ExecStart=/data/venv/bin/python3 -m evals.watch.nightly run --state-dir ${PLX_INGEST_STATE} --people ${PLX_INGEST_STATE}/quality-watch/people.json --n 15 --pool 50 --holdout-k 5 --needs-n 10 --recall-m 5 --conc 2
-Nice=10
+Slice=plx-bg.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=150%
 CPUWeight=20
 IOWeight=20
 MemoryMax=3G

@@ -1,14 +1,15 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
+import { ArrowRight, BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, ListChecks, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
-import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton } from "./ask-answer-actions";
+import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton, ShareAnswerButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
-import { EvidenceList } from "./evidence-list";
+import { deduplicateEvidence, summarizeEvidenceGroups } from "./evidence-list";
+import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
-import { amountColumns, groupAmountCell, chartFromRows, colLabel, formatCellValue, groupWorking, isHiddenColumn, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
+import { amountColumns, groupAmountCell, colLabel, formatCellValue, groupWorking, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, plural } from "@/lib/format";
@@ -113,15 +114,21 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
       // ignore clipboard errors
     }
   };
+  const compact = head.length >= 6;
+  const cellPad = compact ? "px-2 py-1.5" : "px-3 py-2";
+  const headPad = compact ? "px-2 py-2 text-[11.5px] leading-tight whitespace-normal align-bottom" : "px-3 py-2 text-[12px] whitespace-nowrap";
   return (
-    <div className="ask-table-card min-w-0 max-w-full overflow-hidden rounded-xl border border-border/60 bg-surface/25 px-3 py-1.5">
-      <div className="table-scroll max-w-full overflow-x-auto pb-0.5">
-        <table className="answer-table w-full border-collapse text-[14px] [overflow-wrap:normal]">
-          {caption && <caption className="pb-2 text-left text-[13px] text-muted">{caption}</caption>}
+    <div className="ask-table-card min-w-0 max-w-full overflow-hidden rounded-xl border border-border/80 bg-bg">
+      <div className="table-scroll max-w-full overflow-x-auto">
+        <table
+          data-dense={compact ? "true" : undefined}
+          className={`answer-table w-full border-collapse [overflow-wrap:normal] ${compact ? "text-[12.5px] leading-[1.35]" : "text-[13.5px]"}`}
+        >
+          {caption && <caption className="px-3 pt-2.5 pb-1.5 text-left text-[12.5px] text-muted">{caption}</caption>}
           <thead>
-            <tr className="border-b border-border-strong">
+            <tr className="border-b border-border bg-surface/60">
               {head.map((h, i) => (
-                <th key={i} className={`px-2.5 py-2 first:pl-0 last:pr-2 text-[13px] font-medium text-muted whitespace-nowrap ${right[i] ? "text-right" : "text-left"}`}>
+                <th key={i} className={`${headPad} font-medium text-muted ${right[i] ? "text-right" : "text-left"}`}>
                   {written ? <Inlines xs={inlines(h)} /> : labels[i]}
                 </th>
               ))}
@@ -129,12 +136,17 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
           </thead>
           <tbody>
             {shown.map((r, i) => (
-              <tr key={i} className="border-b border-border/70 last:border-0 hover:bg-hover/40">
+              <tr key={i} className="border-b border-border/70 last:border-0 even:bg-surface/25 hover:bg-hover/50">
                 {head.map((_, j) => {
                   const raw = (r[j] ?? "").replace(/\*\*/g, "").trim();
                   const nowrap = right[j] || NOWRAP_CELL.test(raw);
+                  const flow = nowrap
+                    ? " whitespace-nowrap"
+                    : compact
+                      ? " min-w-[80px] max-w-[190px] whitespace-normal break-words [overflow-wrap:anywhere]"
+                      : " min-w-0";
                   return (
-                    <td key={j} className={`px-2.5 py-2.5 first:pl-0 last:pr-2 align-top tabular-nums${right[j] ? " text-right" : ""}${nowrap ? " whitespace-nowrap" : " min-w-0"}`}>
+                    <td key={j} className={`${cellPad} align-top tabular-nums${right[j] ? " text-right" : ""}${flow}`}>
                       {cell(r[j] ?? "", j)}
                     </td>
                   );
@@ -145,7 +157,7 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
         </table>
       </div>
       {rows.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 py-1.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 bg-surface/30 px-3 py-1.5">
           {rows.length > FIRST_ROWS && (
             <button type="button" className="mr-1 cursor-pointer text-[12px] font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg" aria-expanded={all} onClick={() => setAll((a) => !a)}>
               {all ? "Show fewer rows" : `Show all ${rows.length.toLocaleString("en-US")} rows`}
@@ -356,12 +368,55 @@ export function checkLine(c: NonNullable<Answer["check"]>): string {
 
 const CHART_TOKEN = /\[\[chart:(\d+)\]\]/g;
 
+function renderRichOrOptions(
+  text: string,
+  key: string,
+  onChooseOption?: (prompt: string) => void,
+): ReactNode {
+  const parsed = parseStructuredOptions(text);
+  if (!parsed) {
+    return (
+      <RichText
+        key={key}
+        blocks={parseMarkdown(text)}
+        rawText={text}
+        linkRecords
+        className="space-y-2 text-[15px] leading-relaxed"
+      />
+    );
+  }
+  return (
+    <div key={key} className="min-w-0 space-y-3">
+      {parsed.before && (
+        <RichText
+          blocks={parseMarkdown(parsed.before)}
+          rawText={parsed.before}
+          linkRecords
+          className="space-y-2 text-[15px] leading-relaxed"
+        />
+      )}
+      <StructuredOptionsCards parsed={parsed} onChooseOption={onChooseOption} />
+      {parsed.after && (
+        <RichText
+          blocks={parseMarkdown(parsed.after)}
+          rawText={parsed.after}
+          linkRecords
+          className="space-y-2 text-[15px] leading-relaxed"
+        />
+      )}
+    </div>
+  );
+}
+
 function renderProseWithInlineCharts(
   text: string,
   charts: AskChart[],
   placed: Set<number>,
   chartQuestion: string | undefined,
   keyPrefix: string,
+  onOpenChartPanel?: () => void,
+  chartPanelActive?: boolean,
+  onChooseOption?: (prompt: string) => void,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   let last = 0;
@@ -370,18 +425,26 @@ function renderProseWithInlineCharts(
   while ((match = CHART_TOKEN.exec(text)) !== null) {
     const before = text.slice(last, match.index).trim();
     if (before) {
-      parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(before)} rawText={before} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
+      parts.push(renderRichOrOptions(before, `${keyPrefix}-t-${last}`, onChooseOption));
     }
     const idx = Number(match[1]);
     if (Number.isInteger(idx) && idx >= 0 && idx < charts.length && !placed.has(idx)) {
       placed.add(idx);
-      parts.push(<AnswerCharts key={`${keyPrefix}-c-${idx}`} charts={[charts[idx]]} question={chartQuestion} />);
+      parts.push(
+        <AnswerCharts
+          key={`${keyPrefix}-c-${idx}`}
+          charts={[charts[idx]]}
+          question={chartQuestion}
+          onOpenPanel={idx === 0 ? onOpenChartPanel : undefined}
+          panelActive={chartPanelActive}
+        />,
+      );
     }
     last = match.index + match[0].length;
   }
   const after = text.slice(last).trim();
   if (after) {
-    parts.push(<RichText key={`${keyPrefix}-t-${last}`} blocks={parseMarkdown(after)} rawText={after} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
+    parts.push(renderRichOrOptions(after, `${keyPrefix}-t-${last}`, onChooseOption));
   }
   return parts;
 }
@@ -416,11 +479,17 @@ export function AnswerText({
   muted = false,
   charts,
   chartQuestion,
+  onOpenChartPanel,
+  chartPanelActive = false,
+  onChooseOption,
 }: {
   text: string;
   muted?: boolean;
   charts?: AskChart[];
   chartQuestion?: string;
+  onOpenChartPanel?: () => void;
+  chartPanelActive?: boolean;
+  onChooseOption?: (prompt: string) => void;
 }) {
   const allCharts = charts ?? [];
   const segments = splitTables(text);
@@ -429,7 +498,11 @@ export function AnswerText({
     return (
       <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
         {segments.map((s, i) =>
-          s.kind === "table" ? <Table key={i} head={s.head} rows={s.rows} written /> : <RichText key={i} blocks={parseMarkdown(s.text)} rawText={s.text} linkRecords className="space-y-2 text-[15px] leading-relaxed" />,
+          s.kind === "table" ? (
+            <Table key={i} head={s.head} rows={s.rows} written />
+          ) : (
+            renderRichOrOptions(s.text, `seg-${i}`, onChooseOption)
+          ),
         )}
       </div>
     );
@@ -448,7 +521,16 @@ export function AnswerText({
     }
   }
   const remaining = allCharts.filter((_, idx) => !placed.has(idx));
-  const chartBlock = remaining.length > 0 ? <AnswerCharts key="answer-charts-top" charts={remaining} question={chartQuestion} /> : null;
+  const chartBlock =
+    remaining.length > 0 ? (
+      <AnswerCharts
+        key="answer-charts-top"
+        charts={remaining}
+        question={chartQuestion}
+        onOpenPanel={onOpenChartPanel}
+        panelActive={chartPanelActive}
+      />
+    ) : null;
   const renderedInline = new Set<number>();
 
   // Place unpositioned charts right after the opening summary paragraph (before any
@@ -477,7 +559,18 @@ export function AnswerText({
           inserted = true;
         }
       }
-      nodes.push(...renderProseWithInlineCharts(s.text, allCharts, renderedInline, chartQuestion, `seg-${i}`));
+      nodes.push(
+        ...renderProseWithInlineCharts(
+          s.text,
+          allCharts,
+          renderedInline,
+          chartQuestion,
+          `seg-${i}`,
+          onOpenChartPanel,
+          chartPanelActive,
+          onChooseOption,
+        ),
+      );
       if (!inserted && chartBlock) {
         nodes.push(chartBlock);
         inserted = true;
@@ -492,15 +585,38 @@ export function AnswerText({
         nodes.push(chartBlock);
         inserted = true;
         if (blocks.length > 1) {
-          const restRaw = s.text.split(/\n\s*\n/).slice(1).join("\n\n");
-          nodes.push(<RichText key={`seg-${i}-rest`} blocks={blocks.slice(1)} rawText={restRaw || undefined} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
+          const chunks = s.text.split(/\n\s*\n/);
+          const firstChunkBlocks = parseMarkdown(chunks[0] ?? "");
+          const restRaw = chunks.slice(1).join("\n\n");
+          if (firstChunkBlocks.length === 1 && restRaw.trim()) {
+            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption));
+          } else if (firstChunkBlocks.length > 1 && restRaw.trim()) {
+            nodes.push(
+              <RichText
+                key={`seg-${i}-rest-inline`}
+                blocks={firstChunkBlocks.slice(1)}
+                linkRecords
+                className="space-y-2 text-[15px] leading-relaxed"
+              />,
+            );
+            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption));
+          } else {
+            nodes.push(
+              <RichText
+                key={`seg-${i}-rest`}
+                blocks={blocks.slice(1)}
+                linkRecords
+                className="space-y-2 text-[15px] leading-relaxed"
+              />,
+            );
+          }
         }
         return;
       }
       nodes.push(chartBlock);
       inserted = true;
     }
-    nodes.push(<RichText key={`seg-${i}`} blocks={blocks} rawText={s.text} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
+    nodes.push(renderRichOrOptions(s.text, `seg-${i}`, onChooseOption));
   });
 
   if (!inserted && chartBlock) {
@@ -989,7 +1105,12 @@ export function SimpleAnswer({
       ? ""
       : withoutChartBlocks(streamed);
   const text = useReveal(visibleSourceText, busy);
+  const [activeView, setActiveView] = useState<AskDisplayFormatId>(displayFormat ?? "brief");
+  useEffect(() => {
+    setActiveView(displayFormat ?? "brief");
+  }, [displayFormat]);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [morePlacement, setMorePlacement] = useState<"up" | "down">("up");
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteSavedKind, setNoteSavedKind] = useState<"fact" | "instruction" | null>(null);
   const [sqlOpen, setSqlOpen] = useState(false);
@@ -998,6 +1119,17 @@ export function SimpleAnswer({
   const [emailNote, setEmailNote] = useState<string | null>(null);
   const [emailError, setEmailError] = useState<string | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+
+  const toggleMore = () => {
+    if (!moreOpen) {
+      const rect = moreButtonRef.current?.getBoundingClientRect();
+      setMorePlacement(rect && rect.top < 360 ? "down" : "up");
+      setMoreOpen(true);
+    } else {
+      setMoreOpen(false);
+    }
+  };
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -1016,21 +1148,22 @@ export function SimpleAnswer({
   }, [moreOpen]);
 
   const cited = answer?.cited ?? [];
-  const evidence = answer?.evidence ?? [];
+  const dedupedEvidence = useMemo(
+    () => deduplicateEvidence(answer?.evidence ?? []),
+    [answer?.evidence],
+  );
+  const evidenceGroups = useMemo(
+    () => summarizeEvidenceGroups(dedupedEvidence),
+    [dedupedEvidence],
+  );
   const n = sourceCount(cited);
-  const nonSearchCited = evidence.length > 0
+  const nonSearchCited = dedupedEvidence.length > 0
     ? cited.filter((t) => !!t.query || t.about !== "mail, Teams and documents")
     : cited;
-  const sourcesSummaryCount = evidence.length > 0 ? evidence.length : n;
-  const sourcesSummaryNoun = evidence.length > 0 ? "source" : "record";
-  const served = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
-  // no chart from the server, but rows that make one (a series over time, or a comparison): drawn here
-  const derived = useMemo(() => {
-    if (served.length || busy || !answer || answer.clarify || answer.assistant_unavailable) return null;
-    const t = (answer.cited ?? []).find((c) => (c.rows ?? []).length >= 2 && (c.columns ?? []).length >= 2);
-    return t ? chartFromRows(t.columns, t.rows, { sql: t.query, asOf: t.as_of, title: undefined }) : null;
-  }, [served.length, busy, answer]);
-  const activeCharts = served.length ? served : derived ? [derived] : [];
+  const sourcesSummaryCount = dedupedEvidence.length > 0 ? dedupedEvidence.length : n;
+  const sourcesSummaryNoun = dedupedEvidence.length > 0 ? "source" : "record";
+  // Inline charts in Brief come strictly from intentional server-provided charts (never auto-synthesized from intermediate lookup tables).
+  const activeCharts = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
   const chartQuestion = answer?.question ?? question;
   const pinnableChart = activeCharts.find((c) => !!c.sql);
   const followUps = (answer?.follow_ups ?? []).filter((q) => typeof q === "string" && q.trim().length > 0);
@@ -1040,6 +1173,11 @@ export function SimpleAnswer({
   const artifacts = (!busy || activeCharts.length > 0) && !answer?.clarify && !answer?.assistant_unavailable
     ? artifactsFromAnswer(answer, activeCharts, answerQuestion, turnId ?? answer?.answer_id ?? "turn")
     : [];
+  const chartArtifact = artifacts.find((a) => a.kind === "chart") ?? null;
+  // Never double-render an inline chart or table as a duplicate bottom card; keep stream cards for generated documents only.
+  const streamArtifacts = artifacts.filter((a) => a.kind === "document");
+  const openChartPanel = onOpenArtifact && chartArtifact ? () => onOpenArtifact(chartArtifact) : undefined;
+  const chartPanelActive = Boolean(chartArtifact && activeArtifactId === chartArtifact.id);
   const hasMdTable = useMemo(
     () =>
       !busy &&
@@ -1049,18 +1187,33 @@ export function SimpleAnswer({
       ),
     [busy, answer?.direct_answer],
   );
+  const hasStructuredOptions = useMemo(
+    () => Boolean(!busy && answer?.direct_answer && parseStructuredOptions(answer.direct_answer)),
+    [busy, answer?.direct_answer],
+  );
   const hasStructured =
     !busy &&
     !!answer &&
     !answer.clarify &&
     !answer.assistant_unavailable &&
     (cited.some((c) => c.columns.length > 0 && c.rows.length > 0) ||
-      evidence.length > 0 ||
+      dedupedEvidence.length > 0 ||
       activeCharts.length > 0 ||
       (answer.subjects?.length ?? 0) > 0 ||
       (answer.facts?.length ?? 0) > 0 ||
+      (answer.work_items?.length ?? 0) > 0 ||
+      (answer.state_cards?.length ?? 0) > 0 ||
       sqlSources.length > 0 ||
       hasMdTable);
+  const inspectData = answer?.inspect && answer.inspect.status !== "not_checked" ? answer.inspect : null;
+  const cleanInspect = useMemo(() => {
+    if (!inspectData) return null;
+    const cleanedPlain = (inspectData.plain || "")
+      .replace(/\s*\(see each under the answer\)/gi, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    return { ...inspectData, plain: cleanedPlain || inspectData.plain };
+  }, [inspectData]);
 
   const openEmailDraft = async () => {
     if (!answer || emailBusy) return;
@@ -1100,6 +1253,22 @@ export function SimpleAnswer({
 
   const canExport = !!answer && !answer.clarify && Boolean(answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0);
 
+  const hasVerificationDetails = Boolean(
+    answer &&
+      ((answer.coverage ?? []).length > 0 ||
+        (answer.untraced ?? []).length > 0 ||
+        (answer.working ?? []).length > 0 ||
+        steps.length > 0 ||
+        !!answer.check ||
+        !!cleanInspect),
+  );
+  const hasSourcesDisclosure = Boolean(
+    answer &&
+      (dedupedEvidence.length === 0
+        ? cited.length > 0
+        : nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0),
+  );
+
   const briefBody = answer?.assistant_unavailable ? (
     <ErrorNotice
       message={(answer.direct_answer || "The assistant could not finish this answer.").trim()}
@@ -1109,16 +1278,30 @@ export function SimpleAnswer({
   ) : (
     <>
       {text ? (
-        <AnswerText text={text} charts={activeCharts} chartQuestion={chartQuestion} />
+        <AnswerText
+          text={text}
+          charts={activeCharts}
+          chartQuestion={chartQuestion}
+          onOpenChartPanel={openChartPanel}
+          chartPanelActive={chartPanelActive}
+          onChooseOption={onAsk}
+        />
       ) : (
         <>
-          {activeCharts.length > 0 && <AnswerCharts charts={activeCharts} question={chartQuestion} />}
+          {activeCharts.length > 0 && (
+            <AnswerCharts
+              charts={activeCharts}
+              question={chartQuestion}
+              onOpenPanel={openChartPanel}
+              panelActive={chartPanelActive}
+            />
+          )}
           {busy && !progress && <p className="text-[13px] text-muted">{status ?? "Working on it"}</p>}
         </>
       )}
-      {onOpenArtifact && artifacts.length > 0 && (
+      {onOpenArtifact && streamArtifacts.length > 0 && (
         <div className="space-y-2" data-testid="artifact-cards">
-          {artifacts.map((art) => (
+          {streamArtifacts.map((art) => (
             <ArtifactStreamCard
               key={art.id}
               artifact={art}
@@ -1141,39 +1324,57 @@ export function SimpleAnswer({
         </ul>
       )}
       {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
-      {answer && evidence.length > 0 && (
-        <section className="space-y-2 pt-1" aria-label="Chain of custody" data-testid="chain-of-custody">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted">
-              <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
-              <span>Chain of custody</span>
-              <span className="num font-normal text-faint">· {plural(evidence.length, "source")}</span>
-            </p>
+      {answer && dedupedEvidence.length > 0 && (
+        <section
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-surface/45 px-3.5 py-2 text-[12.5px]"
+          aria-label="Chain of custody"
+          data-testid="chain-of-custody"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-muted">
+            <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+            <span className="font-medium text-fg tabular-nums">{plural(dedupedEvidence.length, "source")}</span>
+            {evidenceGroups.length > 0 && (
+              <span className="truncate text-muted tabular-nums">
+                · {evidenceGroups.slice(0, 4).map((g) => `${g.label} ${g.count}`).join(", ")}
+                {evidenceGroups.length > 4 ? ` +${evidenceGroups.length - 4} more` : ""}
+              </span>
+            )}
           </div>
-          <EvidenceList items={evidence} />
+          {hasStructured && (
+            <button
+              type="button"
+              onClick={() => setActiveView("evidence")}
+              data-testid="chain-of-custody-view-all"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft/60 cursor-pointer"
+            >
+              <span>View all</span>
+              <ArrowRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+            </button>
+          )}
         </section>
       )}
-      {answer?.inspect && answer.inspect.status !== "not_checked" && <InspectLine inspect={answer.inspect} />}
-      {answer && (((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) || (evidence.length === 0 ? cited.length > 0 : (nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0))) && (
+      {cleanInspect && cleanInspect.status === "disagrees" && <InspectLine inspect={cleanInspect} />}
+      {answer && (hasVerificationDetails || hasSourcesDisclosure) && (
         <div className="flex flex-wrap items-start gap-x-2 gap-y-1.5 pt-0.5" data-testid="simple-provenance">
-          {((answer.coverage ?? []).length > 0 || (answer.untraced ?? []).length > 0 || (answer.working ?? []).length > 0 || steps.length > 0 || !!answer.check) && (() => {
+          {hasVerificationDetails && (() => {
             const cov = answer.coverage ?? [];
             const untraced = answer.untraced ?? [];
             const working = answer.working ?? [];
             const chk = answer.check;
-            const foundCount = evidence.length > 0 ? evidence.length : (n > 0 ? n : cov.reduce((acc, p) => acc + (p.found ?? 0), 0));
-            const flagged = chk?.status === "flagged" || chk?.status === "disagrees" || untraced.length > 0;
-            const label = chk?.status === "checked"
-              ? "Verified"
-              : chk?.status === "repaired"
-                ? "Verified (corrected)"
-                : flagged
-                  ? "Needs review"
-                  : steps.length > 0
-                    ? "How this was calculated"
-                    : "Read summary";
-            const secs = chk?.seconds != null && Math.round(chk.seconds) >= 1 ? `${Math.round(chk.seconds)}s` : null;
-            const parts = [label, foundCount > 0 ? plural(foundCount, "source") : null, secs].filter(Boolean);
+            const foundCount = dedupedEvidence.length > 0 ? dedupedEvidence.length : (n > 0 ? n : cov.reduce((acc, p) => acc + (p.found ?? 0), 0));
+            const flagged =
+              chk?.status === "flagged" ||
+              chk?.status === "disagrees" ||
+              cleanInspect?.status === "disagrees" ||
+              untraced.length > 0;
+            const label = flagged
+              ? "Needs review"
+              : chk?.status === "checked" || chk?.status === "repaired" || cleanInspect?.status === "agrees"
+                ? "Verified"
+                : steps.length > 0
+                  ? "How this was calculated"
+                  : "Read summary";
+            const parts = [label, foundCount > 0 ? plural(foundCount, "source") : null].filter(Boolean);
             return (
               <details className="group rounded-xl border border-transparent transition-all duration-150 open:w-full open:border-border open:bg-surface/55" data-testid="simple-verification">
                 <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg group-open:w-full group-open:rounded-xl group-open:border-transparent group-open:px-3 group-open:py-2 group-open:hover:bg-hover/60 [&::-webkit-details-marker]:hidden">
@@ -1185,9 +1386,16 @@ export function SimpleAnswer({
                   <span className="tabular-nums">{parts.join(" · ")}</span>
                   <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
                 </summary>
-                <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13.5px] leading-5">
+                <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13px] leading-5">
                   {chk && (
-                    <p className="text-fg" data-testid="simple-check">{checkLine(chk)}</p>
+                    <p className="text-fg" data-testid="simple-check">
+                      {chk.status === "repaired"
+                        ? "Verified · figures reconciled against the rows read."
+                        : checkLine(chk)}
+                    </p>
+                  )}
+                  {cleanInspect && cleanInspect.status !== "disagrees" && (
+                    <InspectLine inspect={cleanInspect} />
                   )}
                   {steps.some((st) => !working.includes(st)) && (
                     <div className="space-y-1" data-testid="how-calculated-steps">
@@ -1204,7 +1412,7 @@ export function SimpleAnswer({
                     </div>
                   )}
                   {sqlSources.some((src) => !groupWorking(working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
-                    <details className="text-[13.5px]" data-testid="how-calculated-sql">
+                    <details className="text-[13px]" data-testid="how-calculated-sql">
                       <summary className="cursor-pointer font-medium text-muted hover:text-fg">
                         Inspect SQL ({sqlSources.length})
                       </summary>
@@ -1212,7 +1420,7 @@ export function SimpleAnswer({
                         {sqlSources.map((s, i) => (
                           <div key={i} className="space-y-0.5">
                             <p className="text-[11px] text-muted">{s.about}</p>
-                            <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12.5px] leading-5">{s.query}</pre>
+                            <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
                           </div>
                         ))}
                       </div>
@@ -1241,12 +1449,12 @@ export function SimpleAnswer({
               </details>
             );
           })()}
-          {(evidence.length === 0 ? cited.length > 0 : (nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0)) && (
+          {hasSourcesDisclosure && (
             <details className="group open:w-full" data-testid="simple-sources">
               <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
                 <span>
-                  {evidence.length > 0
+                  {dedupedEvidence.length > 0
                     ? `Data tables & SQL (${plural(nonSearchCited.length || sourcesSummaryCount, nonSearchCited.length ? "table" : sourcesSummaryNoun)})`
                     : `Sources (${plural(sourcesSummaryCount, sourcesSummaryNoun)})`}
                 </span>
@@ -1320,13 +1528,14 @@ export function SimpleAnswer({
   );
 
   return (
-    <article className="min-w-0 space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
+    <article className="min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
       {progress}
       {hasStructured && answer ? (
         <AskDisplaySwitcher
           answer={answer}
           title={answerQuestion || undefined}
-          defaultView={displayFormat ?? "brief"}
+          view={activeView}
+          onViewChange={setActiveView}
           briefContent={briefBody}
           hideBriefExportActions
         />
@@ -1336,47 +1545,13 @@ export function SimpleAnswer({
       {answer && !answer.assistant_unavailable && (
         <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
           {!answer.clarify && (
-            <CopyMarkdownButton answer={answer} question={answerQuestion} className={UTIL_BTN} />
-          )}
-          {!answer.clarify && (
-            <ReadAloudButton answer={answer} question={answerQuestion} className={UTIL_BTN} />
-          )}
-          {!answer.clarify && (
-            <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />
-          )}
-          {/* owner 12-02: the real output actions sit on the answer (no command menu) */}
-          {!answer.clarify && canExport && (
-            <ExcelExportButton
-              title={answer.question || "Workbench answer"}
-              label="Export to Excel"
+            <CopyMarkdownButton
+              answer={answer}
+              question={answerQuestion}
+              label="Copy"
+              copiedLabel="Copied"
               className={UTIL_BTN}
-              req={() => ({
-                title: answer.question || "Workbench answer",
-                summary: answer.direct_answer || "",
-                tables: cited.map((t) => ({
-                  title: t.about,
-                  columns: t.columns,
-                  rows: t.rows,
-                  sql: t.query ?? null,
-                  as_of: t.as_of ?? null,
-                  total_rows: t.records,
-                  records: t.records,
-                  truncated: t.rows.length < t.records,
-                })),
-                charts: answer.charts ?? [],
-              })}
             />
-          )}
-          {!answer.clarify && onAsk && answerQuestion && (
-            <button
-              type="button"
-              onClick={() => onAsk("Make a Word document (.docx) from your last answer, with its figures, tables and sources.")}
-              data-testid="make-document-btn"
-              className={UTIL_BTN}
-            >
-              <FileText className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>Make a document</span>
-            </button>
           )}
           {!answer.clarify && canExport && !viewing && (
             <button
@@ -1387,17 +1562,26 @@ export function SimpleAnswer({
               className={UTIL_BTN}
             >
               <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>{emailBusy ? "Drafting" : "Draft follow-up email"}</span>
+              <span>{emailBusy ? "Drafting" : "Draft email"}</span>
             </button>
           )}
-          {!answer.clarify && answerQuestion && (
-            <AskSchedulePopover question={answerQuestion} spaceLabel={spaceLabel} />
+          {!answer.clarify && (
+            <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />
+          )}
+          {!answer.clarify && (
+            <ShareAnswerButton
+              conversationId={answer.conversation_id}
+              answer={answer}
+              question={answerQuestion}
+              className={UTIL_BTN}
+            />
           )}
           {!answer.clarify && (
             <div ref={moreRef} className="relative inline-flex items-center">
               <button
+                ref={moreButtonRef}
                 type="button"
-                onClick={() => setMoreOpen((v) => !v)}
+                onClick={toggleMore}
                 aria-haspopup="menu"
                 aria-expanded={moreOpen}
                 data-testid="answer-more-actions"
@@ -1410,18 +1594,84 @@ export function SimpleAnswer({
                 <div
                   role="menu"
                   data-testid="answer-more-menu"
-                  className="absolute bottom-full left-0 z-30 mb-1.5 flex w-52 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
+                  data-placement={morePlacement}
+                  className={cn(
+                    "absolute left-0 z-50 flex max-h-[min(340px,calc(100vh-120px))] w-56 flex-col gap-0.5 overflow-y-auto rounded-xl border border-border bg-raised p-1 shadow-pop",
+                    morePlacement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5",
+                  )}
                 >
+                  <CopyMarkdownButton
+                    answer={answer}
+                    question={answerQuestion}
+                    label="Copy Markdown"
+                    copiedLabel="Copied Markdown"
+                    testId="answer-copy-md-menu"
+                    className={MENU_ITEM_BTN}
+                  />
+                  {canExport && (
+                    <ExcelExportButton
+                      title={answer.question || "Workbench answer"}
+                      label="Export to Excel"
+                      className={MENU_ITEM_BTN}
+                      req={() => ({
+                        title: answer.question || "Workbench answer",
+                        summary: answer.direct_answer || "",
+                        tables: cited.map((t) => ({
+                          title: t.about,
+                          columns: t.columns,
+                          rows: t.rows,
+                          sql: t.query ?? null,
+                          as_of: t.as_of ?? null,
+                          total_rows: t.records,
+                          records: t.records,
+                          truncated: t.rows.length < t.records,
+                        })),
+                        charts: answer.charts ?? [],
+                      })}
+                    />
+                  )}
+                  {onAsk && answerQuestion && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onAsk("Make a Word document (.docx) from your last answer, with its figures, tables and sources.");
+                      }}
+                      data-testid="make-document-btn"
+                      className={MENU_ITEM_BTN}
+                    >
+                      <FileText className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>Make a document</span>
+                    </button>
+                  )}
+                  {answerQuestion && (
+                    <AskSchedulePopover question={answerQuestion} spaceLabel={spaceLabel} className="w-full" />
+                  )}
+                  <SaveAsInsightsPageButton answer={answer} charts={activeCharts} question={answerQuestion} className={MENU_ITEM_BTN} />
                   {pinnableChart && (
                     <PinToInsightsButton chart={pinnableChart} question={answerQuestion || "Pinned chart"} className={MENU_ITEM_BTN} />
                   )}
                   <PortToChartsButton answer={answer} chart={pinnableChart} question={answerQuestion} className={MENU_ITEM_BTN} />
-                  <SaveAsInsightsPageButton answer={answer} charts={activeCharts} question={answerQuestion} className={MENU_ITEM_BTN} />
                   <PinAnswerToHome answer={answer} chart={pinnableChart} className={MENU_ITEM_BTN} />
+                  <PortToSwitchButton answer={answer} question={answerQuestion} className={MENU_ITEM_BTN} />
                   {answerQuestion && (
                     <HandAnswerToAssist question={answerQuestion} summary={answer.direct_answer || ""} className={MENU_ITEM_BTN} />
                   )}
-                  <PortToSwitchButton answer={answer} question={answerQuestion} className={MENU_ITEM_BTN} />
+                  <ReadAloudButton answer={answer} question={answerQuestion} className={MENU_ITEM_BTN} />
+                  {onAsk && !hasStructuredOptions && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onAsk("Break down the decision options (Option A, Option B, Option C, Option D) with pros, risks, your recommended option, and why.");
+                      }}
+                      data-testid="answer-weigh-options"
+                      className={MENU_ITEM_BTN}
+                    >
+                      <ListChecks className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>Weigh options (A–D)</span>
+                    </button>
+                  )}
                   {(showNote || sqlSources.length > 0 || onDeeper) && (
                     <div className="my-1 border-t border-border/70" />
                   )}

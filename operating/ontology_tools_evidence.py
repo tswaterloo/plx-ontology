@@ -751,11 +751,22 @@ class RuntimeCitations(CitationReader):
             return frozenset()
         guard = self._people()
         owner = self._owner(gated)
-        return frozenset(
+        from integrations.capture_mail import call_memo
+        memo = call_memo()
+        store_people = getattr(store, "people", None)
+        store_deny = getattr(store, "deny", None)
+        key = ("visible_mailboxes", str(getattr(store, "path", id(store))), gated,
+               id(self.runtime), id(audience), id(guard), id(store_people), id(store_deny), owner)
+        if memo is not None and key in memo:
+            return memo[key][1]
+        out = frozenset(
             mailbox for mailbox, row in store._visible(gated, audience).items()
             if (owner or not people_excluded(guard, [mailbox, row["upn"],
                                                      *json.loads(row["identities"])]))
             and self._mailbox_admits(gated, mailbox, row))
+        if memo is not None:
+            memo[key] = ((self.runtime, audience, guard, store_people, store_deny), out)
+        return out
 
     def _exclusion_refusal(self) -> str | None:
         """The people guard's unavailability code (``CaseRuntime.exclusion_refusal``)."""
@@ -2658,10 +2669,11 @@ class EvidenceTools:
             # intersection is the same; a common word, "task" or "log" over a big
             # library, is never read across the store: 30-45 s of 2-5,000-row index
             # reads live, past the call's limit). None left: no other token is read.
+            value_deadline = time.monotonic() + TEXT_SCAN_SECONDS
             matched: set[str] | None = None
             for token in self._rarest_first(tokens):
                 hits, token_cut = self._text_hits(scope, token, families, snippets,
-                                                  within=matched)
+                                                  within=matched, deadline=value_deadline)
                 cut |= token_cut
                 matched = hits if matched is None else matched & hits
                 if worded is not None and words:
@@ -2670,11 +2682,9 @@ class EvidenceTools:
                 if not matched:
                     break
             out |= matched or set()
-            from operating.search import plug
             text_hits: set[str] = set()
             if prose:
-                init_deadline = (time.monotonic() + TEXT_SCAN_SECONDS
-                                 if plug.enabled() else None)
+                init_deadline = time.monotonic() + TEXT_SCAN_SECONDS
                 text_hits, text_cut = self._document_text_hits(
                     scope, words, families, snippets, deadline=init_deadline)
                 out |= text_hits
@@ -2713,10 +2723,13 @@ class EvidenceTools:
             # An identifier no visible record holds (a PO not projected yet, a number a
             # chat names): the documents whose text holds it as written, word by word
             # ("PO#5040" holds PO and 5040), so a document naming it is never missed for
-            # want of a record to link it to.
+            # want of a record to link it to. Bounded so hyphenated/multi-token codes
+            # never trigger unbounded multi-minute scans.
             literal = self._literal_words(query)
             if literal:
-                hits, more = self._document_text_hits(scope, literal, families, snippets)
+                lit_deadline = time.monotonic() + TEXT_SCAN_SECONDS
+                hits, more = self._document_text_hits(
+                    scope, literal, families, snippets, deadline=lit_deadline)
                 out |= hits
                 cut |= more
         if not prose and out and ranks is not None:
@@ -3101,19 +3114,49 @@ class EvidenceTools:
             sized.append((float("inf") if guess is None else guess, at, token))
         return [token for _guess, _at, token in sorted(sized)]
 
+    @staticmethod
+    def _value_word_expr(token: str) -> str | None:
+        """FTS5 word-index narrowing expression for ``token`` (a superset of
+        ``v.value LIKE '%<token>%'`` so recall is 100% preserved while avoiding a
+        full-table scan of ``object_values``):
+        - Single indexed word: ``"term"*`` (or ``"term"`` when it holds a digit).
+        - Multi-part punctuated/hyphenated token (e.g. ``BC-26335D``, ``PO-00215``):
+          any value containing ``A-B-C`` must contain every interior sub-token as a
+          complete indexed word and the final sub-token as a prefix (``"c"*``), even
+          when embedded inside a longer leading/trailing word (e.g. ``XBC-26335DY``).
+          Never falls through to a multi-minute unindexed ``LIKE '%...%'`` scan."""
+        terms = query_terms([token])
+        if terms:
+            term = terms[0]
+            return '"' + term.replace('"', '""') + '"' + ("" if any(c.isdigit() for c in term) else "*")
+        parts = [p for p in re.findall(r"[^\W_]+", token) if p]
+        if len(parts) < 2:
+            return None
+        sub = query_terms(parts)
+        if not sub or len(sub) < 2:
+            return None
+        # Interior parts (bounded on both sides by separators) must match whole words;
+        # trailing part (bounded on the left by a separator) must match as a prefix.
+        clauses = ['"' + t.replace('"', '""') + '"' for t in sub[1:-1]]
+        clauses.append('"' + sub[-1].replace('"', '""') + '"*')
+        return " AND ".join(clauses)
+
     def _text_hits(self, scope: Any, token: str, families: Sequence[str],
                    snippets: dict[str, dict[str, Any]], *,
-                   within: Collection[str] | None = None) -> tuple[set[str], bool]:
+                   within: Collection[str] | None = None,
+                   deadline: float | None = None) -> tuple[set[str], bool]:
         """Objects of ``families`` holding a text or identifier value that contains
         ``token``, read as every value row is (live at T, held, gated). The rows are
         read in the families' audiences only, so another family's row never takes a
-        slot of the cap nor pays for the item gate. A token that is one indexed word is
-        looked up in the value word index (``value_text``, as ``plx.find`` reads it: the
-        word or, without a digit, a word it starts) and then held to the substring
-        match, so the index only narrows; any other token (or a store without the index)
-        is the substring scan alone. Returns the objects and whether the scan reached its
+        slot of the cap nor pays for the item gate. A token whose FTS5 narrowing
+        expression exists (single word or hyphenated/punctuated code) is looked up in
+        the value word index (``value_text``) and then held to the substring match, so
+        the index only narrows; any other token (or a store without the index) is the
+        substring scan alone. Returns the objects and whether the scan reached its
         cap (``DOC_SCAN_CAP`` rows: the rows past it were never read, said as
         ``scan_cap``)."""
+        if deadline is not None and time.monotonic() >= deadline:
+            return set(), True
         keys = [key for key in scope.audience_keys if _family(key) in families]
         if not keys:
             return set(), False   # no audience of these families: no row could be kept
@@ -3121,8 +3164,9 @@ class EvidenceTools:
         params = scope.params(pattern=pattern, cap=DOC_SCAN_CAP + 1, aud=json.dumps(keys))
         visible = _audience_first("o", f"{tt._visible_object('o', scope.gate)} "
                                        f"AND {tt._visible_value('v', scope.gate)}")
-        terms = query_terms([token])
+        word_expr = self._value_word_expr(token)
         rows = None
+        timed_out = False
         if within is not None:
             # only the objects another token found (``_query_documents``): their values
             # read by object, held to the substring match alone (as a store without the
@@ -3137,11 +3181,9 @@ class EvidenceTools:
                     AND v.value_type IN ('text', 'identifier') AND v.value LIKE :pattern
                     ESCAPE '\\' AND {visible}
                     ORDER BY v.object_id, v.property LIMIT :cap""", params).fetchall()
-            terms = []
-        if terms:
-            term = terms[0]
-            params["words"] = ('"' + term.replace('"', '""') + '"'
-                               + ("" if any(c.isdigit() for c in term) else "*"))
+            word_expr = None
+        if word_expr:
+            params["words"] = word_expr
             # A common word matches cells of every source; each match costs a value,
             # version and object read (cold: a disk read each) before its audience drops
             # it. The families' cell spans drop those first, on the index's rowid alone.
@@ -3168,18 +3210,26 @@ class EvidenceTools:
                 ESCAPE '\\' AND {visible}
                 ORDER BY v.row_no LIMIT :cap"""
             try:
-                with self.store.word_rows("value_text", params["words"], spans) as matched:
-                    rows = self._capped_scan(scope, matched, scan, ahead, params)
+                try:
+                    ctx = self.store.word_rows("value_text", params["words"], spans, deadline=deadline)
+                except TypeError:
+                    ctx = self.store.word_rows("value_text", params["words"], spans)
+                with ctx as matched:
+                    rows = self._capped_scan(scope, matched, scan, ahead, params, deadline=deadline)
+                if deadline is not None and time.monotonic() >= deadline and len(rows) <= DOC_SCAN_CAP:
+                    timed_out = True
             except sqlite3.OperationalError:
                 rows = None   # a store without the value word index: the scan below
         if rows is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                return set(), True
             rows = self.store.conn.execute(
                 f"""SELECT v.object_id, v.value, v.l1_handle, v.field_path, o.audience_key
                     FROM object_values v JOIN objects o ON o.object_id = v.object_id
                     WHERE v.value_type IN ('text', 'identifier') AND v.value LIKE :pattern
                     ESCAPE '\\' AND {visible}
                     ORDER BY v.object_id, v.property LIMIT :cap""", params).fetchall()
-        cut = len(rows) > DOC_SCAN_CAP
+        cut = timed_out or len(rows) > DOC_SCAN_CAP
         out = set()
         for row in rows[:DOC_SCAN_CAP]:  # guard-ok: declared scan bound; the cut is counted and stated in completeness as scan_cap
             if _family(row["audience_key"]) not in families:
@@ -3370,7 +3420,13 @@ class EvidenceTools:
         bare = info["bare"]
         query_wanted = set(info["query_keys"])
         out = []
+        original_deadline = time.monotonic() + ORIGINAL_SCAN_SECONDS
         for summary in listed:
+            if time.monotonic() >= original_deadline:
+                gaps.append(_gap("unknown", "scan_cap", "source:original",
+                                 "originals search reached its time budget; partial "
+                                 "results returned", {"sources": ["original"]}))
+                break
             citation = summary.get("citation")
             if not isinstance(citation, str) or not _HANDLE.match(citation):
                 continue
@@ -3548,6 +3604,12 @@ class EvidenceTools:
         result = dict(base, status=status, digest=digest, lineage=lineage)
         if read.get("current_citation") and status == "changed_since":
             result["current_citation"] = read["current_citation"]
+        if read.get("stale"):
+            result["stale"] = True
+            if "captured_at" in read:
+                result["captured_at"] = read["captured_at"]
+            if isinstance(read.get("freshness_note"), str) and read["freshness_note"]:
+                result["freshness_note"] = read["freshness_note"][:800]
         truncated = False
         content = read.get("content")
         if isinstance(content, str) and (wanted is None or wanted == read.get("content_field")):
@@ -3935,9 +3997,10 @@ STOP_WORDS = frozenset({
 # by RELAX_TOTAL_SECONDS / RELAX_PASS_SECONDS so long prose queries never stall on PG.
 RELAX_MIN_WORDS = 3
 RELAX_MAX_PASSES = 3
-RELAX_PASS_SECONDS = 4.5
-RELAX_TOTAL_SECONDS = 5.0
-TEXT_SCAN_SECONDS = 8.0
+RELAX_PASS_SECONDS = 2.5
+RELAX_TOTAL_SECONDS = 3.5
+TEXT_SCAN_SECONDS = 6.0
+ORIGINAL_SCAN_SECONDS = 8.0
 
 
 # The whole mention list of each document a ``plx.documents`` call summarised, by citation,

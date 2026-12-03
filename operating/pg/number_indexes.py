@@ -35,19 +35,61 @@ def wanted(views: Mapping[str, Any], number_cols: tuple[str, ...]) -> list[tuple
             for c in v.cols if c.name in number_cols and c.kind == "text"]
 
 
+def _table_pattern_index(write: Any, schema: str, table: str,
+                         col: str) -> tuple[str, bool] | None:
+    """Return ``(index_name, is_valid)`` if ``schema.table`` already has a single-column
+    ``text_pattern_ops`` index on ``col`` (whatever its name), else ``None``."""
+    row = write.execute(
+        "SELECT c.relname, i.indisvalid "
+        "FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
+        "JOIN pg_opclass oc ON oc.oid = i.indclass[0] "
+        "WHERE i.indrelid = to_regclass(%s) AND i.indnatts = 1 "
+        "AND i.indpred IS NULL "
+        "AND a.attname = %s AND oc.opcname = 'text_pattern_ops' "
+        "ORDER BY i.indisvalid DESC, c.relname LIMIT 1",
+        (f"{schema}.{table}", col)).fetchone()
+    return (str(row[0]), bool(row[1])) if row else None
+
+
+def _pick_index_name(write: Any, schema: str, table: str, col: str) -> str | None:
+    """Choose the canonical ``<table>_<col>_pattern`` name when unused in ``schema``, else a
+    non-colliding live fallback name (e.g. when a leftover ``*_pre_*`` backup table still
+    holds the canonical index name)."""
+    base = f"{table}_{col}{SUFFIX}"
+    if len(base) > 63:
+        return None
+    if not write.execute(
+            "SELECT 1 FROM pg_class c WHERE c.relnamespace = %s::regnamespace "
+            "AND c.relname = %s", (schema, base)).fetchone():
+        return base
+    for n in range(2, 10):
+        alt = f"{table}_{col}_pat{n}"
+        if len(alt) <= 63 and not write.execute(
+                "SELECT 1 FROM pg_class c WHERE c.relnamespace = %s::regnamespace "
+                "AND c.relname = %s", (schema, alt)).fetchone():
+            return alt
+    return None
+
+
 def ensure(write: Any, schema: str, views: Mapping[str, Any],
            number_cols: tuple[str, ...]) -> list[str]:
     """Make the missing indexes on the tables that exist; the ones made, by name."""
     made = []
     for table, col in wanted(views, number_cols):
-        name = f"{table}_{col}{SUFFIX}"
-        if len(name) > 63:   # a longer name would be cut and collide: never made
-            continue
         if write.execute("SELECT to_regclass(%s)", (f"{schema}.{table}",)).fetchone()[0] is None:
             continue
-        if write.execute("SELECT 1 FROM pg_indexes WHERE schemaname = %s AND indexname = %s",
-                         (schema, name)).fetchone():
-            continue   # in place (or the name is another table's: never a second one)
+        if not write.execute(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = %s "
+                "AND table_name = %s AND column_name = %s", (schema, table, col)).fetchone():
+            continue
+        existing = _table_pattern_index(write, schema, table, col)
+        if existing and existing[1]:
+            continue   # valid text_pattern_ops index already on this table(col)
+        name = _pick_index_name(write, schema, table, col)
+        if name is None:
+            continue
         write.execute(f'CREATE INDEX IF NOT EXISTS "{name}" ON {schema}.{table} '
                       f'("{col}" text_pattern_ops)')
         made.append(name)
@@ -73,22 +115,24 @@ def ensure_comms(write: Any, schema: str,
     from operating import disk_budget
     out: dict[str, Any] = {"made": [], "refused": {}, "rebuilt": []}
     for table, col in wanted_:
-        name = f"{table}_{col}{SUFFIX}"
+        canonical = f"{table}_{col}{SUFFIX}"
         if write.execute("SELECT to_regclass(%s)", (f"{schema}.{table}",)).fetchone()[0] is None:
             continue
         if not write.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = %s "
                              "AND table_name = %s AND column_name = %s", (schema, table, col)
                              ).fetchone():
-            out["refused"][name] = f"{table} has no column {col}"
+            out["refused"][canonical] = f"{table} has no column {col}"
             continue
-        have = write.execute("SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = "
-                             "i.indexrelid WHERE c.relname = %s AND c.relnamespace = %s::regnamespace",
-                             (name, schema)).fetchone()
-        if have and have[0]:
+        existing = _table_pattern_index(write, schema, table, col)
+        if existing and existing[1]:
             continue
-        if have:   # a failed concurrent build left it invalid: it is never used, never kept
-            write.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {schema}."{name}"')
-            out["rebuilt"].append(name)
+        if existing:   # a failed concurrent build left it invalid: drop and rebuild
+            write.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {schema}."{existing[0]}"')
+            out["rebuilt"].append(existing[0])
+        name = _pick_index_name(write, schema, table, col)
+        if name is None:
+            out["refused"][canonical] = "no free index name"
+            continue
         need = _estimate_gb(write, schema, table, col)
         try:
             disk_budget.reserve(f"index:{name}", need)

@@ -172,11 +172,14 @@ def _steps_said(item: Any) -> list[str]:
     return out
 
 
-def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]]) -> list[Finding]:
+def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]], *,
+                pilot_handles: Sequence[str] | set[str] | frozenset[str] = ()) -> list[Finding]:
     """The PO checks of a lifecycle report (``purchasing_loop.load_lifecycle_all``) with the
     events' copies (``purchasing_events.events_all_sql`` rows)."""
+    from operating import governed_truth as gt
     from operating.purchasing_loop import ETA_GRACE_DAYS, _fmt_po, lifecycle_groups
     copies, key_of = _copies(event_rows)
+    pilot_set = set(pilot_handles)
     from operating.purchasing_events import READ_VER
     # messages whose reading is at this code's version (an older one may still read a
     # proforma invoice as the bill: its invoice check waits for the new reading, counted)
@@ -184,13 +187,25 @@ def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]]) -> list[Fi
                if int(r.get("read_ver") or READ_VER) >= READ_VER}
     out: list[Finding] = []
     for item in report.items:
+        if bool(getattr(item, "pilot", False)) or item.po_handle in pilot_set:
+            continue
         by_po = copies.get(item.po_handle, {})
         po_label = _fmt_po(item.po_number)
+        ident = gt.canonical_record_identity(
+            record_type="PurchaseOrder",
+            number=item.po_number,
+            party=item.supplier,
+            source_systems=getattr(item, "source_systems", None),
+            handle=item.po_handle,
+        )
+        canonical_href = ident.canonical_url()
         link = [{"label": f"Open {po_label}: its steps and the update to prepare",
-                 "href": f"/po/{quote(item.po_number, safe='')}"}]
+                 "href": f"/po/{quote(item.po_number, safe='')}",
+                 **({"canonical_href": canonical_href} if canonical_href else {})}]
         steps = _steps_said(item)
         base = {"po_number": item.po_number, "po_handle": item.po_handle,
-                "supplier": item.supplier}
+                "supplier": item.supplier, "source_system": ident.source_system,
+                "canonical_id": ident.canonical_id}
         for u in item.updates:
             handles = [c.handle for c in u.citations]
             ev = _evidence(handles, by_po, key_of)
@@ -212,7 +227,18 @@ def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]]) -> list[Fi
                     f"{SUBJECT}:invoice_no_ap:{item.po_handle}:{_digest(sorted(ev)) if ev else u.key}",
                     u.title, u.reason, basis, reasons=steps, links=link, evidence=ev,
                     check={**base, "finding": "invoice_no_ap", "step": STEP["invoice_no_ap"]}))
-        if "past_eta" in lifecycle_groups(item, report.as_of) and item.eta_date is not None \
+        # Governed chase guard: only chase genuinely open POs that have NOT already shipped,
+        # arrived, been received, or been billed in AP.
+        already_progressed = (
+            str(getattr(item, "status", "") or "").strip().lower() != "open"
+            or bool(getattr(item, "invoice_numbers", ()))
+            or any(
+                s.step in ("shipped", "delivered", "received") and s.state == "found"
+                for s in item.lifecycle
+            )
+        )
+        if not already_progressed and "past_eta" in lifecycle_groups(item, report.as_of) \
+                and item.eta_date is not None \
                 and (report.as_of - item.eta_date).days >= ETA_GRACE_DAYS:
             # no update since: no step of the PO's mail is said after the supplier's date
             said_on = [d for s in item.lifecycle if s.state == "found" for c in s.citations
@@ -396,7 +422,15 @@ def read_findings(pg: Any, *, today: Optional[dt.date] = None
         raise RuntimeError(f"PO mail steps not readable: {report.events_status}")
     handles = [i.po_handle for i in report.items]
     rows = _rows_as_dicts(pg.execute(pe.events_all_sql(), {"po": handles})) if handles else []
-    found = po_findings(report, rows)
+    from operating.po_pilot import bc_pilot_po_sql
+    pilot_handles = (
+        {str(r[0]) for r in pg.execute(
+            f"SELECT handle FROM biz.purchase_orders WHERE handle = ANY(%s) AND {bc_pilot_po_sql('purchase_orders')}",
+            (handles,),
+        ).fetchall() if r and r[0]}
+        if handles else set()
+    )
+    found = po_findings(report, rows, pilot_handles=pilot_handles)
     holds_rows = _rows_as_dicts(pg.execute(sp.qc_hold_sql("biz")))
     orders = {str(r["order_number"]).strip(): str(r.get("customer") or "").strip()
               for r in _rows_as_dicts(pg.execute(

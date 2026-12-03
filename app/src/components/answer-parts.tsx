@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRight, EyeOff } from "@/lib/icons";
+import { ArrowRight, Check, ChevronRight, EyeOff, ShieldCheck } from "@/lib/icons";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
 import { fieldLabel, formatDate, formatDateTime, formatMoney, isBeforeToday, mailField, plural, readable, SYSTEM_LABEL, withoutFloatNoise } from "@/lib/format";
@@ -168,7 +168,7 @@ export function FactList({
         ))}
       </ul>
       {max && list.length + extra.length > max && (
-        <button type="button" onClick={() => setAll((v) => !v)} className="-mx-2 inline-flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer" aria-expanded={all}>
+        <button type="button" onClick={() => setAll((v) => !v)} className="inline-flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer" aria-expanded={all}>
           {all ? "Show fewer" : `Show all ${list.length + extra.length}`}
         </button>
       )}
@@ -555,12 +555,410 @@ export function Disclosure({
 }) {
   return (
     <details className="group" open={defaultOpen} data-testid={testId}>
-      <summary className="-mx-2 flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 text-[13px] text-fg hover:bg-hover [&::-webkit-details-marker]:hidden">
+      <summary className="flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 text-[13px] text-fg hover:bg-hover [&::-webkit-details-marker]:hidden">
         <ChevronRight className="size-3.5 shrink-0 text-muted transition-transform group-open:rotate-90" strokeWidth={2.2} aria-hidden />
         <h3 className="font-medium">{label}</h3>
         {count != null && <span className="num text-muted">{count}</span>}
       </summary>
       <div className="space-y-3 pt-2 pb-4 pl-5">{children}</div>
     </details>
+  );
+}
+
+// ---- Structured "Why" & Options A/B/C/D Decision Cards ----
+
+export type StructuredOptionId = "A" | "B" | "C" | "D";
+
+export interface StructuredOptionItem {
+  id: StructuredOptionId;
+  title: string;
+  recommended: boolean;
+  summary: string;
+  why?: string;
+  pros?: string;
+  cons?: string;
+  effect?: string;
+  risk?: string;
+  bullets: string[];
+}
+
+export interface ParsedStructuredOptions {
+  before: string;
+  options: StructuredOptionItem[];
+  whyHeading?: string;
+  whyText?: string;
+  after: string;
+}
+
+const OPTION_HEAD_MARKDOWN_RE =
+  /^\s*#{1,4}\s+(?:\*\*)?Option\s+([A-D])\b(?:\*\*)?\s*(?:[:—–]\s*|\s+-\s+|\s+)(.+?)\s*$/i;
+const OPTION_HEAD_BOLD_RE =
+  /^\s*(?:[-*•]\s+)?\*\*Option\s+([A-D])\b\s*(?:(?:[:—–]|\s+-)\s*\*\*|\*\*\s*(?:[:—–]\s*|\s+-\s+|\s+)|(?:[:—–]\s*|\s+-\s+))(.+?)\s*$/i;
+const OPTION_HEAD_DELIM_RE =
+  /^\s*(?:[-*•]\s+)?(?:\*\*)?Option\s+([A-D])\b(?:\*\*)?\s*(?:[:—–]\s*|\s+-\s+)(.+?)\s*$/i;
+const RECOMMENDED_TAG_RE = /\s*(?:\((?:recommended|best|preferred)\)|\[(?:recommended|best|preferred)\]|[-—–]\s*recommended\b)\s*/gi;
+const WHY_SECTION_RE =
+  /^\s*(?:#{1,4}\s+|[-*•]\s+)?(?:\*\*)?(why(?:\s+this\s+option|\s+option\s+[A-D]|\s+we\s+recommend\s+this|\s+choose\s+this)?|recommendation|recommended(?:\s+option|\s+approach|\s+choice)?)\s*:?\s*(?:\*\*)?\s*(.*)$/i;
+const FIELD_WHY_RE = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:why(?:\s+this|\s+it\s+fits)?|rationale)\s*:\s*(?:\*\*)?\s*(.+)$/i;
+const FIELD_PROS_RE = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:pros?|benefits?|upside|advantages?)\s*:\s*(?:\*\*)?\s*(.+)$/i;
+const FIELD_CONS_RE = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:cons?|trade-?offs?|downsides?|drawbacks?)\s*:\s*(?:\*\*)?\s*(.+)$/i;
+const FIELD_EFFECT_RE = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:effect|does|impact|outcome|what\s+it\s+does)\s*:\s*(?:\*\*)?\s*(.+)$/i;
+const FIELD_RISK_RE = /^\s*(?:[-*•]\s+)?(?:\*\*)?(?:risks?|caveats?)\s*:\s*(?:\*\*)?\s*(.+)$/i;
+const NEXT_HEADING_RE = /^\s*#{1,4}\s+\S/;
+const STRUCTURED_OPTION_BODY_LINE_RE = /^\s*[-*•]\s+/;
+
+function stripMdStars(raw: string): string {
+  return raw.replace(/^\*\*|\*\*$/g, "").replace(/\*\*/g, "").trim();
+}
+
+function matchOptionHeading(line: string): { id: StructuredOptionId; rawTitle: string } | null {
+  const m = OPTION_HEAD_MARKDOWN_RE.exec(line) ?? OPTION_HEAD_BOLD_RE.exec(line) ?? OPTION_HEAD_DELIM_RE.exec(line);
+  if (!m) return null;
+  const rawTitle = m[2].replace(/\*\*$/, "").trim();
+  if (!rawTitle) return null;
+  return { id: m[1].toUpperCase() as StructuredOptionId, rawTitle };
+}
+
+function isOptionFieldLine(rawLine: string): boolean {
+  return (
+    FIELD_WHY_RE.test(rawLine) ||
+    FIELD_PROS_RE.test(rawLine) ||
+    FIELD_CONS_RE.test(rawLine) ||
+    FIELD_EFFECT_RE.test(rawLine) ||
+    FIELD_RISK_RE.test(rawLine)
+  );
+}
+
+/**
+ * Pure: detect and extract structured Options A/B/C/D decision sections (with optional "Why / Recommendation"
+ * rationale) from an Ask markdown answer. Returns null unless at least 2 sequential lettered options
+ * (starting with Option A and Option B) with explicit structured formatting are found, guaranteeing zero
+ * false positives on regular prose.
+ */
+export function parseStructuredOptions(text: string): ParsedStructuredOptions | null {
+  if (!text || !/\bOption\s+A\b/i.test(text) || !/\bOption\s+B\b/i.test(text)) return null;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+
+  const optionStarts: { lineIdx: number; id: StructuredOptionId; rawTitle: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = matchOptionHeading(lines[i]);
+    if (m) {
+      if (optionStarts.some((s) => s.id === m.id)) continue;
+      optionStarts.push({ lineIdx: i, id: m.id, rawTitle: m.rawTitle });
+      continue;
+    }
+    // If a non-option heading interrupts Option A before Option B, bail out;
+    // once Option A and B are collected, stop scanning so a later section isn't swallowed.
+    if (optionStarts.length > 0 && NEXT_HEADING_RE.test(lines[i])) {
+      if (optionStarts.length < 2) return null;
+      break;
+    }
+  }
+
+  if (optionStarts.length < 2) return null;
+  if (optionStarts[0].id !== "A" || optionStarts[1].id !== "B") return null;
+
+  const firstIdx = optionStarts[0].lineIdx;
+  const before = lines.slice(0, firstIdx).join("\n").trim();
+
+  // Determine where the last option ends (either at a Why/Recommendation heading, another major heading,
+  // a normal closing paragraph after a blank line, or EOF).
+  let optionsEnd = lines.length;
+  let whyStart = -1;
+  let whyHeading: string | undefined;
+  let whyInlineRest = "";
+  const lastOpt = optionStarts[optionStarts.length - 1];
+  const lastOptStart = lastOpt.lineIdx;
+  const lastTitleClean = stripMdStars(lastOpt.rawTitle.replace(RECOMMENDED_TAG_RE, " ").trim());
+  const lastHasInlineDesc = /^([^.]{4,72}?)\s*(?:—|–|\s-\s)\s+(.{16,})$/.test(lastTitleClean);
+  let sawLastOptBody = /^\s*[-*•]\s+/.test(lines[lastOptStart]) || lastHasInlineDesc;
+  let sawBlankAfterBody = false;
+
+  for (let i = lastOptStart + 1; i < lines.length; i++) {
+    const ln = lines[i];
+    const trimmed = ln.trim();
+    if (!trimmed) {
+      if (sawLastOptBody) sawBlankAfterBody = true;
+      continue;
+    }
+    const wm = WHY_SECTION_RE.exec(ln);
+    if (wm) {
+      // Avoid treating a nested bullet inside the last option ("- Why: ...") as a top-level Recommendation section
+      // unless it's a heading/bold standalone line or after a blank line.
+      const prevBlank = i === lastOptStart + 1 || !lines[i - 1].trim();
+      const isHeadingOrRec = /^\s*#{1,4}\s+/.test(ln) || /\brecommend/i.test(wm[1]) || (prevBlank && !/^\s*[-*•]\s+/.test(ln));
+      if (isHeadingOrRec) {
+        optionsEnd = i;
+        whyStart = i;
+        whyHeading = stripMdStars(wm[1]);
+        whyInlineRest = stripMdStars(wm[2] ?? "");
+        break;
+      }
+    }
+    if (NEXT_HEADING_RE.test(ln) && !matchOptionHeading(ln)) {
+      optionsEnd = i;
+      break;
+    }
+    const isStructuredBody = STRUCTURED_OPTION_BODY_LINE_RE.test(ln) || isOptionFieldLine(trimmed);
+    if (sawBlankAfterBody && !isStructuredBody) {
+      optionsEnd = i;
+      break;
+    }
+    sawLastOptBody = true;
+    sawBlankAfterBody = false;
+  }
+
+  const options: StructuredOptionItem[] = optionStarts.map((start, idx) => {
+    const end = idx + 1 < optionStarts.length ? optionStarts[idx + 1].lineIdx : optionsEnd;
+    const rawHeader = start.rawTitle.trim();
+    const headerRec = /\brecommended\b/i.test(rawHeader);
+    let title = stripMdStars(rawHeader.replace(RECOMMENDED_TAG_RE, " ").trim()).replace(/[:—–-]+$/, "").trim();
+
+    let summary = "";
+    // If title holds "Short Title — detailed explanation" or "Short Title - detailed explanation", split cleanly.
+    const splitMatch = /^([^.]{4,72}?)\s*(?:—|–|\s-\s)\s+(.+)$/.exec(title);
+    if (splitMatch && splitMatch[2].length >= 16) {
+      title = splitMatch[1].trim();
+      summary = splitMatch[2].trim();
+    }
+
+    let recommended = headerRec;
+    let why: string | undefined;
+    let pros: string | undefined;
+    let cons: string | undefined;
+    let effect: string | undefined;
+    let risk: string | undefined;
+    const bullets: string[] = [];
+    const bodyLines: string[] = [];
+
+    for (let li = start.lineIdx + 1; li < end; li++) {
+      const rawLine = lines[li].trim();
+      if (!rawLine) continue;
+      if (/^\s*(?:[-*•]\s+)?(?:\*\*)?recommended(?:\*\*)?\b/i.test(rawLine)) {
+        recommended = true;
+      }
+      const mWhy = FIELD_WHY_RE.exec(rawLine);
+      if (mWhy) {
+        why = stripMdStars(mWhy[1]);
+        continue;
+      }
+      const mPros = FIELD_PROS_RE.exec(rawLine);
+      if (mPros) {
+        pros = stripMdStars(mPros[1]);
+        continue;
+      }
+      const mCons = FIELD_CONS_RE.exec(rawLine);
+      if (mCons) {
+        cons = stripMdStars(mCons[1]);
+        continue;
+      }
+      const mEff = FIELD_EFFECT_RE.exec(rawLine);
+      if (mEff) {
+        effect = stripMdStars(mEff[1]);
+        continue;
+      }
+      const mRisk = FIELD_RISK_RE.exec(rawLine);
+      if (mRisk) {
+        risk = stripMdStars(mRisk[1]);
+        continue;
+      }
+      const bulletMatch = /^\s*[-*•]\s+(.+)$/.exec(rawLine);
+      if (bulletMatch) {
+        bullets.push(stripMdStars(bulletMatch[1]));
+      } else {
+        bodyLines.push(stripMdStars(rawLine));
+      }
+    }
+
+    summary = [summary, ...bodyLines].filter(Boolean).join(" ");
+
+    return {
+      id: start.id,
+      title: title || `Option ${start.id}`,
+      recommended,
+      summary,
+      why,
+      pros,
+      cons,
+      effect,
+      risk,
+      bullets,
+    };
+  });
+
+  let whyText: string | undefined;
+  let afterStart = optionsEnd;
+  if (whyStart >= 0) {
+    const whyLines: string[] = [];
+    if (whyInlineRest) whyLines.push(whyInlineRest);
+    let endWhy = lines.length;
+    let sawContent = whyLines.length > 0;
+    for (let i = whyStart + 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (NEXT_HEADING_RE.test(ln)) {
+        endWhy = i;
+        break;
+      }
+      if (!ln.trim()) {
+        if (sawContent) {
+          endWhy = i + 1;
+          break;
+        }
+        continue;
+      }
+      sawContent = true;
+      whyLines.push(stripMdStars(ln.replace(/^\s*[-*•]\s+/, "")));
+    }
+    whyText = whyLines.join(" ").trim() || undefined;
+    afterStart = endWhy;
+  }
+
+  // If the Why/Recommendation block explicitly names an Option A/B/C/D and none was marked recommended yet, highlight it.
+  if (whyText && !options.some((o) => o.recommended)) {
+    const recMatch = /\bOption\s+([A-D])\b/i.exec(`${whyHeading ?? ""} ${whyText}`);
+    if (recMatch) {
+      const targetId = recMatch[1].toUpperCase() as StructuredOptionId;
+      const found = options.find((o) => o.id === targetId);
+      if (found) found.recommended = true;
+    }
+  }
+
+  const after = lines.slice(afterStart).join("\n").trim();
+  return { before, options, whyHeading, whyText, after };
+}
+
+/** Crisp enterprise Option A/B/C/D cards with Recommended highlight and "Why this option" callout. */
+export function StructuredOptionsCards({
+  parsed,
+  onChooseOption,
+}: {
+  parsed: ParsedStructuredOptions;
+  onChooseOption?: (prompt: string) => void;
+}) {
+  return (
+    <section
+      className="min-w-0 space-y-2.5"
+      aria-label="Decision options"
+      data-testid="ask-options-section"
+    >
+      <ol className="space-y-2">
+        {parsed.options.map((opt) => (
+          <li
+            key={opt.id}
+            data-testid="ask-option-card"
+            data-option-id={opt.id}
+            className={cn(
+              "rounded-xl border px-3.5 py-3 transition-colors",
+              opt.recommended
+                ? "border-accent/45 bg-accent-soft/35"
+                : "border-border/80 bg-bg",
+            )}
+          >
+            <div className="flex items-start gap-3">
+              <span
+                className={cn(
+                  "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-[12px] font-semibold",
+                  opt.recommended
+                    ? "bg-accent text-accent-fg"
+                    : "border border-border bg-surface text-muted",
+                )}
+              >
+                {opt.id}
+              </span>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-[14px] font-semibold leading-snug text-fg">
+                    {opt.title}
+                  </h4>
+                  {opt.recommended && (
+                    <span
+                      data-testid="ask-option-recommended"
+                      className="inline-flex items-center gap-1 rounded-md border border-ok/30 bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok"
+                    >
+                      <Check className="size-3 shrink-0" strokeWidth={2.4} aria-hidden />
+                      <span>Recommended</span>
+                    </span>
+                  )}
+                </div>
+                {opt.summary && (
+                  <p className="text-[13.5px] leading-relaxed text-fg/90">{opt.summary}</p>
+                )}
+                <dl className="space-y-1 pt-0.5 text-[12.5px] leading-5">
+                  {opt.why && (
+                    <div className="flex gap-1.5">
+                      <dt className="shrink-0 font-medium text-muted">Why:</dt>
+                      <dd className="min-w-0 text-fg/90">{opt.why}</dd>
+                    </div>
+                  )}
+                  {opt.pros && (
+                    <div className="flex gap-1.5">
+                      <dt className="shrink-0 font-medium text-ok">Pros:</dt>
+                      <dd className="min-w-0 text-fg/90">{opt.pros}</dd>
+                    </div>
+                  )}
+                  {opt.effect && (
+                    <div className="flex gap-1.5">
+                      <dt className="shrink-0 font-medium text-muted">Effect:</dt>
+                      <dd className="min-w-0 text-fg/90">{opt.effect}</dd>
+                    </div>
+                  )}
+                  {opt.cons && (
+                    <div className="flex gap-1.5">
+                      <dt className="shrink-0 font-medium text-risk">Trade-off:</dt>
+                      <dd className="min-w-0 text-fg/90">{opt.cons}</dd>
+                    </div>
+                  )}
+                  {opt.risk && (
+                    <div className="flex gap-1.5">
+                      <dt className="shrink-0 font-medium text-risk">Risk:</dt>
+                      <dd className="min-w-0 text-fg/90">{opt.risk}</dd>
+                    </div>
+                  )}
+                </dl>
+                {opt.bullets.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[12.5px] leading-5 text-muted">
+                    {opt.bullets.map((b, bi) => (
+                      <li key={bi}>{b}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              {onChooseOption && (
+                <button
+                  type="button"
+                  onClick={() => onChooseOption(`Go with Option ${opt.id}: ${opt.title}. Prepare the concrete next steps.`)}
+                  data-testid={`ask-option-choose-${opt.id}`}
+                  className={cn(
+                    "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
+                    opt.recommended
+                      ? "border-accent/40 bg-bg text-accent hover:border-accent hover:bg-accent-soft/50"
+                      : "border-border bg-bg text-muted hover:border-border-strong hover:text-fg",
+                  )}
+                >
+                  <span>Choose {opt.id}</span>
+                  <ArrowRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ol>
+      {parsed.whyText && (
+        <div
+          data-testid="ask-decision-why"
+          className="flex items-start gap-2.5 rounded-xl border border-border/80 bg-surface/65 px-3.5 py-2.5 text-[13px] leading-5"
+        >
+          <ShieldCheck className="mt-0.5 size-4 shrink-0 text-accent" strokeWidth={2} aria-hidden />
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-[12px] font-semibold text-fg">
+              {parsed.whyHeading && !/^recommendation$/i.test(parsed.whyHeading)
+                ? parsed.whyHeading
+                : "Why this option"}
+            </p>
+            <p className="text-fg/90">{parsed.whyText}</p>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

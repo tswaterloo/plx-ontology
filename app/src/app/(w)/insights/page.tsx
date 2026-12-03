@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, SlidersHorizontal, X } from "@/lib/icons";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth";
 import { InsightsDashboard, type TileEntry } from "@/components/insights/dashboard";
@@ -23,11 +23,10 @@ import type { InsightList, InsightResult } from "@/lib/types";
 function InsightsSidebarPin({ label }: { label: string }) {
   const { state } = useAuth();
   const authMe = state.status === "signed-in" ? state.me : null;
-  const [href, setHref] = useState("/insights");
-  useEffect(() => {
-    const now = window.location.pathname + window.location.search;
-    if (now && now !== href) setHref(now);
-  });
+  const pathname = usePathname() || "/insights";
+  const searchParams = useSearchParams();
+  const qs = searchParams.toString();
+  const href = qs ? `${pathname}?${qs}` : pathname;
   if (!authMe || !href) return null;
   return (
     <SidebarPinButton

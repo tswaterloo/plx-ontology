@@ -73,7 +73,16 @@ class GenieMcpTests(unittest.TestCase):
         names = [t["name"] for t in tools_resp.json()["result"]["tools"]]
         self.assertEqual(
             names,
-            ["genie_list_measures", "genie_run_measure", "genie_list_views", "genie_space_context"],
+            [
+                "genie_list_measures",
+                "genie_run_measure",
+                "genie_list_views",
+                "genie_space_context",
+                "plx.purchase_order_package",
+                "plx.party_relationship_brief",
+                "plx.shipment_cost_package",
+                "plx.pricing_catalog_brief",
+            ],
         )
 
         res_list = _rpc(client, "resources/list")
@@ -337,6 +346,43 @@ class GenieMcpTests(unittest.TestCase):
         self.assertIn("columns", one_data["views"][0])
         self.assertEqual(one_data["sample"]["rows_you_can_read"], 5)
         self.assertEqual(calls, [("plx.sql", {"describe": True}), ("plx.sql", {"describe": "sales_invoices"})])
+
+    def test_package_tools_dispatch_through_reader_worker(self) -> None:
+        backend = MockBackend()
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeView:
+            def _call(self, tool: str, arguments: dict) -> dict:
+                calls.append((tool, dict(arguments)))
+                return {"ok": True, "tool": tool, "args": dict(arguments)}
+
+        class _FakeWorker:
+            def run(self, reader, fn, *, timeout=None):
+                return fn(_FakeView())
+
+        backend.reads = _FakeWorker()  # type: ignore[attr-defined]
+        app = create_app(
+            backend,
+            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+            secure_cookie=False,
+        )
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post("/api/auth/dev-login", json={}).status_code == 200
+
+        for name, arguments in (
+            ("plx.purchase_order_package", {"po": "PO7712"}),
+            ("plx.party_relationship_brief", {"overdue_customers": True}),
+            ("plx.shipment_cost_package", {"carrier": "Summit"}),
+            ("plx.pricing_catalog_brief", {"query": "shampoo"}),
+        ):
+            resp = _rpc(client, "tools/call", {"name": name, "arguments": arguments})
+            self.assertEqual(resp.status_code, 200)
+            res = resp.json()["result"]
+            self.assertFalse(res["isError"])
+            parsed = json.loads(res["content"][0]["text"])
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(parsed["tool"], name)
+        self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

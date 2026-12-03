@@ -1236,6 +1236,80 @@ class Refresh(Fixture, unittest.TestCase):
             self.assertEqual([c.execute(q).fetchall() for q in dump], refreshed)
 
 
+class DeadLinksSkip(Fixture, unittest.TestCase):
+    def test_dead_links_skips_unchanged_partitions_and_fails_safe(self):
+        """Incremental refresh skips _dead_links when ontology.link_rows partition
+        (relfilenode, n_tup_upd, n_tup_del) is unchanged, and always runs on any
+        UPDATE, DELETE, relfilenode change, stats reset, missing stats, or sweep=True."""
+        import psycopg
+        # 1. Pure partition-plan invariants across multiple partitions + DEFAULT
+        self.assertEqual(gr._parse_list_bound("FOR VALUES IN ('A', 'B''s')"), ("in", ["A", "B's"]))
+        self.assertEqual(gr._parse_list_bound("DEFAULT"), ("default", []))
+        self.assertEqual(gr._parse_list_bound("FOR VALUES FROM ('a') TO ('z')"), ("unknown", []))
+        types = ["TypeA", "TypeA2", "TypeB", "TypeC"]
+        tmap = {"TypeA": "p_a", "TypeA2": "p_a", "TypeB": "p_b"}
+        base_mut = {"p_a": [101, 5, 2], "p_b": [102, 10, 0], "p_def": [103, 0, 0]}
+        st = (base_mut, tmap, "p_def", "2026-12-01T00:00:00Z")
+        self.assertEqual(gr._dead_links_plan(types, sweep=False, prev_mut=base_mut,
+                                             prev_reset=st[3], part_state=st), ([], 4))
+        mut_upd = {**base_mut, "p_a": [101, 6, 2]}
+        self.assertEqual(gr._dead_links_plan(types, sweep=False, prev_mut=base_mut,
+                                             prev_reset=st[3],
+                                             part_state=(mut_upd, tmap, "p_def", st[3])),
+                         (["TypeA", "TypeA2"], 2))
+        mut_del = {**base_mut, "p_b": [102, 10, 1]}
+        self.assertEqual(gr._dead_links_plan(types, sweep=False, prev_mut=base_mut,
+                                             prev_reset=st[3],
+                                             part_state=(mut_del, tmap, "p_def", st[3])),
+                         (["TypeB"], 3))
+        mut_node = {**base_mut, "p_def": [999, 0, 0]}
+        self.assertEqual(gr._dead_links_plan(types, sweep=False, prev_mut=base_mut,
+                                             prev_reset=st[3],
+                                             part_state=(mut_node, tmap, "p_def", st[3])),
+                         (["TypeC"], 3))
+        mut_dec = {**base_mut, "p_a": [101, 0, 0]}
+        self.assertEqual(gr._dead_links_plan(types, sweep=False, prev_mut=base_mut,
+                                             prev_reset=st[3],
+                                             part_state=(mut_dec, tmap, "p_def", st[3])),
+                         (["TypeA", "TypeA2"], 2))
+        for kw in ({"sweep": True, "prev_mut": base_mut, "prev_reset": st[3], "part_state": st},
+                   {"sweep": False, "prev_mut": base_mut, "prev_reset": "older", "part_state": st},
+                   {"sweep": False, "prev_mut": None, "prev_reset": st[3], "part_state": st},
+                   {"sweep": False, "prev_mut": base_mut, "prev_reset": st[3], "part_state": None}):
+            self.assertEqual(gr._dead_links_plan(types, **kw), (types, 0), kw)
+
+        # 2. Live PG refresh cycle: unchanged skips; DELETE, UPDATE, sweep, unreadable stats run
+        out0 = gr.refresh(self.dsn)
+        self.assertEqual(out0["dead_links_checked"], 0)
+        self.assertGreater(out0["dead_links_skipped"], 0)
+        self.assertIn("link_part_mut", out0["marks"])
+        out_sweep = gr.refresh(self.dsn, sweep=True)
+        self.assertEqual(out_sweep["dead_links_checked"], out0["dead_links_skipped"])
+        self.assertEqual(out_sweep["dead_links_skipped"], 0)
+        with mock.patch.object(gr, "_link_partition_state", return_value=None):
+            out_fail = gr.refresh(self.dsn)
+        self.assertEqual(out_fail["dead_links_checked"], out0["dead_links_skipped"])
+        self.assertEqual(out_fail["dead_links_skipped"], 0)
+        gr.refresh(self.dsn)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("UPDATE ontology.link_rows SET superseded_at = '2026-12-01T00:00:00Z' "
+                      "WHERE link_id = 'b1'")
+        out_upd = gr.refresh(self.dsn)
+        self.assertGreater(out_upd["dead_links_checked"], 0)
+        self.assertEqual(out_upd["dead_links_skipped"], 0)
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM biz.record_links WHERE "
+                                       "link_type = 'SalesInvoice.billed_to'").fetchone()[0], 3)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("DELETE FROM ontology.link_rows WHERE link_id = 'b4'")
+        out_del = gr.refresh(self.dsn)
+        self.assertGreater(out_del["dead_links_checked"], 0)
+        self.assertEqual(out_del["dead_links_skipped"], 0)
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM biz.record_links WHERE "
+                                       "link_type = 'SalesInvoice.billed_to'").fetchone()[0], 2)
+
+
 class SwapLocks(Fixture, unittest.TestCase):
     def test_the_swap_waits_out_a_reader_and_no_other_reader_waits_long(self):
         """11-19 live: the records swap ran the lineage and counts of ~36M rows after taking

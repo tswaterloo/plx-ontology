@@ -79,7 +79,7 @@ def busy():
     raise TimeoutError("workbench_busy")
 
 
-class LastGoodPage(unittest.TestCase):
+class _LastGoodPageBase(unittest.TestCase):
     def setUp(self):
         self.backend = be.WorkspaceBackend.__new__(be.WorkspaceBackend)
         self.backend._good, self.backend._refreshing = {}, set()
@@ -93,6 +93,15 @@ class LastGoodPage(unittest.TestCase):
     def serve(self, who, read):
         return self.backend._serving(who, ("late", 0, 25), read)
 
+    def wait_over(self):
+        for _ in range(200):
+            if not self.backend._refreshing:
+                return
+            threading.Event().wait(0.02)
+        self.fail("the background read did not end")
+
+
+class LastGoodPage(_LastGoodPageBase):
     def test_a_timeout_serves_the_readers_last_page_with_its_age(self):
         who = reader("grp-a")
         self.assertIsNone(self.serve(who, lambda: page(7)).stale_since)
@@ -212,13 +221,6 @@ class LastGoodPage(unittest.TestCase):
             threading.Event().wait(0.05)
         self.assertEqual(self.serve(who, lambda: page(9)).total, 9)
 
-    def wait_over(self):
-        for _ in range(200):
-            if not self.backend._refreshing:
-                return
-            threading.Event().wait(0.05)
-        self.fail("the background read did not end")
-
     def test_a_first_read_cut_at_the_request_limit_goes_on_with_more_time_and_the_retry_finds_it(self):
         """SP-05: a page never read before whose read outran the request limit answered
         busy, and its work was lost with it: a page needing longer than the limit could
@@ -309,6 +311,7 @@ class LastGoodPage(unittest.TestCase):
         self.wait_over()
         self.assertEqual(self.serve(who, read).total, 13)
 
+class LastGoodPageAccess(_LastGoodPageBase):
     def test_unchanged_access_still_serves_the_kept_page(self):
         who = reader("grp-a")
         self.serve(who, lambda: page(5))
@@ -361,9 +364,13 @@ class LastGoodPage(unittest.TestCase):
         who = reader("grp-a")
         self.serve(who, lambda: page(5))
         self.reads.stuck = True
-        with mock.patch.object(be, "ACCESS_WAIT_SECONDS", 0.05):
+        with mock.patch.object(be, "ACCESS_WAIT_SECONDS", 0.05), \
+                mock.patch.object(be, "PAGE_TIMEOUT_SECONDS", 0.1):
             with self.assertRaises(TimeoutError):
                 self.serve(who, busy)
+            # Wait for the background retry from the busy failure to finish under the
+            # patched 0.1 s page budget (previously waited the full unpatched 150 s!).
+            self.wait_over()
             # a page read while the state could not be read is never kept to serve stale
             self.serve(who, lambda: page(6))
         self.reads.stuck = False
@@ -406,7 +413,7 @@ class LastGoodPage(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 10)
 
 
-def slow(value, seconds=0.6, started=None):
+def slow(value, seconds=0.25, started=None):
     """A read that takes ``seconds`` (past the fast budget the tests set)."""
     def read():
         if started is not None:
@@ -416,10 +423,9 @@ def slow(value, seconds=0.6, started=None):
     return read
 
 
-class NeverServedCold(LastGoodPage.__base__):
-    """A screen or record page whose read is not done within the fast budget (a delta
-    layer landed, nothing kept yet) serves the reader's last good page at once and keeps
-    the fresh one when the read ends; every access rule of the busy path still holds."""
+class _NeverServedColdBase(unittest.TestCase):
+    """Shared fixture helpers for NeverServedCold test classes (no test methods so
+    ``land_shard.py`` shards only the concrete subclasses)."""
 
     def setUp(self):
         LastGoodPage.setUp(self)
@@ -439,17 +445,74 @@ class NeverServedCold(LastGoodPage.__base__):
             held = self.backend._good.get(key)
             if held is not None and held[1].total == total and not self.backend._refreshing:
                 return
-            time.sleep(0.05)
+            time.sleep(0.02)
         self.fail("fresh page not kept")
+
+    def revoked_mid_read(self, value):
+        """A read that outlasts the fast budget, with finance revoked once it started."""
+        def read():
+            self.reads.policy = policy()
+            time.sleep(0.25)
+            return value
+        return read
+
+    def wait_finished(self):
+        for _ in range(200):
+            if not self.backend._refreshing:
+                return
+            time.sleep(0.02)
+        self.fail("read under way never finished")
+
+    def deployed(self, value, who=None, *, hidden=()):
+        """``value`` read and kept by code "c1"; then a deploy (code "c2", nothing in
+        memory) whose code reads ``hidden`` as no longer readable by the reader: what a
+        request that times out is served (None: the refusal)."""
+        import tempfile
+        from operator_api.page_store import PageStore
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        who = who or reader("grp-a")
+        self.backend.page_cache = SimpleNamespace(store=PageStore(Path(folder.name), "c1"))
+        self.serve(who, lambda: value)
+        self.backend._good.clear()
+        self.backend.page_cache = SimpleNamespace(store=PageStore(Path(folder.name), "c2"))
+        self.reads.hidden, self.reads.looked_up = set(hidden), []
+        try:
+            return self.serve(who, busy)
+        except TimeoutError:
+            return None
+
+    def late_page(self, *ids, extra=None):
+        items = [m.LatePo(object_id=oid, label=oid, reason="late",
+                          open_url=f"/object/PurchaseOrder/{quote(oid, safe='')}")
+                 for oid in ids]
+        if extra is not None:
+            items[0] = items[0].model_copy(update={"sources": [extra]})
+        return m.LateList(total=len(items), offset=0, items=items, more=False,
+                          next_offset=0)
+
+
+class NeverServedCold(_NeverServedColdBase):
+    """A screen or record page whose read is not done within the fast budget (a delta
+    layer landed, nothing kept yet) serves the reader's last good page at once and keeps
+    the fresh one when the read ends; every access rule of the busy path still holds."""
 
     def test_a_slow_read_serves_the_last_page_at_once_and_keeps_the_fresh_one(self):
         who = reader("grp-a")
         self.serve(who, lambda: page(3))
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocked():
+            release.wait(10)
+            return page(8)
+
         started = time.monotonic()
-        got = self.serve(who, slow(page(8), seconds=4))
-        self.assertLess(time.monotonic() - started, 3)       # never the 4 s read
+        got = self.serve(who, blocked)
+        self.assertLess(time.monotonic() - started, 3)       # never waits for blocked read
         self.assertEqual(got.total, 3)
         self.assertIsNotNone(got.stale_since)
+        release.set()
         self.wait_kept(who, 8)
         fresh = self.serve(who, lambda: page(8))
         self.assertEqual(fresh.total, 8)
@@ -532,7 +595,7 @@ class NeverServedCold(LastGoodPage.__base__):
             raise stopped
 
         def slow_stopped():
-            time.sleep(0.5)
+            time.sleep(0.25)
             raise stopped
 
         for read in (rules_stopped, slow_stopped):
@@ -647,21 +710,6 @@ class NeverServedCold(LastGoodPage.__base__):
         self.assertEqual(raised.exception.status, 404)
         self.assertEqual(reads, ["bc://x/1", "bc://x/1"])
 
-    def revoked_mid_read(self, value):
-        """A read that outlasts the fast budget, with finance revoked once it started."""
-        def read():
-            self.reads.policy = policy()
-            time.sleep(0.6)
-            return value
-        return read
-
-    def wait_finished(self):
-        for _ in range(100):
-            if not self.backend._refreshing:
-                return
-            time.sleep(0.05)
-        self.fail("read under way never finished")
-
     def test_a_page_read_while_a_grant_is_revoked_is_not_kept_under_the_new_access(self):
         who = reader("grp-a")
         self.serve(who, lambda: page(3))
@@ -730,34 +778,6 @@ class NeverServedCold(LastGoodPage.__base__):
         self.serve(who, lambda: page(5))
         self.backend._good.clear()
         self.assertEqual(self.serve(who, busy).total, 5)
-
-    def deployed(self, value, who=None, *, hidden=()):
-        """``value`` read and kept by code "c1"; then a deploy (code "c2", nothing in
-        memory) whose code reads ``hidden`` as no longer readable by the reader: what a
-        request that times out is served (None: the refusal)."""
-        import tempfile
-        from operator_api.page_store import PageStore
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        who = who or reader("grp-a")
-        self.backend.page_cache = SimpleNamespace(store=PageStore(Path(folder.name), "c1"))
-        self.serve(who, lambda: value)
-        self.backend._good.clear()
-        self.backend.page_cache = SimpleNamespace(store=PageStore(Path(folder.name), "c2"))
-        self.reads.hidden, self.reads.looked_up = set(hidden), []
-        try:
-            return self.serve(who, busy)
-        except TimeoutError:
-            return None
-
-    def late_page(self, *ids, extra=None):
-        items = [m.LatePo(object_id=oid, label=oid, reason="late",
-                          open_url=f"/object/PurchaseOrder/{quote(oid, safe='')}")
-                 for oid in ids]
-        if extra is not None:
-            items[0] = items[0].model_copy(update={"sources": [extra]})
-        return m.LateList(total=len(items), offset=0, items=items, more=False,
-                          next_offset=0)
 
     def test_the_exclusion_sets_new_version_re_decides_a_full_readers_records_only(self):
         """The precomputed exclusion set moves its version on every delta cycle (live: 487 of
@@ -828,6 +848,7 @@ class NeverServedCold(LastGoodPage.__base__):
         with self.assertRaises(TimeoutError):
             self.serve(reader("grp-a"), busy)
 
+class NeverServedColdWorkers(_NeverServedColdBase):
     def test_the_access_worker_runs_each_known_readers_kept_page_checks_before_it_serves(self):
         """Speed 11-12: after a deploy the first visit's check of each kept screen (every
         record re-decided) ran cold on the one access worker, past its 3 s wait at high
@@ -1393,20 +1414,21 @@ class FirstReadAnswersReading(LastGoodPage.__base__):
             return page(7)
 
         started = time.monotonic()
-        got = self.ask(who, slow)
-        self.assertLess(time.monotonic() - started, be.ACCESS_WAIT_SECONDS + 2)
-        self.assertEqual((got.reading, got.total, got.items), (True, 0, []))
-        self.backend._access_later = real
-        release.set()
-        self.wait_over()
-        got = self.ask(who, slow)
-        self.assertEqual((got.reading, got.total), (False, 7))   # the page that read kept
-        # an action's card (no route mark) still waits for the read itself
-        self.backend._access_later = lambda *a, **k: undecided
-        got = self.backend._serving(who, ("late", 0, 25), lambda: page(9),
-                                    reading=lambda: m.LateList(total=0, offset=0, reading=True))
-        self.assertEqual((got.reading, got.total), (False, 9))
-        self.backend._access_later = real
+        with mock.patch.object(be, "ACCESS_WAIT_SECONDS", 0.2):
+            got = self.ask(who, slow)
+            self.assertLess(time.monotonic() - started, be.ACCESS_WAIT_SECONDS + 2)
+            self.assertEqual((got.reading, got.total, got.items), (True, 0, []))
+            self.backend._access_later = real
+            release.set()
+            self.wait_over()
+            got = self.ask(who, slow)
+            self.assertEqual((got.reading, got.total), (False, 7))   # the page that read kept
+            # an action's card (no route mark) still waits for the read itself
+            self.backend._access_later = lambda *a, **k: undecided
+            got = self.backend._serving(who, ("late", 0, 25), lambda: page(9),
+                                        reading=lambda: m.LateList(total=0, offset=0, reading=True))
+            self.assertEqual((got.reading, got.total), (False, 9))
+            self.backend._access_later = real
 
     def test_a_quick_first_read_is_the_answer(self):
         got = self.ask(reader("grp-a"), lambda: page(5))

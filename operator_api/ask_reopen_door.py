@@ -90,16 +90,22 @@ def kept_out(pg: Any, decided: Mapping[str, Any], views: Optional[list[str]], *,
     if any(int(x or 0) for v, cols in masked.items() if views is None or v in views
            for x in (cols or {}).values()):
         return True
-    where = "" if views is None else "view = ANY(%(views)s) AND "
+    where = "" if views is None else "c.view = ANY(%(views)s) AND "
+    # Materialize the int4multirange casts once (int4multirange_in is STABLE, so casting
+    # inline re-parsed a ~1,200-range literal on all 40k+ class_counts rows: 8.6 s -> 9 ms).
     if pg.execute(
-            f"SELECT 1 FROM {bv.SCHEMA}.{pgdoor.COUNTS} WHERE {where}rows > 0 AND NOT "
-            "((access_class <@ NULLIF(%(held)s, '')::int4multirange OR access_class <@ "
-            "NULLIF(%(dheld)s, '')::int4multirange) IS TRUE) LIMIT 1",
+            "WITH h AS MATERIALIZED ("
+            "SELECT NULLIF(%(held)s, '')::int4multirange AS held, "
+            "NULLIF(%(dheld)s, '')::int4multirange AS dheld) "
+            f"SELECT 1 FROM {bv.SCHEMA}.{pgdoor.COUNTS} c, h WHERE {where}c.rows > 0 AND NOT "
+            "((c.access_class <@ h.held OR c.access_class <@ h.dheld) IS TRUE) LIMIT 1",
             {"views": views, "held": held, "dheld": dheld}).fetchone():
         return True
+    lwhere = "" if views is None else "l.view = ANY(%(views)s) AND "
     if hidden not in ("", "{}") and pg.execute(
-            f"SELECT 1 FROM {bv.SCHEMA}.{pgdoor.LINEAGE} WHERE {where}handle = "
-            "ANY(%(hidden)s::text[]) LIMIT 1", {"views": views, "hidden": hidden}).fetchone():
+            "WITH h AS MATERIALIZED (SELECT %(hidden)s::text[] AS hidden) "
+            f"SELECT 1 FROM {bv.SCHEMA}.{pgdoor.LINEAGE} l, h WHERE {lwhere}l.handle = "
+            "ANY(h.hidden) LIMIT 1", {"views": views, "hidden": hidden}).fetchone():
         return True
     return False
 
@@ -166,13 +172,14 @@ def parts_now(backend: Any, reader: Any) -> Optional[dict[str, Any]]:
 
 
 def _ranges(text: Any) -> Optional[list[tuple[int, int]]]:
-    """An int4multirange literal ('{[1,4),[7,8)}', '{}') as half-open (lo, hi) pairs."""
+    """An int4multirange literal ('{[1,4),[7,8)}', '{}') as sorted, merged half-open
+    (lo, hi) pairs."""
     if not isinstance(text, str) or not text.startswith("{") or not text.endswith("}"):
         return None
     body = text[1:-1].strip()
     if not body:
         return []
-    out = []
+    raw: list[tuple[int, int]] = []
     for part in body.split("),"):
         part = part.strip().rstrip(")")
         if not part.startswith("["):
@@ -181,17 +188,34 @@ def _ranges(text: Any) -> Optional[list[tuple[int, int]]]:
             lo, hi = (int(x) for x in part[1:].split(","))
         except ValueError:
             return None
-        out.append((lo, hi))
-    return out
+        if lo > hi:
+            return None
+        if lo < hi:
+            raw.append((lo, hi))
+    if not raw:
+        return []
+    raw.sort()
+    merged: list[tuple[int, int]] = [raw[0]]
+    for lo, hi in raw[1:]:
+        plo, phi = merged[-1]
+        if lo <= phi:
+            if hi > phi:
+                merged[-1] = (plo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
 
 
 def _covers(now: Any, then: Any) -> bool:
-    """Every id in the multirange ``then`` is in ``now``."""
+    """Every id in the multirange ``then`` is in ``now`` (O(|now| + |then|) sweep)."""
     a, b = _ranges(now), _ranges(then)
     if a is None or b is None:
         return False
+    i, n = 0, len(a)
     for lo, hi in b:
-        if not any(nlo <= lo and hi <= nhi for nlo, nhi in a):
+        while i < n and a[i][1] <= lo:
+            i += 1
+        if i >= n or a[i][0] > lo or a[i][1] < hi:
             return False
     return True
 

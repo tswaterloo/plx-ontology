@@ -65,7 +65,10 @@ class Doors:
     def __init__(self, backend: Any) -> None:
         self.backend = backend
         self._held: dict[tuple, Held] = {}
+        self._record_doors: dict[tuple, Held] = {}
+        self._pinned: set[tuple] = set()
         self._inflight: dict[tuple, threading.Event] = {}
+        self._record_inflight: dict[tuple, threading.Event] = {}
         self._lock = threading.Lock()
         self._started = False
         self._first_pass = threading.Event()
@@ -134,6 +137,79 @@ class Doors:
             held = self._held.get(key) if key is not None else None
         return None if held is None or held.door is None else (held.door, held.dsn, held.comms)
 
+    def record_door_now(self, reader: Any) -> Optional[tuple[Any, str, None]]:
+        """Fast door lookup for structured record reads (``/api/source`` for ``api://`` and
+        ``bc://`` handles): returns the full door if already fresh, else decides ONLY the
+        identical record ``Door`` and stamp (skipping the 8-25 s comms/SharePoint file-gate
+        scan that structured record reads never touch) while scheduling the full door warm-up
+        in the background. Strictly keyed by ``reader_key(reader)``."""
+        key = reader_key(reader)
+        if key is None:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            held = self._held.get(key)
+            if (held is not None and held.door is not None
+                    and now - held.decided_at <= MAX_AGE_SECONDS
+                    and (self._stamp is None or held.stamp == self._stamp)):
+                held.served_at = now
+                self._counts["ahead"] += 1
+                return held.door, held.dsn, None
+            rec = self._record_doors.get(key)
+            if (rec is not None and rec.door is not None
+                    and now - rec.decided_at <= MAX_AGE_SECONDS
+                    and (self._stamp is None or rec.stamp == self._stamp)):
+                rec.served_at = now
+                return rec.door, rec.dsn, None
+            existing = self._record_inflight.get(key)
+            if existing is None:
+                mine = threading.Event()
+                self._record_inflight[key] = mine
+            else:
+                mine = None
+        if existing is not None:
+            if not existing.wait(timeout=15.0):
+                return None
+            now_after = time.monotonic()
+            with self._lock:
+                rec = self._record_doors.get(key)
+                if (rec is not None and rec.door is not None
+                        and now_after - rec.decided_at <= MAX_AGE_SECONDS
+                        and (self._stamp is None or rec.stamp == self._stamp)):
+                    rec.served_at = now_after
+                    return rec.door, rec.dsn, None
+            return None
+        worker = getattr(self.backend, "access_worker", None) or getattr(self.backend, "reads", None)
+        if worker is None:
+            with self._lock:
+                self._record_inflight.pop(key, None)
+            assert mine is not None
+            mine.set()
+            return None
+        from operating.page_reads import grant_records_ahead
+        try:
+            if hasattr(worker, "submit"):
+                door, dsn, stamp, _comms = worker.submit(reader, grant_records_ahead).result()
+            else:
+                door, dsn, stamp, _comms = worker.run(reader, grant_records_ahead)
+        except Exception as exc:  # noqa: BLE001 - fall back cleanly to full decide_now / reads
+            log.warning("record door not decided ahead: %s", type(exc).__name__)
+            with self._lock:
+                self._record_doors.pop(key, None)
+                self._record_inflight.pop(key, None)
+            assert mine is not None
+            mine.set()
+            return None
+        with self._lock:
+            self._record_doors[key] = Held(door, dsn, stamp, reader, None)
+            if stamp is not None and (self._stamp is None or stamp >= self._stamp):
+                self._stamp = stamp
+            self._record_inflight.pop(key, None)
+        assert mine is not None
+        mine.set()
+        self.want(reader)
+        return door, dsn, None
+
     def ready(self) -> bool:
         """Whether the readers known at start were each decided once (or refused, logged)."""
         return self._first_pass.is_set()
@@ -150,6 +226,16 @@ class Doors:
                 self._held[key].decided_at = float("-inf")
             else:
                 held.reader = reader
+
+    def pin(self, reader: Any) -> None:
+        """Keep ``reader``'s door perpetually refreshed (never dropped after ``RECENT_SECONDS``
+        of inactivity, e.g. overnight) so pilot users never hit ``door_not_ahead``."""
+        key = reader_key(reader)
+        if key is None:
+            return
+        with self._lock:
+            self._pinned.add(key)
+        self.want(reader)
 
     # ------------------------------------------------------------------ deciding
     def decide(self, reader: Any) -> bool:
@@ -230,7 +316,7 @@ class Doors:
         out = []
         with self._lock:
             for key, held in list(self._held.items()):
-                if now - held.served_at > RECENT_SECONDS:
+                if key not in self._pinned and now - held.served_at > RECENT_SECONDS:
                     self._held.pop(key, None)
                     continue
                 if now - held.decided_at >= REFRESH_SECONDS or held.door is None or (

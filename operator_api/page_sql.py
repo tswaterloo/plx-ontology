@@ -396,7 +396,8 @@ def _sales_order_non_live_handles(backend: Any, handles: Sequence[Any]) -> set[s
             return set(hit[1])
     try:
         from operating.pg import business_views as bv
-        with backend.pg().connection() as conn:
+        pg_fn = getattr(backend, "pg_read", None)
+        with (pg_fn() if callable(pg_fn) else backend.pg()).connection() as conn:
             rows = conn.execute(
                 f"SELECT handle FROM {bv.SCHEMA}.sales_orders "
                 "WHERE handle = ANY(%s) AND open_state IN ('nothing_outstanding', 'stale', 'copy_of_record')",
@@ -425,7 +426,8 @@ def _batches_released_handles(
         return set()
     try:
         from operating.pg.alerts import HOLD_WORDS
-        with backend.pg().connection() as conn:
+        pg_fn = getattr(backend, "pg_read", None)
+        with (pg_fn() if callable(pg_fn) else backend.pg()).connection() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT ON (lg.handle) lg.handle, lower(btrim(v.value)) "
                 "FROM biz.lineage lg "
@@ -1170,22 +1172,97 @@ def _impact_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], r
 SUGGESTION_ALERTS_READ = 500   # open alerts read for the suggestion cards (the page cap)
 
 
+def _suggestion_record_owners(
+    backend: Any,
+    po_handles: Sequence[str],
+    so_handles: Sequence[str],
+) -> Optional[dict[str, str]]:
+    """Batch-load ERP record owners (``purchase_orders.purchaser`` and
+    ``sales_orders.salesperson``) for suggestion alert handles.
+
+    Returns ``None`` on a database/lookup failure (or when handles need verification and no
+    Postgres pool is available) so callers fail closed instead of treating unverified rows as
+    unassigned."""
+    uniq_po = list(dict.fromkeys(str(h) for h in po_handles if h))
+    uniq_so = list(dict.fromkeys(str(h) for h in so_handles if h))
+    if not uniq_po and not uniq_so:
+        return {}
+    pool_fn = getattr(backend, "pg", None)
+    if not callable(pool_fn) or not getattr(backend, "pg_dsn", None):
+        return None
+    try:
+        from operating.pg import business_views as bv
+        owners: dict[str, str] = {}
+        with pool_fn().connection() as conn:
+            if uniq_po:
+                for h, purchaser in conn.execute(
+                    f"SELECT handle, COALESCE(purchaser, '') FROM {bv.SCHEMA}.purchase_orders "
+                    "WHERE handle = ANY(%s)",
+                    (uniq_po,),
+                ).fetchall():
+                    if h:
+                        owners[str(h)] = str(purchaser or "").strip()
+            if uniq_so:
+                for h, sp in conn.execute(
+                    f"SELECT handle, COALESCE(salesperson, '') FROM {bv.SCHEMA}.sales_orders "
+                    "WHERE handle = ANY(%s)",
+                    (uniq_so,),
+                ).fetchall():
+                    if h:
+                        owners[str(h)] = str(sp or "").strip()
+        return owners
+    except Exception:  # noqa: BLE001 - fail closed when ownership lookup cannot complete
+        return None
+
+
 def alert_suggestion_items(backend: Any, reader: Any, types: Collection[str], *,
                            limit: int = SUGGESTION_ALERTS_READ) -> dict[str, Any]:
     """The open alerts of ``types`` (the suggestion kinds' event types) on for the reader
     and routed to them, as briefing items (``alert_item`` dumped), oldest first, for the
     suggestion cards: the same alerts Home lists, so each card lands on a row Home shows.
+    For real staff (non-fixture), strictly narrows routed alerts by operational draft
+    ownership (PO purchaser / Purchasing buyers for late-PO chases; Finance / Sales owners
+    for margin reviews; Sales / CS for customer order updates) so admins, executives, IT,
+    and unrelated staff never receive another team's drafts in their personal ``Needs you``.
     ``status`` "read" or "unavailable" (a failed scope or read: never an empty, complete
     list); ``complete`` only when every asked type is current and every open alert was
     read; ``as_of`` the oldest last finished run among them. A type the registry or the
     API does not know is never asked for (``alert_types``)."""
+    from .home_needs import (
+        _SUGGESTION_CUSTOMER_RULES,
+        _SUGGESTION_MARGIN_RULES,
+        _SUGGESTION_PO_RULES,
+        is_fixture_routing,
+        reader_suggestion_ownership,
+        suggestion_row_owned_by_reader,
+    )
     try:
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
         return {"status": "unavailable", "items": [], "complete": False}
     wanted = set(types)
-    asked = [t for t in alert_types(scope.enabled, suggestions=True)
-             if t in wanted and routed(t, scope.routing)]
+    is_fixture = is_fixture_routing(scope.routing, reader)
+    ownership = reader_suggestion_ownership(backend, reader, is_fixture=is_fixture)
+    base_routed = [
+        t for t in alert_types(scope.enabled, suggestions=True)
+        if t in wanted and routed(t, scope.routing)
+    ]
+    if ownership is not None:
+        # Strictly narrow routed suggestion types by operational draft ownership (never widen
+        # past ``routed(t, scope.routing)`` and stay consistent with ``suggestion_row_owned_by_reader``).
+        asked = []
+        for t in base_routed:
+            if t in _SUGGESTION_PO_RULES:
+                if ownership["purchasing"] or ownership.get("po_tokens"):
+                    asked.append(t)
+            elif t in _SUGGESTION_MARGIN_RULES:
+                if ownership["finance_margin"]:
+                    asked.append(t)
+            elif t in _SUGGESTION_CUSTOMER_RULES:
+                if ownership["customer_sales"]:
+                    asked.append(t)
+    else:
+        asked = base_routed
     # a type this page path cannot show (a mail rule: no comms door here) is said unavailable,
     # never counted as none
     unavailable = [t for t in asked if not _paged(t)]
@@ -1199,6 +1276,35 @@ def alert_suggestion_items(backend: Any, reader: Any, types: Collection[str], *,
         return {"status": "unavailable", "items": [], "complete": False}
     counts = dict(counts)
     rows = _filter_reply_rows(rows, counts)
+    if ownership is not None and rows:
+        po_handles = list(dict.fromkeys(
+            str(r["handle"]) for r in rows
+            if r.get("handle") and str(r.get("rule") or "").lower() in _SUGGESTION_PO_RULES
+        ))
+        so_handles = list(dict.fromkeys(
+            str(r["handle"]) for r in rows
+            if r.get("handle") and str(r.get("rule") or "").lower() in (
+                _SUGGESTION_MARGIN_RULES | _SUGGESTION_CUSTOMER_RULES
+            )
+        ))
+        rec_owners = _suggestion_record_owners(backend, po_handles, so_handles)
+        if rec_owners is None:
+            return {"status": "unavailable", "items": [], "complete": False}
+        filtered: list[dict[str, Any]] = []
+        removed_by_rule: dict[str, int] = {}
+        for r in rows:
+            rule = str(r.get("rule") or "").lower()
+            handle = str(r.get("handle") or "")
+            if handle and handle in rec_owners and suggestion_row_owned_by_reader(rule, rec_owners[handle], ownership):
+                filtered.append(r)
+            elif not handle and rule in _SUGGESTION_MARGIN_RULES and ownership.get("finance_all"):
+                filtered.append(r)
+            else:
+                removed_by_rule[rule] = removed_by_rule.get(rule, 0) + 1
+        for rule, removed in removed_by_rule.items():
+            if rule in counts:
+                counts[rule] = max(0, counts[rule] - removed)
+        rows = filtered
     items = [alert_item(r, ids, i + 1, scope.visit).model_dump(mode="json")
              for i, r in enumerate(rows)]
     current = all(runs.get(t, (False, None))[0] for t in mine)

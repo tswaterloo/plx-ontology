@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import argparse
 import collections
+from contextlib import contextmanager
 import datetime as dt
 import gzip
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, IO, Iterable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -56,22 +58,125 @@ def when(line: dict[str, Any]) -> Optional[dt.datetime]:
     return None
 
 
+class _ZstdStreamProxy:
+    """Wrap a binary stream so EOF is tracked cleanly for subprocess-backed ``zstd -dc``
+    streams."""
+
+    def __init__(self, inner: IO[bytes]) -> None:
+        self._inner = inner
+        self.eof = False
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._inner.read(size)
+        if not data:
+            self.eof = True
+        return data
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._inner.readline(size)
+        if not line:
+            self.eof = True
+        return line
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            line = self.readline()
+            if not line:
+                return
+            yield line
+
+
+@contextmanager
+def open_usage_bytes(path: Path) -> Iterator[Any]:
+    """Open a ``.jsonl``, ``.jsonl.gz``, or ``.jsonl.zst`` usage file as a binary stream.
+
+    Corrupt ``.jsonl.zst`` frames raise ``OSError`` (non-zero ``zstd -dc`` exit at EOF),
+    never silently appearing as truncated clean EOF.
+    """
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as fh:
+            yield fh
+        return
+    if path.suffix == ".zst":
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None
+        proxy = _ZstdStreamProxy(proc.stdout)
+        exc_raised = False
+        try:
+            yield proxy
+        except BaseException:
+            exc_raised = True
+            raise
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            stderr_text = ""
+            if proxy.eof and not exc_raised:
+                # Normal EOF: wait for zstd to finish and verify exit status == 0.
+                try:
+                    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+                    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                except OSError:
+                    stderr_text = ""
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+                if proc.returncode != 0:
+                    raise OSError(
+                        f"zstd decompress failed for {path.name} (rc={proc.returncode}): "
+                        f"{stderr_text[:200]}")
+            else:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                else:
+                    proc.wait()
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+        return
+    with open(path, "rb") as fh:
+        yield fh
+
+
+def resolve_day_file(directory: str | Path, day: dt.date) -> Optional[Path]:
+    """Locate the usage file for ``day`` (plain ``.jsonl``, ``.jsonl.zst``, or ``.jsonl.gz``)."""
+    base = Path(directory) / f"usage-{day:%Y%m%d}.jsonl"
+    for candidate in (base, base.with_suffix(".jsonl.zst"), base.with_suffix(".jsonl.gz")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def read(directory: str, start: dt.datetime,
          end: Optional[dt.datetime] = None) -> Iterator[dict[str, Any]]:
     """Every line received from ``start``'s UTC day on whose time falls in [start, end)."""
     end = end or dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)
     day = start.date()
     while day <= end.date():
-        path = Path(directory) / f"usage-{day:%Y%m%d}.jsonl"
-        if not path.exists() and path.with_suffix(".jsonl.gz").exists():
-            path = path.with_suffix(".jsonl.gz")   # ``usage_meter prune`` gzips old days
-        if path.exists():
-            with (gzip.open(path, "rt", encoding="utf-8", errors="replace")
-                  if path.suffix == ".gz"
-                  else open(path, encoding="utf-8", errors="replace")) as fh:
-                for raw in fh:
+        path = resolve_day_file(directory, day)
+        if path is not None:
+            with open_usage_bytes(path) as raw_fh:
+                for raw in raw_fh:
                     try:
-                        line = json.loads(raw)
+                        line = json.loads(raw.decode("utf-8", errors="replace"))
                     except ValueError:
                         continue
                     t = when(line)

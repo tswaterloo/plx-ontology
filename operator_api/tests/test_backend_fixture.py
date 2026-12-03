@@ -1718,7 +1718,8 @@ class ResumedAskHostSources(unittest.TestCase):
         reader = SimpleNamespace(key="staff:ana", session=None)
         fake, reads = self.backend({self.MAIL, self.FILE})
         self.assertIsNone(fake.ask_withheld(reader, ["bc://x/p1@1", self.MAIL, self.FILE]))
-        self.assertEqual(reads, [self.MAIL, self.FILE])
+        self.assertEqual(set(reads), {self.MAIL, self.FILE})
+        self.assertEqual(len(reads), 2)
         closed = ask_reopen.SOURCE_CLOSED
         fake, _ = self.backend({self.MAIL})        # the site access was revoked
         self.assertEqual(fake.ask_withheld(reader, [self.MAIL, self.FILE]), closed)
@@ -1728,7 +1729,8 @@ class ResumedAskHostSources(unittest.TestCase):
         many = [f"sharepoint://site/d{i}@1" for i in range(60)]
         fake, reads = self.backend(set(many))
         self.assertIsNone(fake.ask_withheld(reader, many))
-        self.assertEqual(reads, many)
+        self.assertEqual(set(reads), set(many))
+        self.assertEqual(len(reads), len(many))
 
 
 class OrdersAtRiskTests(unittest.TestCase):

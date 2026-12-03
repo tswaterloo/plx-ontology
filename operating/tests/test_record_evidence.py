@@ -335,6 +335,32 @@ class Identity(unittest.TestCase):
                    "source_systems": "bc"}
         self.assertEqual(ri.number("purchase_order", bc_only), "PO106001")
 
+    def test_display_suppresses_self_alias_and_deduplicates_case_insensitively(self):
+        same_case = {"po_number": "PO100414", "supplier_po_number": "PO100414",
+                     "supplier": "Actera", "source_systems": "bc,portal"}
+        self.assertIsNone(ri.display("purchase_order", same_case)["also"])
+
+        diff_case = {"po_number": "PO100414", "supplier_po_number": "po100414",
+                     "supplier": "Actera", "source_systems": "bc,portal"}
+        self.assertIsNone(ri.display("purchase_order", diff_case)["also"])
+
+        bare_vs_prefix = {"po_number": "PO100414", "supplier_po_number": "100414",
+                          "supplier": "Actera", "source_systems": "bc,portal"}
+        self.assertIsNone(ri.display("purchase_order", bare_vs_prefix)["also"])
+
+        spaced_vs_compact = {"po_number": "PO100414", "supplier_po_number": "PO 100414",
+                             "supplier": "Actera", "source_systems": "bc,portal"}
+        self.assertIsNone(ri.display("purchase_order", spaced_vs_compact)["also"])
+
+        genuine_alt = {"po_number": "PO100414", "supplier_po_number": "PO5482",
+                       "supplier": "Actera", "source_systems": "filemaker,portal"}
+        self.assertEqual(ri.display("purchase_order", genuine_alt)["number"], "PO5482")
+        self.assertEqual(ri.display("purchase_order", genuine_alt)["also"], "PO100414")
+
+        portal_word = {"po_number": "PORTAL100", "supplier_po_number": "RTAL100",
+                       "supplier": "Actera", "source_systems": "portal"}
+        self.assertEqual(ri.display("purchase_order", portal_word)["also"], "PORTAL100")
+
     def test_one_number_two_counterparties_is_two_records(self):
         self.assertTrue(ri.shared([{"counterparty": "a"}, {"counterparty": "b"}]))
         self.assertFalse(ri.shared([{"counterparty": "a"}, {"counterparty": "a"}]))
@@ -449,8 +475,12 @@ class ReceiptAndLeadPoLinkGuardTests(unittest.TestCase):
             "CustomerPoDocument.for_purchase_order", "lead",
             "PO5148", "PO100083", {"po_number": "PO100083", "fm_po_number": "PO5148"},
         ))
-        self.assertFalse(rev.contradictory_lead_po_link(
+        self.assertTrue(rev.contradictory_lead_po_link(
             "CertificateOfAnalysis.for_purchase_order", "lead",
+            "PO30009804", "PO236", {"po_number": "PO236"},
+        ))
+        self.assertFalse(rev.contradictory_lead_po_link(
+            "PurchaseOrder.same_record_as", "lead",
             "PO30009804", "PO236", {"po_number": "PO236"},
         ))
 

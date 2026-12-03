@@ -43,7 +43,7 @@ FRESHNESS_STALE_SECONDS = 90.0
 
 from .backend_common import (
     _people_exclusion, ACCESS_TOUCH_SECONDS, CAPTURE_ALARM_SECONDS, DIRECTORY_WARM_MOST,
-    DIRECTORY_WARM_SECONDS, PG_META_KEYS, PREWARM_SCREENS, SCREENS_AHEAD_WORKERS,
+    DIRECTORY_WARM_SECONDS, PG_META_KEYS, PILOT_READERS_ENV, PREWARM_SCREENS, SCREENS_AHEAD_WORKERS,
     SERVED_STORE_SECONDS
 )
 
@@ -474,12 +474,90 @@ class WarmMixin:
                 and re.fullmatch(r"[0-9a-f-]{36}", str(oid))
                 and re.fullmatch(r"[0-9a-f]{64}", str(v.get("ref") or ""))}
 
+    def pilot_reader_oids(self) -> list[str]:
+        """Entra object ids kept perpetually warm (doors, warm-up, hot cache) regardless of
+        session expiry: explicit ``PLX_WARM_PILOT_READERS``, plus ``PLX_FULL_READERS`` and
+        ``PLX_FULL_MAIL_READERS`` unless ``PLX_WARM_PILOT_READERS`` is ``off``/``none``/``0``.
+        Never includes anyone who signed out or whose last session ticket was revoked."""
+        raw = str(os.environ.get(PILOT_READERS_ENV, "")).strip()
+        if raw.lower() in ("0", "off", "none", "false"):
+            return []
+        sources = [raw]
+        for env_name in ("PLX_FULL_READERS", "PLX_FULL_MAIL_READERS"):
+            val = str(os.environ.get(env_name, "")).strip()
+            if val:
+                sources.append(val)
+        gone = self.signed_out()
+        refs = self._ended_refs()
+        out: list[str] = []
+        seen: set[str] = set()
+        for chunk in sources:
+            for item in chunk.split(","):
+                oid = item.strip().lower()
+                if not oid or oid in seen or oid in gone:
+                    continue
+                if not re.fullmatch(r"[0-9a-f-]{36}", oid):
+                    continue
+                ref = refs.get(oid)
+                if ref is not None and self.revoked(ref):
+                    continue
+                seen.add(oid)
+                out.append(oid)
+        return out
+
+    def is_pilot_oid(self, reader: Reader) -> bool:
+        """Whether ``reader``'s employee object id is in ``pilot_reader_oids()``."""
+        oid = getattr(getattr(getattr(reader, "session", None), "employee", None), "object_id", None)
+        return isinstance(oid, str) and oid.strip().lower() in set(self.pilot_reader_oids())
+
+    def _startup_door_readers(self) -> tuple[list[Reader], list[Reader]]:
+        """(recent known readers, perpetual pinned pilot readers) whose doors are decided
+        at start so pilot users never hit an inline ``door_not_ahead`` cold miss."""
+        from .serving import DOOR_KEEP_RECENT_SECONDS
+        regular: list[Reader] = []
+        pinned: list[Reader] = []
+        if self.identity_for is None:
+            return regular, pinned
+        now = time.time()
+        known = self.known_readers()
+        pilots = set(self.pilot_reader_oids())
+        seen_oids: set[str] = set()
+        for oid, held in known.items():
+            oid_lo = oid.lower()
+            is_pilot = oid_lo in pilots
+            if not is_pilot and now - float(held.get("seen") or 0) > DOOR_KEEP_RECENT_SECONDS:
+                continue
+            try:
+                if self.revoked(str(held["ref"])):
+                    continue
+                r = Reader(self.identity_for(oid, int(held["exp"])), self.reader_mode, "", None)
+            except Exception as exc:  # noqa: BLE001 - refused now: decided on first read
+                logging.getLogger("operator_api").info("door not decided ahead: %s",
+                                                       type(exc).__name__)
+                continue
+            seen_oids.add(oid_lo)
+            (pinned if is_pilot else regular).append(r)
+        expires = int(now) + DIRECTORY_WARM_SECONDS
+        for oid in self.pilot_reader_oids():
+            if oid in seen_oids:
+                continue
+            try:
+                r = Reader(self.identity_for(oid, expires), self.reader_mode, "", None)
+            except Exception as exc:  # noqa: BLE001 - refused now: decided on first read
+                logging.getLogger("operator_api").info("pilot door not decided ahead: %s",
+                                                       type(exc).__name__)
+                continue
+            seen_oids.add(oid)
+            pinned.append(r)
+        return regular, pinned
+
     def prewarm_people(self) -> list[tuple[str, int, Optional[str]]]:
         """Whom this API decides policies and kept-page checks for before it serves:
         (object id, expiry of the read-ahead identity, ticket reference to check for
-        revocation or None). Each known reader under their session's own expiry, then each
-        recent user (``recent_users``: used the app within ``RECENT_USER_SECONDS``, not
-        signed out) whose session has ended, under a read-ahead identity of
+        revocation or None). Each known reader under their session's own expiry, then
+        measure sessions, then perpetual pilot readers (never dropped on cookie expiry),
+        then each recent user (``recent_users``: used the app within ``RECENT_USER_SECONDS``,
+        not signed out) whose session has ended, under a read-ahead identity of
         ``DIRECTORY_WARM_SECONDS`` as the directory's read-ahead uses: their next sign-in
         after a deploy finds this API's checks done (11-21: the only known reader had
         expired 25 h before, so every deploy prewarmed nobody). Each is still resolved
@@ -491,15 +569,21 @@ class WarmMixin:
         gone = self.signed_out()
         out += [(oid, exp, ref) for oid, (exp, ref) in self.measure_sessions().items()
                 if oid not in known and oid.lower() not in gone]
-        listed = {oid for oid, _e, _r in out}
+        listed = {oid.lower() for oid, _e, _r in out}
         expires = int(time.time()) + DIRECTORY_WARM_SECONDS
         refs = self._ended_refs()
-        for oid in self.recent_users():
+        for oid in self.pilot_reader_oids():
             if oid in listed:
+                continue
+            listed.add(oid)
+            out.append((oid, expires, None))
+        for oid in self.recent_users():
+            if oid.lower() in listed:
                 continue
             ref = refs.get(oid)   # its ended session's ticket: a revoked one is still refused
             if ref is not None and self.revoked(ref):
                 continue
+            listed.add(oid.lower())
             out.append((oid, expires, None))
         return out
 
@@ -681,22 +765,30 @@ class WarmMixin:
         return out
 
     def warm_known(self, *, today: bool = True,
-                   active_within: Optional[float] = None) -> int:
+                   active_within: Optional[float] = None,
+                   include_directory: bool = True) -> int:
         """Read ahead for each known reader (start, a new generation): only while their real
         session is unexpired and its ticket not revoked (the replay guard), each resolved
         again as a sign-in is (``session_identity.warm_session``: refused for an inactive,
         unverified or excluded employee; it serves nothing). Results are kept under their
         own policy, as their own requests would be. ``active_within``: only the readers
-        active that recently (``active_readers``), most recent first, and not the directory
-        (a deploy's first pass: ``warm_process.first_pass``)."""
+        active that recently (``active_readers``), plus perpetual pilot readers
+        (``pilot_reader_oids``), most recent first, and not the directory (a deploy's first
+        pass: ``warm_process.first_pass``). ``include_directory``: False skips the rotating
+        60-employee directory sweep (used on rapid delta ticks so pilot/active readers stay
+        ahead of the directory tail)."""
         if self.identity_for is None:
             return 0
         warmed = 0
         known = self.known_readers()
-        people = self.prewarm_people()   # and the recent users whose session ended
+        people = self.prewarm_people()   # includes perpetual pilot readers and recent users
         if active_within is not None:
             active = self.active_readers(active_within)
-            people = sorted((p for p in people if p[0] in active), key=lambda p: active[p[0]])
+            pilots = set(self.pilot_reader_oids())
+            people = sorted(
+                (p for p in people if p[0] in active or p[0].lower() in pilots),
+                key=lambda p: (0 if p[0] in active else 1, active.get(p[0], 0.0)),
+            )
         for oid, exp, ref in people:
             held = known.get(oid) or {}
             try:
@@ -712,7 +804,7 @@ class WarmMixin:
                 if pages and not self._pages_seen.get(reader.key):
                     self._pages_seen[reader.key] = pages[:WARM_RECENT_PAGES]
             warmed += self.warm(reader, force=True, today=today)
-        if active_within is not None:
+        if active_within is not None or not include_directory:
             return warmed
         return warmed + self._warm_directory({oid for oid, _e, _r in people}, today=today)
 
@@ -909,6 +1001,9 @@ class WarmMixin:
             self.sections.stop()
         if self._pool is not None:
             self._pool.close()
+        read_pool = self.__dict__.get("_read_pool")
+        if read_pool is not None:
+            read_pool.close()
 
     def pg(self) -> Any:
         """the connection pool over ``pg_dsn`` (None: no Postgres configured)."""
@@ -923,6 +1018,31 @@ class WarmMixin:
                     self._pool = Pool(self.pg_dsn, max_size=4, timeout=2.0,
                                       connect_timeout=2, statement_timeout_ms=5000)
         return self._pool
+
+    def pg_read(self) -> Any:
+        """Read-only Postgres pool routed to the lag-guarded Spark hot standby when healthy
+        and current (``standby_reads.read_dsn``), falling back seamlessly to ``pg()``."""
+        if not self.pg_dsn:
+            return None
+        from . import standby_reads
+        target = standby_reads.read_dsn(self.pg_dsn)
+        if not target or target == self.pg_dsn:
+            return self.pg()
+        with self._lock:
+            held_dsn = self.__dict__.get("_read_pool_dsn")
+            pool = self.__dict__.get("_read_pool")
+            if pool is None or held_dsn != target:
+                if pool is not None:
+                    try:
+                        pool.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                from operating.pg.pool import Pool
+                pool = Pool(target, max_size=6, timeout=2.0,
+                            connect_timeout=2, statement_timeout_ms=5000)
+                self.__dict__["_read_pool"] = pool
+                self.__dict__["_read_pool_dsn"] = target
+            return pool
 
     # ---- me ---------------------------------------------------------------------------
 

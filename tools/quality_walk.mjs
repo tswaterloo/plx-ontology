@@ -196,7 +196,7 @@ async function ask(spec) {
     try {
       const res = await context.request.post(`${origin}/api/ask`, {
         data: { question: turn, conversation_id: conv, history: history.slice(-12) },
-        headers: { Accept: "text/event-stream" },
+        headers: { Accept: "text/event-stream", "X-PLX-Machine-Ask": "1" },
         timeout: Number(job.ask_timeout_s ?? 420) * 1000,
       });
       if (res.status() !== 200) error = `http_${res.status()}`;

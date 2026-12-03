@@ -735,6 +735,18 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
         self.assertEqual(denied_payload.state_cards, [])
         self.assertEqual(denied_payload.evidence, [])
 
+    def test_prompt_wait_window_covers_typical_preread_and_zero_wait_when_empty(self):
+        self.assertGreaterEqual(ask_preread.PROMPT_WAIT_SECONDS, 1.5)
+        self.assertLessEqual(ask_preread.PROMPT_WAIT_SECONDS, 3.0)
+        # Empty prereads list returns immediately with zero wait
+        t0 = time.monotonic()
+        batch = ask_preread.start_on_session(
+            SimpleNamespace(start_preread=lambda *a, **kw: self.fail("must not start when empty")),
+            [],
+        )
+        self.assertEqual(batch.events, [])
+        self.assertLess(time.monotonic() - t0, 0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

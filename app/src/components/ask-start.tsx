@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LiquidGlidePill, useGlass, useLiquidGlide } from "@/app/(w)/glass";
 import { ASK_SKILLS, type AskSkill } from "@/components/ask-box";
-import { cleanChatTitle, compactAge } from "@/components/ask-chats";
+import { cleanChatTitle, compactAge } from "@/lib/chat-format";
 import { getAskChats, peekFresh, peekSessionFresh } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { AskChat, HomeResponse } from "@/lib/types";
@@ -276,6 +276,7 @@ type QuickMatch =
 /** The empty chat's centered header, Apple Liquid Glass scope bar, composer, live quick-jump strip, and clean starter prompt rows. */
 export function AskStart({
   onAsk,
+  onPrefill,
   spaceId = "all",
   onSpaceChange,
   draftQuery = "",
@@ -283,6 +284,8 @@ export function AskStart({
   children,
 }: {
   onAsk: (q: string, objectId?: string) => void;
+  /** Called instead of auto-submitting when a quick-jump prompt ends with trailing space awaiting an entity/topic. */
+  onPrefill?: (prompt: string) => void;
   spaceId?: AskSpaceId;
   onSpaceChange?: (id: AskSpaceId) => void;
   /** Live composer text used to surface instant matching chats and workflow skills on the start screen. */
@@ -388,7 +391,13 @@ export function AskStart({
                 <li key={`skill-${m.skill.id}`}>
                   <button
                     type="button"
-                    onClick={() => onAsk(m.skill.prompt)}
+                    onClick={() => {
+                      if (/\s$/.test(m.skill.prompt) && onPrefill) {
+                        onPrefill(m.skill.prompt);
+                      } else {
+                        onAsk(m.skill.prompt);
+                      }
+                    }}
                     className="group flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] transition-colors hover:bg-hover cursor-pointer"
                   >
                     <Terminal className="size-3.5 shrink-0 text-accent" strokeWidth={2} aria-hidden />

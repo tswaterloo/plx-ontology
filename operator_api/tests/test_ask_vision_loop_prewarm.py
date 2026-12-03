@@ -13,6 +13,7 @@ import base64
 import io
 import json
 import logging
+import os
 from pathlib import Path
 import random
 import sys
@@ -457,7 +458,8 @@ class AgentAskPrewarmTests(unittest.TestCase):
         logger.addHandler(handler)
         self.addCleanup(logger.removeHandler, handler)
 
-        with mock.patch.object(ask, "host_for", return_value=aa._Catalogued(FakeHost(), ("k",))), \
+        with mock.patch.dict(os.environ, {"PLX_ASK_SIMPLE": "0"}), \
+                mock.patch.object(ask, "host_for", return_value=aa._Catalogued(FakeHost(), ("k",))), \
                 mock.patch.object(ags.SPARES, "start", side_effect=lambda *a, **k: events.append("start_spare")), \
                 mock.patch.object(ags.SPARES, "start_warm", side_effect=lambda *a, **k: events.append("start_warm")), \
                 mock.patch("operator_api.serving.memory_available_gb", return_value=24.0), \
@@ -477,7 +479,38 @@ class AgentAskPrewarmTests(unittest.TestCase):
             self.assertNotIn('"prewarm": "failed"', msg)
 
         # Non-employee session fails closed cleanly
-        self.assertFalse(ask.prewarm(SimpleNamespace(employee=None, email="x@example.test")))
+        with mock.patch.dict(os.environ, {"PLX_ASK_SIMPLE": "0"}):
+            self.assertFalse(ask.prewarm(SimpleNamespace(employee=None, email="x@example.test")))
+
+    def test_prewarm_skips_idle_investigate_hosts_under_simple_ask_but_keeps_lazy_boot(self):
+        ask = aa.AgentAsk(state_dir=Path("."), host_config=Path("x"), secret="s" * 40)
+        session = self._employee_session()
+        host_calls: list[str] = []
+
+        class LazyHost:
+            def call(self, name, arguments):
+                host_calls.append(name)
+                return {"status": "resolved", "text": "ok"}
+
+            def close(self):
+                host_calls.append("close")
+
+        for env_val in (None, "1", "true"):
+            clean_env = {k: v for k, v in os.environ.items() if k != "PLX_ASK_SIMPLE"}
+            if env_val is not None:
+                clean_env["PLX_ASK_SIMPLE"] = env_val
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                    mock.patch.object(ask, "host_for", side_effect=AssertionError("eager host_for")), \
+                    mock.patch.object(ags.SPARES, "start", side_effect=AssertionError("eager spare")), \
+                    mock.patch.object(ags.SPARES, "start_warm", side_effect=AssertionError("eager warm")):
+                self.assertFalse(ask.prewarm(session), f"PLX_ASK_SIMPLE={env_val!r}")
+
+        # Lazy on-demand boot via read_source -> host_for still works under Simple Ask
+        with mock.patch.dict(os.environ, {"PLX_ASK_SIMPLE": "1"}), \
+                mock.patch.object(ask, "host_for", return_value=LazyHost()):
+            got = ask.read_source(session, "original://doc/1")
+        self.assertEqual(got["status"], "resolved")
+        self.assertEqual(host_calls, ["plx.read", "close"])
 
 
 if __name__ == "__main__":

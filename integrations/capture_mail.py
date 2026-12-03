@@ -2882,7 +2882,7 @@ class MailCaptureStore:
             if held is not None and ("person_row", key) in held:
                 found = held[("person_row", key)][1]
                 return copy.deepcopy(found)
-        found = self._decide_person(handle, parsed, guard, visible)
+        found = self._decide_person(handle, parsed, guard, visible, stamp=stamp)
         if len(cache[1]) >= PERSON_CACHE_SIZE:
             cache[1].clear()
         for held in (memo, cache[1]):
@@ -2892,15 +2892,40 @@ class MailCaptureStore:
                 held[("person_row", key)] = ((audience, guard), copy.deepcopy(found))
         return found
 
+    def _staff_directory_in_call(self, guard: Any, stamp: tuple[int, int] | None = None
+                                 ) -> tuple[list[Any], dict[str, dict[str, Any]], frozenset[str]]:
+        """The mailboxes list and exclusion-filtered staff directory for ``guard`` at ``stamp``,
+        reused across person handles within one ``visibility_scope()`` call (``call_memo``)."""
+        import copy
+        from ontology import people_directory as pd
+        memo = call_memo()
+        if memo is not None:
+            if stamp is None:
+                stamp = (self.db.execute("PRAGMA data_version").fetchone()[0],
+                         self.db.total_changes)
+            key = ("person_staff_dir", str(self.path), stamp, id(guard))
+            held = memo.get(key)
+            if held is not None:
+                return held[1]
+        boxes = pd.mailboxes(self.db)
+        staff, _stats = pd.people(boxes, {}, copy.copy(guard))
+        staff_by_key = {item["key"]: item for item in staff}
+        staff_audiences = frozenset(item["audience"] for item in staff)
+        packed = (boxes, staff_by_key, staff_audiences)
+        if memo is not None:
+            memo[key] = (guard, packed)
+        return packed
+
     def _decide_person(self, handle: str, parsed: tuple[Any, str], guard: Any,
-                       visible: set[str]) -> dict[str, Any] | None:
+                       visible: set[str], *, stamp: tuple[int, int] | None = None
+                       ) -> dict[str, Any] | None:
         import copy
         from ontology import people_directory as pd
         named, key = parsed
-        boxes = pd.mailboxes(self.db)
+        boxes, staff_by_key, staff_audiences = self._staff_directory_in_call(
+            guard, stamp=stamp)
         # The directory alone (no mail read): which mailboxes the exclusion keeps.
-        staff, _stats = pd.people(boxes, {}, copy.copy(guard))
-        visible &= {item["audience"] for item in staff}
+        visible &= set(staff_audiences)
         if not visible:
             return None
         ordered = sorted(visible)
@@ -2908,17 +2933,18 @@ class MailCaptureStore:
         if pd.object_id(key) is not None:
             if named != key:
                 return None
-            own = next((b for b in boxes if b.mailbox_id == key), None)
-            if own is None:
+            item = staff_by_key.get(key)
+            if item is None:
                 return None
-            addresses = sorted({a for a in (pd.address(own.upn),
-                                            *map(pd.address, own.identities)) if a})
             if key not in visible:
-                there = next((m for m in ordered if self._corresponds(m, addresses)), None)
+                addresses = item["row"].get("addresses") or ()
+                there = next((m for m in ordered if self._corresponds(m, addresses, stamp=stamp)), None)
                 if there is None:
                     return None
-                for found in addresses:
-                    counts[(found, there)] = 0
+            row = copy.deepcopy(item["row"])
+            return {"relation": "graph-mail.person", "l1_handle": handle, "lineage": LINEAGE,
+                    "recorded_at": item["recorded_at"], "superseded_at": None,
+                    "digest": item["digest"], "row": row}
         else:
             # The first of the reader's mailboxes (in id order) a current message of which
             # is from the address the key names.
@@ -2997,11 +3023,58 @@ class MailCaptureStore:
         self._sender_keyed = None
         return {"filled": filled}
 
-    def _corresponds(self, mailbox: str, addresses: Sequence[str]) -> bool:
+    def _corresponds(self, mailbox: str, addresses: Sequence[str], *,
+                     stamp: tuple[int, int] | None = None) -> bool:
         """Whether a current message of ``mailbox`` is from, to or cc one of
-        ``addresses`` (lower case)."""
+        ``addresses`` (lower case). Inside ``visibility_scope()`` (``call_memo``), after a
+        first probe on ``mailbox`` (so single-handle checks keep ``LIMIT 1``), the mailbox's
+        distinct current participant addresses are read once so batch person checks (e.g.
+        reopening a staff-table Ask answer with 165 person citations) stay O(1) per handle."""
         if not addresses:
             return False
+        memo = call_memo()
+        if memo is not None:
+            if stamp is None:
+                stamp = (self.db.execute("PRAGMA data_version").fetchone()[0],
+                         self.db.total_changes)
+            addrs_key = ("corresponds_addrs", str(self.path), stamp, mailbox)
+            cached = memo.get(addrs_key)
+            if cached is not None:
+                return any(a in cached for a in addresses)
+            hits_key = ("corresponds_hits", str(self.path), stamp, mailbox)
+            hits = memo.get(hits_key, 0)
+            memo[hits_key] = hits + 1
+            if hits >= 1:
+                free = undecided_free_sql(self.db, "m")
+                found_addrs: set[str] = set()
+                for (raw,) in self.db.execute(
+                        "SELECT json_extract(m.record, '$.from', '$.to', '$.cc') "
+                        "FROM messages m WHERE m.mailbox_id = ? AND m.superseded_at IS NULL "
+                        f"AND {free}", (mailbox,)):
+                    if not raw:
+                        continue
+                    try:
+                        frm, to_v, cc_v = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(frm, str):
+                        s = frm.strip().lower()
+                        if s:
+                            found_addrs.add(s)
+                    for part in (to_v, cc_v):
+                        if isinstance(part, list):
+                            for item in part:
+                                if isinstance(item, str):
+                                    s = item.strip().lower()
+                                    if s:
+                                        found_addrs.add(s)
+                        elif isinstance(part, str):
+                            s = part.strip().lower()
+                            if s:
+                                found_addrs.add(s)
+                frozen = frozenset(found_addrs)
+                memo[addrs_key] = frozen
+                return any(a in frozen for a in addresses)
         marks = ",".join("?" * len(addresses))
         found = self.db.execute(
             "SELECT 1 FROM messages m WHERE m.mailbox_id = ? AND m.superseded_at IS NULL AND "
@@ -3184,7 +3257,10 @@ class MailCaptureStore:
                     "message_handle": found["message_handle"], "row": row}
         if page is not None:
             return None   # only an attachment's text is cited by page
-        message = self._message_row(actor, audience, handle)
+        lookup_handle = (handle[:-20]
+                         if re.fullmatch(r"graph-mail://[^#]+#vevent=[0-9a-f]{12}", handle)
+                         else handle)
+        message = self._message_row(actor, audience, lookup_handle)
         if message is None:
             return None
         record = json.loads(message["record"])
@@ -3195,6 +3271,7 @@ class MailCaptureStore:
                 "recorded_at": message["recorded_at"],
                 "superseded_at": message["superseded_at"],
                 "removed_reason": message["removed_reason"], "digest": message["digest"],
+                **({"message_handle": lookup_handle} if lookup_handle != handle else {}),
                 "row": row}
 
     def index(self, actor: Actor, audience: LiveSourceAudience, *, limit: int = 5000,

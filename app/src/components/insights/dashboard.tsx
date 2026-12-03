@@ -37,10 +37,7 @@ import { CombinedTotal } from "@/components/insights/combined-total";
 import { combinedFieldOf } from "@/lib/combined-money";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { createPortal } from "react-dom";
-import { AnswerCharts, ChartSaves } from "@/components/answer-chart";
-import { saveCsv, saveExcel } from "@/components/charts/export";
 import { cn } from "@/lib/cn";
-import { ShowWork } from "@/components/query-work";
 import { LoadProblem } from "@/components/ui/notice";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
@@ -86,6 +83,11 @@ function readStoredSessionInstruction(): string {
 }
 
 const loadExcelExportButton = () => import("@/components/excel-export-button");
+const ShowWork = dynamic(() => import("@/components/query-work").then((m) => m.ShowWork));
+const AnswerCharts = dynamic(() => import("@/components/answer-chart").then((m) => m.AnswerCharts), {
+  loading: () => <ChartSkeleton />,
+});
+const ChartSaves = dynamic(() => import("@/components/answer-chart").then((m) => m.ChartSaves));
 const loadDeepResearchPanel = () => import("@/components/insights/deep-research");
 const loadGenieKnowledgeDrawer = () => import("@/components/insights/genie-knowledge-drawer");
 const loadInsightsAsk = () => import("@/components/insights/ask-here");
@@ -1103,7 +1105,7 @@ function Rows({ data }: { data: InsightResult }) {
       <div className="flex flex-wrap items-center gap-1.5 pt-1">
         <button
           type="button"
-          onClick={() => saveCsv(columns, activeRows, data.title)}
+          onClick={() => void import("@/components/charts/export").then((m) => m.saveCsv(columns, activeRows, data.title))}
           className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-bg px-2 text-[12px] font-medium text-muted hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
           data-testid="csv-export-btn"
         >
@@ -2036,7 +2038,7 @@ export const InsightTile = memo(function InsightTile({
                             type="button"
                             role="menuitem"
                             onClick={() => {
-                              saveCsv(data.columns ?? [], data.rows ?? [], data.title);
+                              void import("@/components/charts/export").then((m) => m.saveCsv(data.columns ?? [], data.rows ?? [], data.title));
                               setMenuOpen(false);
                             }}
                             data-testid={`tile-export-csv-${item.id}`}
@@ -2051,18 +2053,20 @@ export const InsightTile = memo(function InsightTile({
                             role="menuitem"
                             onClick={() => {
                               setMenuOpen(false);
-                              void saveExcel({
-                                title: data.title,
-                                tables: [{
+                              void import("@/components/charts/export").then((m) =>
+                                m.saveExcel({
                                   title: data.title,
-                                  columns: data.columns ?? [],
-                                  rows: data.rows ?? [],
-                                  sql: data.sql,
-                                  as_of: data.as_of,
-                                  total_rows: data.total_rows ?? null,
-                                  truncated: Boolean(data.truncated),
-                                }],
-                              }, data.title);
+                                  tables: [{
+                                    title: data.title,
+                                    columns: data.columns ?? [],
+                                    rows: data.rows ?? [],
+                                    sql: data.sql,
+                                    as_of: data.as_of,
+                                    total_rows: data.total_rows ?? null,
+                                    truncated: Boolean(data.truncated),
+                                  }],
+                                }, data.title),
+                              );
                             }}
                             data-testid={`tile-export-xlsx-${item.id}`}
                           title="The rows behind this chart as an Excel file"

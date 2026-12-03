@@ -395,6 +395,8 @@ class WorkLogApi(unittest.TestCase):
                   else json.loads(e.get("detail") or "{}"))
         marks = {e["source_id"]: detail(e).get("service") for e in events}
         self.assertEqual(marks, {"w1": SERVICE_WALK, "o1": None})
+        # Walk service sessions never leak into the person's chats sidebar list.
+        self.assertEqual([c["conversation_id"] for c in store.chats("plx:staff:ana")], ["xo1"])
 
     def test_the_exclusion_fails_closed_when_writing_and_reading(self):
         ask(self.ana, "where is PO 90412, is it late")

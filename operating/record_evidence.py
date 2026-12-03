@@ -99,7 +99,52 @@ _PERSONAL_RECEIPT_CUES = re.compile(
 _PO_NAME_NUM = re.compile(
     r"\b(?:PO\s*#?\s*|Purchase\s+Order\s*#?\s*)(?:PO\s*#?\s*)?(\d{2,})\b", re.I
 )
-_SO_NAME_NUM = re.compile(r"\b(?:OR|SO[\s#-]?)\s*(\d{4,})\b", re.I)
+_PO_FIELD_NUM = re.compile(r"(?:^|[^0-9])0*([0-9]{2,})(?=[^0-9]|$)")
+_SO_NAME_NUM = re.compile(r"\b(?:OR[#-]?|SO\s*[#-]?\s*)0*(\d{4,})\b", re.I)
+
+# Lead-tier document/mention link types pointing to a PurchaseOrder or SalesOrder whose
+# own stated document number must not contradict the target record's numbers.
+# Identity/crosswalk links (e.g. PurchaseOrder.same_record_as) are never filtered here.
+PO_LEAD_LINK_TYPES = frozenset({
+    "CustomerPoDocument.for_purchase_order",
+    "ContainerMember.mentions_purchase_order",
+    "PackingSlip.for_purchase_order",
+    "CertificateOfAnalysis.for_purchase_order",
+    "SupplierInvoice.for_purchase_order",
+    "FreightBill.for_purchase_order",
+    "SupplierConfirmation.confirms",
+    "ExpenseReceipt.mentions_purchase_order",
+    "MCTask.mentions_purchase_order",
+    "SharePointListItem.mentions_purchase_order",
+    "PlannerTask.mentions_purchase_order",
+})
+SO_LEAD_LINK_TYPES = frozenset({
+    "ContainerMember.mentions_sales_order",
+    "SupplierInvoice.for_sales_order",
+    "PackingSlip.for_sales_order",
+    "FreightBill.for_sales_order",
+    "CustomerPoDocument.for_sales_order",
+    "SupplierConfirmation.for_sales_order",
+    "SharePointListItem.mentions_sales_order",
+    "ExpenseReceipt.mentions_sales_order",
+})
+_PO_TARGET_COLS = (
+    "po_number",
+    "fm_po_number",
+    "sage_po_number",
+    "supplier_po_number",
+    "bc_po_number",
+    "portal_po_number",
+)
+_CONTAINER_SYSTEM_EXTS = tuple(sorted(
+    {ext for ext, kind in KIND_OF.items() if kind in SYSTEM_KINDS} | {"md"}
+))
+_CONTAINER_SYSTEM_EXT_SQL = (
+    "\\.(" + "|".join(re.escape(e) for e in _CONTAINER_SYSTEM_EXTS) + ")$"
+)
+_CONTAINER_SYSTEM_PATH_SQL = (
+    "(^|/)(" + "|".join(re.escape(s) for s in sorted(_SYSTEM_PATH_SEGMENTS)) + ")(/|$)"
+)
 
 
 def file_kind(name: Optional[str]) -> str:
@@ -164,33 +209,206 @@ def _is_unnumbered_receipt_name(name: Optional[str]) -> bool:
     )
 
 
+def _alnum_key(raw: Any) -> Optional[str]:
+    key = re.sub(r"[^a-z0-9]", "", str(raw or "").lower())
+    return key or None
+
+
+def contradictory_lead_record_link(
+    link_type: Any,
+    tier: Any,
+    other_label: Any,
+    record_label: Any,
+    record_fields: Optional[Mapping[str, Any]] = None,
+    *,
+    other_type: Any = None,
+    other_fields: Optional[Mapping[str, Any]] = None,
+    record_type: Any = None,
+) -> bool:
+    """True when an uncorroborated ``lead`` document/record link clearly contradicts its
+    target record or attaches a non-business system archive file:
+
+    1. ``ContainerMember`` system/config/code/log/temp/markdown files (e.g. ERP schema
+       ``AOM2016_r1/PO0620.xml`` or repo ``*.json``/``SKILL.md``) linked via ``lead``.
+    2. PO-targeted document/mention ``lead`` links (``PO_LEAD_LINK_TYPES``) whose own
+       explicit PO number(s) (from ``po_number``/``po_reference`` fields or ``PO #...``
+       in label/name) contradict EVERY PO number/alias on the target ``PurchaseOrder``.
+       Multi-PO documents (e.g. ``"PO4544 / PO4727"``) are preserved whenever any stated
+       number matches any target PO alias.
+    3. SO-targeted document/mention ``lead`` links (``SO_LEAD_LINK_TYPES``) whose own
+       explicit ``OR``/``SO`` number(s) contradict the target ``SalesOrder``.
+    4. ``CertificateOfAnalysis.for_receipt_line`` ``lead`` links whose stated ``lot``
+       contradicts the target ``ReceiptLine``'s ``supplier_lot_number``.
+
+    Never blocks ``verified``, ``reviewed``, or ``corroborated`` links.
+    """
+    if str(tier or "").strip().lower() != "lead":
+        return False
+    lt = str(link_type or "").strip()
+    o_type = str(other_type or "").strip()
+    if not o_type and "." in lt:
+        o_type = lt.split(".", 1)[0]
+    o_fields = other_fields if isinstance(other_fields, Mapping) else {}
+    r_fields = record_fields if isinstance(record_fields, Mapping) else {}
+
+    # 1. ContainerMember system/config/code/markdown artifacts
+    if o_type == "ContainerMember":
+        fname = str(o_fields.get("name") or "").strip() or str(other_label or "").strip()
+        fpath = str(o_fields.get("path") or "").strip() or None
+        if fname:
+            base = posixpath.basename(fname)
+            ext = base.rsplit(".", 1)[-1].lower() if "." in base.strip(".") else ""
+            if ext in _CONTAINER_SYSTEM_EXTS or is_system_artifact(fname, fpath):
+                return True
+        elif fpath and is_system_artifact("", fpath):
+            return True
+
+    # 2. PO-targeted document/mention lead links
+    if lt in PO_LEAD_LINK_TYPES:
+        po_field_raw = (
+            str(o_fields.get("po_number") or "").strip()
+            or str(o_fields.get("po_reference") or "").strip()
+        )
+        if po_field_raw:
+            doc_keys = {k for n in _PO_FIELD_NUM.findall(po_field_raw) for k in [_digits_key(n)] if k}
+        else:
+            name_text = f"{other_label or ''} {o_fields.get('name') or ''}"
+            doc_keys = {k for n in _PO_NAME_NUM.findall(name_text) for k in [_digits_key(n)] if k}
+        if doc_keys:
+            candidates: list[Any] = [record_label]
+            for col in _PO_TARGET_COLS:
+                candidates.append(r_fields.get(col))
+            po_keys = {k for raw in candidates for k in [_digits_key(raw)] if k}
+            if po_keys and not (doc_keys & po_keys):
+                return True
+
+    # 3. SO-targeted document/mention lead links
+    if lt in SO_LEAD_LINK_TYPES:
+        so_field_raw = str(o_fields.get("order_number") or "").strip()
+        name_text = f"{other_label or ''} {o_fields.get('name') or ''}"
+        doc_so_keys = {
+            k for n in _SO_NAME_NUM.findall(name_text) for k in [_digits_key(n)] if k
+        }
+        if so_field_raw:
+            doc_so_keys |= {
+                k for n in re.findall(r"0*([0-9]{4,})", so_field_raw) for k in [_digits_key(n)] if k
+            }
+        if doc_so_keys:
+            so_candidates = [record_label, r_fields.get("order_number")]
+            tgt_so_keys = {
+                k for raw in so_candidates
+                for n in re.findall(r"0*([0-9]{4,})", str(raw or ""))
+                for k in [_digits_key(n)] if k
+            }
+            if tgt_so_keys and not (doc_so_keys & tgt_so_keys):
+                return True
+
+    # 4. COA-to-ReceiptLine lot contradiction
+    if lt == "CertificateOfAnalysis.for_receipt_line":
+        coa_lot = _alnum_key(o_fields.get("lot"))
+        sup_lot = _alnum_key(r_fields.get("supplier_lot_number"))
+        if coa_lot and sup_lot and coa_lot != sup_lot:
+            return True
+
+    return False
+
+
 def contradictory_lead_po_link(
     link_type: Any,
     tier: Any,
     other_label: Any,
     record_label: Any,
     record_fields: Optional[Mapping[str, Any]] = None,
+    *,
+    other_type: Any = None,
+    other_fields: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """True when an uncorroborated ``lead`` ``CustomerPoDocument.for_purchase_order`` link
-    attaches a customer PO document whose own PO number contradicts every PO number on the
-    target ``PurchaseOrder`` (e.g. ``CustomerPoDocument PO30009804`` linked to
-    ``PurchaseOrder PO236`` via an accidental 3-digit substring match)."""
-    if str(tier or "").strip().lower() != "lead":
-        return False
-    if str(link_type or "").strip() != "CustomerPoDocument.for_purchase_order":
-        return False
-    doc_nums = [_digits_key(n) for n in _PO_NAME_NUM.findall(str(other_label or ""))]
-    doc_keys = {k for k in doc_nums if k}
-    if not doc_keys:
-        return False
-    candidates: list[Any] = [record_label]
-    if isinstance(record_fields, Mapping):
-        for col in ("po_number", "fm_po_number", "sage_po_number", "supplier_po_number"):
-            candidates.append(record_fields.get(col))
-    po_keys = {k for raw in candidates for k in [_digits_key(raw)] if k}
-    if not po_keys:
-        return False
-    return not bool(doc_keys & po_keys)
+    """Backwards-compatible alias for :func:`contradictory_lead_record_link`."""
+    return contradictory_lead_record_link(
+        link_type,
+        tier,
+        other_label,
+        record_label,
+        record_fields,
+        other_type=other_type,
+        other_fields=other_fields,
+    )
+
+
+def contradictory_lead_link_sql(link_alias: str, from_alias: str, to_alias: str) -> str:
+    """PostgreSQL boolean expression matching :func:`contradictory_lead_record_link` for
+    ``generic_records._link_insert`` and ``record_pages._insert``. Never matches links
+    outside ``tier = 'lead'`` and preserves multi-PO documents whenever ANY stated PO
+    number matches ANY PO number/alias on the target record."""
+    l, f, t = link_alias, from_alias, to_alias
+    po_types = ", ".join(f"'{x}'" for x in sorted(PO_LEAD_LINK_TYPES))
+    so_types = ", ".join(f"'{x}'" for x in sorted(SO_LEAD_LINK_TYPES))
+    sys_ext_sql = _CONTAINER_SYSTEM_EXT_SQL.replace("'", "''")
+    sys_path_sql = _CONTAINER_SYSTEM_PATH_SQL.replace("'", "''")
+
+    sys_member = (
+        f"({f}.type = 'ContainerMember' AND ("
+        f"lower(COALESCE(NULLIF(btrim({f}.fields->>'name'), ''), {f}.label, '')) ~ '{sys_ext_sql}' "
+        f"OR lower(COALESCE({f}.fields->>'path', '')) ~ '{sys_path_sql}'"
+        f"))"
+    )
+
+    po_field = (
+        f"COALESCE(NULLIF(btrim({f}.fields->>'po_number'), ''), "
+        f"NULLIF(btrim({f}.fields->>'po_reference'), ''))"
+    )
+    po_name = f"(COALESCE({f}.label, '') || ' ' || COALESCE({f}.fields->>'name', ''))"
+    po_doc_nums = (
+        f"(CASE WHEN {po_field} IS NOT NULL THEN "
+        f"ARRAY(SELECT m[1] FROM regexp_matches({po_field}, '(?:^|[^0-9])0*([0-9]{{2,}})(?=[^0-9]|$)', 'g') m) "
+        f"ELSE "
+        f"ARRAY(SELECT m[1] FROM regexp_matches({po_name}, '(?i)\\m(?:PO|Purchase\\s+Order)\\s*#?\\s*(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})\\M', 'g') m) "
+        f"END)"
+    )
+    po_tgt_nums = (
+        "ARRAY_REMOVE(ARRAY["
+        f"substring(COALESCE({t}.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'supplier_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'bc_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})'), "
+        f"substring(COALESCE({t}.fields->>'portal_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{{2,}})')"
+        "], NULL)"
+    )
+    po_mismatch = (
+        f"({l}.link_type IN ({po_types}) "
+        f"AND cardinality({po_doc_nums}) > 0 "
+        f"AND cardinality({po_tgt_nums}) > 0 "
+        f"AND NOT ({po_doc_nums} && {po_tgt_nums}))"
+    )
+
+    so_doc_nums = (
+        f"(ARRAY(SELECT m[1] FROM regexp_matches({po_name}, '(?i)\\m(?:OR[#-]?|SO\\s*[#-]?\\s*)0*([0-9]{{4,}})\\M', 'g') m) "
+        f"|| ARRAY(SELECT m[1] FROM regexp_matches(COALESCE({f}.fields->>'order_number', ''), '0*([0-9]{{4,}})', 'g') m))"
+    )
+    so_tgt_nums = (
+        "ARRAY_REMOVE(ARRAY["
+        f"substring(COALESCE({t}.fields->>'order_number', '') FROM '(?i)0*([0-9]{{4,}})'), "
+        f"substring(COALESCE({t}.label, '') FROM '(?i)0*([0-9]{{4,}})')"
+        "], NULL)"
+    )
+    so_mismatch = (
+        f"({l}.link_type IN ({so_types}) "
+        f"AND cardinality({so_doc_nums}) > 0 "
+        f"AND cardinality({so_tgt_nums}) > 0 "
+        f"AND NOT ({so_doc_nums} && {so_tgt_nums}))"
+    )
+
+    coa_lot_mismatch = (
+        f"({l}.link_type = 'CertificateOfAnalysis.for_receipt_line' "
+        f"AND NULLIF(regexp_replace(COALESCE({f}.fields->>'lot', ''), '[^a-zA-Z0-9]', '', 'g'), '') IS NOT NULL "
+        f"AND NULLIF(regexp_replace(COALESCE({t}.fields->>'supplier_lot_number', ''), '[^a-zA-Z0-9]', '', 'g'), '') IS NOT NULL "
+        f"AND lower(regexp_replace({f}.fields->>'lot', '[^a-zA-Z0-9]', '', 'g')) "
+        f"<> lower(regexp_replace({t}.fields->>'supplier_lot_number', '[^a-zA-Z0-9]', '', 'g')))"
+    )
+
+    return f"({l}.tier = 'lead' AND ({sys_member} OR {po_mismatch} OR {so_mismatch} OR {coa_lot_mismatch}))"
 
 
 def _digits_key(raw: Any) -> Optional[str]:

@@ -372,9 +372,43 @@ def reports() -> dict[str, dict[str, Any]]:
             and not r.get("rollup")}
 
 
-def listing(full: bool = False) -> dict[str, Any]:
+def _short_def(text: str, limit: int = 120) -> str:
+    """Compact one-line summary of a measure/report definition so ``plx.sql {"measure": true}``
+    stays well inside the MCP client response limit even after output-firewall wrapping."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    cut = s.rfind(" ", 0, limit - 1)
+    return s[:cut if cut > 20 else limit - 1].rstrip(" ,;:-") + "…"
+
+
+def listing(full: bool = False, *, compact: bool = False) -> dict[str, Any]:
     """The whole catalogue as plx.sql {"measure": true} returns it (definitions only); the
-    reports for full readers only when ``full``."""
+    reports for full readers only when ``full``.
+
+    When ``compact=True`` (used by ``plx.sql {"measure": true}`` so the tool response stays
+    comfortably under the MCP client shown-chars limit after output-firewall wrapping),
+    returns a compact index with short definitions; full definitions and SQL are returned
+    when running ``plx.sql {"measure": "<id>"}``."""
+    if compact:
+        return {
+            "measures": [{"id": m["id"], "name": m["name"], "owner": m["owner"],
+                          "definition": _short_def(m["definition"], 100),
+                          **({"synonyms": synonyms_of(m)} if synonyms_of(m) else {}),
+                          "unit": m["unit"], "source": m["view"],
+                          **({"by": list(m["dimensions"])
+                              + (list(TIME_DIMENSIONS) if m["date"] else [])}
+                             if (m["dimensions"] or m["date"]) else {}),
+                          **({"denominator": m["denominator"]} if m.get("denominator") else {})}
+                         for m in measures().values()],
+            "reports": [{"id": r["id"], "name": r["title"],
+                         "definition": _short_def(r.get("about", ""), 80),
+                         "owner": r.get("group", "")}
+                        for r in reports().values()
+                        if full or r.get("scope") == "everyone"],
+            "use": ('plx.sql {"measure":"<id>"} runs one (returns full definition + rows); '
+                    'optional: "by", "days", "period" (' + PERIOD_FORMS + '), "compare": true, "against".'),
+        }
     return {
         "measures": [{"id": m["id"], "name": m["name"], "definition": m["definition"],
                       **({"synonyms": synonyms_of(m)} if synonyms_of(m) else {}),

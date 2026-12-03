@@ -1681,8 +1681,20 @@
       },
       "AnswerStateCard": {
         "additionalProperties": false,
-        "description": "A live card the answer's Cards view shows, read again as the person when opened: a\npurchase order's lifecycle (``ref``: the number the answer read) or a production section\n(``section``: runs, qc_holds, orders_at_risk, inbound) the answer's session read.",
+        "description": "A live card the answer's Cards view shows, read again as the person when opened: a\npurchase order's lifecycle (``ref``: the number the answer read, optionally keyed by\ncanonical ``handle``, ``supplier``, and ``system`` so an excluded/pilot PO never falls\nback to another party's PO) or a production section (``section``: runs, qc_holds,\norders_at_risk, inbound) the answer's session read.",
         "properties": {
+          "handle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Handle"
+          },
           "kind": {
             "enum": [
               "po_lifecycle",
@@ -1720,6 +1732,30 @@
             ],
             "default": null,
             "title": "Section"
+          },
+          "supplier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Supplier"
+          },
+          "system": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "System"
           }
         },
         "required": [
@@ -3575,6 +3611,183 @@
           "conversation_id"
         ],
         "title": "AskRunStop",
+        "type": "object"
+      },
+      "AskSharedChat": {
+        "additionalProperties": false,
+        "description": "An Ask conversation a colleague shared with you.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_at": {
+            "title": "Last At",
+            "type": "string"
+          },
+          "named": {
+            "default": false,
+            "title": "Named",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "owner_name": {
+            "title": "Owner Name",
+            "type": "string"
+          },
+          "questions": {
+            "title": "Questions",
+            "type": "integer"
+          },
+          "shared_at": {
+            "title": "Shared At",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "conversation_id",
+          "title",
+          "questions",
+          "last_at",
+          "owner_name",
+          "shared_at"
+        ],
+        "title": "AskSharedChat",
+        "type": "object"
+      },
+      "AskSharedChats": {
+        "additionalProperties": false,
+        "description": "Ask conversations colleagues have shared with you.",
+        "properties": {
+          "available": {
+            "default": true,
+            "title": "Available",
+            "type": "boolean"
+          },
+          "chats": {
+            "items": {
+              "$ref": "#/components/schemas/AskSharedChat"
+            },
+            "title": "Chats",
+            "type": "array"
+          }
+        },
+        "title": "AskSharedChats",
+        "type": "object"
+      },
+      "AskThreadShare": {
+        "additionalProperties": false,
+        "description": "One active colleague share of an Ask conversation.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "recipient_email": {
+            "default": "",
+            "title": "Recipient Email",
+            "type": "string"
+          },
+          "recipient_key": {
+            "title": "Recipient Key",
+            "type": "string"
+          },
+          "recipient_name": {
+            "title": "Recipient Name",
+            "type": "string"
+          },
+          "shared_at": {
+            "title": "Shared At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "conversation_id",
+          "recipient_key",
+          "recipient_name",
+          "shared_at"
+        ],
+        "title": "AskThreadShare",
+        "type": "object"
+      },
+      "AskThreadShareRequest": {
+        "additionalProperties": false,
+        "description": "Share one of your own Ask conversations with a cleared colleague.",
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "to": {
+            "description": "Colleague key from /api/autopilot/colleagues.",
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "title": "AskThreadShareRequest",
+        "type": "object"
+      },
+      "AskThreadShares": {
+        "additionalProperties": false,
+        "description": "Active shares on one of your Ask conversations.",
+        "properties": {
+          "shares": {
+            "items": {
+              "$ref": "#/components/schemas/AskThreadShare"
+            },
+            "title": "Shares",
+            "type": "array"
+          }
+        },
+        "title": "AskThreadShares",
         "type": "object"
       },
       "AskUpload": {
@@ -13662,6 +13875,18 @@
         "additionalProperties": false,
         "description": "One exact original item (email, Teams message, SharePoint file, calendar event,\nERP record, or web page) read during an Ask session, with both an in-app viewer link\nand a direct link to open the original in its source system when available.",
         "properties": {
+          "copy_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plain label shown when opens_copy is True (e.g. 'Opens copy').",
+            "title": "Copy Label"
+          },
           "excerpt": {
             "anyOf": [
               {
@@ -13735,6 +13960,11 @@
           "opened": {
             "description": "True when the session opened and read this item directly.",
             "title": "Opened",
+            "type": "boolean"
+          },
+          "opens_copy": {
+            "description": "True when no direct native external URL exists and opening this item shows the captured Workbench copy.",
+            "title": "Opens Copy",
             "type": "boolean"
           },
           "system": {
@@ -26669,6 +26899,28 @@
       },
       "ProjectLinkedRecord": {
         "properties": {
+          "external_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Label"
+          },
+          "external_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Url"
+          },
           "handle": {
             "default": "",
             "title": "Handle",
@@ -27337,6 +27589,28 @@
               }
             ],
             "title": "At"
+          },
+          "external_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Label"
+          },
+          "external_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Url"
           },
           "handle": {
             "default": "",
@@ -31959,6 +32233,37 @@
         "title": "ScheduleThroughput",
         "type": "object"
       },
+      "SharedByInfo": {
+        "additionalProperties": false,
+        "description": "Who shared this Ask thread with you.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "shared_at": {
+            "title": "Shared At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "shared_at"
+        ],
+        "title": "SharedByInfo",
+        "type": "object"
+      },
       "Sidebar": {
         "additionalProperties": false,
         "description": "The sidebar's numbers on every page, small and kept per reader (never Home's lists):\nhow many late purchase orders this reader may see and the suppliers with the most.",
@@ -32579,6 +32884,18 @@
             "title": "Changed Since",
             "type": "boolean"
           },
+          "copy_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plain copy badge shown when opens_copy is True (e.g. 'Opens copy').",
+            "title": "Copy Label"
+          },
           "copy_note": {
             "anyOf": [
               {
@@ -32588,7 +32905,7 @@
                 "type": "null"
               }
             ],
-            "description": "A message in another person's mailbox the reader holds no copy of: it is shown as the copy captured from that mailbox, and when (no Outlook link is offered).",
+            "description": "Plain explanation when this source opens as a captured Workbench copy with no direct external original link.",
             "title": "Copy Note"
           },
           "external_label": {
@@ -32655,6 +32972,11 @@
               }
             ],
             "title": "Next Offset"
+          },
+          "opens_copy": {
+            "description": "True when no native external original link is available and this view shows a captured copy.",
+            "title": "Opens Copy",
+            "type": "boolean"
           },
           "query": {
             "anyOf": [
@@ -32744,6 +33066,80 @@
           "sources"
         ],
         "title": "SourcesEvent",
+        "type": "object"
+      },
+      "SpreadsheetPreview": {
+        "additionalProperties": false,
+        "description": "Parsed multi-tab preview of an Excel or CSV file made for you.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sheets": {
+            "items": {
+              "$ref": "#/components/schemas/SpreadsheetPreviewSheet"
+            },
+            "title": "Sheets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "SpreadsheetPreview",
+        "type": "object"
+      },
+      "SpreadsheetPreviewSheet": {
+        "additionalProperties": false,
+        "description": "One parsed worksheet of a spreadsheet made for you.",
+        "properties": {
+          "headers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "subtitle": {
+            "default": "",
+            "title": "Subtitle",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "total_rows": {
+            "default": 0,
+            "title": "Total Rows",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "SpreadsheetPreviewSheet",
         "type": "object"
       },
       "StatementEdit": {
@@ -37586,6 +37982,16 @@
           "resume": {
             "$ref": "#/components/schemas/WorkLogResume"
           },
+          "shared_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SharedByInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "thread": {
             "title": "Thread",
             "type": "string"
@@ -39131,6 +39537,224 @@
         ]
       }
     },
+    "/api/ask/chats/{conversation_id}/share": {
+      "post": {
+        "description": "Share one of your own Ask conversations with a colleague (ACL-checked on every read).",
+        "operationId": "ask_chat_share_api_ask_chats__conversation_id__share_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskThreadShareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskThreadShares"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Ask Chat Share",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
+    "/api/ask/chats/{conversation_id}/share/{recipient_key}": {
+      "delete": {
+        "description": "Revoke a colleague's access to one of your shared Ask conversations.",
+        "operationId": "ask_chat_share_revoke_api_ask_chats__conversation_id__share__recipient_key__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "recipient_key",
+            "required": true,
+            "schema": {
+              "title": "Recipient Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskThreadShares"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ask Chat Share Revoke",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
+    "/api/ask/chats/{conversation_id}/shares": {
+      "get": {
+        "description": "Active shares you created for one of your own Ask conversations.",
+        "operationId": "ask_chat_shares_list_api_ask_chats__conversation_id__shares_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskThreadShares"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ask Chat Shares List",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
     "/api/ask/files": {
       "post": {
         "description": "Send one file to attach to a question: the request body IS the file (any size),\nwritten to disk as it arrives, held for the person until they remove it (or a week).\nThe answer is its id, which ``/api/ask`` names in ``attachments``.",
@@ -39483,6 +40107,62 @@
           }
         },
         "summary": "Ask Run Stream",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
+    "/api/ask/shared": {
+      "get": {
+        "description": "Ask conversations colleagues have shared with you (revoked and excluded hidden).",
+        "operationId": "ask_shared_chats_api_ask_shared_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskSharedChats"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ask Shared Chats",
         "tags": [
           "ask"
         ]
@@ -47352,6 +48032,69 @@
         ]
       }
     },
+    "/api/instruct/files/{file_id}/preview": {
+      "get": {
+        "description": "Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you.",
+        "operationId": "instruct_file_preview_api_instruct_files__file_id__preview_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpreadsheetPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Instruct File Preview",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
     "/api/instruct/uploads/{upload_id}": {
       "get": {
         "description": "A document's upload to SharePoint: before and after, re-checked as you now.",
@@ -49464,7 +50207,7 @@
     },
     "/api/po/lifecycle": {
       "get": {
-        "description": "Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage\nnumber): each step recorded, found in its mail (the exact words, opening the\noriginal) or missing, and the changes the mail supports.",
+        "description": "Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage\nnumber): each step recorded, found in its mail (the exact words, opening the\noriginal) or missing, and the changes the mail supports. Optional ``handle``,\n``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).",
         "operationId": "po_lifecycle_api_po_lifecycle_get",
         "parameters": [
           {
@@ -49476,6 +50219,60 @@
               "minLength": 1,
               "title": "Po",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "handle",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Handle"
+            }
+          },
+          {
+            "in": "query",
+            "name": "supplier",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Supplier"
+            }
+          },
+          {
+            "in": "query",
+            "name": "system",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "System"
             }
           }
         ],
@@ -54250,7 +55047,7 @@
     },
     "/api/work-log/threads/{thread}": {
       "get": {
-        "description": "One of your threads with what continuing it reopens: an Ask session's turns as\nyou saw them, an autopilot item, a card, a write; and your other work on its\nrecords.",
+        "description": "One of your threads (or an Ask thread shared with you, filtered through your\nown access) with what continuing it reopens.",
         "operationId": "work_log_thread_api_work_log_threads__thread__get",
         "parameters": [
           {

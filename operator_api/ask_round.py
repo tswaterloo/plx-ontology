@@ -87,20 +87,40 @@ def patched_answer(first: Any, again: Any, patched: Sequence[Any], written: str)
 
 
 COVER_REPAIR_SECONDS_ENV = "PLX_ASK_COVER_REPAIR_SECONDS"
-COVER_REPAIR_SECONDS = 45.0
+COVER_REPAIR_SECONDS = 20.0
+REWRITE_REPAIR_SECONDS_ENV = "PLX_ASK_REWRITE_REPAIR_SECONDS"
+REWRITE_REPAIR_SECONDS = 25.0
+PATCH_REPAIR_SECONDS_ENV = "PLX_ASK_PATCH_REPAIR_SECONDS"
+PATCH_REPAIR_SECONDS = 15.0
+
+
+def _bounded_seconds(env_name: str, default: float,
+                     environ: Mapping[str, str] = os.environ) -> float:
+    raw = str(environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
 
 
 def cover_repair_seconds(environ: Mapping[str, str] = os.environ) -> float:
-    """Hard latency bound for a single ``ask_cover`` repair turn (default 45 s).
+    """Hard latency bound for a single ``ask_cover`` repair turn (default 20 s).
     A repair turn that exceeds this keeps the already-complete answer and charts."""
-    raw = str(environ.get(COVER_REPAIR_SECONDS_ENV) or "").strip()
-    if not raw:
-        return COVER_REPAIR_SECONDS
-    try:
-        val = float(raw)
-        return val if val > 0 else COVER_REPAIR_SECONDS
-    except ValueError:
-        return COVER_REPAIR_SECONDS
+    return _bounded_seconds(COVER_REPAIR_SECONDS_ENV, COVER_REPAIR_SECONDS, environ)
+
+
+def rewrite_repair_seconds(environ: Mapping[str, str] = os.environ) -> float:
+    """Hard latency bound for a whole-answer ``figure_repair`` / ``Rewrite`` turn
+    (default 25 s) so a repair can never add a 50+ s stall to an answer."""
+    return _bounded_seconds(REWRITE_REPAIR_SECONDS_ENV, REWRITE_REPAIR_SECONDS, environ)
+
+
+def patch_repair_seconds(environ: Mapping[str, str] = os.environ) -> float:
+    """Hard latency bound for a host ``sentence_patch`` turn (default 15 s)."""
+    return _bounded_seconds(PATCH_REPAIR_SECONDS_ENV, PATCH_REPAIR_SECONDS, environ)
 
 
 class _CancelOr:
@@ -153,6 +173,16 @@ def patched_cover(first: Any, again: Any, patched: Sequence[Any], written: str) 
     for n, val in sorted(parsed.items()):
         if ask_cover.meta_framing(val):
             continue
+        # Never allow a cover patch to silently delete a valid grounded numeric sentence
+        # (e.g. balance reconciliation or totals on Kind A/C); allow drop for Kind B/D
+        # contradictions/wrong-party attributions or sentences holding untraced figures.
+        if val.strip().lower().rstrip(".") == ask_patch.DROP and 1 <= n <= len(patched):
+            p_item = patched[n - 1]
+            p_kinds = set(getattr(p_item, "kinds", ()) or ())
+            if (any(ch.isdigit() for ch in p_item.sentence)
+                    and not (p_kinds & {"B", "D"})
+                    and not ask_refs.render(p_item.sentence, events).untraced):
+                continue
         if ask_refs.print_refs(val, events)[1]:
             rejected_lines += 1
             continue
@@ -171,7 +201,8 @@ def patched_cover(first: Any, again: Any, patched: Sequence[Any], written: str) 
                                   "stood": len(patched), "unanswered": 0,
                                   "rejected_bad_refs": len(bad_refs), "changes": []}})
     status = ("patched" if (done.replaced or done.dropped)
-              else ("rejected_bad_refs" if rejected_lines else "stands"))
+              else ("rejected_bad_refs" if rejected_lines
+                    else ("rejected_structure" if done.rejected else "stands")))
     return replace(first, events=events, final_text=text,
                    usage={**first.usage, **cost.joined(first.usage, again.usage),
                           "cover_repair": status,
@@ -181,6 +212,7 @@ def patched_cover(first: Any, again: Any, patched: Sequence[Any], written: str) 
                               "dropped": done.dropped, "stood": done.stood,
                               "unanswered": len(done.kept),
                               **({"rejected_bad_refs": rejected_lines} if rejected_lines else {}),
+                              **({"rejected_structure": done.rejected} if done.rejected else {}),
                               "changes": done.changes}})
 
 
@@ -289,70 +321,17 @@ def _going(session: Any, ran: Any, cancel: Optional[threading.Event], errored: b
             and not (cancel is not None and cancel.is_set()))
 
 
-def _rewrite(ran: Any, session: Any, again: Any, cancel: Optional[threading.Event]) -> Any:
-    """The host's whole-answer turn (``replaced``) or chart turn (``redone``); a rewrite
-    that opens as a revision is asked once more for a standalone answer."""
-    from . import ask_cover
-    message, join = again if isinstance(again, tuple) else (again, redone)
-    started = time.monotonic()
-    try:
-        ran = join(ran, session.turn(message, lambda line: None, cancel))
-        if (join is replaced and session.alive and ran.usage.get("subtype") != "timeout"
-                and not (cancel is not None and cancel.is_set())
-                and ask_cover.meta_framing(str(ran.final_text or ""))):
-            ran = covered_retry(ran, session.turn(ask_cover.STANDALONE_RETRY,
-                                                  lambda line: None, cancel))
-    except Exception as err:  # noqa: BLE001 - never discard an already-written answer
-        if (cancel is not None and cancel.is_set()) or not str(ran.final_text or "").strip():
-            raise
-        LOG.warning(json.dumps({"ask_redo_failed": type(err).__name__}))
-        try:
-            ran.usage["figure_repair_error"] = type(err).__name__
-        except (AttributeError, TypeError):
-            pass
-    try:
-        ran.usage["rewrite_seconds"] = round(time.monotonic() - started, 1)
-        ran.usage["figure_repair_why"] = list(getattr(again, "why", None) or ["unsaid"])
-    except (AttributeError, TypeError):
-        pass
-    return ran
-
-
-def _patched(ran: Any, session: Any, patch: Patching, cancel: Optional[threading.Event]) -> Any:
-    """The host's sentence turn: no time limit, as that turn never had one; a failure
-    keeps the answer as written, said in the log."""
-    started = time.monotonic()
-    message, join = patch
-    try:
-        ran = join(ran, session.turn(message, lambda line: None, cancel))
-    except Exception as err:  # noqa: BLE001 - never discard an already-written answer
-        if (cancel is not None and cancel.is_set()) or not str(ran.final_text or "").strip():
-            raise
-        LOG.warning(json.dumps({"ask_redo_failed": type(err).__name__,
-                                "round": patch.origin}))
-        try:
-            ran.usage["figure_repair_error"] = type(err).__name__
-        except (AttributeError, TypeError):
-            pass
-    try:
-        ran.usage["patch_seconds"] = round(time.monotonic() - started, 1)
-    except (AttributeError, TypeError):
-        pass
-    return ran
-
-
-def _checked(ran: Any, session: Any, found: tuple, cancel: Optional[threading.Event]) -> Any:
-    """The check's own turn, bounded by ``cover_repair_seconds`` (a turn past it keeps the
-    complete answer, said as ``cover_repair: timeout``); a whole rewrite that opens as a
-    revision is asked once more for a standalone answer."""
-    from . import ask_cover
-    message, join = found
-    started = time.monotonic()
-    limit = cover_repair_seconds()
-    local = threading.Event()
+def _timed_turn(session: Any, message: str, cancel: Optional[threading.Event],
+                limit: float, local: threading.Event) -> Any:
+    """Run ``session.turn`` bounded by ``limit`` seconds; sets ``local`` and closes any
+    live process handle on timeout, guarded by ``done`` so a racing timer never kills a
+    just-completed turn."""
     either = _CancelOr(cancel, local)
+    done = threading.Event()
 
     def stop() -> None:
+        if done.is_set():
+            return
         local.set()
         proc = (getattr(session, "state", None) or {}).get("process")
         if proc is not None and hasattr(proc, "close"):
@@ -362,9 +341,114 @@ def _checked(ran: Any, session: Any, found: tuple, cancel: Optional[threading.Ev
     if timer is not None:
         timer.daemon = True
         timer.start()
+    try:
+        return session.turn(message, lambda line: None, either)
+    finally:
+        done.set()
+        if timer is not None:
+            timer.cancel()
+
+
+def _rewrite(ran: Any, session: Any, again: Any, cancel: Optional[threading.Event]) -> Any:
+    """The host's whole-answer turn (``replaced``) or chart turn (``redone``), bounded by
+    ``rewrite_repair_seconds`` so a repair can never stall an answer for 50+ s; a rewrite
+    that opens as a revision is asked once more for a standalone answer."""
+    from . import ask_cover
+    message, join = again if isinstance(again, tuple) else (again, redone)
+    started = time.monotonic()
+    limit = rewrite_repair_seconds()
+    local = threading.Event()
+    timed_out = False
+    try:
+        repaired = _timed_turn(session, message, cancel, limit, local)
+        if not local.is_set() and (repaired.usage or {}).get("subtype") != "timeout":
+            ran = join(ran, repaired)
+            if join is replaced:
+                cleaned, stripped_n = ask_cover.strip_planning_preamble(str(ran.final_text or ""))
+                if stripped_n:
+                    from dataclasses import replace as _dc_replace
+                    ran = _dc_replace(ran, final_text=cleaned,
+                                      usage={**ran.usage, "stripped_planning": stripped_n})
+            if (join is replaced and session.alive and ran.usage.get("subtype") != "timeout"
+                    and not (cancel is not None and cancel.is_set())
+                    and ask_cover.meta_framing(str(ran.final_text or ""))):
+                retry_local = threading.Event()
+                retry_res = _timed_turn(session, ask_cover.STANDALONE_RETRY,
+                                        cancel, min(limit, cover_repair_seconds()), retry_local)
+                if not retry_local.is_set() and (retry_res.usage or {}).get("subtype") != "timeout":
+                    ran = covered_retry(ran, retry_res)
+        else:
+            timed_out = True
+    except Exception as err:  # noqa: BLE001 - never discard an already-written answer
+        if (cancel is not None and cancel.is_set()) or not str(ran.final_text or "").strip():
+            raise
+        if local.is_set():
+            timed_out = True
+        else:
+            LOG.warning(json.dumps({"ask_redo_failed": type(err).__name__}))
+            try:
+                ran.usage["figure_repair_error"] = type(err).__name__
+            except (AttributeError, TypeError):
+                pass
+    try:
+        ran.usage["rewrite_seconds"] = round(time.monotonic() - started, 1)
+        ran.usage["figure_repair_why"] = list(getattr(again, "why", None) or ["unsaid"])
+        if timed_out:
+            ran.usage["figure_repair_timeout"] = True
+    except (AttributeError, TypeError):
+        pass
+    return ran
+
+
+def _patched(ran: Any, session: Any, patch: Patching, cancel: Optional[threading.Event]) -> Any:
+    """The host's sentence turn, bounded by ``patch_repair_seconds``; a timeout or failure
+    keeps the answer as written, said in the log."""
+    started = time.monotonic()
+    message, join = patch
+    limit = patch_repair_seconds()
+    local = threading.Event()
+    timed_out = False
+    try:
+        repaired = _timed_turn(session, message, cancel, limit, local)
+        if not local.is_set() and (repaired.usage or {}).get("subtype") != "timeout":
+            ran = join(ran, repaired)
+        else:
+            timed_out = True
+    except Exception as err:  # noqa: BLE001 - never discard an already-written answer
+        if (cancel is not None and cancel.is_set()) or not str(ran.final_text or "").strip():
+            raise
+        if local.is_set():
+            timed_out = True
+        else:
+            LOG.warning(json.dumps({"ask_redo_failed": type(err).__name__,
+                                    "round": patch.origin}))
+            try:
+                ran.usage["figure_repair_error"] = type(err).__name__
+            except (AttributeError, TypeError):
+                pass
+    try:
+        ran.usage["patch_seconds"] = round(time.monotonic() - started, 1)
+        if timed_out:
+            ran.usage["patch_timeout"] = True
+    except (AttributeError, TypeError):
+        pass
+    return ran
+
+
+def _checked(ran: Any, session: Any, found: tuple, cancel: Optional[threading.Event],
+             *, allow_retry: bool = True) -> Any:
+    """The check's own turn, bounded by ``cover_repair_seconds`` (a turn past it keeps the
+    complete answer, said as ``cover_repair: timeout``); a whole rewrite that opens as a
+    revision is stripped deterministically first, and asked at most once more for a standalone
+    answer only when ``allow_retry`` is True."""
+    from . import ask_cover
+    message, join = found
+    started = time.monotonic()
+    limit = cover_repair_seconds()
+    local = threading.Event()
     repaired = None
     try:
-        repaired = session.turn(message, lambda line: None, either)
+        repaired = _timed_turn(session, message, cancel, limit, local)
     except Exception as err:  # noqa: BLE001 - repair failure keeps the answer
         if cancel is not None and cancel.is_set():
             raise
@@ -376,27 +460,51 @@ def _checked(ran: Any, session: Any, found: tuple, cancel: Optional[threading.Ev
             ran.usage["cover_repair_seconds"] = round(time.monotonic() - started, 1)
         except (AttributeError, TypeError):
             pass
-    finally:
-        if timer is not None:
-            timer.cancel()
     if repaired is None:
         return ran
+    from dataclasses import replace
+    pre_text = str(ran.final_text or "")
     ran = join(ran, repaired)
     try:
         ran.usage["cover_repair_seconds"] = round(time.monotonic() - started, 1)
     except (AttributeError, TypeError):
         pass
-    if (join is covered and session.alive and ran.usage.get("cover_repair") == "rewritten"
+    cand_text = str(ran.final_text or "")
+    is_whole_rewrite = (
+        (join is covered and ran.usage.get("cover_repair") == "rewritten")
+        or (join is rechecked and cand_text != pre_text)
+    )
+    if is_whole_rewrite and cand_text:
+        cleaned, stripped_n = ask_cover.strip_planning_preamble(cand_text)
+        if stripped_n:
+            ran = replace(ran, final_text=cleaned,
+                          usage={**ran.usage, "stripped_planning": stripped_n})
+            cand_text = cleaned
+    broken_rewrite = is_whole_rewrite and (
+        ask_cover.meta_framing(cand_text)
+        or ask_cover.is_truncated_fragment(pre_text, cand_text)
+    )
+    if (broken_rewrite and allow_retry and session.alive
             and ran.usage.get("subtype") != "timeout"
-            and not (cancel is not None and cancel.is_set())
-            and ask_cover.meta_framing(str(ran.final_text or ""))):
+            and not (cancel is not None and cancel.is_set())):
         try:
-            ran = covered_retry(ran, session.turn(ask_cover.STANDALONE_RETRY,
-                                                  lambda line: None, cancel))
+            retry_local = threading.Event()
+            retry_res = _timed_turn(session, ask_cover.STANDALONE_RETRY, cancel, limit, retry_local)
+            if not retry_local.is_set() and (retry_res.usage or {}).get("subtype") != "timeout":
+                ran = covered_retry(ran, retry_res)
         except Exception as err:  # noqa: BLE001 - keep the already-written answer
             if cancel is not None and cancel.is_set():
                 raise
             LOG.warning(json.dumps({"ask_cover_retry_failed": type(err).__name__}))
+    if broken_rewrite and pre_text:
+        final_text = str(ran.final_text or "")
+        still_broken = (
+            ask_cover.is_truncated_fragment(pre_text, final_text)
+            or (ask_cover.meta_framing(final_text) and not ask_cover.meta_framing(pre_text))
+        )
+        if still_broken:
+            ran = replace(ran, final_text=pre_text,
+                          usage={**ran.usage, "cover_repair": "rejected_fragment"})
     return ran
 
 
@@ -410,9 +518,14 @@ def _takes(check: Callable[..., Any], name: str) -> bool:
 def _check(check: Callable[..., Any], ran: Any, host: Any, **told: Any) -> Any:
     """``check(ran, host)``, told what it takes of ``told`` (``Checking.hook``'s ``known``:
     the figures the host's own patch sends back; ``fresh``: check again, the first check's
-    decision no longer holds); a check that fails keeps the answer, logged."""
+    decision no longer holds; ``send``: whether a repair turn may be returned); a check that
+    fails keeps the answer, logged."""
     try:
-        return check(ran, host, **{k: v for k, v in told.items() if v and _takes(check, k)})
+        kwargs = {
+            k: v for k, v in told.items()
+            if _takes(check, k) and (v if k != "send" else v is not None)
+        }
+        return check(ran, host, **kwargs)
     except Exception as err:  # noqa: BLE001 - checker failure keeps the answer
         LOG.warning(json.dumps({"ask_check_failed": type(err).__name__}))
         return None
@@ -443,8 +556,16 @@ def after(ran: Any, session: Any, *, redo: Optional[Callable[[Any], Any]] = None
     (``fresh``). A check that fails keeps the answer, said in the log
     (``ask_check_failed``)."""
     again = redo(ran) if redo is not None and _going(session, ran, cancel, errored) else None
+    rewrite_timed_out = False
+    did_rewrite = False
+    did_patch = False
     if again and not isinstance(again, Patching):
+        check_owner = getattr(check, "__self__", None)
+        if callable(getattr(check_owner, "prepare_after_rewrite", None)):
+            check_owner.prepare_after_rewrite()
         ran = _rewrite(ran, session, again, cancel)
+        rewrite_timed_out = bool((ran.usage or {}).get("figure_repair_timeout"))
+        did_rewrite = not rewrite_timed_out
         again = None
     checking = check is not None and _going(session, ran, cancel, errored)
     if isinstance(again, Patching):
@@ -458,27 +579,59 @@ def after(ran: Any, session: Any, *, redo: Optional[Callable[[Any], Any]] = None
             beside.start()
         first = ran
         ran = _patched(ran, session, again, cancel)
+        did_patch = True
         if beside is not None:
             # joined on a Stop too: its one call is bounded as it always was (``ask_cover``)
             beside.join()
+            # ``_check`` recorded parallel/speculative timing onto ``first.usage`` while
+            # ``_patched`` returned a new ``ran`` with a snapshot of ``first.usage`` taken
+            # before ``beside`` finished — merge those timing keys forward so they are never lost.
+            if isinstance(getattr(first, "usage", None), dict) and isinstance(getattr(ran, "usage", None), dict):
+                for _tk in ("check_wait_ms", "check_overlap_ms", "check_prewarm_ms",
+                            "check_speculative", "inspect_wait_ms"):
+                    if _tk in first.usage and _tk not in ran.usage:
+                        ran.usage[_tk] = first.usage[_tk]
         if cancel is not None and cancel.is_set():
             return ran
         found = got.get("found")
-        # a check that cannot be asked again (no ``fresh``) keeps its first word
+        # a check that cannot be asked again (no ``fresh``) keeps its first word;
+        # when ``left`` is non-empty, ``beside`` ran with ``known=again.figures`` hiding
+        # those untraced figures, so re-run ``fresh=True`` so standing untraced figures
+        # are never silently treated as clean. When ``left`` is empty (patch cleared
+        # everything), reuse ``beside`` with zero extra LLM call.
         left = _left(redo, ran, again.figures) \
             if checking and again.figures and _takes(check, "fresh") else []
         if left:
             LOG.info(json.dumps({"ask_round": "checked_again", "figures_left": len(left)}))
-            found = _check(check, ran, host, fresh=True) \
-                if session.alive and not errored else None
+            if session.alive and not errored:
+                found = _check(check, ran, host, fresh=True)
+            elif not errored:
+                # Patch timed out or session closed leaving figures standing: run read-only
+                # fresh check (send=False) so the invalidated beside verdict is never left stale.
+                _check(check, ran, host, fresh=True, send=False)
+                found = None
+            else:
+                found = None
         else:
             moved = getattr(found, "again_on", None)
             if found and callable(moved) \
                     and str(ran.final_text or "") != str(first.final_text or ""):
                 found = moved(ran)
+    elif checking:
+        found = _check(check, ran, host)
+    elif (rewrite_timed_out and check is not None and not errored
+          and (ran.usage or {}).get("subtype") != "timeout"
+          and not (cancel is not None and cancel.is_set())):
+        # Rewrite timed out and closed the session: still run read-only inspect + cover check.
+        _check(check, ran, host, send=False)
+        found = None
     else:
-        found = _check(check, ran, host) if checking else None
-    if found and bool(getattr(session, "alive", False)) and not errored \
-            and not (cancel is not None and cancel.is_set()):
-        ran = _checked(ran, session, found, cancel)
+        found = None
+    # Never stack a cover repair turn onto a session whose host patch already timed out or errored.
+    patch_degraded = bool((ran.usage or {}).get("patch_timeout")
+                          or (ran.usage or {}).get("figure_repair_error"))
+    if (found and not patch_degraded
+            and bool(getattr(session, "alive", False)) and not errored
+            and not (cancel is not None and cancel.is_set())):
+        ran = _checked(ran, session, found, cancel, allow_retry=(not did_rewrite and not did_patch))
     return ran

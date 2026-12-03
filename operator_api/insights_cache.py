@@ -54,6 +54,7 @@ FRESH_SECONDS = 300.0     # a kept answer is served this long under an unchanged
 ACTIVE_SECONDS = 3600.0   # a reader's tiles are kept warm this long after they last looked
 TICK_SECONDS = 60.0
 WORKERS = 3               # bounded background workers so live page reads are never starved
+URGENT_WORKERS = 3
 MOST_KEPT = 400
 MOST_READERS = 64
 # a kept answer under the same door stamp is served this long (read again behind it); the
@@ -408,6 +409,29 @@ class _PriorityPool:
             self._jobs.put((priority, self._seq, job))
             return True
 
+    def reclaim(self, fut: Future) -> Optional[_PoolJob]:
+        """Atomically remove an unclaimed job from this pool (marking it claimed here so a
+        background worker skips it) so an urgent pool can execute it immediately."""
+        with self._lock:
+            if self._closed:
+                return None
+            job = self._by_future.get(fut)
+            if job is None or job.claimed:
+                return None
+            job.claimed = True
+            self._by_future.pop(fut, None)
+            return job
+
+    def submit_existing(self, job: _PoolJob, *, priority: int = 0) -> None:
+        """Run a reclaimed ``_PoolJob`` (preserving its original ``Future``) on this pool."""
+        fresh = _PoolJob(job.fut, job.fn, job.args)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._seq += 1
+            self._by_future[fresh.fut] = fresh
+            self._jobs.put((priority, self._seq, fresh))
+
     def _loop(self) -> None:
         while True:
             _prio, _seq, job = self._jobs.get()
@@ -448,6 +472,7 @@ class Keeper:
                  pool: Optional[Any] = None) -> None:
         self.kept, self.read, self.clock = kept, read, clock
         self._pool = pool
+        self._urgent_pool: Optional[_PriorityPool] = None
         self._seen: "OrderedDict[tuple, tuple[Any, set[str], float]]" = OrderedDict()
         # the last background read of a (reader key, statement) that failed, until one succeeds:
         # a stored-only request says why nothing is stored instead of waiting for ever
@@ -483,10 +508,23 @@ class Keeper:
             return 2
         return 1
 
+    def _urgent(self) -> Optional[_PriorityPool]:
+        """Dedicated worker pool for live user-facing urgent tile requests (only when using
+        the default ``_PriorityPool``, never overriding test-injected custom pools)."""
+        pool = self.pool()
+        if not isinstance(pool, _PriorityPool):
+            return None
+        with self._lock:
+            if self._urgent_pool is None:
+                self._urgent_pool = _PriorityPool(max_workers=URGENT_WORKERS,
+                                                  thread_name_prefix="insights-urgent")
+            return self._urgent_pool
+
     def _submit(self, reader: Any, key: tuple, sql: str, *, urgent: bool = False) -> Optional[Future]:
         """Queue one read of (key, sql) unless one is queued or running already (None).
-        When ``urgent`` is requested for a tile already waiting in ``_PriorityPool``, promote
-        it to priority 0 so visible tiles jump ahead of background warm-up work."""
+        When ``urgent`` is requested, execute on the dedicated urgent pool (or reclaim an
+        unclaimed job queued behind slow background warm-ups onto the urgent pool) so fast
+        user-requested tiles return 200 immediately instead of waiting and returning 425."""
         slot = (key, sql)
         existing: Optional[Future] = None
         already = False
@@ -498,9 +536,19 @@ class Keeper:
                 self._pending.add(slot)
         if already:
             if urgent and existing is not None and isinstance(self._pool, _PriorityPool):
-                self._pool.promote(existing, priority=0)
+                reclaimed = self._pool.reclaim(existing)
+                upool = self._urgent() if reclaimed is not None else None
+                if reclaimed is not None and upool is not None:
+                    try:
+                        upool.submit_existing(reclaimed, priority=0)
+                    except RuntimeError:
+                        self._pool.submit_existing(reclaimed, priority=0)
+                else:
+                    self._pool.promote(existing, priority=0)
             return None
-        pool = self.pool()
+        pool = self._urgent() if urgent else None
+        if pool is None:
+            pool = self.pool()
         try:
             if isinstance(pool, _PriorityPool):
                 fut = pool.submit(self._quiet, reader, key, sql, priority=self._priority(sql, urgent))
@@ -543,10 +591,11 @@ class Keeper:
             return True
 
     def pool(self) -> Any:
-        if self._pool is None:
-            self._pool = _PriorityPool(max_workers=WORKERS,
-                                       thread_name_prefix="insights-ahead")
-        return self._pool
+        with self._lock:
+            if self._pool is None:
+                self._pool = _PriorityPool(max_workers=WORKERS,
+                                           thread_name_prefix="insights-ahead")
+            return self._pool
 
     def opened(self, reader: Any, sql: str) -> None:
         key = reader_key(reader)

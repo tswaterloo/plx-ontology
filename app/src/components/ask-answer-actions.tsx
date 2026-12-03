@@ -39,10 +39,16 @@ export function CopyMarkdownButton({
   answer,
   question,
   className,
+  label = "Copy Markdown",
+  copiedLabel = "Copied Markdown",
+  testId = "answer-copy-md",
 }: {
   answer: Partial<Answer>;
   question?: string | null;
   className: string;
+  label?: string;
+  copiedLabel?: string;
+  testId?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const md = answerToMarkdown(answer, question);
@@ -60,7 +66,7 @@ export function CopyMarkdownButton({
     <button
       type="button"
       onClick={() => void handleCopy()}
-      data-testid="answer-copy-md"
+      data-testid={testId}
       title="Copy clean Markdown of this answer and its tables"
       className={className}
     >
@@ -69,7 +75,72 @@ export function CopyMarkdownButton({
       ) : (
         <Copy className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
       )}
-      <span>{copied ? "Copied Markdown" : "Copy Markdown"}</span>
+      <span>{copied ? copiedLabel : label}</span>
+    </button>
+  );
+}
+
+function ShareLinkGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M9 17H7A5 5 0 0 1 7 7h2" />
+      <path d="M15 7h2a5 5 0 1 1 0 10h-2" />
+      <line x1="8" x2="16" y1="12" y2="12" />
+    </svg>
+  );
+}
+
+export function ShareAnswerButton({
+  conversationId,
+  answer,
+  question,
+  className,
+}: {
+  conversationId?: string | null;
+  answer: Partial<Answer>;
+  question?: string | null;
+  className: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleShare = async () => {
+    const cid = conversationId || answer.conversation_id;
+    const shareText =
+      cid && typeof window !== "undefined"
+        ? `${window.location.origin}/ask?c=${encodeURIComponent(cid)}`
+        : answerToMarkdown(answer, question);
+    if (!shareText) return;
+    const ok = await copyTextSafe(shareText);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleShare()}
+      data-testid="answer-share-btn"
+      title="Copy link to share this conversation"
+      className={className}
+    >
+      {copied ? (
+        <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+      ) : (
+        <ShareLinkGlyph className="size-3.5 shrink-0" />
+      )}
+      <span>{copied ? "Link copied" : "Share"}</span>
     </button>
   );
 }

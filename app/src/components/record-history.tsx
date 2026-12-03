@@ -7,7 +7,7 @@ import { getAsOf, getHistory, historyReadPath, peekFresh } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
 import type { HistoryEntry, RecordAsOf, RecordHistory as RecordHistoryData } from "@/lib/types";
-import { nodeHref } from "./link-explorer";
+import { nodeHref } from "@/lib/format";
 import { SectionTitle } from "./record/parts";
 
 function Values({ items }: { items: string[] }) {

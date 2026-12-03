@@ -999,3 +999,73 @@ class ReplayCeilingTest(unittest.TestCase):
         self.assertEqual(out3["status"], "resolved")
         self.assertEqual(seen_comms[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D")
         self.assertEqual(seen_read[-1], "calendar-event://mbx-1/AAMkXYZ%3D%3D@g1-7")
+
+
+class SourceTimeoutTest(unittest.TestCase):
+    """Wave 20F: a stalled SharePoint or original source returns cleanly within
+    ``SOURCE_TIMEOUT_SECONDS`` with ``timed_out_sources`` metadata and any fast leg's
+    partial results — never hanging for minutes."""
+
+    def test_hung_sharepoint_or_original_leg_returns_cleanly_within_budget(self):
+        import threading
+        import time as _t
+        from unittest import mock
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hung_docs(arguments):
+            release.wait(30)
+            return {"documents": [], "searched": {"sources": list(arguments.get("sources") or ())},
+                    "completeness": {"complete": True, "truncated": False}}
+
+        def fast_comms(arguments):
+            return {"documents": [{"citation": "graph-mail://m/1", "kind": "email",
+                                   "date": "2026-11-10"}],
+                    "searched": {"sources": ["graph_mail"]},
+                    "completeness": {"complete": True, "truncated": False}}
+
+        with mock.patch.object(s, "SOURCE_TIMEOUT_SECONDS", 0.15):
+            # 1. SharePoint + original hung while graph_mail is fast: partial results + timed_out_sources
+            t0 = _t.monotonic()
+            got = s.run(hung_docs, {"query": "batch spec",
+                                    "sources": ["graph_mail", "sharepoint", "original"]},
+                        call_comms=fast_comms)
+            dt = _t.monotonic() - t0
+            self.assertLess(dt, 1.5)
+            self.assertEqual([d["citation"] for d in got["documents"]], ["graph-mail://m/1"])
+            self.assertEqual(got.get("timed_out_sources"), ["sharepoint", "original"])
+            self.assertFalse(got["completeness"]["complete"])
+            self.assertEqual(got["completeness"]["reason"], "timeout")
+            self.assertTrue(any(g.get("reason") == "timeout" for g in got["gaps"]))
+
+            # 2. Sole source ["sharepoint", "original"] hung: returns cleanly, never hangs
+            t0 = _t.monotonic()
+            only_sp = s.run(hung_docs, {"query": "batch spec",
+                                        "sources": ["sharepoint", "original"]})
+            dt = _t.monotonic() - t0
+            self.assertLess(dt, 1.5)
+            self.assertEqual(only_sp["documents"], [])
+            self.assertEqual(only_sp.get("timed_out_sources"), ["sharepoint", "original"])
+            self.assertEqual(only_sp["completeness"]["reason"], "timeout")
+
+            # 3. Comms SharePoint leg hung while records leg is fast: records survive, sharepoint timed out
+            def hung_comms(arguments):
+                release.wait(30)
+                return {"documents": [], "searched": {"sources": ["sharepoint"]},
+                        "completeness": {"complete": True, "truncated": False}}
+
+            def fast_records(arguments):
+                return {"documents": [{"citation": "api://r/9", "kind": "record",
+                                       "date": "2026-11-12"}],
+                        "searched": {"sources": ["records"]},
+                        "completeness": {"complete": True, "truncated": False}}
+
+            t0 = _t.monotonic()
+            mixed = s.run(hung_docs, {"query": "batch spec",
+                                      "sources": ["sharepoint", "records"]},
+                          call_comms=hung_comms, call_records=fast_records)
+            dt = _t.monotonic() - t0
+            self.assertLess(dt, 1.5)
+            self.assertEqual([d["citation"] for d in mixed["documents"]], ["api://r/9"])
+            self.assertEqual(mixed.get("timed_out_sources"), ["sharepoint"])

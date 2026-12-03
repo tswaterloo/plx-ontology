@@ -145,7 +145,7 @@ describe("EvidenceList & Chain of Custody", () => {
     expect(link).toHaveAttribute("href", "https://contoso.sharepoint.com/sites/Ops/Acme_BOL_Nov2025.pdf");
   });
 
-  it("always renders Chain of Custody visibly on SimpleAnswer Brief view when evidence exists", () => {
+  it("renders compact Sources summary strip in Brief and switches to Evidence tab for full source rows", () => {
     const answer = {
       answer_id: "a-vis",
       question: "Where is PO100432?",
@@ -161,21 +161,63 @@ describe("EvidenceList & Chain of Custody", () => {
       conversation_id: "c-vis",
       latency_ms: 400,
       definitions: [],
-      evidence: SAMPLE_EVIDENCE,
+      evidence: [
+        ...SAMPLE_EVIDENCE,
+        // Duplicate handle to verify consistent deduplicated count across tab badge, Brief strip, and All N filter
+        { ...SAMPLE_EVIDENCE[0] },
+      ],
       cited: [],
     } as unknown as Answer;
 
     render(<SimpleAnswer answer={answer} streamed="" busy={false} />);
 
-    // Chain of Custody is immediately visible (never collapsed away behind <details>)
+    // Brief shows the compact summary strip (never dumping a full EvidenceList wall inline)
     const coc = screen.getByTestId("chain-of-custody");
     expect(coc).toBeInTheDocument();
-    expect(coc).toHaveTextContent("Chain of custody");
-    expect(within(coc).getAllByTestId("evidence-item")).toHaveLength(3);
-    expect(within(coc).getAllByTestId("evidence-source-badge")[0]).toHaveTextContent("Outlook");
-    expect(within(coc).getAllByTestId("evidence-open-external")[0]).toHaveTextContent("Open in Outlook");
-    expect(within(coc).getAllByTestId("evidence-open-external")[1]).toHaveTextContent("Open in SharePoint");
-    expect(within(coc).getAllByTestId("evidence-open-external")[2]).toHaveTextContent("Open in Business Central");
+    expect(coc).toHaveTextContent("3 sources");
+    expect(coc).toHaveTextContent("Outlook 1");
+    expect(coc).toHaveTextContent("SharePoint 1");
+    expect(coc).toHaveTextContent("Business Central 1");
+    expect(within(coc).queryAllByTestId("evidence-item")).toHaveLength(0);
+    // Evidence tab badge reports the exact same deduplicated count (3, not 4)
+    expect(screen.getByTestId("display-tab-evidence")).toHaveTextContent("3");
+
+    // Clicking "View all" switches cleanly to the Evidence tab showing all 3 deduplicated rows
+    fireEvent.click(screen.getByTestId("chain-of-custody-view-all"));
+    const evPanel = screen.getByTestId("display-panel-evidence");
+    expect(within(evPanel).getAllByTestId("evidence-item")).toHaveLength(3);
+    expect(within(evPanel).getAllByTestId("evidence-source-badge")[0]).toHaveTextContent("Outlook");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[0]).toHaveTextContent("Open in Outlook");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[1]).toHaveTextContent("Open in SharePoint");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[2]).toHaveTextContent("Open in Business Central");
+  });
+
+  it("replaces repeated Outlook captured-copy disclaimers with a compact Copy badge and one shared legend", () => {
+    const capturedItems: EvidenceItem[] = [1, 2, 3].map((n) => ({
+      handle: `graph-mail://mbx-other/M${n}@v1`,
+      system: "Email",
+      kind: "Email",
+      title: `Re: Shipment update ${n}`,
+      who: "Venessa",
+      when: "2026-11-01T14:00:00Z",
+      excerpt: null,
+      opened: false,
+      open_url: `/source?handle=graph-mail%3A%2F%2Fmbx-other%2FM${n}%40v1`,
+      external_url: null,
+      external_label: null,
+      no_link: "Copy from venessa@example.com's Outlook, captured 1 Nov 2026; not in your mailbox. It opens here as captured.",
+    }));
+
+    render(<EvidenceList items={capturedItems} />);
+
+    // Exactly ONE legend line instead of 3 repeated boilerplate paragraphs
+    expect(screen.getAllByTestId("evidence-copy-legend")).toHaveLength(1);
+    expect(screen.queryAllByTestId("evidence-no-link")).toHaveLength(0);
+    const copyBadges = screen.getAllByTestId("evidence-copy-badge");
+    expect(copyBadges).toHaveLength(3);
+    expect(copyBadges[0]).toHaveTextContent("Copy");
+    expect(copyBadges[0]).toHaveAttribute("title", expect.stringContaining("captured 1 Nov 2026"));
+    expect(screen.getAllByTestId("evidence-open-copy")[0]).toHaveTextContent("Open copy");
   });
 
   it("renders Portal external link, in-app record route View link, and attachment SourceDocument label", () => {

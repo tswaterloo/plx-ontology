@@ -631,6 +631,16 @@ class ScreensMixin:
                 except Exception:  # noqa: BLE001 - best-effort warm-up so sidebar badge is ready
                     pass
                 try:
+                    held_fn = getattr(self, "_held_good", None)
+                    has_suggestions = (
+                        callable(held_fn)
+                        and bool(held_fn((reader.key, reader.mode, ("suggestions",))))
+                    )
+                    if not has_suggestions and callable(getattr(self, "suggestions", None)):
+                        self.suggestions(reader)
+                except Exception:  # noqa: BLE001 - best-effort warm-up so sidebar badge is ready
+                    pass
+                try:
                     simple_ask.ready(self, reader)
                 except Exception:  # noqa: BLE001 - best-effort warm-up
                     pass
@@ -725,18 +735,47 @@ class ScreensMixin:
                                 for p in (pieces or ())
                             ):
                                 jobs_cnt += 1
-                # one rule with the app's Assist badge (shell.tsx liveAssist): jobs with a prepared,
-                # undecided piece plus replies and your-call items waiting in the inbox. Without the
-                # inbox warm the count is not known here (None): the app counts it the same way
+                # one rule with the app's Assist badge (shell.tsx / assist/page.tsx): jobs with
+                # a prepared, undecided piece, replies and your-call items waiting in the inbox,
+                # plus ready-to-send proactive suggestions when warm. Without the inbox warm
+                # the count is not known here (None): the app counts it the same way.
                 held_drafts = (held_fn((reader.key, reader.mode, ("assist_drafts", False, "mine")))
                                or held_fn((reader.key, reader.mode, ("assist_drafts", False))))
                 draft_items = (getattr(held_drafts[1], "items", None)
                                if held_drafts else None)
                 if jobs_cnt is not None and draft_items is not None:
+                    ready_sugs = 0
+                    held_sugs = held_fn((reader.key, reader.mode, ("suggestions",)))
+                    sug_items = (getattr(held_sugs[1], "items", None)
+                                 if held_sugs else None)
+                    for s in (sug_items or ()):
+                        ack = s.get("acknowledged") if isinstance(s, Mapping) else getattr(s, "acknowledged", False)
+                        if ack:
+                            continue
+                        draft = s.get("draft") if isinstance(s, Mapping) else getattr(s, "draft", None)
+                        if not draft:
+                            continue
+                        aud = draft.get("audience") if isinstance(draft, Mapping) else getattr(draft, "audience", None)
+                        if aud == "internal":
+                            ready_sugs += 1
+                            continue
+                        to = draft.get("to") if isinstance(draft, Mapping) else getattr(draft, "to", None)
+                        if isinstance(to, str) and "@" in to:
+                            ready_sugs += 1
+                        elif isinstance(to, (list, tuple)) and any(isinstance(x, str) and "@" in x for x in to):
+                            ready_sugs += 1
+                        elif isinstance(to, Mapping):
+                            addr = str(to.get("address") or "").strip()
+                            if "@" in addr:
+                                ready_sugs += 1
+                        elif to is not None:
+                            addr = str(getattr(to, "address", None) or "").strip()
+                            if "@" in addr:
+                                ready_sugs += 1
                     assist_ready = jobs_cnt + sum(
                         1 for it in draft_items
                         if (it.get("kind") if isinstance(it, Mapping) else getattr(it, "kind", None))
-                        in ("reply", "your_call"))
+                        in ("reply", "your_call")) + ready_sugs
             except Exception:  # noqa: BLE001
                 pass
         return home_decisions, assist_ready
@@ -1032,7 +1071,7 @@ class ScreensMixin:
             alerts = page_sql.alert_suggestion_items(self, reader, ps.KIND_OF_TYPE) \
                 if page_sql.alerts_on() else None
             return self.reads.run(
-                reader, lambda view: self._suggestions_cached(view, alerts),
+                reader, lambda view: self._suggestions_cached(view, alerts, reader=reader),
                 timeout=READ_TIMEOUT_SECONDS, priority=ENRICH_PRIORITY,
                 long=True)
 
@@ -1214,13 +1253,16 @@ class ScreensMixin:
             return self.source(reader, self._row_record(handle), text_offset)
         sv = self._source_view(reader, handle, text_offset)
         h = sv.handle or handle
-        if h.startswith("graph-mail://") or not sv.external_url:
+        if (
+            h.startswith(("graph-mail://", "teams-chat://", "teams-channel://"))
+            or not (sv.external_url and sv.external_url.startswith(("https://", "http://")))
+        ):
             from .card_evidence import link_reader
-            from .source_links import (_mail_mailbox, copy_note, mailbox_copies,
-                                       resolve_external_link)
+            from .source_links import (_mail_mailbox, copy_note, describe_source_link,
+                                       mailbox_copies, resolve_external_link)
 
-            # a message links through the reader's own copy only: a stored link of another
-            # mailbox's copy is dead for them, so it is replaced by the resolved one or dropped
+            # Mail links through the reader's own copy only; Teams links for conversation members
+            # only; any source without a verified external original URL plainly says it opens a copy.
             who = link_reader(self, reader)
             state = getattr(self, "state_dir", None)
             fields = sv.fields
@@ -1232,15 +1274,26 @@ class ScreensMixin:
                 fill_portal_ids(row, portal_ids_finder(self))
                 fields = row[0]["_fields"]
             ext_url, ext_label = resolve_external_link(h, fields=fields, state_dir=state, reader=who)
-            update: dict[str, Any] = {}
-            if ext_url or h.startswith("graph-mail://"):
-                update = {"external_url": ext_url, "external_label": ext_label}
-            if not ext_url and h.startswith("graph-mail://") and _mail_mailbox(h) not in who.mailboxes:
-                got = mailbox_copies([h], state_dir=state).get(h)
-                if got:
-                    update["copy_note"] = copy_note(*got)
-            if update:
-                sv = sv.model_copy(update=update)
+            copy_info = (
+                mailbox_copies([h], state_dir=state).get(h)
+                if not ext_url and h.startswith("graph-mail://") and _mail_mailbox(h) not in who.mailboxes
+                else None
+            )
+            honest = describe_source_link(
+                h, sv.system,
+                external_url=ext_url, external_label=ext_label,
+                reader=who, fields=fields, copy=copy_info,
+                no_link_override=copy_note(*copy_info) if copy_info else sv.copy_note,
+            )
+            update: dict[str, Any] = {
+                "external_url": honest["external_url"],
+                "external_label": honest["external_label"],
+                "opens_copy": honest["opens_copy"],
+                "copy_label": honest["copy_label"],
+            }
+            if honest["opens_copy"] and honest["no_link"]:
+                update["copy_note"] = honest["no_link"]
+            sv = sv.model_copy(update=update)
         return self._labelled(reader, sv, "/api/source")
 
     def mail_conversation(self, reader: Reader, handle: str) -> Optional[str]:
@@ -1281,12 +1334,14 @@ class ScreensMixin:
             timeout=READ_TIMEOUT_SECONDS), "/api/source/records")
 
     def _pg_calendar_source(self, reader: Reader, handle: str, text_offset: int) -> Optional[m.SourceView]:
-        """Read a ``calendar-event://`` source strictly through this reader's own Postgres
-        ``biz_person.meetings`` door (enforcing all reader audience, marks, and excluded-people
-        rules) when the capture-store handle lookup misses (e.g. versionless handle or newer
-        capture id)."""
+        """Read a ``calendar-event://`` or multi-VEVENT ``graph-mail://...#vevent=<12hex>``
+        source strictly through this reader's own Postgres ``biz_person.meetings`` door
+        (enforcing all reader audience, marks, and excluded-people rules)."""
+        from operating.pg.mail_calendar import is_mail_vevent_handle
         doors = getattr(self, "doors", None)
-        if doors is None or not isinstance(handle, str) or not handle.startswith("calendar-event://"):
+        is_vevent = is_mail_vevent_handle(handle)
+        if doors is None or not isinstance(handle, str) or not (
+                handle.startswith("calendar-event://") or is_vevent):
             return None
         held = doors.get(reader)
         if held is None and callable(getattr(doors, "decide_now", None)):
@@ -1303,13 +1358,22 @@ class ScreensMixin:
         base_hi = base + "A"
 
         def _read_row(conn: Any) -> Optional[dict[str, Any]]:
-            row = conn.execute(
-                f"SELECT subject, start_at, end_at, organizer, attendees, location, "
-                f"is_online, handle FROM {person_schema}.meetings "
-                "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
-                "ORDER BY (handle = %(h)s) DESC, start_at DESC NULLS LAST LIMIT 1",
-                {"h": handle, "b_at": base_at, "b_hi": base_hi},
-            ).fetchone()
+            if is_vevent:
+                # Multi-VEVENT handles share one email prefix: require exact handle match only
+                row = conn.execute(
+                    f"SELECT subject, start_at, end_at, organizer, attendees, location, "
+                    f"is_online, handle FROM {person_schema}.meetings "
+                    "WHERE handle = %(h)s LIMIT 1",
+                    {"h": handle},
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"SELECT subject, start_at, end_at, organizer, attendees, location, "
+                    f"is_online, handle FROM {person_schema}.meetings "
+                    "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
+                    "ORDER BY (handle = %(h)s) DESC, start_at DESC NULLS LAST LIMIT 1",
+                    {"h": handle, "b_at": base_at, "b_hi": base_hi},
+                ).fetchone()
             if row is None:
                 return None
             return {
@@ -1524,15 +1588,19 @@ class ScreensMixin:
                 ("api://", "bc://")):
             return None
         held = doors.get(reader)
+        if held is None and callable(getattr(doors, "record_door_now", None)):
+            held = doors.record_door_now(reader)
         if held is None and callable(getattr(doors, "decide_now", None)):
             held = doors.decide_now(reader)
         if held is None:
             return None
         door, dsn = held[0], held[1]
         from contextlib import nullcontext
-        from operating.ontology_tools_sql import scoped_read
+        from operating import call_limits
+        from operating.ontology_tools_sql import Busy, Door, ToolError, scoped_read
         from operating.page_reads import pool_for
         from operating.pg import business_views as bv, sql_views
+        from . import standby_reads
         page_schema = sql_views.page_schema(bv.SCHEMA)
         base = handle.split("@", 1)[0]
         base_at = base + "@"
@@ -1581,12 +1649,50 @@ class ScreensMixin:
                 "handle": row[4],
             }
 
-        try:
-            with pool_for(dsn).connection() as pg:
-                found = scoped_read(
-                    pg, door, _read_rec, 2.0, person=True, as_role=False, lock_ms=200
+        decided = getattr(door, "decided", None)
+        stamp = decided.get("stamp") if isinstance(decided, dict) else None
+        target = standby_reads.read_dsn(dsn, min_door_stamp=stamp if isinstance(stamp, int) else None) or dsn
+
+        def _run_rec(conn_dsn: str) -> Optional[dict[str, Any]]:
+            # Fresh Door over the held grant + ``as_role=True`` (``plx_page_reader`` holds
+            # SELECT on ``biz_page.*``; ``plx_api`` does not).
+            with pool_for(conn_dsn).connection() as pg:
+                return scoped_read(
+                    pg, Door(door.grant), _read_rec, 5.0, person=True, as_role=True, lock_ms=500
                 )
-        except Exception:  # noqa: BLE001 - fall back to normal source_view read
+
+        found: Optional[dict[str, Any]] = None
+        try:
+            if target != dsn:
+                try:
+                    found = _run_rec(target)
+                except Exception as exc:  # noqa: BLE001 - fall back to primary
+                    if isinstance(exc, ToolError) and not isinstance(exc, Busy) \
+                            and exc.code not in ("unavailable", "not_ready", "timeout"):
+                        raise
+                    standby_reads.mark_failed(target)
+                    found = None
+                    for attempt in range(2):
+                        try:
+                            found = _run_rec(dsn)
+                            break
+                        except Busy:
+                            if attempt == 1 or call_limits.cancelled():
+                                raise
+                            time.sleep(0.15)
+            else:
+                for attempt in range(2):
+                    try:
+                        found = _run_rec(dsn)
+                        break
+                    except Busy:
+                        if attempt == 1 or call_limits.cancelled():
+                            raise
+                        time.sleep(0.15)
+        except Exception as exc:  # noqa: BLE001 - fall back to normal source_view read
+            logging.getLogger(__name__).debug(
+                "pg record source fell back (%s)", type(exc).__name__
+            )
             return None
         if found is None:
             return None
@@ -1603,6 +1709,11 @@ class ScreensMixin:
         and Teams/Calendar items can be served in <5ms directly through the reader's Postgres
         door (enforcing all reader permissions and people exclusion) before falling back to
         the capture store or agent host."""
+        from operating.pg.mail_calendar import is_mail_vevent_handle
+        if isinstance(handle, str) and is_mail_vevent_handle(handle):
+            pg_cal = self._pg_calendar_source(reader, handle, text_offset)
+            if pg_cal is not None:
+                return pg_cal
         if isinstance(handle, str) and handle.startswith(("teams-chat://", "teams-channel://")):
             pg_teams = self._pg_teams_source(reader, handle, text_offset)
             if pg_teams is not None:
@@ -1615,7 +1726,8 @@ class ScreensMixin:
             return self.reads.run(reader, lambda view: source_view(view, handle, text_offset),
                                   timeout=READ_TIMEOUT_SECONDS)
         except (LookupError, ValueError) as error:
-            if isinstance(handle, str) and handle.startswith("calendar-event://"):
+            if isinstance(handle, str) and (handle.startswith("calendar-event://")
+                                            or is_mail_vevent_handle(handle)):
                 pg_cal = self._pg_calendar_source(reader, handle, text_offset)
                 if pg_cal is not None:
                     return pg_cal

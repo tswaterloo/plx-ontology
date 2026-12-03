@@ -20,7 +20,7 @@ DEPLOY = ROOT / "deploy"
 PG_ONLY_UNITS = (
     "plx-api", "plx-api@", "plx-api-check@", "plx-ai-watcher", "plx-autopilot-fast-serve",
     "plx-autopilot-follow", "plx-proactive", "plx-proactive-inc", "plx-proactive-nightly",
-    "plx-proactive-whole", "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
+    "plx-proactive-whole", "plx-vendor-watch", "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
     "plx-search-follow", "plx-search-generation", "plx-rag-backfill", "plx-truth-check",
     "plx-alerts", "plx-comm-text", "plx-assist-readings", "plx-assist-readings-fresh", "plx-comms-indexes", "plx-daily-changes",
 )
@@ -1612,6 +1612,33 @@ class SearchFollowRunnerTest(unittest.TestCase):
             for line in lines2:
                 self.assertIn(f"pwd={rel_root} ", line)
                 self.assertTrue(line.endswith(f"py={rel_root}:/existing/site"), line)
+
+    def test_vendor_watch_timer_decoupled_and_bc_go_live_date_aligned(self) -> None:
+        """plx-vendor-watch runs --refresh never every 30 min decoupled from proactive-whole,
+        and PLX_BC_GO_LIVE_DATE matches plan-resident across plx-api, plx-api@ and vendor-watch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp, "deploy.env")
+            env.write_text("PLX_USER=someone\nPLX_HOME=/srv/someone\nPLX_RELEASES=/srv/rel\n")
+            subprocess.run(["python3", str(DEPLOY / "render.py"), "--out", f"{tmp}/out",
+                            "--env", str(env)], check=True, capture_output=True)
+            out = Path(tmp, "out")
+            vw_svc = (out / "plx-vendor-watch.service").read_text()
+            vw_tmr = (out / "plx-vendor-watch.timer").read_text()
+            self.assertIn("-m operating.vendor_watch", vw_svc)
+            self.assertIn("--refresh never", vw_svc)
+            self.assertIn("Environment=PLX_ONTOLOGY_PG=only", vw_svc)
+            self.assertRegex(vw_svc, r"(?m)^Nice=10$")
+            self.assertRegex(vw_svc, r"(?m)^MemoryMax=6G$")
+            self.assertNotIn("--pass-wait-seconds", vw_svc)
+            self.assertIn("OnCalendar=*:05,35:00", vw_tmr)
+
+            plan_sh = (DEPLOY / "ops" / "install_plan_resident.sh").read_text()
+            m_date = re.search(r"PLX_BC_GO_LIVE_DATE=(\d{4}-\d{2}-\d{2})", plan_sh)
+            self.assertIsNotNone(m_date)
+            go_live = m_date.group(1)
+            for unit_name in ("plx-api.service", "plx-api@.service", "plx-vendor-watch.service"):
+                text = (out / unit_name).read_text()
+                self.assertIn(f"Environment=PLX_BC_GO_LIVE_DATE={go_live}", text, unit_name)
 
 if __name__ == "__main__":
     unittest.main()

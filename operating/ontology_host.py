@@ -138,16 +138,16 @@ def table_tool_names() -> frozenset[str]:
     """The tools ``tool_table`` serves (``CaseHostTools.table``): none may be registered
     over them (``CaseHostTools.register_tool``)."""
     from . import (meeting_agenda, ontology_query, ontology_tools_changes, page_reads,
-                   ontology_tools_business, ontology_tools_investigate, ontology_tools_sql,
-                   ontology_tools_process, ontology_tools_table, ontology_tools_traverse)
-    return frozenset(TOOL_NAMES) | frozenset(ontology_tools_traverse.TOOL_NAMES) | frozenset(
-        ontology_tools_process.TOOL_NAMES) | frozenset(ontology_tools_investigate.TOOL_NAMES) \
-        | frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_changes.TOOL_NAMES) \
-        | frozenset(ontology_query.TOOL_NAMES) | frozenset(ontology_tools_table.TOOL_NAMES) \
-        | frozenset(ontology_tools_business.TOOL_NAMES) | frozenset(ontology_tools_sql.TOOL_NAMES) \
-        | frozenset({page_reads.TOOL_NAME}) \
-        | frozenset({ontology_tools_sql.COMMS_SEARCH, ontology_tools_sql.COMMS_OPEN,
-                     ontology_tools_sql.RECORDS_SEARCH})   # plx.search's own legs
+                   ontology_tools_business, ontology_tools_investigate, ontology_tools_packages,
+                   ontology_tools_process, ontology_tools_sql, ontology_tools_table, ontology_tools_traverse)
+    return (frozenset(TOOL_NAMES) | frozenset(ontology_tools_traverse.TOOL_NAMES)
+            | frozenset(ontology_tools_process.TOOL_NAMES) | frozenset(ontology_tools_investigate.TOOL_NAMES)
+            | frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_changes.TOOL_NAMES)
+            | frozenset(ontology_query.TOOL_NAMES) | frozenset(ontology_tools_table.TOOL_NAMES)
+            | frozenset(ontology_tools_business.TOOL_NAMES) | frozenset(ontology_tools_sql.TOOL_NAMES)
+            | frozenset(ontology_tools_packages.TOOL_NAMES) | frozenset({
+                page_reads.TOOL_NAME, ontology_tools_sql.COMMS_SEARCH,
+                ontology_tools_sql.COMMS_OPEN, ontology_tools_sql.RECORDS_SEARCH}))
 
 
 class _LazyProcess:
@@ -242,11 +242,11 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
     # plx.business: one read over a curated business view (biz.<view>), each thing once.
     from . import ontology_tools_business
     ontology_tools_business.register(table, tools)
-    # plx.sql: one read-only SELECT over the reader-scoped business views (<biz>_sql.<view>).
-    from . import ontology_tools_sql
+    # plx.sql: read-only SELECT over reader-scoped business views; package tools: one-shot bundles.
+    from . import ontology_tools_packages, ontology_tools_sql
     ontology_tools_sql.register(table, tools)
-    # plx.page: a page's named reads through plx.sql's door (the API's pages only, no agent)
-    from . import page_reads
+    ontology_tools_packages.register(table, tools)
+    from . import page_reads   # plx.page: a page's named reads through plx.sql's door (API only)
     page_reads.register(table, tools)
     return table
 

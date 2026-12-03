@@ -19,6 +19,8 @@ EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
 # exclusion or PLX_AUTOPILOT_OFF), so Restart=always starts it over the new values
 Environment=PLX_PROACTIVE_ENV=@PLX_HOME@/.config/plx/proactive.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+# bound glibc per-thread malloc arenas (matches plx-api.service)
+Environment=MALLOC_ARENA_MAX=4
 # This consumer is the fast feed, so it carries every drafting setting the live feed
 # (plx-autopilot-follow.service) has (operating/tests/test_install_keep_fresh.py holds
 # them). Without them it prepared

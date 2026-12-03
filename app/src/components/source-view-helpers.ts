@@ -270,21 +270,44 @@ export function extractRecordIdentity(params: {
   };
 }
 
+const CANONICAL_OBJECT_TYPE_RE =
+  /^(PurchaseOrder|SalesOrder|SalesInvoice|SupplierInvoice|Customer|Supplier|Batch|Product|AssemblyOrder|Lot|Person|Receipt|Shipment|Quote|Item):/;
+
+const DISAMBIGUATED_PO_HANDLE_RE =
+  /^(?:bc:\/\/[^/]+\/[^/]+\/purchaseOrders\/|api:\/\/(?:public\.app_purchase_order|sage\.po_header|public\.generated_purchase_order)\/)/i;
+
 /**
  * Compute an ALWAYS-clickable Workbench route for any record handle + extracted identity:
- * - PO records -> `/po/<po>`
- * - Records with an extracted document ref (e.g. `IN00000366`, `OR1000152752`, `QT...`) -> `/ask?find=<ref>` (search opens on it)
+ * - Canonical `object_id` + `record_type` (or ontology object handle) -> `/object/<type>/<object_id>`
+ * - PO records -> `/po/<po>` (with `?handle=...` disambiguation when backed by a canonical ERP PO handle)
+ * - Records with an extracted document ref (e.g. `IN00000366`, `OR1000152752`, `QT...`) -> `/ask?find=<ref>`
  * - Anything else -> `/source?handle=<encoded>`
  */
 export function exactRecordHref(
   handle: string | null | undefined,
-  identity?: Pick<RecordIdentity, "docRef" | "poRef" | "kindLabel"> | null,
+  identity?: (Pick<RecordIdentity, "docRef" | "poRef" | "kindLabel"> & {
+    object_id?: string | null;
+    record_type?: string | null;
+  }) | null,
 ): string | null {
   const h = (handle ?? "").trim();
+  const explicitObjectId = (identity?.object_id ?? "").trim();
+  const explicitRecordType = (identity?.record_type ?? "").trim();
+  if (explicitObjectId && explicitRecordType) {
+    return `/object/${encodeURIComponent(explicitRecordType)}/${encodeURIComponent(explicitObjectId)}`;
+  }
   if (!h) return null;
+  const ontMatch = CANONICAL_OBJECT_TYPE_RE.exec(h);
+  if (ontMatch) {
+    return `/object/${encodeURIComponent(ontMatch[1])}/${encodeURIComponent(h)}`;
+  }
   const id = identity ?? extractRecordIdentity({ handle: h });
   if (id.poRef && (id.kindLabel === "PO" || /^PO[- ]?\d/i.test(id.poRef))) {
-    return `/po/${encodeURIComponent(id.poRef.replace(/\s+/g, ""))}`;
+    const ref = id.poRef.replace(/\s+/g, "");
+    if (DISAMBIGUATED_PO_HANDLE_RE.test(h)) {
+      return `/po/${encodeURIComponent(ref)}?handle=${encodeURIComponent(h)}`;
+    }
+    return `/po/${encodeURIComponent(ref)}`;
   }
   if (id.docRef) {
     return `/ask?find=${encodeURIComponent(id.docRef)}`;

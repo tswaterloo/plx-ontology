@@ -13,7 +13,7 @@
 # failures; a failed rebuild (exit 1) alarms through OnFailure and names any invalid copy it
 # could not drop (the next run drops it first).
 [Unit]
-Description=PLX weekly Postgres index upkeep (bloated btree indexes rebuilt concurrently)
+Description=PLX twice-weekly Postgres index, autovacuum & bloat upkeep
 After=postgresql.service
 
 [Service]
@@ -28,7 +28,7 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 SuccessExitStatus=3 75
-ExecStart=/data/venv/bin/python3 -m ontology.window_lock guard-exec --exit-code pg-upkeep -- /data/venv/bin/python3 -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 300 --yield-to pg-upkeep
+ExecStart=/data/venv/bin/python3 -m ontology.window_lock guard-exec --exit-code pg-upkeep -- /bin/bash -c 'set -u; py=/data/venv/bin/python3; $py -m operating.pg.chunked run operating.pg.maintenance:autovacuum_tuning --workers 1 --disk-floor-gb 0 --budget-minutes 10 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; $py -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 210 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; exec $py -m operating.pg.chunked run operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60 --disk-path /data --yield-to pg-upkeep'
 Nice=10
 CPUWeight=20
 IOWeight=20
@@ -36,4 +36,5 @@ IOSchedulingClass=idle
 MemoryHigh=2G
 MemoryMax=3G
 TimeoutStartSec=6h
+TimeoutStopSec=120
 UMask=0077

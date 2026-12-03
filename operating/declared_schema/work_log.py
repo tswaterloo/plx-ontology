@@ -39,6 +39,32 @@ CREATE TABLE IF NOT EXISTS thread_hidden (reader TEXT NOT NULL, thread TEXT NOT 
   at TEXT NOT NULL, PRIMARY KEY (reader, thread));
 """
 
+# ACL-safe Ask thread shares: owner shares an Ask thread with a cleared colleague;
+# reading a shared thread always re-runs every turn through kept_turns under the
+# recipient's own access (fail closed) and can be revoked anytime.
+_SHARES = """
+CREATE TABLE IF NOT EXISTS thread_shares (
+  id TEXT PRIMARY KEY,
+  thread TEXT NOT NULL,
+  owner_key TEXT NOT NULL,
+  owner_name TEXT NOT NULL,
+  recipient_key TEXT NOT NULL,
+  recipient_email TEXT NOT NULL DEFAULT '',
+  recipient_name TEXT NOT NULL DEFAULT '',
+  note TEXT,
+  shared_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS thread_shares_recipient
+  ON thread_shares (recipient_key, revoked_at, shared_at);
+CREATE INDEX IF NOT EXISTS thread_shares_owner_thread
+  ON thread_shares (owner_key, thread, revoked_at);
+CREATE UNIQUE INDEX IF NOT EXISTS thread_shares_active_uniq
+  ON thread_shares (owner_key, thread, recipient_key)
+  WHERE revoked_at IS NULL;
+"""
+
 STEPS = ((1, "initial", (_DDL,)),
          (2, "covering_indexes", (_COVERING,)),
-         (3, "hidden_threads", (_HIDDEN,)))
+         (3, "hidden_threads", (_HIDDEN,)),
+         (4, "thread_shares", (_SHARES,)))

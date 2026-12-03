@@ -74,11 +74,17 @@ _BASIS_SAID = {"requested": "the requested-by date on the order",
                             "record"}
 
 
+_ALERT_REQUESTED_RE = re.compile(
+    r"\bpast\s+its\s+requested\s+date\s+of\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\b"
+)
+
+
 def _summary_due(summary: str) -> tuple[str, str] | None:
     """The due date and its basis a late or unconfirmed finding's own summary states, as
-    the engine words it (``proactive_engine._late_summary``, ``_unconfirmed_summary``);
+    the engine words it (``proactive_engine._late_summary``, ``_unconfirmed_summary``) or
+    as live SQL ``po_late`` alerts state it (``past its requested date of Mon DD, YYYY``);
     None when it states none."""
-    from datetime import date as _date
+    from datetime import date as _date, datetime as _dt
     from .proactive_engine_purchasing import _late_summary, _unconfirmed_summary
     marker = _date(1, 1, 1)
     for basis in _BASIS_SAID:
@@ -88,6 +94,13 @@ def _summary_due(summary: str) -> tuple[str, str] | None:
                              summary)
             if found:
                 return found.group(1), basis
+    sql_match = _ALERT_REQUESTED_RE.search(summary or "")
+    if sql_match:
+        try:
+            day = _dt.strptime(sql_match.group(1), "%b %d, %Y").date().isoformat()
+            return day, "requested"
+        except ValueError:
+            pass
     return None
 
 
@@ -487,8 +500,40 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
     risk_days = max((d for m in members
                      if m.get("event_type") == "customer_order_at_risk"
                      and (d := _member_days(m)) is not None), default=None)
-    if po is not None and isinstance(po.get("days_late"), int):
-        days = po["days_late"]
+    live_alert = any(m.get("evidence") == "live" for m in own)
+    alert_due: tuple[str, str, str | None] | None = None
+    for m in own:
+        found_due = _summary_due(str(m.get("summary") or ""))
+        if found_due:
+            h_due = next((h for h in m.get("citations") or () if isinstance(h, str)), None)
+            alert_due = (found_due[0], found_due[1], h_due)
+            break
+    trail_days = (po["days_late"]
+                  if po is not None and isinstance(po.get("days_late"), int)
+                  else None)
+    trail_due = _get(po, "due") if po is not None else None
+    trail_due_date = (str(trail_due.get("date"))
+                      if isinstance(trail_due, Mapping) and trail_due.get("date")
+                      else None)
+    trail_verdict = str((po or {}).get("verdict") or "")
+    trail_state = str((po or {}).get("state") or "")
+    # Never let a stale/precomputed PO trail override live governed ``biz.purchase_orders`` /
+    # ``biz.alerts`` lateness (e.g. a 9-day-old trail saying 133 days or "Lateness is not
+    # stated" while Home and live alerts say 256 days).
+    trail_stale_vs_live = bool(
+        live_alert
+        and days is not None
+        and po is not None
+        and (
+            (trail_days is not None and trail_days != days)
+            or (trail_days is None and trail_state in ("not_late", "unknown", "not_stated", ""))
+            or trail_verdict.startswith(("Lateness is not stated", "Not late"))
+            or (alert_due is not None and trail_due_date is not None
+                and trail_due_date != alert_due[0])
+        )
+    )
+    if trail_days is not None and not (live_alert and days is not None):
+        days = trail_days
     at_risk = [m for m in members if m.get("event_type") == "customer_order_at_risk"]
     orders = []
     for m in at_risk:
@@ -523,12 +568,13 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
     action_text = str(_get(lead.get("next_action"), "text") or "")
     action_rule = str(_get(lead.get("next_action"), "rule") or "")
     if po is not None:
-        due = _get(po, "due")
-        if isinstance(due, Mapping) and _src(due.get("source")) and due.get("date"):
-            said = _BASIS_SAID.get(str(due.get("basis")), _BASIS_SAID["requested"])
-            reason(f"Due by {due['date']} ({said}).", due["source"])
-        if isinstance(po.get("verdict"), str):
-            reason(po["verdict"])
+        if not trail_stale_vs_live:
+            due = _get(po, "due")
+            if isinstance(due, Mapping) and _src(due.get("source")) and due.get("date"):
+                said = _BASIS_SAID.get(str(due.get("basis")), _BASIS_SAID["requested"])
+                reason(f"Due by {due['date']} ({said}).", due["source"])
+            if isinstance(po.get("verdict"), str):
+                reason(po["verdict"])
         if eta and eta["answer"] != "unknown":
             eta_body = str(eta.get("text") or "").strip()
             reason(f"ETA confirmed? {eta['answer']}"
@@ -593,11 +639,16 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
             if "expected_receipt" in line:
                 cite("expected_receipt", line["expected_receipt"][0],
                      line["expected_receipt"][2])
-        # the due date and its basis are the one PO reader's (the trail's ``due``, else
-        # the late-order draft's, else the finding's own summary), never a line's date
+        # the due date and its basis are the one PO reader's (live governed alert due when
+        # a precomputed trail disagrees, else the trail's ``due``, else the late-order draft's,
+        # else the finding's own summary), never a line's date
         need_date, need_basis = None, "requested"
-        due = _get(po, "due")
-        if isinstance(due, Mapping) and _src(due.get("source")) and due.get("date"):
+        due = _get(po, "due") if not trail_stale_vs_live else None
+        if trail_stale_vs_live and alert_due is not None:
+            need_date, need_basis = alert_due[0], alert_due[1]
+            if alert_due[2]:
+                cite("need_date", need_date, alert_due[2])
+        elif isinstance(due, Mapping) and _src(due.get("source")) and due.get("date"):
             need_date, need_basis = str(due["date"]), str(due.get("basis") or "requested")
             cite("need_date", need_date, due["source"]["handle"])
         elif facts.get("due_date"):
@@ -686,6 +737,12 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
         }
         action_text = _default_actions.get(kind, "Review and decide the next step.")
     confidence = _confidence(po, eta, money, kind, lead)
+    # For live SQL PO alerts, keep the card's display label aligned with the governed
+    # vendor-facing PO number when the live summary itself names it (e.g. PO4837 instead
+    # of BC's internal PO100090), so Home, Alerts, headline, and draft subject all agree.
+    if (kind == "vendor_chase" and live_alert and po_number and po_number != label
+            and any(str(m.get("summary") or "").startswith(po_number + " ") for m in own)):
+        label = po_number
     headline = _headline(kind, label, days, eta, orders_affected, etype, risk_days)
     return {"id": str(lead.get("id")), "kind": kind, "event_types":
             sorted({str(m.get("event_type")) for m in members}),
@@ -839,11 +896,15 @@ def build(items: Sequence[Mapping[str, Any]], *, labels: Mapping[str, str],
     # recent actionable POs with verified contacts promote into the top ``top`` cards
     # ahead of >90-day uncontactable orphans.
     pool_limit = max(top, len(contacts), len(trails)) if (contacts or trails) else top
+    from operating.governed_truth import filter_recommendations
     cards = [compose(g, label=labels.get(str(g[0]["object_id"])) or str(g[0]["object_id"]),
                      labels=labels, trail=trails.get(str(g[0]["object_id"])),
                      late_draft=late_drafts.get(str(g[0]["object_id"])),
                      supplier_contact=contacts.get(str(g[0]["object_id"])))
              for g in groups[:pool_limit]]
+    cards, hidden_recs = filter_recommendations(cards)
+    if hidden_recs:
+        collapsed["incomplete_recommendation"] = collapsed.get("incomplete_recommendation", 0) + hidden_recs
     cards.sort(key=_card_rank_key)
     cards = cards[:top]
     by_kind: dict[str, int] = {}

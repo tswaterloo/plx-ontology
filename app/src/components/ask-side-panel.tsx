@@ -5,15 +5,49 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn, RecordCell } from "@/components/answer-format";
 import { AnswerCharts } from "@/components/answer-chart";
+import type { GalleryArtifact } from "@/components/artifacts/artifacts-studio";
 import { pinChartSpec, type CanvasArtifact } from "@/components/ask-answer-helpers";
 import { saveCsv } from "@/components/charts/export";
-import { saveInsight } from "@/lib/api";
+import { SpreadsheetPreview } from "@/components/spreadsheet-preview";
+import { getSharePointFolders, saveInsight, type SharePointFolderInfo } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDate, plural } from "@/lib/format";
-import { BarChart3, Check, Code2, Copy, Download, FileText, Pin, Table2, X } from "@/lib/icons";
+import { BarChart3, Check, Code2, Copy, Download, FileText, FolderUp, Pin, Table2, X } from "@/lib/icons";
 
 const ExcelExportButton = dynamic(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
+const SharePointUploadPopover = dynamic(() =>
+  import("@/components/artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
+);
+
+const FILE_ID_RE = /\/api\/instruct\/files\/(f_[0-9a-f]{24})(?:\?|$)/;
+
+function extractFileId(downloadUrl: string): string | null {
+  const m = FILE_ID_RE.exec(downloadUrl || "");
+  return m ? m[1] : null;
+}
+
+function isSpreadsheetDoc(name: string, kind?: string): boolean {
+  const k = (kind || "").toLowerCase();
+  if (k === "xlsx" || k === "csv") return true;
+  return /\.(xlsx|csv)$/i.test(name || "");
+}
+
+function docBadgeType(name: string, kind?: string): GalleryArtifact["type"] {
+  const k = (kind || "").toLowerCase();
+  if (k === "xlsx" || k === "csv" || /\.(xlsx|csv)$/i.test(name || "")) return "Sheet";
+  if (k === "pptx" || /\.pptx$/i.test(name || "")) return "Slides";
+  return "Doc";
+}
+
+function docUploadFormat(name: string, kind?: string): string {
+  const k = (kind || "").toLowerCase();
+  if (k === "csv" || /\.csv$/i.test(name || "")) return "csv";
+  if (k === "xlsx" || /\.xlsx$/i.test(name || "")) return "xlsx";
+  if (k === "pptx" || /\.pptx$/i.test(name || "")) return "pptx";
+  if (k === "pdf" || /\.pdf$/i.test(name || "")) return "pdf";
+  return "docx";
+}
 
 const PANEL_BTN =
   "inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-all duration-150 hover:border-border-strong hover:bg-surface-2 active:scale-[0.98] disabled:opacity-50 cursor-pointer";
@@ -29,8 +63,48 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
   const [copiedSql, setCopiedSql] = useState(false);
   const [pinState, setPinState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [pinError, setPinError] = useState("");
+  const [spUpload, setSpUpload] = useState<{ artifact: GalleryArtifact; defaultFormat: string } | null>(null);
+  const [spFolders, setSpFolders] = useState<SharePointFolderInfo[]>([]);
+  const spFoldersAbortRef = useRef<AbortController | null>(null);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const [canScrollRight, setCanScrollRight] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      spFoldersAbortRef.current?.abort();
+    };
+  }, []);
+
+  const openSharePointUpload = useCallback(
+    (doc: { name: string; kind?: string; download_url: string; size?: number }) => {
+      const fid = extractFileId(doc.download_url);
+      setSpUpload({
+        artifact: {
+          id: fid || doc.download_url,
+          title: doc.name,
+          subtitle: artifact.subtitle || "",
+          subtitleParts: artifact.subtitle ? [artifact.subtitle] : [],
+          type: docBadgeType(doc.name, doc.kind),
+          date: new Date().toISOString(),
+          href: doc.download_url,
+          openLabel: "Download",
+          sourceKind: "chat",
+        },
+        defaultFormat: docUploadFormat(doc.name, doc.kind),
+      });
+      if (spFolders.length === 0) {
+        spFoldersAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        spFoldersAbortRef.current = ctrl;
+        getSharePointFolders(ctrl.signal)
+          .then((res) => {
+            if (!ctrl.signal.aborted) setSpFolders(res.folders ?? []);
+          })
+          .catch(() => undefined);
+      }
+    },
+    [artifact.subtitle, spFolders.length],
+  );
 
   const syncTableScroll = useCallback(() => {
     const el = tableScrollRef.current;
@@ -46,6 +120,7 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
     setCopiedSql(false);
     setPinState("idle");
     setPinError("");
+    setSpUpload(null);
   }, [artifact.id]);
 
   useEffect(() => {
@@ -329,44 +404,80 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
 
         {artifact.kind === "document" && artifact.documents && artifact.documents.length > 0 && (
           <div className="space-y-3">
-            {artifact.documents.map((d) => (
-              <div key={d.download_url} className="space-y-3 rounded-xl border border-border bg-bg p-4">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="truncate text-[14px] font-semibold text-fg">{d.name}</p>
-                    <p className="text-[12px] text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</p>
-                  </div>
-                  <a
-                    href={d.download_url}
-                    download={d.name}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-3 text-[12px] font-medium text-bg hover:opacity-90"
-                  >
-                    <Download className="size-3.5" strokeWidth={2} aria-hidden />
-                    <span>Download</span>
-                  </a>
+            {artifact.documents.map((d) => {
+              const fid = extractFileId(d.download_url);
+              const showSpreadsheet = Boolean(fid && isSpreadsheetDoc(d.name, d.kind));
+              return (
+                <div key={d.download_url} className="space-y-3">
+                  {showSpreadsheet && fid ? (
+                    <SpreadsheetPreview
+                      fileId={fid}
+                      name={d.name}
+                      downloadUrl={d.download_url}
+                      size={d.size}
+                      onSaveToSharePoint={() => openSharePointUpload(d)}
+                    />
+                  ) : (
+                    <div className="space-y-3 rounded-xl border border-border bg-bg p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[14px] font-semibold text-fg">{d.name}</p>
+                          <p className="text-[12px] text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openSharePointUpload(d)}
+                            data-testid="doc-save-sharepoint"
+                            className={PANEL_BTN}
+                          >
+                            <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                            <span>Save to SharePoint</span>
+                          </button>
+                          <a
+                            href={d.download_url}
+                            download={d.name}
+                            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90"
+                          >
+                            <Download className="size-3.5" strokeWidth={2} aria-hidden />
+                            <span>Download</span>
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  {(d.changes ?? []).length > 0 && (
+                    <div className="space-y-1.5 rounded-xl border border-border bg-bg p-3.5 text-[12.5px]">
+                      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
+                        {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
+                      </p>
+                      <ol className="space-y-1">
+                        {(d.changes ?? []).map((c, idx) => (
+                          <li key={idx}>
+                            <span className="text-muted">{c.field}: </span>
+                            {c.before && <del className="text-late">{c.before}</del>}
+                            {c.before && c.after && " "}
+                            {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
                 </div>
-                {(d.changes ?? []).length > 0 && (
-                  <div className="space-y-1.5 border-t border-border pt-3 text-[12.5px]">
-                    <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
-                      {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
-                    </p>
-                    <ol className="space-y-1">
-                      {(d.changes ?? []).map((c, idx) => (
-                        <li key={idx}>
-                          <span className="text-muted">{c.field}: </span>
-                          {c.before && <del className="text-late">{c.before}</del>}
-                          {c.before && c.after && " "}
-                          {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
+
+      {spUpload && (
+        <SharePointUploadPopover
+          artifact={spUpload.artifact}
+          folders={spFolders}
+          defaultFormat={spUpload.defaultFormat}
+          onClose={() => setSpUpload(null)}
+        />
+      )}
     </div>
   );
 }

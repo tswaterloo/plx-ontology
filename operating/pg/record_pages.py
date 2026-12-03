@@ -165,24 +165,10 @@ def _insert(pg: Any, s: str, t: str, deny_hdr: list[str], deny_line: list[str],
         f"JOIN {s}.purchase_orders p ON p.handle = m.hdr JOIN rp_cellc rc ON "
         "rc.src = l.col_class", (as_of,))
     # the records the order's copies link to (a link between two copies of one order is
-    # said once, from the copy that is its from-end; contradictory lead CustomerPoDocument
-    # links whose PO number differs from every PO number on this order are omitted)
-    contradicts_po = (
-        "k.link_type = 'CustomerPoDocument.for_purchase_order' AND k.tier = 'lead' "
-        "AND substring(COALESCE(o.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') IS NOT NULL "
-        "AND COALESCE("
-        "substring(COALESCE(r_self.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-        "substring(COALESCE(r_self.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-        "substring(COALESCE(r_self.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-        "substring(COALESCE(r_self.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})')"
-        ") IS NOT NULL "
-        "AND substring(COALESCE(o.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') NOT IN ("
-        "COALESCE(substring(COALESCE(r_self.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-        "COALESCE(substring(COALESCE(r_self.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-        "COALESCE(substring(COALESCE(r_self.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-        "COALESCE(substring(COALESCE(r_self.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), '')"
-        ")"
-    )
+    # said once, from the copy that is its from-end; contradictory lead document/mention
+    # links and system ContainerMember archive files are omitted via the shared predicate)
+    from operating import record_evidence as _rev
+    contradicts_po = _rev.contradictory_lead_link_sql("k", "o", "r_self")
     link = (f"SELECT m.hdr, m.record_id, k.handle, k.link_type, k.tier, o.type, o.label, "
             "o.record_id AS other, k.access_class, k.ai_ok, k.ver, k.biz, '{d}' AS dir "
             f"FROM rp_map m JOIN {s}.records r_self ON r_self.rid = m.rid "

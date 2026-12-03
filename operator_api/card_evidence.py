@@ -241,19 +241,27 @@ def rank(claims: Sequence[str], sources: Sequence[Mapping[str, Any]], *,
             repeated += 1
             continue
         quoted.add(said)
+        from .source_links import describe_source_link
         ext = s.get("external_url") or None
+        honest = describe_source_link(
+            s["handle"], s.get("system") or "",
+            external_url=ext, external_label=s.get("external_label") if ext else None,
+            reader=reader,
+            no_link_override=s.get("copy_note") if not ext else None,
+        )
         out.append({
             "handle": s["handle"], "system": s.get("system") or "File",
             "kind": s.get("kind") or "Source", "title": s.get("title") or s.get("kind") or "Source",
             "who": s.get("who"), "when": s.get("when"),
             "excerpt": quote or None, "opened": True,
             "open_url": s.get("open_url"),
-            "external_url": ext, "external_label": s.get("external_label") if ext else None,
+            "external_url": honest["external_url"], "external_label": honest["external_label"],
             # the message the card is about says so; a supporting source carries no line (the
             # words it shares with the card explain nothing to a person)
             "why": "The message this card is about" if tier == 0 else None,
-            "no_link": None if ext else (s.get("copy_note")
-                                         or no_link_reason(s["handle"], s.get("system") or "", reader=reader)),
+            "no_link": honest["no_link"],
+            "opens_copy": honest["opens_copy"],
+            "copy_label": honest["copy_label"],
         })
     return out, not_used, repeated
 

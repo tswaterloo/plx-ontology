@@ -826,3 +826,85 @@ export function cleanLeadingHandle(text: string, knownPerson?: string | null): s
   if (looksLikeRawHandle) return `${formattedPrefix}: ${rest}`;
   return text;
 }
+
+const PREFIXED_CODE_RE = /^(PO|SO|IN|AO|OR|QT|BATCH|LOT|INVOICE)(?:[\s#:.-]+|(?=\d))([A-Z0-9][A-Z0-9._/-]*)$/i;
+
+type ParsedAlias = {
+  compact: string;
+  prefix: string | null;
+  bare: string | null;
+};
+
+function parseRecordAlias(raw: string): ParsedAlias | null {
+  const trimmed = raw.trim().toUpperCase().replace(/\s+/g, " ");
+  if (!trimmed) return null;
+  const compact = trimmed.replace(/[\s#-]+/g, "");
+  if (!compact) return null;
+  const m = PREFIXED_CODE_RE.exec(trimmed);
+  if (m) {
+    const prefix = m[1].toUpperCase();
+    const bare = m[2].replace(/[\s#-]+/g, "");
+    return { compact, prefix, bare: bare || null };
+  }
+  return { compact, prefix: null, bare: null };
+}
+
+function isSameRecordAlias(a: ParsedAlias, b: ParsedAlias): boolean {
+  if (a.compact === b.compact) return true;
+  if (a.prefix && !b.prefix && a.bare !== null && a.bare === b.compact) return true;
+  if (!a.prefix && b.prefix && b.bare !== null && b.bare === a.compact) return true;
+  return false;
+}
+
+/**
+ * Clean an "Also numbered" alias string against the record's primary displayed code or title.
+ * Deduplicates case-insensitively, removes any alias matching a primary code, and returns null
+ * when no other aliases remain so the caller can omit the row.
+ */
+export function cleanAlsoNumbered(
+  rawAliases: string | null | undefined,
+  primaryCodes: ReadonlyArray<string | null | undefined>,
+): string | null {
+  if (!rawAliases) return null;
+  const primaries: ParsedAlias[] = [];
+  for (const primary of primaryCodes) {
+    if (!primary) continue;
+    for (const piece of [primary, primary.split(" · ")[0]]) {
+      const parsed = piece ? parseRecordAlias(piece) : null;
+      if (parsed) primaries.push(parsed);
+    }
+  }
+  const seen: ParsedAlias[] = [];
+  const kept: string[] = [];
+  for (const part of rawAliases.split(/[,;]+/)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const parsed = parseRecordAlias(clean);
+    if (!parsed) continue;
+    if (seen.some((s) => isSameRecordAlias(s, parsed))) continue;
+    if (primaries.some((p) => isSameRecordAlias(p, parsed))) continue;
+    seen.push(parsed);
+    kept.push(clean);
+  }
+  return kept.length > 0 ? kept.join(", ") : null;
+}
+
+/** Resolve an ExploreNode-like reference to its safe app URL. */
+export function nodeHref(n: { open_url?: string | null; type: string; object_id: string }): string {
+  return safeHref(n.open_url) ?? objectHref(n.type, n.object_id);
+}
+
+/** The next step as one instruction that names the supplier; other rules keep the server's words. */
+export function stepWords(rule: string | null | undefined, text: string, who: string | null): string {
+  const them = who ?? "the supplier";
+  switch (rule) {
+    case "no_confirmation":
+      return `Ask ${them} to confirm a delivery date`;
+    case "late_ask_supplier":
+      return `Ask ${them} for a confirmed delivery date`;
+    case "undated_ask_date":
+      return `Ask ${them} for a delivery date and record it on the order`;
+    default:
+      return readable(text);
+  }
+}

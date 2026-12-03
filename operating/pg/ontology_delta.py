@@ -426,7 +426,7 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
                               ).fetchone()[0]
         above: set[str] = set()
         for path in newer:
-            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as top:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as top:
                 above.update(r[0] for r in top.execute("SELECT object_id FROM delta_owned"))
         owned = [r[0] for r in conn.execute("SELECT object_id FROM delta_owned ORDER BY 1")
                  if r[0] not in above]
@@ -699,9 +699,11 @@ def _insert(conn: sqlite3.Connection, path: str, cur: Any, ids: str, *,
     report["copied.value_cells"] = copied
     if sealer is not None:
         report["sealed.value_cells"] = sealer.sealed
+    del src, src_keys
     # its packed records' sources: their values are not word-indexed (migration 0010)
     report["copied.packed_sources"] = _copy(
         cur, "packed_sources", ("src",), sorted((p,) for p in packed))
+    del packed
 
     links = conn.execute(
         f"SELECT {', '.join(store_ddl.LINK_COLUMNS)} FROM links" if every_link else
@@ -1164,8 +1166,10 @@ def _diff_versions(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
     report["copied.value_cells"] = copied
     if sealer is not None:
         report["sealed.value_cells"] = sealer.sealed
+    del src, src_keys
     report["copied.packed_sources"] = _copy(
         cur, "packed_sources", ("src",), sorted((p,) for p in packed))
+    del packed
     return report
 
 
@@ -1239,11 +1243,14 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
         report[f"deleted.{table}"] = cur.rowcount
     cur.execute("SELECT lfield FROM diff_tmatch")
     kept = {r[0] for r in cur.fetchall()}
+    for f in kept:
+        chunks.pop(f, None)
     new = [t for t in text if t[0] not in kept]
     field_id = dict(zip((t[0] for t in new), _numbers(cur, "text_fields_id", len(new))))
     report["copied.text_fields"] = _copy(cur, "text_fields", TABLES["text_fields"].columns,
                                          ((field_id[t[0]], *t[1:]) for t in new))
     rows = [(f, start, body) for f in field_id for start, body in chunks.get(f, ())]
+    del chunks
     numbers = _numbers(cur, "text_chunks_id", len(rows))
     seal = _chunk_sealer(conn, {t[0]: t[1] for t in new})
     report["copied.text_chunks"] = _copy(
@@ -1253,6 +1260,7 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
     report["copied.chunk_words"] = _copy(
         cur, "chunk_words", ("chunk_id", "words"),
         chunk_word_rows((n, r[2]) for n, r in zip(numbers, rows)))
+    del rows, numbers
     # a Teams message whose text field was removed, or came back with other markings or text,
     # is read again from the fields as they are now (same transaction): no stale ``said``
     from operating.pg import teams_text
@@ -1410,6 +1418,7 @@ def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str
         out["kept.link_rows"] += rep["same"]
         out["copied.link_rows"] += rep["rows"]
         out["undo.link_rows"] += bit["deleted"]
+        del rows, held, elsewhere, removed
     # the transaction that wrote them: an undo refuses once another one rewrote any
     cur.execute(f"SELECT DISTINCT l.xmin::text FROM ontology.link_rows l JOIN "
                 f"{s}.undo_inserted u ON u.link_id = l.link_id WHERE u.step = %s", (step,))
@@ -1477,8 +1486,27 @@ def undo_layer(dsn: str, name: str) -> dict[str, Any]:
         return out
 
 
+def _reclaim_memory() -> None:
+    """Release cycle-local decoded facts caches, collect cyclic Python objects, and return
+    free glibc heap pages to the OS so multi-layer follower runs never hold peak RSS."""
+    import gc
+    tt = sys.modules.get("operating.ontology_tools_traverse")
+    if tt is not None:
+        lock = getattr(tt, "_LOADED_LOCK", None)
+        loaded = getattr(tt, "_LOADED", None)
+        if lock is not None and isinstance(loaded, dict):
+            with lock:
+                loaded.clear()
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def _keep_facts(dsn: str, report: dict[str, Any], text_store: Path | None = None,
-                log: Any = None) -> bool:
+                log: Any = None, *, layers: Path | None = None) -> bool:
     """The traverse facts of the version Postgres holds now kept (read in full here when no
     layer's fold kept them: after a load, a migration), never on a host's request. When
     none could be kept the reason is in ``report["facts_error"]`` and on ``log``: a
@@ -1491,7 +1519,8 @@ def _keep_facts(dsn: str, report: dict[str, Any], text_store: Path | None = None
         # generation's inode, so it could never be deleted)
         if ontology_reader.pg_only() or not (text_store and text_store.is_file()):
             text_store = None
-        kept = ontology_tools_traverse.prime_pg_facts(dsn, text_store=text_store, log=log)
+        kept = ontology_tools_traverse.prime_pg_facts(
+            dsn, text_store=text_store, log=log, layers=layers)
         report.pop("facts_error", None)
     except Exception as exc:  # noqa: BLE001 - reported: the cycle itself is done
         kept = False
@@ -1525,6 +1554,8 @@ def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
             settled = False
         if log is not None:
             print(json.dumps(result, sort_keys=True), file=log, flush=True)
+        if result.get("applied"):
+            _reclaim_memory()
     newly = [r for r in results if r.get("applied")]
     out = {"applied": bool(newly), "layers": len(stores), "applied_now": len(newly),
            "owned": sum(r.get("owned", 0) for r in newly),
@@ -1775,7 +1806,7 @@ def follow(state_dir: str | Path, dsn: str, *, reload: bool = True, workers: int
             return {"served": None, "held": None, "state": "no_generation_loaded"}
         digest = row[0]
     else:
-        with sqlite3.connect(f"file:{served}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"file:{served}?mode=ro", uri=True)) as conn:
             digest = conn.execute("SELECT value FROM store_meta WHERE key = "
                                   "'content_digest'").fetchone()[0]
     deferred = tuple(t for t in os.environ.get("PLX_ONTOLOGY_DEFER", "").split(",") if t)
@@ -1850,13 +1881,15 @@ def follow(state_dir: str | Path, dsn: str, *, reload: bool = True, workers: int
         return {**report, "state": "delta_of_another_generation"}
     stores = [item["store"] for item in body.get("layers") or []]   # newest first
     report["layers"] = apply_listed(stores, dsn, log=log)
-    _keep_facts(dsn, report, projection / "ontology.sqlite", log)
+    _keep_facts(dsn, report, projection / "ontology.sqlite", log,
+                layers=pointer.parent if pointer.parent.is_dir() else None)
     # after the facts: the bare mentions of the records the cycle changed (bounded)
     report["bare_mentions"] = refresh_bare_cycle(dsn, report["layers"], stores)
     # what a capture run withheld after it was projected: out of Postgres at once (raises
     # when it cannot read the journal: the follow fails loudly)
     report["exclusion_purge"] = purge_exclusion_journal(state_dir, dsn)
     report["state"] = "stalled" if report["layers"].get("stalled") else "current"
+    _reclaim_memory()
     return report
 
 

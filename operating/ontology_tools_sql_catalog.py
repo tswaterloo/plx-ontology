@@ -13,23 +13,17 @@ from operating.pg import sql_views
 
 
 RULES = (
-    "One SELECT per call over these views (bare names). Each row is "
-    "one real thing (its Portal, Sage, BC and FileMaker copies joined); records deleted at "
-    "the source are left out; money columns sit beside a <column>_currency column (CAD and "
-    "USD rows exist). Dates are business dates (America/"
-    "New_York). pilot = true: a Business Central pilot record (BC issued it, no other system "
-    "did). Where a row is held is only its source_systems, every system named, never "
-    "inferred. The measures' exclusions (a result's governed) hold in "
-    "every read unless asked, said beside; a named or linked record is reported in full. "
-    "Text compares "
-    "case-sensitively: ILIKE '%word%' for names. Array columns (addresses, domains, "
-    "customers, suppliers, records): domains @> ARRAY['univar.com'] (exact, lower case) uses "
-    "the index; unnest()+ILIKE reads every row. Mail per list row: LATERAL "
-    "(...LIMIT 1); a JOIN reads all mail. emails.said is a mail's first 255 chars; "
-    "a mail, Teams message or attachment with words anywhere in its text: handle = "
-    "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). A column in a row's withheld list is one you may not read (NULL). "
-    "Each row has a handle: select it to cite the record. A result row's cells line up "
-    "with its columns.")
+    "One SELECT per call over bare view names. One row per entity (copies joined, "
+    "source-deleted excluded); money sits beside <col>_currency (CAD/USD). Dates: "
+    "America/New_York. pilot = true: a Business Central pilot record (BC issued it, no other "
+    "system did). Where a row is held is only its source_systems, every system named, never "
+    "inferred. The measures' exclusions (a result's governed) hold in every read unless "
+    "asked, said beside; a named or linked record is reported in full. Text is "
+    "case-sensitive: use ILIKE '%word%'. Array cols: domains @> ARRAY['univar.com'] "
+    "(lowercase, indexed); avoid unnest()+ILIKE. Mail per row: LATERAL (...LIMIT 1), not "
+    "JOIN. emails.said is first 255 chars; full-text match: handle = "
+    "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). Withheld columns read "
+    "NULL. Select handle to cite.")
 # the generic views' rule (``records``), said only while they are served (``served_views``)
 RULES_GENERIC = (
     " EVERY other captured record of every system (Mission Control, "
@@ -60,8 +54,8 @@ RULES_BASE = RULES
 RULES = RULES_BASE + RULES_GENERIC + RULES_TAIL
 
 GENERIC_ABOUT = {
-    "record_types": ("the catalog of every record type the store holds (generated from "
-                     "the ontology: new sources and fields appear by themselves)", {
+    "record_types": ("Catalog of captured record types. Generated from the ontology "
+                     "(new sources and fields appear automatically).", {
                          "type": "text: the type's id (records.type)",
                          "name": "text: its plain name", "description": "text",
                          "systems": "text[]: the systems holding records of it",
@@ -80,11 +74,16 @@ GENERIC_ABOUT = {
                          "links_in": "jsonb: [{link_type, from}]",
                          "tables": "text[]: the views holding its records (a curated view, "
                                    "a mail/Teams view, or records)"}),
-    "records": ("one row per current record of a type no curated view lists, as this "
-                "reader may read it (always filter on type; never self-join records)", {
+    "records": ("Current records of other types, including SharePoint lists (type = "
+                "'SharePointListItem'). Always filter on type = '<Type>' (check "
+                "record_types first; SharePoint attendance, trackers, and warehouse "
+                "tasks live here with type = 'SharePointListItem' — never claim no "
+                "access to SharePoint lists without checking) and never self-join records.", {
         "record_id": "text: the record's id (record_links.from_id / to_id)",
         "handle": "text: the record's handle (join curated views' handle columns directly)",
-        "type": "text: the record type (filter on it)", "system": "text",
+        "type": "text: the record type (always filter on it; e.g. 'SharePointListItem' for "
+                "SharePoint lists, 'PlannerTask' for Planner tasks)",
+        "system": "text",
         "source": "text: the source table", "label": "text: its display name or number",
         "record_date": "text YYYY-MM-DD: its date of record (the first of record_types.date_fields); "
                        "where that date's record_types.dates role is stamp it is only the day the "
@@ -92,9 +91,8 @@ GENERIC_ABOUT = {
                        "when the thing happened",
         "first_seen": "text: when it was first captured", "changed_at": "text",
         "fields": "jsonb: field -> value (the authority-first value of each field)"}),
-    "record_links": ("one row per live link between two records this reader may read "
-                     "(filter from_id or to_id = ANY(ARRAY(SELECT record_id FROM records "
-                     "WHERE ...)), never a JOIN to records)", {
+    "record_links": ("Live links between captured records. Filter from_id or to_id = "
+                     "ANY(ARRAY(SELECT record_id FROM records WHERE ...)), never a JOIN to records.", {
         "from_id": "text: records.record_id", "from_type": "text", "from_handle": "text",
         "link_type": "text", "to_id": "text: records.record_id", "to_type": "text",
         "to_handle": "text", "tier": "text: verified/reviewed/corroborated (solid), "
@@ -106,7 +104,7 @@ GENERIC = tuple(GENERIC_ABOUT)
 # own mail and Teams views show; unset, it shows nothing)
 COMMS_DERIVED_ABOUT = {
     "comms_findings": (
-        "decisions, requests, complaints and praise read out of mail and Teams messages "
+        "Decisions, requests, complaints, and praise. Read out of mail and Teams messages "
         "(one row per item a message states; a message this reader cannot read shows none; "
         "the summary is a model's one-line reading: open the handle with plx.open to quote "
         "the message). Note: topic can classify payment/statement chasing under delivery, "
@@ -131,12 +129,11 @@ COMMS_DERIVED_ABOUT = {
                          "customers ON handle = ANY(customers))",
             "suppliers": "text[]: handles of suppliers rows it is about"}),
     "teams_message_files": (
-        "the file a Teams message shares, linked to the captured SharePoint file it is (one "
-        "row per message and file; exact address match, no name guessing: a shared file not "
-        "captured has no row). A row shows only when this reader may read the message AND "
-        "the file (files: full readers only). Join teams_messages ON handle = message_handle "
-        "and sharepoint_files ON handle = file_handle; open file_handle with plx.open or "
-        "read it with plx.read_document", {
+        "SharePoint files linked from Teams messages. One row per message and file (exact "
+        "address match, no name guessing: a shared file not captured has no row). A row "
+        "shows only when this reader may read the message AND the file (files: full readers "
+        "only). Join teams_messages ON handle = message_handle and sharepoint_files ON "
+        "handle = file_handle; open file_handle with plx.open or read it with plx.read_document.", {
             "message_handle": "text: the Teams message's handle (teams_messages.handle)",
             "file_handle": "text: the file's handle (sharepoint_files.handle)",
             "file_name": "text: the file's name", "file_path": "text: the file's path",
@@ -145,12 +142,11 @@ COMMS_DERIVED_ABOUT = {
             "via": "text: url_exact (the message's address is the file's) or url_owner_path "
                    "(the file in that person's OneDrive at that path)"}),
     "po_events": (
-        "a purchase order's lifecycle steps read out of the mail about it (one row per step a "
-        "message states, once per copy of the message this reader's own mail view shows; a "
-        "message this reader cannot read shows none). quote is the message's exact words: "
-        "open handle with plx.open to read it. The supplier's date (kind eta) is what the "
-        "supplier said, never the requested-by date: eta_means says whether it ships, is "
-        "ready or arrives that day", {
+        "PO lifecycle steps extracted from mail. One row per step a message states, once per "
+        "copy of the message this reader's own mail view shows (a message this reader cannot "
+        "read shows none). quote is the message's exact words: open handle with plx.open to "
+        "read it. The supplier's date (kind eta) is what the supplier said, never the "
+        "requested-by date: eta_means says whether it ships, is ready or arrives that day.", {
             "message_key": "text: the message, once across its copies",
             "n": "bigint: the step's number within that message's reading",
             "po_handle": "text: purchase_orders.handle (join purchase_orders ON handle = "
@@ -177,7 +173,7 @@ COMMS_DERIVED_ABOUT = {
 COMMS_DERIVED = tuple(COMMS_DERIVED_ABOUT)
 SNAPSHOT_ABOUT = {
     "ar_daily_snapshots": (
-        "Daily snapshots of open Sage accounts receivable (from customer_balances): one row "
+        "Daily open Sage AR balance snapshots. From customer_balances: one row "
         "per snapshot_date, currency, aging_bucket, document_type and access group (SUM over "
         "the rows you read for a day's total). Enables AR trend over time (net, gross, and "
         "overdue open balances). Business Central's aged receivables are not in this view.", {
@@ -331,6 +327,26 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'components and damage live in records WHERE type = \'AssemblyOrderComponent\' via record_links)',
     ('assembly_orders', 'product'):
         'text: finished product name (sparse: ~11% filled; check linked SalesOrder / AssemblyOrderComponent)',
+    ('attachments', ''):
+        'Every captured mail attachment, one row per mailbox copy: its name, extension, type, '
+        'size and the mailbox it came to, and the customers, suppliers and records it names. '
+        'Count or list by type, size or mailbox; when ERP invoice references or shipment '
+        'details are blank, search attachments by filename or document number and inspect '
+        'matching PDFs (invoices, BOLs, PODs) with plx.read_document instead of stopping at '
+        'email body text.',
+    ('batches', ''):
+        'Every production batch once (Portal and FileMaker copies joined): lot, bulk product, '
+        'production lifecycle status (\'Committed\', \'Realized\', \'Allocated\', \'Released\', '
+        'etc.), boolean on_hold flag (QC hold), dates, quantities, and 24 h QC readings. '
+        '"Committed on-hold batches" means status = \'Committed\' AND on_hold = true.',
+    ('batches', 'status'):
+        "text: batch production lifecycle state as stated (e.g. 'Committed', 'Realized', "
+        "'Allocated', 'Released', etc.); for committed on-hold batches filter "
+        "status = 'Committed' AND on_hold = true",
+    ('batches', 'on_hold'):
+        "boolean: QC hold flag from quality_status (true when hold/quarantine, false when "
+        "released, NULL otherwise); combine with status (status = 'Committed' AND on_hold = "
+        "true) for committed on-hold batches",
     ('batches', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
@@ -348,8 +364,14 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'party/text too, never rely on topic = \'payment\' alone for chasing mail)',
     ('customer_balances', ''):
         'What customers owe now: every open (unpaid) Sage AR document with its remaining '
-        "balance, aged by due date, in its own currency. Business Central's aged receivab"
-        'les are not in this view.',
+        'balance, aged by due date, in its own currency (Business Central aged receivables '
+        'are not in this view). Filter days_overdue > 90 (or aging_bucket = \'over 90\') for '
+        'the over-90 aging bucket — distinct from total open AR balance across all buckets.',
+    ('customer_balances', 'days_overdue'):
+        'integer: as_of - due_date in days (Sage datedue; 0 or less: not yet due). Overdue '
+        '= amount_due > 0 AND days_overdue > 0; filter days_overdue > 90 for the over-90 '
+        'aging bucket (distinct from total open AR balance across all buckets). Credits, '
+        'receipts, and prepayments (amount_due < 0) are never overdue; net only when asked',
     ('customer_balances', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
@@ -380,12 +402,14 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'on quarantine/hold use qc_status = \'Quarantine\' or on_hold = true (note: '
         'received_date is ~5% filled)',
     ('meetings', ''):
-        'Calendar events captured from readable Exchange mailboxes (~23 of ~165 staff '
-        'mailboxes: incomplete across the company). Historical or missing-mailbox meetings '
-        'often have invite/Accept/Decline emails in emails; state mailbox coverage caveats.',
+        'Canonical source for captured calendar meetings (prefer meetings over old email '
+        'invites in emails): start_at, end_at, organizer, attendees, subject, location, '
+        'is_cancelled, and ical_uid (count distinct ical_uid for unique meetings). Capture '
+        'covers configured Exchange mailboxes only (~23 of ~165 staff mailboxes): state '
+        'mailbox-coverage caveats and check emails only for invites from uncaptured mailboxes.',
     ('meeting_transcripts', ''):
-        'Teams meeting transcripts when Teams transcription access is captured (currently 0 '
-        'rows captured): absence of rows here never means no meetings or promises occurred.',
+        'Teams meeting transcripts. Currently 0 rows captured when Teams transcription '
+        'access is not captured: absence of rows here never means no meetings or promises occurred.',
     ('customers', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
@@ -417,6 +441,15 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'when comparing per-kg vs per-drum prices)',
     ('purchase_order_lines', 'uom'):
         'text: unit of measure (~50% filled)',
+    ('purchase_orders', 'po_number'):
+        'text: canonical PO number of the order of record (Portal, else Sage/FileMaker; BC '
+        'for a BC pilot order). Pair with supplier (number series overlap across systems); '
+        'when po_number and supplier_po_number differ, show both (canonical po_number with '
+        'legacy/FM supplier_po_number in parentheses)',
+    ('purchase_orders', 'supplier_po_number'):
+        'text: legacy/FileMaker (or Sage) PO number printed on the PO the supplier received '
+        'and quotes in mail/invoices. When po_number and supplier_po_number differ, show '
+        'both (canonical po_number followed by supplier_po_number in parentheses)',
     ('purchase_orders', 'days_late'):
         'integer: as_of - requested_date as of the view refresh date (may lag today); use '
         '{{days(requested_date, today)}} for live days late as of today',
@@ -430,7 +463,8 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         '(another copy, if any, a never-sent draft). Where it is held is its source_systems, '
         'never this flag. Whether one is a test is what its records say, never this flag. '
         'Left out of late lists, alerts and purchase measures unless asked for (filter on '
-        'pilot)',
+        'pilot); when counting POs directly from the view, report the view\'s full count '
+        'alongside the non-pilot (pilot = false) breakdown so headline counts match the view',
     ('purchase_orders', 'promised_date'):
         'date: vendor promised delivery date (~0% filled across POs; sparse)',
     ('purchase_orders', 'purchaser'):
@@ -485,7 +519,7 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "rtal' (one system's rows: source_systems LIKE '%bc%'); the row's other columns a"
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
     ('sales_invoices', ''):
-        'Every customer invoice once, Sage first; Business Central invoices carry pilot ='
+        'Every customer invoice once. Sage first; Business Central invoices carry pilot ='
         " true. Each amount in the invoice's own currency; total includes tax, subtotal i"
         's before tax. Note: due_date, remaining, status and tax are ~99.9% NULL here; '
         'open AR balances and due dates live in customer_balances and receivable_documents.',
@@ -508,6 +542,23 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
         "rtal' (one system's rows: source_systems LIKE '%bc%'); the row's other columns a"
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
+    ('sales_orders', ''):
+        'Every customer order once (Portal, FileMaker, Sage and BC copies joined by settled '
+        'identity links), its status and value. status = \'open\' is the total open order '
+        'count across systems (whereas open_state = \'live\' is the narrower live-worked '
+        'subset excluding inactive/FileMaker/stale/copy_of_record forms): report plain '
+        'status = \'open\' total first, then break down by open_state and system.',
+    ('sales_orders', 'status'):
+        "text: open, closed, draft or unknown (never guessed open). status = 'open' is the "
+        "total open order count across systems; report that plain total first, then break "
+        "down by open_state and system",
+    ('sales_orders', 'open_state'):
+        "text: sub-state of status = 'open' orders: live (narrower live-worked subset "
+        "excluding inactive/FileMaker forms; only live orders are counted late when "
+        "days_late > 0), nothing_outstanding (header open, every line shipped), stale (past "
+        "required_date by > settle_days with no recent activity), or copy_of_record "
+        "(non-Sage duplicate of a Sage order of record). Empty when not open. Report plain "
+        "status = 'open' total first, then break down by open_state / system",
     ('sales_orders', 'of_record'):
         'boolean: true: a Sage order header carries the order; false: held only in FileMa'
         'ker order entry, the Portal or BC',
@@ -549,10 +600,23 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "rtal' (one system's rows: source_systems LIKE '%bc%'); the row's other columns a"
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
     ('supplier_invoices', ''):
-        'Every supplier document once: Sage AP documents of every kind (invoices, debit a'
-        'nd credit notes, interest, prepayments, payments; paid or not: document_type tel'
-        "ls them apart, an invoice count is document_type = 'invoice') and Business Centr"
-        "al's purchase invoices (pilot = true). Amounts in the document's own currency.",
+        'Every supplier AP document once: Sage AP ledgers hold both invoice and payment rows '
+        '(plus debit/credit notes, interest, prepayments; document_type tells them apart, '
+        'paid flags settled rows) and Business Central purchase invoices (source_systems bc, '
+        'pilot = true). Third-party or customer-supplied vendor bills often have blank/NULL '
+        'po_number: audit ALL paid invoices in the period, not only rows with a PO number or '
+        'the largest rows. When po_number or description is blank and the question asks what '
+        'invoices or shipments were for (or for BOLs/PODs), also search attachments by '
+        'filename or document number and inspect matching PDFs with plx.read_document instead '
+        'of stopping at email body text. Amounts in document currency.',
+    ('supplier_invoices', 'paid'):
+        'boolean: true when fully paid (Sage swpaid = 1, BC amount_due = 0); filter '
+        "document_type = 'invoice' AND paid = true to audit all paid vendor bills in a "
+        "period (separate from document_type = 'payment' remittance rows)",
+    ('supplier_invoices', 'po_number'):
+        'text: the PO this bill references when stated (often blank/NULL on third-party, '
+        'freight, service, or customer-supplied vendor bills — never filter po_number IS NOT '
+        'NULL when auditing all paid invoices in a period)',
     ('supplier_invoices', 'document_type'):
         "text: the document's kind by Sage's own type (txttrxtype): invoice, debit note, "
         'credit note, interest, unapplied cash, prepayment, payment; other: a type Sage n'
@@ -580,12 +644,6 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'ing balance, aged by due date, in its own currency (prepayments and credit notes'
         " negative). The rows are Sage's (source_systems sage); Business Central's purcha"
         'se invoices are in supplier_invoices (source_systems bc).',
-    ('supplier_invoices', ''):
-        'Every supplier document once: Sage AP documents of every kind (invoices, debit an'
-        "d credit notes, interest, prepayments, payments; paid or not: document_type tell"
-        "s them apart, an invoice count is document_type = 'invoice') and Business Centra"
-        "l's purchase invoices (source_systems bc, pilot = true). Amounts in the document"
-        "'s own currency.",
     ('shipments', 'delivery_date'):
         'date: delivery date (0% filled; carrier tracking/costs are empty on shipments — '
         'check freight_bills or carrier invoices in supplier_invoices)',
@@ -593,7 +651,7 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'money: freight cost on shipments (0% filled; check freight_bills or carrier '
         'invoices in supplier_invoices)',
     ('suppliers', ''):
-        'Every supplier once: Portal, FileMaker, Sage and BC vendor copies joined (each keeps '
+        'Every supplier once. Portal, FileMaker, Sage and BC vendor copies joined (each keeps '
         'its own codes; check source_systems before naming Sage vs BC). Note: suppliers has '
         'no payment-terms column; terms must be read from captured supplier agreements/emails.',
     ('suppliers', 'lead_time_days'):

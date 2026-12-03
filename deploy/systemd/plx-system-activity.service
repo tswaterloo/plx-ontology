@@ -19,10 +19,11 @@ EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET
-ExecStart=/data/venv/bin/python3 -m operating.system_activity \
-  --state-dir /data/plx-state \
-  --out /data/plx-state/system-activity.json \
-  --aliases /data/plx-state/system-actors.json --weeks 13
+ExecStart=@PLX_CURRENT@/deploy/spark/system_activity.sh \
+  /data/plx-state \
+  /data/plx-state/system-activity.json \
+  /data/scratch/plx-system-activity \
+  --weeks 13
 Nice=10
 CPUWeight=20
 IOSchedulingClass=idle

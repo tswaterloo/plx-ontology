@@ -1033,6 +1033,17 @@ def restart_check(state_dir: Path) -> list[dict[str, Any]]:
                    if failures else "the continuous consumer runs")]
 
 
+def _trim_heap() -> None:
+    """Collect cyclic objects and return free glibc arenas to the OS between serve cycles."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def serve(state_dir: Path, queue: Any, load: Callable[[], Any], *,
           environ: Mapping[str, str], clock: Callable[[], datetime],
           out: Callable[[dict[str, Any]], None], stop: Callable[[], bool],
@@ -1057,11 +1068,13 @@ def serve(state_dir: Path, queue: Any, load: Callable[[], Any], *,
                 if ctx is not None and (monotonic() - loaded >= reload_s or ctx.stale()):
                     ctx.close()
                     ctx = None
+                    _trim_heap()
                 continue
             if ctx is None or monotonic() - loaded >= reload_s or ctx.stale():
                 if ctx is not None:
                     ctx.close()
                     ctx = None
+                    _trim_heap()
                 ctx, loaded = load(), monotonic()
             started = clock()
             summary = dict(ctx.run(clock))
@@ -1071,6 +1084,7 @@ def serve(state_dir: Path, queue: Any, load: Callable[[], Any], *,
             out(summary)
             ran += 1
             last = monotonic()
+            _trim_heap()
     finally:
         if ctx is not None:
             ctx.close()

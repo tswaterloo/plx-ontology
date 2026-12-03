@@ -194,4 +194,478 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(t?.columns).toEqual(["PO", "Status"]);
     expect(t?.rows).toHaveLength(2);
   });
+
+  it("hides the Chart tab for internal lookup metadata tables, merges case-only label duplicates, and keeps strictly one tab active", async () => {
+    const lookupOnlyAnswer = {
+      ...SAMPLE_ANSWER,
+      direct_answer: "Found matching records across systems.",
+      cited: [
+        {
+          about: "names",
+          columns: ["kind", "status", "kind_total"],
+          rows: [
+            ["PurchaseOrder", "closed", "4"],
+            ["PurchaseOrder", "ACTIVE", "2"],
+            ["PurchaseOrder", "Active", "2"],
+          ],
+          records: 3,
+          query: "",
+          as_of: null,
+        },
+      ],
+    } as unknown as Answer;
+
+    render(<AskDisplaySwitcher answer={lookupOnlyAnswer} />);
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.filter((t) => t.getAttribute("aria-selected") === "true")).toHaveLength(1);
+
+    await userEvent.click(screen.getByTestId("display-tab-evidence"));
+    const tabsAfter = screen.getAllByRole("tab");
+    expect(tabsAfter.filter((t) => t.getAttribute("aria-selected") === "true")).toHaveLength(1);
+    expect(screen.getByTestId("display-tab-evidence")).toHaveAttribute("aria-selected", "true");
+
+    // Case-only duplicate labels merge cleanly in deriveChart
+    const cased = {
+      title: "Orders by status",
+      columns: ["status", "orders"],
+      rows: [
+        ["Closed", 4],
+        ["ACTIVE", 2],
+        ["Active", 2],
+      ] as (string | number | null)[][],
+    };
+    const chart = deriveChart(cased, "bar");
+    expect(chart?.labels).toEqual(["Closed", "Active"]);
+    expect(chart?.series[0].values).toEqual([4, 4]);
+  });
+
+  it("strips bold/code markdown in chart numbers and labels and filters mixed % / Change / Invoices summary rows", async () => {
+    const salesAnswer = {
+      ...SAMPLE_ANSWER,
+      direct_answer: [
+        "Sales in November 2026 reached 821,661.03 CAD and 490,964.95 USD.",
+        "",
+        "| Period | CAD | USD |",
+        "| --- | --- | --- |",
+        "| **Nov 2026** | **821,661.03** | **490,964.95** |",
+        "| __Oct 2026__ | __637,051.47__ | 380,123.45 |",
+        "| Nov 2025 | `723,303.67` | 412,000.00 |",
+        "| Change from Oct 2026 | +29.0% | +29.2% |",
+        "| Change from Nov 2025 | +13.6% | +19.2% |",
+        "| Invoices, Nov 2026 | 278 | 164 |",
+      ].join("\n"),
+      cited: [],
+    } as unknown as Answer;
+
+    const extracted = extractTable(salesAnswer, "What were our sales last month?", undefined, undefined);
+    const cadChart = deriveChart(extracted, "bar", 1);
+    expect(cadChart?.labels).toEqual(["Nov 2026", "Oct 2026", "Nov 2025"]);
+    expect(cadChart?.series[0].name).toBe("CAD");
+    expect(cadChart?.series[0].values).toEqual([821661.03, 637051.47, 723303.67]);
+
+    const usdChart = deriveChart(extracted, "bar", 2);
+    expect(usdChart?.labels).toEqual(["Nov 2026", "Oct 2026", "Nov 2025"]);
+    expect(usdChart?.series[0].name).toBe("USD");
+    expect(usdChart?.series[0].values).toEqual([490964.95, 380123.45, 412000]);
+
+    // Homogeneous all-percent tables remain chartable without filtering out rows
+    const pctOnly = {
+      title: "Gross margin by customer",
+      columns: ["Customer", "Margin"],
+      rows: [
+        ["**Maple Labs**", "**24.5%**"],
+        ["Cedar Packaging", "18.2%"],
+        ["North Co", "31.0%"],
+      ] as (string | number | null)[][],
+    };
+    const pctChart = deriveChart(pctOnly, "bar");
+    expect(pctChart?.labels).toEqual(["Maple Labs", "Cedar Packaging", "North Co"]);
+    expect(pctChart?.series[0].values).toEqual([24.5, 18.2, 31]);
+
+    // Interactive Chart tab renders without leaking bold markers or metadata rows
+    render(<AskDisplaySwitcher answer={salesAnswer} title="Sales last month" defaultView="chart" />);
+    const panel = screen.getByTestId("display-panel-chart");
+    expect(panel).toHaveTextContent("Nov 2026");
+    expect(panel).not.toHaveTextContent("**Nov 2026**");
+    expect(panel).not.toHaveTextContent("Change from Oct 2026");
+    expect(panel).not.toHaveTextContent("Invoices, Nov 2026");
+
+    // Cards and Table tabs strip markdown emphasis (** / __ / `) so literal asterisks never appear
+    await userEvent.click(screen.getByTestId("display-tab-cards"));
+    const card0 = screen.getByTestId("display-card-0");
+    expect(card0).toHaveTextContent("Nov 2026");
+    expect(card0).toHaveTextContent("821,661.03");
+    expect(card0).toHaveTextContent("490,964.95");
+    expect(card0).not.toHaveTextContent("**");
+    const card1 = screen.getByTestId("display-card-1");
+    expect(card1).toHaveTextContent("Oct 2026");
+    expect(card1).not.toHaveTextContent("__");
+
+    await userEvent.click(screen.getByTestId("display-tab-table"));
+    const tablePanel = screen.getByTestId("display-panel-table");
+    expect(tablePanel).not.toHaveTextContent("**Nov 2026**");
+    expect(tablePanel).not.toHaveTextContent("**821,661.03**");
+  });
+
+  it("hides the Timeline tab when zero dated milestones exist and shows it with count when milestones exist", () => {
+    const undatedAnswer = {
+      ...SAMPLE_ANSWER,
+      facts: [],
+      cited: [
+        {
+          about: "Revenue by region",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT region, revenue_cad FROM rev",
+          records: 2,
+          columns: ["region", "revenue_cad"],
+          rows: [
+            ["East", "520000"],
+            ["West", "410000"],
+          ],
+        },
+      ],
+    } as unknown as Answer;
+
+    const { rerender } = render(<AskDisplaySwitcher answer={undatedAnswer} />);
+    expect(screen.queryByTestId("display-tab-timeline")).not.toBeInTheDocument();
+
+    rerender(<AskDisplaySwitcher answer={SAMPLE_ANSWER} />);
+    const timelineTab = screen.getByTestId("display-tab-timeline");
+    expect(timelineTab).toBeInTheDocument();
+    expect(timelineTab).toHaveTextContent(/Timeline\s*4/);
+  });
+
+  it("Cards tab supports Show all >24 cards, RecordCell on secondary ID columns, field expand, inline filter, evidence fallback, and hides when empty", async () => {
+    const manyRows = Array.from({ length: 28 }, (_, i) => [
+      `Supplier ${i + 1}`,
+      `PO${100100 + i}`,
+      `SO${200100 + i}`,
+      "Open",
+      "2026-11-10",
+      "2026-11-20",
+      String(i + 2),
+      String(1000 + i * 50),
+      `Notes for row ${i + 1}`,
+    ]);
+    const bigAnswer = {
+      ...SAMPLE_ANSWER,
+      facts: [],
+      subjects: [],
+      cited: [
+        {
+          about: "Wide open POs",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT * FROM open_pos",
+          records: 28,
+          columns: [
+            "supplier",
+            "po_number",
+            "so_number",
+            "status",
+            "order_date",
+            "expected_date",
+            "days_late",
+            "open_amount",
+            "warehouse_note",
+          ],
+          rows: manyRows,
+        },
+      ],
+    } as unknown as Answer;
+
+    const user = userEvent.setup();
+    render(<AskDisplaySwitcher answer={bigAnswer} defaultView="cards" />);
+
+    // Initially renders 24 cards with explicit "Show all 28 cards" button (never silently truncated!)
+    expect(screen.getAllByTestId(/^display-card-\d+$/)).toHaveLength(24);
+    const showAllBtn = screen.getByTestId("cards-show-all");
+    expect(showAllBtn).toHaveTextContent("Show all 28 cards");
+
+    // RecordCell renders on non-col-0 ID columns (po_number & so_number)
+    const card0 = screen.getByTestId("display-card-0");
+    expect(card0.querySelector('button[title="Open PO number PO100100"]')).not.toBeNull();
+    expect(card0.querySelector('button[title="Open SO number SO200100"]')).not.toBeNull();
+
+    // Expanding hidden fields (>6 cols) reveals warehouse_note
+    expect(card0).not.toHaveTextContent("Notes for row 1");
+    await user.click(screen.getByTestId("card-expand-0"));
+    expect(card0).toHaveTextContent("Notes for row 1");
+
+    // Clicking Show all reveals all 28 cards
+    await user.click(showAllBtn);
+    expect(screen.getAllByTestId(/^display-card-\d+$/)).toHaveLength(28);
+
+    // Inline filter bar inside Cards works and clears cleanly
+    const filter = screen.getByTestId("display-cards-filter");
+    await user.type(filter, "PO100127");
+    expect(screen.getAllByTestId(/^display-card-\d+$/)).toHaveLength(1);
+    await user.click(screen.getByTestId("cards-clear-filter-icon"));
+    expect(screen.getAllByTestId(/^display-card-\d+$/)).toHaveLength(24);
+
+    // Non-table answer with evidence populates Cards from evidence (never dead empty state)
+    const evidenceOnlyAnswer = {
+      ...SAMPLE_ANSWER,
+      direct_answer: "Reviewed two emails from Croda.",
+      cited: [],
+      facts: [],
+      subjects: [],
+      evidence: [
+        {
+          handle: "graph-mail://m/1@1",
+          system: "Email",
+          kind: "Email",
+          title: "RE: PO100432 delivery update",
+          who: "Sarah Kim",
+          when: "2026-11-22T15:00:00Z",
+          excerpt: "Confirmed shipment arrives Friday.",
+          open_url: "/source?handle=graph-mail%3A%2F%2Fm%2F1%401",
+          external_url: "https://outlook.office365.com/owa/?ItemID=1",
+          external_label: "Open in Outlook",
+        },
+      ],
+    } as unknown as Answer;
+    render(<AskDisplaySwitcher answer={evidenceOnlyAnswer} defaultView="cards" />);
+    expect(screen.getByText("RE: PO100432 delivery update")).toBeInTheDocument();
+
+    // Truly empty cards hides the Cards tab completely
+    const proseOnly = {
+      ...SAMPLE_ANSWER,
+      direct_answer: "No structured cards here.",
+      cited: [],
+      facts: [{ text: "One undated fact", sources: [] }],
+      subjects: [],
+      evidence: [],
+    } as unknown as Answer;
+    const { container } = render(<AskDisplaySwitcher answer={proseOnly} />);
+    expect(container.querySelector('[data-testid="display-tab-cards"]')).toBeNull();
+  });
+
+  it("Chart tab switches server line chart to Bar cleanly, supports multiple charts, and Evidence Query #2 Inspect rows selects Query #2", async () => {
+    const multiAnswer = {
+      ...SAMPLE_ANSWER,
+      direct_answer: "Summary of two queries.",
+      charts: [
+        {
+          kind: "line",
+          title: "Monthly Revenue Trend",
+          x: "month",
+          labels: ["Jan", "Feb", "Mar"],
+          series: [{ name: "Revenue", values: [100, 140, 180] }],
+        },
+        {
+          kind: "pie",
+          title: "Share by Region",
+          x: "region",
+          labels: ["East", "West"],
+          series: [{ name: "Share", values: [60, 40] }],
+        },
+      ],
+      cited: [
+        {
+          about: "First query POs",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT po_number, total FROM first_q",
+          records: 1,
+          columns: ["po_number", "total"],
+          rows: [["PO-1111", "1000"]],
+        },
+        {
+          about: "Second query invoices",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT invoice_number, balance FROM second_q",
+          records: 1,
+          columns: ["invoice_number", "balance"],
+          rows: [["IN000999", "2500"]],
+        },
+      ],
+    } as unknown as Answer;
+
+    const user = userEvent.setup();
+    render(<AskDisplaySwitcher answer={multiAnswer} defaultView="chart" />);
+
+    // Server chart is "line" -> Line button is pressed initially
+    expect(screen.getByTestId("chart-kind-line")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("chart-kind-bar")).toHaveAttribute("aria-pressed", "false");
+
+    // Switching server line chart to Bar activates Bar cleanly
+    await user.click(screen.getByTestId("chart-kind-bar"));
+    expect(screen.getByTestId("chart-kind-bar")).toHaveAttribute("aria-pressed", "true");
+
+    // Multi-chart switcher switches to chart #2 ("Share by Region")
+    expect(screen.getByTestId("chart-picker")).toBeInTheDocument();
+    await user.click(screen.getByTestId("chart-pick-1"));
+    expect(screen.getByTestId("display-panel-chart")).toHaveTextContent("Share by Region");
+    expect(screen.getByTestId("chart-kind-pie")).toHaveAttribute("aria-pressed", "true");
+
+    // Evidence tab Query #2 "Inspect rows" selects Table #2 ("IN000999") before switching to Table
+    await user.click(screen.getByTestId("display-tab-evidence"));
+    await user.click(screen.getByTestId("inspect-query-rows-1"));
+    const tablePanel = screen.getByTestId("display-panel-table");
+    expect(tablePanel).toHaveTextContent("IN000999");
+    expect(tablePanel).not.toHaveTextContent("PO-1111");
+  });
+
+  it("Timeline includes dated evidence and work_items with clickable links", async () => {
+    const timelineAnswer = {
+      ...SAMPLE_ANSWER,
+      cited: [],
+      facts: [],
+      evidence: [
+        {
+          handle: "graph-mail://m/99@1",
+          system: "Email",
+          kind: "Email",
+          title: "Carrier customs delay notice",
+          who: "Logistics",
+          when: "2026-11-15T09:00:00Z",
+          excerpt: "Held at border.",
+          open_url: "/source?handle=graph-mail%3A%2F%2Fm%2F99%401",
+          external_url: "https://outlook.office365.com/owa/?ItemID=99",
+          external_label: "Open in Outlook",
+        },
+      ],
+      work_items: [
+        {
+          title: "Follow-ups",
+          items: [
+            {
+              source: "Teams",
+              who: "Ana",
+              when: "2026-11-19",
+              text: "Confirm revised ETA with customer",
+              open_url: "/object/SalesOrder/SO-5555",
+            },
+          ],
+        },
+      ],
+    } as unknown as Answer;
+
+    render(<AskDisplaySwitcher answer={timelineAnswer} defaultView="timeline" />);
+    const panel = screen.getByTestId("display-panel-timeline");
+    expect(panel).toHaveTextContent("Carrier customs delay notice");
+    expect(panel).toHaveTextContent("Confirm revised ETA with customer");
+    expect(screen.getByTestId("timeline-open-evidence-0")).toHaveAttribute(
+      "href",
+      "https://outlook.office365.com/owa/?ItemID=99",
+    );
+    expect(screen.getByTestId("timeline-open-work-0-0")).toBeInTheDocument();
+  });
+
+  it("Timeline ignores status/detail substring traps and picks the actual date column (P0 regression)", () => {
+    const statusTableAnswer = {
+      ...SAMPLE_ANSWER,
+      facts: [],
+      evidence: [],
+      cited: [
+        {
+          about: "Orders with status and detail",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT po_number, supplier, status, detail, order_date FROM orders",
+          records: 2,
+          columns: ["po_number", "supplier", "status", "detail", "order_date"],
+          rows: [
+            ["PO-1042", "Maple Labs", "Open", "Awaiting truck", "2026-11-18"],
+            ["PO-1099", "Cedar Packaging", "Late", "Resin delay", "2026-11-25"],
+          ],
+        },
+      ],
+    } as unknown as Answer;
+
+    render(<AskDisplaySwitcher answer={statusTableAnswer} defaultView="timeline" />);
+    const panel = screen.getByTestId("display-panel-timeline");
+    expect(panel).toHaveTextContent("2 dated events");
+    expect(panel).toHaveTextContent("PO-1042");
+    expect(panel).toHaveTextContent("PO-1099");
+    expect(panel).toHaveTextContent("18 Nov 2026");
+    expect(panel).toHaveTextContent("25 Nov 2026");
+  });
+
+  it("Cards Inspect opens PO-1099 (not PO-1042) even when row contains short numeric cell '1' (P0 regression)", async () => {
+    const received: Array<{ q?: string; kind?: string }> = [];
+    const listener = (e: Event) => {
+      received.push((e as CustomEvent).detail);
+    };
+    window.addEventListener("workbench:open-record", listener);
+
+    const cardTargetAnswer = {
+      ...SAMPLE_ANSWER,
+      facts: [],
+      subjects: [
+        {
+          object_id: "PurchaseOrder:bc:PO-1042",
+          type: "PurchaseOrder",
+          label: "PO-1042",
+          open_url: "/object/PurchaseOrder/PO-1042",
+        },
+      ],
+      cited: [
+        {
+          about: "Late POs",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT po_number, supplier, line_count FROM pos",
+          records: 1,
+          columns: ["po_number", "supplier", "line_count"],
+          rows: [["PO-1099", "Maple Labs", "1"]],
+        },
+      ],
+    } as unknown as Answer;
+
+    const user = userEvent.setup();
+    render(<AskDisplaySwitcher answer={cardTargetAnswer} defaultView="cards" />);
+    await user.click(screen.getByTestId("card-inspect-0"));
+    window.removeEventListener("workbench:open-record", listener);
+
+    expect(received).toEqual([{ q: "PO-1099", kind: "PO number" }]);
+  });
+
+  it("resets tableFilter and activeTableIdx when answer prop changes and links ERP evidence in Timeline", async () => {
+    const first = {
+      ...SAMPLE_ANSWER,
+      answer_id: "ans-reset-1",
+      facts: [],
+      evidence: [
+        {
+          handle: "sage://AROBL/CUST01|IN00000366",
+          system: "Sage",
+          kind: "Open document",
+          title: "Open document",
+          who: "CUST01",
+          when: "2026-11-10",
+          excerpt: null,
+          open_url: null,
+          external_url: null,
+          external_label: null,
+        },
+      ],
+    } as unknown as Answer;
+    const second = {
+      ...SAMPLE_ANSWER,
+      answer_id: "ans-reset-2",
+      facts: [],
+      evidence: [],
+      cited: [
+        {
+          about: "Fresh table",
+          as_of: "2026-11-28T10:00:00Z",
+          query: "SELECT po_number FROM pos",
+          records: 1,
+          columns: ["po_number"],
+          rows: [["PO-9999"]],
+        },
+      ],
+    } as unknown as Answer;
+
+    const user = userEvent.setup();
+    const { rerender } = render(<AskDisplaySwitcher answer={first} defaultView="timeline" />);
+    expect(screen.getByTestId("timeline-open-evidence-0")).toHaveAttribute("href", "/ask?find=IN00000366");
+
+    await user.click(screen.getByTestId("display-tab-table"));
+    await user.type(screen.getByTestId("display-table-filter"), "Cedar");
+    expect(screen.getByTestId("display-table-filter")).toHaveValue("Cedar");
+
+    rerender(<AskDisplaySwitcher answer={second} defaultView="table" />);
+    expect(screen.getByTestId("display-table-filter")).toHaveValue("");
+    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-9999");
+  });
 });

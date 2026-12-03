@@ -11,13 +11,21 @@ import {
   expandCommandPrompt,
   filterSkills,
   filterSlashCommands,
+  normalizeAskMode,
   parseSlashInput,
   resolveAskExecution,
 } from "./ask-commands";
 
 describe("ask-commands catalog & parser", () => {
-  it("exposes all 5 Ask modes, 14 slash commands, 8 MCP sources, and 6 display formats", () => {
-    expect(ASK_MODES.map((m) => m.id)).toEqual(["auto", "fast", "deep", "builder", "action"]);
+  it("exposes the 3 active Ask modes (retiring fast/builder), 14 slash commands, 8 MCP sources, and 6 display formats", () => {
+    expect(ASK_MODES.map((m) => m.id)).toEqual(["auto", "deep", "action"]);
+    expect(normalizeAskMode("fast")).toBe("auto");
+    expect(normalizeAskMode("builder")).toBe("deep");
+    expect(normalizeAskMode("deep")).toBe("deep");
+    expect(normalizeAskMode("action")).toBe("action");
+    expect(SLASH_COMMANDS.find((c) => c.id === "sql")?.mode).toBe("auto");
+    expect(SLASH_COMMANDS.find((c) => c.id === "chart")?.mode).toBe("auto");
+    expect(DEPARTMENT_SKILLS.find((s) => s.id === "finance-ar-ap-aging")?.mode).toBe("auto");
     expect(DISPLAY_FORMATS.map((f) => f.id)).toEqual([
       "brief",
       "table",

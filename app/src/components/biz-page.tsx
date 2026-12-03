@@ -4,17 +4,20 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Toolbar } from "@/components/ui/toolbar";
-import { useCommandPalette } from "@/components/command-palette";
+import { useW } from "@/app/(w)/shell";
 import { Button } from "@/components/ui/button";
 import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { bizPage, bizPagePath, peekPane, prefetchRecordHref } from "@/lib/api";
 import { ApiError, plainError } from "@/lib/errors";
-import { cleanPhoneText, formatDate, formatInlineMoney, formatMoneyCents, formatNumber, money, safeHref } from "@/lib/format";
+import { cleanAlsoNumbered, cleanPhoneText, formatDate, formatInlineMoney, formatMoneyCents, formatNumber, money, safeHref } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { rememberOpened } from "@/lib/saved";
 import { ObjectView } from "@/components/object-view";
+import { Cell } from "@/components/biz-cell";
 import type { BizCell, BizKind, BizPage as Page, BizTable } from "@/lib/types";
+
+export { Cell };
 
 /** The record type each page of the business tables shows (Records' tabs file it by it). */
 const TYPE_OF_KIND: Record<BizKind, string> = { purchase_order: "PurchaseOrder", sales_order: "SalesOrder", customer: "Customer", supplier: "Supplier", chain: "Chain", product: "Product", batch: "Batch", supplier_invoice: "SupplierInvoice" };
@@ -43,7 +46,7 @@ const API_HANDLE_BINDINGS: ReadonlyArray<{
 export function objectIdFromHandle(kind: BizKind, rawHandle: string): string | null {
   const h = rawHandle.trim();
   if (!h) return null;
-  const bc = /^bc:\/\/[^/]+\/[^/]+\/(purchaseOrders|salesOrders|customers|vendors)\/([^/@?]+)/i.exec(h);
+  const bc = /^bc:\/\/[^/]+\/[^/]+\/(purchaseOrders|salesOrders|customers|vendors|purchaseInvoices)\/([^/@?]+)/i.exec(h);
   if (bc) {
     const [, entity, id] = bc;
     const low = entity.toLowerCase();
@@ -51,6 +54,7 @@ export function objectIdFromHandle(kind: BizKind, rawHandle: string): string | n
     if (low === "salesorders") return `SalesOrder:bc.sales_orders:${JSON.stringify({ id })}`;
     if (low === "customers") return `Customer:bc.customers:${JSON.stringify({ id })}`;
     if (low === "vendors") return `Supplier:bc.vendors:${JSON.stringify({ id })}`;
+    if (low === "purchaseinvoices") return `SupplierInvoice:bc.purchase_invoices:${JSON.stringify({ id })}`;
   }
   for (const spec of API_HANDLE_BINDINGS) {
     if (spec.kind !== kind) continue;
@@ -70,13 +74,16 @@ function normalizeOrderRef(kind: BizKind, raw: string): string {
   const t = raw.trim();
   if (kind === "purchase_order") return t.replace(/^PO\s+/i, "").trim();
   if (kind === "sales_order") return t.replace(/^SO\s+(?=(?:OR|SO)[- ]?\d)/i, "").replace(/^SO\s+/i, "").trim();
+  if (kind === "supplier_invoice") return t.replace(/^(?:Supplier\s+|Purchase\s+)?Invoice\s+/i, "").trim();
   return t;
 }
 
 /** Fallback ontology lookup ref extracted from a loaded BizPage when the handle format is non-BC. */
 function objectRefFromPage(kind: BizKind, page: Page): string | null {
   const title = (page.title ?? "").trim();
-  if (kind === "purchase_order" || kind === "sales_order") return normalizeOrderRef(kind, title) || null;
+  if (kind === "purchase_order" || kind === "sales_order" || kind === "supplier_invoice") {
+    return normalizeOrderRef(kind, title) || null;
+  }
   if (kind === "supplier" || kind === "customer") {
     const codes = page.facts.find((f) => /^codes?$/i.test(f.label))?.value.text ?? "";
     const firstCode = /^([A-Za-z0-9_-]+)/.exec(codes.trim())?.[1];
@@ -85,37 +92,11 @@ function objectRefFromPage(kind: BizKind, page: Page): string | null {
   return null;
 }
 
-const KINDS: readonly BizKind[] = ["customer", "chain", "supplier", "purchase_order", "sales_order"];
+const KINDS: readonly BizKind[] = ["customer", "chain", "supplier", "purchase_order", "sales_order", "supplier_invoice"];
 
 /** The kind a URL names, from the kinds this page shows; anything else is not a page. */
 export function kindFrom(raw: string | null, allowed: readonly BizKind[]): BizKind | null {
   return raw && (allowed as readonly string[]).includes(raw) && (KINDS as readonly string[]).includes(raw) ? (raw as BizKind) : null;
-}
-
-export function Cell({ c, numeric, fixedCents }: { c: BizCell; numeric?: boolean; fixedCents?: boolean }) {
-  if (c.hidden) return <span className="text-muted" title="You don't have access to this value">Restricted</span>;
-  const text = c.money
-    ? fixedCents
-      ? formatMoneyCents(c.money.amount, c.money.currency)
-      : money(c.money)
-    : c.day
-      ? formatDate(c.day, { short: true })
-      : c.number != null
-        ? formatNumber(c.number)
-        : c.text ?? "";
-  const href = safeHref(c.href);
-  const body = href ? (
-    <Link
-      href={href}
-      {...hoverPrefetchProps(`biz-cell:${href}`, () => prefetchRecordHref?.(href))}
-      className="text-accent hover:underline"
-    >
-      {text}
-    </Link>
-  ) : (
-    text
-  );
-  return <span className={numeric ? "tabular-nums" : undefined}>{body}</span>;
 }
 
 function isNumeric(rows: BizCell[][], i: number): boolean {
@@ -259,7 +240,15 @@ export function BizRecordPage({ allowed, fallbackTitle }: { allowed: readonly Bi
 
 /** A record page's body: its header facts, each section, one Sources line. */
 export function BizArticle({ page, skipLabels }: { page: Page; skipLabels?: ReadonlySet<string> }) {
-  const facts = skipLabels ? page.facts.filter((f) => !skipLabels.has(f.label)) : page.facts;
+  const facts = page.facts.flatMap((f) => {
+    if (skipLabels?.has(f.label)) return [];
+    if (/^also\s+numbered$/i.test(f.label.trim()) && f.value.text != null) {
+      const cleaned = cleanAlsoNumbered(f.value.text, [page.title]);
+      if (!cleaned) return [];
+      return [{ ...f, value: { ...f.value, text: cleaned } }];
+    }
+    return [f];
+  });
   return (
     <article className="min-w-0 max-w-full" data-testid="biz-page">
       {page.subtitle && <p className="text-[12px] text-muted">{page.subtitle}</p>}
@@ -302,13 +291,13 @@ export function BizArticle({ page, skipLabels }: { page: Page; skipLabels?: Read
 
 /** A record page opened with no record in its address: say what it shows and where to go. */
 function NoRecordNamed({ what }: { what: string }) {
-  const { open } = useCommandPalette();
+  const { search } = useW();
   return (
     <div data-testid="no-record-named">
       <p className="text-row text-fg">This page shows one {what}, and this address names none.</p>
       <p className="mt-0.5 text-meta text-muted">Search for it by name or number, or by a file name.</p>
       <div className="mt-3 flex flex-wrap gap-2">
-        <Button size="sm" type="button" onClick={open}>
+        <Button size="sm" type="button" onClick={search}>
           Search
         </Button>
       </div>

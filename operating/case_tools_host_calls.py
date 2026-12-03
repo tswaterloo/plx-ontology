@@ -99,7 +99,7 @@ class _CallsMixin:
         else a new one of this host's own bounds."""
         from integrations.live_source_guard import GuardedTransport, RequestBudget
         self._served, self._refused = {}, {}
-        self._over_budget, self._decided = set(), set()
+        self._decided = set()
         if shared is not None:
             self._bound = shared
             return

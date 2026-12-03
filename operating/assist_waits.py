@@ -156,6 +156,40 @@ def is_agent_notification(*texts: Any, self_assigned: bool = False) -> bool:
     return False
 
 
+_PROMISE_IMMEDIATE_RE = re.compile(
+    r"^(?:i(?:'m| am)\s+)?(?:printing|sending|checking|looking|working|doing|calling|"
+    r"walking|heading|coming|going|updating|uploading|fixing|pulling|getting|forwarding)\b"
+    r".*\b(?:right\s+)?now[.!]?$",
+    re.IGNORECASE,
+)
+_PROMISE_HALLWAY_RE = re.compile(
+    r"^(?:(?:i(?:'ll| will)\s+)?(?:come|stop|drop|swing)\s+(?:by|over|talk|chat|see\s+you|see\s+me)\b"
+    r"(?:\s+(?:in\s+person|at\s+(?:my|your)\s+(?:desk|office)|shortly|soon|later))?[.!]?)$",
+    re.IGNORECASE,
+)
+_PROMISE_VAGUE_ACK_RE = re.compile(
+    r"^(?:i(?:'ll| will)\s+)?(?:look\s+into|check\s+(?:on|into)|get\s+back\s+to\s+you\s+on|review)\s+"
+    r"(?:this|that|it|all\s+of\s+this|these|everything)\s*"
+    r"(?:shortly|soon|later|asap|right\s+away)?[.!]?$",
+    re.IGNORECASE,
+)
+
+
+def is_ephemeral_promise(text: Any) -> bool:
+    """True when a sender's 'promise' phrase is an immediate in-progress remark
+    (``Printing the BC now``), a hallway chat invite (``come talk in person``), or a vague
+    non-deliverable acknowledgement (``look into all of this shortly``) that should not
+    clutter Needs-you as an open commitment."""
+    cleaned = _PROMISE_LEAD_RE.sub("", _clean_text(text)).strip(" .!?:;\"'")
+    if not cleaned:
+        return False
+    return bool(
+        _PROMISE_IMMEDIATE_RE.match(cleaned)
+        or _PROMISE_HALLWAY_RE.match(cleaned)
+        or _PROMISE_VAGUE_ACK_RE.match(cleaned)
+    )
+
+
 def _name_tokens(text: Any) -> set[str]:
     cleaned = _clean_text(text).lower()
     return {t for t in _TOKEN_RE.findall(cleaned) if len(t) >= 2 and t not in _TOPIC_STOPWORDS}
@@ -622,7 +656,10 @@ up AS (
       basis_at = greatest(m.basis_at, EXCLUDED.basis_at),
       title = EXCLUDED.title,
       detail = CASE WHEN m.basis_at < EXCLUDED.basis_at THEN EXCLUDED.detail ELSE m.detail END,
-      next_act = CASE WHEN m.basis_at < EXCLUDED.basis_at THEN EXCLUDED.next_act ELSE m.next_act END,
+      next_act = CASE WHEN m.basis_at < EXCLUDED.basis_at THEN EXCLUDED.next_act
+                      WHEN m.kind = 'wait' AND COALESCE(NULLIF(btrim(m.next_act), ''), 'nothing') = 'nothing'
+                           THEN EXCLUDED.next_act
+                      ELSE m.next_act END,
       due_at = CASE WHEN m.basis_at < EXCLUDED.basis_at THEN EXCLUDED.due_at ELSE m.due_at END,
       counterpart = CASE WHEN m.basis_at < EXCLUDED.basis_at OR m.counterpart = ''
                          THEN EXCLUDED.counterpart ELSE m.counterpart END,
@@ -639,7 +676,9 @@ up AS (
      OR (m.state = 'open' AND m.kind = 'wait'
          AND ({title} ILIKE 'No answer yet from %%'
               OR {title} IS DISTINCT FROM {excluded}
-              OR (m.counterpart = '' AND EXCLUDED.counterpart <> '')))
+              OR (m.counterpart = '' AND EXCLUDED.counterpart <> '')
+              OR (COALESCE(NULLIF(btrim(m.next_act), ''), 'nothing') = 'nothing'
+                  AND EXCLUDED.next_act <> 'nothing')))
   RETURNING m.matter_id, m.basis_at, (xmax = 0) AS fresh),
 logged AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
            SELECT u.matter_id, CASE WHEN u.fresh THEN 'opened' ELSE 'basis_moved' END, '{{}}'::jsonb
@@ -749,6 +788,9 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
             continue
 
         clean_said = _clean_text(said)
+        if kind == "promise" and is_ephemeral_promise(clean_said):
+            noise_skipped += 1
+            continue
         resolved_cp = resolve_wait_counterpart(
             counterpart, clean_said, to_addrs or (), mine_addrs or (), staff_names,
         )

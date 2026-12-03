@@ -929,15 +929,29 @@ def _guarded_read(backend: Any, who: Any, work: Callable[[Any, str], Any]) -> An
                          "read right now; try again in a moment.", status) from None
 
 
-def lifecycle_report(backend: Any, who: Any, po_number: Optional[str] = None
-                     ) -> PurchasingLoopReport:
-    """The reader's lifecycle report: every PO still to follow, or the POs of one number."""
-    from operating.purchasing_loop import load_lifecycle_from_pg
+def lifecycle_report(backend: Any, who: Any, po_number: Optional[str] = None,
+                     *, handle: Optional[str] = None, supplier: Optional[str] = None,
+                     system: Optional[str] = None) -> PurchasingLoopReport:
+    """The reader's lifecycle report: every PO still to follow, or the POs of one number
+    (strictly narrowed by ``handle``/``supplier``/``system`` when provided; fails closed)."""
+    from dataclasses import replace
+    from operating.purchasing_loop import _matches_po_identity, load_lifecycle_from_pg
     custom = getattr(backend, "purchasing_lifecycle_report", None)
     if callable(custom):
-        return custom(who, po_number)
+        report = custom(who, po_number)
+        if handle or supplier or system:
+            kept = tuple(
+                i for i in report.items
+                if _matches_po_identity(
+                    {"po_handle": i.po_handle, "supplier": i.supplier},
+                    handle=handle, supplier=supplier, system=system,
+                )
+            )
+            return replace(report, items=kept, total=len(kept))
+        return report
     return _guarded_read(backend, who, lambda pg, schema: load_lifecycle_from_pg(
-        pg, schema, as_of=business_today(), po_number=po_number))
+        pg, schema, as_of=business_today(), po_number=po_number,
+        handle=handle, supplier=supplier, system=system))
 
 
 def my_pos(report: PurchasingLoopReport, who: Any, scope: str) -> MyPosResponse:
@@ -967,11 +981,15 @@ def register_lifecycle(app: FastAPI, backend: Any, reader: Callable[..., Any]) -
     @app.get("/api/po/lifecycle", response_model=PoLifecycleResponse, tags=["home"],
              responses={401: {}, 422: {}, 503: {}})
     def po_lifecycle(po: str = Query(..., min_length=1, max_length=60),
+                     handle: Optional[str] = Query(None, min_length=1, max_length=512),
+                     supplier: Optional[str] = Query(None, min_length=1, max_length=200),
+                     system: Optional[str] = Query(None, min_length=1, max_length=60),
                      who: Any = Depends(reader)) -> Response:
         """Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage
         number): each step recorded, found in its mail (the exact words, opening the
-        original) or missing, and the changes the mail supports."""
-        report = lifecycle_report(backend, who, po)
+        original) or missing, and the changes the mail supports. Optional ``handle``,
+        ``supplier``, and ``system`` key the lookup to one canonical PO (fail closed)."""
+        report = lifecycle_report(backend, who, po, handle=handle, supplier=supplier, system=system)
         ids = _reader_ids(who)
         body = PoLifecycleResponse(
             as_of=report.as_of.isoformat(), events_status=report.events_status,

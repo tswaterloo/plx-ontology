@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
@@ -85,7 +86,7 @@ class ServingMixin:
         if held is None:
             return []
         door, dsn = held[0], held[1]
-        from operating.ontology_tools_sql import scoped_read
+        from operating.ontology_tools_sql import Door, scoped_read
         from operating.page_reads import pool_for
         from operating.pg import business_views as bv, sql_views
         page_schema = sql_views.page_schema(bv.SCHEMA)
@@ -112,7 +113,7 @@ class ServingMixin:
         try:
             with pool_for(dsn).connection() as pg:
                 found = scoped_read(
-                    pg, door, _read_staff, 1.5, person=True, as_role=False, lock_ms=100
+                    pg, Door(door.grant), _read_staff, 1.5, person=True, as_role=True, lock_ms=100
                 )
         except Exception:  # noqa: BLE001 - fail closed: fall back to team snapshot below
             found = []
@@ -224,7 +225,8 @@ class ServingMixin:
         when needed) so generic words like ``PO`` or ``invoice`` never compute
         ``word_similarity`` over 100k+ rows, and excludes noisy individual Email/Teams
         message sender rows while merging real staff from ``biz_person.staff``."""
-        pool = self.pg()
+        pg_fn = getattr(self, "pg_read", None)
+        pool = pg_fn() if callable(pg_fn) else self.pg()
         if pool is None:
             return None
         phrases = suggest_phrases(q)

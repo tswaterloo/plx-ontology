@@ -60,6 +60,9 @@ PO_SPEC = {
         "type": "object", "additionalProperties": False,
         "properties": {
             "po": {"type": "string", "minLength": 1, "maxLength": 60},
+            "handle": {"type": "string", "minLength": 1, "maxLength": 512},
+            "supplier": {"type": "string", "minLength": 1, "maxLength": 200},
+            "system": {"type": "string", "minLength": 1, "maxLength": 60},
             "scope": {"type": "string", "enum": ["mine", "all"]},
             "offset": {"type": "integer", "minimum": 0}}},
     "annotations": {"readOnlyHint": True, "destructiveHint": False},
@@ -199,24 +202,29 @@ def po_lifecycle(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str
     from . import purchasing_routes as pr
     from .errors import UserFacing
     po = str((args or {}).get("po") or "").strip() or None
+    handle = str((args or {}).get("handle") or "").strip() or None
+    supplier = str((args or {}).get("supplier") or "").strip() or None
+    system = str((args or {}).get("system") or "").strip() or None
     scope = str((args or {}).get("scope") or "mine")
     if scope not in ("mine", "all"):
         return _failed("bad_scope", "scope is mine or all")
     offset = (args or {}).get("offset") if type((args or {}).get("offset")) is int else 0
     try:
-        report = pr.lifecycle_report(backend, reader, po)
+        report = pr.lifecycle_report(backend, reader, po, handle=handle, supplier=supplier,
+                                     system=system)
     except UserFacing as exc:
         return _failed(exc.code, str(exc.message))
     except Exception as exc:  # noqa: BLE001 - said to the model, logged with its trace
         LOG.warning("plx.po_lifecycle unread (%s)", type(exc).__name__, exc_info=True)
         return _failed("po_lifecycle_unreadable", "The purchase orders could not be read now.")
     ids = pr._reader_ids(reader)
-    if po is not None:
+    if po is not None or handle is not None:
         entries = []
         for item in report.items:
             view = pr._lifecycle_po(item, bool(ids & {m.lower() for m in item.mailboxes}))
             entries.append(_po_entry(view, pr.lifecycle_groups(item, report.as_of)))
-        head: dict[str, Any] = {"po": po, "found": len(entries)}
+        head: dict[str, Any] = {"po": po or (entries[0]["po_number"] if entries else handle),
+                                "found": len(entries)}
         if not entries:
             head["note"] = ("No purchase order you may see carries this number (Portal, "
                             "FileMaker, BC and Sage numbers were all read).")
@@ -397,6 +405,26 @@ def state_cards(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         args = e.get("arguments") if isinstance(e.get("arguments"), Mapping) else {}
         if name == PO and isinstance(args.get("po"), str) and got.get("found"):
+            pos = got.get("pos")
+            if isinstance(pos, list) and any(isinstance(p, Mapping) and p.get("handle") for p in pos):
+                from operating.purchasing_loop import _system_of_handle
+                for p in pos:
+                    if not isinstance(p, Mapping):
+                        continue
+                    h = str(p.get("handle") or "").strip() or None
+                    sup = str(p.get("supplier") or "").strip() or None
+                    sys_toks = sorted(_system_of_handle(h or ""))
+                    card: dict[str, Any] = {"kind": "po_lifecycle",
+                                            "ref": str(p.get("po_number") or args["po"]).strip()}
+                    if h:
+                        card["handle"] = h
+                    if sup:
+                        card["supplier"] = sup
+                    if sys_toks:
+                        card["system"] = ",".join(sys_toks)
+                    if card not in out:
+                        out.append(card)
+                continue
             card = {"kind": "po_lifecycle", "ref": args["po"].strip()}
         elif name == PRODUCTION and got.get("section") in CARD_SECTIONS:
             card = {"kind": "production", "section": got["section"]}

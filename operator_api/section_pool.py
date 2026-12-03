@@ -113,6 +113,10 @@ class _Slot:
             self.process.join(timeout=5)
             if self.process.is_alive():
                 self.process.terminate()
+                self.process.join(timeout=5)
+                if self.process.is_alive() and hasattr(self.process, "kill"):
+                    self.process.kill()
+                    self.process.join(timeout=2)
 
 
 class SectionPool:

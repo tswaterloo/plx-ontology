@@ -10,7 +10,7 @@ import { getExplore, getHistory } from "@/lib/api";
 import { formatDateTime, typeLabel } from "@/lib/format";
 import type { ExploreNode, HistoryEntry } from "@/lib/types";
 import { cleanSnippet } from "./comms/clean-message";
-import { nodeHref } from "./link-explorer";
+import { nodeHref } from "@/lib/format";
 
 const TALK = /mail|email|message|teams|chat|thread|meeting|conversation/i;
 // the order's own lines are on the page already

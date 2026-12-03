@@ -1,11 +1,98 @@
 "use client";
 
-import { Fragment, type ReactNode } from "react";
+import dynamic from "next/dynamic";
+import { Fragment, useState, type ReactNode } from "react";
+import { Check, Copy, Workflow } from "@/lib/icons";
 import { inlines, type Block, type Inline } from "@/lib/markdown";
 import { openRecordByNumber } from "@/components/answer-format";
 
+function DiagramSkeleton() {
+  return (
+    <div
+      data-testid="diagram-streaming"
+      aria-busy="true"
+      className="flex min-h-[168px] flex-col items-center justify-center gap-2 rounded-xl border border-border/80 bg-[var(--w-canvas,var(--bg))] p-6 text-muted"
+    >
+      <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+        <Workflow className="size-4 shrink-0 text-muted" strokeWidth={2} aria-hidden />
+        <span>Drawing diagram...</span>
+      </div>
+      <div className="h-2 w-48 rounded bg-surface-2 skeleton-shimmer" />
+      <div className="h-2 w-32 rounded bg-surface-2/80 skeleton-shimmer" />
+    </div>
+  );
+}
+
+const AskDiagramCard = dynamic(
+  () => import("./ask-diagram-card").then((m) => m.AskDiagramCard),
+  { loading: () => <DiagramSkeleton /> },
+);
+
+function diagramKind(lang: string, code: string): "svg" | "mermaid" | null {
+  const norm = lang.trim().toLowerCase();
+  if (norm === "svg") return "svg";
+  if (norm === "mermaid") return "mermaid";
+  if (norm === "xml" && code.trimStart().startsWith("<svg")) return "svg";
+  return null;
+}
+
+function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1800);
+        return;
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+  const label = lang ? lang.toUpperCase() : "TEXT";
+  return (
+    <div
+      data-testid="ask-code-block"
+      data-lang={lang || "text"}
+      className="min-w-0 max-w-full overflow-hidden rounded-xl border border-border/80 bg-[var(--w-canvas,var(--bg))] shadow-2xs"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-surface/50 px-3 py-1">
+        <span className="font-mono text-[10.5px] font-medium uppercase tracking-[0.04em] text-muted">
+          {label}
+        </span>
+        <button
+          type="button"
+          onClick={() => void copy()}
+          data-testid="code-block-copy"
+          className="inline-flex h-6 items-center gap-1 rounded-md border border-transparent px-1.5 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer"
+        >
+          {copied ? (
+            <Check className="size-3 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+          ) : (
+            <Copy className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+          )}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <pre className="max-w-full overflow-x-auto p-3.5 font-mono text-[12.5px] leading-[1.45] text-fg whitespace-pre">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function FencedBlock({ lang, code, closed }: { lang: string; code: string; closed: boolean }) {
+  const kind = diagramKind(lang, code);
+  if (kind) {
+    if (!closed) return <DiagramSkeleton />;
+    return <AskDiagramCard lang={kind} source={code} />;
+  }
+  return <CodeBlockCard lang={lang} code={code} />;
+}
+
 const INLINE_CODE_RE = /(`[^`\n]+`)/g;
-const RECORD_TOKEN_RE = /\b(PO[- ]?\d{5,7}|SO[- ]?\d{5,7}|BC-\d{5}[A-Z]?)\b/g;
+const RECORD_TOKEN_RE = /\b(PO[- ]?\d{4,7}|SO[- ]?\d{4,7}|AO[- ]?\d{4,7}[A-Z]?|BC-\d{4,7}[A-Z]?)\b/g;
 
 /** Ensure currency & comma-grouped decimal amounts never drop a trailing zero (e.g. "522,285.5" -> "522,285.50"). */
 export function normalizeCurrencyTrailingZeros(text: string): string {
@@ -26,7 +113,13 @@ function renderTextWithRecords(text: string, linkRecords: boolean, keyPrefix: st
     const idx = match.index;
     if (idx > last) out.push(<Fragment key={`${keyPrefix}-t-${last}`}>{checked(text.slice(last, idx))}</Fragment>);
     const token = match[1];
-    const kind = token.startsWith("BC-") ? "Batch" : token.startsWith("SO") ? "Sales order" : "Purchase order";
+    const kind = token.startsWith("BC-")
+      ? "Batch"
+      : token.startsWith("AO")
+        ? "Assembly order"
+        : token.startsWith("SO")
+          ? "Sales order"
+          : "Purchase order";
     out.push(
       <button
         key={`${keyPrefix}-r-${idx}`}
@@ -118,19 +211,24 @@ type NestedItem = { inlines: Inline[]; level: number };
 type NestedBlock =
   | { kind: "p"; inlines: Inline[] }
   | { kind: "ul"; items: NestedItem[] }
-  | { kind: "quote"; lines: Inline[][] };
+  | { kind: "quote"; lines: Inline[][] }
+  | { kind: "code"; lang: string; code: string; closed: boolean };
 
 const BULLET_LINE_RE = /^(\s*)(?:[-*•]|\d{1,2}[.)])\s+(.*)$/;
 const HEADING_LINE_RE = /^\s{0,3}#{1,6}\s+(.*)$/;
 const BLOCKQUOTE_LINE_RE = /^\s*>\s?(.*)$/;
+const FENCE_OPEN_RE = /^\s*(`{3,})\s*([A-Za-z0-9_+-]*)\s*$/;
 
-/** Parse markdown while preserving nested bullet indentation levels (0, 1, 2) and blockquotes. */
+/** Parse markdown while preserving nested bullet indentation levels (0, 1, 2), blockquotes, and fenced code/diagram blocks. */
 export function parseNestedMarkdown(text: string | null | undefined): NestedBlock[] {
   if (!text) return [];
   const blocks: NestedBlock[] = [];
   let para: string[] = [];
   let list: NestedItem[] | null = null;
   let quote: Inline[][] | null = null;
+  let fenceLen = 0;
+  let fenceLang = "";
+  let fenceLines: string[] = [];
   const flushPara = () => {
     if (para.length) blocks.push({ kind: "p", inlines: inlines(para.join(" ").replace(/\s+/g, " ").trim()) });
     para = [];
@@ -144,6 +242,27 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
     quote = null;
   };
   for (const raw of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fenceLen > 0) {
+      if (new RegExp(`^\\s*\`{${fenceLen},}\\s*$`).test(raw)) {
+        blocks.push({ kind: "code", lang: fenceLang, code: fenceLines.join("\n"), closed: true });
+        fenceLen = 0;
+        fenceLang = "";
+        fenceLines = [];
+      } else {
+        fenceLines.push(raw);
+      }
+      continue;
+    }
+    const fm = FENCE_OPEN_RE.exec(raw);
+    if (fm) {
+      flushPara();
+      flushList();
+      flushQuote();
+      fenceLen = fm[1].length;
+      fenceLang = (fm[2] ?? "").toLowerCase();
+      fenceLines = [];
+      continue;
+    }
     const line = raw.trimEnd();
     if (!line.trim()) {
       flushPara();
@@ -187,6 +306,9 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
     }
     para.push(line.trim());
   }
+  if (fenceLen > 0) {
+    blocks.push({ kind: "code", lang: fenceLang, code: fenceLines.join("\n"), closed: false });
+  }
   flushPara();
   flushList();
   flushQuote();
@@ -195,7 +317,9 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
       ? b.inlines.some((i) => i.text.trim())
       : b.kind === "quote"
         ? b.lines.length > 0
-        : b.items.length > 0,
+        : b.kind === "code"
+          ? b.code.length > 0 || !b.closed
+          : b.items.length > 0,
   );
 }
 
@@ -222,6 +346,10 @@ export function RichText({
             <p key={i} className={i > 0 ? "mt-3" : undefined}>
               <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
             </p>
+          ) : b.kind === "code" ? (
+            <div key={i} className={i > 0 ? "mt-3" : undefined}>
+              <FencedBlock lang={b.lang} code={b.code} closed={b.closed} />
+            </div>
           ) : b.kind === "quote" ? (
             <blockquote
               key={i}
@@ -258,6 +386,13 @@ export function RichText({
   return (
     <div className={className}>
       {(blocks ?? []).map((b, i) => {
+        if (b.kind === "code") {
+          return (
+            <div key={i} className={i > 0 ? "mt-3" : undefined}>
+              <FencedBlock lang={b.lang} code={b.code} closed={b.closed} />
+            </div>
+          );
+        }
         if (b.kind === "p") {
           const first = b.inlines[0];
           if (first && !first.bold && /^\s*>\s+/.test(first.text)) {

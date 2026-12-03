@@ -37,8 +37,13 @@ HEADING = re.compile(r"^(#{1,3})\s+(.*)$")
 BULLET = re.compile(r"^(\s*)[-*\u2022]\s+(.*)$")
 RULE_ROW = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 DIVIDER = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
-_INLINE = re.compile(r"(\{\+\+.*?\+\+\}|\{--.*?--\}|~~.+?~~|\*\*.+?\*\*|(?<![\w*])\*(?!\s)[^*]+?\*(?![\w*]))",
-                     re.S)
+_INLINE = re.compile(
+    r"(\{\+\+.*?\+\+\}|\{--.*?--\}|~~.+?~~|\*\*.+?\*\*|"
+    r"(?<![\w_])__[^_\s][^_]*?__(?![\w_])|`[^`\n]+`|"
+    r"(?<![\w*])\*(?!\s)[^*]+?\*(?![\w*]))",
+    re.S,
+)
+_HEADING_PREFIX = re.compile(r"^\s*#{1,6}\s+")
 
 
 # ------------------------------------------------------------------------------ blocks
@@ -133,6 +138,10 @@ def runs(text: str) -> list[tuple[str, frozenset[str]]]:
             out += [(t, m | {"strike"}) for t, m in runs(part[2:-2])]
         elif part.startswith("**") and part.endswith("**") and len(part) > 4:
             out += [(t, m | {"b"}) for t, m in runs(part[2:-2])]
+        elif part.startswith("__") and part.endswith("__") and len(part) > 4:
+            out += [(t, m | {"b"}) for t, m in runs(part[2:-2])]
+        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+            out.append((part[1:-1], frozenset()))
         elif part.startswith("*") and part.endswith("*") and len(part) > 2:
             out += [(t, m | {"i"}) for t, m in runs(part[1:-1])]
         else:
@@ -142,6 +151,11 @@ def runs(text: str) -> list[tuple[str, frozenset[str]]]:
 
 def plain(text: str) -> str:
     return "".join(t for t, m in runs(text) if "del" not in m)
+
+
+def strip_md(text: str) -> str:
+    """Strip Markdown heading prefixes (``#``, ``##``, ``###``) and inline markers."""
+    return plain(_HEADING_PREFIX.sub("", str(text or ""))).strip()
 
 
 # the chat answer's mark of a figure it could not trace to a record (``ask_refs``: none since A2): it
@@ -190,6 +204,18 @@ def shown(value: str, decimals: Optional[int]) -> str:
         return value
 
 
+def _sig_decimals(raw_num: str) -> int:
+    """Significant decimal places for display: normalizes trailing-zero SQL money strings
+    like ``2902.650`` to 2 decimals while preserving real 3/4-decimal unit prices like ``0.125``."""
+    if "." not in raw_num:
+        return 0
+    frac = raw_num.split(".", 1)[1]
+    sig = frac.rstrip("0")
+    if len(frac) > 2 and len(sig) <= 2:
+        return 2
+    return min(len(frac), 4)
+
+
 def cell_value(text: str) -> tuple[str, Any, str]:
     """An Excel cell from its text: ("n", number, format) for a number, money or percent,
     ("d", serial, "date") for an ISO date, else ("s", text, "")."""
@@ -198,20 +224,20 @@ def cell_value(text: str) -> tuple[str, Any, str]:
                                          and raw.lstrip("-").startswith("0")):
         if len(raw.replace("-", "").replace(".", "")) > 15:
             return "s", text, ""
-        decimals = len(raw.split(".")[1]) if "." in raw else 0
-        return "n", raw, f"dec{min(decimals, 4)}" if decimals else ""
+        decimals = _sig_decimals(raw)
+        return "n", raw, f"dec{decimals}" if decimals else ""
     m = _MONEY.match(raw)
     if m and (m.group("cur") or "," in m.group("num") or m.group("neg") == "("):
         if (m.group("neg") == "(") != raw.endswith(")"):
             return "s", text, ""
         num = m.group("num").replace(",", "")
-        decimals = len(num.split(".")[1]) if "." in num else 0
+        decimals = _sig_decimals(num)
         value = ("-" if m.group("neg") else "") + num
         if m.group("cur") == "$":
             return "n", value, "money"
         if m.group("cur"):
             return "s", text, ""
-        return "n", value, f"dec{min(decimals, 4)}" if decimals else "int"
+        return "n", value, f"dec{decimals}" if decimals else "int"
     m = _PERCENT.match(raw)
     if m:
         return "n", str(Decimal(m.group(1)) / 100), "pct"
@@ -362,47 +388,169 @@ def docx_block(block: tuple, ids: _Ids) -> str:
 
 # the chart workbook's five cell formats (``chart_ooxml.STYLES``: 0 plain, 1 bold, 2 note,
 # 3 #,##0.00, 4 #,##0) first, so a sheet of text and the chart sheets share one styles part
-XLSX_FORMATS = {"": 0, "int": 4, "dec2": 3, "head": 5, "date": 6, "money": 7, "pct": 8,
-                "title": 9, "dec1": 10, "dec3": 11, "dec4": 12, "bold": 1,
-                "bold dec2": 13, "bold money": 14, "bold int": 15}
+XLSX_FORMATS = {
+    "": 0, "bold": 1, "note": 2, "dec2": 3, "int": 4, "head": 5, "date": 6, "money": 7, "pct": 8,
+    "title": 9, "dec1": 10, "dec3": 11, "dec4": 12,
+    "bold dec2": 13, "bold money": 14, "bold int": 15,
+    "wrap": 16, "zebra": 17, "zebra wrap": 18, "zebra dec2": 19,
+    "zebra int": 20, "zebra date": 21, "zebra money": 22, "zebra pct": 23,
+    "total": 24, "total dec2": 25, "total money": 26, "total int": 27,
+}
+XLSX_HEAD_NAVY = "1F4E78"
+XLSX_ZEBRA_TINT = "F8FAFC"
+XLSX_TOTAL_TINT = "F1F5F9"
 XLSX_STYLES = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    '<numFmts count="6"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" '
+    '<numFmts count="7"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" '
     'formatCode="yyyy-mm-dd"/><numFmt numFmtId="166" formatCode="&quot;$&quot;#,##0.00;'
     '\\-&quot;$&quot;#,##0.00"/><numFmt numFmtId="167" formatCode="0.0%"/><numFmt '
     'numFmtId="168" formatCode="#,##0.0"/><numFmt numFmtId="169" formatCode="#,##0.000"/>'
-    '</numFmts><fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/>'
-    '<sz val="11"/><name val="Calibri"/></font><font><i/><sz val="9"/><color rgb="FF6B7280"/>'
-    '<name val="Calibri"/></font><font><b/><sz val="13"/><name val="Calibri"/></font></fonts>'
-    '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill '
-    'patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor '
-    f'rgb="FF{HEAD_FILL}"/><bgColor indexed="64"/></patternFill></fill></fills>'
-    '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border>'
-    f'<left/><right/><top/><bottom style="thin"><color rgb="FF{RULE}"/></bottom><diagonal/>'
-    '</border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
-    'borderId="0"/></cellStyleXfs><cellXfs count="16">'
-    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-    '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+    '<numFmt numFmtId="170" formatCode="#,##0.0000"/></numFmts>'
+    '<fonts count="5">'
+    '<font><sz val="10.5"/><color rgb="FF1F2937"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="10.5"/><color rgb="FF0F172A"/><name val="Calibri"/></font>'
+    '<font><i/><sz val="9.5"/><color rgb="FF64748B"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="13"/><color rgb="FF0F172A"/><name val="Calibri"/></font>'
+    '<font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+    '</fonts>'
+    '<fills count="5">'
+    '<fill><patternFill patternType="none"/></fill>'
+    '<fill><patternFill patternType="gray125"/></fill>'
+    f'<fill><patternFill patternType="solid"><fgColor rgb="FF{XLSX_HEAD_NAVY}"/>'
+    '<bgColor indexed="64"/></patternFill></fill>'
+    f'<fill><patternFill patternType="solid"><fgColor rgb="FF{XLSX_ZEBRA_TINT}"/>'
+    '<bgColor indexed="64"/></patternFill></fill>'
+    f'<fill><patternFill patternType="solid"><fgColor rgb="FF{XLSX_TOTAL_TINT}"/>'
+    '<bgColor indexed="64"/></patternFill></fill>'
+    '</fills>'
+    '<borders count="4">'
+    '<border><left/><right/><top/><bottom/><diagonal/></border>'
+    '<border><left/><right/><top/><bottom style="medium"><color rgb="FF0F172A"/></bottom>'
+    '<diagonal/></border>'
+    '<border><left/><right/><top/><bottom style="thin"><color rgb="FFE2E8F0"/></bottom>'
+    '<diagonal/></border>'
+    '<border><left/><right/><top style="thin"><color rgb="FF334155"/></top>'
+    '<bottom style="double"><color rgb="FF0F172A"/></bottom><diagonal/></border>'
+    '</borders>'
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    '<cellXfs count="28">'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
+    'applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="1" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
+    'applyAlignment="1"><alignment vertical="center"/></xf>'
     '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" '
     'applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf>'
-    '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" '
+    '<xf numFmtId="164" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="4" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" '
     'applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
-    '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" '
-    'applyAlignment="1"><alignment horizontal="left"/></xf>'
-    '<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="167" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
-    '<xf numFmtId="168" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="169" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-    '<xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" '
-    'applyFont="1"/><xf numFmtId="166" fontId="1" fillId="0" borderId="0" xfId="0" '
-    'applyNumberFormat="1" applyFont="1"/><xf numFmtId="3" fontId="1" fillId="0" borderId="0" '
-    'xfId="0" applyNumberFormat="1" applyFont="1"/>'
+    '<xf numFmtId="165" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="167" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" '
+    'applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="168" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="169" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="170" fontId="0" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="164" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="1" fillId="0" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" '
+    'applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="0" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf>'
+    '<xf numFmtId="164" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="165" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="167" fontId="0" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="0" fontId="1" fillId="4" borderId="3" xfId="0" applyFont="1" applyFill="1" '
+    'applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="164" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="166" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+    '<xf numFmtId="3" fontId="1" fillId="4" borderId="3" xfId="0" applyNumberFormat="1" '
+    'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>'
     '</cellXfs></styleSheet>')
+
+
+_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _xml_escape(text: str) -> str:
+    return escape(_XML_ILLEGAL.sub("", text))
+
+
+_MONEY_HEADER_TOKENS = frozenset({
+    "amount", "total", "balance", "owing", "spend", "cost", "revenue",
+    "subtotal", "tax", "freight", "credit", "debit", "value", "net",
+    "gross", "payment", "price", "sales", "ar", "ap",
+})
+_NON_MONEY_HEADER_TOKENS = frozenset({
+    "id", "no", "num", "number", "code", "ref", "date", "due",
+    "currency", "curr", "ccy", "pct", "percent", "margin", "rate",
+    "days", "day", "age", "qty", "quantity", "count", "status", "type",
+    "year", "month", "sku", "lot", "po", "so", "inv", "invoice",
+    "order", "units", "weight", "score",
+})
+_NON_SUMMABLE_TOKENS = frozenset({
+    "unit", "price", "avg", "average", "mean", "median", "min", "max", "rate",
+})
+_SHORT_CODE_HEADERS = frozenset({
+    "currency", "curr", "ccy", "paid", "uom", "unit", "status", "type", "flag",
+})
+_CURRENCY_HEADERS = frozenset({"currency", "curr", "ccy"})
+_TOTAL_ROW_LABELS = frozenset({"total", "subtotal", "grand total", "sum", "net total", "net balance"})
+
+
+def _header_tokens(label: str) -> set[str]:
+    return set(re.findall(r"[a-z]+", label.lower()))
+
+
+def _is_money_header(label: str) -> bool:
+    if "%" in label:
+        return False
+    toks = _header_tokens(label)
+    if not toks or not (toks & _MONEY_HEADER_TOKENS):
+        return False
+    if toks & _NON_MONEY_HEADER_TOKENS:
+        return False
+    return True
+
+
+def _is_summable_money_header(label: str) -> bool:
+    if not _is_money_header(label):
+        return False
+    return not (_header_tokens(label) & _NON_SUMMABLE_TOKENS)
+
+
+def _is_short_code_header(label: str) -> bool:
+    toks = _header_tokens(label)
+    return bool(toks and toks <= (_SHORT_CODE_HEADERS | {"in", "status"}))
+
+
+def _is_currency_header(label: str) -> bool:
+    return bool(_header_tokens(label) & _CURRENCY_HEADERS)
 
 
 def column(n: int) -> str:
@@ -416,84 +564,284 @@ def column(n: int) -> str:
 
 
 def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
-               literal: bool = False, allow_formulas: bool = False) -> str:
+               literal: bool = False, allow_formulas: bool = False,
+               auto_totals: bool = False) -> str:
     """A worksheet of ``rows`` (each a list of cell texts) with typed cells, a styled and
-    frozen header row and column widths from the content (module doc, **Excel**).
+    frozen header row, zebra striping, sensible column widths from table cells only, and
+    optional live ``=SUM(...)`` totals when currency is uniform (module doc, **Excel**).
     ``literal`` keeps cell text verbatim without Markdown inline parsing.
     When ``allow_formulas`` is True (and ``literal`` is False), leading ``=...`` expressions
     are emitted as real ``<f>...</f>`` Excel formula cells."""
-    def text_of(raw: str) -> str:
-        return raw if literal else plain(raw)
+    import math
+
+    def text_of(raw: str, *, strip_heading: bool = False) -> str:
+        s = str(raw if raw is not None else "")
+        if literal:
+            return s
+        return strip_md(s) if strip_heading else plain(s)
 
     rows = [list(r)[:max_cols] if max_cols is not None else list(r) for r in rows]
-    header_at = None
+    header_at: Optional[int] = None
     for i, r in enumerate(rows[:15]):
         texts = [text_of(c).strip() for c in r]
         if len([t for t in texts if t]) >= 2 and all(cell_value(t)[0] == "s" for t in texts if t) \
                 and i + 1 < len(rows) and len(rows[i + 1]) >= 2:
             header_at = i
             break
+
+    # Identify the contiguous table block beneath header_at (for widths, formatting, totals, filter)
+    table_width = len(rows[header_at]) if header_at is not None else 0
+    first_data = (header_at + 1) if header_at is not None else len(rows)
+    last_data = first_data - 1
+    if header_at is not None:
+        idx = first_data
+        while idx < len(rows):
+            row_cells = rows[idx]
+            non_empty = [c for c in row_cells if str(c or "").strip()]
+            if not non_empty:
+                break
+            if len(row_cells) == 1 and len(non_empty) == 1 and table_width >= 2:
+                break
+            last_data = idx
+            idx += 1
+
+    header_labels = [text_of(c).strip() for c in rows[header_at]] if header_at is not None else []
     decimals: dict[int, int] = {}
-    for r, row in enumerate(rows):
+    col_kinds: dict[int, set[str]] = {}
+    col_money_sym: set[int] = set()
+    col_nonempty: dict[int, int] = {}
+    for r_idx, row in enumerate(rows):
+        in_body = header_at is not None and first_data <= r_idx <= last_data
+        if header_at is not None and not in_body:
+            continue
         for c, raw in enumerate(row):
             stripped = text_of(raw).strip()
+            if not stripped:
+                continue
             if allow_formulas and not literal and stripped.startswith("=") and len(stripped) > 1:
                 continue
             kind, _v, fmt = cell_value(stripped)
-            if kind == "n" and fmt.startswith("dec") and r != header_at:
+            col_nonempty[c] = col_nonempty.get(c, 0) + 1
+            col_kinds.setdefault(c, set()).add(fmt if fmt in ("pct", "money") else kind)
+            if fmt == "money":
+                col_money_sym.add(c)
+            if kind == "n" and fmt.startswith("dec") and r_idx != header_at:
                 decimals[c] = max(decimals.get(c, 0), int(fmt[3:]), 2)
-    widths: dict[int, int] = {}
-    xml_rows = []
-    for r, row in enumerate(rows, 1):
-        xml = []
-        single = len([c for c in row if c.strip()]) == 1 and len(row) == 1
-        max_lines = 1
+
+    all_numeric_cols: set[int] = set()
+    date_cols: set[int] = set()
+    if header_at is not None:
+        for c in range(table_width):
+            kinds_c = col_kinds.get(c, set())
+            if not kinds_c:
+                continue
+            if kinds_c == {"d"}:
+                date_cols.add(c)
+            elif kinds_c <= {"n", "money"}:
+                all_numeric_cols.add(c)
+                if c < len(header_labels) and _is_money_header(header_labels[c]) and c not in col_money_sym:
+                    decimals[c] = max(decimals.get(c, 0), 2)
+
+    # First pass: compute sensible table-only column widths (never polluted by title/subtitle prose)
+    raw_widths: dict[int, int] = {}
+    data_max_lens: dict[int, int] = {}
+    has_multi_col = any(len(r) >= 2 for r in rows)
+    for r_idx, row in enumerate(rows):
+        single = len([c for c in row if str(c or "").strip()]) == 1 and len(row) == 1
+        if header_at is not None and (r_idx < header_at or r_idx > last_data):
+            continue
+        if header_at is None and single and has_multi_col:
+            continue
         for c, raw in enumerate(row):
             text = text_of(raw)
+            stripped = text.strip()
+            if not stripped:
+                continue
+            if allow_formulas and not literal and stripped.startswith("=") and len(stripped) > 1:
+                shown_len = 12
+            else:
+                kind, _v, fmt = cell_value(stripped)
+                if kind == "d":
+                    shown_len = 12
+                elif kind == "n":
+                    shown_len = len(stripped) + 3
+                else:
+                    lines_in_cell = stripped.splitlines() or [""]
+                    shown_len = max(len(part) for part in lines_in_cell)
+            raw_widths[c] = max(raw_widths.get(c, 0), shown_len)
+            if header_at is None or r_idx > header_at:
+                data_max_lens[c] = max(data_max_lens.get(c, 0), shown_len)
+
+    col_widths: dict[int, int] = {}
+    wrap_cols: set[int] = set()
+    for c, w in sorted(raw_widths.items()):
+        h_label = header_labels[c] if c < len(header_labels) else ""
+        if literal:
+            cw = min(max(w + 2, 10), 60)
+            if w > cw - 2:
+                wrap_cols.add(c)
+        elif c in date_cols:
+            cw = min(max(w + 2, 12), 14)
+        elif _is_short_code_header(h_label) and data_max_lens.get(c, 0) <= 8:
+            cw = min(max(w + 3, 10), 14)
+        elif c in all_numeric_cols:
+            cw = min(max(w + 3, 11), 20)
+        else:
+            cw = min(max(w + 3, 10), 44)
+            if w > 38:
+                wrap_cols.add(c)
+        col_widths[c] = cw
+
+    # Determine whether to append a live =SUM(...) Totals row
+    summable_cols: list[int] = []
+    if auto_totals and not literal and header_at is not None and (last_data - first_data + 1) >= 2:
+        last_first_cell = text_of(rows[last_data][0]).strip().lower() if rows[last_data] else ""
+        already_totalled = any(lbl in last_first_cell for lbl in _TOTAL_ROW_LABELS)
+        mixed_currency = False
+        if not already_totalled:
+            for c, h_label in enumerate(header_labels):
+                if _is_currency_header(h_label):
+                    cur_vals: set[str] = set()
+                    missing_cur = False
+                    for ri in range(first_data, last_data + 1):
+                        if not any(text_of(cell).strip() for cell in rows[ri]):
+                            continue
+                        val_c = text_of(rows[ri][c]).strip().upper() if c < len(rows[ri]) else ""
+                        if not val_c:
+                            missing_cur = True
+                            break
+                        cur_vals.add(val_c)
+                    if missing_cur or len(cur_vals) > 1:
+                        mixed_currency = True
+                        break
+        if not already_totalled and not mixed_currency:
+            for c, h_label in enumerate(header_labels):
+                if c in all_numeric_cols and _is_summable_money_header(h_label):
+                    summable_cols.append(c)
+
+    # Render rows
+    xml_rows = []
+    seen_title = False
+    for r_idx, row in enumerate(rows):
+        r = r_idx + 1
+        xml = []
+        single = len([c for c in row if str(c or "").strip()]) == 1 and len(row) == 1
+        is_header = header_at is not None and r_idx == header_at
+        is_body = header_at is not None and first_data <= r_idx <= last_data
+        is_zebra = is_body and ((r_idx - first_data) % 2 == 1)
+        is_pre_header = header_at is not None and r_idx < header_at
+        is_post_table = header_at is not None and r_idx > last_data
+        max_lines = 1
+        for c, raw in enumerate(row):
+            raw_str = str(raw if raw is not None else "")
+            strip_heading = (not literal) and (single or is_pre_header or is_post_table)
+            text = text_of(raw_str, strip_heading=strip_heading)
             ref = f"{column(c)}{r}"
             stripped = text.strip()
             if not stripped:   # a blank the line holds (a form's "Label:|") stays a cell
-                xml.append(f'<c r="{ref}" t="inlineStr"><is><t></t></is></c>')
+                s_blank = f' s="{XLSX_FORMATS["zebra"]}"' if is_zebra else ""
+                xml.append(f'<c r="{ref}"{s_blank} t="inlineStr"><is><t></t></is></c>')
                 continue
             bold = False if literal else (
-                any("b" in m for _, m in runs(raw))
-                and all("b" in m for t, m in runs(raw) if t.strip())
+                any("b" in m for _, m in runs(raw_str))
+                and all("b" in m for t, m in runs(raw_str) if t.strip())
             )
             if allow_formulas and not literal and stripped.startswith("=") and len(stripped) > 1 \
-                    and not (header_at is not None and r - 1 == header_at):
-                f_fmt = f"bold dec2" if bold else "dec2"
+                    and not is_header:
+                f_fmt = "bold dec2" if bold else "dec2"
                 f_style = XLSX_FORMATS.get(f_fmt, XLSX_FORMATS["dec2"])
-                xml.append(f'<c r="{ref}" s="{f_style}"><f>{escape(stripped[1:].strip())}</f></c>')
-                widths[c] = max(widths.get(c, 0), 12)
+                xml.append(f'<c r="{ref}" s="{f_style}"><f>{_xml_escape(stripped[1:].strip())}</f></c>')
+                col_widths[c] = max(col_widths.get(c, 10), 12)
                 continue
             kind, value, fmt = cell_value(text)
-            if kind == "n" and fmt in ("", "int") or fmt.startswith("dec"):
+            if kind == "n" and (fmt in ("", "int") or fmt.startswith("dec")):
                 fmt = f"dec{decimals[c]}" if decimals.get(c) else fmt
-            if header_at is not None and r - 1 == header_at:
-                kind, value, fmt = "s", text, "head"
-            elif kind == "s" and single and header_at is not None and r - 1 < header_at:
-                fmt = "title"
+            if is_header:
+                kind, value, fmt = "s", stripped, "head"
+            elif single and is_pre_header:
+                is_md_heading = raw_str.lstrip().startswith("#")
+                if not seen_title or is_md_heading:
+                    fmt = "title"
+                    seen_title = True
+                else:
+                    fmt = "note"
+            elif single and is_post_table:
+                fmt = "note"
             elif bold:
                 fmt = "bold" if kind == "s" or not fmt else f"bold {fmt}" \
                     if f"bold {fmt}" in XLSX_FORMATS else fmt
+            elif is_body:
+                if kind == "s" and c in wrap_cols:
+                    fmt = "zebra wrap" if is_zebra else "wrap"
+                elif is_zebra:
+                    z_key = f"zebra {fmt}".strip() if fmt else "zebra"
+                    if z_key in XLSX_FORMATS:
+                        fmt = z_key
             style = XLSX_FORMATS.get(fmt, 0)
             s = f' s="{style}"' if style else ""
             if kind in ("n", "d"):
                 xml.append(f'<c r="{ref}"{s}><v>{value}</v></c>')
-                shown_len = 12 if kind == "d" else len(stripped) + 2
             else:
                 xml.append(f'<c r="{ref}"{s} t="inlineStr"><is><t xml:space="preserve">'
-                           f"{escape(stripped)}</t></is></c>")
+                           f"{_xml_escape(stripped)}</t></is></c>")
                 lines_in_cell = stripped.splitlines() or [""]
-                max_lines = max(max_lines, len(lines_in_cell))
-                shown_len = max(len(part) for part in lines_in_cell)
-            if not (single and fmt == "title"):
-                widths[c] = max(widths.get(c, 0), shown_len)
-        ht = f' ht="{min(120.0, 18.0 + (max_lines - 1) * 14.0):.1f}" customHeight="1"' \
+                if c in wrap_cols and is_body:
+                    cw = max(col_widths.get(c, 40) - 2, 12)
+                    est = sum(max(1, math.ceil(len(part) / cw)) for part in lines_in_cell)
+                    max_lines = max(max_lines, est)
+                else:
+                    max_lines = max(max_lines, len(lines_in_cell))
+        ht = f' ht="{min(120.0, 19.5 + (max_lines - 1) * 14.0):.1f}" customHeight="1"' \
             if max_lines > 1 else ""
         xml_rows.append(f'<row r="{r}"{ht}>' + "".join(xml) + "</row>")
-    cols = "".join(f'<col min="{c + 1}" max="{c + 1}" width="{min(max(w + 2, 8), 60)}" '
-                   'customWidth="1"/>' for c, w in sorted(widths.items()))
+
+        # Append live =SUM(...) Totals row right after last_data
+        if summable_cols and r_idx == last_data:
+            total_r = r + 1
+            label_col = next((i for i in range(table_width) if i not in summable_cols), 0)
+            first_excel = first_data + 1
+            last_excel = last_data + 1
+            t_xml = []
+            for c in range(table_width):
+                tref = f"{column(c)}{total_r}"
+                if c in summable_cols:
+                    col_letter = column(c)
+                    if c in col_money_sym:
+                        t_style = XLSX_FORMATS["total money"]
+                    elif decimals.get(c, 0) == 0:
+                        t_style = XLSX_FORMATS["total int"]
+                    else:
+                        t_style = XLSX_FORMATS["total dec2"]
+                    t_xml.append(
+                        f'<c r="{tref}" s="{t_style}"><f>SUM({col_letter}{first_excel}:'
+                        f'{col_letter}{last_excel})</f></c>'
+                    )
+                    col_widths[c] = max(col_widths.get(c, 11), 13)
+                elif c == label_col:
+                    t_xml.append(
+                        f'<c r="{tref}" s="{XLSX_FORMATS["total"]}" t="inlineStr">'
+                        '<is><t xml:space="preserve">Total</t></is></c>'
+                    )
+                else:
+                    t_xml.append(
+                        f'<c r="{tref}" s="{XLSX_FORMATS["total"]}" t="inlineStr"><is><t></t></is></c>'
+                    )
+            xml_rows.append(f'<row r="{total_r}" ht="22.0" customHeight="1">' + "".join(t_xml) + "</row>")
+
+    # Re-index trailing rows below the inserted Total row (anchored strictly to XML tags)
+    if summable_cols and last_data + 1 < len(rows):
+        shifted = []
+        for idx_xml, row_xml in enumerate(xml_rows):
+            if idx_xml > last_data + 1:
+                old_r = idx_xml
+                new_r = idx_xml + 1
+                row_xml = re.sub(rf'<row r="{old_r}"', f'<row r="{new_r}"', row_xml, count=1)
+                row_xml = re.sub(rf'<c r="([A-Z]+){old_r}"', rf'<c r="\g<1>{new_r}"', row_xml)
+            shifted.append(row_xml)
+        xml_rows = shifted
+
+    cols = "".join(f'<col min="{c + 1}" max="{c + 1}" width="{cw}" customWidth="1"/>'
+                   for c, cw in sorted(col_widths.items()))
     view = ""
     filt = ""
     if header_at is not None:
@@ -501,12 +849,8 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
         view = (f'<sheetViews><sheetView workbookViewId="0"><pane ySplit="{header_at + 1}" '
                 f'topLeftCell="{top}" activePane="bottomLeft" state="frozen"/></sheetView>'
                 "</sheetViews>")
-        last = header_at + 1
-        while last < len(rows) and any(c.strip() for c in rows[last]):
-            last += 1
-        width = len(rows[header_at])
-        if last > header_at + 1:
-            filt = f'<autoFilter ref="A{header_at + 1}:{column(width - 1)}{last}"/>'
+        if last_data >= first_data and table_width >= 1:
+            filt = f'<autoFilter ref="A{header_at + 1}:{column(table_width - 1)}{last_data + 1}"/>'
     ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
     return (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet {ns}>{view}'
             + (f"<cols>{cols}</cols>" if cols else "") + "<sheetData>" + "".join(xml_rows)

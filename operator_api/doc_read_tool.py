@@ -62,21 +62,34 @@ _IMAGE_MIME_MAGIC = (
     (b"GIF89a", "image/gif"),
 )
 _NO_OCR_IMAGE_NOTE = "Image attached for visual inspection (no printed text detected by OCR)"
+# Batch plx.read_document caps (Wave 20F): read up to 6 citations/refs in one call
+# (e.g. all PDF/workbook attachments on an email) under one bounded output budget
+# (<= 38 KB serialized JSON so Claude Code never truncates the response to a disk stub),
+# running the exact same per-citation ACL + egress gate on every ref.
+BATCH_MAX = 6
+BATCH_TOTAL_CHARS = 24_000
+BATCH_MIN_DOC_CHARS = 1500
+BATCH_MAX_BYTES = 38_000
 
 SPEC = {
     "name": NAME,
     "description": (
-        "Read one document to the end from its original: every sheet and row of a "
-        "workbook (dates shown as dates), every page of a PDF (scanned pages read by OCR), "
-        "captured raster images (.png, .jpg, .jpeg, .webp, .tif, .bmp, .gif) attached for "
-        "direct visual inspection alongside on-demand local OCR, a Word file's tables, "
-        "headers and footers, a deck's slides and notes. "
+        "Read one document (citation) or a batch of up to 6 documents (citations) from "
+        "their originals: every sheet and row of a workbook (dates shown as dates), every "
+        "page of a PDF (scanned pages read by OCR), captured raster images (.png, .jpg, "
+        ".jpeg, .webp, .tif, .bmp, .gif) attached for direct visual inspection alongside "
+        "on-demand local OCR, a Word file's tables, headers and footers, a deck's slides "
+        "and notes. "
         "Use it when plx.open's text is cut or a sheet says truncated, when an attached "
-        "image has no stored text, when an attached file's text was cut, or when the answer "
-        "needs rows or pages further in. citation: a sharepoint:// or mail-attachment "
-        "(graph-mail://...#attachment=...&sha256=...) citation or short ref from plx.search "
-        "or plx.open, or a file: citation of the person's own file. With no "
-        "offset or find: the first part and the outline (sheets with row counts, pages). "
+        "image has no stored text, when an attached file's text was cut, when an email has "
+        "multiple PDF/workbook attachments to inspect in one turn (citations: [...]), or "
+        "when the answer needs rows or pages further in. citation / citations: a "
+        "sharepoint:// or mail-attachment (graph-mail://...#attachment=...&sha256=...) "
+        "citation or short ref from plx.search or plx.open, or a file: citation of the "
+        "person's own file. With no offset or find: the first part and the outline (sheets "
+        "with row counts, pages). citations returns documents in order with bounded text "
+        "and supports optional find or chars; each ref passes the exact same ACL and "
+        "exclusion gates. "
         "offset: the next part (next_offset of the last read); find: the lines holding all "
         "the words (an item code, a name, a PO), each with its offset and sheet or page. "
         "Rows read 'r<row> | cell | cell'. To count, total or filter a sheet or CSV, send "
@@ -97,8 +110,11 @@ SPEC = {
         "lists its members (name, size, kind); member 'a.xlsx' (or 'inner.zip!a.xlsx') reads "
         "that file."),
     "inputSchema": {
-        "type": "object", "additionalProperties": False, "required": ["citation"],
+        "type": "object", "additionalProperties": False,
+        "oneOf": [{"required": ["citation"]}, {"required": ["citations"]}],
         "properties": {"citation": {"type": "string", "maxLength": 2000},
+                       "citations": {"type": "array", "minItems": 1, "maxItems": BATCH_MAX,
+                                     "items": {"type": "string", "maxLength": 2000}},
                        "offset": {"type": "integer", "minimum": 0},
                        "chars": {"type": "integer", "minimum": 1000,
                                  "maximum": doc_read.MAX_WINDOW},
@@ -456,6 +472,222 @@ def _table(out: dict[str, Any], text: str, about: Mapping[str, Any], citation: s
     return out
 
 
+_BATCH_FORBIDDEN = ("offset", "sheet", "where", "sum", "header_row", "table", "skip", "member")
+
+
+def _call_batch(backend: Any, reader: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Read up to ``BATCH_MAX`` citations in one call, enforcing the exact same per-citation
+    ACL and egress gates on every ref while keeping total output bounded."""
+    if "citation" in arguments:
+        return _error("invalid_input", "send citation (one) or citations (up to 6), not both")
+    bad_args = [k for k in _BATCH_FORBIDDEN if k in arguments]
+    if bad_args:
+        return _error(
+            "invalid_input",
+            "citations supports plain read (optional chars) or find only; call with a single "
+            f"citation for {', '.join(bad_args)}",
+        )
+    many = arguments.get("citations")
+    if not isinstance(many, list) or not many or len(many) > BATCH_MAX:
+        return _error("invalid_input", f"citations must be a list of 1 to {BATCH_MAX} citations")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in many:
+        if not isinstance(item, str) or not item.strip():
+            return _error("invalid_input", "each entry in citations must be a non-empty string")
+        c = item.strip()
+        if c in seen:
+            return _error("invalid_input", "citations must not contain duplicates")
+        seen.add(c)
+        cleaned.append(c)
+    chars = arguments.get("chars")
+    if chars is not None and (isinstance(chars, bool) or not isinstance(chars, int)
+                              or chars < 1000 or chars > doc_read.MAX_WINDOW):
+        return _error("invalid_input", f"chars must be an integer between 1000 and {doc_read.MAX_WINDOW}")
+    words = arguments.get("find")
+    if words is not None and (not isinstance(words, str) or not words.strip()):
+        return _error("invalid_input", "find must be words")
+    per_doc = min(chars or doc_read.WINDOW, max(BATCH_MIN_DOC_CHARS, BATCH_TOTAL_CHARS // len(cleaned)))
+    remaining = BATCH_TOTAL_CHARS
+    documents: list[dict[str, Any]] = []
+    for c in cleaned:
+        single_args: dict[str, Any] = {"citation": c}
+        if words is not None:
+            single_args["find"] = words
+        else:
+            single_args["chars"] = min(per_doc, max(1000, remaining))
+        got = _call_single(backend, reader, single_args, include_image=False)
+        if "error" in got:
+            documents.append({"citation": c, "error": got["error"]})
+            continue
+        if words is None:
+            content = got.get("content")
+            text = content.get("untrusted_text") if isinstance(content, Mapping) else None
+            if isinstance(text, str):
+                if len(text) > remaining:
+                    cut = max(0, remaining)
+                    got = dict(got)
+                    got["content"] = {"untrusted_text": text[:cut]}
+                    got["truncated"] = True
+                    got["complete"] = False
+                    if "offset" in got and isinstance(got.get("offset"), int):
+                        got["returned"] = cut
+                        got["next_offset"] = got["offset"] + cut
+                    remaining = 0
+                else:
+                    remaining -= len(text)
+        documents.append(got)
+    succeeded = sum(1 for d in documents if "error" not in d)
+    result: dict[str, Any] = {
+        "documents": documents,
+        "count": len(cleaned),
+        "succeeded": succeeded,
+        "failed": len(cleaned) - succeeded,
+        "window_chars": per_doc,
+    }
+    return _fit_batch_bytes(result, BATCH_MAX_BYTES)
+
+
+def _format_find_matches(matches: Sequence[Mapping[str, Any]]) -> str:
+    return "\n".join(f"@{m['offset']} [{m['in'] or '-'}] {m['line']}" for m in matches)
+
+
+def _fit_batch_bytes(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Guarantee a batch ``plx.read_document`` payload serializes to ``<= max_bytes``
+    UTF-8 JSON bytes (so clients never truncate it to a disk stub) across ALL modes
+    (plain read, ``find`` matches, multi-byte UTF-8, huge outlines, and oversized
+    ``not_read`` / ``error`` strings) with no arbitrary iteration cap."""
+    import json
+
+    def encoded_len(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"),
+                              default=str).encode("utf-8"))
+
+    if encoded_len(result) <= max_bytes:
+        return result
+    docs = [dict(d) for d in result["documents"]]
+    out = {**result, "documents": docs}
+
+    # First cap oversized error / not_read diagnostic strings so they cannot starve document data.
+    for doc in docs:
+        err = doc.get("error")
+        if isinstance(err, Mapping):
+            err_copy = dict(err)
+            for k in ("message", "detail"):
+                v = err_copy.get(k)
+                if isinstance(v, str) and len(v) > 400:
+                    err_copy[k] = v[:400]
+            doc["error"] = err_copy
+        nr = doc.get("not_read")
+        if isinstance(nr, str) and len(nr) > 400:
+            doc["not_read"] = nr[:400]
+
+    while True:
+        size = encoded_len(out)
+        if size <= max_bytes:
+            return out
+        excess = size - max_bytes
+
+        # 1. Trim find-mode matches (and keep content.untrusted_text strictly in sync).
+        match_idx, match_bytes = -1, 0
+        for idx, doc in enumerate(docs):
+            matches = doc.get("matches")
+            if isinstance(matches, list) and matches:
+                mb = encoded_len(matches)
+                if mb > match_bytes:
+                    match_idx, match_bytes = idx, mb
+        if match_idx >= 0:
+            doc = docs[match_idx]
+            matches = list(doc["matches"])
+            if len(matches) > 1:
+                # Drop tail proportionally (at least 1 item) so convergence is O(log N).
+                keep_n = max(0, min(len(matches) - 1,
+                                    len(matches) - max(1, (len(matches) * excess) // max(match_bytes * 2, 1),
+                                                       len(matches) // 3)))
+                matches = matches[:keep_n]
+            else:
+                line = str(matches[0].get("line") or "")
+                if len(line) > 64:
+                    m0 = dict(matches[0])
+                    m0["line"] = line[:len(line) // 2]
+                    m0["truncated"] = True
+                    matches = [m0]
+                else:
+                    matches = []
+            doc["matches"] = matches
+            doc["content"] = {"untrusted_text": _format_find_matches(matches)}
+            doc["returned"] = len(matches)
+            total_matched = doc.get("matched_total")
+            if isinstance(total_matched, int):
+                doc["more"] = max(0, total_matched - len(matches))
+            else:
+                doc["more"] = int(doc.get("more") or 0) + 1
+            doc["next_skip"] = len(matches)
+            doc["truncated"] = True
+            doc["complete"] = False
+            continue
+
+        # 2. Trim plain-read document content.untrusted_text (UTF-8 byte-aware).
+        best_idx, best_bytes = -1, 0
+        for idx, doc in enumerate(docs):
+            content = doc.get("content")
+            text = content.get("untrusted_text") if isinstance(content, Mapping) else None
+            if isinstance(text, str) and text:
+                tb = len(text.encode("utf-8"))
+                if tb > best_bytes:
+                    best_idx, best_bytes = idx, tb
+        if best_idx >= 0:
+            doc = docs[best_idx]
+            text = doc["content"]["untrusted_text"]
+            target_bytes = max(0, best_bytes - max(excess, best_bytes // 3, 256))
+            keep = min(len(text) - 1, int(len(text) * target_bytes / max(best_bytes, 1)))
+            keep = max(0, keep)
+            doc["content"] = {"untrusted_text": text[:keep]}
+            doc["truncated"] = True
+            doc["complete"] = False
+            if "offset" in doc and isinstance(doc.get("offset"), int):
+                doc["returned"] = keep
+                doc["next_offset"] = doc["offset"] + keep
+            continue
+
+        # 3. Trim outlines all the way down to 0 if needed.
+        outline_idx, outline_len = -1, 0
+        for idx, doc in enumerate(docs):
+            outline = doc.get("outline")
+            if isinstance(outline, list) and len(outline) > outline_len:
+                outline_idx, outline_len = idx, len(outline)
+        if outline_idx >= 0:
+            doc = docs[outline_idx]
+            doc["outline"] = doc["outline"][:outline_len // 2]
+            doc["truncated"] = True
+            doc["complete"] = False
+            continue
+
+        # 4. Last resort: trim long diagnostic/metadata strings on docs so max_bytes holds.
+        shrunk = False
+        for doc in docs:
+            for k in ("not_read", "note", "captured_text_note", "ocr_note_more",
+                      "ocr_note", "name", "citation"):
+                v = doc.get(k)
+                if isinstance(v, str) and len(v) > 40:
+                    doc[k] = v[:len(v) // 2]
+                    shrunk = True
+            err = doc.get("error")
+            if isinstance(err, Mapping):
+                err_copy = dict(err)
+                changed = False
+                for k in ("message", "detail"):
+                    v = err_copy.get(k)
+                    if isinstance(v, str) and len(v) > 40:
+                        err_copy[k] = v[:len(v) // 2]
+                        changed = True
+                if changed:
+                    doc["error"] = err_copy
+                    shrunk = True
+        if not shrunk:
+            return out
+
+
 def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
     """One ``plx.read_document`` call as ``reader`` (see the module doc)."""
     if not isinstance(arguments, Mapping):
@@ -463,9 +695,17 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
     unknown = sorted(set(arguments) - set(SPEC["inputSchema"]["properties"]))
     if unknown:
         return _error("invalid_input", "unknown arguments: " + ", ".join(unknown)[:200])
+    if "citations" in arguments:
+        return _call_batch(backend, reader, arguments)
+    return _call_single(backend, reader, arguments, include_image=True)
+
+
+def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
+                 include_image: bool = True) -> dict[str, Any]:
+    """Single-citation ``plx.read_document`` execution."""
     citation = arguments.get("citation")
     if not isinstance(citation, str) or not citation.strip():
-        return _error("invalid_input", "send citation")
+        return _error("invalid_input", "send citation or citations")
     citation = citation.strip()
     offset, chars, words = arguments.get("offset"), arguments.get("chars"), arguments.get("find")
     for name, value in (("offset", offset), ("chars", chars)):
@@ -630,13 +870,19 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
                 and not about["not_read"],
                 "content": {"untrusted_text": page["text"]}})
     if is_raster and (offset is None or offset == 0):
-        image_block = _prepare_image_block(data)
-        if image_block is not None:
-            out["_image_block"] = image_block
-            out["note"] = (_NO_OCR_IMAGE_NOTE if not text.strip()
-                           else "Image attached for visual inspection alongside OCR text.")
-        elif about.get("ocr_unread"):
-            return _error("unreadable", str(about["ocr_unread"]))
+        if include_image:
+            image_block = _prepare_image_block(data)
+            if image_block is not None:
+                out["_image_block"] = image_block
+                out["note"] = (_NO_OCR_IMAGE_NOTE if not text.strip()
+                               else "Image attached for visual inspection alongside OCR text.")
+            elif about.get("ocr_unread"):
+                return _error("unreadable", str(about["ocr_unread"]))
+        else:
+            out["note"] = (
+                "Raster image; call plx.read_document with this single citation for direct "
+                "visual inspection."
+            )
     elif is_raster and about.get("ocr_unread") and not text.strip():
         return _error("unreadable", str(about["ocr_unread"]))
     return out

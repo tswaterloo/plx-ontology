@@ -27,6 +27,7 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -1128,6 +1129,42 @@ def _ids(pg: Any, handles: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
+_STANDBY_READ_DSN: Any = None
+_STANDBY_MARK_FAILED: Any = None
+
+
+def set_standby_router(read_dsn_fn: Any, mark_failed_fn: Any) -> None:
+    """Register the upper-layer standby router (called by ``operator_api.standby_reads``)."""
+    global _STANDBY_READ_DSN, _STANDBY_MARK_FAILED
+    _STANDBY_READ_DSN = read_dsn_fn
+    _STANDBY_MARK_FAILED = mark_failed_fn
+
+
+def _standby_target(dsn: str, door: Any = None) -> str:
+    """Lag-guarded standby DSN for read-only page queries when healthy and current, else ``dsn``."""
+    fn = _STANDBY_READ_DSN
+    if fn is None:
+        return dsn
+    decided = getattr(door, "decided", None)
+    stamp = decided.get("stamp") if isinstance(decided, Mapping) else None
+    min_stamp = stamp if isinstance(stamp, int) else None
+    try:
+        chosen = fn(dsn, min_door_stamp=min_stamp)
+    except Exception:  # noqa: BLE001
+        return dsn
+    return chosen or dsn
+
+
+def _mark_standby_failed(dsn: str) -> None:
+    fn = _STANDBY_MARK_FAILED
+    if fn is None:
+        return
+    try:
+        fn(dsn)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class PageReads:
     """The reads over ``base`` (the host's ``OntologyTools``) through ``plx.sql``'s door,
     on the page pool's own connections."""
@@ -1179,33 +1216,37 @@ class PageReads:
             log.warning("item gate failed on %d of %d linked files", failed, len(handles))
         return sorted(allowed), "gate_error" if failed else ""
 
-    def _decide_door(self, actor: Any) -> dict[str, Any]:
+    def _decide_door(self, actor: Any, *, records_only: bool = False) -> dict[str, Any]:
         """The reader's door as a page read decides it (``actor``: the gated actor the host
         passes, under the policy the host pinned for this call), checked in a read
-        transaction at the current stamp; kept on this thread for ``grant_ahead``."""
+        transaction at the current stamp; kept on this thread for ``grant_ahead``.
+        ``records_only=True`` decides the identical record ``Door`` and stamp without
+        running the slow comms/SharePoint file-gate scan (used by ``/api/source`` for
+        structured ``api://`` / ``bc://`` records, which never read comms or files)."""
         from operating.ontology_tools_sql import SqlTool, reader_door, scoped_read
         door = reader_door(self.base, actor)
-        # the communications views' six settings (``SqlTool._comms_settings``), decided here with
-        # the door and held with it: a GET never decides them (the owner's first decision reads the
-        # Teams windows for a minute and more)
-        from operating.pg import business_comms as bc
-        tool = SqlTool(self.base)
-        comms = tool._comms_settings(self.base._scope(actor, self.base.clock()), actor)
-        # SharePoint files: a FULL reader's are listed by the door alone (as plx.sql does,
-        # business_comms.FILES_FULL). Any other reader's go through the host's item gate (the real
-        # rule, one definition: ``_item_allowed``) over every file the index links, decided HERE,
-        # ahead, with the door: the allowed handles are the seventh setting and the page keeps
-        # only those (``served.comms_sql``). No item gate on the host: files stay off, said.
         dsn = self._dsn()
-        if tool._files_reader(actor):
-            comms = {**comms, bc.FILES_SETTING: bc.FILES_FULL, FILES_OK: "[]", FILES_STATE: ""}
-        elif getattr(self.base, "item_gate", None) is not None:
-            allowed, state = self._allowed_files(dsn, actor)
-            comms = {**comms, bc.FILES_SETTING: bc.FILES_SEARCH, FILES_OK: json.dumps(allowed),
-                     FILES_STATE: state}
-        else:
-            comms = {**comms, bc.FILES_SETTING: "", FILES_OK: "[]", FILES_STATE: ""}
-        dsn = self._dsn()
+        comms: dict[str, str] | None = None
+        if not records_only:
+            # the communications views' six settings (``SqlTool._comms_settings``), decided here with
+            # the door and held with it: a GET never decides them (the owner's first decision reads the
+            # Teams windows for a minute and more)
+            from operating.pg import business_comms as bc
+            tool = SqlTool(self.base)
+            comms = tool._comms_settings(self.base._scope(actor, self.base.clock()), actor)
+            # SharePoint files: a FULL reader's are listed by the door alone (as plx.sql does,
+            # business_comms.FILES_FULL). Any other reader's go through the host's item gate (the real
+            # rule, one definition: ``_item_allowed``) over every file the index links, decided HERE,
+            # ahead, with the door: the allowed handles are the seventh setting and the page keeps
+            # only those (``served.comms_sql``). No item gate on the host: files stay off, said.
+            if tool._files_reader(actor):
+                comms = {**comms, bc.FILES_SETTING: bc.FILES_FULL, FILES_OK: "[]", FILES_STATE: ""}
+            elif getattr(self.base, "item_gate", None) is not None:
+                allowed, state = self._allowed_files(dsn, actor)
+                comms = {**comms, bc.FILES_SETTING: bc.FILES_SEARCH, FILES_OK: json.dumps(allowed),
+                         FILES_STATE: state}
+            else:
+                comms = {**comms, bc.FILES_SETTING: "", FILES_OK: "[]", FILES_STATE: ""}
         stamp = door_stamp(dsn)   # read before: a stamp moved since makes the door re-decided
         with pool_for(dsn).connection() as pg:
             scoped_read(pg, door, lambda pg: None, 0, person=True)   # no statement limit
@@ -1218,7 +1259,8 @@ class PageReads:
         ``_decide_door``: the same ``reader_door`` this decides otherwise) with its store, read
         on the caller's thread; both None: the door decided here from the host's policy for
         ``actor``. One without the other is refused."""
-        from operating.ontology_tools_sql import ToolError, reader_door, scoped_read
+        from operating import call_limits
+        from operating.ontology_tools_sql import Busy, ToolError, reader_door, scoped_read
         import psycopg
         from operating.pg.pool import PoolTimeout
         try:
@@ -1231,7 +1273,7 @@ class PageReads:
             if isinstance(arguments, Mapping) and arguments.get("decide_door"):
                 if door is not None:
                     raise PageReadError("invalid_request", "a door ahead is not decided again")
-                return self._decide_door(actor)
+                return self._decide_door(actor, records_only=arguments.get("decide_door") == "records")
             wanted = _wanted(arguments)
             dsn = dsn if dsn is not None else self._dsn()
             seconds = _seconds()
@@ -1252,26 +1294,50 @@ class PageReads:
                     got[name] = {"columns": cols, "rows": [list(r) for r in rows]}
                 return got
 
-            with pool_for(dsn).connection() as pg:
-                # a person's page: the person-only views (Freightcom kept; no model reads
-                # this tool's answers), the reader's door decided in the read's own
-                # transaction on this connection (never the store's own)
-                # a read that has a live path (the record page's items, a plan section's
-                # stored row) never waits on a refresh's lock (it holds one on a swapped table
-                # for minutes): past LOCK_MS the door answers "not ready" and the page reads
-                # the live path. Every other read has none and keeps the longer wait.
-                has_live_path = any(name in LIVE_FALLBACK for name, _, _ in wanted)
-                reads = scoped_read(pg, door if door is not None else reader_door(
-                                        self.base, actor), work, seconds,
-                                    person=True,
-                                    **({"lock_ms": LOCK_MS} if has_live_path else {}))
-                out: dict[str, Any] = {"reads": reads}
-                if arguments.get("ids"):
-                    handles = sorted({row[r["columns"].index("handle")]
-                                      for r in reads.values() if "handle" in r["columns"]
-                                      for row in r["rows"]} - {None})
-                    out["ids"] = _ids(pg, handles)
-            return out
+            def _run_on(target_dsn: str) -> dict[str, Any]:
+                with pool_for(target_dsn).connection() as pg:
+                    # a person's page: the person-only views (Freightcom kept; no model reads
+                    # this tool's answers), the reader's door decided in the read's own
+                    # transaction on this connection (never the store's own)
+                    # a read that has a live path (the record page's items, a plan section's
+                    # stored row) never waits on a refresh's lock (it holds one on a swapped table
+                    # for minutes): past LOCK_MS the door answers "not ready" and the page reads
+                    # the live path. Every other read has none and keeps the longer wait.
+                    has_live_path = any(name in LIVE_FALLBACK for name, _, _ in wanted)
+                    reads = scoped_read(pg, door if door is not None else reader_door(
+                                            self.base, actor), work, _seconds(),
+                                        person=True,
+                                        **({"lock_ms": LOCK_MS} if has_live_path else {}))
+                    out: dict[str, Any] = {"reads": reads}
+                    if arguments.get("ids"):
+                        handles = sorted({row[r["columns"].index("handle")]
+                                          for r in reads.values() if "handle" in r["columns"]
+                                          for row in r["rows"]} - {None})
+                        out["ids"] = _ids(pg, handles)
+                return out
+
+            target = _standby_target(dsn, door)
+            if target != dsn:
+                try:
+                    return _run_on(target)
+                except (PoolTimeout, psycopg.Error):
+                    _mark_standby_failed(target)
+                except ToolError as exc:
+                    if exc.code not in ("unavailable", "not_ready", "timeout"):
+                        raise
+                    _mark_standby_failed(target)
+            # Retry transient view-swap / recovery-conflict Busy errors briefly (matching
+            # SqlTool._scoped) while respecting request cancellation and remaining deadline.
+            for delay in (0.15, 0.35, None):
+                try:
+                    return _run_on(dsn)
+                except Busy:
+                    if delay is None or call_limits.cancelled():
+                        raise
+                    left = call_limits.seconds_left()
+                    if left is not None and left <= delay + 0.5:
+                        raise
+                    time.sleep(delay)
         except PageReadError as exc:
             return {"error": {"code": exc.code, "message": exc.message}}
         except ToolError as exc:
@@ -1329,15 +1395,34 @@ class PageReads:
                 or not 0 < len(ask["object_id"]) <= 700:
             raise PageReadError("invalid_request", "send {\"resolve\": {\"view\": one of "
                                 f"{sorted(RESOLVABLE)}, \"object_id\": ...}}}}")
-        with pool_for(dsn or self._dsn()).connection() as pg:
-            with pg.transaction():
-                pg.execute("SET TRANSACTION READ ONLY")
-                pg.execute(f"SET LOCAL statement_timeout = {int(PAGE_SECONDS * 1000)}")
-                got = pg.execute(
-                    f"SELECT handle FROM {bv.SCHEMA}.lineage WHERE view = %s AND "
-                    "object_ids @> ARRAY[%s]::text[] ORDER BY handle LIMIT 1",
-                    (ask["view"], ask["object_id"])).fetchone()
-        return {"handle": got[0] if got else None}
+        primary = dsn or self._dsn()
+        target = _standby_target(primary)
+        def _query_lineage(conn_dsn: str) -> Any:
+            with pool_for(conn_dsn).connection() as pg:
+                with pg.transaction():
+                    pg.execute("SET TRANSACTION READ ONLY")
+                    pg.execute(f"SET LOCAL statement_timeout = {int(PAGE_SECONDS * 1000)}")
+                    return pg.execute(
+                        f"SELECT handle FROM {bv.SCHEMA}.lineage WHERE view = %s AND "
+                        "object_ids @> ARRAY[%s]::text[] ORDER BY handle LIMIT 1",
+                        (ask["view"], ask["object_id"])).fetchone()
+        if target != primary:
+            try:
+                got = _query_lineage(target)
+                return {"handle": got[0] if got else None}
+            except Exception:  # noqa: BLE001 - fall back to primary seamlessly
+                _mark_standby_failed(target)
+        from operating import call_limits
+        import psycopg
+        for delay in (0.15, None):
+            try:
+                got = _query_lineage(primary)
+                return {"handle": got[0] if got else None}
+            except (psycopg.errors.LockNotAvailable, psycopg.errors.SerializationFailure):
+                if delay is None or call_limits.cancelled():
+                    raise
+                time.sleep(delay)
+        return {"handle": None}
 
 
 # the record pages a record id can open (``PageReads._resolve``)
@@ -1367,6 +1452,24 @@ def grant_ahead(view: Any) -> tuple[Any, str, int | None, dict[str, str]]:
         raise PageReadError("not_served", "this reader's host serves no page reads")
     reads.decided.value = None
     out = view._call(TOOL_NAME, {"decide_door": True})
+    if isinstance(out, Mapping) and "error" in out:
+        raise PageReadError(str(out["error"].get("code")), str(out["error"].get("message")))
+    got = getattr(reads.decided, "value", None)
+    if got is None:
+        raise PageReadError("not_served", "the door was not decided")
+    return got
+
+
+def grant_records_ahead(view: Any) -> tuple[Any, str, int | None, Any]:
+    """Fast variant of ``grant_ahead`` deciding ONLY the reader's record ``Door`` and stamp
+    (identical ACLs, skipping the slow comms/SharePoint file-gate scan) for structured
+    record reads like ``/api/source``."""
+    table = getattr(getattr(getattr(view, "access", None), "host", None), "table", None) or {}
+    reads = (table.get(TOOL_NAME) or {}).get("reads")
+    if not isinstance(reads, PageReads):
+        raise PageReadError("not_served", "this reader's host serves no page reads")
+    reads.decided.value = None
+    out = view._call(TOOL_NAME, {"decide_door": "records"})
     if isinstance(out, Mapping) and "error" in out:
         raise PageReadError(str(out["error"].get("code")), str(out["error"].get("message")))
     got = getattr(reads.decided, "value", None)

@@ -284,6 +284,9 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
                 app.state.event_center.shutdown()
                 server.should_exit = True
             signal.signal(signal.SIGTERM, _on_sigterm)
+        from .zombie_reaper import ZombieReaper, backend_protected_pids
+        reaper = ZombieReaper(protected=lambda: backend_protected_pids(backend))
+        reaper.start()
         thread = threading.Thread(target=server.run, name="uvicorn", daemon=True)
         thread.start()
         try:
@@ -291,6 +294,7 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
         except KeyboardInterrupt:
             pass
         finally:
+            reaper.stop()
             app.state.event_center.shutdown()
             server.should_exit = True
             thread.join(timeout=10)

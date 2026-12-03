@@ -683,3 +683,82 @@ class SchemaBehindTests(unittest.TestCase):
         self.assertIsNotNone(self.q.conn.execute(
             "SELECT 1 FROM information_schema.columns WHERE table_schema = 'jobq'"
             " AND table_name = 'jobs' AND column_name = 'workspace'").fetchone())
+
+
+class NotifyDrainTests(unittest.TestCase):
+    """Burst NOTIFY events are drained non-blockingly in one wake so worker & inline
+    callers run a single clean admission pass instead of back-to-back lock churn."""
+
+    def test_wait_and_drain_empties_burst_for_worker_and_inline(self):
+        class FakeListen:
+            def __init__(self, queued: list[str]) -> None:
+                self.queued = list(queued)
+                self.calls: list[tuple[float | None, int | None]] = []
+
+            def execute(self, sql: str) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def notifies(self, *, timeout=None, stop_after=None):
+                self.calls.append((timeout, stop_after))
+                if not self.queued:
+                    return
+                if stop_after == 1:
+                    yield self.queued.pop(0)
+                else:
+                    # Simulate multi-packet drain: yield up to 4 per non-blocking poll
+                    for _ in range(min(4, len(self.queued))):
+                        yield self.queued.pop(0)
+
+        # 1. Direct wait_and_drain empties 10 burst events in one wake
+        fl = FakeListen([f"n{i}" for i in range(10)])
+        self.assertEqual(jq.wait_and_drain(fl, timeout=5.0), 10)
+        self.assertEqual(fl.queued, [])
+        self.assertEqual(fl.calls[0], (5.0, 1))
+        self.assertTrue(all(c == (0, None) for c in fl.calls[1:]))
+        # Empty timeout performs no extra non-blocking drain poll
+        fl_empty = FakeListen([])
+        self.assertEqual(jq.wait_and_drain(fl_empty, timeout=0.1), 0)
+        self.assertEqual(fl_empty.calls, [(0.1, 1)])
+
+        # 2. Ticket._wake drains all queued notifications in one call
+        fake_q = mock.MagicMock()
+        fake_q.host = "h"
+        fake_q.classes = {"tests": CLASSES["tests"]}
+        ticket = inline.Ticket(fake_q, "tests")
+        fl_inline = FakeListen([f"i{i}" for i in range(7)])
+        ticket._listen = fl_inline
+        ticket._wake(2.0)
+        self.assertEqual(fl_inline.queued, [])
+        self.assertEqual(fl_inline.calls[0], (2.0, 1))
+
+        # 3. Worker.serve drains the full burst between pass 1 and pass 2
+        fl_worker = FakeListen([f"w{i}" for i in range(9)])
+        w = Worker(fake_q, FakeExecutor(), owner="w:test", say=lambda m: None)
+        passes_run = 0
+
+        def fake_pass() -> None:
+            nonlocal passes_run
+            passes_run += 1
+
+        w.run_pass = fake_pass
+        with mock.patch("psycopg.connect", return_value=fl_worker):
+            w.serve(poll_s=1.0, passes=2)
+        self.assertEqual(passes_run, 2)
+        self.assertEqual(fl_worker.queued, [])
+        self.assertEqual(fl_worker.calls[0], (1.0, 1))
+
+    @unittest.skipIf(_DSN is None, "no scratch Postgres")
+    def test_wait_and_drain_live_postgres_burst(self):
+        import psycopg
+        with psycopg.connect(_DSN, autocommit=True) as listen, \
+                psycopg.connect(_DSN, autocommit=True) as sender:
+            listen.execute(f"LISTEN {jq.CHANNEL}")
+            for i in range(12):
+                sender.execute(f"SELECT pg_notify(%s, %s)", (jq.CHANNEL, f"burst-{i}"))
+            got = jq.wait_and_drain(listen, timeout=5.0)
+            self.assertEqual(got, 12)
+            # Queue is completely drained: non-blocking check sees 0 remaining
+            self.assertEqual(list(listen.notifies(timeout=0)), [])

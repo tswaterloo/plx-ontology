@@ -928,6 +928,59 @@ def resolve_external_links_batch(
     return resolved
 
 
+COPY_LABEL = "Opens copy"
+
+
+def describe_source_link(
+    handle: str,
+    system: str = "",
+    *,
+    external_url: Optional[str] = None,
+    external_label: Optional[str] = None,
+    reader: Optional[LinkReader] = None,
+    fields: Optional[Mapping[str, Any]] = None,
+    copy: Optional[tuple[str, str]] = None,
+    no_link_override: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return honest link metadata for any source handle.
+
+    - Verified native external ``https://`` URL -> ``opens_copy=False``, ``copy_label=None``, ``no_link=None``.
+    - Otherwise (opens captured copy in Workbench) -> ``opens_copy=True``,
+      ``copy_label="Opens copy"``, and a plain ``no_link`` reason explaining why it opens a copy.
+    """
+    safe = _safe_https(external_url)
+    if safe:
+        return {
+            "external_url": safe,
+            "external_label": external_label or label_for_external_url(safe, handle),
+            "opens_copy": False,
+            "copy_label": None,
+            "no_link": None,
+        }
+    reason = no_link_override or no_link_reason(
+        handle, system, reader=reader, fields=fields, copy=copy,
+    )
+    return {
+        "external_url": None,
+        "external_label": None,
+        "opens_copy": True,
+        "copy_label": COPY_LABEL,
+        "no_link": reason,
+    }
+
+
+def is_link_honest(item: Mapping[str, Any]) -> bool:
+    """True when an evidence/source payload either has a verified https external URL to its
+    original system OR plainly marks itself as opening a captured copy."""
+    ext = _safe_https(item.get("external_url"))
+    if ext:
+        return True
+    if bool(item.get("opens_copy")) and str(item.get("copy_label") or "").strip():
+        return True
+    note = str(item.get("no_link") or item.get("copy_note") or "").strip().lower()
+    return bool(note and ("copy" in note or "opens here" in note or "no page" in note))
+
+
 def resolve_external_link(
     handle: str,
     *,

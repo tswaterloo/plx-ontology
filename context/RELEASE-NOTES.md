@@ -320,6 +320,15 @@ Changed:
 - Data trust & accuracy: numbers_check plx_eval+delivered_no_receipt, trust.files artifact filter & mail date hydration, customer Sage code+currency disambiguation, register assist-workflows & mail-links timers
 - Fast priority mail capture: cold-folder cadence/rotation and skip-read-back option for pilot instant mail latency
 
+## Update 2026-12-03
+Changed:
+- Wave 12D (layer-contract fixed): Perpetual pilot warmth, ACL-verified SWR, lag-guarded Spark standby reads, Spark offload & zombie reaping
+- Wave 12B: 4 general ACL-enforced Ask business-answer package tools (PO, party+last-contact, shipment costs, pricing catalog), dynamic handle LIKE guardrail + 6 Ask gaps
+- Wave 13A (prompt budget trimmed): Parallel Ask answer check
+- Wave 13D: Close unwired P0s
+- Wave 15B: Fix /api/files?carrying= 503 (plx_page_reader + 525x CTE), Ross/Jesse /api/source 404 (0.13ms vs 22.8s), view-swap Busy retries & 499 client-abort logging, and Assist duplicate reply-thread dedup
+- Wave 14B: Eliminate ontology_delta 10.1 GB RAM blowup via server-side cursor streaming for link_marks & range slices, early cap folding, memory reclamation, SQLite close & MALLOC_ARENA_MAX=4
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

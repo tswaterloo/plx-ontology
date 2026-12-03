@@ -371,5 +371,38 @@ class GatherTest(unittest.TestCase):
             self.assertNotIn(dg.PARTIAL, notes)
 
 
+class BundleInstallTest(unittest.TestCase):
+    def test_learn_bundle_and_install_out_preserve_templates_and_exemplars(self) -> None:
+        from operating import doc_style_mine as dm
+        import hashlib, os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, bundle_dir, back_dir, target = (
+                root / "state", root / "bundle", root / "back", root / "state/doc-style",
+            )
+            (bundle_dir / "blobs").mkdir(parents=True)
+            state.mkdir()
+            raw = xlsx({(1, 1): "Quote", (1, 2): "Oat Oil 25 kg", (2, 1): "Price", (2, 2): "$12.43"})
+            digest = hashlib.sha256(raw).hexdigest()
+            (bundle_dir / "blobs" / digest).write_bytes(raw)
+            docs = [{
+                "author": "alex@petrasoap.com", "kind": "quote",
+                "source": f"graph-mail://m/{i}", "sent": f"2026-11-0{i}T12:00:00Z",
+                "digest": digest, "store": "bundle", "counterparty": f"cust{i}.com",
+                "names": [], "subject": f"Quote {i}",
+            } for i in (1, 2)]
+            (bundle_dir / "docs.json").write_text(json.dumps(docs), encoding="utf-8")
+            got = dm.learn_bundle(bundle_dir, back_dir, workers=1)
+            self.assertEqual(got["documents"], 2)
+            self.assertEqual(got["read"], 2)
+            self.assertEqual(got["templates"], 1)
+            inst = dm.install_out(state, back_dir, target)
+            self.assertEqual(inst["templates"], 1)
+            self.assertEqual(inst["exemplars_installed"], 1)
+            self.assertEqual(len(ds.load(target / "templates.json")), 1)
+            self.assertEqual((target / "exemplars" / digest).read_bytes(), raw)
+            self.assertEqual(os.stat(target / "templates.json").st_mode & 0o777, 0o640)
+
+
 if __name__ == "__main__":
     unittest.main()

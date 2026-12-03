@@ -48,6 +48,24 @@ describe("answer tables", () => {
     expect(code?.className).toContain("whitespace-nowrap");
     expect(note?.className).not.toContain("whitespace-nowrap");
   });
+
+  it("uses compact density and wrapping headers/text cells for wide 8-column PO tables so rightmost columns stay visible", () => {
+    const md = [
+      "| PO | Supplier | Buyer | Ordered | Requested by | Days overdue | Open value | PO total |",
+      "|---|---|---|---|---|---|---|---|",
+      "| PO100414 | Actera Ingredients & Specialty Chemicals Corp. | Taylor Valton | 2026-10-01 | 2026-10-20 | 44 | 19,662.00 USD | 19,662.00 USD |",
+    ].join("\n");
+    render(<AnswerText text={md} />);
+    const table = screen.getByRole("table");
+    expect(table).toHaveAttribute("data-dense", "true");
+    const poTotalHeader = screen.getByText("PO total").closest("th");
+    expect(poTotalHeader?.className).toContain("whitespace-normal");
+    expect(poTotalHeader?.className).toContain("px-2");
+    const supplierCell = screen.getByText("Actera Ingredients & Specialty Chemicals Corp.").closest("td");
+    expect(supplierCell?.className).toContain("break-words");
+    expect(supplierCell?.className).toContain("max-w-[190px]");
+    expect(screen.getAllByText("19,662.00 USD")).toHaveLength(2);
+  });
 });
 
 describe("answer table type", () => {
@@ -478,11 +496,111 @@ describe("Ask chart placement and streaming", () => {
     expect(screen.getByTestId("thought-process-sources")).toHaveTextContent("supplier balances");
     expect(screen.getByTestId("thought-process-measures")).toHaveTextContent("Net invoiced revenue");
 
-    const card = screen.getByTestId("artifact-card");
-    expect(card).toHaveTextContent("Monthly revenue for 2026 (CAD)");
+    // Inline chart exposes side-panel open right in its header toolbar (never double-rendered as a bottom ArtifactStreamCard)
+    expect(screen.queryByTestId("artifact-card")).toBeNull();
     await userEvent.click(screen.getByTestId("open-side-panel"));
     expect(onOpenArtifact).toHaveBeenCalledTimes(1);
     expect(onOpenArtifact.mock.calls[0][0]).toMatchObject({ kind: "chart", title: "Monthly revenue for 2026 (CAD)" });
+  });
+
+  it("never auto-synthesizes inline charts from intermediate SQL lookup tables, keeps verification copy executive-clean, and renders structured Options A-D cards", async () => {
+    const onAsk = vi.fn();
+    const decisionAnswer: Answer = {
+      ...simple,
+      question: "How should we handle late PO 100432?",
+      direct_answer: [
+        "Two viable paths exist for PO 100432.",
+        "",
+        "### Option A: Expedite air freight (Recommended)",
+        "- Why: Keeps the Dec 10 fill line on schedule.",
+        "- Pros: Zero customer SLA penalty.",
+        "- Risk: Adds $1,200 air surcharge.",
+        "",
+        "### Option B: Wait for standard ocean ETA",
+        "- Why: Preserves freight budget.",
+        "- Cons: Pushes production back 9 days.",
+        "",
+        "### Why this option",
+        "Option A protects $48,000 in scheduled revenue for a $1,200 expedite fee.",
+      ].join("\n"),
+      charts: [],
+      cited: [
+        {
+          about: "names",
+          columns: ["kind", "status", "kind_total"],
+          rows: [
+            ["PurchaseOrder", "closed", "4"],
+            ["PurchaseOrder", "draft", "4"],
+            ["PurchaseOrder", "ACTIVE", "2"],
+            ["PurchaseOrder", "Active", "2"],
+          ],
+          records: 4,
+          as_of: null,
+        },
+      ],
+      check: { status: "repaired", claims: 2, seconds: 3.1, why: null, disagrees: [] },
+      inspect: {
+        status: "agrees",
+        plain: "Checked: 2 figures tied to the rows read (see each under the answer).",
+        detail: [],
+        seconds: 0.2,
+      },
+    };
+
+    render(<AnswerCard turn={{ id: "t-opt", question: decisionAnswer.question, phase: "done", streamed: "", answer: decisionAnswer }} onAsk={onAsk} />);
+
+    // Zero auto-synthesized junk chart from `kind / status / kind_total`
+    expect(screen.queryByTestId("answer-charts")).toBeNull();
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
+
+    // Executive verification pill: "Verified" (never "Verified (corrected)") and inspect tucked inside disclosure
+    const verify = screen.getByTestId("simple-verification");
+    expect(verify).toHaveTextContent("Verified");
+    expect(verify).not.toHaveTextContent("Verified (corrected)");
+    expect(verify).not.toHaveAttribute("open");
+    await userEvent.click(verify.querySelector("summary")!);
+    expect(screen.getByTestId("simple-check")).toHaveTextContent("figures reconciled");
+    expect(screen.getByTestId("simple-inspect")).not.toHaveTextContent("see each under the answer");
+
+    // Structured Options A/B cards + Why callout + Choose A action
+    const cards = screen.getAllByTestId("ask-option-card");
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toHaveAttribute("data-option-id", "A");
+    expect(cards[0]).toHaveTextContent("Expedite air freight");
+    expect(cards[0]).toHaveTextContent("Recommended");
+    expect(cards[1]).toHaveAttribute("data-option-id", "B");
+    expect(screen.getByTestId("ask-decision-why")).toHaveTextContent("protects $48,000");
+
+    await userEvent.click(screen.getByTestId("ask-option-choose-A"));
+    expect(onAsk).toHaveBeenCalledWith(expect.stringContaining("Option A"));
+  });
+
+  it("never drops blocks following a single-newline break after an unpositioned chart", () => {
+    const singleNewlineAnswer: Answer = {
+      ...simple,
+      question: "How did monthly revenue trend?",
+      direct_answer: "Revenue climbed 18% this quarter.\n- Jan: $100,000\n- Feb: $118,000",
+      charts: [monthlyChart],
+    };
+
+    render(
+      <AnswerCard
+        turn={{
+          id: "t-single-nl",
+          question: singleNewlineAnswer.question,
+          phase: "done",
+          streamed: "",
+          simple: true,
+          answer: singleNewlineAnswer,
+        }}
+      />,
+    );
+
+    const textEl = screen.getByTestId("simple-answer-text");
+    expect(textEl).toHaveTextContent("Revenue climbed 18% this quarter.");
+    expect(textEl).toHaveTextContent("Jan: $100,000");
+    expect(textEl).toHaveTextContent("Feb: $118,000");
+    expect(screen.getByTestId("answer-charts")).toBeInTheDocument();
   });
 
   it("exposes Copy Markdown, Open in charts, and Create switch port-out actions on answers", async () => {
@@ -579,6 +697,79 @@ describe("Ask chart placement and streaming", () => {
     rerender(<AnswerCard turn={tableDefaultTurn} />);
     expect(screen.getByTestId("display-tab-table")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-1002");
+  });
+
+  it("opens the More menu with viewport-aware placement, bounded scroll height, and all secondary actions reachable", async () => {
+    const user = userEvent.setup();
+    const withQuery: Answer = {
+      ...simple,
+      cited: [{ ...simple.cited![0], query: "SELECT supplier, owed FROM supplier_balances ORDER BY owed DESC" }],
+    };
+    render(
+      <AnswerCard
+        turn={{ id: "t-more-pop", question: simple.question, phase: "done", streamed: "", answer: withQuery }}
+        onAsk={() => {}}
+        onDeeper={() => {}}
+        showNote
+      />,
+    );
+
+    const moreBtn = screen.getByTestId("answer-more-actions");
+
+    // Near top of viewport -> opens downward so items never clip behind the top Ask header
+    vi.spyOn(moreBtn, "getBoundingClientRect").mockReturnValue({
+      top: 120,
+      bottom: 148,
+      left: 40,
+      right: 110,
+      width: 70,
+      height: 28,
+      x: 40,
+      y: 120,
+      toJSON: () => ({}),
+    });
+    await user.click(moreBtn);
+    const downMenu = screen.getByTestId("answer-more-menu");
+    expect(downMenu).toHaveAttribute("data-placement", "down");
+    expect(downMenu.className).toContain("top-full");
+    expect(downMenu.className).toContain("z-50");
+    expect(downMenu.className).toContain("overflow-y-auto");
+    expect(downMenu.className).toContain("max-h-[min(340px,calc(100vh-120px))]");
+
+    // Verify all key secondary actions are present inside the menu
+    expect(screen.getByTestId("answer-copy-md-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("make-document-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("schedule-update-trigger")).toBeInTheDocument();
+    expect(screen.getByTestId("save-insights-page-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-port-charts")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-pin-home")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-port-switch")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-hand-assist")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-weigh-options")).toBeInTheDocument();
+    expect(screen.getByTestId("save-instruction-open")).toBeInTheDocument();
+    expect(screen.getByTestId("footer-inspect-sql")).toBeInTheDocument();
+    expect(downMenu).toHaveTextContent("Deep research");
+
+    // Close and reopen lower in viewport -> opens upward
+    await user.click(moreBtn);
+    expect(screen.queryByTestId("answer-more-menu")).toBeNull();
+    vi.spyOn(moreBtn, "getBoundingClientRect").mockReturnValue({
+      top: 520,
+      bottom: 548,
+      left: 40,
+      right: 110,
+      width: 70,
+      height: 28,
+      x: 40,
+      y: 520,
+      toJSON: () => ({}),
+    });
+    await user.click(moreBtn);
+    const upMenu = screen.getByTestId("answer-more-menu");
+    expect(upMenu).toHaveAttribute("data-placement", "up");
+    expect(upMenu.className).toContain("bottom-full");
+    expect(upMenu.className).toContain("z-50");
+    expect(upMenu.className).toContain("overflow-y-auto");
   });
 });
 

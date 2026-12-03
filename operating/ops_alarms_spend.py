@@ -72,6 +72,31 @@ def _save(state: Path, held: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _ingest_line(raw: bytes, hours: dict[str, dict[str, list[float]]], keep_from: str) -> int:
+    """Parse one complete usage line into ``hours``; returns 1 if unreadable, else 0."""
+    if b'"api_request"' not in raw:
+        return 0
+    try:
+        line = json.loads(raw)
+    except ValueError:
+        return 1
+    if line.get("kind") != "event" or line.get("name") != "api_request":
+        return 0
+    when = usage_report.when(line)
+    if when is None:
+        return 1
+    hour = _hour(when)
+    if hour < keep_from:
+        return 0
+    line.setdefault("res", {})
+    line.setdefault("attrs", {})
+    key = "|".join(usage_report.KEYS[k](line) for k in ("source", "caller", "model"))
+    row = hours.setdefault(hour, {}).setdefault(key, [0, 0.0])
+    row[0] += 1
+    row[1] += usage_report.num(line["attrs"].get("cost_usd"))
+    return 0
+
+
 def _scan(path: Path, offset: int, hours: dict[str, dict[str, list[float]]],
           keep_from: str) -> tuple[int, int]:
     """Add the ``api_request`` lines of ``path`` past ``offset`` (whole lines only) into
@@ -86,28 +111,25 @@ def _scan(path: Path, offset: int, hours: dict[str, dict[str, list[float]]],
                 return at, bad
             if not raw.endswith(b"\n"):
                 return at, bad          # a line still being written: read whole next pass
-            if b'"api_request"' not in raw:
+            bad += _ingest_line(raw, hours, keep_from)
+
+
+def _scan_compressed(path: Path, offset: int, hours: dict[str, dict[str, list[float]]],
+                     keep_from: str) -> tuple[int, int]:
+    """Stream a compressed ``.jsonl.zst``/``.jsonl.gz`` day file, skipping the first
+    ``offset`` uncompressed bytes already scanned while the file was plain ``.jsonl``."""
+    bad = 0
+    pos = 0
+    with usage_report.open_usage_bytes(path) as fh:
+        for raw in fh:
+            line_start = pos
+            pos += len(raw)
+            if line_start < offset:
                 continue
-            try:
-                line = json.loads(raw)
-            except ValueError:
-                bad += 1
-                continue
-            if line.get("kind") != "event" or line.get("name") != "api_request":
-                continue
-            when = usage_report.when(line)
-            if when is None:
-                bad += 1
-                continue
-            hour = _hour(when)
-            if hour < keep_from:
-                continue
-            line.setdefault("res", {})
-            line.setdefault("attrs", {})
-            key = "|".join(usage_report.KEYS[k](line) for k in ("source", "caller", "model"))
-            row = hours.setdefault(hour, {}).setdefault(key, [0, 0.0])
-            row[0] += 1
-            row[1] += usage_report.num(line["attrs"].get("cost_usd"))
+            if not raw.endswith(b"\n"):
+                return line_start, bad
+            bad += _ingest_line(raw, hours, keep_from)
+    return pos, bad
 
 
 def update(state: Path, now: datetime, environ: Mapping[str, str] = os.environ
@@ -129,6 +151,19 @@ def update(state: Path, now: datetime, environ: Mapping[str, str] = os.environ
                 offset = 0              # the file was replaced: read it again
             held["files"][name], n = _scan(path, offset, held["hours"], keep_from)
             bad += n
+        else:
+            for ext in (".jsonl.zst", ".jsonl.gz"):
+                comp = directory / f"usage-{day:%Y%m%d}{ext}"
+                if not comp.is_file():
+                    continue
+                comp_size = comp.stat().st_size
+                if held["files"].get(comp.name) == comp_size:
+                    break               # already scanned whole at this compressed size
+                offset = int(held["files"].get(name) or 0)
+                held["files"][name], n = _scan_compressed(comp, offset, held["hours"], keep_from)
+                held["files"][comp.name] = comp_size
+                bad += n
+                break
         day += timedelta(days=1)
     held["files"] = {n: o for n, o in held["files"].items() if n >= f"usage-{first:%Y%m%d}.jsonl"}
     held["hours"] = {h: v for h, v in held["hours"].items() if h >= keep_from}

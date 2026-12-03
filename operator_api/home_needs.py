@@ -668,9 +668,12 @@ def _extract_matter_enrichment(
         links.append(m.HomeNeedLink(label=label, href=href))
 
     for lnk in raw_links:
-        _oid, _otype, url = _parse_object_href(lnk.get("href"))
+        cand_href = str(lnk.get("canonical_href") or lnk.get("href") or "").strip()
+        _oid, _otype, url = _parse_object_href(cand_href)
         if url:
             add_link(str(lnk.get("label") or _RECORD_LABELS.get(_otype or "", "Open record")), url)
+        elif cand_href.startswith(("/order?", "/account?", "/source?")):
+            add_link(str(lnk.get("label") or "Open record"), cand_href)
 
     order_names = {
         str(a.get("object_id")): str(a.get("order_number") or "").strip()
@@ -1568,14 +1571,17 @@ def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] =
     an automated Microsoft / Teams / Planner notification, an agent self-notification,
     an automated IT / system monitoring alert, an HR-withheld placeholder, or a stale legacy
     zombie task/wait."""
+    from operating.assist_plan_hygiene import is_low_signal_fyi_or_casual_ping
     from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
-    from operating.assist_waits import is_agent_notification
+    from operating.assist_waits import is_agent_notification, is_ephemeral_promise
     from operating.pg.alerts import (
         REPLY_ALERT_NAMES,
         is_automated_reply_alert,
         is_stale_reply_alert,
     )
     if _is_planner_or_placeholder_matter(item):
+        return True
+    if is_low_signal_fyi_or_casual_ping(item):
         return True
     if is_automated_system_alert(
         sender=item.get("sender") or "",
@@ -1601,6 +1607,22 @@ def _filtered_reply_matter(item: Mapping[str, Any], *, now: Optional[datetime] =
     ):
         return True
     detail = item.get("sources_detail") if isinstance(item.get("sources_detail"), Mapping) else {}
+    # Non-actionable or ephemeral promise/remark (no concrete deliverable, or already in progress).
+    if item.get("kind_of_matter") == "promise" and not has_actionable:
+        if (
+            str(item.get("next_act") or "").strip().lower() == "nothing"
+            and not item.get("due_at")
+            and not item.get("ask")
+        ) or is_ephemeral_promise(item.get("subject") or item.get("summary") or item.get("note") or ""):
+            return True
+    # Stale po_chase record check whose PO is already shipped/received/invoiced or status unknown.
+    chk = detail.get("check") if isinstance(detail.get("check"), Mapping) else None
+    if chk and chk.get("finding") == "po_chase":
+        reasons_txt = " ".join(str(r) for r in (detail.get("reasons") or ())).lower()
+        if any(tok in reasons_txt for tok in (
+            "unknown in ", "shipped (", "delivered (", "received (", "supplier invoice(s) in ap",
+        )):
+            return True
     alert_ref = str(detail.get("alert") or "")
     alert_rule = alert_ref.split("|", 1)[0].strip().lower() if alert_ref else ""
     markers = {
@@ -1658,8 +1680,9 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
         try:
             with backend.pg().connection() as conn:
                 if conn.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
-                    for pid, email, dept, title, reports, manager in conn.execute(
-                        "SELECT person_id, email, to_jsonb(s)->>'department', "
+                    for pid, name, email, dept, title, reports, manager in conn.execute(
+                        "SELECT person_id, COALESCE(to_jsonb(s)->>'name', ''), email, "
+                        "to_jsonb(s)->>'department', "
                         "to_jsonb(s)->>'title', "
                         "COALESCE((to_jsonb(s)->>'reports_count')::int, 0), "
                         "COALESCE(to_jsonb(s)->>'manager', '') "
@@ -1667,6 +1690,7 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
                     ).fetchall():
                         rows.append({
                             "person_id": str(pid or "").strip().lower(),
+                            "name": str(name or "").strip(),
                             "email": str(email or "").strip().lower(),
                             "department": str(dept or "").strip(),
                             "title": str(title or "").strip(),
@@ -1879,6 +1903,269 @@ def _reader_receives_qc_holds(backend: Any, reader: Any) -> bool:
     return "qc" in _reader_broadcast_scopes(backend, reader)
 
 
+_STRICT_PURCHASING_DRAFT_RE = re.compile(  # guard-ok: org-chart purchasing/procurement/buyer department/title check for personal PO chase drafts
+    r"\b(?:purchasing|procurement|supply\s+chain|sourcing|buyer)\b",
+    re.I,
+)
+_FINANCE_MARGIN_ROLE_RE = re.compile(  # guard-ok: org-chart finance/accounting/pricing department/title check for margin review drafts
+    r"\b(?:finance|accounting|accountant|controller|pricing|revenue|commercial|billing|accounts?\s+receivable)\b",
+    re.I,
+)
+_SALES_ACCOUNT_ROLE_RE = re.compile(  # guard-ok: org-chart sales/account-management department/title check for margin/customer drafts
+    r"\b(?:sales|account\s+manag(?:er|ement)|account\s+executive|commercial|business\s+development)\b",
+    re.I,
+)
+_CS_ROLE_RE = re.compile(  # guard-ok: org-chart customer-service/sales department/title check for customer order update drafts
+    r"\b(?:customer\s+service|client\s+service|csr|support|account\s+manag(?:er|ement)|account\s+executive|sales)\b",
+    re.I,
+)
+_SUGGESTION_PO_RULES = frozenset({
+    "po_late", "po_due", "eta_slipped", "vendor_no_reply", "po_undated",
+})
+_SUGGESTION_MARGIN_RULES = frozenset({"negative_margin"})
+_SUGGESTION_CUSTOMER_RULES = frozenset({"customer_order_late", "customer_order_at_risk"})
+
+
+def _staff_identity_tokens(
+    name: str,
+    email: str,
+    *,
+    include_initials: bool = True,
+) -> frozenset[str]:
+    """Derive normalized matching tokens (email local-part, full name, first name, optional
+    initials and 4-char first-name code) for comparing ERP ``purchaser`` / ``salesperson``
+    fields against a staff directory row."""
+    tokens: set[str] = set()
+    em = str(email or "").strip().lower()
+    if "@" in em:
+        local = em.split("@", 1)[0].strip()
+        if local and (include_initials or len(local) >= 3):
+            tokens.add(local)
+            first_local = re.split(r"[._-]+", local)[0]
+            if len(first_local) >= (2 if include_initials else 3):
+                tokens.add(first_local)
+    nm = " ".join(str(name or "").strip().lower().split())
+    if nm:
+        tokens.add(nm)
+        parts = [re.sub(r"[^a-z]", "", p) for p in nm.split()]
+        parts = [p for p in parts if p]
+        if parts:
+            if len(parts[0]) >= (2 if include_initials else 3):
+                tokens.add(parts[0])
+            if include_initials and len(parts[0]) >= 4:
+                tokens.add(parts[0][:4])
+            if len(parts) >= 2:
+                if include_initials:
+                    tokens.add(parts[0][0] + parts[-1][0])
+                tokens.add(f"{parts[0]} {parts[-1]}")
+    return frozenset(tokens)
+
+
+def _empty_suggestion_ownership() -> dict[str, Any]:
+    return {
+        "purchasing": False,
+        "finance_margin": False,
+        "finance_all": False,
+        "customer_sales": False,
+        "sales_rep": False,
+        "tokens": frozenset(),
+        "po_tokens": frozenset(),
+        "other_sales_tokens": frozenset(),
+    }
+
+
+def is_fixture_routing(routing: Any, reader: Any = None) -> bool:
+    """True ONLY for isolated fixture or non-employee test/local sessions that carry no
+    real employee identity (``basis == "fixture"``, or ``basis == "not_an_employee"`` with
+    ``everything=True`` and no email/person_id on ``reader``)."""
+    if routing is None:
+        return False
+    if isinstance(routing, Mapping):
+        basis = str(routing.get("basis") or "").strip()
+        everything = bool(routing.get("everything", False))
+    else:
+        basis = str(getattr(routing, "basis", None) or "").strip()
+        everything = bool(getattr(routing, "everything", False))
+    if basis == "fixture":
+        return True
+    if basis == "not_an_employee" and everything:
+        session = getattr(reader, "session", None)
+        has_real_identity = bool(
+            getattr(reader, "email", None)
+            or getattr(session, "subject_oid", None)
+            or (getattr(session, "identities", ()) or ())
+        )
+        return not has_real_identity
+    return False
+
+
+def reader_suggestion_ownership(
+    backend: Any,
+    reader: Any,
+    *,
+    is_fixture: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Personal operational draft ownership for ``/api/suggestions`` (Assist Ready drafts).
+    Returns ``None`` ONLY for fixture readers (``is_fixture=True``) so isolated fixture
+    tests stay intact. For any real non-fixture reader whose staff directory row cannot be
+    matched (or when the directory is empty), fails closed by returning an empty-ownership
+    dict so no unrelated company-wide drafts leak into their personal ``Needs you``.
+
+    Crucially, read-access privileges (``owner_open``, ``has_full_read_access``, Portal
+    ``ADMIN``/``SUPER_ADMIN``, or executive ``reports_count >= 15``) NEVER turn an admin,
+    IT/Production engineer, or executive into the operational owner of Purchasing vendor
+    chases or Sales/Finance margin reviews. Ownership comes strictly from the employee's
+    functional role (department, job title, learned team role) and record-level owner
+    assignment (``purchaser`` on POs, ``salesperson`` on SOs)."""
+    from operating import autopilot_roster as roster
+    if is_fixture:
+        return None
+    idents = _reader_identities(reader)
+    if not idents:
+        return _empty_suggestion_ownership()
+    staff = _load_staff_rows(backend)
+    if not staff:
+        return _empty_suggestion_ownership()
+    matched = [
+        r for r in staff
+        if (r.get("person_id") and str(r["person_id"]).strip().lower() in idents)
+        or (r.get("email") and str(r["email"]).strip().lower() in idents)
+    ]
+    if not matched:
+        return _empty_suggestion_ownership()
+
+    purchasing = False
+    finance_margin = False
+    finance_all = False
+    customer_sales = False
+    sales_rep = False
+    any_operational_row = False
+    snap_role = _snapshot_primary_role(backend, reader)
+
+    for r in matched:
+        dept = str(r.get("department") or "").strip()
+        title = str(r.get("title") or "").strip()
+        if roster.is_non_operational_staff(department=dept, title=title):
+            continue
+        if title:
+            if _QC_ROLE_RE.search(title):
+                continue
+            if _STRICT_PURCHASING_DRAFT_RE.search(title) and not _SALES_ACCOUNT_ROLE_RE.search(title):
+                purchasing = True
+                any_operational_row = True
+                continue
+            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
+                continue
+            if _FINANCE_MARGIN_ROLE_RE.search(title):
+                finance_margin = True
+                finance_all = True
+                any_operational_row = True
+                continue
+            if _SALES_ACCOUNT_ROLE_RE.search(title):
+                finance_margin = True
+                customer_sales = True
+                sales_rep = True
+                any_operational_row = True
+                continue
+            if _CS_ROLE_RE.search(title):
+                customer_sales = True
+                any_operational_row = True
+                continue
+        if _STRICT_PURCHASING_DRAFT_RE.search(dept) or snap_role == "purchasing":
+            purchasing = True
+            any_operational_row = True
+        if _FINANCE_MARGIN_ROLE_RE.search(dept) or snap_role == "finance":
+            finance_margin = True
+            finance_all = True
+            any_operational_row = True
+        if _SALES_ACCOUNT_ROLE_RE.search(dept):
+            finance_margin = True
+            customer_sales = True
+            sales_rep = True
+            any_operational_row = True
+        elif _CS_ROLE_RE.search(dept) or snap_role == "customer_service":
+            customer_sales = True
+            any_operational_row = True
+
+    # Populate identity tokens ONLY for operational staff (never for IT/Tech/QA/Production ICs
+    # or executives without an operational title/dept) and NEVER allow 2-letter initials to match
+    # ERP PO ``purchaser`` codes, preventing false-positive buyer collisions.
+    my_tokens: set[str] = set()
+    my_po_tokens: set[str] = set()
+    if any_operational_row:
+        for r in matched:
+            r_name = str(r.get("name") or "")
+            r_email = str(r.get("email") or "")
+            my_tokens.update(_staff_identity_tokens(r_name, r_email, include_initials=True))
+            my_po_tokens.update(_staff_identity_tokens(r_name, r_email, include_initials=False))
+        d_name = str(getattr(reader, "display_name", "") or "")
+        d_email = str(getattr(reader, "email", "") or "")
+        my_tokens.update(_staff_identity_tokens(d_name, d_email, include_initials=True))
+        my_po_tokens.update(_staff_identity_tokens(d_name, d_email, include_initials=False))
+
+    my_ids = {str(r.get("person_id") or "").strip().lower() for r in matched if r.get("person_id")}
+    my_emails = {str(r.get("email") or "").strip().lower() for r in matched if r.get("email")}
+    other_sales_tokens: set[str] = set()
+    for r in staff:
+        pid = str(r.get("person_id") or "").strip().lower()
+        em = str(r.get("email") or "").strip().lower()
+        if (pid and pid in my_ids) or (em and em in my_emails):
+            continue
+        r_title = str(r.get("title") or "").strip()
+        r_dept = str(r.get("department") or "").strip()
+        if _SALES_ACCOUNT_ROLE_RE.search(r_title) or _SALES_ACCOUNT_ROLE_RE.search(r_dept):
+            other_sales_tokens.update(_staff_identity_tokens(str(r.get("name") or ""), em, include_initials=True))
+    other_sales_tokens -= my_tokens
+
+    return {
+        "purchasing": purchasing,
+        "finance_margin": finance_margin,
+        "finance_all": finance_all,
+        "customer_sales": customer_sales,
+        "sales_rep": sales_rep,
+        "tokens": frozenset(my_tokens),
+        "po_tokens": frozenset(my_po_tokens),
+        "other_sales_tokens": frozenset(other_sales_tokens),
+    }
+
+
+def suggestion_row_owned_by_reader(
+    rule: str,
+    owner_code: str,
+    ownership: Mapping[str, Any],
+) -> bool:
+    """Whether one suggestion alert row (given its rule and ERP record owner such as
+    ``purchase_orders.purchaser`` or ``sales_orders.salesperson``) belongs in this
+    reader's personal ``Needs you`` / ``Ready drafts`` queue."""
+    ev = str(rule or "").strip().lower()
+    owner_norm = " ".join(str(owner_code or "").strip().lower().split())
+    tokens: frozenset[str] = ownership.get("tokens") or frozenset()
+    po_tokens: frozenset[str] = ownership.get("po_tokens") if "po_tokens" in ownership else tokens
+    if ev in _SUGGESTION_PO_RULES:
+        if owner_norm:
+            return owner_norm in po_tokens
+        return bool(ownership.get("purchasing"))
+    if ev in _SUGGESTION_MARGIN_RULES:
+        if not ownership.get("finance_margin"):
+            return False
+        if ownership.get("finance_all"):
+            return True
+        if not owner_norm:
+            return True
+        if owner_norm in tokens:
+            return True
+        return False
+    if ev in _SUGGESTION_CUSTOMER_RULES:
+        if not ownership.get("customer_sales"):
+            return False
+        if ownership.get("sales_rep"):
+            return (not owner_norm) or (owner_norm in tokens)
+        if owner_norm and owner_norm in (ownership.get("other_sales_tokens") or frozenset()):
+            return False
+        return True
+    return False
+
+
 def _broadcast_scope_of_event(event_type: str, alert_kind: str = "") -> Optional[str]:
     ev = str(event_type or "").strip().lower()
     ak = str(alert_kind or "").strip().lower()
@@ -2039,14 +2326,15 @@ def _queue_card_rows(backend: Any, reader: Any, raw: list[Mapping[str, Any]]
         claimed.add(str(i.get("item_id") or ""))
         detail = i.get("sources_detail") if isinstance(i.get("sources_detail"), Mapping) else {}
         claimed.add(str(detail.get("queue_item") or ""))
+    from operating.assist_plan_hygiene import is_low_signal_fyi_or_casual_ping
     out: list[m.HomeNeedItem] = []
     for card in got.items:
         if card.item_id in claimed or card.kind not in ("reply", "your_call", "todo", "job"):
             continue
         if routes._is_mc_approval_spam(card) or routes._is_automated_bot_or_noop_matter(card):
             continue
-        if routes.is_automation_notice(card):
-            continue     # an automation notice (our own alarm mail among them) is not their ask
+        if routes.is_automation_notice(card) or is_low_signal_fyi_or_casual_ping(card):
+            continue     # an automation notice or passive FYI/casual ping is not a real ask
         message = (card.message or "").strip()
         first_line = message.splitlines()[0] if message else ""
         head = (card.subject or card.summary or first_line).strip()
@@ -2432,7 +2720,23 @@ def _alerts(backend: Any, reader: Any) -> tuple[list[m.HomeNeedItem], m.HomeNeed
                 failures.append(failed_label)
             for item in collected:
                 found.setdefault(item.id, item)
-    rows = [_alert_item(i) for i in found.values() if not _mc_approval_alert(i)]
+    from operating.governed_truth import has_fact_source_and_next_step
+    rows: list[m.HomeNeedItem] = []
+    for raw_alert in found.values():
+        if _mc_approval_alert(raw_alert):
+            continue
+        item_row = _alert_item(raw_alert)
+        probe = {
+            "summary": item_row.line or getattr(raw_alert, "summary", "") or getattr(raw_alert, "label", ""),
+            "facts": item_row.facts,
+            "object_id": item_row.object_id,
+            "href": item_row.href,
+            "links": item_row.links,
+            "ask": item_row.ask,
+            "action_label": item_row.action_label,
+        }
+        if has_fact_source_and_next_step(probe):
+            rows.append(item_row)
     stale = bool(brief.refreshing or getattr(brief, "reading", False))
     status = "partial" if failures else ("stale" if stale else "ok")
     note = "; ".join(
@@ -2679,14 +2983,14 @@ def _are_duplicate_needs(a: m.HomeNeedItem, b: m.HomeNeedItem) -> bool:
         if a.kind == b.kind and a.kind == "alert" and (a.event_type or "") == (b.event_type or ""):
             return True
 
+    # Never collapse two items that explicitly reference different typed records (e.g. BC vs Portal PO).
+    if a.object_id and b.object_id and a.object_id != b.object_id:
+        return False
+
     if _is_cross_kind_same_event(a, b):
         return True
 
     if a.kind != b.kind and not both_holds:
-        return False
-
-    # Never collapse two items that explicitly reference different typed records.
-    if a.object_id and b.object_id and a.object_id != b.object_id:
         return False
 
     cp_a = _norm_words(a.person or "")

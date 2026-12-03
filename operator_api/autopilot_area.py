@@ -314,10 +314,12 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             LOG.warning("redraft of %s not written: %s", item_id, why or "no_draft")
             raise UserFacing("action_refused", LINE_REFUSED.get(why or "", LINE_REFUSED[""]), 409)
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        kept_event = {k: v for k, v in event.items() if k != "text"}
         with Journal(state / REDRAFTS_FILE).locked() as held:
             held.append({"event": "redraft", "item_id": item_id, "at": _iso(datetime.now(timezone.utc)),
                          "by": sorted(self._apa_me(reader))[0], "message": text[:ad.MESSAGE_CHARS],
-                         "body": got.text, **({"card": card} if card else {})})
+                         "body": got.text, "material": material.kept(), "source_event": kept_event,
+                         **({"card": card} if card else {})})
         return m.AssistWorking(status="working")
 
     def autopilot_reopen(self, reader: Reader, item_id: str, *,
@@ -1402,6 +1404,37 @@ class AutopilotAreaMixin(AssistSwitchMixin):
             if queue is not None:
                 queue.close()
         out = self._apa_with_switch(state, mine_ids, {i["item_id"]: i for i in items}, out)
+        from operating.governed_truth import has_fact_source_and_next_step
+        by_id = {i["item_id"]: i for i in items}
+        gated_out: list[m.AutopilotPrepared] = []
+        for card in out:
+            if card.kind == "alert":
+                raw_it = by_id.get(card.item_id) or {}
+                link_step = next(
+                    (
+                        str(lnk.label or "").strip()
+                        for lnk in (card.links or ())
+                        if str(lnk.href or "").strip() and str(lnk.label or "").strip()
+                    ),
+                    "",
+                )
+                probe = {
+                    "summary": card.summary or card.message or card.subject,
+                    "why": card.note,
+                    "facts": card.facts,
+                    "citations": raw_it.get("citations") or (),
+                    "links": card.links,
+                    "action_label": card.note or card.ask or card.body or link_step or (
+                        "Review" if (card.options or card.todos or card.jobs) else ""
+                    ),
+                    "options": card.options,
+                    "todos": card.todos,
+                    "jobs": card.jobs,
+                }
+                if not has_fact_source_and_next_step(probe):
+                    continue
+            gated_out.append(card)
+        out = gated_out
         out.sort(key=lambda d: d.created_at, reverse=True)
         return m.AutopilotDrafts(items=out, never_senders=never)
 
@@ -1640,7 +1673,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         their one line and the card's facts (figures only from the two; the writer's screens
         read again), kept as their edit of the item's draft. Nothing is sent: the person
         confirms it on the usual path."""
+        from operating import assist_plan_hygiene as aph
         from operating import autopilot_drafter as ad
+        from operating.autopilot_work import first_name
         env = self._ap_env()  # type: ignore[attr-defined]
         state = self._apa_state()
         found = self._apa_find_item(reader, item_id)
@@ -1649,28 +1684,175 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         if state is None:
             raise UserFacing("action_refused", "The autopilot's state directory is not "
                              "configured on this server.", 409)
-        prepared = found["body"].get("prepared") or {}
-        # a "your call" card, or a model's reply kept with its material (``redo``): written
-        # again from the line, the reply it had is replaced by the person's edit
-        card = prepared.get("your_call")
-        if not isinstance(card, Mapping):
-            card = prepared.get("redo")
-        if not isinstance(card, Mapping):
-            raise UserFacing("bad_request", "This draft cannot be rewritten from a line; "
-                             "edit it yourself.", 422)
         line = (body.line or "").strip()
         if not line:
             raise UserFacing("bad_request", "Say what you want to reply first.", 422)
+        prepared = found["body"].get("prepared") or {}
+        happened = found["body"].get("happened") or {}
         envelope = prepared.get("draft") or prepared.get("teams_draft")
-        kept_event = card.get("event")
-        try:
-            if not isinstance(envelope, Mapping) or not isinstance(kept_event, Mapping):
-                raise ValueError("card_before_line_replies")
-            material = ad.Material.of(card.get("material") or {})
-        except ValueError:
+        me_ids = set(self._apa_me(reader))
+        raw_redraft = self._apa_redrafts(state).get(item_id)
+        # Ignore any redraft written by another reader (never reuse cross-reader material/style)
+        redraft = (
+            raw_redraft
+            if isinstance(raw_redraft, Mapping)
+            and (not raw_redraft.get("by") or str(raw_redraft.get("by")) in me_ids)
+            else None
+        )
+        # a "your call" card, a model's reply kept with its material (``redo``), a redrafted
+        # card (e.g. a Teams run redrafted into A-D choices on open), or a stub-downgraded
+        # draft card: written again from the person's line and kept as their edit
+        card = prepared.get("your_call")
+        from_redraft = False
+        from_stub = False
+        if not isinstance(card, Mapping):
+            card = prepared.get("redo")
+        if not isinstance(card, Mapping) and isinstance(redraft, Mapping):
+            card = redraft.get("card") if isinstance(redraft.get("card"), Mapping) else redraft
+            from_redraft = True
+        if not isinstance(card, Mapping) and isinstance(envelope, Mapping):
+            env_body = str(envelope.get("body") or "").strip()
+            if env_body and aph.find_draft_placeholders(env_body):
+                card = {}
+                from_stub = True
+        if not isinstance(card, Mapping):
+            raise UserFacing("bad_request", "This draft cannot be rewritten from a line; "
+                             "edit it yourself.", 422)
+        kept_event = (
+            card.get("event")
+            if isinstance(card.get("event"), Mapping)
+            else (redraft.get("source_event") if isinstance(redraft, Mapping) and isinstance(redraft.get("source_event"), Mapping) else None)
+        )
+        raw_material = (
+            card.get("material")
+            if isinstance(card.get("material"), Mapping)
+            else (redraft.get("material") if isinstance(redraft, Mapping) and isinstance(redraft.get("material"), Mapping) else None)
+        )
+        owner = str(found["owner"])
+        people = self._apa_exclusion(env)
+        if people is None:
+            raise UserFacing("action_refused", "The people screen is not available, so no "
+                             "reply is written.", 409)
+
+        def _extract_addrs(*sources: Any) -> list[str]:
+            addrs: list[str] = []
+            seen: set[str] = set()
+            for src in sources:
+                if isinstance(src, str):
+                    items_s: Sequence[Any] = (src,)
+                elif isinstance(src, (list, tuple, set)):
+                    items_s = tuple(src)
+                else:
+                    continue
+                for entry in items_s:
+                    raw_a = entry.get("address") if isinstance(entry, Mapping) else entry
+                    val = str(raw_a or "").strip()
+                    if val and val.lower() not in seen:
+                        seen.add(val.lower())
+                        addrs.append(val)
+            return addrs
+
+        material: Optional[Any] = None
+        reconstructed = False
+        if isinstance(envelope, Mapping) and isinstance(kept_event, Mapping) and isinstance(raw_material, Mapping):
+            try:
+                material = ad.Material.of(raw_material)
+            except ValueError:
+                material = None
+        if material is None and (from_redraft or from_stub or isinstance(prepared.get("your_call"), Mapping)) and isinstance(envelope, Mapping):
+            # Reconstruct Material + event cleanly for already-stored redrafts (written before
+            # material/source_event were persisted) and stub-downgraded drafts so "Use this"
+            # works without failing with 409/422.
+            is_teams = (
+                envelope is prepared.get("teams_draft")
+                or str(envelope.get("channel") or happened.get("channel") or "").lower() == "teams"
+            )
+            msg_text = str(
+                (redraft.get("message") if isinstance(redraft, Mapping) else "")
+                or (prepared.get("message") or {}).get("text")
+                or happened.get("snippet")
+                or ""
+            ).strip()
+            if msg_text:
+                unit = str(
+                    (prepared.get("teams_draft") or {}).get("conversation")
+                    or next(iter(found.get("audiences") or ()), "")
+                ).strip()
+                sender_raw = str(happened.get("sender") or "").strip()
+                sender_name = str(happened.get("sender_name") or "").strip()
+                to_addrs = _extract_addrs(envelope.get("to"), happened.get("to"), (owner,))
+                cc_addrs = _extract_addrs(envelope.get("cc"), happened.get("cc"))
+                kept_event = {
+                    "channel": "teams" if is_teams else "mail",
+                    "object_id": happened.get("object_id"),
+                    "conversation_id": unit if is_teams else happened.get("conversation_id"),
+                    "audience": unit,
+                    "sender": sender_raw,
+                    "sender_name": sender_name,
+                    "subject": str(envelope.get("subject") or happened.get("subject") or ""),
+                    "to": to_addrs,
+                    "cc": cc_addrs,
+                    "side": happened.get("side") or "internal",
+                    "at": happened.get("at"),
+                }
+                reconstructed = True
+                mine = sorted(a for a in _identities(reader) if "@" in a)
+                own = mine[0] if mine else ""
+                reader_name = (ad.name_in(msg_text, own) or first_name(own) or "") if own else ""
+                material = ad.Material(
+                    reader=reader_name,
+                    address=own,
+                    relation=ad.relation_of(kept_event),
+                    channel="teams" if is_teams else "mail",
+                    sender=autopilot_engine.sender_label(sender_raw, sender_name),
+                    subject=str(kept_event.get("subject") or ""),
+                    text=msg_text[:ad.MESSAGE_CHARS],
+                    style=[],
+                )
+        if material is None or not isinstance(kept_event, Mapping):
             raise UserFacing("action_refused", "This card was prepared before replies could "
-                             "be written from it; write the reply yourself.", 409) from None
-        by = sorted(self._apa_me(reader))[0]
+                             "be written from it; write the reply yourself.", 409)
+        # Re-screen live people exclusion & unit/audience clearances (fail closed) on every
+        # redrafted or reconstructed event so no stale cleared flag or excluded participant
+        # (including To/Cc or Teams unit/audiences) can ever reach the model.
+        event = {**kept_event, "text": material.text}
+        if from_redraft or reconstructed:
+            is_teams_ev = (
+                str(event.get("channel") or "").lower() == "teams"
+                or (isinstance(envelope, Mapping) and envelope is prepared.get("teams_draft"))
+            )
+            ev_unit = str(
+                event.get("audience")
+                or event.get("conversation_id")
+                or (prepared.get("teams_draft") or {}).get("conversation")
+                or ""
+            ).strip()
+            ev_sender = str(event.get("sender") or happened.get("sender") or "").strip()
+            ev_to = _extract_addrs(
+                event.get("to"),
+                envelope.get("to") if isinstance(envelope, Mapping) else None,
+                happened.get("to"),
+                (owner,),
+            )
+            ev_cc = _extract_addrs(
+                event.get("cc"),
+                envelope.get("cc") if isinstance(envelope, Mapping) else None,
+                happened.get("cc"),
+            )
+            event["to"] = ev_to
+            event["cc"] = ev_cc
+            event["sender"] = ev_sender
+            audiences = [str(a).strip() for a in (found.get("audiences") or ()) if str(a or "").strip()]
+            participants = _extract_addrs((ev_sender, owner), ev_to, ev_cc)
+            try:
+                units_ok = bool(audiences) and all(bool(people.unit_clear(aud)) for aud in audiences)
+                if is_teams_ev:
+                    units_ok = units_ok and ev_unit.startswith("teams:") and bool(people.unit_clear(ev_unit))
+                people_ok = bool(ev_sender) and all(bool(people.identity_clear(p)) for p in participants)
+                event["cleared"] = bool(units_ok and people_ok)
+            except Exception:  # noqa: BLE001 - fail closed on any people/unit check error
+                event["cleared"] = False
+        by = sorted(me_ids)[0]
         writer = self.autopilot_writer if self.autopilot_writer is not None \
             else ad.from_environ(env)
         if writer is None:
@@ -1686,12 +1868,6 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                    and str(r.get("at") or "") > hour_ago) >= LINE_REPLIES_PER_HOUR:
                 raise UserFacing("rate_limited", LINE_REFUSED["rate_limited"], 429)
             held.append({"event": "line_attempt", "by": by, "at": _iso(now)})
-        people = self._apa_exclusion(env)
-        if people is None:
-            raise UserFacing("action_refused", "The people screen is not available, so no "
-                             "reply is written.", 409)
-        event = {**kept_event, "text": material.text}
-        owner = str(found["owner"])
         queue_path = self._ap_queue_path()  # type: ignore[attr-defined]
         if queue_path is not None:
             mine = sorted(a for a in _identities(reader) if "@" in a)

@@ -127,8 +127,10 @@ DOCUMENT_SPEC = {
         "paragraph per line: '# '/'## ' headings, '- ' bullets, **bold**, *italic*, tables as "
         "'| a | b |' rows with a '|---|---|' row under the header, '---' a divider, and for "
         "a marked-up version {++added++} / {--removed--} (Word tracked changes). kind docx "
-        "(Word) or pdf (the same Markdown), xlsx (Excel: one row per line, cells split by "
-        "|; write dates as 2026-12-14 and amounts as numbers; **bold** a total), pptx "
+        "(Word) or pdf (the same Markdown), xlsx (Excel: each '## Section' and table becomes "
+        "its own named tab with styled headers, auto-sized columns, and live =SUM totals; or "
+        "pass structured sheets: [{name, title, subtitle, headers, rows, totals}]; write dates "
+        "as 2026-12-14 and amounts as numbers), pptx "
         "(PowerPoint: a slide per '# ' heading, its lines and one table below it; a "
         "'[chart N]' line under a heading with up to 3 lines puts the chart on that slide), "
         "csv (rows only, cells split by | as xlsx; no charts). A file for a customer or "
@@ -167,6 +169,22 @@ DOCUMENT_SPEC = {
                                   "items": {"type": "object", "required": ["sql"],
                                             "properties": {"sql": {"type": "string"},
                                                            "title": {"type": "string"}}}},
+                       "sheets": {
+                           "type": "array",
+                           "maxItems": 20,
+                           "items": {
+                               "type": "object",
+                               "required": ["name"],
+                               "properties": {
+                                   "name": {"type": "string"},
+                                   "title": {"type": "string"},
+                                   "subtitle": {"type": "string"},
+                                   "headers": {"type": "array", "items": {"type": "string"}},
+                                   "rows": {"type": "array", "items": {"type": "array"}},
+                                   "totals": {"type": "boolean"},
+                               },
+                           },
+                       },
                        "citations": {
                            "type": "array",
                            "items": {
@@ -232,15 +250,42 @@ MY_WORK_MOST = 50
 HAND_OFF_SPEC = {
     "name": HAND_OFF,
     "description": (
-        "Gives the person's line to the Workbench's drafting desk, which then answers it in "
-        "your place with a draft for them to review and approve: a reply to or forward of "
-        "an email or message (sent in its thread), a meeting's follow-up, an Autopilot "
-        "item's work, a record created from another record, a form they attached filled "
-        "in, or a job that repeats on a schedule. Nothing you write after the call is "
-        "shown. No arguments."),
+        "Hands an interactive Workbench workflow to the drafting desk ONLY when the person "
+        "is acting on a specific open email/Teams thread on the current page (to reply or "
+        "forward in-thread), an Autopilot item, a form they attached to fill in, or a "
+        "recurring scheduled job. Do NOT call plx.hand_off for general requests to draft "
+        "an email, message, follow-up, or status update from company records: read the "
+        "records yourself and write the complete, ready-to-send draft directly in your "
+        "answer (Subject, recipients, and exact facts/figures from the records read; use "
+        "plx.prepare_write only if they asked to queue or send it). Even when you do call "
+        "plx.hand_off, still include the concrete draft (Subject, recipients, key facts "
+        "and numbers) in your reply as a self-contained fallback — never return only a "
+        "placeholder saying the drafting desk will draft it. No arguments."),
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
     "annotations": {"readOnlyHint": True, "destructiveHint": False},
 }
+
+_HANDOFF_STUB_RX = re.compile(
+    r"\b(?:(?:the|a)\s+drafting\s+desk\s+(?:will|is\s+going\s+to|answers?|handles?|"
+    r"takes?\s+over|can)\b|"
+    r"hand(?:ing|ed)?\s+(?:this|it|your\s+request)\s+(?:over|off)\s+to\s+(?:the|a)\s+"
+    r"drafting\s+desk\b|"
+    r"routed\s+to\s+(?:the|a)\s+drafting\s+desk\b|"
+    r"sent\s+to\s+(?:the|a)\s+drafting\s+desk\b)",
+    re.I,
+)
+_HAS_DRAFT_BODY_RX = re.compile(r"(?im)^(?:\*\*subject:\*\*|subject:|to:|hi\s+\w|dear\s+\w|hello\s+\w)")
+
+
+def is_handoff_stub(text: str) -> bool:
+    """True when ``text`` is an empty drafting-desk placeholder stub (e.g. 'The drafting
+    desk will draft it') with no concrete draft content."""
+    s = str(text or "").strip()
+    if not s or len(s) > 320:
+        return False
+    if _HAS_DRAFT_BODY_RX.search(s):
+        return False
+    return bool(_HANDOFF_STUB_RX.search(s))
 
 
 def handed_off(events: Sequence[Mapping[str, Any]]) -> bool:
@@ -373,10 +418,21 @@ class AssistantToolsMixin:
             out.append(LocalTool(spec=open_work_tool.SPEC,
                                  call=lambda a: open_work_tool.call(self, reader, a)))
         if callable(getattr(self, "instruct_ask", None)):
-            # the call itself does nothing: the app sees it in the answer
-            # (``handed_off``) and gives the line to ``instruct_ask``
+            # the call itself does nothing: the interactive /api/ask route sees it in the
+            # answer (``handed_off``) and hands the line to ``instruct_ask``, whereas
+            # direct/headless/clarified callers return the model's answer directly — so
+            # always ask the model to include concrete draft content rather than a stub.
             out.append(LocalTool(spec=HAND_OFF_SPEC, call=lambda a: {
-                "handed_off": True, "note": "The drafting desk answers the person now."}))
+                "handed_off": True,
+                "note": (
+                    "Hand-off requested. If an interactive Workbench drafting desk is "
+                    "attached, it will take over; otherwise your reply is shown directly "
+                    "to the person. Still include the full concrete draft (Subject, "
+                    "recipients, and exact facts/figures from the records you read) in "
+                    "your answer — never reply with only a placeholder saying a drafting "
+                    "desk will draft it."
+                ),
+            }))
         return out
 
     # -- plx.my_work --------------------------------------------------------------------
@@ -1034,10 +1090,11 @@ class AssistantToolsMixin:
             charts = self._document_charts(reader, args.get("charts"))
             tables, held = self._document_tables(reader, args.get("tables"), kind)
             raw_cites = args.get("citations") if isinstance(args.get("citations"), list) else []
+            raw_sheets = args.get("sheets") if kind == "xlsx" and isinstance(args.get("sheets"), list) else []
             doc = self._prepare_document(  # type: ignore[attr-defined]
                 reader, {"kind": kind, "content": str(args.get("content") or ""),
                          "name": _words(args.get("name")) or "Document"}, [], guard,
-                charts=charts, tables=tables, citations=raw_cites)
+                charts=charts, tables=tables, citations=raw_cites, sheets=raw_sheets)
         except UserFacing as refused:
             return {"refused": refused.message}
         file_id = doc.download_url.rsplit("/", 1)[-1]

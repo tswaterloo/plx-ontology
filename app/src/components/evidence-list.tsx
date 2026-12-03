@@ -3,6 +3,7 @@
 import { ArrowUpRight, ExternalLink, FileText } from "@/lib/icons";
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { useW } from "@/app/(w)/shell";
 import { cn } from "@/lib/cn";
 import { formatDate, safeHref } from "@/lib/format";
 import type { EvidenceItem, Source } from "@/lib/types";
@@ -24,7 +25,7 @@ const SYSTEM_GROUP_LABEL: Record<string, string> = {
   Planner: "Planner",
 };
 
-function groupLabelFor(item: EvidenceItem): string {
+export function groupLabelFor(item: EvidenceItem): string {
   if (item.external_label) {
     if (item.external_label.includes("OneDrive")) return "OneDrive";
     if (item.external_label.includes("SharePoint")) return "SharePoint";
@@ -38,6 +39,13 @@ function groupLabelFor(item: EvidenceItem): string {
   }
   if (item.handle.startsWith("https://")) return "Web";
   return SYSTEM_GROUP_LABEL[item.system] ?? item.system;
+}
+
+/** True when `no_link` is the standard captured-mailbox copy disclaimer rather than a bespoke note. */
+export function isCapturedCopyNote(note: string | null | undefined): boolean {
+  if (!note) return false;
+  return /^(?:copy from\b|this copy is in another person'?s mailbox)/i.test(note.trim())
+    || /\b(?:not in your mailbox|opens here as captured|another person'?s mailbox)\b/i.test(note);
 }
 
 function defaultExternalLabel(item: EvidenceItem): string {
@@ -64,7 +72,7 @@ function formatWhen(raw: string | null | undefined): string {
   return trimmed;
 }
 
-function cleanEvidenceTitle(item: EvidenceItem): string {
+export function cleanEvidenceTitle(item: EvidenceItem): string {
   const raw = (item.title ?? "").trim();
   const identity = extractRecordIdentity({
     handle: item.handle,
@@ -79,7 +87,52 @@ function cleanEvidenceTitle(item: EvidenceItem): string {
   return identity.title || raw || item.kind || groupLabelFor(item);
 }
 
-function deduplicateEvidence(items: EvidenceItem[]): EvidenceItem[] {
+export function resolveInternalRecordTarget(
+  item: Pick<EvidenceItem, "handle" | "open_url">,
+  internalRouteHref: string | null,
+  exactHref: string | null,
+): { handle: string; page: string } | null {
+  const tryHref = (href: string | null): { handle: string; page: string } | null => {
+    if (!href) return null;
+    const objMatch = /^\/object\/([^/?#]+)\/([^/?#]+)/.exec(href);
+    if (objMatch) {
+      try {
+        return { handle: decodeURIComponent(objMatch[2]), page: href };
+      } catch {
+        return { handle: objMatch[2], page: href };
+      }
+    }
+    const isOrderOrAccount = /^\/(?:order|account)(?:\?|$)/.test(href);
+    const isPoRoute = /^\/po\/[^/?#]+/.test(href);
+    if (isOrderOrAccount || isPoRoute) {
+      const itemHandle = (item.handle ?? "").trim();
+      let queryHandle = "";
+      try {
+        const parsed = new URL(href, "http://x");
+        queryHandle = (
+          parsed.searchParams.get("handle") ??
+          parsed.searchParams.get("h") ??
+          parsed.searchParams.get("record") ??
+          ""
+        ).trim();
+      } catch {
+        // ignore malformed URL
+      }
+      const resolvedHandle =
+        itemHandle && !itemHandle.startsWith("https://")
+          ? itemHandle
+          : queryHandle && !queryHandle.startsWith("https://")
+            ? queryHandle
+            : "";
+      if (!resolvedHandle) return null;
+      return { handle: resolvedHandle, page: href };
+    }
+    return null;
+  };
+  return internalRouteHref ? tryHref(internalRouteHref) : tryHref(exactHref);
+}
+
+export function deduplicateEvidence(items: EvidenceItem[]): EvidenceItem[] {
   const byKey = new Map<string, EvidenceItem>();
   const order: string[] = [];
   for (const item of items) {
@@ -100,11 +153,25 @@ function deduplicateEvidence(items: EvidenceItem[]): EvidenceItem[] {
         excerpt: existing.excerpt || item.excerpt,
         who: existing.who || item.who,
         when: existing.when || item.when,
+        no_link: existing.no_link || item.no_link,
+        why: existing.why || item.why,
         title: isGenericRecordTitle(existing.title) && !isGenericRecordTitle(item.title) ? item.title : existing.title,
       });
     }
   }
   return order.map((k) => byKey.get(k)!);
+}
+
+/** Shared system-breakdown counts for deduplicated evidence items (sorted largest first). */
+export function summarizeEvidenceGroups(items: EvidenceItem[]): { label: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const label = groupLabelFor(item);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count);
 }
 
 function toDrawerSource(item: EvidenceItem): Source {
@@ -138,6 +205,7 @@ export function EvidenceList({
   items: EvidenceItem[];
   className?: string;
 }) {
+  const { openRecord } = useW();
   const [groupFilter, setGroupFilter] = useState<string>("all");
   const [expanded, setExpanded] = useState(false);
   const [inspecting, setInspecting] = useState<EvidenceItem | null>(null);
@@ -153,6 +221,11 @@ export function EvidenceList({
     return Array.from(counts.entries());
   }, [dedupedItems]);
 
+  const hasCapturedCopies = useMemo(
+    () => dedupedItems.some((item) => !safeHref(item.external_url) && isCapturedCopyNote(item.no_link)),
+    [dedupedItems],
+  );
+
   const filtered = useMemo(() => {
     if (groupFilter === "all") return dedupedItems;
     return dedupedItems.filter((item) => groupLabelFor(item) === groupFilter);
@@ -164,7 +237,7 @@ export function EvidenceList({
   const hiddenCount = filtered.length - visible.length;
 
   return (
-    <div className={cn("space-y-2", className)} data-testid="evidence-list">
+    <div className={cn("min-w-0 space-y-2.5", className)} data-testid="evidence-list">
       {groups.length > 1 && (
         <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter sources by system">
           <button
@@ -176,8 +249,8 @@ export function EvidenceList({
             className={cn(
               "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] transition-colors cursor-pointer",
               groupFilter === "all"
-                ? "border-border-strong bg-bg font-medium text-fg"
-                : "border-transparent bg-surface/60 text-muted hover:text-fg",
+                ? "border-border-strong bg-bg font-medium text-fg shadow-2xs"
+                : "border-transparent bg-surface/70 text-muted hover:text-fg",
             )}
           >
             <span>All</span>
@@ -194,8 +267,8 @@ export function EvidenceList({
               className={cn(
                 "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] transition-colors cursor-pointer",
                 groupFilter === label
-                  ? "border-border-strong bg-bg font-medium text-fg"
-                  : "border-transparent bg-surface/60 text-muted hover:text-fg",
+                  ? "border-border-strong bg-bg font-medium text-fg shadow-2xs"
+                  : "border-transparent bg-surface/70 text-muted hover:text-fg",
               )}
             >
               <span>{label}</span>
@@ -205,7 +278,13 @@ export function EvidenceList({
         </div>
       )}
 
-      <ul className="divide-y divide-border/70 rounded-xl border border-border/80 bg-surface/35">
+      {hasCapturedCopies && (
+        <p className="text-[11.5px] leading-4 text-muted" data-testid="evidence-copy-legend">
+          Captured copies open in-app as archived from the original mailbox.
+        </p>
+      )}
+
+      <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/80 bg-bg">
         {visible.map((item, idx) => {
           const identity = extractRecordIdentity({
             handle: item.handle,
@@ -226,9 +305,11 @@ export function EvidenceList({
             !item.handle.startsWith("https://") &&
             (!internalRouteHref || Boolean(openHref?.startsWith("/source")));
           const exactHref = !item.handle.startsWith("https://") ? exactRecordHref(item.handle, identity) : null;
+          const recordSheetTarget = resolveInternalRecordTarget(item, internalRouteHref, exactHref);
           const showExactRecordLink =
             !extHref &&
             !internalRouteHref &&
+            !recordSheetTarget &&
             Boolean(exactHref && !exactHref.startsWith("/source?"));
           const badgeLabel = groupLabelFor(item);
           const whoText = item.who ? cleanSenderName(item.who) || item.who : "";
@@ -239,19 +320,25 @@ export function EvidenceList({
             item.kind.trim().toLowerCase() !== badgeLabel.trim().toLowerCase()
               ? item.kind
               : "";
-          const metaParts = [kindText, whoText, whenText].filter(Boolean);
+          const metaParts = [whoText, whenText, kindText].filter(Boolean);
+          const trimmedExcerpt = (item.excerpt ?? "").trim();
           const showExcerpt =
-            item.excerpt &&
-            item.excerpt.trim().toLowerCase() !== displayTitle.trim().toLowerCase();
+            Boolean(trimmedExcerpt) &&
+            trimmedExcerpt.toLowerCase() !== displayTitle.trim().toLowerCase() &&
+            !/^source\s+of\s*:/i.test(trimmedExcerpt);
+          const trimmedWhy = (item.why ?? "").trim();
+          const showWhy = Boolean(trimmedWhy) && !/^source\s+of\s*:/i.test(trimmedWhy);
+          const isCapturedCopy = !extHref && (item.opens_copy === true || isCapturedCopyNote(item.no_link));
+          const showCustomNoLink = !extHref && Boolean(item.no_link) && !isCapturedCopy;
 
           return (
             <li
               key={`${item.handle}-${idx}`}
               data-testid="evidence-item"
-              className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+              className="flex flex-col gap-2 px-3 py-2 transition-colors hover:bg-hover/35 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
             >
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                <SystemCode system={item.system} size={20} className="mt-0.5 shrink-0" />
+                <SystemCode system={item.system} size={18} className="mt-0.5 shrink-0" />
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {extHref ? (
@@ -263,6 +350,15 @@ export function EvidenceList({
                       >
                         {displayTitle}
                       </a>
+                    ) : recordSheetTarget ? (
+                      <button
+                        type="button"
+                        onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)}
+                        data-testid="evidence-title-sheet"
+                        className="min-w-0 text-left break-words text-[13px] font-medium leading-snug text-fg hover:text-accent hover:underline cursor-pointer"
+                      >
+                        {displayTitle}
+                      </button>
                     ) : canDrawerInspect ? (
                       <button
                         type="button"
@@ -292,10 +388,19 @@ export function EvidenceList({
                     )}
                     <span
                       data-testid="evidence-source-badge"
-                      className="inline-flex shrink-0 items-center rounded-sm border border-border bg-bg px-1.5 py-px text-[10px] font-medium text-muted"
+                      className="inline-flex shrink-0 items-center rounded-sm border border-border/80 bg-surface/70 px-1.5 py-px text-[10px] font-medium text-muted"
                     >
                       {badgeLabel}
                     </span>
+                    {isCapturedCopy && (
+                      <span
+                        data-testid="evidence-copy-badge"
+                        title={item.no_link ?? "Captured copy from original mailbox"}
+                        className="inline-flex shrink-0 items-center rounded-sm border border-border/70 bg-surface px-1.5 py-px text-[10px] font-medium text-muted cursor-help"
+                      >
+                        Copy
+                      </span>
+                    )}
                     {!extHref && identity.onPremSystem && (
                       <span
                         data-testid="evidence-onprem-badge"
@@ -315,74 +420,106 @@ export function EvidenceList({
                       {metaParts.map((part, pi) => (
                         <span key={pi} className="inline-flex items-center gap-1.5">
                           {pi > 0 && <span className="text-faint" aria-hidden>·</span>}
-                          <span className="truncate max-w-[260px]">{part}</span>
+                          <span className="max-w-[260px] truncate">{part}</span>
                         </span>
                       ))}
                     </div>
                   )}
                   {showExcerpt && (
-                    <p className="line-clamp-3 pt-0.5 text-[12px] leading-[17px] text-muted" data-testid="evidence-quote">
-                      “{item.excerpt}”
+                    <p className="line-clamp-2 pt-0.5 text-[11.5px] leading-[16px] text-muted" data-testid="evidence-quote">
+                      “{trimmedExcerpt}”
                     </p>
                   )}
-                  {item.why && (
-                    <p className="pt-0.5 text-[11.5px] text-faint" data-testid="evidence-why">{item.why}</p>
+                  {showWhy && (
+                    <p className="line-clamp-1 pt-0.5 text-[11.5px] text-faint" data-testid="evidence-why">{trimmedWhy}</p>
                   )}
-                  {!extHref && item.no_link && (
+                  {showCustomNoLink && (
                     <p className="pt-0.5 text-[11.5px] text-faint" data-testid="evidence-no-link">{item.no_link}</p>
                   )}
                 </div>
               </div>
 
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-7 sm:pl-0">
-                {extHref && (
+              <div className="flex shrink-0 items-center gap-1 pl-6 sm:pl-0">
+                {extHref ? (
                   <a
                     href={extHref}
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="evidence-open-external"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong/70 bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
                   >
                     <span>{defaultExternalLabel(item)}</span>
                     <ExternalLink className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                   </a>
-                )}
-                {!extHref && item.handle.startsWith("graph-mail://") && openHref?.startsWith("/source") && (
+                ) : recordSheetTarget ? (
+                  <button
+                    type="button"
+                    onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)}
+                    data-testid="evidence-open-record-sheet"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent cursor-pointer"
+                  >
+                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                    <span>Inspect record</span>
+                  </button>
+                ) : item.handle.startsWith("graph-mail://") && openHref?.startsWith("/source") ? (
                   <Link
                     href={openHref}
                     data-testid="evidence-open-copy"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong/70 bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
                   >
-                    <span>Open the copy</span>
+                    <span>Open copy</span>
                     <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                   </Link>
-                )}
-                {showExactRecordLink && exactHref && (
+                ) : showExactRecordLink && exactHref ? (
                   <Link
                     href={exactHref}
                     data-testid="evidence-open-record"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong/70 bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
                   >
                     <span>Open record</span>
                     <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                   </Link>
-                )}
-                {canDrawerInspect && (
+                ) : null}
+                {extHref && recordSheetTarget && (
                   <button
                     type="button"
-                    onClick={() => setInspecting(item)}
+                    onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)}
                     data-testid="evidence-inspect"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-bg/70 px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:text-fg cursor-pointer"
+                    title="Inspect record details"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer"
                   >
                     <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                     <span>Inspect</span>
                   </button>
                 )}
-                {!canDrawerInspect && internalRouteHref && (
+                {recordSheetTarget && (
+                  <Link
+                    href={recordSheetTarget.page}
+                    data-testid="evidence-open-page"
+                    title="Open full page"
+                    aria-label={`Open full page for ${displayTitle}`}
+                    className="inline-flex size-7 items-center justify-center rounded-md border border-transparent text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg"
+                  >
+                    <ArrowUpRight className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                  </Link>
+                )}
+                {canDrawerInspect && !recordSheetTarget && (
+                  <button
+                    type="button"
+                    onClick={() => setInspecting(item)}
+                    data-testid="evidence-inspect"
+                    title="Inspect source details"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer"
+                  >
+                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                    <span>Inspect</span>
+                  </button>
+                )}
+                {!canDrawerInspect && !recordSheetTarget && internalRouteHref && (
                   <Link
                     href={internalRouteHref}
                     data-testid="evidence-inspect-link"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-bg/70 px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:text-fg"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg"
                   >
                     <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                     <span>Open record</span>

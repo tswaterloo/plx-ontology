@@ -6,7 +6,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } fr
 import { decideAssistPiece, invalidateAssistCaches, replyFromLine, suggest, type AssistJob, type AssistPiece, type AssistPremise, type DecisionOption, type PreparedItem } from "@/lib/api";
 import { DecisionOptions } from "@/components/decision-options";
 import { CardEvidencePanel } from "@/components/card-evidence";
-import { plainError } from "@/lib/errors";
+import { plainError, userMessage } from "@/lib/errors";
 import { assistItemPortPayload, portToAsk } from "@/lib/ask-port";
 import { safeHref } from "@/lib/format";
 import type { PreparedWrite } from "@/lib/types";
@@ -1090,9 +1090,34 @@ export function Piece({
           <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
             {piece.ask?.question?.trim() ? (
               <div className="min-w-0 flex-1 space-y-1">
-                <p className="text-[14px] font-semibold text-[var(--w-ink)]">
-                  <Inline text={piece.ask.question.trim()} />
-                </p>
+                {(() => {
+                  const q = piece.ask.question.trim();
+                  if (q.length <= 110) {
+                    return (
+                      <p className="text-[14px] font-semibold leading-[20px] text-[var(--w-ink)]">
+                        <Inline text={q} />
+                      </p>
+                    );
+                  }
+                  const m = q.match(/^(.{20,120}?[.?!])\s+([\s\S]+)$/);
+                  if (m) {
+                    return (
+                      <>
+                        <p className="text-[14px] font-semibold leading-[20px] text-[var(--w-ink)]">
+                          <Inline text={m[1].trim()} />
+                        </p>
+                        <p className="text-[14px] font-normal leading-relaxed text-[var(--w-ink)]/90">
+                          <Inline text={m[2].trim()} />
+                        </p>
+                      </>
+                    );
+                  }
+                  return (
+                    <p className="text-[14px] font-normal leading-relaxed text-[var(--w-ink)]/90">
+                      <Inline text={q} />
+                    </p>
+                  );
+                })()}
               </div>
             ) : (
               <p className="t-meta font-semibold text-[var(--w-ink-2)]">Options</p>
@@ -1804,7 +1829,7 @@ export function buildItemGlassBox(
   }
   for (const doc of item.prepared_documents ?? []) {
     const lbl = stripInternalIds((doc.name || doc.summary || "Prepared file").trim()) || "Prepared file";
-    const href = doc.download_url || (doc.file_id ? `/api/files/${encodeURIComponent(doc.file_id)}` : null);
+    const href = doc.download_url || (doc.file_id ? `/api/instruct/files/${encodeURIComponent(doc.file_id)}` : null);
     sources.push({
       key: `doc:${doc.file_id || lbl}`,
       label: lbl,
@@ -1915,22 +1940,29 @@ export function Item({
   // a choice carried forward: the reply or change is drafted from it, for you to confirm
   const [carrying, setCarrying] = useState(false);
   const [carryNote, setCarryNote] = useState<string | null>(null);
+  const isInternalExplanationAsk = (s: string) =>
+    /\b(?:read\s+and\s+explain|explain\s+(?:them|this|it|that|these)|summarize|summarise|break\s+(?:this|it|them)\s+down|tell\s+me\s+(?:about|what))\b/i.test(s) ||
+    (/^(?:can\s+you|could\s+you|would\s+you|what\s+does|what\s+are)\b/i.test(s) && /\b(?:for\s+me|to\s+me|explain|summarize|mean)\b/i.test(s));
   const carry = async (line: string) => {
+    const trimmed = line.trim().slice(0, 950);
+    if (!trimmed) return;
     setCarrying(true);
     setCarryNote(null);
     try {
-      const out = await replyFromLine(item.item_id, line);
-      const written = out.decision?.text ?? "";
+      const out = await replyFromLine(item.item_id, trimmed);
+      const written = (out.decision?.text ?? "").trim();
       invalidateAssistCaches();
-      if (written && r.isReply) {
+      if (written && r.isReply && !isInternalExplanationAsk(trimmed)) {
         r.edit(written);
         setCarryNote("Drafted from your choice. Check it, then send.");
+      } else if (written) {
+        setCarryNote(written);
       } else {
         setCarryNote("Drafting from your choice. The draft shows here when it is ready; nothing is sent until you confirm it.");
       }
       tell({ text: `Drafting from your choice: ${itemTitle(item)}` });
     } catch (e) {
-      setCarryNote(`Could not carry that choice forward: ${plainError(e)}`);
+      setCarryNote(`Could not carry that choice forward: ${userMessage(e)}`);
     } finally {
       setCarrying(false);
     }
@@ -2071,7 +2103,7 @@ export function Item({
             )}
           </div>
           {(item.options ?? []).length > 0 && (
-            <div className={`space-y-1.5 ${hideWhyTrace ? "px-4 pt-2" : "px-5 pt-3"}`}>
+            <div className={`space-y-1.5 ${hideWhyTrace ? "px-4 pt-3 pb-1" : "px-5 pt-4 pb-1"}`}>
               <DecisionOptions
                 question={item.kind === "your_call" ? item.ask : null}
                 options={item.options ?? []}
@@ -2083,7 +2115,7 @@ export function Item({
                 readOnlyTip={readOnlyTip}
                 testId="item-options"
               />
-              {carryNote && <p className="text-[12.5px] text-[var(--w-ink-2)]" role="status">{carryNote}</p>}
+              {carryNote && <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--w-ink-2)]" role="status">{carryNote}</p>}
             </div>
           )}
           <label htmlFor={`wr-${item.item_id}`} className="sr-only">Reply</label>
@@ -2163,7 +2195,7 @@ export function Item({
             />
           ))}
           {carryNote && (item.decisions ?? []).length > 0 && (
-            <p className="text-[12.5px] text-[var(--w-ink-2)]" role="status">{carryNote}</p>
+            <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--w-ink-2)]" role="status">{carryNote}</p>
           )}
           {externalAction && (
             <p className="rounded-[10px] border border-[var(--w-line)] bg-[var(--w-well)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-ink-2)]" data-testid="item-blocked-write-note">

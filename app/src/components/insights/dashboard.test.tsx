@@ -152,7 +152,7 @@ describe("a tile shows its work", () => {
     await waitFor(() => expect(screen.getByRole("img", { name: "Work sent per person" })).toBeTruthy());
     // the builder reads it inside How it's calculated
     fireEvent.click(screen.getByTestId("tile-how-calc-team_output"));
-    const shown = screen.getByTestId("insight-work-team_output");
+    const shown = await screen.findByTestId("insight-work-team_output");
     expect(shown).toHaveTextContent("Reads emails, staff");
     expect(shown).toHaveTextContent("2 further filters are in the whole query (Show query)");
     // the statement itself is in the same panel, for the builder

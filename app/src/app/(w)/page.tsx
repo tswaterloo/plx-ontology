@@ -30,8 +30,12 @@ import { applyChartKindOverride, compatibleChartKinds, extractKpiSummary, isPerc
 import type { CreateInsightChartChoice, CreateInsightLayout } from "@/components/insights/create-insight-modal";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { Sheet, useHostDrawer } from "@/components/ui/sheet";
-import { CleanMessageBody, SourceLoader } from "@/components/source-view";
 import { cleanSenderName } from "@/components/comms/clean-message";
+
+const CleanMessageBody = dynamic(() => import("@/components/source-view").then((m) => m.CleanMessageBody));
+const SourceLoader = dynamic(() => import("@/components/source-view").then((m) => m.SourceLoader));
+const Piece = dynamic(() => import("./parts").then((m) => m.Piece));
+const CardEvidencePanel = dynamic(() => import("@/components/card-evidence").then((m) => m.CardEvidencePanel));
 
 const AlertsView = dynamic(() => import("@/components/home/alerts-view").then((m) => m.AlertsView));
 const LateView = dynamic(() => import("@/components/home/late-view").then((m) => m.LateView));
@@ -48,11 +52,10 @@ import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
 import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
-import { externalOpenLabel, Inline, messageHeading, Piece, Rich, smooth } from "./parts";
+import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
 import { GlassSelect, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "./glass";
 import { CalendarBlank as PhCalendar, ChartBar as PhChart, ChartLineUp as PhTrend, FlowArrow as PhFlow, ShoppingCart as PhCart, Tray as PhTray } from "@/lib/nav-icons";
-import { CardEvidencePanel } from "@/components/card-evidence";
 import { leftOutLines, type LeftOut } from "@/lib/left-out";
 
 type HomeData = ReturnType<typeof useHome>;

@@ -35,7 +35,6 @@ import {
   ChevronRight,
   Clock,
   Database,
-  FileSpreadsheet,
   FileText,
   LayoutGrid,
   Paperclip,
@@ -47,7 +46,6 @@ import {
   Sparkles,
   Table2,
   X,
-  Zap,
 } from "@/lib/icons";
 
 export interface AskOptionalityState {
@@ -107,9 +105,7 @@ export interface AskCommandBarProps {
 type PopoverKind = "tools" | "mode" | "scope" | "slash" | "skills" | "sources" | "format" | null;
 
 function ModeIcon({ id }: { id: AskModeId }) {
-  if (id === "fast") return <Zap className="size-3 shrink-0" aria-hidden />;
   if (id === "deep") return <Search className="size-3 shrink-0" aria-hidden />;
-  if (id === "builder") return <FileSpreadsheet className="size-3 shrink-0" aria-hidden />;
   if (id === "action") return <Send className="size-3 shrink-0" aria-hidden />;
   return <Sparkles className="size-3 shrink-0" aria-hidden />;
 }

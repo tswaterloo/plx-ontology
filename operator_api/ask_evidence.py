@@ -1,7 +1,7 @@
 """Extract exact original evidence items from an Ask session's tool events
 (``plx.open``, ``plx.read_document``, ``plx.read_web_link``, ``plx.search``,
-``plx.sql``, ``plx.object``, ``plx.insight``, ``plx.my_open_work``, ``plx.po_lifecycle`` and
-``plx.production``),
+``plx.sql``, ``plx.object``, ``plx.insight``, ``plx.my_open_work``, ``plx.po_lifecycle``,
+``plx.production`` and ``plx.projects``),
 expand session short refs back to full handles, suppress unread search noise,
 and attach direct external source URLs."""
 
@@ -310,9 +310,14 @@ def _build_ref_map(events: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     def walk(obj: Any) -> None:
         if isinstance(obj, Mapping):
             ref_val = obj.get("ref")
-            for k in ("citation", "handle", "file_handle", "message_handle", "l1_handle"):
+            for k, rk in (
+                ("citation", "ref"), ("handle", "ref"), ("file_handle", "ref"),
+                ("message_handle", "ref"), ("l1_handle", "ref"),
+                ("email_handle", "email_ref"), ("attachment_handle", "attachment_ref"),
+                ("po_handle", "po_ref"), ("order_handle", "order_ref"),
+            ):
                 if k in obj:
-                    register(obj.get(k), ref_val)
+                    register(obj.get(k), obj.get(rk) if rk in obj else ref_val)
             for v in obj.values():
                 if isinstance(v, (Mapping, list)):
                     walk(v)
@@ -897,14 +902,23 @@ NUMBER_COLUMNS = ("po_number", "so_number", "order_number", "invoice_number", "q
 
 
 def paired_handle(number_column: str, columns: Sequence[str]) -> Optional[str]:
-    """The column holding the handle of the record a ``<x>_number`` column names, when the
-    view has one (``<x>_handle``: ``order_number`` / ``order_handle`` on an order's lines,
-    ``po_number`` / ``po_handle`` on a receipt's): the schema's own pairing, one rule for
+    """The column holding the handle of the record a ``<x>_number`` or ``<x>_code`` column
+    names, when the view has one (``<x>_handle``: ``order_number`` / ``order_handle`` on an
+    order's lines, ``po_number`` / ``po_handle`` on a receipt's, ``customer_code`` /
+    ``customer_handle`` on ``customer_balances``): the schema's own pairing, one rule for
     the evidence list and the source page."""
-    if not number_column.endswith("_number"):
-        return None
-    pair = number_column[:-len("_number")] + "_handle"
-    return pair if pair in columns else None
+    for suffix in ("_number", "_code"):
+        if number_column.endswith(suffix):
+            stem = number_column[:-len(suffix)]
+            pair = stem + "_handle"
+            if pair in columns:
+                return pair
+            if stem == "vendor" and "supplier_handle" in columns:
+                return "supplier_handle"
+            if stem == "item" and "product_handle" in columns:
+                return "product_handle"
+            return None
+    return None
 
 
 def _one(find: Any, views: Sequence[str], columns: Sequence[str], number: str) -> Optional[str]:
@@ -1431,6 +1445,100 @@ def evidence_items(
                 if isinstance(row, Mapping):
                     add(_extract_from_mapping(row, ref_map=ref_map, opened=True))
 
+        elif name == "plx.projects":
+            def _add_project_item(entry: Mapping[str, Any], *, opened: bool,
+                                  default_source: str = "", is_task: bool = False) -> None:
+                fb = _is_handle(entry.get("open_url"), ref_map)
+                got = _extract_from_mapping(entry, ref_map=ref_map, fallback_handle=fb, opened=opened)
+                if not got:
+                    return
+                src = str(entry.get("source") or default_source or "").strip().lower()
+                lbl = str(entry.get("open_label") or "").lower()
+                h_low = str(got.get("handle") or "").lower()
+                if src == "mc" or "mission" in lbl or h_low.startswith(("mc://", "mission-control://")):
+                    got["system"] = "MC"
+                    got["kind"] = "Mission Control task" if is_task else "Mission Control project"
+                elif (
+                    src == "planner"
+                    or "planner" in lbl
+                    or "tasks.office.com" in h_low
+                    or "planner.cloud.microsoft" in h_low
+                ):
+                    got["system"] = "Planner"
+                    got["kind"] = "Planner task" if is_task else "Planner plan"
+                if not got.get("who"):
+                    who = _first_field(entry, ("owner", "assignee", "ball_in_court"))
+                    if who:
+                        got["who"] = who[:140]
+                if not got.get("when"):
+                    when = _first_field(entry, ("last_activity", "due", "completed_at", "next_due", "last_done"))
+                    if when:
+                        got["when"] = when[:64]
+                if not got.get("excerpt"):
+                    note = _clean_excerpt(_first_field(entry, ("notes", "measure_note")))
+                    if note:
+                        got["excerpt"] = note
+                add(got)
+
+            proj = result.get("project")
+            proj_src = ""
+            if isinstance(proj, Mapping):
+                proj_src = str(proj.get("source") or "").strip().lower()
+                _add_project_item(proj, opened=True)
+                for rec in proj.get("linked_records") or ():
+                    if isinstance(rec, Mapping):
+                        add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
+                for th in proj.get("threads") or ():
+                    if isinstance(th, Mapping):
+                        add(_extract_from_mapping(th, ref_map=ref_map, opened=True))
+            for key in ("open_tasks", "done_7d", "recurring"):
+                for task in result.get(key) or ():
+                    if isinstance(task, Mapping):
+                        _add_project_item(task, opened=True, default_source=proj_src, is_task=True)
+            for row in result.get("items") or ():
+                if isinstance(row, Mapping):
+                    _add_project_item(row, opened=True)
+                    for rec in row.get("linked_records") or ():
+                        if isinstance(rec, Mapping):
+                            add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
+                    for th in row.get("threads") or ():
+                        if isinstance(th, Mapping):
+                            add(_extract_from_mapping(th, ref_map=ref_map, opened=True))
+
+        elif name in (
+            "plx.purchase_order_package",
+            "plx.party_relationship_brief",
+            "plx.shipment_cost_package",
+            "plx.pricing_catalog_brief",
+        ):
+            def _walk_pkg(node: Any) -> None:
+                if isinstance(node, list):
+                    for sub in node:
+                        _walk_pkg(sub)
+                elif isinstance(node, Mapping):
+                    if "untrusted_text" in node and len(node) <= 3:
+                        return
+                    h = (
+                        _is_handle(node.get("handle"), ref_map)
+                        or _is_handle(node.get("ref"), ref_map)
+                        or _is_handle(node.get("sample_invoice_handle"), ref_map)
+                    )
+                    if h:
+                        add(_extract_from_mapping(node, ref_map=ref_map, fallback_handle=h, opened=True))
+                    eh = _is_handle(node.get("email_handle"), ref_map) or _is_handle(node.get("email_ref"), ref_map)
+                    if eh and eh != h:
+                        em = {
+                            "handle": eh,
+                            "subject": node.get("email_subject"),
+                            "sender": node.get("email_sender"),
+                            "received_date": node.get("email_date"),
+                        }
+                        add(_extract_from_mapping(em, ref_map=ref_map, fallback_handle=eh, opened=True))
+                    for val in node.values():
+                        if isinstance(val, (Mapping, list)):
+                            _walk_pkg(val)
+            _walk_pkg(result)
+
         elif name == "plx.search":
             docs = result.get("documents")
             if isinstance(docs, list):
@@ -1764,6 +1872,13 @@ def evidence_items(
         if it.get("_copies"):
             n = it["_copies"]
             why += f"; the same passage is in {n} other {'copy' if n == 1 else 'copies'}"
+        from .source_links import describe_source_link
+        honest = describe_source_link(
+            it["handle"], sys_val,
+            external_url=ext_url, external_label=ext_label,
+            reader=reader, fields=it.get("_fields"), copy=copies.get(it["handle"]),
+            no_link_override=LIVE_COPY_NO_LINK if it.get("_live_copy") else None,
+        )
         out.append({
             "handle": it["handle"],
             "system": sys_val,
@@ -1774,13 +1889,12 @@ def evidence_items(
             "excerpt": it["excerpt"],
             "opened": bool(it["opened"]),
             "open_url": it["open_url"],
-            "external_url": ext_url,
-            "external_label": ext_label,
+            "external_url": honest["external_url"],
+            "external_label": honest["external_label"],
             "why": why,
-            "no_link": LIVE_COPY_NO_LINK if it.get("_live_copy") else (
-                None if ext_url else no_link_reason(it["handle"], sys_val, reader=reader,
-                                                    fields=it.get("_fields"),
-                                                    copy=copies.get(it["handle"]))),
+            "no_link": honest["no_link"],
+            "opens_copy": honest["opens_copy"],
+            "copy_label": honest["copy_label"],
         })
     return out
 

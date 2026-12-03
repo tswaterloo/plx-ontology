@@ -29,7 +29,7 @@ class AskOptionalityTests(unittest.TestCase):
     def test_catalog_exposes_all_modes_commands_sources_formats_and_departments(self) -> None:
         cat = ao.catalog()
         mode_ids = [m["id"] for m in cat["modes"]]
-        self.assertEqual(mode_ids, ["auto", "fast", "deep", "builder", "action"])
+        self.assertEqual(mode_ids, ["auto", "deep", "action"])
 
         cmd_names = [c["command"] for c in cat["commands"]]
         for expected in (
@@ -73,16 +73,23 @@ class AskOptionalityTests(unittest.TestCase):
     def test_resolve_command_expands_aliases_and_defaults(self) -> None:
         res = ao.resolve_command("/xlsx open POs past due")
         self.assertEqual(res["command"], "/excel")
-        self.assertEqual(res["mode"], "builder")
+        self.assertEqual(res["mode"], "deep")
         self.assertTrue(res["deep"])
         self.assertEqual(res["display_format"], "table")
         self.assertIn("open POs past due", res["expanded_prompt"])
 
+        # Legacy mode="fast" coerces cleanly to "auto" for backwards compatibility
         fast = ao.resolve_command("/sup Maple Labs", mode="fast", display_format="cards")
         self.assertEqual(fast["command"], "/supplier")
-        self.assertEqual(fast["mode"], "fast")
+        self.assertEqual(fast["mode"], "auto")
         self.assertFalse(fast["deep"])
         self.assertEqual(fast["display_format"], "cards")
+
+        # /sql, /chart, /mcp default to "auto" (not retired "fast")
+        for slash in ("/sql open POs", "/chart revenue", "/mcp"):
+            resolved = ao.resolve_command(slash)
+            self.assertEqual(resolved["mode"], "auto", slash)
+            self.assertFalse(resolved["deep"], slash)
 
     def test_router_serves_catalog_and_validates_resolve(self) -> None:
         bare = FastAPI()
@@ -133,7 +140,7 @@ class GenieMcpElevationTests(unittest.TestCase):
         ctx = json.loads(ctx_resp.json()["result"]["content"][0]["text"])
         self.assertIn("ask_optionality", ctx)
         self.assertGreaterEqual(ctx["ask_optionality"]["skills_count"], 10)
-        self.assertEqual(ctx["ask_optionality"]["modes"], ["auto", "fast", "deep", "builder", "action"])
+        self.assertEqual(ctx["ask_optionality"]["modes"], ["auto", "deep", "action"])
 
         limited = json.loads(
             _rpc(client, "tools/call", {"name": "genie_space_context", "arguments": {"sample_limit": 2}})
@@ -344,7 +351,8 @@ class MountedAskOptionalityIntegrationTests(unittest.TestCase):
 
     def test_simple_ask_mode_effort_and_optionality_guidance(self) -> None:
         self.assertEqual(simple_ask.settings(), ("claude-opus-5-5", "high"))
-        self.assertEqual(ao.mode_effort("fast", "high"), "medium")
+        # Retired "fast" returns base_effort unchanged so it never downgrades or breaks WARM
+        self.assertEqual(ao.mode_effort("fast", "high"), "high")
         self.assertEqual(ao.mode_effort("deep", "high"), "high")
         self.assertIsNone(ao.mode_effort("auto", "high"))
 
@@ -354,6 +362,7 @@ class MountedAskOptionalityIntegrationTests(unittest.TestCase):
         self.assertEqual(deep_agent.effort, "high")
 
         self.assertEqual(ao.optionality_context_lines(mode="auto", display_format="brief"), [])
+        self.assertEqual(ao.optionality_context_lines(mode="fast", display_format="brief"), [])
         guided = ao.optionality_context_lines(
             mode="builder",
             display_format="table",
@@ -361,13 +370,24 @@ class MountedAskOptionalityIntegrationTests(unittest.TestCase):
             sources=["erp", "mail"],
         )
         joined = "\n".join(guided)
-        self.assertIn("builder", joined)
+        self.assertIn("Execution mode: deep", joined)
         self.assertIn("Preferred output layout: table", joined)
         self.assertIn("Active playbook", joined)
         self.assertIn("ERP (BC & Sage)", joined)
         self.assertIn("Restricted MCP source scope", joined)
         self.assertIn('"records"', joined)
         self.assertIn('"graph_mail"', joined)
+
+    def test_optionality_context_lines_with_valid_skill_never_raises_key_error(self) -> None:
+        skills = ao.list_skills()
+        self.assertGreater(len(skills), 0)
+        for s in skills:
+            lines = ao.optionality_context_lines(skill=s["id"])
+            self.assertEqual(len(lines), 1)
+            expected_title = s.get("title") or s.get("label") or s["id"]
+            self.assertIn(f"Active playbook ({expected_title})", lines[0])
+        ar_skill = next(s for s in skills if s["id"] == "finance-ar-ap-aging")
+        self.assertEqual(ar_skill["mode"], "auto")
 
     def test_action_mode_routes_to_instruct_ask_and_strict_sources_mapping(self) -> None:
         self.assertIsNone(ao.search_sources_for(None))

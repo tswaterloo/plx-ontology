@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import time
 from typing import Any, Optional, Sequence
 
 from . import errors
@@ -129,7 +130,12 @@ def biz_page(backend: Any, reader: Any, kind: str, handle: str = "", chain: str 
                                 "this server yet.", 404)
     try:
         if kind == "purchase_order" and record and not handle and page_sql.record_door_on():
-            done = page_sql.order_from_record(backend, reader, record)
+            try:
+                done = page_sql.order_from_record(backend, reader, record)
+            except page_sql.PageDoorUnavailable as exc:
+                if exc.code not in ("not_ready", "busy"):
+                    raise
+                done = None
             page_sql.count_door(done is not None)
             if done is not None:
                 SRC.set("items")
@@ -244,14 +250,49 @@ def read(backend: Any, reader: Any, kind: str, key: str,
         ok = _readable_cites(pg, sql_views.person_schema(), _built_views(pg, comms), cites) \
             if cites else set()
         return _comms(pg, kind, key, comms_after, comms), ok
+    from operating import call_limits
     from operating.pg import sql_views
-    try:
-        with pool_for(dsn).connection() as pg:
-            got = scoped_read(
+    from . import standby_reads
+    decided = getattr(door, "decided", None)
+    stamp = decided.get("stamp") if isinstance(decided, dict) else None
+    target = standby_reads.read_dsn(dsn, min_door_stamp=stamp if isinstance(stamp, int) else None) or dsn
+
+    def _run_served(conn_dsn: str) -> Any:
+        with pool_for(conn_dsn).connection() as pg:
+            return scoped_read(
                 pg, Door(door.grant), work, READ_SECONDS, person=True, lock_ms=LOCK_MS,
                 extra=comms, after=after if comms else None)
-            (text, as_of, stale, n), exists, kept = got[0] if comms else got
-            comms_text, cites_ok = got[1] if comms else (None, set())
+
+    try:
+        if target != dsn:
+            try:
+                got = _run_served(target)
+            except (PoolTimeout, Busy, ToolError, Exception) as exc:
+                if isinstance(exc, ToolError) and not isinstance(exc, Busy) \
+                        and exc.code not in ("unavailable", "not_ready", "timeout"):
+                    raise
+                standby_reads.mark_failed(target)
+                got = None
+                for delay in (0.15, 0.35, None):
+                    try:
+                        got = _run_served(dsn)
+                        break
+                    except Busy:
+                        if delay is None or call_limits.cancelled():
+                            raise
+                        time.sleep(delay)
+        else:
+            got = None
+            for delay in (0.15, 0.35, None):
+                try:
+                    got = _run_served(dsn)
+                    break
+                except Busy:
+                    if delay is None or call_limits.cancelled():
+                        raise
+                    time.sleep(delay)
+        (text, as_of, stale, n), exists, kept = got[0] if comms else got
+        comms_text, cites_ok = got[1] if comms else (None, set())
     except PoolTimeout:
         raise Unavailable("busy") from None
     except Busy:
@@ -620,10 +661,22 @@ def history(backend: Any, reader: Any, key: str, cursor: Optional[str] = None) -
             if not cites:
                 return set()
             return _readable_cites(pg, person, first(pg), cites)
+        from . import standby_reads
+        decided = getattr(door, "decided", None)
+        stamp = decided.get("stamp") if isinstance(decided, dict) else None
+        target = standby_reads.read_dsn(dsn, min_door_stamp=stamp if isinstance(stamp, int) else None) or dsn
         try:
-            with pool_for(dsn).connection() as pg:
-                return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
-                                   lock_ms=LOCK_MS, extra=comms, after=after)
+            try:
+                with pool_for(target).connection() as pg:
+                    return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
+                                       lock_ms=LOCK_MS, extra=comms, after=after)
+            except (PoolTimeout, Busy, ToolError, Exception) as exc:
+                if target == dsn or isinstance(exc, ToolError) and exc.code not in ("unavailable", "not_ready", "timeout"):
+                    raise
+                standby_reads.mark_failed(target)
+                with pool_for(dsn).connection() as pg:
+                    return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
+                                       lock_ms=LOCK_MS, extra=comms, after=after)
         except (PoolTimeout, Busy):
             raise Unavailable("busy") from None
         except ToolError as exc:

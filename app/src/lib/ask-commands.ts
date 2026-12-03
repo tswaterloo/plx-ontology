@@ -1,7 +1,15 @@
 // Canonical Ask Optionality catalog, slash-command parser, and resolution helpers.
 // Synced cleanly with operator_api/ask_optionality.py (zero em-dashes, supplier terminology).
 
-export type AskModeId = "auto" | "fast" | "deep" | "builder" | "action";
+export type AskModeId = "auto" | "deep" | "action";
+
+/** Coerce retired legacy modes (`fast` -> `auto`, `builder` -> `deep`) and unknown values to a valid AskModeId. */
+export function normalizeAskMode(raw: string | null | undefined): AskModeId {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "deep" || norm === "builder") return "deep";
+  if (norm === "action") return "action";
+  return "auto";
+}
 
 export type AskDisplayFormatId = "brief" | "table" | "chart" | "cards" | "timeline" | "evidence";
 
@@ -137,18 +145,6 @@ export const ASK_MODES: readonly AskModeSpec[] = [
     builder: false,
   },
   {
-    id: "fast",
-    label: "Fast",
-    shortLabel: "Fast",
-    description: "Runs the same as Auto.",
-    latencyHint: "Adaptive",
-    defaultSources: ["erp", "portal", "genie_mcp"],
-    supportsWrites: false,
-    builder: false,
-    // Fast only set the same effort Auto runs at ("Instant lookup" took 217 s)
-    hidden: true,
-  },
-  {
     id: "deep",
     label: "Deep Research",
     shortLabel: "Deep",
@@ -157,20 +153,6 @@ export const ASK_MODES: readonly AskModeSpec[] = [
     defaultSources: ALL_MCP_SOURCE_IDS,
     supportsWrites: false,
     builder: false,
-  },
-  {
-    id: "builder",
-    label: "Builder",
-    shortLabel: "Builder",
-    description: "Create formatted Excel trackers, Word memos, PowerPoint slides, and CSV outputs.",
-    latencyHint: "Deliverable",
-    defaultSources: ["erp", "portal", "sharepoint", "genie_mcp"],
-    supportsWrites: false,
-    builder: true,
-    // owner 12-02: Builder runs as Deep (AskRequest.deep) plus one wording line; the real outputs are the
-    // finished answer's Excel / document / email actions. Deep (deeper method + effort) and Action (the
-    // instruct path that stages writes) change what the server does and stay.
-    hidden: true,
   },
   {
     id: "action",
@@ -184,7 +166,7 @@ export const ASK_MODES: readonly AskModeSpec[] = [
   },
 ];
 
-/** The modes offered in the pickers (a hidden mode still resolves when a link or command names it). */
+/** The modes offered in the pickers. */
 export const PICKABLE_ASK_MODES: readonly AskModeSpec[] = ASK_MODES.filter((m) => !m.hidden);
 
 export const DISPLAY_FORMATS: readonly AskDisplayFormatSpec[] = [
@@ -364,7 +346,7 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
     label: "Build Excel Workbook",
     description: "Create a formatted multi-tab Excel tracker (.xlsx) from live records.",
     category: "build",
-    mode: "builder",
+    mode: "deep",
     defaultFormat: "table",
     recommendedSources: ["erp", "portal", "genie_mcp"],
     usage: "/excel <dataset or tracker to build>",
@@ -378,7 +360,7 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
     label: "Draft Structured Memo",
     description: "Create a cited Word memo (.docx) ready for team or leadership review.",
     category: "build",
-    mode: "builder",
+    mode: "deep",
     defaultFormat: "brief",
     recommendedSources: ["erp", "mail", "sharepoint", "meetings"],
     usage: "/memo <subject or record>",
@@ -490,7 +472,7 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
     label: "Query Records and Measures",
     description: "Run a read-only query against business records and measures.",
     category: "lookup",
-    mode: "fast",
+    mode: "auto",
     defaultFormat: "table",
     recommendedSources: ["erp", "genie_mcp"],
     usage: "/sql <metric, question, or breakdown>",
@@ -504,7 +486,7 @@ export const SLASH_COMMANDS: readonly AskSlashCommand[] = [
     label: "Visualize Data",
     description: "Produce a trend, comparison, or distribution chart from live figures.",
     category: "build",
-    mode: "fast",
+    mode: "auto",
     defaultFormat: "chart",
     recommendedSources: ["erp", "genie_mcp"],
     usage: "/chart <metric by dimension or time>",
@@ -650,7 +632,7 @@ export const DEPARTMENT_SKILLS: readonly AskSkillSpec[] = [
     department: "operations",
     description: "Export prioritized late POs, shortages, and holds into a formatted workbook.",
     command: "/excel",
-    mode: "builder",
+    mode: "deep",
     defaultFormat: "table",
     sources: ["erp", "mission_control", "portal"],
     prompt: "Build a daily operations Excel tracker covering late POs, component shortages, and open QC holds.",
@@ -677,7 +659,7 @@ export const DEPARTMENT_SKILLS: readonly AskSkillSpec[] = [
     department: "finance",
     description: "Track overdue receivables, shipped-not-invoiced orders, and short payments.",
     command: "/sql",
-    mode: "fast",
+    mode: "auto",
     defaultFormat: "table",
     sources: ["erp", "genie_mcp", "mail"],
     prompt: "Show overdue receivables by customer, shipped orders pending invoice, and recent short payments.",
@@ -889,9 +871,9 @@ export function resolveAskExecution(
     : null;
   const cmd = parsed.exactCommand;
 
-  let mode: AskModeId = config.mode;
-  if (mode === "auto" && cmd) mode = cmd.mode;
-  else if (mode === "auto" && activeSkill) mode = activeSkill.mode;
+  let mode: AskModeId = normalizeAskMode(config.mode);
+  if (mode === "auto" && cmd) mode = normalizeAskMode(cmd.mode);
+  else if (mode === "auto" && activeSkill) mode = normalizeAskMode(activeSkill.mode);
 
   let format: AskDisplayFormatId = config.format;
   if (cmd && config.format === "brief" && cmd.defaultFormat !== "brief") {
@@ -919,9 +901,6 @@ export function resolveAskExecution(
   if (sources.length > 0 && sources.length < ALL_MCP_SOURCE_IDS.length) {
     tags.push(`Sources: ${sourceChoiceLabels(sources).join(", ")}`);
   }
-  if (mode === "builder" && format !== "brief") {
-    tags.push(`Output view: ${format}`);
-  }
   if (tags.length > 0 && cleanPrompt) {
     cleanPrompt = `${cleanPrompt} [${tags.join(" | ")}]`;
   }
@@ -929,7 +908,7 @@ export function resolveAskExecution(
   return {
     cleanPrompt,
     mode,
-    deep: mode === "deep" || mode === "builder",
+    deep: mode === "deep",
     format,
     sources,
     commandId: cmd?.id ?? null,
@@ -950,7 +929,8 @@ export function buildAskHref(options: {
   const params = new URLSearchParams();
   if (options.q?.trim()) params.set("q", options.q.trim());
   if (options.objectId?.trim()) params.set("object", options.objectId.trim());
-  if (options.mode && options.mode !== "auto") params.set("mode", options.mode);
+  const normMode = options.mode ? normalizeAskMode(options.mode) : undefined;
+  if (normMode && normMode !== "auto") params.set("mode", normMode);
   if (options.format && options.format !== "brief") params.set("format", options.format);
   if (options.sources && options.sources.length > 0 && options.sources.length < ALL_MCP_SOURCE_IDS.length) {
     params.set("sources", options.sources.join(","));

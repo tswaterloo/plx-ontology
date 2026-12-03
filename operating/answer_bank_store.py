@@ -397,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--state-dir", type=Path, required=True)
     b.add_argument("--store", type=Path, default=None,
                    help="the served store path (default <state>/projection/ontology.sqlite)")
+    b.add_argument("--out", type=Path, default=None,
+                   help="output JSON path (default <state>/answer-bank/bank.json)")
     b.add_argument("--if-stale", action="store_true",
                    help="do nothing when the kept bank is of the data served now")
     a = p.parse_args(argv)
@@ -404,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     from .proactive_engine_connections import _connect
 
     store = a.store or a.state_dir / "projection" / "ontology.sqlite"
-    path = bank_path(store)
+    path = a.out or bank_path(store)
     assert path is not None
     stamp = _data_stamp()
     if a.if_stale and stamp is not None and path.is_file():

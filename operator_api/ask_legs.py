@@ -154,6 +154,128 @@ def _is_legs(name: str) -> bool:
     return name == NAME or name.endswith("plx_legs") or name.endswith("plx.legs")
 
 
+def _package_touched(name: str, args: Mapping[str, Any], got: Mapping[str, Any]) -> tuple[set[str], int]:
+    """The views and search sources a package or state tool genuinely read (mirroring each
+    tool's actual SQL queries and filter guards), plus the count of primary items returned."""
+    norm = name.split("__")[-1].replace(".", "_")
+    if norm == "plx_purchase_order_package":
+        pos = got.get("purchase_orders")
+        has_pos = isinstance(pos, list) and len(pos) > 0
+        if not has_pos or got.get("po_count") == 0:
+            return {"purchase_orders"}, 0
+        touched = {
+            "purchase_orders", "record_links", "purchase_order_lines",
+            "receipts", "receipt_lines", "supplier_invoices",
+            "freight_bills", "po_events", "emails", "teams_messages",
+            "attachments", "graph_mail", "teams",
+        }
+        found = sum(len(got.get(k) or ()) for k in (
+            "purchase_orders", "lines", "receipts", "receipt_lines",
+            "supplier_invoices", "po_events", "emails", "teams_messages",
+            "attachments",
+        ) if isinstance(got.get(k), list))
+        fc = got.get("freight_and_customs")
+        if isinstance(fc, Mapping):
+            found += sum(len(fc.get(k) or ()) for k in (
+                "freight_bills", "carrier_broker_ap_invoices", "linked_chain_records",
+            ) if isinstance(fc.get(k), list))
+        return touched, found
+    if norm == "plx_party_relationship_brief":
+        has_parties = bool(args.get("party") or args.get("parties"))
+        overdue_customers = bool(args.get("overdue_customers", False))
+        overdue_suppliers = bool(args.get("overdue_suppliers", False))
+        raw_role = str(args.get("role") or "").strip().lower() or None
+        want_customers = (
+            overdue_customers
+            or (raw_role in (None, "both", "customer") and not overdue_suppliers)
+            or raw_role == "customer"
+        )
+        want_suppliers = (
+            overdue_suppliers
+            or (raw_role in (None, "both", "supplier") and not overdue_customers)
+            or raw_role == "supplier"
+        )
+        include_contact = bool(args.get("include_contact", True))
+        customers_list = got.get("customers") if isinstance(got.get("customers"), list) else []
+        suppliers_list = got.get("suppliers") if isinstance(got.get("suppliers"), list) else []
+        touched: set[str] = set()
+        if want_customers:
+            if overdue_customers and not has_parties:
+                touched.add("customer_balances")
+            else:
+                touched.add("customers")
+            if customers_list:
+                touched |= {"customers", "customer_balances", "sales_orders", "shipments"}
+        if want_suppliers:
+            if overdue_suppliers and not has_parties:
+                touched.add("supplier_balances")
+            else:
+                touched.add("suppliers")
+            if suppliers_list:
+                touched |= {"suppliers", "supplier_balances", "purchase_orders"}
+        if include_contact and (customers_list or suppliers_list):
+            touched |= {"emails", "teams_messages", "graph_mail", "teams"}
+        found = len(customers_list) + len(suppliers_list)
+        return touched, found
+    if norm == "plx_shipment_cost_package":
+        po = bool(args.get("po"))
+        order = bool(args.get("order"))
+        shipment = bool(args.get("shipment"))
+        party = bool(args.get("party"))
+        carrier = bool(args.get("carrier"))
+        shipper = bool(args.get("shipper"))
+        customer = bool(args.get("customer"))
+        person = bool(args.get("person"))
+        keywords = bool(args.get("keywords"))
+        since = bool(args.get("since"))
+        until = bool(args.get("until"))
+        cust_filter = customer or party
+        shipper_filter = shipper or party
+        include_docs = bool(args.get("include_documents", True))
+        touched = set()
+        if any((shipment, order, po, cust_filter, carrier, since)):
+            touched.add("shipments")
+        if any((po, shipment, carrier, party, shipper, customer, since, until)):
+            touched.add("freight_bills")
+        if any((carrier, shipper_filter, po, order)):
+            touched.add("supplier_invoices")
+        if shipper_filter or po:
+            touched.add("purchase_order_lines")
+        if include_docs and any((po, order, shipment, party, carrier, shipper, customer, person, keywords)):
+            touched |= {"attachments", "emails", "graph_mail"}
+        found = sum(len(got.get(k) or ()) for k in (
+            "shipments", "freight_bills", "freight_ap_invoices",
+            "related_purchase_orders", "carrier_emails", "shipping_documents",
+        ) if isinstance(got.get(k), list))
+        return touched, found
+    if norm == "plx_pricing_catalog_brief":
+        has_queries = bool(args.get("query") or args.get("queries"))
+        has_cust = bool(args.get("customer") or args.get("reference_customer"))
+        touched = set()
+        if has_queries:
+            touched |= {"products", "stock"}
+        if has_cust:
+            touched |= {"sales_invoice_lines", "quotes", "customers", "sharepoint_files", "sharepoint", "attachments"}
+        found = sum(len(got.get(k) or ()) for k in ("products", "quotes") if isinstance(got.get(k), list))
+        for key in ("customer_pricing", "reference_pricing"):
+            sec = got.get(key)
+            if isinstance(sec, Mapping) and isinstance(sec.get("items"), list):
+                found += len(sec["items"])
+        pfiles = got.get("price_files")
+        if isinstance(pfiles, Mapping):
+            found += sum(len(pfiles.get(k) or ()) for k in (
+                "sharepoint_files", "email_attachments",
+            ) if isinstance(pfiles.get(k), list))
+        return touched, found
+    if norm == "plx_po_lifecycle":
+        return {"purchase_orders", "emails", "graph_mail"}, len(got.get("pos") or ())
+    if norm == "plx_production":
+        return {"batches", "assembly_orders", "sales_orders"}, len(got.get("runs") or got.get("items") or ())
+    if norm == "plx_projects":
+        return {"records"}, len(got.get("projects") or got.get("tasks") or ())
+    return set(), 0
+
+
 def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
     """The last legs the session declared, each ticked by every read of the session that
     touched one of its sources (a read made before the legs were declared counts too: what
@@ -207,6 +329,11 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
             found = 1 if touched else 0
         elif name.endswith("plx.insight") or name.endswith("plx_insight"):
             touched = set(got.get("views") or ())
+        else:
+            pkg_touched, pkg_found = _package_touched(name, args if isinstance(args, Mapping) else {}, got)
+            if pkg_touched:
+                touched = pkg_touched
+                found = pkg_found
         for source in sorted(touched):
             seen = out.seen.setdefault(source, Seen())
             seen.reads += 1
@@ -219,8 +346,9 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
     return out
 
 
-NO_LEGS = ("List the question's parts with plx.legs (what each asks, its sources, its "
-           "period), read any part you have not read, then answer again.")
+NO_LEGS = ("Call plx.legs to record the question's parts (what each asks, its sources, its "
+           "period), read any part you have not read, then write the complete standalone answer "
+           "without mentioning plx.legs, parts-splitting, or reading mechanics.")
 
 
 def repair_part(book: Ledger, events: Sequence[Mapping[str, Any]] = ()) -> Optional[str]:

@@ -23,7 +23,9 @@ Strict protocol parsing (Guardrail 2: no prose/keyword guessing):
 from __future__ import annotations
 from operating.crypto.comms import body_col as _body
 
+from collections import Counter
 import datetime as dt
+import hashlib
 import json
 import logging
 import re
@@ -81,6 +83,22 @@ _ONLINE_URL_RE = re.compile(
     r"meet\.google\.com/|[a-z0-9.-]*zoom\.us/j/|[a-z0-9.-]*webex\.com/)",
     re.IGNORECASE,
 )
+VEVENT_HANDLE_RE = re.compile(r"graph-mail://[^#]+#vevent=[0-9a-f]{12}")
+
+
+def is_mail_vevent_handle(handle: Any) -> bool:
+    """True for a multi-VEVENT ``graph-mail://...#vevent=<12hex>`` meeting handle
+    (single ``#`` fragment only; double-fragment handles fail closed)."""
+    return isinstance(handle, str) and VEVENT_HANDLE_RE.fullmatch(handle) is not None
+
+
+def strip_vevent_fragment(handle: str) -> str:
+    """Strip ONLY a strictly validated ``#vevent=<12hex>`` suffix from a ``graph-mail://``
+    handle with no other ``#`` fragment; any other handle or fragment is returned unchanged
+    (fail-closed)."""
+    if is_mail_vevent_handle(handle):
+        return handle[:-20]
+    return handle
 
 
 def _tz(name: str | None) -> dt.tzinfo:
@@ -528,6 +546,19 @@ def apply(write: Any, table: str) -> dict[str, int]:
         ))
 
     if to_insert:
+        # Multi-VEVENT .ics emails (e.g. weekly calendar digests) yield several distinct
+        # (mailbox, ical_uid) rows from one email handle. Keep single-VEVENT handles exact;
+        # disambiguate colliding handles deterministically by ical_uid so biz.meetings.handle
+        # stays unique per row.
+        handle_counts = Counter(row[17] for row in to_insert)
+        if any(n > 1 for n in handle_counts.values()):
+            to_insert = [
+                (*row[:17],
+                 f"{row[17]}#vevent={hashlib.sha256(str(row[11]).encode('utf-8')).hexdigest()[:12]}"
+                 if handle_counts[row[17]] > 1 else row[17],
+                 *row[18:])
+                for row in to_insert
+            ]
         from operating.crypto import comms
         # the subject sealed when the comms switch seals it: one row ``v`` of its parameters
         row_v = ("(SELECT %s::text AS handle, %s::text[] AS audience_keys, "

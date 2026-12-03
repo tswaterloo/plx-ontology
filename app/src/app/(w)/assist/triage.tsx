@@ -467,8 +467,14 @@ export function Triage({
     r.kind === "reply" ||
     Boolean(r.item?.body?.trim()) ||
     Boolean(r.suggestion?.draft?.body?.trim());
+  const isStubConfirmOnly = (r: TRow) =>
+    /^confirm before sending:/i.test((r.item?.ask ?? "").trim()) &&
+    !(r.item?.options?.length) &&
+    !(r.item?.decisions?.length);
   const isDecisionRow = (r: TRow) =>
-    r.kind === "your call" || Boolean(r.item?.decisions?.length);
+    Boolean(r.item?.decisions?.length) ||
+    Boolean(r.item?.options?.length) ||
+    (r.kind === "your call" && !isStubConfirmOnly(r));
   const isDueRow = (r: TRow) => {
     const d = dueLabel(r.due);
     return Boolean(d && (d.late || /today|tomorrow/i.test(d.label)));
@@ -884,7 +890,7 @@ export function Triage({
         )}
       </div>
 
-      {rows.length > 5 && (focusCounts.drafts > 0 || focusCounts.decisions > 0 || focusCounts.due > 0 || focusCounts.passed > 0) && (
+      {(rows.length > 1 || focus !== "all") && (focusCounts.drafts > 0 || focusCounts.decisions > 0 || focusCounts.due > 0 || focusCounts.passed > 0) && (
         <div
           className="mt-2 flex flex-wrap items-center gap-1.5"
           role="group"
@@ -1025,31 +1031,59 @@ export function Triage({
       )}
 
       {shown.length > 0 && (
-        <p className="keys-hint mt-3" data-testid="triage-keys-hint">
-          <kbd>J</kbd>
-          <kbd>K</kbd> move
-          {activeRow?.item && activeRow.kind !== "history" && (
-            <>
-              <kbd>X</kbd> select <kbd>E</kbd> done <kbd>H</kbd> tomorrow <kbd>A</kbd> hand to Assist
-            </>
-          )}
-          <kbd>Return</kbd> open
-          {activeRow?.item && activeRow.kind !== "history" && (
-            <>
-              <kbd>1</kbd>-<kbd>4</kbd> choose A-D <kbd>0</kbd> other
-            </>
-          )}
-          {picked.size > 0 && (
-            <>
-              <kbd>Esc</kbd> clear
-            </>
-          )}
-          {activeRow && (
-            <span className="ml-auto text-[12px] text-[var(--w-ink-3)]">
-              Active: <strong className="font-medium text-[var(--w-ink-2)]">{(() => { const si = selectedKey ? flat.findIndex((r) => `${r.s.kind}:${r.s.id}` === selectedKey) : -1; return (si >= 0 ? si : Math.min(cursor, Math.max(0, flat.length - 1))) + 1; })()} of {flat.length}</strong>
-            </span>
-          )}
-        </p>
+        <div
+          className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--w-line)] pt-2 text-[12px] text-[var(--w-ink-3)]"
+          data-testid="triage-keys-hint"
+        >
+          <span className="num">
+            {(() => {
+              const si = selectedKey ? flat.findIndex((r) => `${r.s.kind}:${r.s.id}` === selectedKey) : -1;
+              const pos = (si >= 0 ? si : Math.min(cursor, Math.max(0, flat.length - 1))) + 1;
+              return `${pos} of ${flat.length}`;
+            })()}
+          </span>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-[var(--w-ink-3)] transition-colors hover:bg-[var(--w-well)] hover:text-[var(--w-ink)]"
+                data-testid="triage-shortcuts-trigger"
+              >
+                <span aria-hidden className="inline-flex size-4 items-center justify-center rounded-full border border-[var(--w-line)] text-[10.5px] font-semibold">?</span>
+                <span>Shortcuts</span>
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                data-dir="w"
+                align="end"
+                side="top"
+                sideOffset={6}
+                className="wn glass menu z-50 w-[230px] rounded-[12px] p-2.5 text-[12.5px] text-[var(--w-ink-2)]"
+              >
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--w-ink-3)]">Keyboard shortcuts</p>
+                <dl className="space-y-1">
+                  <div className="flex items-center justify-between gap-2"><dt>Move up / down</dt><dd className="keys-hint"><kbd>J</kbd><kbd>K</kbd></dd></div>
+                  <div className="flex items-center justify-between gap-2"><dt>Open item</dt><dd className="keys-hint"><kbd>Return</kbd></dd></div>
+                  <div className="flex items-center justify-between gap-2"><dt>Search queue</dt><dd className="keys-hint"><kbd>/</kbd></dd></div>
+                  {activeRow?.item && activeRow.kind !== "history" && (
+                    <>
+                      <div className="flex items-center justify-between gap-2"><dt>Select row</dt><dd className="keys-hint"><kbd>X</kbd></dd></div>
+                      <div className="flex items-center justify-between gap-2"><dt>Mark done</dt><dd className="keys-hint"><kbd>E</kbd></dd></div>
+                      <div className="flex items-center justify-between gap-2"><dt>Tomorrow</dt><dd className="keys-hint"><kbd>H</kbd></dd></div>
+                      <div className="flex items-center justify-between gap-2"><dt>Hand to Assist</dt><dd className="keys-hint"><kbd>A</kbd></dd></div>
+                      <div className="flex items-center justify-between gap-2"><dt>Choose A–D</dt><dd className="keys-hint"><kbd>1</kbd>–<kbd>4</kbd></dd></div>
+                      <div className="flex items-center justify-between gap-2"><dt>Other answer</dt><dd className="keys-hint"><kbd>0</kbd></dd></div>
+                    </>
+                  )}
+                  {picked.size > 0 && (
+                    <div className="flex items-center justify-between gap-2"><dt>Clear selection</dt><dd className="keys-hint"><kbd>Esc</kbd></dd></div>
+                  )}
+                </dl>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
       )}
 
       <Dialog.Root open={savingView} onOpenChange={setSavingView}>

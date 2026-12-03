@@ -390,7 +390,7 @@ class _Scope:
         t = self.toks
         for k in range(lo + 1, min(hi, lo + 4)):
             op = t[k].low if t[k].kind in ("word", "op") else None
-            if op in _TEXT_OPS or op in _ARRAY_OPS:
+            if op in _TEXT_OPS or op in _ARRAY_OPS or op in ("=", "in"):
                 break
         else:
             return None
@@ -399,6 +399,46 @@ class _Scope:
             return None
         item, col = ref
         rest = (k + 1, hi)
+        if op in ("=", "in"):
+            # Recognize direct handle predicates (including ``handle = ANY(ARRAY[...]::text[])``
+            # produced by ``words_of`` expanding ``mentions(...)``) so OR clauses such as
+            # ``name ILIKE '%5482%' OR handle = ANY(mentions('attachments', '5482'))`` can
+            # narrow BOTH branches into one indexed ``handle = ANY(...)`` instead of falling
+            # back to a full security_barrier table scan (34 s -> ~30 ms).
+            if col != "handle":
+                return None
+            if op == "=":
+                if hi - rest[0] == 1 and t[rest[0]].kind == "string":
+                    return item, f"ARRAY[{t[rest[0]].text}]::text[]", True
+                if hi - rest[0] >= 4 and t[rest[0]].low == "any" and t[rest[0] + 1].text == "(" \
+                        and _close(t, rest[0] + 1) == hi - 1:
+                    inner_lo, inner_hi = rest[0] + 2, hi - 1
+                    # Strip optional trailing ``::text[]`` cast on the array literal
+                    if inner_hi - inner_lo >= 4 and t[inner_hi - 4].text == "::" \
+                            and t[inner_hi - 3].low == "text" \
+                            and t[inner_hi - 2].text == "[" and t[inner_hi - 1].text == "]":
+                        inner_hi -= 4
+                    arr = _strings_array(t, inner_lo, inner_hi)
+                    if arr is not None:
+                        return item, f"ARRAY[{', '.join(arr)}]::text[]", True
+                    # PG array literal string from ``words_of`` / ``psql.Literal`` (e.g. ``'{h1,h2}'::text[]``)
+                    if inner_hi - inner_lo == 1 and t[inner_lo].kind == "string":
+                        s_lit = t[inner_lo].text
+                        if len(s_lit) >= 4 and s_lit[1] == "{" and s_lit[-2] == "}":
+                            return item, f"{s_lit}::text[]", True
+                    # Empty literal array: ``ARRAY[]::text[]``
+                    if (inner_hi - inner_lo == 3 and t[inner_lo].low == "array"
+                            and t[inner_lo + 1].text == "[" and t[inner_lo + 2].text == "]"):
+                        return item, "ARRAY[]::text[]", True
+                return None
+            # handle IN ('h1', 'h2', ...)
+            if hi - rest[0] >= 3 and t[rest[0]].text == "(" and _close(t, rest[0]) == hi - 1:
+                inner = t[rest[0] + 1:hi - 1]
+                if inner and len(inner) % 2 == 1 and all(
+                        (n % 2 == 0 and tok.kind == "string") or (n % 2 == 1 and tok.text == ",")
+                        for n, tok in enumerate(inner)):
+                    return item, f"ARRAY[{', '.join(tok.text for tok in inner[::2])}]::text[]", True
+            return None
         call = f"{self.g}.narrow('{item.view}', '{col}', "
         if op in _ARRAY_OPS:
             if (item.view, col) not in self.ix.array:
@@ -626,3 +666,61 @@ def prepare(sql: str, pg: Any, biz: str, guarded: str) -> str:
         got = pg.execute(f"SELECT {expr}").fetchone()[0] or []
         return psql.Literal([str(h) for h in got]).as_string(pg) + "::text[]"
     return rewrite(words_of(sql, ix, guarded, value), ix, guarded, value)
+
+
+# ------------------------------------------------------------------------------ join plan guard
+
+_NESTED_SEQ_MIN_COST = 500.0
+_DISABLED_PLAN_COST = 1e9
+
+
+def has_nested_seq_scan(node: Any, *, min_cost: float = _NESTED_SEQ_MIN_COST) -> bool:
+    """Whether a PostgreSQL JSON EXPLAIN plan contains a ``Nested Loop`` whose inner child
+    (unwrapping ``Materialize`` / ``Subquery Scan`` / ``Result`` / ``Memoize``) is an
+    unindexed ``Seq Scan`` costing at least ``min_cost``.
+
+    Because guarded ``security_barrier`` views filter on ``access_class <@ <InitPlan>``,
+    PostgreSQL's planner uses a 1% default selectivity and can estimate ``rows=1`` on the
+    outer side of a join (e.g. ``products WHERE name ILIKE '%...'`` -> 821 actual rows),
+    picking a Nested Loop over a 242k-row ``Seq Scan on sales_invoice_lines`` (~156 s)
+    instead of a ~100 ms Hash Join."""
+    if not isinstance(node, dict):
+        return False
+    plans = node.get("Plans") or []
+    if node.get("Node Type") == "Nested Loop" and len(plans) >= 2:
+        def _inner_seq(sub: Any) -> bool:
+            if not isinstance(sub, dict):
+                return False
+            nt = sub.get("Node Type")
+            if nt in ("Seq Scan", "Parallel Seq Scan") and float(sub.get("Total Cost") or 0.0) >= min_cost:
+                return True
+            if nt in ("Materialize", "Subquery Scan", "Result", "Memoize",
+                      "Gather", "Gather Merge", "Sort", "Hash"):
+                return any(_inner_seq(c) for c in (sub.get("Plans") or ()))
+            return False
+
+        if _inner_seq(plans[1]):
+            return True
+    return any(has_nested_seq_scan(c, min_cost=min_cost) for c in plans)
+
+
+def avoid_nested_seq_scan(pg: Any, run_sql: str, plan: list[Any], *,
+                          min_cost: float = _NESTED_SEQ_MIN_COST) -> list[Any]:
+    """If ``plan`` has a pathological ``Nested Loop`` over a costly inner ``Seq Scan``,
+    re-plan inside this read-only transaction with ``SET LOCAL enable_nestloop = off``.
+    Keep the non-nested-loop plan (e.g. Hash Join / Merge Join) only when it eliminates
+    the nested Seq Scan without hitting PostgreSQL's disabled-node penalty (``>= 1e9``,
+    e.g. non-equijoin or ``LATERAL``); otherwise immediately restore ``enable_nestloop = on``."""
+    import json
+    root = plan[0].get("Plan") if isinstance(plan, list) and plan and isinstance(plan[0], dict) else None
+    if not has_nested_seq_scan(root, min_cost=min_cost):
+        return plan
+    pg.execute("SET LOCAL enable_nestloop = off")
+    (alt_raw,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT * FROM (\n" + run_sql + "\n) AS plx_q").fetchone()
+    alt = alt_raw if isinstance(alt_raw, list) else json.loads(alt_raw)
+    alt_root = alt[0].get("Plan") if isinstance(alt, list) and alt and isinstance(alt[0], dict) else None
+    alt_cost = float((alt_root or {}).get("Total Cost") or _DISABLED_PLAN_COST)
+    if alt_root is not None and not has_nested_seq_scan(alt_root, min_cost=min_cost) and alt_cost < _DISABLED_PLAN_COST:
+        return alt
+    pg.execute("SET LOCAL enable_nestloop = on")
+    return plan

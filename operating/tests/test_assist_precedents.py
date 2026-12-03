@@ -223,6 +223,41 @@ class Precedents(unittest.TestCase):
         self.assertIn("0 precedents dated at or after their basis", said)
         self.assertIn("precedents by act", said)
 
+    def test_nearest_sql_uses_precedent_vectors_hnsw_index_and_preserves_same_party_and_null_parties(self):
+        base_at = NOW - dt.timedelta(days=100)
+        self.seed(45, base_at)
+        # Set counterpart_party on one far row to verify NULL counterpart_party rows are never dropped
+        self.pg.execute("UPDATE assist.precedents SET counterpart_party = 'party:croda' WHERE action_key = 'a40'")
+        self.pg.execute("ANALYZE assist.precedent_vectors")
+        self.pg.execute("ANALYZE assist.precedents")
+
+        # Verify query plan uses precedent_vectors_hnsw for top-K candidate retrieval
+        self.pg.execute("BEGIN")
+        try:
+            self.pg.execute("SET LOCAL enable_seqscan = off")
+            self.pg.execute("SET LOCAL enable_sort = off")
+            plan_rows = self.pg.execute(
+                "EXPLAIN " + ap._nearest_sql(),
+                {
+                    "rid": ["m1"], "person": [ANN], "role": ["quality"], "basis": [NOW],
+                    "q": [ap._vec(vec(3))], "party": ["party:croda"], "cp": [""],
+                    "m": "m", "k": 10,
+                },
+            ).fetchall()
+            plan_text = "\n".join(r[0] for r in plan_rows)
+        finally:
+            self.pg.execute("ROLLBACK")
+        self.assertIn("precedent_vectors_hnsw", plan_text)
+
+        # Verify NULL counterpart_party rows are still returned after the same-party row
+        rows, total = ap.nearest(self.pg, ANN, "quality", NOW, vec(3), model="m", party="party:croda")
+        self.assertEqual(total, 45)
+        self.assertEqual(len(rows), 45)
+        self.assertEqual(rows[0]["action_key"], "a40")
+        self.assertTrue(rows[0]["same"])
+        self.assertEqual(rows[1]["action_key"], "a3")
+        self.assertFalse(rows[1]["same"])
+
 
 if __name__ == "__main__":
     unittest.main()

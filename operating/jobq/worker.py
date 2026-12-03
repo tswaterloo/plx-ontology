@@ -296,7 +296,8 @@ class Worker:
             while passes is None or done < passes:
                 self.run_pass()
                 done += 1
-                for _ in listen.notifies(timeout=poll_s, stop_after=1):
-                    pass
+                if passes is not None and done >= passes:
+                    break
+                jq.wait_and_drain(listen, poll_s)
         finally:
             listen.close()

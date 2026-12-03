@@ -291,8 +291,11 @@ export function AssistMemoryView() {
   const [savingStyle, setSavingStyle] = useState<string | null>(null);
 
   const items = useMemo(() => list?.items ?? [], [list]);
-  const styleItems = useMemo(
-    () => items.filter((it) => it.kind === "instruction" || it.source === "learn" || /tone|style|sign off|brief|reply|voice|links/i.test(it.text)),
+  const pinnedPresetCount = useMemo(
+    () =>
+      STYLE_PRESETS.filter((preset) =>
+        items.some((it) => it.text.trim().toLowerCase() === preset.toLowerCase()),
+      ).length,
     [items],
   );
   const addStylePreset = async (text: string) => {
@@ -339,8 +342,8 @@ export function AssistMemoryView() {
         {!viewing && (
           <div className="mt-3 border-t border-border/70 pt-3" data-testid="writing-style-presets">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[12px] font-semibold text-fg">
-                Your writing style ({styleItems.length} active {styleItems.length === 1 ? "rule" : "rules"})
+              <p className="text-[12px] font-semibold text-fg" data-testid="writing-style-count">
+                Your writing style ({pinnedPresetCount} of {STYLE_PRESETS.length} presets pinned)
               </p>
               <span className="text-[11.5px] text-muted">Click a preset to pin it immediately</span>
             </div>

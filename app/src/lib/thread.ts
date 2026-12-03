@@ -12,6 +12,9 @@ import type { Answer, AskActiveRun, AskEvent, AskRequest, HistoryTurn } from "./
 /** The progress steps a turn keeps (the latest). */
 export const MAX_STEPS = 8;
 
+/** Maximum inactive (non-current, non-streaming, non-queued) threads retained in memory. */
+export const MAX_INACTIVE_THREADS = 20;
+
 const ACTIVE_STORAGE_KEY = "plx.ask.active";
 const REATTACH_ATTEMPTS = 2;
 const REATTACH_DELAY_MS = 1200;
@@ -256,6 +259,32 @@ class ThreadStore {
     if (this.scope === "ask") saveActiveAskId(this.currentId);
   }
 
+  /** Move `cid` to the most-recently-used tail of the Map and evict oldest inactive threads above MAX_INACTIVE_THREADS. */
+  private touchThread(cid: string): void {
+    const rec = this.threads.get(cid);
+    if (!rec) return;
+    this.threads.delete(cid);
+    this.threads.set(cid, rec);
+    this.evictInactiveThreads();
+  }
+
+  private evictInactiveThreads(): void {
+    let inactiveCount = 0;
+    for (const [cid, rec] of this.threads) {
+      if (cid !== this.currentId && !isTurnBusy(rec.turns[rec.turns.length - 1]) && rec.queue.length === 0) {
+        inactiveCount += 1;
+      }
+    }
+    if (inactiveCount <= MAX_INACTIVE_THREADS) return;
+    for (const [cid, rec] of [...this.threads.entries()]) {
+      if (inactiveCount <= MAX_INACTIVE_THREADS) break;
+      if (cid === this.currentId) continue;
+      if (isTurnBusy(rec.turns[rec.turns.length - 1]) || rec.queue.length > 0) continue;
+      this.threads.delete(cid);
+      inactiveCount -= 1;
+    }
+  }
+
   hasThread(conversationId: string): boolean {
     return this.threads.has(conversationId);
   }
@@ -276,9 +305,12 @@ class ThreadStore {
   }
 
   select(conversationId: string): boolean {
-    if (!this.threads.has(conversationId)) return false;
-    if (this.currentId !== conversationId) {
-      this.currentId = conversationId;
+    const rec = this.threads.get(conversationId);
+    if (!rec || rec.turns.length === 0) return false;
+    const changed = this.currentId !== conversationId;
+    this.currentId = conversationId;
+    this.touchThread(conversationId);
+    if (changed) {
       this.rememberCurrent();
       this.emit();
     }
@@ -291,6 +323,7 @@ class ThreadStore {
     if (this.currentId !== null) {
       this.currentId = null;
       this.rememberCurrent();
+      this.evictInactiveThreads();
       this.emit();
     }
   }
@@ -479,6 +512,7 @@ class ThreadStore {
         );
         return;
       }
+      this.evictInactiveThreads();
       this.emit();
     }
   }
@@ -582,7 +616,10 @@ class ThreadStore {
       };
       this.threads.set(cid, rec);
       this.currentId = cid;
+      this.touchThread(cid);
       this.rememberCurrent();
+    } else {
+      this.touchThread(rec.conversationId);
     }
     await this.runInThread(rec.conversationId, question, objectId, source, files, extra, spaceOpts);
   }
@@ -623,6 +660,7 @@ class ThreadStore {
     const next = rec.queue.filter((item) => item.id !== queueId);
     if (next.length !== rec.queue.length) {
       rec.queue = next;
+      this.evictInactiveThreads();
       this.emit();
     }
   }
@@ -720,6 +758,7 @@ class ThreadStore {
     };
     this.threads.set(cid, rec);
     this.currentId = cid;
+    this.touchThread(cid);
     this.rememberCurrent();
 
     const attachFn = optionalApi("attachAskRun");

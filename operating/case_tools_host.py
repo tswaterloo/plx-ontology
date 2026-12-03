@@ -754,7 +754,6 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         # drives whose source failed, and the call's live request budget.
         self._served: dict[str, dict[str, Any]] = {}
         self._refused: dict[str, tuple[str, str, str]] = {}
-        self._over_budget: set[str] = set()   # refused: the re-read bound was reached
         # Handles whose refusal was decided (the reader's item ACL or audience refused
         # a version the capture holds): ``refusal_kind``; never part of a tool result.
         self._decided: set[str] = set()
@@ -1068,8 +1067,12 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         matches_cut = len(pages) > LOOKUP_MATCHES
         if matches_cut:
             pages = {at: pages[at] for at in sorted(pages)[:LOOKUP_MATCHES]}
+        search_deadline = time.monotonic() + CAPTURED_SEARCH_SECONDS
         matching: list[tuple[str, dict[str, Any]]] = []
         for at in sorted(pages):
+            if time.monotonic() >= search_deadline:
+                matches_cut = True
+                break
             handle = lookup.handles[at]
             try:
                 view = store.resolve(handle, gated, audience,
@@ -1096,7 +1099,7 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         unsearched = [(lookup.handles[at], why) for at, why in lookup.unsearched
                       if at not in pages and lookup.handles[at] not in listed
                       and lookup.handles[at] not in found_handles]
-        found, capped, over_cap, over_bound, over_budget, cited = [], [], 0, 0, 0, 0
+        found, capped, over_cap, over_bound, cited = [], [], 0, 0, 0
         not_read = text_unread = warming = 0
         room = arguments.get("limit", DEFAULT_LIMIT) - len(documents)
         # The per-item gate (a permission re-read each) runs on what the page can show:
@@ -1109,11 +1112,13 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                      key=lambda pair: -prior(pair[1]))
         ungated = False
         for handle, document in [pair for pair in matching if pair[0] in listed] + new:
+            if time.monotonic() >= search_deadline:
+                ungated = True
+                break
             if handle not in listed and len(found) > max(room, 0):
                 ungated = True
                 break
             if self.captured(actor, handle) is None:
-                over_budget += handle in self._over_budget
                 continue
             if handle in listed:
                 merged = _with_mentions(documents[listed[handle]], document["mentions"],
@@ -1127,9 +1132,12 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         # so a count never includes a file this reader may not see): at most
         # ``UNSEARCHED_GATE`` are checked; past it every count is a lower bound ("N+").
         unchecked = max(len(unsearched) - UNSEARCHED_GATE, 0)
-        for handle, why in unsearched[:UNSEARCHED_GATE]:
+        for idx, (handle, why) in enumerate(unsearched[:UNSEARCHED_GATE]):
+            if time.monotonic() >= search_deadline:
+                unchecked += min(len(unsearched), UNSEARCHED_GATE) - idx
+                break
             if self.captured(actor, handle) is None:
-                over_budget += handle in self._over_budget
+                continue
             elif why == "cap":
                 over_cap += 1
             elif why == "bound":
@@ -1144,7 +1152,7 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                 capped.append(skipped_gap(handle, why))
         if not found and not lookup.truncated and not matches_cut and not over_cap \
                 and not over_bound \
-                and not capped and not over_budget and not not_read and not text_unread \
+                and not capped and not not_read and not text_unread \
                 and not ungated and not unchecked and not warming:
             return dict(result, documents=documents) if cited else result
         out = dict(result, documents=_placed(documents, found[:max(room, 0)], prior))
@@ -1192,12 +1200,6 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                              "added or changed since the identifier index last finished and "
                              "it is being rebuilt now, so identifiers in them were not "
                              "searched; ask again shortly"))
-        if over_budget:
-            gaps.append(_gap("unknown", "live_read_budget", "capture:sharepoint",
-                             f"{over_budget} captured SharePoint file(s) were left out of "
-                             "this answer unread for it: this call's live re-read bound was "
-                             "reached before their permissions could be re-read, and their "
-                             "capture is past the host's age bound; ask again in a new call"))
         completeness = dict(result["completeness"])
         completeness["returned"] = len(out["documents"])
         if ungated:
@@ -1206,7 +1208,7 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
             completeness["total"] += len(found)
         if cut:
             completeness.update(complete=False, truncated=True, reason="scan_cap")
-        elif (over_cap or over_bound or capped or over_budget or not_read or text_unread
+        elif (over_cap or over_bound or capped or not_read or text_unread
               or unchecked or warming) and not completeness.get("truncated"):
             completeness.update(complete=False, reason="partial_scope")
         return dict(out, gaps=gaps[:20], searched=searched, completeness=completeness)
@@ -1564,14 +1566,17 @@ class _SharedLookup:
         finally:
             os.close(fd)   # releases the lock
 
-    def sync(self, store: Any, *, wait: bool | float) -> bool:
+    def sync(self, store: Any, *, wait: bool | float,
+             deadline: float | None = None) -> bool:
         """Bring the file up to ``store``'s state (``_sync_lookup``). False when another
-        process or thread is bringing it up now (``locked``'s ``wait``)."""
+        process or thread is bringing it up now (``locked``'s ``wait``), or when
+        ``deadline`` (monotonic seconds) cut the bring-up short after committing partial
+        chunks."""
         with self.locked(wait) as held:
             if not held:
                 return False
             try:
-                _sync_lookup(store, self)
+                return _sync_lookup(store, self, deadline=deadline)
             except sqlite3.DatabaseError as exc:
                 # A file whose pages are broken (SQLITE_CORRUPT: "database disk image is
                 # malformed", found by the bring-up, not on open): made anew here, under
@@ -1581,15 +1586,20 @@ class _SharedLookup:
                 if isinstance(exc, sqlite3.OperationalError):
                     raise   # locked, I/O, interrupted: the file is left as it is
                 _set_aside(self.path)
-                _sync_lookup(store, self)
-            return True
+                return _sync_lookup(store, self, deadline=deadline)
 
 
 # How long a question waits for another process's first build of the lookup file: well
-# inside a search's own time limit (the Ask's plx.search: 40 s). A first build takes
-# minutes on the live capture; past this wait the question lists what the store holds and
-# says each file's text is not searched yet (``STALE_INDEX``), never runs out its limit.
+# inside a search's own time limit. A first build takes minutes on the live capture; past
+# this wait the question lists what the store holds and says each file's text is not
+# searched yet (``STALE_INDEX``), never runs out its limit.
 FIRST_BUILD_WAIT_SECONDS = 5.0
+# Hard wall-clock budget for an inline lookup bring-up during an interactive search call
+# (Wave 20F): prevents a fresh/dirty capture from blocking plx.search for 6-11 minutes;
+# partial chunks already committed stay on disk so subsequent searches converge fast.
+INTERACTIVE_SYNC_SECONDS = 4.0
+# Hard wall-clock budget for per-file resolution/gating inside _captured_documents.
+CAPTURED_SEARCH_SECONDS = 8.0
 _LOOKUPS: dict[tuple[str, str | None, bool], _SharedLookup] = {}
 _PRIVATE_DIRS: list[str] = []
 
@@ -1670,14 +1680,19 @@ def _bring_up(store: Any, lookup: _SharedLookup) -> bool:
     kept = lookup.stamp()
     if kept == stamp:
         return True
-    # A file never brought up is waited for, at most FIRST_BUILD_WAIT_SECONDS: past it the
-    # question's listed files are all not searched yet (``STALE_INDEX``).
-    if lookup.sync(store, wait=FIRST_BUILD_WAIT_SECONDS if kept is None else False):
+    # A file never brought up is waited for, at most FIRST_BUILD_WAIT_SECONDS; an inline
+    # sync during an interactive search is bounded to INTERACTIVE_SYNC_SECONDS so a large
+    # capture delta commits partial chunks and returns STALE_INDEX instead of stalling for
+    # minutes.
+    deadline = time.monotonic() + INTERACTIVE_SYNC_SECONDS
+    if lookup.sync(store, wait=FIRST_BUILD_WAIT_SECONDS if kept is None else False,
+                   deadline=deadline):
         return lookup.stamp() == stamp
     return False
 
 
-def _sync_lookup(store: Any, lookup: _SharedLookup) -> None:
+def _sync_lookup(store: Any, lookup: _SharedLookup, *,
+                 deadline: float | None = None) -> bool:
     """Bring ``lookup``'s file up to ``store``'s current files (under its lock): the
     versions no longer current are dropped, each new version's record is read once
     (``_read_facts``), each version whose content or text state changed is keyed again
@@ -1692,19 +1707,18 @@ def _sync_lookup(store: Any, lookup: _SharedLookup) -> None:
     A reader decides per file (``_visible_exceptions``: a file whose entry is absent or
     kept for another state is not searched yet, ``STALE_INDEX``), so a file keyed before
     its entry is written is said not searched, never searched as empty; the stamp (the
-    whole file current) is written last. Live 11-18: a first build of the whole capture
-    in one transaction took 11-25 min, longer than the short-lived Ask hosts that held its
-    lock lived; each was rolled back with its host and the file was never made, so every
-    new session's SharePoint search waited for it past its time limit."""
+    whole file current) is written last. Returns True when brought fully up to ``stamp``,
+    False if ``deadline`` stopped entry indexing early (completed chunks stay committed)."""
     import secrets
     stamp, inode = _store_stamp(store), _store_inode(store)
     conn = _lookup_writer(lookup)
     conn.isolation_level = None   # the transaction is this function's own
+    finished = True
     try:
         kept = dict(conn.execute("SELECT key, value FROM meta"))
         if kept.get("stamp") == stamp and kept.get("inode") == str(inode) \
                 and kept.get("format") == LOOKUP_FORMAT and kept.get("code") == (lookup.code or ""):
-            return
+            return True
         conn.execute("BEGIN IMMEDIATE")
         try:
             if kept.get("inode") != str(inode) or kept.get("format") != LOOKUP_FORMAT \
@@ -1719,21 +1733,23 @@ def _sync_lookup(store: Any, lookup: _SharedLookup) -> None:
                     ("inode", str(inode)), ("generation", secrets.token_hex(8))))
             _sync_files(store, conn)
             conn.execute("COMMIT")
-            _sync_entries(store, conn, lookup)   # a transaction per chunk
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM entries WHERE key NOT IN (SELECT key FROM files "
-                         "WHERE key IS NOT NULL)")
-            conn.execute("DELETE FROM named WHERE key NOT IN (SELECT key FROM entries)")
-            conn.execute("INSERT OR REPLACE INTO meta VALUES ('stamp', ?)", (stamp,))
-            conn.execute("COMMIT")
+            finished = _sync_entries(store, conn, lookup, deadline=deadline)   # a transaction per chunk
+            if finished:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM entries WHERE key NOT IN (SELECT key FROM files "
+                             "WHERE key IS NOT NULL)")
+                conn.execute("DELETE FROM named WHERE key NOT IN (SELECT key FROM entries)")
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('stamp', ?)", (stamp,))
+                conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:   # SQLite may have rolled it back itself (I/O)
                 conn.execute("ROLLBACK")
             raise
     finally:
         conn.close()
-    if not lookup.private:
+    if finished and not lookup.private:
         _prune_indexes(lookup.path)
+    return finished
 
 
 def _set_aside(path: Path) -> None:
@@ -1818,16 +1834,18 @@ def _sync_files(store: Any, conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM temp.cur")
 
 
-def _sync_entries(store: Any, conn: sqlite3.Connection, lookup: _SharedLookup) -> None:
+def _sync_entries(store: Any, conn: sqlite3.Connection, lookup: _SharedLookup, *,
+                  deadline: float | None = None) -> bool:
     """An entry for every file key ``files`` holds without one (in the caller's
     transaction), read per ``_ENTRY_CHUNK`` files: from older code's JSON index of the same index code when it holds
     the key (checked as that code checked it: ``_load_index``), else from the stored
-    text as read now (the file's key is its state as read now, if it changed since)."""
+    text as read now (the file's key is its state as read now, if it changed since).
+    Returns False if ``deadline`` stopped chunk processing early."""
     missing = conn.execute(
         "SELECT handle, key FROM files WHERE key NOT IN (SELECT key FROM entries) "
         "ORDER BY vid").fetchall()
     if not missing:
-        return
+        return True
     seeded: dict[str, Any] = {}
     code = _index_code()
     if not lookup.private and code is not None:
@@ -1835,7 +1853,7 @@ def _sync_entries(store: Any, conn: sqlite3.Connection, lookup: _SharedLookup) -
         seeded = _load_index(identifier_index_path(root, code), code) or {}
     pool = _entry_pool(len(missing))
     try:
-        _sync_entry_chunks(store, conn, missing, seeded, pool)
+        return _sync_entry_chunks(store, conn, missing, seeded, pool, deadline=deadline)
     finally:
         if pool is not None:
             pool.shutdown(cancel_futures=True)
@@ -1884,8 +1902,11 @@ def _entry_pool(files: int) -> Any:
 
 
 def _sync_entry_chunks(store: Any, conn: sqlite3.Connection, missing: Sequence[Any],
-                       seeded: Mapping[str, Any], pool: Any) -> None:
+                       seeded: Mapping[str, Any], pool: Any, *,
+                       deadline: float | None = None) -> bool:
     for at in range(0, len(missing), _ENTRY_CHUNK):
+        if deadline is not None and at > 0 and time.monotonic() >= deadline:
+            return False
         chunk = missing[at:at + _ENTRY_CHUNK]
         made: dict[str, dict[str, Any]] = {}
         rekeyed: list[tuple[str, str, str, str, str, str]] = []
@@ -1935,6 +1956,7 @@ def _sync_entry_chunks(store: Any, conn: sqlite3.Connection, missing: Sequence[A
                 (key, kind, normalized, page, at)
                 for at, (kind, normalized, page) in enumerate(entry["named"] or ())])
         conn.execute("COMMIT")
+    return True
 
 
 def _visible_exceptions(lookup: _SharedLookup, items: Sequence[Mapping[str, Any]]

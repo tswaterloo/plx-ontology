@@ -20,8 +20,8 @@ verified by `tests/test_deploy_release.py` and `tests/test_load_distribution.py`
 | **Tier 0 — Interactive Serving** | `postgresql@17-main`, `plx-api`, `plx-app`, `plx-caddy` | `0` | `1000–10000` | `1000–10000` | PG `12G` shared_buffers; `plx-api` `MemoryMax=20G`; `plx-app` `MemoryMax=4G` |
 | **Tier 1 — Fast Serving / Ingest** | `plx-ingest`, `plx-autopilot-fast-serve`, `plx-assist-readings-fresh`, `plx-alerts`, `plx-business-views` | `0–5` | `50–100` (unthrottled for builds/alerts) | `best-effort` (prio 5) | `plx-business-views` `10G/12G`; `plx-autopilot-fast-serve` `4G/6G/512M`; `plx-alerts` `1.5G/2G` |
 | **Tier 2 — Delta & PG Followers** | `plx-delta`, `plx-ontology-pg-follow`, `plx-delta-compact`, `plx-history-pull`, `plx-plan-pull` | `5–10` | `20–30` | `best-effort` (prio 6–7), `IOWeight=20–30` | `plx-delta` `14G/16G/1G`; `plx-ontology-pg-follow` `8G/12G/1G`; `plx-delta-compact` `8G/10G/1G` |
-| **Tier 3 — Spark-Offloaded Drivers (Box Side)** | `plx-proactive-inc`, `plx-proactive-whole`, `plx-search-follow`, `plx-comm-text`, `plx-own-issued`, `plx-qbank-refresh`, `plx-precedence-measure`, `plx-assist-nightly`, `plx-plan-resident@*`, `plx-history-resident@*` | `5–19` | `15–50` | `best-effort`/`idle` (prio 6–7) | Box side only prepares manifests, holds SSH, and applies compact outputs (`256M–3G` typical; `plx-proactive-whole` host drop-in `12G/14G`) |
-| **Tier 4 — Batch, Backups & Maintenance** | `plx-rag-backfill`, `plx-search-generation`, `plx-search-dedup`, `plx-assist-routines`, `plx-comms-indexes`, `plx-daily-changes`, `plx-doc-style`, `plx-labour`, `plx-learning`, `plx-backup`, `plx-restore-test`, `plx-suite` | `10–19` | `10–25` (`50` suite) | `best-effort`/`idle` (prio 7), `IOWeight=20` | Explicit `MemoryHigh`, `MemoryMax`, and `MemorySwapMax=512M..1G` on every unit |
+| **Tier 3 — Spark-Offloaded Drivers (Box Side)** | `plx-proactive-inc`, `plx-proactive-whole`, `plx-search-follow`, `plx-comm-text`, `plx-own-issued`, `plx-qbank-refresh`, `plx-precedence-measure`, `plx-doc-style`, `plx-work-graph`, `plx-assist-nightly`, `plx-plan-resident@*`, `plx-history-resident@*` | `5–19` | `15–50` | `best-effort`/`idle` (prio 6–7) | Box side only prepares manifests, holds SSH, and applies compact outputs (`256M–3G` typical; `plx-proactive-whole` host drop-in `12G/14G`) |
+| **Tier 4 — Batch, Backups & Maintenance** | `plx-rag-backfill`, `plx-search-generation`, `plx-search-dedup`, `plx-assist-routines`, `plx-comms-indexes`, `plx-daily-changes`, `plx-labour`, `plx-learning`, `plx-backup`, `plx-restore-test`, `plx-suite` | `10–19` | `10–25` (`50` suite) | `best-effort`/`idle` (prio 7), `IOWeight=20` | Explicit `MemoryHigh`, `MemoryMax`, and `MemorySwapMax=512M..1G` on every unit |
 
 > **Postgres backend priority**: `plx-pg-priority.service` (`deploy/ops/pg_priority.py`) monitors
 > `pg_stat_activity` every 1 s and lowers background batch backends (and `plx-api*-warm` read-ahead
@@ -37,6 +37,8 @@ verified by `tests/test_deploy_release.py` and `tests/test_load_distribution.py`
 | Nightly Assist scoreboard | `deploy/spark/assist_nightly.sh` | `s7d3d` | `12` | `50` | No |
 | Ask question bank truth refresh | `deploy/spark/qbank_refresh.sh` | `s7d3d` | `8` | `40` | Yes (exit 95–97) |
 | Weekly source-precedence measurement | `deploy/spark/precedence_measure.sh` | `s7d3d` | `8` | `40` | Yes (exit 95–97) |
+| Daily document-template learning | `deploy/spark/doc_style.sh` | `s7d3d` | `8` | `40` | Yes (exit 95–97) |
+| Weekly work-graph role derivation | `deploy/spark/work_graph.sh` | `sb4ec` | `8` | `40` | Yes (exit 95–97) |
 | 4-hourly whole-store proactive rules | `deploy/spark/proactive_whole.sh` | `sb4ec` | `20` | `40` | No (box applies folds) |
 | 5-min comms text tsvector compute | `deploy/spark/comm_text.sh` | `sb4ec` | `6` | `50` | No (box applies rows) |
 | 15-min own-issued document judge (`OWN_WORKERS=8`) | `deploy/spark/own_issued.sh` | `sb4ec` | `12` | `40` | No (box applies decisions) |
@@ -86,10 +88,10 @@ All Spark workloads read the Spark's local hot standby Postgres (`--pg standby` 
 | `03:30` | `plx-proactive-nightly.timer` | VM | `180s` |
 | `03:40` | `plx-tls-files.timer` | VM (lightweight) | — |
 | `03:55` | `plx-assist-routines.timer` | VM | `300s` |
-| `04:05` (Sun) | `plx-work-graph.timer` | VM | `300s` |
+| `04:05` (Sun) | `plx-work-graph.timer` | Spark `sb4ec` | `300s` |
 | `04:30` | `plx-restore-test.timer` | VM | `180s` |
 | `04:40` | `plx-assist-nightly.timer` | Spark `s7d3d` | `180s` |
-| `05:00` | `plx-doc-style.timer` | VM | `300s` |
+| `05:00` | `plx-doc-style.timer` | Spark `s7d3d` | `300s` |
 | `05:15` | `plx-worktree-prune.timer` | VM | `180s` |
 | `05:40` | `plx-labour.timer` | VM | `180s` |
 | `06:05 EST` (`11:05 UTC`) | `plx-capture-restore-test.timer` | VM | `300s` |

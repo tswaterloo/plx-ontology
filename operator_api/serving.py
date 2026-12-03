@@ -495,6 +495,10 @@ WARM_RECENT_PAGES = 4
 # only a count (a hidden count, Home's late total) can lag an item-level grant change,
 # by at most this long. Known readers are read ahead again within it (REWARM_SECONDS).
 READER_CACHE_SECONDS = 1200
+# ACL-verified stale-while-revalidate bound for ReaderCache.kept() across routine
+# generation ticks: served only when policy/exclusion/code match and every shown handle
+# still passes view.access.decide().
+READER_CACHE_SWR_SECONDS = 1200.0
 LAST_GOOD_SECONDS = 12 * 3600   # a main screen's last good page is served stale up to this
 # A screen read not done in this long serves the reader's last good page: the read goes on
 # and keeps its page for the next request. Owner target 11-13: every page under 1 s warm;
@@ -824,6 +828,8 @@ class ReaderCache:
         # while unexpired.
         self.fresh_for: Optional[float] = None
         self._items: dict[tuple, tuple[float, Any, float]] = {}
+        self._stale: dict[tuple, tuple[float, Any, Any]] = {}
+        self._swr_refreshing: set[tuple] = set()
         self._flights: dict[tuple, threading.Event] = {}
         self._lock = threading.Lock()
 
@@ -861,25 +867,89 @@ class ReaderCache:
         with self._lock:
             return key is not None and key in self._flights
 
+    def _put_stale(self, swr_key: Optional[tuple], value: Any, swr_access: Any) -> None:
+        if swr_key is None:
+            return
+        with self._lock:
+            self._stale.pop(swr_key, None)
+            while len(self._stale) >= self.size:
+                self._stale.pop(next(iter(self._stale)))
+            self._stale[swr_key] = (time.monotonic(), value, swr_access)
+
+    def _trigger_swr_refresh(self, key: Optional[tuple], on_stale: Callable[[], None]) -> None:
+        token = key if key is not None else id(on_stale)
+        with self._lock:
+            if token in self._swr_refreshing:
+                return
+            self._swr_refreshing.add(token)
+
+        def _bg() -> None:
+            try:
+                on_stale()
+            except Exception:  # noqa: BLE001 - best-effort background refresh
+                pass
+            finally:
+                with self._lock:
+                    self._swr_refreshing.discard(token)
+
+        threading.Thread(target=_bg, name="reader-cache-swr", daemon=True).start()
+
     def kept(self, view: Any, key: Optional[tuple], read: Callable[[], Any],
              handles: Callable[[Any], Iterable[str]],
-             copy: Callable[[Any], Any] = lambda value: value) -> Any:
+             copy: Callable[[Any], Any] = lambda value: value, *,
+             swr_key: Optional[tuple] = None,
+             swr_access: Any = None,
+             swr_max_age: float = READER_CACHE_SWR_SECONDS,
+             on_stale: Optional[Callable[[], None]] = None) -> Any:
         """``read()`` as kept under ``key``, when every source handle it shows
         (``handles``) still opens for this reader now (item-level permissions, a mailbox
-        or a SharePoint ACL, are not in the key); else read now and kept."""
+        or a SharePoint ACL, are not in the key); else read now and kept.
+
+        When ``swr_key`` is supplied (keyed by reader/screen without the moving data
+        generation) and ``key`` misses, serves the last verified value within
+        ``swr_max_age`` ONLY if ``swr_access`` matches exactly (policy fingerprint,
+        exclusion state, code version) AND every shown handle still passes
+        ``view.access.decide()``; invokes ``on_stale`` asynchronously to refresh."""
         held = self.get(key)
+        if held is None and swr_key is not None:
+            with self._lock:
+                stale_entry = self._stale.get(swr_key)
+            if stale_entry is not None:
+                stored_at, stale_val, stored_access = stale_entry
+                if time.monotonic() - stored_at <= swr_max_age and stored_access == swr_access:
+                    listed = sorted(set(handles(stale_val)))
+                    try:
+                        with view._request():
+                            decided = view.access.decide(listed) if listed else {}
+                    except Exception:  # noqa: BLE001 - fail closed on access check error
+                        decided = None
+                    if isinstance(decided, dict) and all(
+                            h in decided and decided[h] is None for h in listed):
+                        if on_stale is not None:
+                            self._trigger_swr_refresh(key, on_stale)
+                        return copy(stale_val)
+                with self._lock:
+                    self._stale.pop(swr_key, None)
         if held is None:
             with self.flight(key):
                 held = self.get(key)
                 if held is None:
-                    return self._read_and_put(key, read, copy)
+                    fresh = self._read_and_put(key, read, copy)
+                    self._put_stale(swr_key, copy(fresh), swr_access)
+                    return fresh
         listed = sorted(set(handles(held)))
         with view._request():
             decided = view.access.decide(listed) if listed else {}
         if all(decided.get(h) is None for h in listed):
+            self._put_stale(swr_key, copy(held), swr_access)
             return copy(held)
         self.pop(key)
-        return self._read_and_put(key, read, copy)
+        if swr_key is not None:
+            with self._lock:
+                self._stale.pop(swr_key, None)
+        fresh = self._read_and_put(key, read, copy)
+        self._put_stale(swr_key, copy(fresh), swr_access)
+        return fresh
 
     def _read_and_put(self, key: Optional[tuple], read: Callable[[], Any],
                       copy: Callable[[Any], Any] = lambda value: value) -> Any:

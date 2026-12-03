@@ -98,6 +98,48 @@ class AskRunsHttpTests(unittest.TestCase):
         asked = client.get("/api/work-log", params={"kind": "ask"}).json()["events"]
         self.assertEqual(sorted(e["title"] for e in asked), ["q personchat01", "q scriptchat01"])
 
+    def test_machine_ask_never_appears_in_chats_while_running_or_after_finishing(self):
+        backend = SlowAskBackend()
+        client = self._client(backend)
+        cid = "qw-fu-123456"
+        first_chunk = threading.Event()
+
+        def run_machine() -> None:
+            with client.stream(
+                "POST",
+                "/api/ask",
+                json={"question": "Sotck on P-02082", "conversation_id": cid},
+                headers={wl.MACHINE_ASK_HEADER: "1"},
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                for line in resp.iter_lines():
+                    if "Reading Soapbox shipments" in line:
+                        first_chunk.set()
+
+        t = threading.Thread(target=run_machine, daemon=True)
+        t.start()
+        self.assertTrue(first_chunk.wait(3.0))
+
+        # While the machine ask is actively running, /api/ask/chats MUST NOT expose it!
+        chats_running = client.get("/api/ask/chats").json()
+        self.assertTrue(chats_running["available"])
+        self.assertEqual(
+            [c["conversation_id"] for c in chats_running["chats"] if c["conversation_id"] == cid],
+            [],
+        )
+
+        # Finish the run and verify it STILL stays out of /api/ask/chats while remaining in work-log audit trail
+        backend.release.set()
+        t.join(3.0)
+        self.assertTrue(backend.finished.wait(2.0))
+        chats_after = client.get("/api/ask/chats").json()
+        self.assertEqual(
+            [c["conversation_id"] for c in chats_after["chats"] if c["conversation_id"] == cid],
+            [],
+        )
+        asked = client.get("/api/work-log", params={"kind": "ask"}).json()["events"]
+        self.assertIn("Sotck on P-02082", [e["title"] for e in asked])
+
     def test_in_flight_run_survives_disconnect_lists_running_and_reattaches(self):
         backend = SlowAskBackend()
         client = self._client(backend)

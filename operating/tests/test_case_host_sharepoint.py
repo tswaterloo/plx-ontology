@@ -1292,7 +1292,12 @@ class HostBoundTests(SharePointHostCase):
     def test_capture_time_permissions_past_the_max_age_need_a_live_re_read(self):
         scan = self.handle(SCAN)
         old = self.server(EMPLOYEE, clock=LATER)
-        self.assertNotEqual(self.ok(old, "plx.read", {"citation": scan})["status"], "resolved")
+        old_read = self.ok(old, "plx.read", {"citation": scan})
+        self.assertEqual(old_read["status"], "resolved")
+        self.assertTrue(old_read.get("stale"))
+        self.assertIn("captured_at", old_read)
+        self.assertIn("freshness_note", old_read)
+        self.assertIn("content", old_read)
         # A search serves the stored row at any capture age on its recorded
         # permissions, labelled with its capture time, the oldest named in the
         # freshness note: no gap, not incomplete for age alone, and no request sent.
@@ -1316,10 +1321,16 @@ class HostBoundTests(SharePointHostCase):
         read = self.ok(live, "plx.read", {"citation": scan})
         self.assertEqual(read["status"], "resolved")
         self.assertIn("re-read live now", self.labels(read)[scan]["detail"])
-        # No re-read allowed in the call: the old capture alone decides nothing.
+        # No re-read allowed in the call: stale capture fallback serves cleanly with stale
+        # metadata when recorded ACL grants this reader (never refusing read access on
+        # capture_too_old).
         spent = self.server(EMPLOYEE, live_drive=True, clock=LATER, max_live_rereads=0)
-        self.assertNotEqual(self.ok(spent, "plx.read", {"citation": scan})["status"],
-                            "resolved")
+        stale_read = self.ok(spent, "plx.read", {"citation": scan})
+        self.assertEqual(stale_read["status"], "resolved")
+        self.assertTrue(stale_read.get("stale"))
+        self.assertTrue(str(stale_read.get("captured_at") or "").startswith("2026-10-01T12:00:"))
+        self.assertIn("live re-read bound is reached", stale_read.get("freshness_note", ""))
+        self.assertIn("content", stale_read)
         # A young capture is served on its recorded permissions, and says so; within
         # the age bound the freshness entry carries no age note.
         young = self.ok(self.server(EMPLOYEE, clock=SOON), "plx.documents",
@@ -1327,11 +1338,14 @@ class HostBoundTests(SharePointHostCase):
         self.assertIn("as recorded at that capture", self.labels(young)[scan]["detail"])
         self.assertFalse([f for f in young["meta"]["freshness"]
                           if "re-checks live" in f.get("label", "")])
-        # A capture dated after the host's clock decides nothing either (skew or a
-        # forged stamp never extends the bound).
+        # A capture dated after the host's clock also falls back cleanly with stale=True
+        # metadata when the reader has recorded ACL permission.
         early = self.server(EMPLOYEE, clock=CAPTURED - dt.timedelta(hours=1))
-        self.assertEqual(self.refusal(self.ok(early, "plx.read", {"citation": scan})),
-                         ("unresolvable", "capture_too_old"))
+        early_read = self.ok(early, "plx.read", {"citation": scan})
+        self.assertEqual(early_read["status"], "resolved")
+        self.assertTrue(early_read.get("stale"))
+        self.assertIn("captured_at", early_read)
+        self.assertIn("freshness_note", early_read)
 
     def test_aggregate_counts_over_captured_files_are_labelled_as_of_capture(self):
         server = self.server(QUALITY)
@@ -1394,14 +1408,14 @@ class HostBoundTests(SharePointHostCase):
         tools.call("test.gate_all", {}, QUALITY)
         self.assertEqual([self.item_gets(item, mark) > 0 for item in items],
                          [True, False, False])
-        # Past the bound a capture past the age bound decides nothing (failed, not a
-        # refusal by the reader's permissions); the re-read answer is reused.
-        self.assertEqual(decided, [True, FAILED, FAILED, True])
+        # Past the bound only the first item is re-read live; the remaining ACL-permitted
+        # items fall back to recorded capture permissions without extra live requests.
+        self.assertEqual(decided, [True, True, True, True])
         # The next call has its own bound again; outside a call a resolve still gets
         # a gate and a bound of its own.
         mark = len(self.drive.calls)
         tools.call("test.gate_all", {}, QUALITY)
-        self.assertEqual(decided[4:], [True, FAILED, FAILED, True])
+        self.assertEqual(decided[4:], [True, True, True, True])
         self.assertIs(captures.gate_decision(self.handle("01FILEB"), QUALITY), True)
         self.assertGreater(self.item_gets("01FILEB", mark), 0)
 
@@ -1457,9 +1471,14 @@ class HostBoundTests(SharePointHostCase):
                               for _m, url in failing_calls}), 1)
         self.assertEqual(history["status"], "resolved")
         self.assertIn(scan, self.labels(history, "live_reread_failed"))
-        # Past the capture age a failed re-read serves nothing.
+        # Past the capture age a failed re-read serves the ACL-permitted capture with
+        # stale=True + freshness_note metadata (never refusing reads on capture_too_old).
         old = self.server(QUALITY, live_drive=True, live_api=down, clock=LATER)
-        self.assertNotEqual(self.ok(old, "plx.read", {"citation": scan})["status"], "resolved")
+        old_read = self.ok(old, "plx.read", {"citation": scan})
+        self.assertEqual(old_read["status"], "resolved")
+        self.assertTrue(old_read.get("stale"))
+        self.assertIn("freshness_note", old_read)
+        self.assertIn(scan, self.labels(old_read, "live_reread_failed"))
         # A deletion is a refusal, not a transient failure.
         self.drive.delete(SCAN)
         gone = self.ok(self.server(QUALITY, live_drive=True), "plx.read", {"citation": scan})
@@ -1484,18 +1503,19 @@ class HostBoundTests(SharePointHostCase):
 
     def test_a_refused_captured_file_is_a_refusal_never_a_live_read_in_its_place(self):
         scan = self.handle(SCAN)
-        # Too old, and the call may make no re-read: refused for age, nothing sent.
+        # Past age bound, and the call may make no re-read: served cleanly with stale
+        # metadata when recorded ACL permits, nothing sent live.
         server = self.server(EMPLOYEE, live_drive=True, clock=LATER, max_live_rereads=0)
         sent, mark = self.transport.requests_sent, len(self.drive.calls)
         read = self.ok(server, "plx.read", {"citation": scan})
-        self.assertEqual(self.refusal(read), ("unresolvable", "capture_too_old"))
-        self.assertIn("live re-read bound is reached",
-                      self.labels(read, "capture_too_old")["sharepoint"]["detail"])
-        self.assertNotIn("content", read)
+        self.assertEqual(read["status"], "resolved")
+        self.assertTrue(read.get("stale"))
+        self.assertIn("live re-read bound is reached", read.get("freshness_note", ""))
+        self.assertIn("content", read)
         self.assertEqual(self.transport.requests_sent, sent)
         self.assertEqual(self.drive.calls[mark:], [])
-        # Too old and the re-read fails: refused with the failure, and each read sends
-        # no more than its one failed re-read (a search sends none).
+        # Past age bound and the re-read fails: served with stale metadata + failure note,
+        # and each read sends no more than its one failed re-read (a search sends none).
         calls: list = []
         down = self.server(QUALITY, live_drive=True, clock=LATER,
                            live_api=self.failing_api(503, calls))
@@ -1505,9 +1525,10 @@ class HostBoundTests(SharePointHostCase):
         read = self.ok(down, "plx.read", {"citation": scan})
         one_reread = len(calls)
         self.assertGreater(one_reread, 0)
-        self.assertEqual(self.refusal(read), ("unresolvable", "capture_too_old"))
-        self.assertIn("retried.http_503",
-                      self.labels(read, "capture_too_old")["sharepoint"]["detail"])
+        self.assertEqual(read["status"], "resolved")
+        self.assertTrue(read.get("stale"))
+        self.assertIn("retried.http_503", read.get("freshness_note", ""))
+        self.assertIn("content", read)
         self.ok(down, "plx.read", {"citation": scan})
         self.assertEqual(len(calls), 2 * one_reread)
         self.assertTrue(all(method == "GET" for method, _url in calls))
@@ -1573,13 +1594,15 @@ class HostBoundTests(SharePointHostCase):
         detail = self.labels(read)[scan]["detail"]
         self.assertIn("live re-read bound is reached", detail)
         self.assertNotIn("re-read live now", detail)
-        # Past the capture age the cut-off re-read decides nothing: refused.
+        # Past the capture age the cut-off re-read still enforces the GET bound strictly
+        # while serving the ACL-permitted capture cleanly with stale=True metadata.
         calls = []
         old = self.server(QUALITY, live_drive=True, live_api=self.throttled_api(2, calls),
                           max_live_gets=REREAD_GETS, clock=LATER)
         read = self.ok(old, "plx.read", {"citation": scan})
-        self.assertEqual(self.refusal(read), ("unresolvable", "capture_too_old"))
-        self.assertNotIn("content", read)
+        self.assertEqual(read["status"], "resolved")
+        self.assertTrue(read.get("stale"))
+        self.assertIn("content", read)
         self.assertEqual(len(calls), REREAD_GETS)
 
     def test_the_get_bound_is_never_exceeded_inside_one_live_read(self):
@@ -2959,6 +2982,143 @@ class LiveCheckModuleTests(unittest.TestCase):
                           .read_text(encoding="utf-8"))
         lv.validate_spec(spec, stem="case.sharepoint_documents")
         self.assertEqual(lv.check_expectations(spec, 0, report), [])
+
+
+class FullReadStalePeopleExclusionTests(SharePointHostCase):
+    """P0 regression (Wave 20F): a non-owner ``full_read`` reader (even with
+    ``unrestricted() == True``) accessing a stale SharePoint capture MUST fail closed
+    whenever ``_full_read_stale`` rejects an excluded ``last_modified_by`` or
+    ``/personal/<excluded>`` OneDrive URL — NEVER falling through to the stale fallback."""
+
+    scanned = False
+    EXCL_MOD = "01EXMOD1"
+    EXCL_OD = "01EXOD01"
+    CLEAR_DOC = "01CLEAR1"
+    EXCLUDED_OID = "0e0e0e0e-0000-4000-8000-00000000e0e9"
+    RICARDO_OID = "00001111-0000-4000-8000-000000000001"
+    GRANTEE_OID = "0000aaaa-0000-4000-8000-0000000000f9"
+
+    def seed(self):
+        drive = seeded_drive()
+        drive.file(self.EXCL_MOD, "ExcludedModifier.txt", "01LOTS",
+                   b"TOPSECRET_EXCLUDED_MODIFIER_PAYLOAD", mime="text/plain",
+                   acl=(self.RICARDO_OID,))
+        drive.items[f"{DRIVE}:{self.EXCL_MOD}"]["lastModifiedBy"] = {
+            "user": {"email": "gone@petrasoap.com", "id": self.EXCLUDED_OID}
+        }
+        drive.file(self.EXCL_OD, "ExcludedOneDrive.txt", "01LOTS",
+                   b"TOPSECRET_EXCLUDED_ONEDRIVE_PAYLOAD", mime="text/plain",
+                   acl=(self.RICARDO_OID,))
+        drive.items[f"{DRIVE}:{self.EXCL_OD}"]["webUrl"] = (
+            "https://contoso-my.sharepoint.com/personal/gone_petrasoap_com/Documents/ExcludedOneDrive.txt"
+        )
+        drive.items[f"{DRIVE}:{self.EXCL_OD}"]["lastModifiedBy"] = {
+            "user": {"email": "ricardo@petrasoap.com", "id": self.RICARDO_OID}
+        }
+        drive.file(self.CLEAR_DOC, "ClearedDoc.txt", "01LOTS",
+                   b"CLEARED_STALE_PAYLOAD_OK", mime="text/plain",
+                   acl=(self.RICARDO_OID,))
+        drive.items[f"{DRIVE}:{self.CLEAR_DOC}"]["lastModifiedBy"] = {
+            "user": {"email": "ricardo@petrasoap.com", "id": self.RICARDO_OID}
+        }
+        return drive
+
+    def _full_read_resolver_and_actor(self):
+        from integrations.people_exclusion import PeopleExclusion
+        from operating.employee_permissions import (
+            EmployeeEntitlement, EmployeePrincipal, FULL_READ_SCOPES,
+            FullReadAccess, FullReadGrant,
+        )
+        guard = PeopleExclusion([self.EXCLUDED_OID])
+        guard.attach_directory([
+            (self.EXCLUDED_OID, "gone@petrasoap.com", []),
+            (self.RICARDO_OID, "ricardo@petrasoap.com", []),
+            (self.GRANTEE_OID, "exec@petrasoap.com", []),
+        ])
+        actor = Actor("plx", frozenset({f"employee:{self.GRANTEE_OID}", "staff:quality"}),
+                      "restricted")
+        grant = FullReadGrant(
+            self.GRANTEE_OID, "owner", "2026-10-31", "test",
+            frozenset(FULL_READ_SCOPES), mail_scope="all", owner=False,
+        )
+        ent = EmployeeEntitlement(
+            EmployeePrincipal(ENV["MICROSOFT_GRAPH_TENANT_ID"], self.GRANTEE_OID),
+            actor, None,
+            source_identities=frozenset({"exec@petrasoap.com", self.GRANTEE_OID}),
+            full_read=FullReadAccess(grant, guard),
+        )
+        # Verify the fixture exercises the exact P0 profile: unrestricted()=True, owner()=False.
+        self.assertTrue(ent.unrestricted())
+        self.assertFalse(ent.owner())
+
+        class _StaticResolver(EmployeePermissionResolver):
+            def __init__(self_r):
+                super().__init__(
+                    EmployeePermissionPolicy.from_json(POLICY),
+                    Calls(portal_user("MANAGER", email="exec@petrasoap.com")),
+                    groups=Calls(member(QA_GROUP)),
+                    people_exclusion=guard,
+                )
+
+            def resolve(self_r, principal, **kw):
+                return ent
+        return _StaticResolver(), Actor("plx", frozenset({f"employee:{self.GRANTEE_OID}"}))
+
+    def test_stale_full_read_rejects_excluded_modifier_and_onedrive_and_serves_cleared(self):
+        from operator_api.workspace.session_journal import SessionJournal
+        resolver, actor = self._full_read_resolver_and_actor()
+        # Ensure captured rows carry the exact last_modified_by / original_url fields
+        # (independent of drive fixture serialization).
+        for item_id, updates in (
+            (self.EXCL_MOD, {"last_modified_by": "gone@petrasoap.com"}),
+            (self.EXCL_OD, {
+                "last_modified_by": "ricardo@petrasoap.com",
+                "original_url": "https://contoso-my.sharepoint.com/personal/gone_petrasoap_com/Documents/ExcludedOneDrive.txt",
+            }),
+            (self.CLEAR_DOC, {"last_modified_by": "ricardo@petrasoap.com"}),
+        ):
+            row = self.store.db.execute(
+                "SELECT rowid, record FROM items WHERE item_id = ?", (item_id,)
+            ).fetchone()
+            self.assertIsNotNone(row)
+            rec = json.loads(row[1])
+            rec.update(updates)
+            self.store.db.execute(
+                "UPDATE items SET record = ? WHERE rowid = ?", (json.dumps(rec), row[0])
+            )
+        self.store.db.commit()
+
+        audience = LiveSourceAudience(
+            {f"sharepoint:{DRIVE}:*": ["staff:quality"]},
+            tenant="plx", default_classification="internal",
+        )
+        server = self.server(actor, resolver=resolver, audience=audience, clock=LATER)
+        # 1. Stale file with excluded last_modified_by MUST be strictly refused.
+        excl_mod_read = self.ok(server, "plx.read", {"citation": self.handle(self.EXCL_MOD)})
+        self.assertNotEqual(excl_mod_read["status"], "resolved")
+        self.assertEqual(self.tools.refusals().get(self.handle(self.EXCL_MOD)),
+                         "sharepoint_item_refused")
+        self.assertNotIn("TOPSECRET_EXCLUDED_MODIFIER_PAYLOAD", json.dumps(excl_mod_read))
+
+        # 2. Stale file in /personal/<excluded> OneDrive MUST be strictly refused.
+        excl_od_read = self.ok(server, "plx.read", {"citation": self.handle(self.EXCL_OD)})
+        self.assertNotEqual(excl_od_read["status"], "resolved")
+        self.assertEqual(self.tools.refusals().get(self.handle(self.EXCL_OD)),
+                         "sharepoint_item_refused")
+        self.assertNotIn("TOPSECRET_EXCLUDED_ONEDRIVE_PAYLOAD", json.dumps(excl_od_read))
+
+        # 3. Stale file with cleared modifier & cleared ACL IS served with stale metadata
+        #    and preserves record_full_read_stale journaling.
+        clear_read = self.ok(server, "plx.read", {"citation": self.handle(self.CLEAR_DOC)})
+        self.assertEqual(clear_read["status"], "resolved")
+        self.assertTrue(clear_read.get("stale"))
+        self.assertIn("captured_at", clear_read)
+        self.assertIn("freshness_note", clear_read)
+        self.assertIn("CLEARED_STALE_PAYLOAD_OK", json.dumps(clear_read))
+        stale_opens = SessionJournal.for_state_dir(
+            self.root / "case-state"
+        ).summary()["full_read_stale_opens"]
+        self.assertGreaterEqual(len(stale_opens), 1)
 
 
 if __name__ == "__main__":

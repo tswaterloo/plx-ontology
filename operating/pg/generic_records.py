@@ -510,22 +510,9 @@ def relabel(dsn: str, schema: str | None = None, *, step: int = BATCH) -> dict[s
     return out
 
 
-CONTRADICTORY_LEAD_PO_SQL = (
-    "(l.link_type = 'CustomerPoDocument.for_purchase_order' AND l.tier = 'lead' "
-    "AND substring(COALESCE(f.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') IS NOT NULL "
-    "AND COALESCE("
-    "substring(COALESCE(t.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-    "substring(COALESCE(t.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-    "substring(COALESCE(t.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), "
-    "substring(COALESCE(t.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})')"
-    ") IS NOT NULL "
-    "AND substring(COALESCE(f.label, '') FROM '(?i)PO\\s*#?\\s*0*([0-9]{2,})') NOT IN ("
-    "COALESCE(substring(COALESCE(t.label, '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-    "COALESCE(substring(COALESCE(t.fields->>'po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-    "COALESCE(substring(COALESCE(t.fields->>'fm_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), ''), "
-    "COALESCE(substring(COALESCE(t.fields->>'sage_po_number', '') FROM '(?i)(?:PO\\s*#?\\s*)?0*([0-9]{2,})'), '')"
-    "))"
-)
+from operating import record_evidence as _rev
+
+CONTRADICTORY_LEAD_PO_SQL = _rev.contradictory_lead_link_sql("l", "f", "t")
 
 
 def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> int:
@@ -818,7 +805,11 @@ def build(dsn: str, schema: str | None = None, workers: int = 4, *,
                              "--uncovered --mirrors --business; on purpose: --narrow)")
         ac.ensure(pg, s)
         pg.execute(gv.CATALOG_DDL.format(s=s))
-        got = _marks(pg)
+        got: dict[str, Any] = _marks(pg)
+        part_state = _link_partition_state(pg)
+        if part_state is not None:
+            got["link_part_mut"] = part_state[0]
+            got["link_stats_reset"] = part_state[3]
         ready = excluded_ready(pg)
         for t in ("records_new", "record_links_new"):
             pg.execute(f"DROP TABLE IF EXISTS {s}.{t}")
@@ -949,7 +940,7 @@ def ensure_indexes(dsn: str, schema: str | None = None, *, free: Any = None,
     return made
 
 
-def swap(pg: Any, s: str, got: Mapping[str, int], notes: Mapping[str, Any]) -> None:
+def swap(pg: Any, s: str, got: Mapping[str, Any], notes: Mapping[str, Any]) -> None:
     """The new tables in place of the old in one transaction, the guarded views re-made
     over them (a view follows its table, so it is dropped and made again). Everything heavy
     (each table's lineage, its class counts, the state row: 11-19 live, 22 minutes over
@@ -983,7 +974,7 @@ def swap(pg: Any, s: str, got: Mapping[str, int], notes: Mapping[str, Any]) -> N
         swap_lock.swap_in(pg, steps)
 
 
-def _state(pg: Any, s: str, got: Mapping[str, int], notes: Mapping[str, Any],
+def _state(pg: Any, s: str, got: Mapping[str, Any], notes: Mapping[str, Any],
            table: str = "records", *, seconds: float | None = None) -> None:
     from operating.pg import view_state
     pg.execute(f"CREATE TABLE IF NOT EXISTS {s}.state (view text PRIMARY KEY, "
@@ -1017,21 +1008,205 @@ def _probe_plan(pg: Any, *temps: str | None) -> None:
 
 
 DEAD_WORKERS = 8
+_LIST_BOUND_RE = re.compile(r"^FOR VALUES IN \((.*)\)$", re.S)
+_SQL_LIT_RE = re.compile(r"'((?:[^']|'')*)'")
 
 
-def _dead_links(dsn: str, s: str, workers: int = DEAD_WORKERS) -> list[tuple[str, str, str]]:
+def _parse_list_bound(bound: str | None) -> tuple[str, list[str]]:
+    """Parse ``pg_get_expr(relpartbound, oid)`` for a LIST partition of ``link_rows``."""
+    text = (bound or "").strip()
+    if text == "DEFAULT":
+        return ("default", [])
+    match = _LIST_BOUND_RE.match(text)
+    if not match:
+        return ("unknown", [])
+    inner = match.group(1).strip()
+    if not inner:
+        return ("unknown", [])
+    values: list[str] = []
+    pos = 0
+    while pos < len(inner):
+        while pos < len(inner) and inner[pos].isspace():
+            pos += 1
+        lit = _SQL_LIT_RE.match(inner, pos)
+        if not lit:
+            return ("unknown", [])
+        values.append(lit.group(1).replace("''", "'"))
+        pos = lit.end()
+        while pos < len(inner) and inner[pos].isspace():
+            pos += 1
+        if pos < len(inner):
+            if inner[pos] != ",":
+                return ("unknown", [])
+            pos += 1
+            while pos < len(inner) and inner[pos].isspace():
+                pos += 1
+            if pos >= len(inner):
+                return ("unknown", [])
+    return ("in", values)
+
+
+def _link_partition_state(
+    pg: Any,
+) -> tuple[dict[str, list[int]], dict[str, str], str | None, str | None] | None:
+    """Snapshot per-partition ``(relfilenode, n_tup_upd, n_tup_del)`` of ``ontology.link_rows``
+    (or the table itself when unpartitioned), the ``link_type -> relname`` map, the DEFAULT
+    partition name (when unambiguous), and ``pg_stat_database.stats_reset``. Returns ``None``
+    on any catalog/stat error so callers fail safe and run a full ``_dead_links`` check."""
+    try:
+        try:
+            pg.execute("SELECT pg_stat_clear_snapshot()")
+        except Exception:  # noqa: BLE001 - best-effort; autocommit still reads fresh stats
+            pass
+        row = pg.execute(
+            "SELECT c.oid, c.relname, c.relkind, c.relfilenode::bigint "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = 'link_rows'",
+            (ONT,),
+        ).fetchone()
+        if not row:
+            return None
+        oid, relname, relkind, relfilenode = row
+        reset_row = pg.execute(
+            "SELECT stats_reset::text FROM pg_stat_database WHERE datname = current_database()"
+        ).fetchone()
+        stats_reset = str(reset_row[0]) if reset_row and reset_row[0] is not None else None
+        if relkind == "p":
+            parts = pg.execute(
+                "SELECT c.relname, c.relkind, c.relfilenode::bigint, "
+                "pg_get_expr(c.relpartbound, c.oid), s.relid IS NOT NULL, "
+                "COALESCE(s.n_tup_upd, 0)::bigint, COALESCE(s.n_tup_del, 0)::bigint "
+                "FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
+                "WHERE i.inhparent = %s ORDER BY c.relname",
+                (oid,),
+            ).fetchall()
+            if not parts:
+                return None
+            mut: dict[str, list[int]] = {}
+            type_to_part: dict[str, str] = {}
+            default_part: str | None = None
+            has_unknown = False
+            for pname, pkind, pnode, bound, has_stat, upd, dels in parts:
+                if pkind == "r" and has_stat and int(pnode or 0) > 0:
+                    mut[pname] = [int(pnode), int(upd), int(dels)]
+                kind, vals = _parse_list_bound(bound)
+                if kind == "in":
+                    for lt in vals:
+                        type_to_part[lt] = pname
+                elif kind == "default":
+                    default_part = pname
+                else:
+                    has_unknown = True
+            if has_unknown:
+                default_part = None
+            return mut, type_to_part, default_part, stats_reset
+        if relkind == "r":
+            stat = pg.execute(
+                "SELECT s.relid IS NOT NULL, COALESCE(s.n_tup_upd, 0)::bigint, "
+                "COALESCE(s.n_tup_del, 0)::bigint FROM pg_class c "
+                "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.oid = %s",
+                (oid,),
+            ).fetchone()
+            if not stat or not stat[0] or int(relfilenode or 0) <= 0:
+                return None
+            return {relname: [int(relfilenode), int(stat[1]), int(stat[2])]}, {}, relname, stats_reset
+        return None
+    except Exception:  # noqa: BLE001 - fail safe: caller runs full _dead_links
+        return None
+
+
+def _unchanged_link_partitions(
+    prev_mut: Any,
+    cur_mut: Mapping[str, list[int]],
+    prev_reset: Any,
+    cur_reset: str | None,
+) -> set[str]:
+    """Partitions whose ``(relfilenode, n_tup_upd, n_tup_del)`` is provably unchanged since
+    the last completed refresh (no UPDATE, DELETE, rewrite, or stats reset)."""
+    if not isinstance(prev_mut, Mapping) or not prev_mut:
+        return set()
+    if prev_reset != cur_reset:
+        return set()
+    unchanged: set[str] = set()
+    for part, cur_vec in cur_mut.items():
+        prev_vec = prev_mut.get(part)
+        if not (isinstance(prev_vec, (list, tuple)) and len(prev_vec) == 3):
+            continue
+        if any(isinstance(x, bool) or not isinstance(x, int) for x in prev_vec):
+            continue
+        if (cur_vec[0] > 0 and cur_vec[1] >= 0 and cur_vec[2] >= 0
+                and prev_vec[0] == cur_vec[0]
+                and prev_vec[1] == cur_vec[1]
+                and prev_vec[2] == cur_vec[2]):
+            unchanged.add(part)
+    return unchanged
+
+
+def _dead_links_plan(
+    types: Sequence[str],
+    *,
+    sweep: bool,
+    prev_mut: Any,
+    prev_reset: Any,
+    part_state: tuple[dict[str, list[int]], dict[str, str], str | None, str | None] | None,
+) -> tuple[list[str], int]:
+    """Split ``types`` into ``(to_check, skipped_count)``: skips a link type only when
+    ``sweep`` is False and its ``ontology.link_rows`` partition's ``(relfilenode, n_tup_upd,
+    n_tup_del)`` and database ``stats_reset`` are unchanged since the last refresh."""
+    if sweep or part_state is None:
+        return list(types), 0
+    cur_mut, type_to_part, default_part, cur_reset = part_state
+    unchanged = _unchanged_link_partitions(prev_mut, cur_mut, prev_reset, cur_reset)
+    if not unchanged:
+        return list(types), 0
+    to_check: list[str] = []
+    skipped = 0
+    for lt in types:
+        part = type_to_part.get(lt, default_part)
+        if part is not None and part in unchanged:
+            skipped += 1
+        else:
+            to_check.append(lt)
+    return to_check, skipped
+
+
+def _dead_links(
+    dsn: str,
+    s: str,
+    workers: int = DEAD_WORKERS,
+    *,
+    sweep: bool = False,
+    prev_mut: Mapping[str, Any] | None = None,
+    prev_reset: str | None = None,
+    part_state: tuple[dict[str, list[int]], dict[str, str], str | None, str | None] | None = None,
+    stats: dict[str, int] | None = None,
+) -> list[tuple[str, str, str]]:
     """The served links (from, type, to) the store no longer holds live at their tier, found
     one link type at a time on ``workers`` read-only connections before the refresh's
     transaction opens (it held 164 s of the transaction on 17-25M links, one connection).
     The store's links are partitioned by type, so each check is an index probe per link in
     that type's partition; over the whole table the planner hashed all 17M links against all
     live link rows and spilled past temp_file_limit (10 GB) on every refresh once Sage's
-    links were served (2026-11-19 12:37 AM ET on: the records step failed each run). A link
-    that dies after this read is found by the next refresh; one found here but live again by
-    the transaction is read again from the store, so it is served either way."""
+    links were served (2026-11-19 12:37 AM ET on: the records step failed each run). On
+    incremental refreshes (``sweep=False``), link types whose ``ontology.link_rows`` partition
+    has an unchanged ``(relfilenode, n_tup_upd, n_tup_del)`` since the last completed refresh
+    cannot have lost any previously live link and are skipped (fail-safe: ``sweep=True``,
+    unrecorded partitions, stats resets, relfilenode changes, or unreadable stats always run
+    full checks). A link that dies after this read is found by the next refresh; one found
+    here but live again by the transaction is read again from the store, so it is served
+    either way."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as pg:
         types = [t for (t,) in pg.execute(LINK_TYPES_SQL.format(s=s)).fetchall()]
+    to_check, skipped = _dead_links_plan(
+        types, sweep=sweep, prev_mut=prev_mut, prev_reset=prev_reset, part_state=part_state,
+    )
+    if stats is not None:
+        stats["checked"] = len(to_check)
+        stats["skipped"] = skipped
+    if not to_check:
+        return []
 
     def check(chunk: Sequence[str]) -> list[tuple[str, str, str]]:
         found: list[tuple[str, str, str]] = []
@@ -1047,9 +1222,9 @@ def _dead_links(dsn: str, s: str, workers: int = DEAD_WORKERS) -> list[tuple[str
                     "r.superseded_at IS NULL AND r.tier = l.tier)", {"t": link_type}).fetchall())
         return found
 
-    n = max(1, min(workers, len(types)))
+    n = max(1, min(workers, len(to_check)))
     with cf.ThreadPoolExecutor(max_workers=n) as pool:
-        return [row for part in pool.map(check, [types[i::n] for i in range(n)])
+        return [row for part in pool.map(check, [to_check[i::n] for i in range(n)])
                 for row in part]
 
 
@@ -1073,10 +1248,23 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
         room(pg, 1, wal=False)   # before the transaction: never waits holding its locks
         ping()
         _open_column(pg, s)
-        dead = _dead_links(dsn, s)
+        # Snapshot partition mutation counters BEFORE _dead_links so any UPDATE/DELETE
+        # occurring during the scan is guaranteed to trigger a check on the next refresh.
+        part_state = _link_partition_state(pg)
+        dead_stats: dict[str, int] = {"checked": 0, "skipped": 0}
+        dead = _dead_links(
+            dsn, s, sweep=sweep,
+            prev_mut=since.get("link_part_mut"),
+            prev_reset=since.get("link_stats_reset"),
+            part_state=part_state,
+            stats=dead_stats,
+        )
         ping()
         with pg.transaction():
-            got = _marks(pg)
+            got: dict[str, Any] = _marks(pg)
+            if part_state is not None:
+                got["link_part_mut"] = part_state[0]
+                got["link_stats_reset"] = part_state[3]
             lo_ver, lo_link = int(since.get("ver") or 0), int(since.get("link") or 0)
             pg.execute("DROP TABLE IF EXISTS pg_temp.gr_changed")
             pg.execute(
@@ -1147,7 +1335,9 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
             ping()
             _state(pg, s, got, {**{k: v for k, v in (notes or {}).items() if k != "marks"},
                                 "refreshed": {"dropped": gone, "read": added,
-                                              "links_read": linked}},
+                                              "links_read": linked,
+                                              "dead_links_checked": dead_stats["checked"],
+                                              "dead_links_skipped": dead_stats["skipped"]}},
                    seconds=round(time.monotonic() - started, 1))
             door_side(pg, s, {
                 "records": "SELECT handle FROM gr_gone UNION SELECT handle FROM "
@@ -1174,7 +1364,9 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
                 door.bump_revoked(pg, s)
             else:
                 door._bump(pg, s)
-    return {"dropped": gone, "read": added, "links_read": linked, "marks": got}
+    return {"dropped": gone, "read": added, "links_read": linked, "marks": got,
+            "dead_links_checked": dead_stats["checked"],
+            "dead_links_skipped": dead_stats["skipped"]}
 
 
 def _open_column(pg: Any, s: str) -> None:

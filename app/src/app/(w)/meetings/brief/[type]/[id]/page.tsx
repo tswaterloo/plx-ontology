@@ -43,7 +43,7 @@ function BriefPageInner() {
   const { data: brief, error, retry, at } = useRead<Brief>(`/api/brief/${encodeURIComponent(type)}/${encodeURIComponent(objectId)}`, (signal) => getMeetingBrief(type, objectId, signal));
   const [entityLabel, setEntityLabel] = useState<string | null>(() => {
     if (queryName) return queryName;
-    const cached = peekFresh?.<ObjectPage>(`/api/object/${encodeURIComponent(type)}/${encodeURIComponent(objectId)}/core`);
+    const cached = peekFresh?.<ObjectPage>(`/api/object/${encodeURIComponent(type)}/${encodeURIComponent(objectId)}?quick=1&core=1`);
     return cached?.label && !isGenericBriefTitle(cached.label, type) ? cached.label : null;
   });
   const needsEntityName = !queryName && (!brief || isGenericBriefTitle(brief.title, type)) && !entityLabel;

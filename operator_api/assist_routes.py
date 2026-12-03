@@ -587,60 +587,70 @@ def _dedupe_prepared_items(
         ))
 
     # Pass 2: rebuild output in original order, filtering legacy ap_... cards that duplicate
-    # any kept matter or active prepared Assist job.
+    # any kept matter or active prepared Assist job, and collapsing duplicate reply drafts on
+    # the same email/chat thread to the newest active one.
     kept_matter_ids = {id(m_item) for m_item in kept_matters}
     out: list[m.AutopilotPrepared] = []
+    kept_replies: list[tuple[int, str, str, set[str], set[str], set[str], Optional[datetime], bool]] = []
     for item in items:
-        if not str(item.item_id or "").startswith("ap_"):
-            if id(item) in kept_matter_ids:
-                out.append(item)
-            continue
-        if active_job_texts and _item_matches_job_text(item, active_job_texts):
-            continue
-        has_jobs = bool(getattr(item, "jobs", None))
-        if not has_jobs:
-            q_keys = keys_map.get(str(item.item_id or ""), set())
-            if q_keys and (q_keys & matter_thread_keys):
+        is_ap = str(item.item_id or "").startswith("ap_")
+        if not is_ap:
+            if id(item) not in kept_matter_ids:
                 continue
-            subj_norm = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
-            sum_norm = " ".join(_PREPARED_PREFIX_RE.sub("", str(item.summary or "")).lower().split())
-            sender_norm = str(item.sender or "").strip().lower()
-            combined = f"{item.subject or ''} {item.summary or ''}"
-            task_match = _TASK_ID_RE.search(combined)
-            tid = task_match.group(1).upper() if task_match else ""
-            title_key = subj_norm or sum_norm
-            if tid and tid in seen_matter_tasks:
+        else:
+            if active_job_texts and _item_matches_job_text(item, active_job_texts):
                 continue
-            if title_key and sum_norm and (title_key, sum_norm, sender_norm) in seen_matter_exact:
-                continue
-            q_chan = str(item.channel or "").strip().lower()
-            q_dt = _as_utc(item.created_at)
-            q_text = " ".join(
-                x for x in (
+            if not getattr(item, "jobs", None):
+                q_keys = keys_map.get(str(item.item_id or ""), set())
+                if q_keys and (q_keys & matter_thread_keys):
+                    continue
+                subj_norm = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
+                sum_norm = " ".join(_PREPARED_PREFIX_RE.sub("", str(item.summary or "")).lower().split())
+                sender_norm = str(item.sender or "").strip().lower()
+                task_match = _TASK_ID_RE.search(f"{item.subject or ''} {item.summary or ''}")
+                tid = task_match.group(1).upper() if task_match else ""
+                title_key = subj_norm or sum_norm
+                if tid and tid in seen_matter_tasks:
+                    continue
+                if title_key and sum_norm and (title_key, sum_norm, sender_norm) in seen_matter_exact:
+                    continue
+                q_chan = str(item.channel or "").strip().lower()
+                q_dt = _as_utc(item.created_at)
+                q_text = " ".join(x for x in (
                     _PREPARED_PREFIX_RE.sub("", str(item.subject or "")),
                     _PREPARED_PREFIX_RE.sub("", str(item.summary or "")),
-                    str(item.note or ""),
-                    str(item.message or "")[:240],
-                )
-                if x
-            ).strip()
-            dup_of_matter = False
-            for m_sender, m_chan, m_dt, m_text in matter_descs:
-                if q_text and m_text and _same_event_overlap(q_text, m_text):
-                    dup_of_matter = True
-                    break
-                if (
-                    q_chan
-                    and q_chan == m_chan
-                    and _sender_matches(sender_norm, m_sender)
-                    and q_dt is not None
-                    and m_dt is not None
-                    and abs((q_dt - m_dt).total_seconds()) <= 900.0
+                    str(item.note or ""), str(item.message or "")[:240],
+                ) if x).strip()
+                if any(
+                    (q_text and m_text and _same_event_overlap(q_text, m_text))
+                    or (q_chan and q_chan == m_chan and _sender_matches(sender_norm, m_sender)
+                        and q_dt is not None and m_dt is not None
+                        and abs((q_dt - m_dt).total_seconds()) <= 900.0)
+                    for m_sender, m_chan, m_dt, m_text in matter_descs
                 ):
-                    dup_of_matter = True
-                    break
-            if dup_of_matter:
+                    continue
+        if str(item.kind or "").strip().lower() == "reply" and not getattr(item, "jobs", None):
+            r_chan = str(item.channel or "").strip().lower()
+            r_subj = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
+            r_keys = set(keys_map.get(str(item.item_id or ""), ()))
+            r_send = {str(item.sender).strip().lower()} if item.sender and "@" in str(item.sender) else set()
+            r_cc = {str(v).strip().lower() for v in (item.cc or ()) if v and "@" in str(v)}
+            r_dt = _as_utc(item.created_at)
+            dup_pos = next((
+                k_i for k_i, (_oi, kc, ks, kk, ksend, kcc, _kd, _ka) in enumerate(kept_replies)
+                if (r_keys and kk and (r_keys & kk))
+                or (r_chan == "mail" and kc == "mail" and r_subj and r_subj == ks
+                    and r_send and ksend and ((r_send & ksend) or (r_send & kcc) or (ksend & r_cc)))
+            ), None)
+            if dup_pos is not None:
+                oi, kc, ks, kk, ksend, kcc, kd, ka = kept_replies[dup_pos]
+                if (r_dt is not None and (kd is None or r_dt > kd)) or (r_dt == kd and ka and not is_ap):
+                    out[oi] = item
+                    kept_replies[dup_pos] = (oi, r_chan, r_subj, r_keys | kk, r_send | ksend, r_cc | kcc, r_dt, is_ap)
+                else:
+                    kept_replies[dup_pos] = (oi, kc, ks, kk | r_keys, ksend | r_send, kcc | r_cc, kd, ka)
                 continue
+            kept_replies.append((len(out), r_chan, r_subj, r_keys, r_send, r_cc, r_dt, is_ap))
         out.append(item)
     return out
 
@@ -1036,6 +1046,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
     # own card (its prepared changes, holds and links), read as the queue lists it; automated
     # internal system monitoring alerts (staging/UAT health checks, BC sync, email-relay,
     # cos@petrasoap.com PR merge-class gates) are excluded from the employee's queue
+    from operating.assist_plan_hygiene import is_low_signal_fyi_or_casual_ping
     from operating.assist_readings import is_automated_system_alert
     from .home_needs import (
         _is_legacy_zombie_matter,
@@ -1066,6 +1077,8 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         ):
             continue
         if not is_mc_spam and _is_automated_bot_or_noop_matter(i):
+            continue
+        if not is_mc_spam and is_low_signal_fyi_or_casual_ping(i):
             continue
         sig = (
             str(i.get("owner") or "").lower(),
@@ -1123,6 +1136,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             qi for qi in queue_items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
             and not is_automation_notice(qi)
+            and not is_low_signal_fyi_or_casual_ping(qi)
         ]
         if filtered_queue:
             item_thread_keys.update(_queue_item_thread_keys(state, [qi.item_id for qi in filtered_queue]))
@@ -1808,13 +1822,16 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
     def assist_line(item_id: str, body: m.AutopilotLineRequest,
                     who: Reader = Depends(reader)) -> m.AutopilotItem:
         """Your one line for this item: the draft is written from it."""
+        line = (body.line or "").strip()
+        if not line:
+            raise UserFacing("bad_request", "Say what you want to reply first.", 422)
         found = _matter(backend, who, item_id)
         if found["legacy"]:
             res = backend.autopilot_reply_from_line(who, found["legacy"], body)
             _bump_assist_drafts(backend)
             return res
         _log(backend, item_id, "person_line", {"by": sorted(_ids(backend, who))[:1],
-                                               "line": body.line})
+                                               "line": line})
         _log(backend, item_id, "requested", {"by": sorted(_ids(backend, who))[:1]})
         _bump_assist_drafts(backend)
         return _decided(item_id, found["owner"], None)

@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from operating.governed_truth import late_po_where
 from operating.measures import where_sql as measure_where
 from operating.pg import business_views as bv
 from operating.po_pilot import bc_pilot_po_sql
@@ -603,7 +604,7 @@ ETA_SLIPPED = Rule(
     "ARRAY[r.col_class]::integer[] || coalesce(array_agg(DISTINCT s.lcc::integer) "
     "FILTER (WHERE s.lcc IS NOT NULL), '{{}}'::integer[]), ARRAY[r.handle]::text[] "
     "FROM s JOIN {s}.purchase_orders r ON r.handle = s.po "
-    "WHERE r.status = 'open' AND (r.order_date IS NULL OR (r.order_date <> s.was "
+    "WHERE r.status = 'open' AND NOT " + bc_pilot_po_sql("r") + " AND (r.order_date IS NULL OR (r.order_date <> s.was "
     "AND r.order_date <> s.now)) GROUP BY r.handle, s.property, r.po_number, r.supplier, "
     "r.purchaser, r.access_class, r.ai_ok, r.col_class",
     "the PO is received, closed or cancelled, or the change leaves the 14-day window",
@@ -635,7 +636,7 @@ VENDOR_NO_REPLY = Rule(
     "purchase_orders", ("purchase_orders", "emails"),
     "WITH named AS (SELECT DISTINCT p.handle AS po, e.thread FROM {s}.emails e "
     "JOIN {s}.purchase_orders p ON p.handle = ANY(e.records) "
-    "WHERE p.status = 'open' AND e.thread IS NOT NULL "
+    "WHERE p.status = 'open' AND NOT " + bc_pilot_po_sql("p") + " AND e.thread IS NOT NULL "
     "AND e.excluded IS NOT TRUE "
     "AND coalesce(p.po_number, '') !~* '^(?:draft|tmp|temp)\\b' "
     "AND NOT EXISTS (SELECT 1 FROM {s}.purchase_orders d WHERE d.status = 'draft' "
@@ -707,7 +708,7 @@ _AT_RISK_WITH = ("WITH " + ", ".join((
         "p.col_class AS pcol, greatest({p[day]}::date, p.promised_date) AS material, o AS pobj "
         "FROM {s}.purchase_orders p JOIN {s}.lineage g ON g.view = 'purchase_orders' "
         "AND g.handle = p.handle CROSS JOIN LATERAL unnest(g.object_ids) o "
-        "WHERE p.status = 'open' AND p.verdict = 'late' "
+        "WHERE " + late_po_where("p") + " "
         "AND NOT (coalesce(p.days_late, 0) > {p[stale]} "
         "AND COALESCE(p.requested_date, p.order_date) < {p[day]}::date - {p[stale]}))",
         _link("PurchaseOrderLine.line_of", "l1"), _link("PurchaseOrderLine.for_item", "l2"),
@@ -729,7 +730,9 @@ _AT_RISK_WITH = ("WITH " + ", ".join((
         "count(DISTINCT h.po) AS pos, (array_agg(h.po_number ORDER BY h.material DESC))[1] AS po_number, "
         "array_agg(DISTINCT h.pc) AS pcs, bool_and(h.pai) AS pai, array_agg(DISTINCT h.po) AS srcs "
         "FROM hit h JOIN {s}.sales_orders r ON r.handle = h.ord "
-        "WHERE r.status = 'open' AND r.required_date IS NOT NULL AND h.material > r.required_date "
+        "WHERE r.status = 'open' AND r.order_type IS DISTINCT FROM 'quote' "
+        "AND coalesce(to_jsonb(r) ->> 'open_state', 'live') = 'live' "
+        "AND r.required_date IS NOT NULL AND h.material > r.required_date "
         "AND coalesce(greatest(r.order_date, r.required_date), r.required_date) >= {p[day]}::date - {p[stale]} "
         "GROUP BY r.handle, r.order_number, r.customer, r.salesperson, r.access_class, r.ai_ok, "
         "r.col_class, r.required_date)")) + " ")
@@ -779,7 +782,9 @@ def _order_judged(which: str) -> str:
     return (
         "WITH o AS (SELECT r.*, lg.systems, lg.object_ids AS objs FROM {s}.sales_orders r "
         "LEFT JOIN {s}.lineage lg ON lg.view = 'sales_orders' AND lg.handle = r.handle "
-        f"WHERE r.status = 'open' AND {pick} AND (r.of_record IS NOT FALSE OR "
+        f"WHERE r.status = 'open' AND r.order_type IS DISTINCT FROM 'quote' "
+        "AND coalesce(to_jsonb(r) ->> 'open_state', 'live') = 'live' "
+        f"AND {pick} AND (r.of_record IS NOT FALSE OR "
         "(cardinality(lg.systems) > 0 AND (lg.systems <@ {p[successor]} "
         "OR lg.systems <@ {p[retiring]})))), "
         "touch AS (SELECT o.handle, max(v.value::timestamptz) FILTER (WHERE v.property = "

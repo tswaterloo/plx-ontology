@@ -2543,7 +2543,11 @@ class WorkspaceActions:
 
 # plx.page: a page endpoint's named reads through the plx.sql door (``operating.page_reads``);
 # plx.sql: a statement read through that door as the reader (Insights tiles, document charts)
-SERVED_TOOLS = TOOLS + (DOCUMENTS_TOOL, INVESTIGATE_TOOL, AGGREGATE_TOOL, "plx.page", "plx.sql")
+SERVED_TOOLS = TOOLS + (
+    DOCUMENTS_TOOL, INVESTIGATE_TOOL, AGGREGATE_TOOL, "plx.page", "plx.sql",
+    "plx.purchase_order_package", "plx.party_relationship_brief",
+    "plx.shipment_cost_package", "plx.pricing_catalog_brief",
+)
 
 
 def _version_holders(host: Any
@@ -2782,7 +2786,9 @@ class HostAccess:
         todo = [handle for handle in handles if handle not in memo]
         if todo:
             from operating.case_tools_host_citations import page_build
-            with self.host.per_call(), page_build():
+            gate_holding = getattr(getattr(self.runtime, "employee_gate", None), "holding", None)
+            hold_ctx = gate_holding(gated) if callable(gate_holding) else nullcontext()
+            with self.host.per_call(), page_build(), hold_ctx:
                 item_gate = self.host.tools.item_gate
                 keyed = _version_keys(self.host)
                 read_ahead(item_gate, gated, todo, _ITEM_ACL_SCHEMES)

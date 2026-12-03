@@ -87,8 +87,7 @@ class Ticket:
                 self._listen = False
         if self._listen:
             try:
-                for _ in self._listen.notifies(timeout=timeout, stop_after=1):
-                    pass
+                jq.wait_and_drain(self._listen, timeout)
                 return
             except Exception:  # noqa: BLE001
                 self._listen = False

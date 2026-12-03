@@ -157,6 +157,21 @@ class WorkLogThreadHidden(AppRow):
     at: str
 
 @dataclass(frozen=True)
+class WorkLogThreadShares(AppRow):
+    TABLE: ClassVar[str] = "thread_shares"
+    STORE: ClassVar[str] = "work_log"
+    id: Optional[str]
+    thread: str
+    owner_key: str
+    owner_name: str
+    recipient_key: str
+    recipient_email: str
+    recipient_name: str
+    note: Optional[str]
+    shared_at: str
+    revoked_at: Optional[str]
+
+@dataclass(frozen=True)
 class AutopilotQueueChatAsks(AppRow):
     TABLE: ClassVar[str] = "chat_asks"
     STORE: ClassVar[str] = "autopilot_queue"
@@ -268,6 +283,7 @@ WORK_LOG_EVENT: Table[WorkLogEvent] = Table(WorkLogEvent)
 WORK_LOG_EVENT_RECORD: Table[WorkLogEventRecord] = Table(WorkLogEventRecord)
 WORK_LOG_THREAD: Table[WorkLogThread] = Table(WorkLogThread)
 WORK_LOG_THREAD_HIDDEN: Table[WorkLogThreadHidden] = Table(WorkLogThreadHidden)
+WORK_LOG_THREAD_SHARES: Table[WorkLogThreadShares] = Table(WorkLogThreadShares)
 AUTOPILOT_QUEUE_CHAT_ASKS: Table[AutopilotQueueChatAsks] = Table(AutopilotQueueChatAsks)
 AUTOPILOT_QUEUE_EVENTS: Table[AutopilotQueueEvents] = Table(AutopilotQueueEvents)
 AUTOPILOT_QUEUE_INBOUND: Table[AutopilotQueueInbound] = Table(AutopilotQueueInbound)

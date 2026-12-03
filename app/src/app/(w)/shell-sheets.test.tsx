@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { SourceView, SuggestResponse } from "@/lib/types";
+import type { BizPage, SourceView, SuggestResponse } from "@/lib/types";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -143,6 +143,65 @@ const SOURCE_FIXTURES: Record<string, SourceView> = {
       ponumber: "PO100432",
     },
   },
+  "bc://co/prod/purchaseOrders/PO100414-self": {
+    handle: "bc://co/prod/purchaseOrders/PO100414-self",
+    system: "BC",
+    label: "BC Purchase order",
+    kind: "record",
+    title: "PO100414",
+    text: null,
+    text_offset: 0,
+    next_offset: null,
+    changed_since: false,
+    external_url: null,
+    external_label: null,
+    fields: { number: "PO100414" },
+  },
+  "bc://co/prod/purchaseOrders/PO100414-alt": {
+    handle: "bc://co/prod/purchaseOrders/PO100414-alt",
+    system: "BC",
+    label: "BC Purchase order",
+    kind: "record",
+    title: "PO100414",
+    text: null,
+    text_offset: 0,
+    next_offset: null,
+    changed_since: false,
+    external_url: null,
+    external_label: null,
+    fields: { number: "PO100414" },
+  },
+};
+
+const BIZ_FIXTURES: Record<string, BizPage> = {
+  "purchase_order::bc://co/prod/purchaseOrders/PO100414-self": {
+    kind: "purchase_order",
+    title: "PO100414",
+    subtitle: "Purchase order",
+    facts: [
+      { label: "Supplier", value: { text: "Actera Ingredients", hidden: false } },
+      { label: "Also numbered", value: { text: "PO100414, po100414", hidden: false } },
+      { label: "Status", value: { text: "Open", hidden: false } },
+    ],
+    sections: [],
+    sources: "Sources: BC",
+    as_of: null,
+    took_ms: 10,
+  },
+  "purchase_order::bc://co/prod/purchaseOrders/PO100414-alt": {
+    kind: "purchase_order",
+    title: "PO5482",
+    subtitle: "Purchase order",
+    facts: [
+      { label: "Supplier", value: { text: "Actera Ingredients", hidden: false } },
+      { label: "Also numbered", value: { text: "PO100414", hidden: false } },
+      { label: "Status", value: { text: "Open", hidden: false } },
+    ],
+    sections: [],
+    sources: "Sources: FileMaker, Portal",
+    as_of: null,
+    took_ms: 10,
+  },
 };
 
 vi.mock("@/lib/api", async (orig) => ({
@@ -161,6 +220,13 @@ vi.mock("@/lib/api", async (orig) => ({
     if (!hit) throw new Error(`Missing fixture for ${handle}`);
     return hit;
   },
+  bizPage: async (kind: string, key: { h?: string; record?: string }): Promise<BizPage> => {
+    const k = `${kind}::${key.h ?? key.record ?? ""}`;
+    const hit = BIZ_FIXTURES[k];
+    if (!hit) throw new Error(`Missing biz fixture for ${k}`);
+    return hit;
+  },
+  peekPane: () => null,
   peekFresh: () => null,
   searchFiles: async (q: string) =>
     q.trim().toLowerCase() === "coa"
@@ -404,5 +470,24 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(screen.getByText("SharePoint Quality")).toBeInTheDocument();
     expect(screen.queryByText(/All files/)).toBeNull();
     expect(screen.queryByText(/named like/)).toBeNull();
+  });
+
+  it("hides Also numbered in RecordSheet when the alias repeats the primary PO header", async () => {
+    render(<RecordSheet handle="bc://co/prod/purchaseOrders/PO100414-self" onClose={vi.fn()} />);
+    const title = await screen.findByTestId("record-sheet-title");
+    await waitFor(() => expect(title).toHaveTextContent("PO100414"));
+    const peek = await screen.findByTestId("order-peek");
+    expect(peek).toHaveTextContent("Actera Ingredients");
+    expect(within(peek).queryByText("Also numbered")).toBeNull();
+  });
+
+  it("replaces self-alias in RecordSheet with the genuine alternate number when header and BizPage titles differ", async () => {
+    render(<RecordSheet handle="bc://co/prod/purchaseOrders/PO100414-alt" onClose={vi.fn()} />);
+    const title = await screen.findByTestId("record-sheet-title");
+    await waitFor(() => expect(title).toHaveTextContent("PO100414"));
+    const peek = await screen.findByTestId("order-peek");
+    expect(within(peek).getByText("Also numbered")).toBeInTheDocument();
+    expect(within(peek).getByText("PO5482")).toBeInTheDocument();
+    expect(within(peek).queryByText("PO100414")).toBeNull();
   });
 });

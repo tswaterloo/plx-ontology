@@ -80,14 +80,28 @@ WARM_READ_WORKERS = 2
 # deploy's second API found no room and live requests were refused logins; bounded, a
 # read-ahead waits for one of its own process's slots instead.
 WARM_PG_SESSIONS = 24
+# When the warm-up process reads from a Spark hot standby (ZERO box primary PG load), do
+# not starve it at box-primary throttle floors (e.g. PLX_WARM_READ_WORKERS=1 / PG_SESSIONS=4)
+# unless explicitly capped via PLX_WARM_STANDBY_READ_WORKERS / PLX_WARM_STANDBY_PG_SESSIONS.
+STANDBY_READ_WORKERS = 2
+STANDBY_PG_SESSIONS = 12
 
 
-def warm_pg_sessions(environ: Any = None) -> int:
-    raw = str((os.environ if environ is None else environ).get("PLX_WARM_PG_SESSIONS", ""))
+def warm_pg_sessions(environ: Any = None, *, on_standby: bool = False) -> int:
+    env = os.environ if environ is None else environ
+    if on_standby:
+        override = str(env.get("PLX_WARM_STANDBY_PG_SESSIONS", "")).strip()
+        if override:
+            try:
+                return max(4, min(64, int(override)))
+            except ValueError:
+                pass
+    raw = str(env.get("PLX_WARM_PG_SESSIONS", "")).strip()
     try:
-        return max(4, min(64, int(raw.strip()))) if raw.strip() else WARM_PG_SESSIONS
+        base = max(4, min(64, int(raw))) if raw else WARM_PG_SESSIONS
     except ValueError:
-        return WARM_PG_SESSIONS
+        base = WARM_PG_SESSIONS
+    return max(STANDBY_PG_SESSIONS, base) if on_standby else base
 
 
 def _env_number(name: str, default: float, low: float, high: float) -> float:
@@ -125,12 +139,20 @@ def own_memory_mb(status: str = "/proc/self/status") -> Optional[int]:
     return total // 1024 if seen else None
 
 
-def read_workers() -> int:
+def read_workers(*, on_standby: bool = False, environ: Any = None) -> int:
+    env = os.environ if environ is None else environ
+    if on_standby:
+        override = str(env.get("PLX_WARM_STANDBY_READ_WORKERS", "")).strip()
+        if override:
+            try:
+                return max(1, min(8, int(override)))
+            except ValueError:
+                pass
     try:
-        return max(1, min(8, int(os.environ.get("PLX_WARM_READ_WORKERS", "")
-                                 or WARM_READ_WORKERS)))
+        base = max(1, min(8, int(env.get("PLX_WARM_READ_WORKERS", "") or WARM_READ_WORKERS)))
     except ValueError:
-        return WARM_READ_WORKERS
+        base = WARM_READ_WORKERS
+    return max(STANDBY_READ_WORKERS, base) if on_standby else base
 
 
 class WarmProcess:
@@ -305,6 +327,10 @@ class WarmProcess:
         self.process.join(timeout=5)
         if self.process.is_alive():
             self.process.terminate()
+            self.process.join(timeout=5)
+            if self.process.is_alive() and hasattr(self.process, "kill"):
+                self.process.kill()
+                self.process.join(timeout=2)
 
 
 def first_pass(backend: Any, stop: threading.Event,
@@ -472,18 +498,19 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
     once the first pass is kept (``first_pass``)."""
     logging.basicConfig(level=logging.INFO,   # the warm-up's timings, in the app's log
                         format="%(asctime)s %(name)s %(message)s")
-    if fixtures is None:   # this process's own (a test's thread shares its process's)
-        from operating.pg.pool import SESSIONS_MAX_ENV
-        os.environ[SESSIONS_MAX_ENV] = str(warm_pg_sessions())
-        # its Postgres logins named as the warm-up's (its read workers inherit it), so their
-        # backends run below the API's own (deploy/ops/pg_priority.py)
-        os.environ["PGAPPNAME"] = warm_app_name(os.environ.get("PGAPPNAME"))
     # its reads on the hot standby when one is named and current (``standby_reads``): the
     # store, the page reads and the backend's own pool all take the DSN from here
     from . import standby_reads
     primary = settings.get("pg_dsn") or os.environ.get("PLX_PG_DSN")
     dsn, lag = (standby_reads.choose(primary) if fixtures is None else (primary, None))
-    if lag is not None:
+    on_standby = lag is not None
+    if fixtures is None:   # this process's own (a test's thread shares its process's)
+        from operating.pg.pool import SESSIONS_MAX_ENV
+        os.environ[SESSIONS_MAX_ENV] = str(warm_pg_sessions(on_standby=on_standby))
+        # its Postgres logins named as the warm-up's (its read workers inherit it), so their
+        # backends run below the API's own (deploy/ops/pg_priority.py)
+        os.environ["PGAPPNAME"] = warm_app_name(os.environ.get("PGAPPNAME"))
+    if on_standby:
         settings = {**settings, "pg_dsn": dsn}
         os.environ["PLX_PG_DSN"] = dsn
         # a standby's reader keeps its key sets on the primary (``reader_settings``)
@@ -508,7 +535,7 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
         backend.yield_to_live = False
         backend.reader_mode = mode
         backend.warmer = backend.reads   # Today, then the pages
-        workers = read_workers()
+        workers = read_workers(on_standby=True) if on_standby else read_workers()
         backend.screens_workers = workers
         if fixtures is None:
             # more read workers (each its own runtime, as the API's): the readers' screens

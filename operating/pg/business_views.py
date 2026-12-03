@@ -82,8 +82,11 @@ NAME_COLS = ("name", "customer", "supplier", "item_name", "customer_chain", "cha
 # numbers and codes, indexed bytewise (``text_pattern_ops``): an equality or a prefix range
 # on one reaches the index through the guarded views (leakproof operators), as the search
 # box's number lookups do (``page_reads._find_sql``)
-NUMBER_COLS = ("order_number", "customer_po", "po_number", "invoice_number",
-               "document_number", "batch_code", "lot_number", "item_code")
+NUMBER_COLS = ("order_number", "customer_po", "po_number", "supplier_po_number",
+               "invoice_number", "document_number", "shipment_number", "tracking_number",
+               "receipt_number", "batch_code", "lot_number", "item_code",
+               "customer_code", "supplier_code", "vendor_number", "bill_number",
+               "quote_number")
 CLASS_MAX = 2**31 - 1   # integer ids (the canonical classes contract, migration 0041)
 EXCLUDED_TABLE = "ontology.people_excluded_objects"
 STREAM_BATCH = 20_000   # rows per server-cursor batch of a whole-type read
@@ -301,60 +304,88 @@ class Reader:
                 self._hidden = frozenset()
         return self._hidden
 
-    def records(self, object_type: str, props: Sequence[str]) -> dict[str, Rec]:
+    def records(self, object_type: str, props: Sequence[str], *,
+                include_empty: bool = False) -> dict[str, Rec]:
         """The held records of a type with their current cells of ``props`` (each record's
         cells per property, authority first; of two versions holding one, the less marked
-        version's cell first)."""
+        version's cell first). When ``props`` is empty or ``include_empty`` is true, held
+        records carrying none of ``props`` are still returned (handles and lineages filled,
+        cells empty) so link traversals never silently drop records lacking optional cells."""
         gone = self.removed(object_type) | self.hidden()
         out: dict[str, Rec] = {}
         # one copy of each repeated text (a handle on each of its cells, field paths,
         # markings, lineages, units): the largest type is ~2.2M cells
         pool: dict[Any, Any] = {}
         same = pool.setdefault
-        rows = self._rows(
-            "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
-            "COALESCE(s.lineage, v.lineage) AS lineage, f.property, f.field_path, c.value, "
-            "c.value_num, c.currency, k.authority_rank, k.markings AS km, k.unit, k.tax_basis "
-            "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
-            "AND v.superseded_at IS NULL "
-            "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-            # per source its own cells by the (src, field) key: a plain join let the
-            # planner hash-join a whole-table scan of value_cells (30 GB served; 14+ min
-            # for 122k Sage AR documents on a loaded box, 23 s this way)
-            "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
-            "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
-            "JOIN value_fields f ON f.field = c.field "
-            "JOIN value_kinds k ON k.kind = c.kind "
-            f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})",
-            {"t": object_type, **_binds("p", props)})
-        for row in rows:
-            oid = row["object_id"]
-            if oid in gone:
-                continue
-            handle = row["l1_handle"]
-            if handle is None or handle.split("://", 1)[0] not in BUSINESS_SCHEMES:
-                continue
-            rec = out.get(oid)
-            if rec is None:
-                rec = out[oid] = Rec(oid, object_type, row["binding_id"] or "",
-                                     row["audience_key"] or "")
-            handle = same(handle, handle)
-            rec.handles[handle] = same(row["vm"] or "[]", row["vm"] or "[]")
-            lineage = row["lineage"]
-            if lineage:
-                lineage = same(lineage, lineage)
-                rec.lineages.add(lineage)
-            rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
-                row["value"], row["value_num"], same(row["currency"], row["currency"]),
-                same(row["field_path"] or "", row["field_path"] or ""),
-                row["authority_rank"] if row["authority_rank"] is not None else 1 << 30,
-                same(row["km"] or "[]", row["km"] or "[]"), handle,
-                same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]),
-                lineage))
-        for rec in out.values():
-            for cells in rec.cells.values():
-                cells.sort(key=lambda c: (c.rank, _marks_size(rec.handles.get(c.handle, "")),
-                                          c.field_path, c.handle, str(c.value)))
+        if props:
+            rows = self._rows(
+                "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
+                "COALESCE(s.lineage, v.lineage) AS lineage, f.property, f.field_path, c.value, "
+                "c.value_num, c.currency, k.authority_rank, k.markings AS km, k.unit, k.tax_basis "
+                "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
+                "AND v.superseded_at IS NULL "
+                "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
+                # per source its own cells by the (src, field) key: a plain join let the
+                # planner hash-join a whole-table scan of value_cells (30 GB served; 14+ min
+                # for 122k Sage AR documents on a loaded box, 23 s this way)
+                "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
+                "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
+                "JOIN value_fields f ON f.field = c.field "
+                "JOIN value_kinds k ON k.kind = c.kind "
+                f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})",
+                {"t": object_type, **_binds("p", props)})
+            for row in rows:
+                oid = row["object_id"]
+                if oid in gone:
+                    continue
+                handle = row["l1_handle"]
+                if handle is None or handle.split("://", 1)[0] not in BUSINESS_SCHEMES:
+                    continue
+                rec = out.get(oid)
+                if rec is None:
+                    rec = out[oid] = Rec(oid, object_type, row["binding_id"] or "",
+                                         row["audience_key"] or "")
+                handle = same(handle, handle)
+                rec.handles[handle] = same(row["vm"] or "[]", row["vm"] or "[]")
+                lineage = row["lineage"]
+                if lineage:
+                    lineage = same(lineage, lineage)
+                    rec.lineages.add(lineage)
+                rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
+                    row["value"], row["value_num"], same(row["currency"], row["currency"]),
+                    same(row["field_path"] or "", row["field_path"] or ""),
+                    row["authority_rank"] if row["authority_rank"] is not None else 1 << 30,
+                    same(row["km"] or "[]", row["km"] or "[]"), handle,
+                    same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]),
+                    lineage))
+            for rec in out.values():
+                for cells in rec.cells.values():
+                    cells.sort(key=lambda c: (c.rank, _marks_size(rec.handles.get(c.handle, "")),
+                                              c.field_path, c.handle, str(c.value)))
+        if not props or include_empty:
+            shell_rows = self._rows(
+                "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
+                "v.lineage AS lineage "
+                "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
+                "AND v.superseded_at IS NULL "
+                "WHERE o.object_type = :t",
+                {"t": object_type})
+            for row in shell_rows:
+                oid = row["object_id"]
+                if oid in gone:
+                    continue
+                handle = row["l1_handle"]
+                if handle is None or handle.split("://", 1)[0] not in BUSINESS_SCHEMES:
+                    continue
+                rec = out.get(oid)
+                if rec is None:
+                    rec = out[oid] = Rec(oid, object_type, row["binding_id"] or "",
+                                         row["audience_key"] or "")
+                handle = same(handle, handle)
+                rec.handles.setdefault(handle, same(row["vm"] or "[]", row["vm"] or "[]"))
+                lineage = row["lineage"]
+                if lineage:
+                    rec.lineages.add(same(lineage, lineage))
         return out
 
     def _rows(self, sql: str, params: Any) -> Iterable[Any]:

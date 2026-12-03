@@ -23,7 +23,7 @@ import Link from "next/link";
 import { GlassSelect, SlideSeg, Switch } from "@/app/(w)/glass";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cleanChatTitle } from "@/components/ask-chats";
+import { cleanChatTitle } from "@/lib/chat-format";
 import { FormFill } from "@/components/autopilot/form-fill";
 import { Button } from "@/components/ui/button";
 import { LoadProblem } from "@/components/ui/notice";

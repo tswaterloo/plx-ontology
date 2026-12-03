@@ -1,27 +1,37 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { RefreshCw } from "@/lib/icons";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import { useAuth } from "@/components/auth";
-import { LabourView } from "@/components/labour-view";
 import { hasTeamGrant } from "@/components/shell-access";
-import { TeamApprovals } from "@/components/team/approvals";
-import { TimeSavedPanel } from "@/components/time-saved";
 import { LoadProblem } from "@/components/ui/notice";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
 import { readPlannerAhead, TeamDashboard } from "@/components/team/dashboard";
-import { WorkloadSection } from "@/components/team/workload";
 import { getLabour, getTeam } from "@/lib/api";
 import { useRead } from "@/lib/use-read";
 import { StoredAge } from "@/components/ui/stored-age";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import type { LabourPage, TeamView } from "@/lib/types";
+
+const LabourView = dynamic(() => import("@/components/labour-view").then((m) => m.LabourView), {
+  loading: () => <Pending label="Loading labour hours" />,
+});
+const TeamApprovals = dynamic(() => import("@/components/team/approvals").then((m) => m.TeamApprovals), {
+  loading: () => <Pending label="Loading approvals" />,
+});
+const WorkloadSection = dynamic(() => import("@/components/team/workload").then((m) => m.WorkloadSection), {
+  loading: () => <Pending label="Loading workload" />,
+});
+const TimeSavedPanel = dynamic(() => import("@/components/time-saved").then((m) => m.TimeSavedPanel), {
+  loading: () => <Pending label="Loading time saved" />,
+});
 
 /** A read of `key` (its API path) drawn from the kept reads, read again behind it. */
 function useLoad<T>(key: string, load: (s: AbortSignal) => Promise<T>, on: boolean) {

@@ -1,0 +1,37 @@
+# Lightweight 30-minute incremental vendor-mail watch (plx-vendor-watch.timer): runs
+# `operating.vendor_watch --refresh never` decoupled from the 4-hourly whole-store pass
+# (plx-proactive-whole.service, which skips on load > 11.5) so the incremental vendor-mail
+# cursor never starves behind tens of thousands of rows or risks `_pruned`.
+# Read only; writes only the Workbench's own gap inbox and change-feed commit watermark.
+# Another scheduled pass holding `operating.vendor_watch.scheduled_lock_path`: skips at
+# once, exit 0 (default wait 0).
+[Unit]
+Description=PLX Workbench incremental vendor-mail watch (decoupled from whole pass)
+After=plx-ingest.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+# names its Postgres sessions after the unit (ARCH T2: pg_stat_activity, slow-query log)
+Environment=PGAPPNAME=%N
+# DI-02: Postgres is the only store (no projection file)
+Environment=PLX_ONTOLOGY_PG=only
+# aligned with plan-resident and plx-api (operating/test_records.py)
+Environment=PLX_BC_GO_LIVE_DATE=2026-03-28
+ExecStart=/data/venv/bin/python3 -m operating.vendor_watch --state-dir /data/plx-state \
+  --config @PLX_HOME@/.config/plx/workbench-host-vince/host.json \
+  --refresh never --budget-seconds 900 --bound 400
+# serving keeps its share of the host: lower CPU and I/O weight than plx-api
+Nice=10
+CPUWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=4G
+MemoryMax=6G
+MemorySwapMax=1G
+TimeoutStartSec=1500
+UMask=0077

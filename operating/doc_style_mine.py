@@ -142,7 +142,9 @@ _STORE: dict[str, Any] = {}
 def _read_one(args: tuple[str, dict[str, Any]]) -> Optional[tuple[dict[str, Any], Any]]:
     state, doc = Path(args[0]), args[1]
     try:
-        if doc["store"] == "mail":
+        if doc["store"] == "bundle":
+            data = (state / "blobs" / doc["digest"]).read_bytes()
+        elif doc["store"] == "mail":
             if "mail" not in _STORE:
                 from integrations.capture_mail import MailCaptureStore
                 _STORE["mail"] = MailCaptureStore.open_read_only(state)
@@ -230,15 +232,122 @@ def heldout(groups: Mapping[tuple[str, str], Sequence[Any]],
     return {"documents": len(rows), "rows": rows}
 
 
+_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
+
+
+def bundle(state: Path, out: Path, *, before: Optional[str] = None) -> dict[str, int]:
+    """Scan capture metadata under people exclusion on the box and stage only the matched
+    candidate documents' metadata + binary blobs into ``out`` for Spark learning."""
+    guard, kinds = _guard(state), ds.load_kinds()
+    docs = list(mail_documents(state, guard, kinds, before=before)) + list(
+        sharepoint_documents(state, guard, kinds, before=before))
+    blobs = out / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staged: list[dict[str, Any]] = []
+    copied = 0
+    for doc in docs:
+        digest = str(doc.get("digest") or "")
+        if not _DIGEST_RE.match(digest):
+            continue
+        dst = blobs / digest
+        if not dst.exists():
+            try:
+                raw = _blob(state, doc)
+            except Exception:  # noqa: BLE001 - unreadable blob skipped cleanly
+                continue
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            copied += 1
+        staged.append({k: v for k, v in doc.items() if k != "db"} | {"store": "bundle"})
+    tmp = out / ".docs.json.tmp"
+    tmp.write_text(json.dumps(staged), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(out / "docs.json")
+    return {"documents": len(staged), "blobs": copied}
+
+
+def learn_bundle(bundle_dir: Path, out: Path, *, workers: int = 0) -> dict[str, int]:
+    """Parse candidate blobs and learn templates from a staged ``bundle`` (runs on a Spark)."""
+    docs = json.loads((bundle_dir / "docs.json").read_text(encoding="utf-8"))
+    read = read_all(bundle_dir, docs, workers or os.cpu_count() or 1)
+    templates = ds.learn_all((d["author"], d["kind"], member) for d, member in read)
+    exemplars = out / "exemplars"
+    exemplars.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for t in templates:
+        digest = str((t.get("exemplar") or {}).get("digest") or "")
+        if not _DIGEST_RE.match(digest):
+            continue
+        target = exemplars / digest
+        if not target.exists():
+            raw = (bundle_dir / "blobs" / digest).read_bytes()
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+    ds.save(out / "templates.json", templates, dt.datetime.now(dt.timezone.utc).isoformat())
+    return {"documents": len(docs), "read": len(read), "templates": len(templates)}
+
+
+def install_out(state: Path, src: Path, out: Path) -> dict[str, int]:
+    """Validate and atomically install Spark-learned templates + exemplars into ``out``
+    with the state directory's shared group permissions (0750 / 0640)."""
+    payload = ds._read(src / "templates.json")
+    templates = payload["templates"]
+    exemplars = out / "exemplars"
+    exemplars.mkdir(parents=True, exist_ok=True, mode=0o700)
+    gid = Path(state).stat().st_gid
+    for directory in (out, exemplars):
+        ds.share(directory, 0o750, gid)
+    installed = 0
+    for t in templates:
+        digest = str((t.get("exemplar") or {}).get("digest") or "")
+        if not _DIGEST_RE.match(digest):
+            continue
+        target = exemplars / digest
+        if not target.exists():
+            src_blob = src / "exemplars" / digest
+            if not src_blob.is_file():
+                continue
+            tmp = exemplars / f".{digest}.tmp.{os.getpid()}"
+            tmp.write_bytes(src_blob.read_bytes())
+            ds.share(tmp, 0o640, gid)
+            tmp.replace(target)
+            installed += 1
+        else:
+            ds.share(target, 0o640, gid)
+    ds.save(out / "templates.json", templates, str(payload.get("learned_at") or ""), gid=gid)
+    return {"templates": len(templates), "exemplars_installed": installed}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("learn", "heldout"))
-    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("command", choices=("learn", "heldout", "bundle", "learn-bundle",
+                                            "install-out"))
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--src", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--before")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "bundle":
+        if not args.state or not args.out:
+            parser.error("bundle requires --state and --out")
+        print(json.dumps(bundle(args.state, args.out, before=args.before)))
+        return 0
+    if args.command == "learn-bundle":
+        if not args.bundle or not args.out:
+            parser.error("learn-bundle requires --bundle and --out")
+        print(json.dumps(learn_bundle(args.bundle, args.out, workers=args.workers)))
+        return 0
+    if args.command == "install-out":
+        if not args.state or not args.src:
+            parser.error("install-out requires --state and --src")
+        print(json.dumps(install_out(args.state, args.src, args.out or args.state / "doc-style")))
+        return 0
+    if not args.state:
+        parser.error(f"{args.command} requires --state")
     if args.command == "learn":
         got = learn(args.state, args.out or args.state / "doc-style", before=args.before,
                     workers=args.workers)

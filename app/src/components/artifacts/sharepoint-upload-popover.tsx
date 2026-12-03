@@ -49,10 +49,12 @@ function defaultFormatForType(type: ArtifactBadgeType): string {
 export function SharePointUploadPopover({
   artifact,
   folders,
+  defaultFormat,
   onClose,
 }: {
   artifact: GalleryArtifact;
   folders: SharePointFolderInfo[];
+  defaultFormat?: string;
   onClose: () => void;
 }) {
   const defaultFolder = useMemo(() => {
@@ -67,7 +69,7 @@ export function SharePointUploadPopover({
   }, [artifact.domain, folders]);
 
   const [folderPath, setFolderPath] = useState(defaultFolder);
-  const [format, setFormat] = useState(() => defaultFormatForType(artifact.type));
+  const [format, setFormat] = useState(() => defaultFormat || defaultFormatForType(artifact.type));
   const [createIfMissing, setCreateIfMissing] = useState(true);
   const [mounted, setMounted] = useState(false);
   const [submitting, setSubmitting] = useState(false);

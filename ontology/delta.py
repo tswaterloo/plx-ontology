@@ -2134,6 +2134,11 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
             found = close(fresh, report)
             if checkpoint:
                 _save_checkpoint(delta_dir, checkpoint, "closure", fresh, found, opened_as, report)
+        # Closure is the only stage that reads through ``captures``; close all live capture
+        # DB handles now so mail-capture/mirror SQLite WALs can checkpoint during the long
+        # mentions, projection, and Postgres apply stages (prevents multi-GB WAL stalls).
+        captures.close()
+        captures = None
         read_at = time.monotonic()
         report["seconds"]["closure_read"] = round(read_at - t, 2)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%f")

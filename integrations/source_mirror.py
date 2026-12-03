@@ -186,6 +186,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -859,6 +860,10 @@ class SourceMirror:
     def _open_for_write(self, tenant: str) -> None:
         """Create, migrate, stamp and pin a fresh or legacy file (needs the write
         lock, waited for up to the busy timeout)."""
+        if self._db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+            # New mirror file: enable incremental auto_vacuum before any pages are written
+            # so ``prune_history`` can reclaim freed pages via PRAGMA incremental_vacuum.
+            self._db.execute("PRAGMA auto_vacuum = INCREMENTAL")
         self._db.execute("PRAGMA journal_mode = WAL")
         removals_new = self._db.execute(
             "SELECT 1 FROM sqlite_master WHERE name = 'row_removal'").fetchone() is None
@@ -4338,14 +4343,631 @@ def scan_relation(mirror: Any, actor: Actor, relation: str, limit: int,
             "reasons": reasons, "freshness": freshness}
 
 
+DEFAULT_PRUNE_KEEP_DAYS = 90
+DEFAULT_PRUNE_KEEP_PER_KEY = 5
+DEFAULT_PRUNE_BATCH_SIZE = 2_000
+DEFAULT_PRUNE_VACUUM_PAGES = 50_000
+DEFAULT_PRUNE_VACUUM_MAX_SECONDS = 30.0
+DEFAULT_PRUNE_CHECKPOINT_EVERY = 10
+DEFAULT_PRUNE_BUSY_TIMEOUT_MS = 30_000
+DEFAULT_VACUUM_FLOOR_GB = 60.0
+
+_DISTINCT_RELATIONS_SQL = """
+WITH RECURSIVE rels(r) AS (
+    SELECT min(relation) FROM row_version
+    UNION ALL
+    SELECT (SELECT min(relation) FROM row_version WHERE relation > r)
+    FROM rels WHERE r IS NOT NULL
+)
+SELECT r FROM rels WHERE r IS NOT NULL"""
+
+
+def _vacuum_floor_bytes(min_free_bytes: int | None = None) -> int:
+    if min_free_bytes is not None:
+        if isinstance(min_free_bytes, bool) or not isinstance(min_free_bytes, int) \
+                or min_free_bytes < 0:
+            raise ValueError("min_free_bytes must be a non-negative integer")
+        return min_free_bytes
+    raw = (os.environ.get("PLX_DISK_FLOOR_GB_DATA") or "").strip()
+    if raw:
+        try:
+            return int(max(0.0, float(raw)) * 1024 ** 3)
+        except ValueError as exc:
+            raise ValueError(f"PLX_DISK_FLOOR_GB_DATA invalid: {raw!r}") from exc
+    return int(DEFAULT_VACUUM_FLOOR_GB * 1024 ** 3)
+
+
+def _load_prune_cursor(cursor_path: Path | None) -> tuple[str | None, str | None]:
+    if cursor_path is None or not cursor_path.is_file():
+        return None, None
+    try:
+        data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    rel = data.get("relation")
+    key = data.get("after_key")
+    if not isinstance(rel, str) or not rel:
+        return None, None
+    return rel, key if isinstance(key, str) else None
+
+
+def _save_prune_cursor(cursor_path: Path, relation: str | None, after_key: str | None,
+                       now_iso: str) -> None:
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cursor_path.parent / f".{cursor_path.name}.tmp.{os.getpid()}"
+    payload = {"relation": relation, "after_key": after_key, "updated_at": now_iso}
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, cursor_path)
+
+
+def _protected_captures(conn: sqlite3.Connection) -> tuple[set[int], dict[str, set[int]]]:
+    """Capture IDs that ``prune_history`` must never delete from ``row_version``.
+
+    Global protections: any capture currently ``in_progress`` in ``capture_state``
+    (``ontology.project.MirrorCaptures`` serves ``row_version`` rows superseded by an
+    in-progress batched merge as current) or named in ``sync_progress``.
+
+    Per-relation protections: active capture watermarks in ``relation_state``
+    (``last_capture_id``, ``last_full_capture_id``, ``seen_through_capture``).
+    """
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    global_protected: set[int] = set()
+    if "capture_state" in tables:
+        for row in conn.execute(
+                "SELECT capture_id FROM capture_state WHERE state = 'in_progress'"):
+            if row[0] is not None:
+                global_protected.add(int(row[0]))
+    if "sync_progress" in tables:
+        for row in conn.execute("SELECT capture_id FROM sync_progress"):
+            if row[0] is not None:
+                global_protected.add(int(row[0]))
+    relation_protected: dict[str, set[int]] = {}
+    if "relation_state" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(relation_state)")}
+        wanted = [c for c in ("last_capture_id", "last_full_capture_id",
+                              "seen_through_capture") if c in cols]
+        if wanted:
+            sql = "SELECT relation, " + ", ".join(wanted) + " FROM relation_state"
+            for row in conn.execute(sql):
+                rel = row[0]
+                if not isinstance(rel, str):
+                    continue
+                bucket = relation_protected.setdefault(rel, set())
+                for val in row[1:]:
+                    if val is not None:
+                        bucket.add(int(val))
+    return global_protected, relation_protected
+
+
+def enable_incremental_vacuum(db_path: str | Path, *,
+                              busy_timeout_ms: int = DEFAULT_PRUNE_BUSY_TIMEOUT_MS,
+                              min_free_bytes: int | None = None,
+                              free_bytes_fn: Callable[[Path], int] | None = None,
+                              dry_run: bool = False) -> dict[str, Any]:
+    """Switch an existing mirror database to ``PRAGMA auto_vacuum = INCREMENTAL``.
+
+    SQLite requires a one-time full ``VACUUM`` to change ``auto_vacuum`` on a non-empty
+    file, which temporarily needs free disk space equal to the DB file size above the
+    host's disk floor (default 60 GiB / ``PLX_DISK_FLOOR_GB_DATA``). Refuses with
+    ``RuntimeError`` before executing ``VACUUM`` if free space is below
+    ``db_size + floor``. New mirror files enable ``INCREMENTAL`` automatically at
+    creation. When already ``INCREMENTAL`` (2), this is a no-op.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"source mirror database not found: {path}")
+    if isinstance(busy_timeout_ms, bool) or not isinstance(busy_timeout_ms, int) \
+            or busy_timeout_ms < 0:
+        raise ValueError("busy_timeout_ms must be a non-negative integer")
+    floor_bytes = _vacuum_floor_bytes(min_free_bytes)
+    measure_free = free_bytes_fn or (lambda p: shutil.disk_usage(p).free)
+    if dry_run:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                               isolation_level=None)
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+            conn.execute("PRAGMA query_only = ON")
+            mode = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+            pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        finally:
+            conn.close()
+        db_bytes = pages * page_size
+        free_now = int(measure_free(path.parent))
+        return {
+            "db_path": str(path),
+            "dry_run": True,
+            "auto_vacuum_before": mode,
+            "auto_vacuum_after": mode,
+            "changed": False,
+            "would_enable": mode != 2,
+            "requires_full_vacuum": mode != 2 and pages > 0,
+            "bytes_before": db_bytes,
+            "bytes_after": db_bytes,
+            "free_bytes": free_now,
+            "required_free_bytes": db_bytes + floor_bytes,
+            "has_disk_headroom": free_now >= db_bytes + floor_bytes,
+        }
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        bound_wal(conn)
+        mode_before = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        pages_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        db_bytes = max(pages_before * page_size, path.stat().st_size)
+        if mode_before == 2:
+            return {
+                "db_path": str(path),
+                "dry_run": False,
+                "auto_vacuum_before": mode_before,
+                "auto_vacuum_after": mode_before,
+                "changed": False,
+                "bytes_before": pages_before * page_size,
+                "bytes_after": pages_before * page_size,
+            }
+        free_now = int(measure_free(path.parent))
+        required = db_bytes + floor_bytes
+        if free_now < required:
+            raise RuntimeError(
+                f"insufficient_disk_space_for_vacuum: {free_now / 1024 ** 3:.1f} GiB free, "
+                f"need {required / 1024 ** 3:.1f} GiB (db {db_bytes / 1024 ** 3:.1f} GiB + "
+                f"floor {floor_bytes / 1024 ** 3:.1f} GiB)")
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        conn.execute("VACUUM")
+        mode_after = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        pages_after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        checkpoint(conn, wait_ms=min(busy_timeout_ms, 5000))
+        return {
+            "db_path": str(path),
+            "dry_run": False,
+            "auto_vacuum_before": mode_before,
+            "auto_vacuum_after": mode_after,
+            "changed": mode_after == 2,
+            "bytes_before": pages_before * page_size,
+            "bytes_after": pages_after * page_size,
+        }
+    finally:
+        conn.close()
+
+
+def prune_history(db_path: str | Path, *,
+                  keep_days: float = DEFAULT_PRUNE_KEEP_DAYS,
+                  keep_per_key: int = DEFAULT_PRUNE_KEEP_PER_KEY,
+                  batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+                  vacuum_pages: int = DEFAULT_PRUNE_VACUUM_PAGES,
+                  vacuum_max_seconds: float = DEFAULT_PRUNE_VACUUM_MAX_SECONDS,
+                  max_seconds: float | None = None,
+                  cursor_path: str | Path | None = None,
+                  busy_timeout_ms: int = DEFAULT_PRUNE_BUSY_TIMEOUT_MS,
+                  dry_run: bool = False,
+                  now: datetime | None = None,
+                  monotonic: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """Prune superseded ``row_version`` history in bounded batched transactions.
+
+    Safety invariants:
+    - Never touches ``row_current``, ``row_removal``, ``capture``, ``relation_state``,
+      ``identifier_index``, or ``mirror_meta``.
+    - Always preserves the newest ``keep_per_key`` distinct ``capture_id`` versions per
+      ``(relation, key_json)`` (all ``run_index`` rows of each kept version).
+    - Never deletes any ``row_version`` row whose ``capture_id`` or
+      ``superseded_by_capture`` is referenced by an in-progress capture
+      (``capture_state.state = 'in_progress'``, ``sync_progress``) or by a relation's
+      active capture watermarks in ``relation_state`` — re-verified atomically inside
+      each ``BEGIN IMMEDIATE`` write transaction to close TOCTOU races with concurrent
+      ``plx-ingest`` commits.
+    - Fails closed on unknown superseding captures: both ``last_seen_at`` AND the
+      superseding capture's ``capture.finished_at`` must be present and strictly older
+      than ``keep_days``.
+    - Uses a recursive CTE loose index skip-scan to discover distinct relations in
+      O(R log N) seeks rather than scanning the entire ``row_version`` table, persists
+      (or day-of-year rotates) the ``(relation, key_json)`` cursor across bounded runs
+      so tail relations are never starved, commits at most ``batch_size`` (default 2,000)
+      rows per short transaction with periodic ``PRAGMA wal_checkpoint(PASSIVE)``, and
+      runs a decoupled bounded ``PRAGMA incremental_vacuum`` pass even if the scan hit
+      ``max_seconds``.
+    - When ``dry_run=True``, opens the database read-only (``mode=ro`` +
+      ``PRAGMA query_only = ON``) and makes zero writes.
+    """
+    if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)) or keep_days < 0:
+        raise ValueError("keep_days must be a non-negative number")
+    if isinstance(keep_per_key, bool) or not isinstance(keep_per_key, int) or keep_per_key < 0:
+        raise ValueError("keep_per_key must be a non-negative integer")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if isinstance(vacuum_pages, bool) or not isinstance(vacuum_pages, int) or vacuum_pages < 0:
+        raise ValueError("vacuum_pages must be a non-negative integer")
+    if isinstance(vacuum_max_seconds, bool) or not isinstance(vacuum_max_seconds, (int, float)) \
+            or vacuum_max_seconds < 0:
+        raise ValueError("vacuum_max_seconds must be a non-negative number")
+    if max_seconds is not None and (isinstance(max_seconds, bool)
+                                    or not isinstance(max_seconds, (int, float))
+                                    or max_seconds <= 0):
+        raise ValueError("max_seconds must be positive when set")
+    if isinstance(busy_timeout_ms, bool) or not isinstance(busy_timeout_ms, int) \
+            or busy_timeout_ms < 0:
+        raise ValueError("busy_timeout_ms must be a non-negative integer")
+
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"source mirror database not found: {path}")
+    cpath = Path(cursor_path) if cursor_path is not None else None
+
+    started = monotonic()
+    deadline = (started + float(max_seconds)) if max_seconds is not None else None
+    moment = now or datetime.now(_UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_UTC)
+    cutoff_iso = _iso(moment - timedelta(days=float(keep_days)))
+
+    if dry_run:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                               isolation_level=None)
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        conn.execute("PRAGMA query_only = ON")
+    else:
+        conn = sqlite3.connect(str(path), isolation_level=None)
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        bound_wal(conn)
+
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        has_capture_state = "capture_state" in tables
+        has_sync_progress = "sync_progress" in tables
+        auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        page_count_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        freelist_before = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+
+        if "row_version" not in tables:
+            return {
+                "schema": "plx-source-mirror-prune/v1",
+                "db_path": str(path),
+                "dry_run": bool(dry_run),
+                "cutoff": cutoff_iso,
+                "keep_days": keep_days,
+                "keep_per_key": keep_per_key,
+                "batch_size": batch_size,
+                "relations_scanned": 0,
+                "rows_scanned": 0,
+                "rows_eligible": 0,
+                "rows_deleted": 0,
+                "preserved_by_keep_per_key": 0,
+                "preserved_by_watermark": 0,
+                "preserved_by_age": 0,
+                "batches": 0,
+                "budget_exhausted": False,
+                "cursor": {"relation": None, "after_key": None},
+                "auto_vacuum": auto_vacuum,
+                "page_size": page_size,
+                "page_count_before": page_count_before,
+                "page_count_after": page_count_before,
+                "freelist_before": freelist_before,
+                "freelist_after": freelist_before,
+                "pages_reclaimed": 0,
+                "bytes_reclaimed": 0,
+                "incremental_vacuum_ran": False,
+                "incremental_vacuum_skipped_reason": "no_row_version_table",
+                "per_relation": {},
+                "elapsed_seconds": round(monotonic() - started, 3),
+            }
+
+        global_protected, relation_protected = _protected_captures(conn)
+        capture_finished: dict[int, str] = {}
+        if "capture" in tables:
+            for cid, finished_at in conn.execute(
+                    "SELECT capture_id, finished_at FROM capture"):
+                if cid is not None and isinstance(finished_at, str):
+                    capture_finished[int(cid)] = finished_at
+
+        # Loose index skip-scan over PK (relation, key_json, capture_id, run_index):
+        # O(R log N) seeks instead of scanning tens of millions of index entries.
+        relations = [r[0] for r in conn.execute(_DISTINCT_RELATIONS_SQL)]
+
+        start_rel, start_after_key = _load_prune_cursor(cpath)
+        if relations:
+            if start_rel in relations:
+                idx = relations.index(start_rel)
+                relations = relations[idx:] + relations[:idx]
+            else:
+                start_after_key = None
+                if max_seconds is not None and cpath is None:
+                    # Without a cursor file, rotate starting relation by day-of-year so
+                    # bounded daily runs never starve tail relations alphabetically.
+                    rot = moment.timetuple().tm_yday % len(relations)
+                    relations = relations[rot:] + relations[:rot]
+
+        rows_scanned = 0
+        rows_eligible = 0
+        rows_deleted = 0
+        preserved_by_keep_per_key = 0
+        preserved_by_watermark = 0
+        preserved_by_age = 0
+        batches = 0
+        budget_exhausted = False
+        per_relation: dict[str, dict[str, int]] = {}
+        scan_limit = max(batch_size * 2, 4_000)
+        next_cursor_rel: str | None = None
+        next_cursor_key: str | None = None
+
+        extra_sql_guards = ""
+        if has_capture_state:
+            extra_sql_guards += (
+                " AND NOT EXISTS (SELECT 1 FROM capture_state cs "
+                "WHERE cs.state = 'in_progress' "
+                "AND cs.capture_id IN (row_version.capture_id, row_version.superseded_by_capture))")
+        if has_sync_progress:
+            extra_sql_guards += (
+                " AND NOT EXISTS (SELECT 1 FROM sync_progress sp "
+                "WHERE sp.capture_id IN (row_version.capture_id, row_version.superseded_by_capture))")
+
+        def _flush(relation_name: str, rowids: list[int]) -> None:
+            nonlocal rows_deleted, batches, budget_exhausted
+            idx = 0
+            while idx < len(rowids):
+                if deadline is not None and monotonic() >= deadline:
+                    budget_exhausted = True
+                    return
+                chunk = rowids[idx:idx + batch_size]
+                idx += len(chunk)
+                batches += 1
+                if dry_run:
+                    continue
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Re-read live protections inside the exclusive write transaction to
+                    # eliminate any TOCTOU window with concurrent plx-ingest commits.
+                    live_global, live_rel_map = _protected_captures(conn)
+                    live_prot = sorted(live_global | live_rel_map.get(relation_name, set()))
+                    prot_sql = ""
+                    prot_params: list[Any] = []
+                    if live_prot:
+                        p_marks = ",".join("?" * len(live_prot))
+                        prot_sql = (
+                            f" AND capture_id NOT IN ({p_marks})"
+                            f" AND superseded_by_capture NOT IN ({p_marks})")
+                        prot_params = live_prot + live_prot
+                    # Keep total bound parameters comfortably under SQLite's limit.
+                    max_ids = max(1, min(900, 900 - len(prot_params)))
+                    batch_deleted = 0
+                    for sub_i in range(0, len(chunk), max_ids):
+                        sub = chunk[sub_i:sub_i + max_ids]
+                        placeholders = ",".join("?" * len(sub))
+                        sql = (f"DELETE FROM row_version WHERE rowid IN ({placeholders})"
+                               f"{prot_sql}{extra_sql_guards}")
+                        cur = conn.execute(sql, [*sub, *prot_params])
+                        batch_deleted += max(cur.rowcount, 0)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                rows_deleted += batch_deleted
+                per_relation[relation_name]["deleted"] += batch_deleted
+                if batches % DEFAULT_PRUNE_CHECKPOINT_EVERY == 0:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        pass
+
+        def _evaluate_key(relation_name: str, rel_prot: set[int],
+                          key_rows: list[tuple[int, int, Any, int]],
+                          pending: list[int]) -> None:
+            nonlocal rows_eligible, preserved_by_keep_per_key, preserved_by_watermark
+            nonlocal preserved_by_age
+            # key_rows are ordered by capture_id ASC
+            unique_cids: list[int] = []
+            for _rid, cid, _last_seen, _sup in key_rows:
+                if not unique_cids or unique_cids[-1] != cid:
+                    unique_cids.append(cid)
+            kept_cids = set(unique_cids[-keep_per_key:]) if keep_per_key > 0 else set()
+            for rid, cid, last_seen_at, superseded_by in key_rows:
+                if cid in kept_cids:
+                    preserved_by_keep_per_key += 1
+                    continue
+                if cid in rel_prot or superseded_by in rel_prot:
+                    preserved_by_watermark += 1
+                    continue
+                seen_old = isinstance(last_seen_at, str) and last_seen_at < cutoff_iso
+                # Fail closed: unknown/missing superseding capture finished_at is never pruned.
+                sup_finished = capture_finished.get(superseded_by)
+                sup_old = isinstance(sup_finished, str) and sup_finished < cutoff_iso
+                if seen_old and sup_old:
+                    rows_eligible += 1
+                    per_relation[relation_name]["eligible"] += 1
+                    pending.append(rid)
+                else:
+                    preserved_by_age += 1
+
+        for rel_idx, relation in enumerate(relations):
+            if deadline is not None and monotonic() >= deadline:
+                budget_exhausted = True
+                next_cursor_rel = relation
+                next_cursor_key = start_after_key if rel_idx == 0 else None
+                break
+            per_relation[relation] = {"scanned": 0, "eligible": 0, "deleted": 0}
+            rel_prot = global_protected | relation_protected.get(relation, set())
+            after_key: str | None = start_after_key if rel_idx == 0 else None
+            pending: list[int] = []
+
+            while True:
+                if deadline is not None and monotonic() >= deadline:
+                    budget_exhausted = True
+                    next_cursor_rel = relation
+                    next_cursor_key = after_key
+                    break
+                if after_key is None:
+                    fetched = conn.execute(
+                        """SELECT rowid, key_json, capture_id, last_seen_at, superseded_by_capture
+                           FROM row_version WHERE relation = ?
+                           ORDER BY key_json ASC, capture_id ASC, run_index ASC
+                           LIMIT ?""",
+                        (relation, scan_limit)).fetchall()
+                else:
+                    fetched = conn.execute(
+                        """SELECT rowid, key_json, capture_id, last_seen_at, superseded_by_capture
+                           FROM row_version WHERE relation = ? AND key_json > ?
+                           ORDER BY key_json ASC, capture_id ASC, run_index ASC
+                           LIMIT ?""",
+                        (relation, after_key, scan_limit)).fetchall()
+                if not fetched:
+                    break
+
+                more = len(fetched) == scan_limit
+                prev_after_key = after_key
+                if more:
+                    tail_key = fetched[-1][1]
+                    if fetched[0][1] == tail_key:
+                        # Single key has >= scan_limit version rows: load that one key whole.
+                        full_key = conn.execute(
+                            """SELECT rowid, key_json, capture_id, last_seen_at,
+                                      superseded_by_capture
+                               FROM row_version WHERE relation = ? AND key_json = ?
+                               ORDER BY capture_id ASC, run_index ASC""",
+                            (relation, tail_key)).fetchall()
+                        chunk_rows = full_key
+                        after_key = tail_key
+                    else:
+                        cut = len(fetched) - 1
+                        while cut > 0 and fetched[cut - 1][1] == tail_key:
+                            cut -= 1
+                        chunk_rows = fetched[:cut]
+                        after_key = chunk_rows[-1][1]
+                else:
+                    chunk_rows = fetched
+                    after_key = chunk_rows[-1][1]
+
+                rows_scanned += len(chunk_rows)
+                per_relation[relation]["scanned"] += len(chunk_rows)
+
+                cur_key: str | None = None
+                cur_rows: list[tuple[int, int, Any, int]] = []
+                for rowid, key_json, cid, last_seen_at, sup_by in chunk_rows:
+                    if key_json != cur_key:
+                        if cur_rows:
+                            _evaluate_key(relation, rel_prot, cur_rows, pending)
+                        cur_key = key_json
+                        cur_rows = [(int(rowid), int(cid), last_seen_at, int(sup_by))]
+                    else:
+                        cur_rows.append((int(rowid), int(cid), last_seen_at, int(sup_by)))
+                if cur_rows:
+                    _evaluate_key(relation, rel_prot, cur_rows, pending)
+
+                if len(pending) >= batch_size:
+                    _flush(relation, pending)
+                    pending.clear()
+                    if budget_exhausted:
+                        # Resume from before this chunk if flushing was cut short.
+                        next_cursor_rel = relation
+                        next_cursor_key = prev_after_key
+                        break
+
+                if not more:
+                    break
+
+            if pending and not budget_exhausted:
+                _flush(relation, pending)
+                pending.clear()
+                if budget_exhausted:
+                    next_cursor_rel = relation
+                    next_cursor_key = after_key
+            if budget_exhausted:
+                break
+
+        if cpath is not None and not dry_run:
+            _save_prune_cursor(cpath, next_cursor_rel, next_cursor_key, _iso(moment))
+
+        # Decoupled bounded incremental_vacuum pass: runs with its own time budget even
+        # when the scan hit max_seconds, so deleted pages are always reclaimed.
+        incremental_vacuum_ran = False
+        skipped_reason: str | None = None
+        if dry_run:
+            skipped_reason = "dry_run"
+        elif vacuum_pages <= 0:
+            skipped_reason = "vacuum_pages_zero"
+        elif auto_vacuum != 2:
+            skipped_reason = "auto_vacuum_not_incremental"
+        elif rows_deleted == 0 and freelist_before == 0:
+            skipped_reason = "no_freelist_pages"
+        else:
+            vac_deadline = (monotonic() + float(vacuum_max_seconds)
+                            if vacuum_max_seconds > 0 else None)
+            remaining = vacuum_pages
+            while remaining > 0:
+                if vac_deadline is not None and monotonic() >= vac_deadline:
+                    break
+                step = min(remaining, 2_000)
+                before_fl = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                if before_fl == 0:
+                    break
+                conn.execute(f"PRAGMA incremental_vacuum({step})")
+                incremental_vacuum_ran = True
+                after_fl = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                reclaimed_now = before_fl - after_fl
+                remaining -= step
+                if reclaimed_now <= 0:
+                    break
+
+        if not dry_run and (rows_deleted > 0 or incremental_vacuum_ran):
+            checkpoint(conn, wait_ms=min(busy_timeout_ms, 5000))
+
+        page_count_after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        freelist_after = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        pages_reclaimed = max(0, page_count_before - page_count_after)
+
+        return {
+            "schema": "plx-source-mirror-prune/v1",
+            "db_path": str(path),
+            "dry_run": bool(dry_run),
+            "cutoff": cutoff_iso,
+            "keep_days": keep_days,
+            "keep_per_key": keep_per_key,
+            "batch_size": batch_size,
+            "relations_scanned": len(per_relation),
+            "rows_scanned": rows_scanned,
+            "rows_eligible": rows_eligible,
+            "rows_deleted": 0 if dry_run else rows_deleted,
+            "preserved_by_keep_per_key": preserved_by_keep_per_key,
+            "preserved_by_watermark": preserved_by_watermark,
+            "preserved_by_age": preserved_by_age,
+            "batches": batches,
+            "budget_exhausted": budget_exhausted,
+            "cursor": {"relation": next_cursor_rel, "after_key": next_cursor_key},
+            "auto_vacuum": auto_vacuum,
+            "page_size": page_size,
+            "page_count_before": page_count_before,
+            "page_count_after": page_count_after,
+            "freelist_before": freelist_before,
+            "freelist_after": freelist_after,
+            "pages_reclaimed": pages_reclaimed,
+            "bytes_reclaimed": pages_reclaimed * page_size,
+            "incremental_vacuum_ran": incremental_vacuum_ran,
+            "incremental_vacuum_skipped_reason": skipped_reason,
+            "per_relation": per_relation,
+            "elapsed_seconds": round(monotonic() - started, 3),
+        }
+    finally:
+        conn.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m integrations.source_mirror",
                                      description=__doc__.splitlines()[0])
-    parser.add_argument("--db", required=True, type=Path)
-    parser.add_argument("--audience", required=True, type=Path,
+    parser.add_argument("--db", type=Path, help="path to source-mirror.sqlite")
+    parser.add_argument("--audience", type=Path,
                         help="audience JSON (schema plx-source-mirror-audience/v1)")
     parser.add_argument("--tenant", default="plx")
-    parser.add_argument("--principal", action="append", required=True)
+    parser.add_argument("--principal", action="append", default=[])
     parser.add_argument("--clearance", default="internal", choices=sorted(LEVELS))
     parser.add_argument("--base-url", default=os.environ.get("PLX_WORKBENCH_API_URL"))
     parser.add_argument("--key-env", default="PLX_WORKBENCH_API_KEY",
@@ -4390,11 +5012,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     scan = commands.add_parser("scan-absence", help="key-only absence scan of one relation")
     scan.add_argument("relation")
     scan.add_argument("--budget-seconds", type=float)
+    prune_cmd = commands.add_parser(
+        "prune", help="prune old superseded row_version history in bounded batches")
+    prune_cmd.add_argument("--db", dest="prune_db", type=Path,
+                           help="path to source-mirror.sqlite")
+    prune_cmd.add_argument("--keep-days", type=float, default=DEFAULT_PRUNE_KEEP_DAYS)
+    prune_cmd.add_argument("--keep-per-key", type=int, default=DEFAULT_PRUNE_KEEP_PER_KEY)
+    prune_cmd.add_argument("--batch-size", type=int, default=DEFAULT_PRUNE_BATCH_SIZE)
+    prune_cmd.add_argument("--vacuum-pages", type=int, default=DEFAULT_PRUNE_VACUUM_PAGES)
+    prune_cmd.add_argument("--vacuum-max-seconds", type=float,
+                           default=DEFAULT_PRUNE_VACUUM_MAX_SECONDS)
+    prune_cmd.add_argument("--max-seconds", type=float)
+    prune_cmd.add_argument("--cursor-path", type=Path,
+                           help="optional JSON file persisting (relation, after_key) cursor")
+    prune_cmd.add_argument("--busy-timeout-ms", type=int, default=DEFAULT_PRUNE_BUSY_TIMEOUT_MS)
+    prune_cmd.add_argument("--enable-incremental-vacuum", action="store_true",
+                           help="one-time full VACUUM to switch auto_vacuum to INCREMENTAL")
+    prune_cmd.add_argument("--dry-run", action="store_true")
     rows.add_argument("--include-missing", action="store_true")
     parser.add_argument("--ingest-config", type=Path,
                         help="ingest configuration "
                              "(default integrations/source_mirror_ingest.json)")
     args = parser.parse_args(argv)
+    if args.command == "prune":
+        target_db = args.prune_db or args.db
+        if target_db is None:
+            parser.error("--db is required")
+        try:
+            if args.enable_incremental_vacuum:
+                result = enable_incremental_vacuum(
+                    target_db, busy_timeout_ms=args.busy_timeout_ms, dry_run=args.dry_run)
+            else:
+                result = prune_history(
+                    target_db, keep_days=args.keep_days, keep_per_key=args.keep_per_key,
+                    batch_size=args.batch_size, vacuum_pages=args.vacuum_pages,
+                    vacuum_max_seconds=args.vacuum_max_seconds,
+                    max_seconds=args.max_seconds, cursor_path=args.cursor_path,
+                    busy_timeout_ms=args.busy_timeout_ms, dry_run=args.dry_run)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(json.dumps({"error": "prune_failed", "message": str(exc)}), file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=1, sort_keys=True, ensure_ascii=False))
+        return 0
+    if args.db is None:
+        parser.error("--db is required")
+    if args.audience is None:
+        parser.error("--audience is required")
+    if not args.principal:
+        parser.error("--principal is required")
     if re.fullmatch(r"[A-Z][A-Z0-9_]{0,80}", args.key_env) is None:
         parser.error("--key-env must name an environment variable")
     try:
@@ -4448,7 +5113,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = ["AUDIENCE_SCHEMA", "AudienceMap", "DEFAULT_IDENTIFIERS", "IDENTIFIER_NOTES",
            "INGEST_SCHEMA", "LINEAGES", "MAX_BATCH_HANDLES", "classify_lineage",
-           "full_coverage_probe", "load_ingest_config", "mirror_options", "scan_freshness",
+           "enable_incremental_vacuum", "full_coverage_probe", "load_ingest_config",
+           "mirror_options", "prune_history", "scan_freshness",
            "scan_relation", "ROW_STRENGTH_RULES", "portal_trim_text", "MAX_ROWS_LIMIT",
            "MirrorError", "PERSISTED_FALLBACK_META", "SourceMirror", "attach_scoped",
            "citation_generation", "make_citation", "main", "parse_citation", "MISSING_FROM_SOURCE",

@@ -44,11 +44,13 @@ def _iso_now() -> str:
 class AskRun:
     """One in-flight (or recently finished) Ask run for a single reader and conversation."""
 
-    def __init__(self, reader_key: str, conversation_id: str, question: str) -> None:
+    def __init__(self, reader_key: str, conversation_id: str, question: str, *,
+                 machine: bool = False) -> None:
         self.run_id = secrets.token_hex(12)
         self.reader_key = reader_key
         self.conversation_id = conversation_id
         self.question = question
+        self.machine = bool(machine)
         self.started_at = _iso_now()
         self.cancel = threading.Event()
         self.done = False
@@ -225,8 +227,8 @@ class AskRunRegistry:
                 self._runs.pop(key, None)
 
     def start(self, reader_key: str, conversation_id: str, question: str,
-              runner: Callable[[AskRun], None]) -> AskRun:
-        run = AskRun(reader_key, conversation_id, question)
+              runner: Callable[[AskRun], None], *, machine: bool = False) -> AskRun:
+        run = AskRun(reader_key, conversation_id, question, machine=machine)
         key = (reader_key, conversation_id)
         with self._lock:
             self._prune_locked(time.monotonic())
@@ -256,12 +258,12 @@ class AskRunRegistry:
             self._prune_locked(time.monotonic())
             return self._runs.get((reader_key, conversation_id))
 
-    def active_for(self, reader_key: str) -> list[AskRun]:
+    def active_for(self, reader_key: str, *, include_machine: bool = False) -> list[AskRun]:
         with self._lock:
             self._prune_locked(time.monotonic())
             return [
                 run for (rk, _cid), run in self._runs.items()
-                if rk == reader_key and not run.done
+                if rk == reader_key and not run.done and (include_machine or not run.machine)
             ]
 
     def stop(self, reader_key: str, conversation_id: str) -> bool:

@@ -1,22 +1,30 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleAlert, HelpCircle, RefreshCw } from "@/lib/icons";
 import { useEffect, useState } from "react";
-import { eastern, opsLabel, opsLine, SectionTabs } from "@/components/shell";
+import { AdminSectionTabs, opsLabel, opsLine } from "@/components/ops-helpers";
+import { eastern } from "@/lib/format";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
 import { StoredAge } from "@/components/ui/stored-age";
 import { LoadProblem } from "@/components/ui/notice";
-import { LearningHealthCard } from "@/components/ui/learning-health-card";
-import { SpendSection } from "./spend";
 import { getLearningHealth, getOpsAlarms, type OpsAlarms, type OpsCheck, type OpsIncident, type OpsQueue } from "@/lib/api";
 import type { LearningHealthResponse } from "@/lib/types";
 import { useRead } from "@/lib/use-read";
 import { cn } from "@/lib/cn";
 import { humanizeIsoTimestamps, problemParts } from "@/lib/format";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
+
+const LearningHealthCard = dynamic(
+  () => import("@/components/ui/learning-health-card").then((m) => m.LearningHealthCard),
+  { loading: () => <Pending label="Loading learning health" /> },
+);
+const SpendSection = dynamic(() => import("./spend").then((m) => m.SpendSection), {
+  loading: () => <Pending label="Loading spend" />,
+});
 
 type Area = "Data freshness" | "Services" | "Postgres" | "Machine" | "Backups" | "Other";
 const AREAS: Area[] = ["Data freshness", "Services", "Postgres", "Machine", "Backups", "Other"];
@@ -289,7 +297,7 @@ export default function OpsPage() {
           ) : undefined
         }
       />
-      <SectionTabs section="admin" />
+      <AdminSectionTabs />
       <PageIntro path="/ops" className="mx-auto w-full max-w-[1360px] px-4 sm:px-6 lg:px-6" />
       {!refused && <StoredAge at={at} className="mx-auto w-full max-w-[1360px] px-4 pt-2 pb-1 sm:px-6" />}
       <div className="mx-auto min-w-0 w-full max-w-[1360px] space-y-6 px-4 py-5 sm:px-6" data-testid="ops-page">

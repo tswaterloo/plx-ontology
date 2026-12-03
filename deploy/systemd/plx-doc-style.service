@@ -18,10 +18,10 @@ EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
-ExecStart=/data/venv/bin/python3 -m operating.doc_style_mine learn --state ${PLX_INGEST_STATE}
+ExecStart=@PLX_CURRENT@/deploy/spark/doc_style.sh ${PLX_INGEST_STATE} /data/scratch/plx-doc-style
 ProtectSystem=strict
 ReadOnlyPaths=/data/plx-state
-ReadWritePaths=/data/plx-state/doc-style
+ReadWritePaths=/data/plx-state/doc-style /data/scratch
 NoNewPrivileges=true
 PrivateTmp=true
 Nice=15

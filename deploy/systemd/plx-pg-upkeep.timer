@@ -1,8 +1,8 @@
 [Unit]
-Description=PLX weekly Postgres index upkeep (Sunday 03:20 ET)
+Description=PLX twice-weekly Postgres index & bloat upkeep (Wed, Sun 03:20 ET)
 
 [Timer]
-OnCalendar=Sun *-*-* 03:20:00 America/New_York
+OnCalendar=Wed,Sun *-*-* 03:20:00 America/New_York
 Persistent=true
 RandomizedDelaySec=600
 

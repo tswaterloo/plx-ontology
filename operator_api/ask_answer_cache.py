@@ -30,6 +30,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from typing import Any, Iterable, Mapping, Optional, Sequence
@@ -54,6 +55,9 @@ STORE_SOURCE = "store:data_as_of"
 MATTERS_SOURCE = "assist:matters"
 OPEN_WORK_STATE_SOURCE = "assist:notes_and_optin"
 READINGS_SOURCE = "assist:readings"
+PROJECTS_STATE_SOURCE = "projects:overlay"
+WORK_LOG_SOURCE = "work_log:reader"
+WORK_LOG_NON_ASK_SOURCE = "work_log:reader_actions"
 
 COMMS_VIEWS = frozenset({
     "emails",
@@ -63,7 +67,15 @@ COMMS_VIEWS = frozenset({
     "meeting_transcripts",
     "sharepoint_files",
 })
-COMMS_TOOLS = frozenset({"plx.search", "plx.open", "plx.read_document"})
+COMMS_TOOLS = frozenset({
+    "plx.search",
+    "plx.open",
+    "plx.read_document",
+    "plx.po_lifecycle",
+    "plx.purchase_order_package",
+    "plx.party_relationship_brief",
+    "plx.shipment_cost_package",
+})
 
 _UNSET = object()
 
@@ -83,9 +95,30 @@ READ_ONLY_TOOLS = frozenset({
     "plx.search",
     "plx.open",
     "plx.read_document",
+    "plx.read_web_link",
     "plx.my_open_work",
+    "plx.my_work",
     "plx.insight",
     "plx.legs",
+    "plx.po_lifecycle",
+    "plx.production",
+    "plx.projects",
+    "plx.purchase_order_package",
+    "plx.party_relationship_brief",
+    "plx.shipment_cost_package",
+    "plx.pricing_catalog_brief",
+})
+
+_PACKAGE_TOOLS = frozenset({
+    "plx.purchase_order_package",
+    "plx.party_relationship_brief",
+    "plx.shipment_cost_package",
+    "plx.pricing_catalog_brief",
+})
+_COMMS_PACKAGE_TOOLS = frozenset({
+    "plx.purchase_order_package",
+    "plx.party_relationship_brief",
+    "plx.shipment_cost_package",
 })
 
 SEARCH_SOURCE_VIEWS: dict[str, tuple[str, ...]] = {
@@ -565,6 +598,7 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
         return None, "side_effect"
 
     sources: set[str] = set()
+    saw_web_link = False
     for event in events:
         if not isinstance(event, Mapping) or event.get("type") != "tool_call":
             continue
@@ -650,7 +684,52 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
                 return None, "open_work_not_ok"
             sources.add(MATTERS_SOURCE)
             sources.add(OPEN_WORK_STATE_SOURCE)
+        elif name == "plx.po_lifecycle":
+            if result.get("ok") is False or result.get("events_status") not in (None, "ok"):
+                return None, "po_lifecycle_not_ok"
+            sources.add(STORE_SOURCE)
+            sources.add(f"{VIEW_PREFIX}emails")
+        elif name == "plx.production":
+            if result.get("ok") is False:
+                return None, "production_not_ok"
+            sources.add(STORE_SOURCE)
+            sources.add(MATTERS_SOURCE)
+        elif name == "plx.projects":
+            if result.get("ok") is False:
+                return None, "projects_not_ok"
+            if result.get("unread"):
+                return None, "projects_partial"
+            sources.add(STORE_SOURCE)
+            sources.add(PROJECTS_STATE_SOURCE)
+        elif name == "plx.my_work":
+            if result.get("total") is None:
+                return None, "my_work_not_ok"
+            if (
+                args.get("sends")
+                or args.get("open_loops")
+                or (args.get("kind") and str(args.get("kind")) != "ask")
+            ):
+                sources.add(WORK_LOG_NON_ASK_SOURCE)
+            else:
+                sources.add(WORK_LOG_SOURCE)
+        elif name == "plx.read_web_link":
+            if result.get("ok") is False:
+                return None, "web_link_not_ok"
+            saw_web_link = True
+        elif name in _PACKAGE_TOOLS:
+            if result.get("ok") is False or result.get("status") in ("failed", "error"):
+                return None, "package_tool_not_ok"
+            sources.add(STORE_SOURCE)
+            if name in _COMMS_PACKAGE_TOOLS:
+                sources.add(f"{VIEW_PREFIX}emails")
+            views = result.get("views")
+            if isinstance(views, list):
+                for view in views:
+                    if isinstance(view, str) and view.strip():
+                        sources.add(f"{VIEW_PREFIX}{view.strip().lower()}")
 
+    if not sources and saw_web_link:
+        sources.add(STORE_SOURCE)
     if not sources:
         return None, "no_sources"
     return frozenset(sources), ""
@@ -862,6 +941,88 @@ def _read_notes_and_optin(backend: Any, reader: Any) -> Optional[str]:
     return hashlib.sha256(_canonical_mark(payload).encode("utf-8")).hexdigest()[:32]
 
 
+def _read_projects_overlay(backend: Any) -> Optional[str]:
+    """Live watermark of the local Workbench projects overlay SQLite store.
+    Returns ``'absent'`` when no overlay DB exists yet, or None if unreadable (fail closed)."""
+    if backend is None:
+        return None
+    store = getattr(backend, "projects_store", None)
+    box = getattr(store, "_box", None) if store is not None else None
+    if box is not None and getattr(box, "conn", None) is not None and getattr(box, "lock", None) is not None:
+        try:
+            with box.lock:
+                row = box.conn.execute("SELECT count(*), max(updated_at) FROM projects").fetchone()
+            return _canonical_mark([int(row[0] or 0), row[1] or ""])
+        except Exception as exc:  # noqa: BLE001 - fail closed if overlay unreadable
+            LOG.warning("ask_answer_cache: projects overlay unreadable: %s", type(exc).__name__)
+            return None
+    state_dir = getattr(backend, "state_dir", None)
+    if state_dir is None:
+        return None
+    db_path = Path(state_dir) / "projects" / "roadmap.sqlite"
+    if not db_path.is_file():
+        return "absent"
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute("SELECT count(*), max(updated_at) FROM projects").fetchone()
+        finally:
+            conn.close()
+        return _canonical_mark([int(row[0] or 0), row[1] or ""])
+    except Exception as exc:  # noqa: BLE001 - fail closed if overlay unreadable
+        LOG.warning("ask_answer_cache: projects overlay sqlite unreadable: %s", type(exc).__name__)
+        return None
+
+
+def _read_work_log(backend: Any, reader: Any, *, exclude_ask: bool = False) -> Optional[str]:
+    """Live watermark of the reader's own work log events and open-loop reply state.
+    Returns None when work_log or reader is unavailable/unreadable (fail closed)."""
+    if backend is None or reader is None:
+        return None
+    wl = getattr(backend, "work_log", None)
+    if wl is None or getattr(wl, "_conn", None) is None or getattr(wl, "_lock", None) is None:
+        return None
+    reader_key = str(getattr(reader, "key", "") or "").strip()
+    if not reader_key:
+        return None
+    try:
+        with wl._lock:
+            if exclude_ask:
+                ev = wl._conn.execute(
+                    "SELECT max(seq), count(*) FROM event WHERE reader = ? AND kind <> 'ask'",
+                    (reader_key,),
+                ).fetchone()
+            else:
+                ev = wl._conn.execute(
+                    "SELECT max(seq), count(*) FROM event WHERE reader = ?",
+                    (reader_key,),
+                ).fetchone()
+            th = wl._conn.execute(
+                "SELECT count(*), max(coalesce(closed_at, '')) FROM thread WHERE reader = ?",
+                (reader_key,),
+            ).fetchone()
+        inbound_mark: Any = None
+        inbound_fn = getattr(wl, "inbound_path", None)
+        if callable(inbound_fn):
+            inb = inbound_fn()
+            if inb is not None:
+                p = Path(inb)
+                if p.is_file():
+                    st = p.stat()
+                    inbound_mark = [st.st_mtime_ns, st.st_size]
+        payload = [
+            int(ev[0] or 0) if ev else 0,
+            int(ev[1] or 0) if ev else 0,
+            int(th[0] or 0) if th else 0,
+            str(th[1] or "") if th else "",
+            inbound_mark,
+        ]
+        return _canonical_mark(payload)
+    except Exception as exc:  # noqa: BLE001 - fail closed if work_log unreadable
+        LOG.warning("ask_answer_cache: work_log unreadable: %s", type(exc).__name__)
+        return None
+
+
 def read_watermarks(sources: Iterable[str], *, asker: Any = None,
                     backend: Any = None, reader: Any = None) -> Optional[dict[str, str]]:
     """Read current watermarks for every source in ``sources``. Returns None if ANY source
@@ -890,8 +1051,19 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
     need_readings = READINGS_SOURCE in wanted
     need_store = STORE_SOURCE in wanted
     need_open_work_state = OPEN_WORK_STATE_SOURCE in wanted
-    unknown = [s for s in wanted if not s.startswith(VIEW_PREFIX)
-               and s not in (MATTERS_SOURCE, READINGS_SOURCE, STORE_SOURCE, OPEN_WORK_STATE_SOURCE)]
+    need_projects_state = PROJECTS_STATE_SOURCE in wanted
+    need_work_log = WORK_LOG_SOURCE in wanted
+    need_work_log_non_ask = WORK_LOG_NON_ASK_SOURCE in wanted
+    known_special = (
+        MATTERS_SOURCE,
+        READINGS_SOURCE,
+        STORE_SOURCE,
+        OPEN_WORK_STATE_SOURCE,
+        PROJECTS_STATE_SOURCE,
+        WORK_LOG_SOURCE,
+        WORK_LOG_NON_ASK_SOURCE,
+    )
+    unknown = [s for s in wanted if not s.startswith(VIEW_PREFIX) and s not in known_special]
     if unknown:
         return None
 
@@ -899,6 +1071,24 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
     if need_open_work_state:
         open_work_mark = _read_notes_and_optin(backend, reader)
         if open_work_mark is None:
+            return None
+
+    projects_mark: Optional[str] = None
+    if need_projects_state:
+        projects_mark = _read_projects_overlay(backend)
+        if projects_mark is None:
+            return None
+
+    work_log_mark: Optional[str] = None
+    if need_work_log:
+        work_log_mark = _read_work_log(backend, reader, exclude_ask=False)
+        if work_log_mark is None:
+            return None
+
+    work_log_non_ask_mark: Optional[str] = None
+    if need_work_log_non_ask:
+        work_log_non_ask_mark = _read_work_log(backend, reader, exclude_ask=True)
+        if work_log_non_ask_mark is None:
             return None
 
     if views or need_matters or need_readings or need_store:
@@ -918,6 +1108,12 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
 
     if need_open_work_state and open_work_mark is not None:
         pg_marks[OPEN_WORK_STATE_SOURCE] = open_work_mark
+    if need_projects_state and projects_mark is not None:
+        pg_marks[PROJECTS_STATE_SOURCE] = projects_mark
+    if need_work_log and work_log_mark is not None:
+        pg_marks[WORK_LOG_SOURCE] = work_log_mark
+    if need_work_log_non_ask and work_log_non_ask_mark is not None:
+        pg_marks[WORK_LOG_NON_ASK_SOURCE] = work_log_non_ask_mark
     return pg_marks
 
 
@@ -977,10 +1173,20 @@ def snapshot_all_watermarks(*, asker: Any = None, backend: Any = None,
                 )
                 if r_mark:
                     snap.update(r_mark)
+            if backend is not None:
+                proj_mark = _read_projects_overlay(backend)
+                if proj_mark is not None:
+                    snap[PROJECTS_STATE_SOURCE] = proj_mark
             if backend is not None and reader is not None:
                 ow_mark = _read_notes_and_optin(backend, reader)
                 if ow_mark is not None:
                     snap[OPEN_WORK_STATE_SOURCE] = ow_mark
+                wl_mark = _read_work_log(backend, reader, exclude_ask=False)
+                if wl_mark is not None:
+                    snap[WORK_LOG_SOURCE] = wl_mark
+                wl_act_mark = _read_work_log(backend, reader, exclude_ask=True)
+                if wl_act_mark is not None:
+                    snap[WORK_LOG_NON_ASK_SOURCE] = wl_act_mark
             return snap
     except Exception as exc:  # noqa: BLE001 - DB unreachable: fail closed (never cache)
         LOG.warning("ask_answer_cache: pre-run watermark snapshot failed: %s", type(exc).__name__)
@@ -1170,10 +1376,13 @@ __all__ = [
     "COMMS_VIEWS",
     "MATTERS_SOURCE",
     "OPEN_WORK_STATE_SOURCE",
+    "PROJECTS_STATE_SOURCE",
     "READINGS_SOURCE",
     "READ_ONLY_TOOLS",
     "STORE_SOURCE",
     "VIEW_PREFIX",
+    "WORK_LOG_NON_ASK_SOURCE",
+    "WORK_LOG_SOURCE",
     "AnswerCache",
     "CachedEntry",
     "cache_identity",

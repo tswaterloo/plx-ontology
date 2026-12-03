@@ -421,6 +421,40 @@ def _run_measure(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[
     return {"measure": measure_id.strip(), "result": result, "as_of": as_of}, False
 
 
+def _all_tools() -> list[dict[str, Any]]:
+    from operating import ontology_tools_packages as pkg
+
+    return [
+        *_TOOLS,
+        *(
+            {
+                "name": spec["name"],
+                "description": spec["description"],
+                "inputSchema": spec["inputSchema"],
+            }
+            for spec in pkg.TOOL_SPECS
+        ),
+    ]
+
+
+def _run_package_tool(backend: Any, who: Any, name: str,
+                      args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    from . import insights as ins
+
+    worker = getattr(backend, "reads", None) or getattr(backend, "access_worker", None)
+    if worker is None:
+        raise RuntimeError(f"{name} is not available on this backend")
+    result = worker.run(
+        who,
+        lambda view: view._call(name, dict(args)),
+        timeout=ins.RUN_SECONDS,
+    )
+    if isinstance(result, Mapping):
+        payload = dict(result)
+        return payload, "error" in payload
+    return {"result": result}, False
+
+
 def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
     return {
         "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, default=str)}],
@@ -463,7 +497,7 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
     if method == "ping":
         return _rpc_result(req_id, {})
     if method == "tools/list":
-        return _rpc_result(req_id, {"tools": _TOOLS})
+        return _rpc_result(req_id, {"tools": _all_tools()})
     if method == "resources/list":
         return _rpc_result(req_id, {"resources": _RESOURCES})
     if method == "resources/read":
@@ -525,6 +559,13 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
                 if not builder:      # the statement is the builder's, as on the dashboard list
                     from .insights import hide_statement
                     res = hide_statement(res)
+                return _rpc_result(req_id, _tool_result(res, is_error=is_error))
+            except Exception as exc:
+                return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))
+        from operating import ontology_tools_packages as pkg
+        if name in pkg.TOOL_NAMES:
+            try:
+                res, is_error = await asyncio.to_thread(_run_package_tool, backend, who, name, args)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
             except Exception as exc:
                 return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))

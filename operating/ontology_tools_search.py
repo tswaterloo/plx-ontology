@@ -84,6 +84,10 @@ MANY_BYTES = 42000
 _NEAR_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 DEFAULT_LIMIT = 20
 MAX_HITS = 50   # the contract's documents maxItems (and limit maximum)
+# Hard per-source wall-clock deadline (Wave 20F): prevents a stalled SharePoint/original/
+# comms/records leg from hanging plx.search for 6-11 minutes; timed-out legs return clean
+# partial results + timed_out_sources metadata.
+SOURCE_TIMEOUT_SECONDS = max(0.05, float(os.environ.get("PLX_SEARCH_SOURCE_TIMEOUT_SECONDS") or 10.0))
 
 _TOOLS = json.loads((Path(__file__).with_name("ontology_tool_contracts.json"))
                     .read_text(encoding="utf-8"))["tools"]
@@ -158,9 +162,9 @@ def compact(result: Any) -> dict[str, Any]:
 
 class _Leg:
     """One leg of a search on its own thread (the caller's contextvars carried over: the
-    reader's ceiling and the call's phases), so mail/Teams text and records read together.
-    ``result()`` waits for the leg to finish, however long it takes, and re-raises its error:
-    no leg is cut."""
+    reader's ceiling and the call's phases), so mail/Teams text, documents and records
+    read together. ``result(timeout=...)`` enforces a hard wall-clock deadline so a
+    stalled SharePoint/original/PG leg never hangs ``plx.search`` for minutes."""
 
     def __init__(self, fn: Callable[[], Any]) -> None:
         import contextvars
@@ -168,6 +172,8 @@ class _Leg:
         self._done = threading.Event()
         self._value: Any = None
         self._error: BaseException | None = None
+        self._started = time.monotonic()
+        self.timed_out = False
         ctx = contextvars.copy_context()
 
         def work() -> None:
@@ -179,15 +185,47 @@ class _Leg:
                 self._done.set()
         threading.Thread(target=work, name="plx-search-leg", daemon=True).start()
 
-    def wait(self) -> None:
-        """Until the leg has ended (its answer or error kept for ``result``)."""
-        self._done.wait()
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait up to ``timeout`` seconds (None: forever) for the leg to end."""
+        return self._done.wait(timeout)
 
-    def result(self) -> Any:
-        self._done.wait()
+    def result(self, timeout: float | None = None) -> Any:
+        if timeout is not None:
+            remaining = max(0.0, timeout - (time.monotonic() - self._started))
+            if not self._done.wait(remaining):
+                self.timed_out = True
+                raise TimeoutError("source_timeout")
+        else:
+            self._done.wait()
         if self._error is not None:
             raise self._error
         return self._value
+
+
+def _timeout_result(sources: Sequence[str], seconds: float) -> dict[str, Any]:
+    """Clean partial-result payload for a source leg that exceeded its hard deadline."""
+    names = list(dict.fromkeys(str(s) for s in sources if s))
+    label = ", ".join(names) or "search"
+    return {
+        "documents": [],
+        "searched": {"sources": names},
+        "timed_out_sources": names,
+        "gaps": [{
+            "state": "inaccessible",
+            "reason": "timeout",
+            "subject": label,
+            "detail": (
+                f"search of {label} exceeded the {seconds:.1f}s per-source deadline and "
+                "was stopped cleanly; partial results from other sources are returned"
+            ),
+        }],
+        "completeness": {
+            "complete": False,
+            "truncated": False,
+            "returned": 0,
+            "reason": "timeout",
+        },
+    }
 
 
 def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
@@ -264,15 +302,19 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
              list(docs) if comms_files is True else None)
     docs_leg = _Leg(lambda: _documents(call_documents, _docs_args(wanted, early), call_read)
                     ) if early and comms else None
+    extra_legs: list[_Leg] = []
     try:
         return _joined(got, wanted, sources, cursor, comms, docs, records, early, comms_leg,
-                       records_leg, docs_leg, call_documents, call_read, files_seen)
+                       records_leg, docs_leg, call_documents, call_read, files_seen,
+                       extra_legs=extra_legs)
     finally:
-        # every leg started ends inside this call, also when an answer came before it
-        # (an error, or the documents searched again): none reads on into the next call
-        for leg in (comms_leg, records_leg, docs_leg):
-            if leg is not None:
-                leg.wait()
+        # Every leg that did not time out ends inside this call (bounded by the per-source
+        # deadline so an early error never hangs on a stalled background leg).
+        budget = SOURCE_TIMEOUT_SECONDS
+        for leg in (comms_leg, records_leg, docs_leg, *extra_legs):
+            if leg is not None and not leg.timed_out:
+                rem = max(0.0, budget - (time.monotonic() - leg._started))
+                leg.wait(rem)
 
 
 def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str],
@@ -280,17 +322,25 @@ def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str
             early: list[str], comms_leg: Any, records_leg: Any, docs_leg: Any,
             call_documents: Callable[[dict[str, Any]], Any],
             call_read: Callable[[dict[str, Any]], Any] | None,
-            files_seen: Callable[[bool], None] | None = None) -> dict[str, Any]:
-    """``run``'s answer from its started legs (``run``)."""
+            files_seen: Callable[[bool], None] | None = None,
+            *, extra_legs: list[_Leg] | None = None) -> dict[str, Any]:
+    """``run``'s answer from its started legs (``run``), enforcing ``SOURCE_TIMEOUT_SECONDS``
+    per leg so a stalled source returns cleanly with ``timed_out_sources``."""
+    budget = SOURCE_TIMEOUT_SECONDS
     if comms:
+        comms_timed_out = False
         try:
-            one = comms_leg.result()
+            one = comms_leg.result(timeout=budget)
+        except TimeoutError:
+            comms_timed_out = True
+            one = _timeout_result(comms, budget)
         except Exception as exc:  # noqa: BLE001 - one leg failing: a gap when others ran
             if not (docs or records):
                 raise
             one = {"error": {"code": "query_failed", "message": type(exc).__name__}}
-    if comms:
-        if isinstance(one, Mapping) and (one.get("error") or {}).get("code") in FALLBACK:
+        if comms_timed_out:
+            got.append(one)
+        elif isinstance(one, Mapping) and (one.get("error") or {}).get("code") in FALLBACK:
             comms, docs = [], [x for x in sources]
         else:
             one = compact(one)
@@ -306,6 +356,8 @@ def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str
                 # statement): the other legs' hits stand and a gap says so
                 rest = [x for x in comms if x != "sharepoint"]
                 one = _gap(rest, code, one["error"].get("message")) if rest else None
+                if one is not None and code == "timeout":
+                    one["timed_out_sources"] = list(rest)
             served = ((one or {}).get("searched") or {}).get("sources") or []
             if spill and answered and files_seen is not None:
                 files_seen("sharepoint" in served)   # the next search's documents start at once
@@ -315,16 +367,34 @@ def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str
                 got.append(one)
     if docs:
         if docs_leg is not None and docs == early:
-            one = docs_leg.result()
+            active_docs = docs_leg
         else:
-            one = _documents(call_documents, _docs_args(wanted, docs), call_read)
+            active_docs = _Leg(lambda: _documents(call_documents, _docs_args(wanted, docs), call_read))
+            if extra_legs is not None:
+                extra_legs.append(active_docs)
+        try:
+            one = active_docs.result(timeout=budget)
+        except TimeoutError:
+            one = _timeout_result(docs, budget)
         if "error" in one:
-            return one
+            code = one["error"].get("code")
+            if code == "timeout":
+                one = _timeout_result(docs, budget)
+            elif got and code not in COMMS_OWN_ERRORS:
+                one = _docs_gap(docs, code, one["error"].get("message"))
+            else:
+                return one
         got.append(one)
     if records:
-        one = records_leg.result()
+        try:
+            one = records_leg.result(timeout=budget)
+        except TimeoutError:
+            one = _timeout_result([RECORDS], budget)
         if "error" in one:
-            return one
+            if one["error"].get("code") == "timeout":
+                one = _timeout_result([RECORDS], budget)
+            else:
+                return one
         got.append(one)
     return _merged(got)
 
@@ -369,6 +439,17 @@ def _gap(sources: Sequence[str], code: Any, message: Any) -> dict[str, Any]:
             "gaps": [{"state": "inaccessible", "reason": str(code or "query_failed"),
                       "subject": "mail and Teams",
                       "detail": "mail and Teams were not searched: "
+                      + str(message or code or "query_failed")[:300]}],
+            "completeness": {"complete": False, "truncated": False, "returned": 0,
+                             "reason": str(code or "query_failed")}}
+
+
+def _docs_gap(sources: Sequence[str], code: Any, message: Any) -> dict[str, Any]:
+    names = ", ".join(sources) or "documents"
+    return {"documents": [], "searched": {"sources": list(sources)},
+            "gaps": [{"state": "inaccessible", "reason": str(code or "query_failed"),
+                      "subject": names,
+                      "detail": f"{names} were not searched: "
                       + str(message or code or "query_failed")[:300]}],
             "completeness": {"complete": False, "truncated": False, "returned": 0,
                              "reason": str(code or "query_failed")}}
@@ -461,6 +542,11 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
         left = sum(r.get(key, 0) for r in results)
         if left:
             out[key] = left
+    timed_out = list(dict.fromkeys(
+        src for r in results for src in (r.get("timed_out_sources") or ()) if src
+    ))
+    if timed_out:
+        out["timed_out_sources"] = timed_out
     return out
 
 

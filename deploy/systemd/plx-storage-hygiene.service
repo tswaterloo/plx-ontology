@@ -1,0 +1,28 @@
+# Daily unattended storage & bloat hygiene (deploy/ops/storage_hygiene.py):
+# 1. Atomically compresses closed usage-YYYYMMDD.jsonl logs (YYYYMMDD < today UTC) to .jsonl.zst,
+#    archives >30d compressed logs to /data2/backups/usage-archive/ when available, prunes >365d.
+# 2. Prunes old superseded source-mirror.sqlite row_version history in bounded batches and runs
+#    PRAGMA incremental_vacuum when auto_vacuum=INCREMENTAL.
+# 3. Prunes stale non-worktree files/dirs under /data/scratch/runs and /data/scratch/wave* (>14d).
+# Runs in quiet hours (04:15 ET) under plx-bg.slice at Nice=19 and idle I/O scheduling.
+[Unit]
+Description=PLX daily unattended storage and bloat hygiene
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+# Least privilege: storage_hygiene.py needs no plx.env or business/DB secrets.
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/data/venv/bin/python3 -m deploy.ops.storage_hygiene
+Slice=plx-bg.slice
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=1G
+MemoryMax=2G
+TimeoutStartSec=1h
+UMask=0077

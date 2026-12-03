@@ -61,6 +61,7 @@ export function PartyPulse({ obj }: { obj: ObjectPage }) {
             <ShowAll items={meetings} first={4} as="li" noun="meetings">{(m) => {
               const s = startOf(m);
               const people = peopleLine(m);
+              const joinHref = safeHref(m.join_url);
               return (
                 <li key={m.object.object_id} className="flex items-start gap-3 py-2 text-[13px]">
                   <CalendarClock className="mt-0.5 size-[15px] shrink-0 text-muted" strokeWidth={1.8} aria-hidden />
@@ -77,8 +78,8 @@ export function PartyPulse({ obj }: { obj: ObjectPage }) {
                       {people.names.length > 0 && ` · ${people.names.join(", ")}${people.more ? ` +${people.more}` : ""}`}
                     </span>
                   </span>
-                  {m.join_url && (
-                    <a href={m.join_url} className="inline-flex shrink-0 items-center gap-1 text-[12px] text-accent hover:underline" target="_blank" rel="noreferrer">
+                  {joinHref && (
+                    <a href={joinHref} className="inline-flex shrink-0 items-center gap-1 text-[12px] text-accent hover:underline" target="_blank" rel="noopener noreferrer">
                       <Video className="size-3.5" aria-hidden /> Join
                     </a>
                   )}

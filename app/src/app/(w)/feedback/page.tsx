@@ -8,7 +8,7 @@ import { LoadProblem } from "@/components/ui/notice";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
-import { SectionTabs } from "@/components/shell";
+import { AdminSectionTabs } from "@/components/ops-helpers";
 import { useAuth } from "@/components/auth";
 import { getFeedback, setFeedbackStatus } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -300,7 +300,7 @@ export default function FeedbackPage() {
           </button>
         }
       />
-      <SectionTabs section="admin" />
+      <AdminSectionTabs />
       <PageIntro path="/feedback" className="mx-auto w-full max-w-[1360px] px-4 sm:px-6" />
       <div className="mx-auto flex min-h-0 w-full max-w-[1360px] flex-1 flex-col gap-3 px-4 py-4 sm:px-6">
       {!error && (

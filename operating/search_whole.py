@@ -32,6 +32,7 @@ from __future__ import annotations
 import collections
 import json
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -46,6 +47,8 @@ GATHER_PAGE = 1000        # mail and Teams rows a gather statement reads at once
 # are its own)
 SET = "set:"
 KEPT = 64                 # gathered lists a session's host keeps for their continuations
+MAX_BYTES = 32_000_000    # approximate JSON byte cap across held lists per host
+TTL_SECONDS = 1800.0      # idle TTL (seconds) before an unused held list expires
 NO_TITLE = "(no subject)"
 _CONTRACTS = json.loads(Path(search.__file__).with_name("ontology_tool_contracts.json")
                         .read_text(encoding="utf-8"))
@@ -227,24 +230,58 @@ def counts(hits: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 class Gathered:
-    """One host's gathered lists, for their continuations (thread-safe)."""
+    """One host's gathered lists, for their continuations (thread-safe).
 
-    def __init__(self, most: int = KEPT) -> None:
+    Bounded by count (``most``), approximate JSON bytes (``max_bytes``), and idle TTL
+    (``ttl_seconds``) so long-running workers do not accumulate unbounded RAM."""
+
+    def __init__(self, most: int = KEPT, *, max_bytes: int = MAX_BYTES,
+                 ttl_seconds: float = TTL_SECONDS,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._lock = threading.Lock()
-        self._lists: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
+        self._lists: "collections.OrderedDict[str, tuple[dict[str, Any], int, float]]" = (
+            collections.OrderedDict())
+        self._total_bytes = 0
         self.most = most
+        self.max_bytes = max_bytes
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock
+
+    def _prune_expired(self, now: float) -> None:
+        if self.ttl_seconds <= 0:
+            return
+        cutoff = now - self.ttl_seconds
+        expired = [k for k, (_e, _sz, ts) in self._lists.items() if ts < cutoff]
+        for k in expired:
+            _e, sz, _ts = self._lists.pop(k)
+            self._total_bytes -= sz
 
     def keep(self, entry: dict[str, Any]) -> str:
         ident = SET + uuid.uuid4().hex
+        size = len(json.dumps(entry, default=str).encode("utf-8"))
+        now = self._clock()
         with self._lock:
-            self._lists[ident] = entry
-            while len(self._lists) > self.most:
-                self._lists.popitem(last=False)
+            self._prune_expired(now)
+            self._lists[ident] = (entry, size, now)
+            self._total_bytes += size
+            while (len(self._lists) > self.most
+                   or (len(self._lists) > 1 and self.max_bytes > 0
+                       and self._total_bytes > self.max_bytes)):
+                _old, (_e, sz, _ts) = self._lists.popitem(last=False)
+                self._total_bytes -= sz
         return ident
 
     def get(self, ident: str) -> Optional[dict[str, Any]]:
+        now = self._clock()
         with self._lock:
-            return self._lists.get(ident)
+            self._prune_expired(now)
+            got = self._lists.get(ident)
+            if got is None:
+                return None
+            entry, size, _ts = got
+            self._lists[ident] = (entry, size, now)
+            self._lists.move_to_end(ident)
+            return entry
 
 
 def _cursor(ident: str, what: str, at: int) -> str:

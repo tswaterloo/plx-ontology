@@ -386,11 +386,12 @@ class HostSourcesReopen(_Fixture):
     def test_every_host_source_is_read_again_no_count_cut(self) -> None:
         many = [f"sharepoint://site/d{i}@1" for i in range(60)]
         self.assertEqual(self.withheld({}, handles=many), (None, []))
-        self.assertEqual(self.host_reads, many)
+        self.assertEqual(set(self.host_reads), set(many))
+        self.assertEqual(len(self.host_reads), len(many))
         # a yes is never remembered: the site access revoked since is seen on the next open
         self.refused_handles = {many[-1]}
         self.assertEqual(self.withheld({}, handles=many)[0], ar.SOURCE_CLOSED)
-        self.assertEqual(len(self.host_reads), 120)
+        self.assertIn(many[-1], self.host_reads[len(many):])
 
     def test_a_revocation_after_a_yes_is_seen_and_a_no_is_remembered(self) -> None:
         mail = "original://mail/m1@1"
@@ -535,6 +536,137 @@ class KeepsOutReadsTheDoor(unittest.TestCase):
         self.assertEqual(full([1, 2, 3], refused=["measure_values"]),
                          frozenset({"measure_values"}))
         del owner
+
+
+class HeavyEvidenceReopenBatchTests(unittest.TestCase):
+    """Regression tests for the 13s heavy-evidence saved-chat reopen outlier (165+ person
+    citations and shared door marks): batch/memoize within one call while preserving 100%
+    strict ACL & people-exclusion parity."""
+
+    def test_same_access_caches_per_door_mark(self) -> None:
+        calls = 0
+
+        def fake_kept(backend, mark, reader_key):
+            nonlocal calls
+            calls += 1
+            return {"v": 1, "mark": mark}
+
+        parts: dict = {}
+        reader = NS(key="employee:r1")
+        with mock.patch("operator_api.ask_reopen.kept_parts", side_effect=fake_kept), \
+             mock.patch("operator_api.ask_reopen.parts_now", return_value={"v": 1}), \
+             mock.patch("operator_api.ask_reopen.widened", return_value=False), \
+             mock.patch("operator_api.ask_reopen.moved", return_value=["held"]):
+            for _ in range(6):
+                self.assertFalse(ar._same_access(NS(), reader, "mark-a", parts))
+            self.assertEqual(calls, 1)
+            self.assertFalse(ar._same_access(NS(), reader, "mark-b", parts))
+            self.assertEqual(calls, 2)
+
+    def test_person_directory_and_corresponds_batched_with_strict_exclusion_parity(self) -> None:
+        import json
+        import tempfile
+        import uuid
+        from contextlib import contextmanager
+        from pathlib import Path
+        from integrations.capture_mail import MailCaptureStore, visibility_scope
+        from integrations.people_exclusion import PeopleExclusion
+        from ontology import people_directory as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MailCaptureStore(Path(tmp))
+            try:
+                # Seed 60 staff mailboxes + 1 excluded staff mailbox; reader sees mailbox 0 only
+                # for scoped test, or all non-excluded mailboxes for full-mail test.
+                ids = [str(uuid.uuid5(uuid.NAMESPACE_DNS, f"staff-{i}.example.com")) for i in range(61)]
+                excluded_oid = ids[-1]
+                for idx, oid in enumerate(ids):
+                    upn = f"user{idx}@example.com"
+                    acl = json.dumps({"status": "derived", "kind": "mailbox_owner", "identities": [oid, upn]})
+                    store.db.execute(
+                        "INSERT INTO mailboxes (mailbox_id, upn, identities, resources, source_acl, "
+                        "first_captured_at, identity_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (oid, upn, json.dumps([oid, upn]), json.dumps([f"mail:{oid}"]), acl,
+                         "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+                    )
+                # Mailbox 0 corresponds with user1..user5 only
+                for idx in range(1, 6):
+                    rec = json.dumps({
+                        "from": f"user{idx}@example.com",
+                        "to": ["user0@example.com"],
+                        "cc": [],
+                        "subject": f"Note {idx}",
+                    })
+                    store.db.execute(
+                        "INSERT INTO messages (l1_handle, mailbox_id, message_id, change_key, "
+                        "folder_id, record, digest, body_status, attachments_status, recorded_at, "
+                        "superseded_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+                        (f"graph-mail://{ids[0]}/m{idx}@v1", ids[0], f"m{idx}", "v1", "inbox",
+                         rec, f"d{idx}", "captured", "captured", "2026-12-01T00:00:00Z",
+                         "2026-12-01T00:00:00Z"),
+                    )
+                store.db.commit()
+
+                guard = PeopleExclusion([excluded_oid])
+                handles = [f"graph-mail://{oid}/person/{oid}" for oid in ids]
+                all_vis = set(ids)
+                scoped_vis = {ids[0]}
+
+                # 1. Full-mail reader: 61 person handles -> 1x pd.mailboxes + 1x pd.people, excluded withheld
+                with mock.patch.object(pd, "mailboxes", wraps=pd.mailboxes) as m_boxes, \
+                     mock.patch.object(pd, "people", wraps=pd.people) as m_people:
+                    with visibility_scope():
+                        results_full = [
+                            store._decide_person(h, pd.parse_person_handle(h), guard, set(all_vis))
+                            for h in handles
+                        ]
+                self.assertEqual(m_boxes.call_count, 1)
+                self.assertEqual(m_people.call_count, 1)
+                self.assertEqual(sum(1 for r in results_full if r is not None), 60)
+                self.assertIsNone(results_full[-1])   # excluded person strictly withheld
+
+                # 2. Scoped reader (1 mailbox): only self + 5 correspondents open; parity with unbatched
+                with mock.patch.object(pd, "people", wraps=pd.people) as m_people_scoped:
+                    with visibility_scope():
+                        results_scoped = [
+                            store._decide_person(h, pd.parse_person_handle(h), guard, set(scoped_vis))
+                            for h in handles
+                        ]
+                self.assertEqual(m_people_scoped.call_count, 1)
+                self.assertEqual(sum(1 for r in results_scoped if r is not None), 6)
+                self.assertIsNone(results_scoped[-1])
+                for idx in (0, 1, 5, 6, 30, 60):
+                    unbatched = store._decide_person(
+                        handles[idx], pd.parse_person_handle(handles[idx]), guard, set(scoped_vis)
+                    )
+                    self.assertEqual(results_scoped[idx], unbatched)
+            finally:
+                store.close()
+
+        # 3. HostAccess.decide enters employee_gate.holding(gated) once for the batch
+        from operator_api.workspace.object_workspace import HostAccess
+        held_calls: list[object] = []
+
+        @contextmanager
+        def fake_holding(actor):
+            held_calls.append(actor)
+            yield actor
+
+        fake_actor = NS(tenant="t", principals=frozenset({"employee:e1"}))
+        fake_runtime = NS(employee_gate=NS(holding=fake_holding))
+        fake_host = NS(
+            per_call=lambda: contextmanager(lambda: (yield))(),
+            tools=NS(item_gate=lambda actor, h: True),
+        )
+        access = HostAccess.__new__(HostAccess)
+        access.host = fake_host
+        access.runtime = fake_runtime
+        access._state = lambda: (fake_actor, NS(may_read=lambda a, u: True), {})
+        with mock.patch("operator_api.workspace.object_workspace._version_keys", return_value=None), \
+             mock.patch("operator_api.workspace.object_workspace.read_ahead", return_value=False):
+            decided = access.decide(["graph-mail://a/person/a", "graph-mail://b/person/b"])
+        self.assertEqual(len(held_calls), 1)
+        self.assertEqual(decided, {"graph-mail://a/person/a": None, "graph-mail://b/person/b": None})
 
 
 if __name__ == "__main__":

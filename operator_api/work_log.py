@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -450,9 +451,10 @@ class WorkLog:
                     # asked again in a deleted chat: it is back on the chats list
                     self._conn.execute("DELETE FROM thread_hidden WHERE reader = ? AND "
                                        "thread = ?", (reader.key, thread))
-                    if MACHINE_ASK.get():
-                        # a script's ask (declared by its client, ``MACHINE_ASK_HEADER``):
-                        # kept in the log for the measurement, never a chat in the list
+                    if MACHINE_ASK.get() or isinstance(service, str):
+                        # a script's ask (declared by its client, ``MACHINE_ASK_HEADER``) or a
+                        # service session (quality walk): kept in the log for measurement, never
+                        # listed as a chat in the person's sidebar
                         self._conn.execute(
                             "INSERT OR REPLACE INTO thread_hidden (reader, thread, at) "
                             "VALUES (?, ?, ?)", (reader.key, thread, _iso(self.clock())))
@@ -537,7 +539,9 @@ class WorkLog:
                 "SELECT e.seq, e.reader, e.people, e.verb, e.thread, e.title, e.at FROM event e "
                 "WHERE e.reader = ? AND e.kind = 'ask' AND e.thread LIKE 'ask:%' AND "
                 "e.thread != 'ask:failed' AND "
-                "e.thread NOT IN (SELECT thread FROM thread_hidden WHERE reader = ?) "
+                "e.thread NOT IN (SELECT thread FROM thread_hidden WHERE reader = ?) AND "
+                "NOT (e.detail LIKE '%\"service\":%' AND json_valid(e.detail) "
+                "AND json_extract(e.detail, '$.service') IS NOT NULL) "
                 "ORDER BY e.seq", (reader_key, reader_key)).fetchall()
             meta = {r["thread"]: r for r in self._conn.execute(
                 "SELECT thread, name, pinned FROM thread WHERE reader = ? AND thread LIKE "
@@ -566,6 +570,279 @@ class WorkLog:
                         "questions": len(chat["questions"]), "last_at": chat["last_at"]})
         out.sort(key=lambda c: (c["pinned"], c["last_at"], c.pop("seq")), reverse=True)
         return out[:limit]
+
+    # -- thread shares (ACL-safe Ask sharing) --
+
+    def _owner_key_excluded(self, guard: Any, owner_key: str) -> bool:
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return True
+        if any(fb._excluded_id(guard, o.lower()) for o in fb._UUID.findall(owner_key or "")):
+            return True
+        for part in str(owner_key or "").split(","):
+            if "@" in part and fb._excluded_address(guard, part.strip().lower()):
+                return True
+        return False
+
+    def _share_row_excluded(self, guard: Any, row: Mapping[str, Any]) -> bool:
+        """True if either the owner or recipient on a share row is excluded (fail closed)."""
+        if self._owner_key_excluded(guard, str(row["owner_key"] or "")):
+            return True
+        rec_email = str(row["recipient_email"] or "").strip().lower()
+        if rec_email and _person_excluded(guard, rec_email):
+            return True
+        rec_key = str(row["recipient_key"] or "").strip().lower()
+        if any(fb._excluded_id(guard, o.lower()) for o in fb._UUID.findall(rec_key)):
+            return True
+        return False
+
+    def owns_ask_thread(self, owner_key: str, thread: str) -> bool:
+        """True iff ``owner_key`` has at least one non-failed, non-excluded Ask turn in ``thread``."""
+        if not valid_thread(thread) or not thread.startswith("ask:"):
+            return False
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return False
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, reader, people FROM event "
+                "WHERE reader = ? AND thread = ? AND kind = 'ask' AND verb = 'asked' "
+                "ORDER BY seq DESC LIMIT 50",
+                (owner_key, thread),
+            ).fetchall()
+        return any(not _row_excluded(guard, r) for r in rows)
+
+    def share_thread(self, owner_reader: Any, thread: str, *, recipient_key: str,
+                     recipient_email: str = "", recipient_name: str = "",
+                     owner_name: Optional[str] = None,
+                     note: Optional[str] = None) -> dict[str, Any]:
+        """Share one of ``owner_reader``'s own Ask threads with a cleared colleague.
+        Raises KeyError if ``owner_reader`` does not own a valid non-excluded Ask turn in
+        the thread; PermissionError if the people exclusion is unavailable or blocks either person."""
+        if not valid_thread(thread) or not thread.startswith("ask:"):
+            raise ValueError("work_log_thread_invalid")
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent") \
+                or _actor_excluded(guard, owner_reader):
+            raise PermissionError("people_exclusion_unavailable")
+        rec_key = str(recipient_key or "").strip().lower()
+        rec_email = str(recipient_email or "").strip().lower()
+        if not rec_key:
+            raise ValueError("recipient_required")
+        if rec_email and _person_excluded(guard, rec_email):
+            raise PermissionError("recipient_excluded")
+        clean_note = fb.clean(note, guard, 300) if note and str(note).strip() else None
+        resolved_owner = owner_name or owner_reader.display_name
+        clean_owner = fb.clean(resolved_owner, guard, 120) or "Colleague"
+        rec_name = fb.clean(recipient_name, guard, 120) or rec_email or "Colleague"
+        now_iso = _iso(self.clock())
+        with self._lock:
+            self._conn.execute("SAVEPOINT share_thread")
+            try:
+                ev_rows = self._conn.execute(
+                    "SELECT seq, reader, people FROM event "
+                    "WHERE reader = ? AND thread = ? AND kind = 'ask' AND verb = 'asked' "
+                    "ORDER BY seq DESC LIMIT 50",
+                    (owner_reader.key, thread),
+                ).fetchall()
+                if not any(not _row_excluded(guard, r) for r in ev_rows):
+                    raise KeyError("work_log_thread_not_found")
+                existing = self._conn.execute(
+                    "SELECT id FROM thread_shares WHERE owner_key = ? AND thread = ? "
+                    "AND recipient_key = ? AND revoked_at IS NULL LIMIT 1",
+                    (owner_reader.key, thread, rec_key),
+                ).fetchone()
+                if existing is not None:
+                    share_id = str(existing["id"])
+                    self._conn.execute(
+                        "UPDATE thread_shares SET owner_name = ?, recipient_email = ?, "
+                        "recipient_name = ?, note = ?, shared_at = ? WHERE id = ?",
+                        (clean_owner, rec_email, rec_name, clean_note, now_iso, share_id),
+                    )
+                else:
+                    share_id = "sh_" + secrets.token_hex(12)
+                    self._conn.execute(
+                        "INSERT INTO thread_shares (id, thread, owner_key, owner_name, "
+                        "recipient_key, recipient_email, recipient_name, note, shared_at, revoked_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                        (share_id, thread, owner_reader.key, clean_owner, rec_key, rec_email,
+                         rec_name, clean_note, now_iso),
+                    )
+            except BaseException:
+                self._conn.execute("ROLLBACK TO share_thread")
+                self._conn.execute("RELEASE share_thread")
+                raise
+            self._conn.execute("RELEASE share_thread")
+        return {
+            "id": share_id,
+            "thread": thread,
+            "conversation_id": thread[len("ask:"):],
+            "owner_key": owner_reader.key,
+            "owner_name": clean_owner,
+            "recipient_key": rec_key,
+            "recipient_email": rec_email,
+            "recipient_name": rec_name,
+            "note": clean_note,
+            "shared_at": now_iso,
+        }
+
+    def revoke_share(self, owner_key: str, thread: str, recipient_key: str) -> bool:
+        """Revoke an active share created by ``owner_key`` for ``thread`` and ``recipient_key``."""
+        if not valid_thread(thread) or not thread.startswith("ask:"):
+            raise ValueError("work_log_thread_invalid")
+        rec_key = str(recipient_key or "").strip().lower()
+        now_iso = _iso(self.clock())
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE thread_shares SET revoked_at = ? WHERE owner_key = ? AND thread = ? "
+                "AND recipient_key = ? AND revoked_at IS NULL",
+                (now_iso, owner_key, thread, rec_key),
+            )
+            return cur.rowcount > 0
+
+    def thread_shares_by_owner(self, owner_key: str, thread: str) -> list[dict[str, Any]]:
+        """Active shares created by ``owner_key`` on ``thread`` (re-checked against exclusion)."""
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, thread, owner_key, owner_name, recipient_key, recipient_email, "
+                "recipient_name, note, shared_at FROM thread_shares "
+                "WHERE owner_key = ? AND thread = ? AND revoked_at IS NULL "
+                "ORDER BY shared_at DESC",
+                (owner_key, thread),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if self._share_row_excluded(guard, r):
+                continue
+            rec_email = str(r["recipient_email"] or "").strip().lower()
+            out.append({
+                "id": r["id"],
+                "thread": r["thread"],
+                "conversation_id": r["thread"][len("ask:"):],
+                "recipient_key": r["recipient_key"],
+                "recipient_email": rec_email,
+                "recipient_name": r["recipient_name"] or rec_email or "Colleague",
+                "note": r["note"],
+                "shared_at": r["shared_at"],
+            })
+        return out
+
+    def active_share_for(self, thread: str, recipient_keys: Iterable[str], *,
+                         recipient_emails: Iterable[str] = (),
+                         recipient_reader: Any = None) -> Optional[dict[str, Any]]:
+        """The active (non-revoked) share granting a recipient read access to ``thread``,
+        or None if absent, revoked, or blocked by the people exclusion (fail closed)."""
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
+        if recipient_reader is not None and _actor_excluded(guard, recipient_reader):
+            return None
+        keys = sorted({str(k).strip().lower() for k in recipient_keys if k and str(k).strip()})
+        emails = sorted({str(e).strip().lower() for e in recipient_emails if e and "@" in str(e)})
+        if not keys and not emails:
+            return None
+        clauses: list[str] = []
+        args: list[Any] = [thread]
+        if keys:
+            clauses.append("lower(recipient_key) IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(keys))
+        if emails:
+            clauses.append("lower(recipient_email) IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(emails))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, thread, owner_key, owner_name, recipient_key, recipient_email, "
+                "recipient_name, note, shared_at FROM thread_shares "
+                f"WHERE thread = ? AND revoked_at IS NULL AND ({' OR '.join(clauses)}) "
+                "ORDER BY shared_at DESC",
+                args,
+            ).fetchall()
+        for r in rows:
+            if self._share_row_excluded(guard, r):
+                continue
+            return {
+                "id": r["id"],
+                "thread": r["thread"],
+                "owner_key": r["owner_key"],
+                "owner_name": r["owner_name"],
+                "recipient_key": r["recipient_key"],
+                "recipient_email": r["recipient_email"],
+                "recipient_name": r["recipient_name"],
+                "note": r["note"],
+                "shared_at": r["shared_at"],
+            }
+        return None
+
+    def shared_with(self, recipient_keys: Iterable[str], *,
+                    recipient_emails: Iterable[str] = (),
+                    recipient_reader: Any = None,
+                    limit: int = 100) -> Optional[list[dict[str, Any]]]:
+        """Ask threads shared WITH this recipient (active, non-revoked, non-excluded owners
+        and recipients), newest shared_at first. None while the people exclusion cannot
+        decide (fail closed)."""
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
+        if recipient_reader is not None and _actor_excluded(guard, recipient_reader):
+            return []
+        keys = sorted({str(k).strip().lower() for k in recipient_keys if k and str(k).strip()})
+        emails = sorted({str(e).strip().lower() for e in recipient_emails if e and "@" in str(e)})
+        if not keys and not emails:
+            return []
+        clauses: list[str] = []
+        args: list[Any] = []
+        if keys:
+            clauses.append("lower(recipient_key) IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(keys))
+        if emails:
+            clauses.append("lower(recipient_email) IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(emails))
+        with self._lock:
+            share_rows = self._conn.execute(
+                "SELECT id, thread, owner_key, owner_name, recipient_key, recipient_email, "
+                "note, shared_at FROM thread_shares "
+                f"WHERE revoked_at IS NULL AND ({' OR '.join(clauses)}) "
+                "ORDER BY shared_at DESC",
+                args,
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            seen_threads: set[str] = set()
+            for sh in share_rows:
+                thread = str(sh["thread"])
+                if not thread.startswith("ask:") or thread in seen_threads:
+                    continue
+                if self._share_row_excluded(guard, sh):
+                    continue
+                owner_key = str(sh["owner_key"])
+                ev_rows = self._conn.execute(
+                    "SELECT seq, reader, people, verb, title, at FROM event "
+                    "WHERE reader = ? AND thread = ? AND kind = 'ask' AND verb = 'asked' "
+                    "ORDER BY seq",
+                    (owner_key, thread),
+                ).fetchall()
+                kept_ev = [e for e in ev_rows if not _row_excluded(guard, e)]
+                if not kept_ev:
+                    continue
+                meta = self._meta(owner_key, thread)
+                name = meta["name"]
+                seen_threads.add(thread)
+                out.append({
+                    "id": sh["id"],
+                    "conversation_id": thread[len("ask:"):],
+                    "thread": thread,
+                    "title": name or _clean_chat_title(kept_ev[0]["title"]),
+                    "named": bool(name),
+                    "questions": len(kept_ev),
+                    "last_at": max(str(e["at"]) for e in kept_ev),
+                    "owner_name": sh["owner_name"] or "Colleague",
+                    "note": sh["note"],
+                    "shared_at": sh["shared_at"],
+                })
+                if len(out) >= limit:
+                    break
+        return out
 
     # -- reads --
 
@@ -922,10 +1199,11 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     }
                     restored.pop("_review", None)
                     turns.append({"question": restored.get("question") or event["title"],
-                                  "answer": restored, "at": event["at"]})
+                                  "answer": restored, "at": event["at"], "_seq": event["seq"]})
                 else:
                     turns.append({"question": answer.get("question") or event["title"],
-                                  "answer": None, "withheld": PARTIAL_TURN, "at": event["at"]})
+                                  "answer": None, "withheld": PARTIAL_TURN, "at": event["at"],
+                                  "_seq": event["seq"]})
             elif isinstance(answer, dict):
                 answer = dict(answer)
                 if answer.get("outcome") is None:
@@ -936,7 +1214,7 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     answer["latency_ms"] = sms if isinstance(sms, int) else 0
                 answer.pop("_review", None)    # the usage review's, not the person's view
                 turns.append({"question": answer.get("question") or event["title"],
-                              "answer": answer, "at": event["at"]})
+                              "answer": answer, "at": event["at"], "_seq": event["seq"]})
     return {"href": href, "turns": turns}
 
 

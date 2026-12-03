@@ -3,7 +3,7 @@
 Dynamically aggregates Ask capabilities from the live backend registries so the UI,
 external MCP tools (including Genie MCP), and Ask routing stay aligned:
 
-- Ask Modes (`auto`, `fast`, `deep`, `builder`, `action`)
+- Ask Modes (`auto`, `deep`, `action`; legacy `fast` -> `auto`, `builder` -> `deep`)
 - Slash Commands (`/brief`, `/excel`, `/memo`, `/compare`, `/po`, `/customer`,
   `/supplier`, `/meeting`, `/chase`, `/switch`, `/sql`, `/chart`, `/draft`,
   `/playbook`, `/mcp`)
@@ -50,16 +50,6 @@ ASK_MODES: tuple[dict[str, Any], ...] = (
         "builder": False,
     },
     {
-        "id": "fast",
-        "label": "Fast",
-        "short_label": "Fast",
-        "description": "Snappy single-hop lookup for governed measures, SQL, and exact records.",
-        "latency_hint": "Low latency",
-        "default_sources": ["erp", "portal", "genie_mcp"],
-        "supports_writes": False,
-        "builder": False,
-    },
-    {
         "id": "deep",
         "label": "Deep Research",
         "short_label": "Deep",
@@ -82,19 +72,6 @@ ASK_MODES: tuple[dict[str, Any], ...] = (
         "builder": False,
     },
     {
-        "id": "builder",
-        "label": "Builder",
-        "short_label": "Builder",
-        "description": (
-            "Generates structured Excel trackers, Word memos, PowerPoint decks, CSV files, "
-            "and template-filled deliverables."
-        ),
-        "latency_hint": "Artifact generation",
-        "default_sources": ["erp", "portal", "sharepoint", "genie_mcp"],
-        "supports_writes": False,
-        "builder": True,
-    },
-    {
         "id": "action",
         "label": "Action",
         "short_label": "Action",
@@ -108,6 +85,18 @@ ASK_MODES: tuple[dict[str, Any], ...] = (
         "builder": False,
     },
 )
+
+_LEGACY_MODE_COERCE: dict[str, str] = {
+    "fast": "auto",
+    "builder": "deep",
+}
+
+
+def coerce_mode(mode: Optional[str]) -> Optional[str]:
+    """Coerce retired legacy modes (`fast` -> `auto`, `builder` -> `deep`) while preserving current modes."""
+    if mode is None:
+        return None
+    return _LEGACY_MODE_COERCE.get(mode, mode)
 
 DISPLAY_FORMATS: tuple[dict[str, str], ...] = (
     {
@@ -266,7 +255,7 @@ SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
         "label": "Build Excel Workbook",
         "description": "Create a formatted multi-tab Excel tracker (.xlsx) from live data.",
         "category": "build",
-        "mode": "builder",
+        "mode": "deep",
         "default_format": "table",
         "recommended_sources": ["erp", "portal", "genie_mcp"],
         "usage": "/excel <dataset or tracker to build>",
@@ -280,7 +269,7 @@ SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
         "label": "Draft Structured Memo",
         "description": "Create a cited Word memo or briefing document ready for review.",
         "category": "build",
-        "mode": "builder",
+        "mode": "deep",
         "default_format": "brief",
         "recommended_sources": ["erp", "mail", "sharepoint", "meetings"],
         "usage": "/memo <subject or record>",
@@ -392,7 +381,7 @@ SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
         "label": "Query Views / Measures",
         "description": "Run a direct read-only query against governed views or Genie measures.",
         "category": "lookup",
-        "mode": "fast",
+        "mode": "auto",
         "default_format": "table",
         "recommended_sources": ["erp", "genie_mcp"],
         "usage": "/sql <metric, table question, or breakdown>",
@@ -406,7 +395,7 @@ SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
         "label": "Visualize Data",
         "description": "Produce a trend, comparison, or ranking chart from live metrics.",
         "category": "build",
-        "mode": "fast",
+        "mode": "auto",
         "default_format": "chart",
         "recommended_sources": ["erp", "genie_mcp"],
         "usage": "/chart <metric by dimension or time>",
@@ -448,7 +437,7 @@ SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
         "label": "Inspect MCP Scope",
         "description": "Show connected MCP tools, Genie space context, and active source scope.",
         "category": "control",
-        "mode": "fast",
+        "mode": "auto",
         "default_format": "evidence",
         "recommended_sources": ["genie_mcp", "erp", "portal"],
         "usage": "/mcp [source or capability filter]",
@@ -556,7 +545,7 @@ _CURATED_SKILLS: tuple[dict[str, Any], ...] = (
         "department": "operations",
         "description": "Export prioritized late POs, shortages, and holds into a formatted workbook.",
         "command": "/excel",
-        "mode": "builder",
+        "mode": "deep",
         "default_format": "table",
         "sources": ["erp", "mission_control", "portal"],
         "prompt": "Build a daily operations Excel tracker covering late POs, component shortages, and open QC holds.",
@@ -583,7 +572,7 @@ _CURATED_SKILLS: tuple[dict[str, Any], ...] = (
         "department": "finance",
         "description": "Track overdue receivables, shipped-not-invoiced orders, and short payments.",
         "command": "/sql",
-        "mode": "fast",
+        "mode": "auto",
         "default_format": "table",
         "sources": ["erp", "genie_mcp", "mail"],
         "prompt": "Show overdue receivables by customer, shipped orders pending invoice, and recent short payments.",
@@ -629,6 +618,7 @@ _CURATED_SKILLS: tuple[dict[str, Any], ...] = (
 )
 
 _MODE_MAP = {m["id"]: m for m in ASK_MODES}
+_VALID_MODES = frozenset(_MODE_MAP) | frozenset(_LEGACY_MODE_COERCE)
 _FORMAT_MAP = {f["id"]: f for f in DISPLAY_FORMATS}
 _SOURCE_MAP = {s["id"]: s for s in MCP_SOURCES}
 _CMD_BY_TOKEN: dict[str, dict[str, Any]] = {}
@@ -895,9 +885,11 @@ def resolve_command(
             matched_cmd = cmd
             args = tail
 
-    chosen_mode = mode if mode in _MODE_MAP else None
+    coerced_mode = coerce_mode(mode)
+    chosen_mode = coerced_mode if coerced_mode in _MODE_MAP else None
     if chosen_mode is None:
-        chosen_mode = matched_cmd["mode"] if matched_cmd is not None else "auto"
+        cmd_mode = coerce_mode(matched_cmd["mode"]) if matched_cmd is not None else "auto"
+        chosen_mode = cmd_mode if cmd_mode in _MODE_MAP else "auto"
 
     chosen_format = display_format if display_format in _FORMAT_MAP else None
     if chosen_format is None:
@@ -926,7 +918,7 @@ def resolve_command(
         "command_id": matched_cmd["id"] if matched_cmd else None,
         "args": args,
         "mode": chosen_mode,
-        "deep": chosen_mode in ("deep", "builder"),
+        "deep": chosen_mode == "deep",
         "display_format": chosen_format,
         "sources": chosen_sources,
         "skill_id": skill_id,
@@ -996,7 +988,7 @@ def post_resolve_ask_optionality(
     body: ResolveRequest,
 ) -> dict[str, Any]:
     """Resolve a slash command, mode, display format, and source scope for Ask."""
-    if body.mode is not None and body.mode not in _MODE_MAP:
+    if body.mode is not None and body.mode not in _VALID_MODES:
         raise HTTPException(status_code=422, detail=f"Unknown Ask mode: {body.mode}")
     if body.display_format is not None and body.display_format not in _FORMAT_MAP:
         raise HTTPException(
@@ -1014,17 +1006,9 @@ def post_resolve_ask_optionality(
 
 
 _MODE_GUIDANCE: dict[str, str] = {
-    "fast": (
-        "Execution mode: fast (prioritize direct single-hop governed views and concise "
-        "verified facts; keep prose compact)."
-    ),
     "deep": (
         "Execution mode: deep (verify key numbers a second way across ERP, comms, and "
         "files, and explicitly note any gaps or unresolved evidence)."
-    ),
-    "builder": (
-        "Execution mode: builder (deliverable-ready framing with clean structured sections, "
-        "complete formulas or column breakdowns, and export-ready tables)."
     ),
     "action": (
         "Execution mode: action (act on the request by staging concrete changes rather "
@@ -1088,10 +1072,15 @@ def search_sources_for(sources: Optional[Sequence[str]]) -> Optional[list[str]]:
 
 
 def mode_effort(mode: Optional[str], base_effort: Optional[str]) -> Optional[str]:
-    """Return an explicit effort override for an Ask optionality mode, or None for default."""
+    """Return an explicit effort override for an Ask optionality mode, or default/None.
+
+    Legacy ``fast`` returns ``base_effort`` unchanged so it never downgrades effort or
+    invalidates the warm Ask pool.
+    """
     if mode == "fast":
-        return "medium"
-    if mode == "deep":
+        return base_effort
+    coerced = coerce_mode(mode)
+    if coerced == "deep":
         order = ("low", "medium", "high", "xhigh", "max")
         if base_effort in order and order.index(base_effort) > order.index("high"):
             return base_effort
@@ -1115,8 +1104,9 @@ def optionality_context_lines(
     clean_focus = " ".join(str(focus or "").split())[:400]
     if clean_focus:
         lines.append(f"The person asked inside a department focus; look there first: {clean_focus}")
-    if mode in _MODE_GUIDANCE:
-        lines.append(_MODE_GUIDANCE[mode])
+    norm_mode = coerce_mode(mode)
+    if norm_mode in _MODE_GUIDANCE:
+        lines.append(_MODE_GUIDANCE[norm_mode])
     if display_format in _FORMAT_MAP and display_format != "brief":
         fmt = _FORMAT_MAP[display_format]
         lines.append(f"Preferred output layout: {display_format} ({fmt['description']}).")
@@ -1124,9 +1114,12 @@ def optionality_context_lines(
         visible = {s["id"]: s for s in list_skills(reader)}
         chosen = visible.get(skill)
         if chosen is not None:
-            lines.append(
-                f"Active playbook ({chosen['label']}): {chosen['prompt_prefix']}."
-            )
+            skill_title = chosen.get("title") or chosen.get("label") or chosen.get("id") or str(skill)
+            skill_prompt = chosen.get("prompt") or chosen.get("prompt_prefix") or ""
+            if skill_prompt:
+                lines.append(f"Active playbook ({skill_title}): {skill_prompt}.")
+            else:
+                lines.append(f"Active playbook ({skill_title}).")
         else:
             clean_skill = " ".join(str(skill).split())[:120]
             if clean_skill:
@@ -1167,6 +1160,7 @@ __all__ = [
     "MCP_SOURCES",
     "SLASH_COMMANDS",
     "catalog",
+    "coerce_mode",
     "list_commands",
     "list_display_formats",
     "list_mcp_sources",

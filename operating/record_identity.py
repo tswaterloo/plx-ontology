@@ -117,6 +117,24 @@ def number(kind: str, row: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _norm_code(value: str, noun: str = "") -> str:
+    """Case-insensitive canonical token for comparing a record's primary code against aliases."""
+    s = " ".join(value.strip().upper().split())
+    if not s:
+        return ""
+    compact = s.replace(" ", "").replace("-", "").replace("#", "")
+    prefix = noun.strip().upper()
+    if prefix:
+        if s.startswith(prefix):
+            tail = s[len(prefix):]
+            if tail and (tail[0] in " -#:." or tail[0].isdigit()):
+                rest = tail.lstrip(" -#:.").replace(" ", "").replace("-", "")
+                if rest:
+                    return f"{prefix}:{rest}"
+        return f"{prefix}:{compact}"
+    return compact
+
+
 def display(kind: str, row: Mapping[str, Any]) -> dict[str, Optional[str]]:
     """What identifies the row to a person: ``number`` (the one staff quote), ``also`` (the
     other copies' numbers, each with nothing else), ``counterparty`` and ``systems``. A
@@ -124,12 +142,27 @@ def display(kind: str, row: Mapping[str, Any]) -> dict[str, Optional[str]]:
     apart by it, never merged."""
     spec = KINDS[kind]
     shown = number(kind, row)
+    seen: set[str] = set()
+    if shown:
+        seen.add(shown.strip().upper())
+        seen.add(_norm_code(shown, spec.noun))
     also = []
     for col in spec.keys:
         value = row.get(col)
-        if value not in (None, "") and str(value).strip() != shown \
-                and str(value).strip() not in also:
-            also.append(str(value).strip())
+        if value in (None, ""):
+            continue
+        for part in str(value).split(","):
+            text = part.strip()
+            if not text:
+                continue
+            upper = text.upper()
+            norm = _norm_code(text, spec.noun)
+            if upper in seen or (norm and norm in seen):
+                continue
+            seen.add(upper)
+            if norm:
+                seen.add(norm)
+            also.append(text)
     cp = row.get(spec.counterparty) if spec.counterparty else row.get(spec.name or "")
     return {"number": shown, "also": ", ".join(also) or None,
             "counterparty": str(cp).strip() if cp not in (None, "") else None,

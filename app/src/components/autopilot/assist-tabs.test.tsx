@@ -231,6 +231,29 @@ describe("Assist Suggestions and Memory tabs", () => {
     await screen.findByText("Keep replies concise");
   });
 
+  it("counts only pinned writing-style presets instead of unrelated memory items", async () => {
+    mocks.getMemory.mockResolvedValue({
+      available: true,
+      items: [
+        { id: 1, kind: "instruction", text: "Always cc buying@petrasoap.com on supplier replies", source: "you", at: "2026-11-24T10:00:00Z", records: [] },
+        { id: 2, kind: "instruction", text: "Flag brief delays on packaging runs", source: "learn", at: "2026-11-24T10:00:00Z", records: [] },
+      ],
+    });
+    const { unmount } = render(<AssistMemoryView />);
+    await waitFor(() => expect(screen.getAllByTestId("assist-memory-row")).toHaveLength(2));
+    expect(screen.getByTestId("writing-style-count")).toHaveTextContent("0 of 4 presets pinned");
+    unmount();
+
+    mocks.getMemory.mockResolvedValue({
+      available: true,
+      items: [
+        { id: 3, kind: "instruction", text: "Keep internal replies brief (2-3 lines), direct, and action-first.", source: "you", at: "2026-11-24T10:00:00Z", records: [] },
+      ],
+    });
+    render(<AssistMemoryView />);
+    await waitFor(() => expect(screen.getByTestId("writing-style-count")).toHaveTextContent("1 of 4 presets pinned"));
+  });
+
   it("renders Draft for review (never primary Send email) for internal role recipients and collapses secondary offers into More", async () => {
     mocks.getSuggestions.mockResolvedValue({
       status: "read",

@@ -694,3 +694,21 @@ class Queue:
                 else:
                     row["waiting"] += 1
         return dict(sorted(workspaces.items()))
+
+
+def wait_and_drain(listen: Any, timeout: float, *, max_drains: int = 16) -> int:
+    """Wait up to ``timeout`` seconds for the first ``NOTIFY`` on ``listen``, then
+    non-blockingly drain any remaining already-queued notifications (``timeout=0``) so a
+    burst triggers one clean admission pass instead of redundant back-to-back passes."""
+    count = 0
+    for _ in listen.notifies(timeout=timeout, stop_after=1):
+        count += 1
+    if count:
+        for _ in range(max_drains):
+            got = 0
+            for _ in listen.notifies(timeout=0):
+                got += 1
+            count += got
+            if got == 0:
+                break
+    return count

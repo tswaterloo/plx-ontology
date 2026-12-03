@@ -682,10 +682,17 @@ def workbook(sheets: Sequence[tuple[str, dict[str, Any], dict[str, str]]],
     ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
     listed = "".join(f'<sheet name="{escape(name[:31])}" sheetId="{i}" r:id="rId{i}"/>'
                      for i, (name, _, _) in enumerate(sheets, 1))
+    import re as _re
+    has_formulas = any(
+        isinstance(body, str) and bool(_re.search(r"<c\b[^>]*><f>", body))
+        for _, sheet_parts_, _ in sheets
+        for body in sheet_parts_.values()
+    )
+    calc_pr = '<calcPr calcId="191029" fullCalcOnLoad="1"/>' if has_formulas else ""
     parts: dict[str, Any] = {
         "_rels/.rels": rels([("rId1", "officeDocument", "xl/workbook.xml")]),
         "xl/workbook.xml": (f'{XML}<workbook {ns} xmlns:r="{NS_R}"><sheets>{listed}'
-                            "</sheets></workbook>"),
+                            f"</sheets>{calc_pr}</workbook>"),
         "xl/_rels/workbook.xml.rels": rels(
             [(f"rId{i}", "worksheet", f"worksheets/sheet{i}.xml")
              for i in range(1, len(sheets) + 1)]

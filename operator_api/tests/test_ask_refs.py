@@ -408,6 +408,46 @@ class Form(unittest.TestCase):
         self.assertEqual(got.bad, [])
         self.assertEqual(got.text, "| CAD sales | +13.2% | 29.6% |")
 
+    def test_fenced_svg_org_chart_coordinates_produce_zero_false_untraced_figures(self):
+        from operator_api import ask_inspect, ask_patch, ask_refs
+        ev = sql(B, ["dept", "headcount"], [["Operations", 24], ["Sales", 11]],
+                 {"rows": 2, "exact": True, "columns": [
+                     {"column": "headcount", "nulls": 0, "distinct": 2, "sum": "35"},
+                 ]})
+        svg_lines = [
+            '<svg viewBox="0 0 960 540" xmlns="http://www.w3.org/2000/svg">',
+            '  <title>Company Structure Map</title>',
+        ]
+        # 10 nodes x 4+ coordinate/layout attributes = 40+ SVG numbers & hex colors
+        for idx in range(10):
+            x = 40 + (idx % 5) * 180
+            y = 70 + (idx // 5) * 190
+            svg_lines.append(
+                f'  <rect x="{x}" y="{y}" width="156" height="68" rx="8" ry="8" '
+                f'fill="#eff6ff" stroke="#2563eb" stroke-width="1.5" opacity="0.95" />'
+            )
+            svg_lines.append(
+                f'  <text x="{x + 78}" y="{y + 38}" font-size="13" font-weight="600" '
+                f'fill="#0f172a" text-anchor="middle">Team {idx + 1}</text>'
+            )
+        svg_lines.append('  <path d="M 480 60 L 480 120 L 118 120 L 118 260" stroke="#64748b" stroke-width="2" fill="none" />')
+        svg_lines.append("</svg>")
+        answer = (
+            f"The organization spans {{{{sum({B}.headcount)}}}} staff across Operations "
+            f"({{{{{B}#row=0.headcount}}}}) and Sales ({{{{{B}#row=1.headcount}}}}).\n\n"
+            "```svg\n" + "\n".join(svg_lines) + "\n```\n"
+        )
+        got = ask_inspect.filter_untraced(render(answer, events=[ev]), [ev])
+        self.assertEqual(got.bad, [])
+        self.assertEqual(got.untraced, [])
+        self.assertIn('viewBox="0 0 960 540"', got.text)
+        self.assertIn("The organization spans 35 staff across Operations (24) and Sales (11).", got.text)
+        self.assertEqual(ask_refs.overprecise_currency_amounts(got.text), [])
+        self.assertEqual(ask_refs.mixed_currency_bare_dollars(got.text), [])
+        # ask_patch.spans must ignore all lines inside the fenced SVG block
+        sent_texts = [got.text[a:b] for a, b in ask_patch.spans(got.text)]
+        self.assertFalse(any("<rect" in s or "viewBox" in s for s in sent_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

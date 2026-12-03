@@ -32,7 +32,7 @@ import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, searchFiles, sourceReadPath, suggest } from "@/lib/api";
-import { fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
+import { cleanAlsoNumbered, fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { useRecentRecords } from "@/lib/saved";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { handleLabel } from "../(main)/live";
@@ -45,7 +45,7 @@ import {
   parseSlashInput,
 } from "@/lib/ask-commands";
 import { stashPending } from "@/lib/pending";
-import { Cell } from "@/components/biz-page";
+import { Cell } from "@/components/biz-cell";
 import {
   CleanMessageBody,
   exactRecordHref,
@@ -445,7 +445,7 @@ export function SearchSheet({
                   userPicked.current = false;
                   setQ(next);
                 }}
-                placeholder={voiceInterim ? `Listening: “${voiceInterim}”` : "Search orders, suppliers, files, type / for commands, or ask..."}
+                placeholder={voiceInterim ? `Listening: “${voiceInterim}”` : "Search orders, suppliers, files, or ask..."}
                 className="h-16 flex-1 bg-transparent text-[18px] outline-none placeholder:text-[var(--w-ink-3)]"
               />
               {searching && <span className="t-meta">Searching...</span>}
@@ -1417,7 +1417,7 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
             <SafeBoundary label="Record details" resetKey={activeHandle ?? ""}>
             {loading && <div className="space-y-2 px-3">{[0, 1, 2, 3, 4].map((i) => <div key={i} className="h-10 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
             {failed && <p className="px-3 text-[15px] text-[var(--w-ink-2)]">The system that holds this record did not answer. Try again in a minute.</p>}
-            {peek && <OrderPeek page={peek} onOpenRef={handleOpenRef} onOpenHref={handlePeekHref} onNavigateAway={handleCloseAll} />}
+            {peek && <OrderPeek page={peek} primaryTitle={sheetTitle} onOpenRef={handleOpenRef} onOpenHref={handlePeekHref} onNavigateAway={handleCloseAll} />}
             {coreObj && !peek && summaryFields.length > 0 && (
               <PeekFieldRows fields={summaryFields} onOpenRef={handleOpenRef} testId="record-summary-fields" />
             )}
@@ -1464,22 +1464,37 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
 /** A business record at a glance: status, key facts, and primary lines/rows. */
 function OrderPeek({
   page,
+  primaryTitle,
   onOpenRef,
   onOpenHref,
   onNavigateAway,
 }: {
   page: BizPage;
+  primaryTitle?: string | null;
   onOpenRef?: (refId: string) => void;
   onOpenHref?: (href: string) => boolean;
   onNavigateAway?: () => void;
 }) {
   const seenIds = new Set<string>();
   const seenPairs = new Set<string>();
+  const primaryDisplay = primaryTitle && !isGenericRecordTitle(primaryTitle) ? primaryTitle : page.title;
+  const altFromPageTitle =
+    primaryTitle &&
+    !isGenericRecordTitle(primaryTitle) &&
+    page.title &&
+    !isGenericRecordTitle(page.title)
+      ? page.title
+      : null;
   const facts = page.facts
     .map((f) => {
       const label = humanizePeekLabel(f.label);
       if (f.value.text == null) return { ...f, label };
       const cleaned = sanitizePeekValue(f.value.text);
+      if (/^also\s+numbered$/i.test(label.trim())) {
+        const combined = [cleaned, altFromPageTitle].filter(Boolean).join(", ");
+        const deduped = cleanAlsoNumbered(combined, [primaryDisplay]);
+        return { ...f, label, value: { ...f.value, text: deduped ?? "" } };
+      }
       return { ...f, label, value: { ...f.value, text: cleaned } };
     })
     .filter((f) => {

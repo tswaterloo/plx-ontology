@@ -103,7 +103,7 @@ PO_SUPPLIER_LINK = "PurchaseOrder.ordered_from"
        handle_col("supplier", f"the receipt's {RECEIPT_SUPPLIER_LINK} link (else linked PO's)")],
       reads=("Receipt", "ReceiptLine", "PurchaseOrder", "Supplier"),
       memos=("suppliers",),
-      covers=False)   # keep Receipt in generic records too so source measures keep working
+      covers=False, version=2)   # keep Receipt in generic records too so source measures keep working
 def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Receipt", RECEIPT_PROPS)
     if not recs:
@@ -118,7 +118,7 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     receives_po = rd.linked(RECEIPT_PO_LINK, recs, po_recs)
     po_ordered_from = rd.linked(PO_SUPPLIER_LINK, po_recs, suppliers)
 
-    line_recs = rd.records("ReceiptLine", ("received_quantity",))
+    line_recs = rd.records("ReceiptLine", ("received_quantity",), include_empty=True)
     line_to_receipt = rd.linked(RECEIPT_LINE_LINK, line_recs, recs)
     lines_by_receipt: dict[str, list[tuple[Rec, str]]] = defaultdict(list)
     for loid, ends in line_to_receipt.items():
@@ -507,7 +507,7 @@ def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
        ("receipt_handle", "text", "handle of the linked receipt (join receipts on handle)")],
       reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder"),
       memos=("products", "lots"),
-      covers=False, version=2)   # keep Lot in generic records too so source measures keep working
+      covers=False, version=3)   # keep Lot in generic records too so source measures keep working
 def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs, collapsed_things, _ = lot_things(rd)
     if not recs:
@@ -515,13 +515,14 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
     of_item = rd.linked(LOT_PRODUCT_LINK, recs, products)
 
-    rec_recs = rd.records("Receipt", ("sage_receipt_number", "bc_number", "received_date"))
+    rec_recs = rd.records("Receipt", ("sage_receipt_number", "bc_number", "received_date"),
+                          include_empty=True)
     rec_things = rd.clusters("Receipt", rec_recs)
     rec_by_id = {r.object_id: t for t in rec_things for r in t.members}
     received_in = rd.linked(LOT_RECEIPT_LINK, recs, rec_recs)
     received_in_lead = rd.linked(LOT_RECEIPT_LINK, recs, rec_recs, ("lead",))
 
-    rl_recs = rd.records("ReceiptLine", ("lab_id", "expiry_date"))
+    rl_recs = rd.records("ReceiptLine", ("lab_id", "expiry_date"), include_empty=True)
     qc_rl = rd.linked(LOT_QC_RL_LINK, recs, rl_recs)
     rl_to_lot = rd.linked(RL_LOT_LINK, rl_recs, recs)
     lot_from_rl: dict[str, list[tuple[str, str]]] = defaultdict(list)

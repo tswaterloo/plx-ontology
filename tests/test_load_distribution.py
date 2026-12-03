@@ -100,8 +100,8 @@ class LoadDistributionTest(unittest.TestCase):
         and spark_run.sh protects sb4ec's unified GPU+PG RAM with a 24G reserve + swap cap."""
         defaults = {}
         for name in ("search_follow.sh", "proactive_inc.sh", "assist_nightly.sh",
-                     "qbank_refresh.sh", "precedence_measure.sh",
-                     "proactive_whole.sh", "comm_text.sh", "own_issued.sh"):
+                     "qbank_refresh.sh", "precedence_measure.sh", "doc_style.sh",
+                     "proactive_whole.sh", "comm_text.sh", "own_issued.sh", "work_graph.sh"):
             text = (DEPLOY / "spark" / name).read_text()
             self.assertIn("SPARK_MEM_CAP_GB", text, name)
             self.assertIn("SPARK_CPU_WEIGHT", text, name)
@@ -112,9 +112,11 @@ class LoadDistributionTest(unittest.TestCase):
         self.assertEqual(defaults["proactive_inc.sh"], "s7d3d")
         self.assertEqual(defaults["qbank_refresh.sh"], "s7d3d")
         self.assertEqual(defaults["precedence_measure.sh"], "s7d3d")
+        self.assertEqual(defaults["doc_style.sh"], "s7d3d")
         self.assertEqual(defaults["proactive_whole.sh"], "sb4ec")
         self.assertEqual(defaults["comm_text.sh"], "sb4ec")
         self.assertEqual(defaults["own_issued.sh"], "sb4ec")
+        self.assertEqual(defaults["work_graph.sh"], "sb4ec")
 
         spark_run = (DEPLOY / "spark/spark_run.sh").read_text()
         self.assertIn("mem_reserve=24", spark_run)
@@ -206,6 +208,86 @@ class LoadDistributionTest(unittest.TestCase):
             log2 = calls.read_text()
             self.assertIn("py -m evals.qbank.bank refresh", log2)
             self.assertIn("py -m operating.source_precedence", log2)
+
+    def test_doc_style_and_work_graph_spark_runners_install_atomically_and_fallback_on_96(self) -> None:
+        """doc_style.sh and work_graph.sh run on Sparks when reachable, install atomically,
+        and fall back cleanly to the local box on Spark setup/reachability exit 95-97."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rel"
+            spark = root / "deploy" / "spark"
+            spark.mkdir(parents=True)
+            (root / "RELEASE.json").write_text(json.dumps({"sha": "b" * 40}))
+            for script in ("doc_style.sh", "work_graph.sh"):
+                dst = spark / script
+                dst.write_text((DEPLOY / "spark" / script).read_text())
+                dst.chmod(0o755)
+            calls = Path(tmp) / "calls.log"
+            py_stub = Path(tmp) / "py-stub"
+            py_stub.write_text(f'#!/bin/bash\necho "py $*" >> {calls}\n')
+            py_stub.chmod(0o755)
+
+            # 1) Spark succeeds: work_graph installs roles-derived.json atomically;
+            #    doc_style bundles, runs learn-bundle on Spark, and runs install-out
+            spark_ok = Path(tmp) / "spark-ok"
+            spark_ok.write_text(
+                f'#!/bin/bash\necho "spark $*" >> {calls}\n'
+                'prev=""; out_dir=""; name=""\n'
+                'for a in "$@"; do\n'
+                '  if [ "$a" = "--" ]; then break; fi\n'
+                '  if [ "$prev" = "--out" ]; then out_dir="$a"; fi\n'
+                '  if [ "$prev" = "--name" ]; then name="$a"; fi\n'
+                '  prev="$a"\n'
+                'done\n'
+                'if [ "$name" = "plx-work-graph" ]; then\n'
+                '  echo \'{"roles":{"purchasing":["u1"]}}\' > "$out_dir/roles-derived.json"\n'
+                'elif [ "$name" = "plx-doc-style" ]; then\n'
+                '  echo \'{"schema":"plx-doc-style/v1","learned_at":"2026-12-03","templates":[]}\' > "$out_dir/templates.json"\n'
+                'fi\n'
+            )
+            spark_ok.chmod(0o755)
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            wg_target = state_dir / "work-graph/roles-derived.json"
+            wg_work = Path(tmp) / "wg-work"
+            ds_work = Path(tmp) / "ds-work"
+            env = {**os.environ,
+                   "DOC_STYLE_PYTHON": str(py_stub), "DOC_STYLE_SPARK_RUN": str(spark_ok),
+                   "WORK_GRAPH_PYTHON": str(py_stub), "WORK_GRAPH_SPARK_RUN": str(spark_ok)}
+            got1 = subprocess.run(["bash", str(spark / "doc_style.sh"), str(state_dir), str(ds_work)],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(got1.returncode, 0, got1.stderr)
+            got2 = subprocess.run(["bash", str(spark / "work_graph.sh"), str(wg_target), str(wg_work),
+                                   "--store", "/data/plx-state/projection/ontology.sqlite",
+                                   "--source", "postgres", "--role", "all", "--days", "91"],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(got2.returncode, 0, got2.stderr)
+            self.assertEqual(json.loads(wg_target.read_text()), {"roles": {"purchasing": ["u1"]}})
+            log = calls.read_text()
+            self.assertIn("--host s7d3d", log)
+            self.assertIn("--host sb4ec", log)
+            self.assertIn("--pg standby", log)
+            self.assertIn("py -m operating.doc_style_mine bundle", log)
+            self.assertIn("py -m operating.doc_style_mine install-out", log)
+            self.assertNotIn("py -m operating.doc_style_mine learn ", log)
+            self.assertNotIn("py -m operating.autopilot_roster", log)
+            self.assertFalse((ds_work / "bundle").exists(), "bundle blobs must be cleaned up")
+
+            # 2) Spark unreachable (exit 96): falls back cleanly to local box
+            calls.write_text("")
+            spark_down = Path(tmp) / "spark-down"
+            spark_down.write_text(f'#!/bin/bash\necho "spark $*" >> {calls}\nexit 96\n')
+            spark_down.chmod(0o755)
+            env["DOC_STYLE_SPARK_RUN"] = str(spark_down)
+            env["WORK_GRAPH_SPARK_RUN"] = str(spark_down)
+            fb1 = subprocess.run(["bash", str(spark / "doc_style.sh"), str(state_dir), str(ds_work)],
+                                 env=env, capture_output=True, text=True)
+            fb2 = subprocess.run(["bash", str(spark / "work_graph.sh"), str(wg_target), str(wg_work)],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(fb1.returncode, 0, fb1.stderr)
+            self.assertEqual(fb2.returncode, 0, fb2.stderr)
+            log2 = calls.read_text()
+            self.assertIn("py -m operating.doc_style_mine learn --state", log2)
+            self.assertIn("py -m operating.autopilot_roster", log2)
 
 
 if __name__ == "__main__":

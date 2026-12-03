@@ -24,12 +24,14 @@ Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PLX_ONTOLOGY_PG=only
 Environment=PGAPPNAME=%N
 UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET
-ExecStart=/data/venv/bin/python3 -m operating.autopilot_roster --store /data/plx-state/projection/ontology.sqlite \
-  --source postgres --role all --days 91 --out /data/plx-state/work-graph/roles-derived.json
+ExecStart=@PLX_CURRENT@/deploy/spark/work_graph.sh /data/plx-state/work-graph/roles-derived.json /data/scratch/plx-work-graph \
+  --store /data/plx-state/projection/ontology.sqlite --source postgres --role all --days 91
 Nice=10
 CPUWeight=20
+IOWeight=20
 IOSchedulingClass=idle
 MemoryHigh=6G
 MemoryMax=8G
+MemorySwapMax=512M
 TimeoutStartSec=2h
 UMask=0077

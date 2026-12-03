@@ -6,16 +6,14 @@ import { useEffect, useState } from "react";
 import { exploreReadPath, getExplore, peekFresh, prefetchExplore, prefetchRecordHref } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import { objectHref, safeHref, typeLabel } from "@/lib/format";
+import { nodeHref, typeLabel } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import type { Explore, ExploreNode } from "@/lib/types";
 import { SectionTitle } from "./record/parts";
 
-type Step = { type: string; id: string; label: string };
+export { nodeHref };
 
-export function nodeHref(n: ExploreNode): string {
-  return safeHref(n.open_url) ?? objectHref(n.type, n.object_id);
-}
+type Step = { type: string; id: string; label: string };
 
 /** The line that tells firm links from suggested ones, drawn and worded (never colour alone). */
 function Legend() {

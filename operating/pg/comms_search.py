@@ -238,10 +238,10 @@ WALK_ROWS = 4000
 # the cut sits under the mid-frequency band rather than just inside it.
 COMMON_CHUNKS = 30000
 
-# attachment walks keep the old, higher cut: scanning mail row by row for a mid-frequency
-# attachment word costs far more than reading its index match, while the rarer direct match
-# is still small enough ("Croda": 36,867 estimated; walking its mails took half a minute).
-ATTACH_COMMON_CHUNKS = 50000
+# attachment walks cut at 8,000 estimated chunks: planner conjunction estimates run ~3x low
+# on 28M chunk_words (e.g. a 16,507 estimate read 46,215 chunks / 407k buffers = 9.0 s live
+# on "2026 January Petra"), so mid/high-frequency attachment queries use the bounded walk.
+ATTACH_COMMON_CHUNKS = 8000
 
 
 # a second walk stage, DEEPER times as deep, for a word the first stage found too few of
@@ -333,6 +333,10 @@ def reads_plan(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, 
     if q is not None and COMMON_MESSAGES > 0:
         for view in views:
             if view in SEARCH_ONLY:
+                if view == "sharepoint_files":
+                    asked.append((f"EXPLAIN (FORMAT JSON) SELECT 1 FROM {biz}.{view} b "
+                                  "WHERE b.words @@ %s::tsquery", (q,)))
+                    kinds.append(("header", view, True))
                 continue
             if words_rows:
                 asked.append((f"SELECT {words_rows}(%s, %s::tsquery)", (view, q)))
@@ -365,6 +369,12 @@ def reads_plan(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, 
             out.add((view, 0))
     steps = (_walk(rows[("walk", "")], COMMON_CHUNKS) if walked
              else walk_rows(pg, q) if walk else WALK_ROWS)
+    # Tier 1 for sharepoint_files is gated above on its header estimate (< COMMON_MESSAGES)
+    # so ubiquitous filename tokens ("pdf", "2025", "invoice") fall back to the bounded walk
+    # instead of materializing 100k+ handles; tier 0 (chunk text) reads directly on rare
+    # queries (steps <= 1) and via bounded walk on common queries.
+    if q is not None and "sharepoint_files" in views and steps <= 1:
+        out.add(("sharepoint_files", 0))
     return frozenset(out), steps
 
 

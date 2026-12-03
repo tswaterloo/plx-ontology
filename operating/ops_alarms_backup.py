@@ -255,6 +255,7 @@ def _physical_restore(status: Mapping[str, Any], now: datetime, bound: float) ->
 
 def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> list[Check]:
     limit = float(t.get("host_disk_used_pct", 85))
+    warn = float(t.get("host_disk_warn_pct", 75))
     fresh = float(t.get("host_disk_reading_hours", 3))
     found = []
     disks = status.get("disks") if isinstance(status.get("disks"), Mapping) else {}
@@ -268,12 +269,28 @@ def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> 
             c["level"] = "critical"
             found.append(c)
             continue
+        # Early 75% warning tier applies to the primary box; backup Sparks intentionally
+        # fill up to the 85% retention pruning line (physical_backup.py).
+        apply_warn = host == "box"
         for m in reading.get("mounts") or []:
             pct = m.get("used_pct")
-            c = _check(f"{DISK_PREFIX}{host}:{m.get('mount')}", pct, limit,
-                       None if pct is None else pct > limit, "%",
-                       f"{host} {m.get('mount')} {pct}% used, "
-                       f"{(m.get('avail') or 0) / 1e9:.0f} GB free" if pct and pct > limit else "")
-            c["level"] = "critical"
+            mount = m.get("mount")
+            avail_gb = (m.get("avail") or 0) / 1e9
+            if pct is None:
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", None, limit, None, "%", "")
+                c["tier"] = "unknown"
+            elif pct >= limit:
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, limit, True, "%",
+                           f"{host} {mount} {pct}% used, {avail_gb:.0f} GB free")
+                c["level"] = "critical"
+                c["tier"] = "critical"
+            elif apply_warn and pct >= warn:
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, warn, True, "%",
+                           f"{host} {mount} {pct}% used (warning >= {warn:g}%), {avail_gb:.0f} GB free")
+                c["level"] = "warning"
+                c["tier"] = "warn"
+            else:
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, limit, False, "%", "")
+                c["tier"] = "ok"
             found.append(c)
     return found

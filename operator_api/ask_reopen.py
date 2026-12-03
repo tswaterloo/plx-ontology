@@ -81,13 +81,16 @@ def _own_table(answer: Mapping[str, Any], handle: str) -> Optional[Mapping[str, 
     return None
 
 
-def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, Any]
+def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, Any], *,
+                 shared_owner_key: Optional[str] = None
                  ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """(what the answer read for ``handle``, None) : its statement, the rows it kept (the
     store's and the answer's own cited table's) and the door mark it was read under (the
-    store's for that result, else the answer's). (None, a reason) when it was kept for
-    another reader (``NOT_KEPT``) or the store cannot be read (``UNDECIDED``); (None,
-    None) when neither the store nor the answer's tables name it (``check`` decides)."""
+    store's for that result, else the answer's; ALWAYS ``None`` when ``shared_owner_key``
+    is set so an owner's door mark can never bypass the recipient's own access check).
+    (None, a reason) when it was kept for another reader (``NOT_KEPT``) or the store
+    cannot be read (``UNDECIDED``); (None, None) when neither the store nor the answer's
+    tables name it (``check`` decides)."""
     rid = aq.rid_of(handle)
     if rid is None:
         return None, None
@@ -99,14 +102,16 @@ def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, An
         LOG.error("ask reopen: the query store could not be read (%s: %s)",
                   type(error).__name__, error)
         return None, UNDECIDED
-    if kept is not None and kept.get("reader") != getattr(reader, "key", None):
+    expected_reader = shared_owner_key or getattr(reader, "key", None)
+    if kept is not None and kept.get("reader") != expected_reader:
         return None, NOT_KEPT
     own = _own_table(answer, handle)
     statement = kept["statement"] if kept is not None else (own or {}).get("query")
     if not isinstance(statement, str) or not statement.strip():
         return None, None
     tables = [_table(t) for t in (kept, own) if isinstance(t, Mapping)]
-    mark = (kept or {}).get("door_mark") or answer.get("_door_mark")
+    # On a shared thread, never trust the owner's door_mark: force re-check under recipient's door.
+    mark = None if shared_owner_key else ((kept or {}).get("door_mark") or answer.get("_door_mark"))
     return {"statement": statement, "tables": tables,
             "door_mark": mark if isinstance(mark, str) and mark else None}, None
 
@@ -226,19 +231,23 @@ def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
 
 
 def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequence[str],
-          door_now: Optional[str], budget: Optional["Budget"] = None
+          door_now: Optional[str], budget: Optional["Budget"] = None, *,
+          shared_owner_key: Optional[str] = None
           ) -> tuple[Optional[str], list[str]]:
     """(why the answer is withheld, or None; the results re-checked) for the ``sql://``
     ``handles`` it cites (a row of one, ``#row=n``, is its result): a result read under the
     reader's live door mark opens as it is, any other is re-checked (``recheck``). A handle
     neither the store nor a table names: every table of the answer that names no result is
     re-checked instead (all it can show is in them); none such, or not all listed:
-    ``NOT_KEPT``."""
+    ``NOT_KEPT``. When ``shared_owner_key`` is provided (verified shared thread), saved
+    queries belonging to that owner are looked up and ALWAYS re-checked under ``reader``'s
+    own door (never trusting the owner's door mark)."""
     rechecked: list[str] = []
     todo: list[tuple[str, dict[str, Any]]] = []
     unnamed = False
     for handle in dict.fromkeys(h.split("#", 1)[0] for h in handles):
-        saved, why = saved_result(backend, reader, handle, answer)
+        saved, why = saved_result(backend, reader, handle, answer,
+                                  shared_owner_key=shared_owner_key)
         if why:
             return why, rechecked
         if saved is None:
@@ -256,6 +265,8 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
                 return NOT_KEPT, rechecked
             full = got
         else:
+            if shared_owner_key:
+                loose = [{**item, "door_mark": None} for item in loose]
             todo += [(f"cited:{i}", saved) for i, saved in enumerate(loose)]
     parts: dict[str, Any] = {}
     for label, saved in todo:
@@ -279,13 +290,19 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
 
 def _same_access(backend: Any, reader: Any, mark: str, parts: dict[str, Any]) -> bool:
     """Whether the door ``mark`` was read under had parts kept (``ask_reopen_door``) and
-    access has only widened since; ``parts`` holds the parts now, read once per check."""
+    access has only widened since; ``parts`` holds the parts now and per-mark verdicts, read
+    once per check."""
+    cache_key = ("same", mark)
+    if cache_key in parts:
+        return bool(parts[cache_key])
     then = kept_parts(backend, mark, str(getattr(reader, "key", "")))
     if then is None:
+        parts[cache_key] = False
         return False
     if "now" not in parts:
         parts["now"] = parts_now(backend, reader)
     same = widened(then, parts["now"])
+    parts[cache_key] = same
     LOG.info("ask reopen: door mark moved; parts moved: %s; access %s",
              ",".join(moved(then, parts["now"])) or "none",
              "only widened" if same else "may have narrowed")
@@ -333,6 +350,39 @@ def _decided(backend: Any, reader: Any, saved: Mapping[str, Any], door_now: Opti
 
 
 _HOSTS = None
+_HOST_WORKERS = 8
+# Bounded per-reopen concurrency matching ``serving.ORIGINAL_READS_PER_READER`` (2) so
+# multi-handle reopens never self-contend on the per-reader semaphore or starve ``_HOSTS``.
+_HOST_INFLIGHT = 2
+
+
+def _host_cache(backend: Any) -> OrderedDict:
+    opened_kept = getattr(backend, "_reopen_opened", None)
+    if not isinstance(opened_kept, OrderedDict):
+        opened_kept = OrderedDict()
+        setattr(backend, "_reopen_opened", opened_kept)
+    return opened_kept
+
+
+def _host_pool():
+    global _HOSTS
+    from concurrent.futures import ThreadPoolExecutor
+    with _DECIDED_LOCK:
+        if _HOSTS is None:
+            _HOSTS = ThreadPoolExecutor(max_workers=_HOST_WORKERS,
+                                        thread_name_prefix="ask-reopen-host")
+        return _HOSTS
+
+
+def _host_check(backend: Any, reader: Any, handle: str, key: tuple[str, str],
+                opened_kept: OrderedDict) -> bool:
+    ok = bool(backend._host_opens(reader, handle))
+    if not ok:
+        with _DECIDED_LOCK:
+            opened_kept[key] = (False, time.monotonic() + FAILED_KEPT_SECONDS)
+            while len(opened_kept) > DECIDED_KEPT:
+                opened_kept.popitem(last=False)
+    return ok
 
 
 def host_opens(backend: Any, reader: Any, handle: str, budget: "Budget") -> Optional[bool]:
@@ -341,39 +391,91 @@ def host_opens(backend: Any, reader: Any, handle: str, budget: "Budget") -> Opti
     host did not answer in time (the read carries on). Only a NO is remembered
     (``FAILED_KEPT_SECONDS``): a yes is asked again on every reopen, so a mailbox, group or
     exclusion revoked meanwhile is seen at once."""
-    global _HOSTS
     key = (str(getattr(reader, "key", "")), handle)
     now = time.monotonic()
     with _DECIDED_LOCK:
         # remembered on the backend itself (one per process; a test's own per backend)
-        opened_kept = getattr(backend, "_reopen_opened", None)
-        if not isinstance(opened_kept, OrderedDict):
-            opened_kept = OrderedDict()
-            setattr(backend, "_reopen_opened", opened_kept)
+        opened_kept = _host_cache(backend)
         got = opened_kept.get(key)
         if got is not None and got[1] > now:
             return got[0]
     seconds = budget.take()
     if seconds is None:
         return None
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as Late
-    with _DECIDED_LOCK:
-        if _HOSTS is None:
-            _HOSTS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ask-reopen-host")
-
-    def opened() -> bool:
-        ok = bool(backend._host_opens(reader, handle))
-        if not ok:
-            with _DECIDED_LOCK:
-                opened_kept[key] = (False, time.monotonic() + FAILED_KEPT_SECONDS)
-                while len(opened_kept) > DECIDED_KEPT:
-                    opened_kept.popitem(last=False)
-        return ok
+    from concurrent.futures import TimeoutError as Late
+    pool = _host_pool()
     try:
-        return _HOSTS.submit(opened).result(timeout=seconds)
+        return pool.submit(_host_check, backend, reader, handle, key,
+                           opened_kept).result(timeout=seconds)
     except Late:
         LOG.info("ask reopen: a host source was not re-opened in %.1f s", seconds)
         return None
+
+
+def hosts_open(backend: Any, reader: Any, handles: Sequence[str],
+               budget: "Budget") -> Optional[bool]:
+    """Whether the reader's own host opens every handle in ``handles`` now, checked
+    concurrently in ``_HOSTS`` within ``budget``. True when every handle opens, False when
+    any handle is refused (short-circuiting and remembering the NO), None when the budget
+    is spent or any check times out. Never remembers a yes (revocations stay immediate)."""
+    uniq = list(dict.fromkeys(handles))
+    if not uniq:
+        return True
+    if len(uniq) == 1:
+        return host_opens(backend, reader, uniq[0], budget)
+    rkey = str(getattr(reader, "key", ""))
+    now = time.monotonic()
+    with _DECIDED_LOCK:
+        opened_kept = _host_cache(backend)
+        for handle in uniq:
+            got = opened_kept.get((rkey, handle))
+            if got is not None and got[1] > now and not got[0]:
+                return False
+    if budget.take() is None:
+        return None
+    from concurrent.futures import FIRST_COMPLETED, wait
+    pool = _host_pool()
+    it = iter(uniq)
+    pending: dict[Any, str] = {}
+
+    def _fill() -> None:
+        while len(pending) < _HOST_INFLIGHT:
+            try:
+                nxt = next(it)
+            except StopIteration:
+                break
+            pending[pool.submit(_host_check, backend, reader, nxt, (rkey, nxt), opened_kept)] = nxt
+
+    _fill()
+    last_progress = time.monotonic()
+    while pending:
+        now = time.monotonic()
+        wait_for = min(budget.until - now, (last_progress + CHECK_SECONDS) - now)
+        if wait_for <= 0.0:
+            for fut in pending:
+                fut.cancel()
+            LOG.info("ask reopen: %d host source(s) were not re-opened within budget", len(pending))
+            return None
+        done, _still = wait(pending, timeout=wait_for, return_when=FIRST_COMPLETED)
+        if not done:
+            for fut in pending:
+                fut.cancel()
+            LOG.info("ask reopen: %d host source(s) timed out after %.1f s",
+                     len(pending), CHECK_SECONDS)
+            return None
+        last_progress = time.monotonic()
+        for fut in done:
+            pending.pop(fut, None)
+            try:
+                ok = bool(fut.result())
+            except Exception:  # noqa: BLE001 - failed check is refused (fail closed)
+                ok = False
+            if not ok:
+                for other in pending:
+                    other.cancel()
+                return False
+        _fill()
+    return True
 
 
 class Budget:
@@ -385,11 +487,16 @@ class Budget:
     def __init__(self, seconds: float = REOPEN_SECONDS) -> None:
         self.until = time.monotonic() + seconds
 
+    def left(self) -> float:
+        """Remaining seconds on this budget (may be <= 0 when spent)."""
+        return self.until - time.monotonic()
+
     def take(self) -> Optional[float]:
         """The time the next read may take, or None when the budget is spent."""
         left = self.until - time.monotonic()
         return None if left <= 0.05 else min(CHECK_SECONDS, left)
 
 
-__all__ = ["Budget", "MOVED", "host_opens", "NOT_KEPT", "REASONS", "RECHECKED", "REFUSED", "SOURCE_CLOSED",
-           "UNDECIDED", "UNREAD", "check", "keeps_out", "reason", "recheck", "saved_result"]
+__all__ = ["Budget", "MOVED", "host_opens", "hosts_open", "NOT_KEPT", "REASONS", "RECHECKED",
+           "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "check", "keeps_out", "reason",
+           "recheck", "saved_result"]

@@ -8,7 +8,7 @@ import { bizPage, suggest } from "@/lib/api";
 import { doorKey, recordLabel, safeHref, SYSTEM_LABEL, typeLabel } from "@/lib/format";
 import type { BizPage, Suggestion } from "@/lib/types";
 import { MissingActions, ObjectView } from "./object-view";
-import { arrange } from "./ask-box";
+import { arrange } from "@/lib/suggest-arrange";
 import { SystemCode } from "./ui/glyphs";
 import { Pending } from "./ui/skeleton";
 

@@ -129,6 +129,46 @@ def store_for(backend: Any) -> Optional[QueryStore]:
 
 # ---------------------------------------------------------------------------- keeping
 
+_UNSAFE_TALLY_SQL = re.compile(r"\b(?:group\s+by|distinct|limit|union)\b", re.I)
+
+
+def _tally_from_table(table: Mapping[str, Any]) -> Optional[dict[str, int]]:
+    """Fast-path ``source_systems`` tally computed directly from a cited table's own exact
+    rows when the statement is a single-view non-grouped/non-distinct/non-limited/non-union
+    SELECT with ``source_systems`` selected and all rows present (0 ms, no extra PG call)."""
+    cols = [str(c) for c in (table.get("columns") or ())]
+    if "source_systems" not in cols:
+        return None
+    rows = table.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None
+    profile = table.get("profile") if isinstance(table.get("profile"), Mapping) else {}
+    if profile:
+        if not profile.get("exact") or profile.get("grouped_by"):
+            return None
+        rows_read = profile.get("rows_read")
+        if isinstance(rows_read, int) and len(rows) < rows_read:
+            return None
+    else:
+        records = table.get("records")
+        if isinstance(records, int) and len(rows) < records:
+            return None
+    query = str(table.get("query") or "")
+    if not query or _UNSAFE_TALLY_SQL.search(query):
+        return None
+    from operating.pg import business_views as bv
+    trace = traced(query, tuple(bv.VIEWS))
+    if trace is None or trace.get("grouped_by"):
+        return None
+    idx = cols.index("source_systems")
+    tally: dict[str, int] = {}
+    for row in rows:
+        if isinstance(row, (list, tuple)) and idx < len(row):
+            for name in _systems_in(row[idx]):
+                tally[name] = tally.get(name, 0) + 1
+    return tally or None
+
+
 def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
          ) -> dict[str, dict[str, Any]]:
     """Keep every query result the answer cites a table of (``CitedTable.result``) for its
@@ -136,6 +176,8 @@ def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
     records are held in (read as the reader, ``view_systems``; None when not known) and the
     figure's working in plain words (``describe``). A failure is logged and leaves that
     handle out (``finish`` says it does not open), never fails the answer."""
+    from concurrent.futures import ThreadPoolExecutor
+
     data = answer.model_dump(mode="json") if hasattr(answer, "model_dump") else dict(answer)
     tables = [t for t in data.get("cited") or () if isinstance(t, Mapping)
               and rid_of(t.get("result")) and isinstance(t.get("query"), str)]
@@ -150,7 +192,13 @@ def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
     if store is None:
         LOG.warning("ask queries: no state directory; the answer's query results will not open")
         return {}
-    kept: dict[str, dict[str, Any]] = {}
+    has_evidence = "evidence" in data and isinstance(data.get("evidence"), list)
+    ev_rids = (
+        {str(it.get("handle") or "") for it in data["evidence"]
+         if isinstance(it, Mapping) and str(it.get("handle") or "").startswith("sql://")}
+        if has_evidence else None
+    )
+    stored: list[Mapping[str, Any]] = []
     for t in tables:
         try:
             store.put({"rid": rid_of(t["result"]), "at": _iso_now(), "reader": reader.key,
@@ -160,11 +208,42 @@ def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
                        "rows": list(t.get("rows") or []),
                        "records": int(t.get("records") or len(t.get("rows") or [])),
                        "as_of": t.get("as_of"), "measure": t.get("measure")})
+            stored.append(t)
         except (sqlite3.Error, TypeError, ValueError) as error:
             LOG.error("ask queries: %s not kept (%s: %s)", t.get("result"),
                       type(error).__name__, error)
             continue
-        tally = view_systems(backend, reader, t["query"])
+
+    tallies: dict[str, Optional[dict[str, int]]] = {}
+    need_pg: list[Mapping[str, Any]] = []
+    for t in stored:
+        res_id = t["result"]
+        if ev_rids is not None and res_id not in ev_rids:
+            tallies[res_id] = None
+            continue
+        inline = _tally_from_table(t)
+        if inline is not None:
+            tallies[res_id] = inline
+        else:
+            need_pg.append(t)
+
+    if len(need_pg) == 1:
+        t0 = need_pg[0]
+        tallies[t0["result"]] = view_systems(backend, reader, t0["query"])
+    elif len(need_pg) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(need_pg)),
+                                thread_name_prefix="ask-queries-sys") as pool:
+            futs = [(t["result"], pool.submit(view_systems, backend, reader, t["query"]))
+                    for t in need_pg]
+            for res_id, fut in futs:
+                try:
+                    tallies[res_id] = fut.result()
+                except Exception:  # noqa: BLE001 - fail-open to unknown system
+                    tallies[res_id] = None
+
+    kept: dict[str, dict[str, Any]] = {}
+    for t in stored:
+        tally = tallies.get(t["result"])
         systems = ordered_systems(tally) if tally else None
         kept[t["result"]] = {"systems": systems, "system": system_of_tally(tally or {}),
                              "words": describe(t["query"], list(t.get("columns") or []),
